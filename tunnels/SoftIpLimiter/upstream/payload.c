@@ -4,33 +4,22 @@ void softiplimiterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
 
-    if (! softiplimiterPhaseForwards(ls->phase))
+    if (! ls->gate.opened)
     {
         softiplimiterHandleInitialPayload(t, l, buf);
         return;
     }
 
-    if (ls->phase == kSoftIpLimiterPhaseEstablished)
+    if (ls->admitted)
     {
         softiplimiter_table_result_t result = {0};
         if (UNLIKELY(! softiplimiterTouchLine(t, ls, softiplimiterNowMs(), &result)))
         {
             lineReuseBuffer(l, buf);
             softiplimiterLogActiveClose(t, l, ls, NULL, &result);
-            softiplimiterCloseLine(t, l, kSoftIpLimiterCloseInternal);
+            tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
             return;
         }
     }
-    switch (nextinitgateSubmit(&ls->gate, &buf))
-    {
-    case kNextInitGateQueued:
-        return;
-    case kNextInitGateRejected:
-        lineReuseBuffer(l, buf);
-        softiplimiterCloseLine(t, l, kSoftIpLimiterCloseInternal);
-        return;
-    case kNextInitGateForward:
-        tunnelNextUpStreamPayload(t, l, buf);
-        return;
-    }
+    tunnelNextUpStreamPayload(t, l, buf);
 }

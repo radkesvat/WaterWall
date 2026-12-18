@@ -209,6 +209,7 @@ typedef struct authenticationclient_tstate_s
 
     /* Worker 0 clears this slot under control_mutex before destroying the line. */
     line_t                        *control_line;
+    tunnel_feedback_t              control_writes; // Only worker 0 touches the pending decision.
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;
     wtimer_t                      *reconnect_timer;
@@ -264,7 +265,6 @@ typedef struct authenticationclient_tstate_s
 typedef struct authenticationclient_lstate_s
 {
     buffer_stream_t read_stream;
-    bool            processing_responses;
 } authenticationclient_lstate_t;
 
 enum
@@ -345,8 +345,9 @@ void authenticationclientLinestateInitialize(authenticationclient_lstate_t *ls, 
 void authenticationclientLinestateDestroy(authenticationclient_lstate_t *ls);
 
 void authenticationclientOpenControlLine(tunnel_t *t);
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate_finish);
-void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool propagate_finish);
+void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line);
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local);
+void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool local);
 void authenticationclientUpdateRequestTimer(tunnel_t *t);
 void authenticationclientScheduleSyncProgress(tunnel_t *t);
 bool authenticationclientCloseTimedOutControlLine(tunnel_t *t);

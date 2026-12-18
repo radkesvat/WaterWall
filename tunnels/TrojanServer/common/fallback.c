@@ -12,10 +12,7 @@ static bool trojanserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_r
 static void trojanserverFallbackTask(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-        return;
     const bool owns_pump = ! ls->pumping;
-    lineRef(l);
     if (owns_pump)
         ls->pumping = true;
     const bool ready =
@@ -23,9 +20,8 @@ static void trojanserverFallbackTask(tunnel_t *t, line_t *l)
     if (ready && owns_pump)
     {
         ls->pumping = false;
-        trojanserverPump(t, l);
+        discard trojanserverPump(t, l);
     }
-    lineUnref(l);
 }
 
 fallback_replay_result_e trojanserverDrainFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls,
@@ -36,42 +32,30 @@ fallback_replay_result_e trojanserverDrainFallbackPayload(tunnel_t *t, line_t *l
 
 bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, sbuf_t *buf)
 {
-    /* Keep nested input behind the active branch callback. The existing pump
-     * drains each nested zero-delay entry before this outer call returns. */
+    /* A direct helper call may run during the independent replay pump.
+     * Let its owner drain any queued zero-delay input. */
     const bool owns_pump = ! ls->pumping;
-    lineRef(l);
     if (owns_pump)
         ls->pumping = true;
-    bool ready =
+    const bool ready =
         trojanserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, trojanserverFallbackTask));
     if (ready && owns_pump)
     {
         ls->pumping = false;
-        trojanserverPump(t, l);
-        ready = lineIsAlive(l) && ls->line == l;
+        return trojanserverPump(t, l);
     }
-    lineUnref(l);
     return ready;
 }
 
-void trojanserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, tunnel_t *fallback)
+void trojanserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
-    lineRef(l);
-    /* The previous owner can destroy this borrowed line on return. Close its
-     * returning callback direction before the final reentrant Payload. */
     ls->phase = kTrojanServerPhaseClosing;
-    bool send_finish;
-    if (fallbackReplayCloseFromPrev(&ls->fallback, l, &send_finish) != kFallbackReplayGone)
-    {
-        trojanserverCloseUdpRemoteLines(t, ls);
-        trojanserverLinestateDestroy(ls);
-        if (send_finish)
-            tunnelUpStreamFin(fallback, l);
-    }
-    lineUnref(l);
+    fallbackReplayCloseFromPrev(&ls->fallback, l);
+    trojanserverCleanup(t, l);
+    tunnelNextUpStreamFinish(t, l);
 }
 
-void trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
     trojanserver_tstate_t *ts = tunnelGetState(t);
     if (ts->fallback_tunnel == NULL || bufferreaderLength(&ls->reader) > kTrojanServerMaxPendingBytes)
@@ -91,35 +75,23 @@ void trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls
         kFallbackReplayOk)
         goto failed;
     trojanserverResetHeader(ls);
-    ls->phase               = kTrojanServerPhaseFallback;
-    ls->branch              = kTrojanServerBranchFallback;
-    ls->next_initialized    = true;
-    ls->branch_initializing = true;
+    ls->phase            = kTrojanServerPhaseFallback;
+    ls->branch           = kTrojanServerBranchFallback;
+    ls->next_initialized = true;
     lineMarkFallback(l);
-    if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
-        return;
-    if (ls->line != l)
-        return;
-    ls->branch_initializing = false;
+    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    if (! lineCanStartWork(l, t))
+        return false;
     /* Init is complete even while replaying the remembered receiver Pause. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->prev_paused && ! ls->next_pause_sent && ! lineCallWithRef(l, tunnelUpStreamPause, t))
-        return;
-    /* InitDone handles replay retired by a nested close during Pause. */
-    discard trojanserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, trojanserverFallbackTask));
-    return;
+    if (ls->prev_paused && ! ls->next_pause_sent)
+    {
+        trojanserverSetPrevPaused(t, l, true);
+        if (! lineCanStartWork(l, t))
+            return false;
+    }
+    return trojanserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, trojanserverFallbackTask));
 failed:
     trojanserverCloseLineBidirectional(t, l);
-}
-
-tunnel_t *trojanserverSelectedUpstream(tunnel_t *t, const trojanserver_lstate_t *ls)
-{
-    trojanserver_tstate_t *ts = tunnelGetState(t);
-
-    if (ls->branch == kTrojanServerBranchFallback)
-    {
-        return ts->fallback_tunnel;
-    }
-
-    return NULL;
+    return false;
 }

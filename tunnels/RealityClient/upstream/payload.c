@@ -1,49 +1,62 @@
 #include "structure.h"
+#include "tunnel_admission.h"
 
 #include "loggers/network_logger.h"
+
+static void releaseProducer(void *userdata)
+{
+    realityclient_lstate_t *ls = userdata;
+    tunnel_t               *t  = ls->owner;
+    line_t                 *l  = ls->line;
+    if (! lineCanStartWork(l, t))
+        return;
+    if (! tunnelDispatchCanStartBatch(l))
+    {
+        discard wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->producer_wake, releaseProducer, ls);
+        return;
+    }
+    if (ls->phase != kRealityClientPhaseRealityActive || bufferqueueGetEntryCount(&ls->pending_up) != 0)
+        return;
+    ls->plaintext_producer_paused = false;
+    if (! ls->next_paused)
+        tunnelPrevDownStreamResume(t, l);
+}
 
 static bool realityclientSetSourcePaused(tunnel_t *t, line_t *l, bool paused)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kRealityClientPhaseTerminal)
-    {
         return false;
-    }
     if (paused == ls->plaintext_producer_paused)
+        return true;
+    if (! paused && (tunnelDispatchHasFeedback(l) || wloopDeferPending(&ls->producer_wake)))
     {
+        /* Do not release the startup hold ahead of the last wire Pause. */
+        discard wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->producer_wake, releaseProducer, ls);
         return true;
     }
     ls->plaintext_producer_paused = paused;
-    if (ls->next_paused)
+    if (! ls->next_paused)
     {
-        return true;
+        if (paused)
+            tunnelPrevDownStreamPause(t, l);
+        else
+            tunnelPrevDownStreamResume(t, l);
     }
-    if (UNLIKELY(paused ? ! lineCallWithRef(l, tunnelPrevDownStreamPause, t)
-                        : ! lineCallWithRef(l, tunnelPrevDownStreamResume, t)))
-    {
-        return false;
-    }
-    ls = lineGetState(l, t);
-    return ls->phase != kRealityClientPhaseTerminal && ls->read_stream.pool != NULL;
+    return true;
 }
 
-/* The outer writer holds the reference. Before each callout, publish
- * consumption and release a finished buffer so nested input sees the true
- * queue allowance. Finish owns the remaining head and queue. */
-static bool realityclientWritePlaintext(tunnel_t *t, line_t *l, realityclient_lstate_t *ls)
+/* The only drains are a protected upstream writer and handshake completion
+ * under a downstream (possibly private TLS) frame. Neither can be interrupted
+ * by another writer. */
+static bool sendPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    while (true)
+    realityclient_lstate_t *ls = lineGetState(l, t);
+    assert(ls->phase == kRealityClientPhaseRealityActive);
+    assert(ls->tls_version != kRealityV2Tls13 || ls->handoff_confirm_sent);
+    buffer_budget_reservation_t active = {0};
+    while (buf != NULL || (buf = bufferqueuePopFrontReserved(&ls->pending_up, &active)) != NULL)
     {
-        if (ls->pending_active == NULL)
-        {
-            if (bufferqueueGetEntryCount(&ls->pending_up) == 0)
-            {
-                return true;
-            }
-            ls->pending_active = bufferqueuePopFrontReserved(&ls->pending_up, &ls->pending_reservation);
-        }
-
-        sbuf_t        *buf   = ls->pending_active;
         const uint32_t chunk = (uint32_t) min(sbufGetLength(buf), (size_t) kRealityV2MaxPlaintextFragment);
         sbuf_t        *frame = NULL;
         if (chunk != 0)
@@ -51,69 +64,35 @@ static bool realityclientWritePlaintext(tunnel_t *t, line_t *l, realityclient_ls
             frame = realityclientEncryptFrame(t, l, kRealityV2RecordKindApplicationData, sbufGetRawPtr(buf), chunk);
             if (UNLIKELY(frame == NULL))
             {
+                lineReuseBuffer(l, buf);
+                bufferbudgetReservationRelease(&active);
                 LOGW("RealityClient: failed to encrypt application payload");
                 realityclientCloseLineBidirectional(t, l);
                 return false;
             }
         }
-
         if (sbufGetLength(buf) == chunk)
         {
             lineReuseBuffer(l, buf);
-            ls->pending_active = NULL;
-            if (ls->pending_reservation.budget != NULL)
-            {
-                bufferbudgetReservationRelease(&ls->pending_reservation);
-            }
+            buf = NULL;
+            bufferbudgetReservationRelease(&active);
         }
         else
         {
             sbufShiftRight(buf, chunk);
-            if (ls->pending_reservation.budget != NULL)
-            {
-                bufferbudgetReservationSetBytes(&ls->pending_reservation, sbufGetLength(buf));
-            }
+            if (active.budget != NULL)
+                bufferbudgetReservationSetBytes(&active, sbufGetLength(buf));
         }
-
-        if (frame != NULL)
-        {
-            tunnelNextUpStreamPayload(t, l, frame);
-            if (UNLIKELY(! lineIsAlive(l) || ls->phase != kRealityClientPhaseRealityActive))
-            {
-                return false;
-            }
-        }
+        if (frame == NULL)
+            continue;
+        tunnelNextUpStreamPayload(t, l, frame);
     }
+    return realityclientSetSourcePaused(t, l, false);
 }
 
 bool realityclientFlushPendingUpstream(tunnel_t *t, line_t *l)
 {
-    realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->upstream_send_in_progress || ls->handoff_completion_in_progress ||
-        ls->phase != kRealityClientPhaseRealityActive)
-    {
-        return ls->phase != kRealityClientPhaseTerminal;
-    }
-    if (ls->pending_active == NULL && bufferqueueGetEntryCount(&ls->pending_up) == 0)
-    {
-        return realityclientSetSourcePaused(t, l, false);
-    }
-    if (UNLIKELY(ls->tls_version == kRealityV2Tls13 && ! ls->handoff_confirm_sent))
-    {
-        realityclientCloseLineBidirectional(t, l);
-        return false;
-    }
-
-    lineRef(l);
-    ls->upstream_send_in_progress = true;
-    if (! realityclientWritePlaintext(t, l, ls))
-    {
-        lineUnref(l);
-        return false;
-    }
-    ls->upstream_send_in_progress = false;
-    lineUnref(l);
-    return realityclientSetSourcePaused(t, l, false);
+    return sendPlaintext(t, l, NULL);
 }
 
 void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -126,8 +105,10 @@ void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->phase != kRealityClientPhaseRealityActive || ls->handoff_completion_in_progress ||
-        ls->upstream_send_in_progress || ls->pending_active != NULL || bufferqueueGetEntryCount(&ls->pending_up) != 0)
+    /* A direct write is exempt. The startup and deferred writers share the
+     * bounded queue, including empty inputs that occupy storage. */
+    if (ls->phase != kRealityClientPhaseRealityActive || tunnelPayloadIsReplay(t, l) ||
+        bufferqueueGetEntryCount(&ls->pending_up) != 0)
     {
         if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_up, &buf)))
         {
@@ -151,15 +132,9 @@ void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             realityclientCloseLineBidirectional(t, l);
             return;
         }
-        if (LIKELY(realityclientSetSourcePaused(t, l, true)))
-        {
-            discard realityclientFlushPendingUpstream(t, l);
-        }
-        return;
+        if (! realityclientSetSourcePaused(t, l, true) || ls->phase != kRealityClientPhaseRealityActive)
+            return;
+        buf = NULL;
     }
-
-    /* Direct input is outside the backlog budget. A reentrant Payload queues
-     * behind this head, and the same writer drains it before returning. */
-    ls->pending_active = buf;
-    discard realityclientFlushPendingUpstream(t, l);
+    discard sendPlaintext(t, l, buf);
 }

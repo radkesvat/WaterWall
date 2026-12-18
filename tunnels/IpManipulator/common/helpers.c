@@ -186,35 +186,21 @@ static void ipmanipulatorTakePrestartSlot(ipmanipulator_tls_prestart_slot_t *des
     ipmanipulatorResetPrestartSlot(src);
 }
 
-static void ipmanipulatorDestroyCapturedPacketEntry(ipmanipulator_captured_packet_t *entry)
+static void ipmanipulatorReplayNormal(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    if (entry->buf != NULL)
-    {
-        sbufDestroy(entry->buf);
-    }
-
-    entry->line = NULL;
-    entry->buf  = NULL;
+    sbufSetRecalculateChecksum(buf, true);
+    ipmanipulatorSendUpstreamFinal(t, l, buf);
 }
 
 static void ipmanipulatorReplayCapturedPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
-
-    tunnel_t *t   = arg1;
-    line_t   *l   = arg2;
-    sbuf_t   *buf = arg3;
-
-    if (lineIsAlive(l))
-    {
-        sbufSetRecalculateChecksum(buf, true);
-        ipmanipulatorSendUpstreamFinal(t, l, buf);
-    }
-    else
-    {
-        lineReuseBuffer(l, buf);
-    }
-
+    tunnel_t                        *t      = arg1;
+    line_t                          *l      = arg2;
+    ipmanipulator_captured_packet_t *packet = arg3;
+    assert(lineIsOnCurrentWorker(l));
+    discard ipmanipulatorReplayPacket(t, packet, NULL);
+    memoryFree(packet);
     lineUnref(l);
 }
 
@@ -254,10 +240,11 @@ static void ipmanipulatorCleanupCapturedPacketNormal(void *arg1, void *arg2, voi
     discard reason;
     discard arg1;
 
-    line_t *l   = arg2;
-    sbuf_t *buf = arg3;
-
-    ipmanipulatorCleanupPacketBuffer(l, buf);
+    line_t                          *l      = arg2;
+    ipmanipulator_captured_packet_t *packet = arg3;
+    ipmanipulatorCleanupPacketBuffer(l, packet->buf);
+    lineDiscardPayloadRoute(packet->route);
+    memoryFree(packet);
     lineUnref(l);
 }
 
@@ -274,28 +261,40 @@ static void ipmanipulatorCleanupCapturedPacketReuse(void *arg1, void *arg2, void
     lineUnref(l);
 }
 
-void ipmanipulatorForwardCapturedPacketNormal(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool ipmanipulatorReplayPacket(tunnel_t *t, ipmanipulator_captured_packet_t *packet, LineTaskFnWithBuf send)
 {
-    if (lineIsOnCurrentWorker(l))
+    if (packet->line == NULL || packet->buf == NULL)
     {
-        if (! lineIsAlive(l))
-        {
-            lineReuseBuffer(l, buf);
-            return;
-        }
-
-        sbufSetRecalculateChecksum(buf, true);
-        ipmanipulatorSendUpstreamFinal(t, l, buf);
-        return;
+        ipmanipulatorDiscardPacket(packet);
+        return true;
     }
 
+    line_t *l = packet->line;
+    if (lineIsOnCurrentWorker(l))
+    {
+        if (! lineCanStartWork(l, t))
+        {
+            ipmanipulatorRecyclePacket(packet);
+            return false;
+        }
+        // Detach before calling out. A callback may replace the flow record.
+        ipmanipulator_captured_packet_t owned = *packet;
+        *packet                               = (ipmanipulator_captured_packet_t) {0};
+        lineDeliverRoutedPayload(l, send == NULL ? ipmanipulatorReplayNormal : send, t, owned.buf, owned.route);
+        return lineCanStartWork(l, t);
+    }
+
+    ipmanipulator_captured_packet_t *owned = memoryAllocate(sizeof(*owned));
+    *owned                                 = *packet;
+    *packet                                = (ipmanipulator_captured_packet_t) {0};
     lineRef(l);
     sendWorkerMessageForceQueueBestEffortWithCleanup(lineGetWID(l),
                                                      (WorkerMessageCallback) ipmanipulatorReplayCapturedPacketOnWorker,
                                                      ipmanipulatorCleanupCapturedPacketNormal,
                                                      t,
                                                      l,
-                                                     buf);
+                                                     owned);
+    return true;
 }
 
 static void ipmanipulatorScheduleCapturedPacketReuse(line_t *l, sbuf_t *buf)
@@ -331,13 +330,7 @@ static void ipmanipulatorReleasePrestartPacketsNormal(tunnel_t *t, ipmanipulator
     {
         ipmanipulator_captured_packet_t *prestart_entry = &slot->captured_packets[i];
 
-        if (prestart_entry->line != NULL && prestart_entry->buf != NULL)
-        {
-            ipmanipulatorForwardCapturedPacketNormal(t, prestart_entry->line, prestart_entry->buf);
-        }
-
-        prestart_entry->line = NULL;
-        prestart_entry->buf  = NULL;
+        discard ipmanipulatorReplayPacket(t, prestart_entry, NULL);
     }
 
     slot->captured_packets_count = 0;
@@ -362,8 +355,8 @@ static void ipmanipulatorRecyclePrestartPackets(tunnel_t *t, ipmanipulator_tls_p
             ipmanipulatorScheduleCapturedPacketReuse(entry->line, entry->buf);
         }
 
-        entry->line = NULL;
-        entry->buf  = NULL;
+        lineDiscardPayloadRoute(entry->route);
+        *entry = (ipmanipulator_captured_packet_t) {0};
     }
 
     slot->captured_packets_count = 0;
@@ -516,13 +509,7 @@ void ipmanipulatorReleaseCapturedPacketsNormal(tunnel_t *t, ipmanipulator_tls_ca
     {
         ipmanipulator_captured_packet_t *entry = &slot->captured_packets[i];
 
-        if (entry->line != NULL && entry->buf != NULL)
-        {
-            ipmanipulatorForwardCapturedPacketNormal(t, entry->line, entry->buf);
-        }
-
-        entry->line = NULL;
-        entry->buf  = NULL;
+        discard ipmanipulatorReplayPacket(t, entry, NULL);
     }
 
     slot->captured_packets_count = 0;
@@ -707,7 +694,7 @@ void ipmanipulatorDestroyCapturedTlsPackets(ipmanipulator_tls_capture_slot_t *sl
 
     for (uint8_t i = 0; i < slot->captured_packets_count; ++i)
     {
-        ipmanipulatorDestroyCapturedPacketEntry(&slot->captured_packets[i]);
+        ipmanipulatorDiscardPacket(&slot->captured_packets[i]);
     }
 
     slot->captured_packets_count = 0;
@@ -739,8 +726,8 @@ void ipmanipulatorRecycleCapturedTlsPackets(tunnel_t *t, ipmanipulator_tls_captu
             ipmanipulatorScheduleCapturedPacketReuse(entry->line, entry->buf);
         }
 
-        entry->line = NULL;
-        entry->buf  = NULL;
+        lineDiscardPayloadRoute(entry->route);
+        *entry = (ipmanipulator_captured_packet_t) {0};
     }
 
     slot->captured_packets_count = 0;
@@ -912,7 +899,7 @@ static bool ipmanipulatorAppendPacketToPrestartSlot(ipmanipulator_tls_prestart_s
     }
     assert(lineGetWID(l) == slot->owner_wid);
 
-    slot->captured_packets[slot->captured_packets_count++] = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+    slot->captured_packets[slot->captured_packets_count++] = ipmanipulatorKeepPacket(l, buf);
     slot->last_update_ms                                   = getTickMS();
     slot->generation += 1;
     if (slot->generation == 0)
@@ -932,7 +919,7 @@ static void ipmanipulatorDestroyPrestartPackets(ipmanipulator_tls_prestart_slot_
 
     for (uint8_t i = 0; i < slot->captured_packets_count; ++i)
     {
-        ipmanipulatorDestroyCapturedPacketEntry(&slot->captured_packets[i]);
+        ipmanipulatorDiscardPacket(&slot->captured_packets[i]);
     }
 
     slot->captured_packets_count = 0;
@@ -947,7 +934,8 @@ static sbuf_t *ipmanipulatorCreateStandalonePacketBuffer(const sbuf_t *template_
 }
 
 static bool ipmanipulatorAppendPacketToCaptureSlot(ipmanipulator_tls_capture_slot_t *slot, line_t *l, sbuf_t *buf,
-                                                   const ipmanipulator_tcp_packet_info_t *info, bool *complete)
+                                                   const ipmanipulator_tcp_packet_info_t *info, bool *complete,
+                                                   routing_context_t *prestart_route)
 {
     if (slot == NULL || ! slot->active || slot->assembled_packet == NULL || complete == NULL)
     {
@@ -1020,7 +1008,8 @@ static bool ipmanipulatorAppendPacketToCaptureSlot(ipmanipulator_tls_capture_slo
     uint8_t *dest = sbufGetMutablePtr(slot->assembled_packet) + slot->headers_len + slot->captured_payload_len;
     memoryCopyLarge(dest, info->payload, info->tcp_payload_len);
 
-    slot->captured_packets[slot->captured_packets_count++] = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+    slot->captured_packets[slot->captured_packets_count++] = (ipmanipulator_captured_packet_t) {
+        .line = l, .buf = buf, .route = prestart_route != NULL ? prestart_route : lineCapturePayloadRoute(l)};
     slot->captured_payload_len                             = new_payload_len;
     slot->tls_record_total_len                             = tls_record_total_len;
     slot->tls_record_captured_len =
@@ -1119,7 +1108,8 @@ static void ipmanipulatorDrainPrestartPacketsIntoCaptureSlot(tunnel_t           
                 continue;
             }
 
-            if (! ipmanipulatorAppendPacketToCaptureSlot(capture_slot, entry->line, entry->buf, &info, complete))
+            if (! ipmanipulatorAppendPacketToCaptureSlot(
+                    capture_slot, entry->line, entry->buf, &info, complete, entry->route))
             {
                 return;
             }
@@ -1264,21 +1254,29 @@ static bool ipmanipulatorPrepareSingleEgressPacket(tunnel_t *t, line_t *l, sbuf_
     return true;
 }
 
+// The chain owns the packet line throughout synchronous egress. A local
+// drop cannot bypass this relay. A handoff can, even within a packet batch.
 static bool ipmanipulatorForwardSingleEgressPacket(tunnel_t *t, line_t *l, sbuf_t *buf, LineTaskFnWithBuf forward,
                                                    bool upstream, bool apply_portghost)
 {
     if (! ipmanipulatorPrepareSingleEgressPacket(t, l, &buf, upstream, apply_portghost))
     {
-        return lineIsAlive(l);
+        return true;
     }
 
     forward(t, l, buf);
-    return lineIsAlive(l);
+    return lineCanStartWork(l, t);
 }
 
 static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t *buf, LineTaskFnWithBuf forward,
                                                   bool upstream, bool apply_portghost)
 {
+    // A worker packet line outlives a bypassed relay and its pending outputs.
+    if (! lineCanStartWork(l, t))
+    {
+        lineReuseBuffer(l, buf);
+        return false;
+    }
     ipmanipulator_tstate_t *state  = tunnelGetState(t);
     uint8_t                *packet = sbufGetMutablePtr(buf);
 
@@ -1301,7 +1299,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              (unsigned) ip_header_words,
              sbufGetLength(buf));
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     uint16_t ip_header_len = (uint16_t) (ip_header_words * 4U);
@@ -1314,7 +1312,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              (unsigned) ip_header_len,
              sbufGetLength(buf));
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     uint32_t portghost_tail_len = apply_portghost ? portghosttrickGetTailLength(state) : 0;
@@ -1349,7 +1347,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
                      (unsigned) transport_protocol);
             }
             reuseBuffer(buf);
-            return lineIsAlive(l);
+            return true;
         }
 
         return ipmanipulatorForwardSingleEgressPacket(t, l, buf, forward, upstream, apply_portghost);
@@ -1362,7 +1360,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              (unsigned) ip_total_len,
              (size_t) ip_header_len + sizeof(struct tcp_hdr));
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     struct tcp_hdr *tcp_header       = (struct tcp_hdr *) (packet + ip_header_len);
@@ -1374,7 +1372,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              (unsigned) tcp_header_words,
              sbufGetLength(buf));
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     uint16_t tcp_header_len = (uint16_t) (tcp_header_words * 4U);
@@ -1386,7 +1384,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              (unsigned) ip_total_len,
              headers_len);
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     bool has_flag_metadata =
@@ -1400,7 +1398,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
              headers_len,
              flag_metadata_len);
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     uint8_t live_flags        = ipmanipulatorGetAllTcpFlags(tcp_header);
@@ -1418,7 +1416,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
                  (unsigned) state->mtu);
         }
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     uint32_t total_payload_len = (uint32_t) ip_total_len - headers_len - flag_metadata_len;
@@ -1437,7 +1435,7 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
                  total_payload_len);
         }
         reuseBuffer(buf);
-        return lineIsAlive(l);
+        return true;
     }
 
     const uint8_t *source_payload      = packet + headers_len;
@@ -1450,15 +1448,13 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
      * its TCP stack observes the segments. Otherwise original_flags is the
      * same value as live_flags. */
     bool syn_consumes_seq = (original_flags & TCP_SYN) != 0;
-    bool line_alive       = true;
+    bool active           = true;
 
     LOGD("IpManipulator: segmenting TCP packet ip-len=%u payload=%u mtu=%u segment-payload=%u",
          ip_total_len,
          total_payload_len,
          state->mtu,
          max_segment_payload);
-
-    lineRef(l);
 
     while (payload_offset < total_payload_len)
     {
@@ -1500,8 +1496,8 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
         ipmanipulatorSetAllTcpFlags(segment_tcpheader, segment_live_flags);
 
         sbufSetRecalculateChecksum(segment_buf, true);
-        line_alive = ipmanipulatorForwardSingleEgressPacket(t, l, segment_buf, forward, upstream, apply_portghost);
-        if (! line_alive)
+        active = ipmanipulatorForwardSingleEgressPacket(t, l, segment_buf, forward, upstream, apply_portghost);
+        if (! active)
         {
             break;
         }
@@ -1510,9 +1506,8 @@ static bool ipmanipulatorSendEgressMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t
         segment_index += 1;
     }
 
-    lineUnref(l);
     reuseBuffer(buf);
-    return line_alive;
+    return active;
 }
 
 void ipmanipulatorEmitUpstream(tunnel_t *t, line_t *l, sbuf_t *buf, LineTaskFnWithBuf forward)
@@ -1567,14 +1562,10 @@ void ipmanipulatorDelayBarrierDestroy(ipmanipulator_delay_barrier_t *barrier)
     {
         ipmanipulator_captured_packet_t *packet = &barrier->packets[i];
 
-        if (packet->buf != NULL)
-        {
-            sbufDestroy(packet->buf);
-        }
-        if (packet->line != NULL)
-        {
-            lineUnref(packet->line);
-        }
+        line_t *line = packet->line;
+        ipmanipulatorDiscardPacket(packet);
+        if (line != NULL)
+            lineUnref(line);
     }
 
     for (uint32_t i = barrier->next_ordered_output; i < barrier->ordered_outputs_count; ++i)
@@ -1582,9 +1573,8 @@ void ipmanipulatorDelayBarrierDestroy(ipmanipulator_delay_barrier_t *barrier)
         ipmanipulator_ordered_output_t *output = &barrier->ordered_outputs[i];
 
         if (output->buf != NULL)
-        {
             sbufDestroy(output->buf);
-        }
+        lineDiscardPayloadRoute(output->route);
         if (output->line != NULL)
         {
             lineUnref(output->line);
@@ -1649,7 +1639,7 @@ bool ipmanipulatorDelayBarrierTryEnqueue(tunnel_t *t, ipmanipulator_delay_barrie
     }
 
     lineRef(l);
-    barrier->packets[barrier->count] = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+    barrier->packets[barrier->count] = ipmanipulatorKeepPacket(l, buf);
     barrier->count += 1U;
     barrier->retained_bytes += packet_len;
     barrier->remove_after_release |= remove_after_release;
@@ -1717,8 +1707,9 @@ bool ipmanipulatorDelayBarrierInstallOrdered(tunnel_t *t, ipmanipulator_delay_ba
     {
         lineRef(outputs[i].line);
         owned_outputs[i] = outputs[i];
-        outputs[i].line  = NULL;
-        outputs[i].buf   = NULL;
+        if (owned_outputs[i].route == NULL)
+            owned_outputs[i].route = lineCapturePayloadRoute(outputs[i].line);
+        outputs[i] = (ipmanipulator_ordered_output_t) {0};
     }
 
     barrier->ordered_outputs       = owned_outputs;
@@ -1767,128 +1758,42 @@ void ipmanipulatorDelayBarrierTake(ipmanipulator_delay_barrier_t *barrier, ipman
 static bool ipmanipulatorDelayOrderedOutputSendUpstream(tunnel_t *t, ipmanipulator_ordered_output_t *output)
 {
     if (output == NULL)
-    {
         return true;
-    }
+    line_t                         *line   = output->line;
+    ipmanipulator_captured_packet_t packet = {.line = line, .buf = output->buf, .route = output->route};
+    LineTaskFnWithBuf               send   = output->send;
+    *output                                = (ipmanipulator_ordered_output_t) {0};
+    const bool active                      = ipmanipulatorReplayPacket(t, &packet, send);
+    if (line != NULL)
+        lineUnref(line);
+    return active;
+}
 
-    if (output->line == NULL)
-    {
-        if (output->buf != NULL)
-        {
-            sbufDestroy(output->buf);
-        }
-        output->buf = NULL;
-        return true;
-    }
-
-    if (output->buf == NULL)
-    {
-        lineUnref(output->line);
-        output->line = NULL;
-        return true;
-    }
-
-    if (! lineIsOnCurrentWorker(output->line))
-    {
-        LOGD("IpManipulator: delayed output released on worker %d; owner worker is %d; forwarding normally",
-             workerWIDForLog(getCurrentWorkerWID()),
-             workerWIDForLog(lineGetWID(output->line)));
-        ipmanipulatorForwardCapturedPacketNormal(t, output->line, output->buf);
-        lineUnref(output->line);
-        output->line = NULL;
-        output->buf  = NULL;
-        return true;
-    }
-
-    assert(lineIsOnCurrentWorker(output->line));
-
-    bool alive = lineIsAlive(output->line);
-    if (alive)
-    {
-        output->send(t, output->line, output->buf);
-        alive = lineIsAlive(output->line);
-    }
-    else
-    {
-        lineReuseBuffer(output->line, output->buf);
-    }
-
-    lineUnref(output->line);
-    output->line = NULL;
-    output->buf  = NULL;
-    return alive;
+static void ipmanipulatorSendDelayedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 bool ipmanipulatorDelayBatchSendUpstream(tunnel_t *t, ipmanipulator_delay_batch_t *batch)
 {
     if (batch == NULL)
-    {
         return true;
-    }
 
-    bool all_alive = true;
-
+    bool active = true;
     for (uint32_t i = batch->next_ordered_output; i < batch->ordered_outputs_count; ++i)
-    {
-        ipmanipulator_ordered_output_t *output = &batch->ordered_outputs[i];
-
-        all_alive &= ipmanipulatorDelayOrderedOutputSendUpstream(t, output);
-    }
-
+        active &= ipmanipulatorDelayOrderedOutputSendUpstream(t, &batch->ordered_outputs[i]);
     memoryFree(batch->ordered_outputs);
-    batch->ordered_outputs       = NULL;
-    batch->ordered_outputs_count = 0;
-    batch->next_ordered_output   = 0;
 
     for (uint8_t i = 0; i < batch->count; ++i)
     {
         ipmanipulator_captured_packet_t *packet = &batch->packets[i];
-
-        if (packet->line != NULL && ! lineIsOnCurrentWorker(packet->line))
-        {
-            LOGD("IpManipulator: delayed packet released on worker %d; owner worker is %d; forwarding normally",
-                 workerWIDForLog(getCurrentWorkerWID()),
-                 workerWIDForLog(lineGetWID(packet->line)));
-            if (packet->buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, packet->line, packet->buf);
-            }
-            lineUnref(packet->line);
-            packet->line = NULL;
-            packet->buf  = NULL;
-            continue;
-        }
-
-        assert(packet->line == NULL || lineIsOnCurrentWorker(packet->line));
-
-        if (packet->line == NULL)
-        {
-            if (packet->buf != NULL)
-            {
-                sbufDestroy(packet->buf);
-            }
-        }
-        else if (packet->buf != NULL)
-        {
-            if (lineIsAlive(packet->line))
-            {
-                all_alive &= ipmanipulatorSendUpstreamMaybeSegmented(t, packet->line, packet->buf);
-            }
-            else
-            {
-                lineReuseBuffer(packet->line, packet->buf);
-                all_alive = false;
-            }
-
-            lineUnref(packet->line);
-        }
-
-        packet->line = NULL;
-        packet->buf  = NULL;
+        line_t                          *line   = packet->line;
+        active &= ipmanipulatorReplayPacket(t, packet, ipmanipulatorSendDelayedPacket);
+        if (line != NULL)
+            lineUnref(line);
     }
-
-    batch->count = 0;
-    return all_alive;
+    memoryZero(batch, sizeof(*batch));
+    return active;
 }
 
 static ipmanipulator_flow_table_t *ipmanipulatorDelayBarrierTable(ipmanipulator_tstate_t            *state,
@@ -2328,7 +2233,7 @@ ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHelloForOwner(
             ipmanipulatorReleasePrestartPacketsNormal(t, &matched_prestart_slot);
         }
 
-        ipmanipulatorForwardCapturedPacketNormal(t, l, buf);
+        ipmanipulatorReplayNormal(t, l, buf);
         return kIpManipulatorTlsCaptureStatusBypassed;
     }
 
@@ -2362,7 +2267,7 @@ ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHelloForOwner(
             return kIpManipulatorTlsCaptureStatusPending;
         }
 
-        bool appended = ipmanipulatorAppendPacketToCaptureSlot(slot, l, buf, &info, &complete);
+        bool appended = ipmanipulatorAppendPacketToCaptureSlot(slot, l, buf, &info, &complete, NULL);
 
         if (appended && prestart_index >= 0 && ! complete)
         {
@@ -2436,7 +2341,7 @@ ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHelloForOwner(
         {
             ipmanipulatorReleasePrestartPacketsNormal(t, &matched_prestart_slot);
         }
-        ipmanipulatorForwardCapturedPacketNormal(t, l, buf);
+        ipmanipulatorReplayNormal(t, l, buf);
         return kIpManipulatorTlsCaptureStatusBypassed;
     }
 
@@ -2479,7 +2384,7 @@ ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHelloForOwner(
         out_slot->owner_generation        = owner_generation;
         out_slot->owner_wid               = lineGetWID(l);
         out_slot->active                  = true;
-        out_slot->captured_packets[0]     = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+        out_slot->captured_packets[0]     = ipmanipulatorKeepPacket(l, buf);
 
         mutexUnlock(&state->tls_capture_mutex);
 
@@ -2719,7 +2624,7 @@ ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHelloForOwner(
     memoryCopyLarge(sbufGetMutablePtr(slot->assembled_packet), start.tcp.packet, slot->headers_len);
 
     bool    complete = false;
-    bool    appended = ipmanipulatorAppendPacketToCaptureSlot(slot, l, buf, &start.tcp, &complete);
+    bool    appended = ipmanipulatorAppendPacketToCaptureSlot(slot, l, buf, &start.tcp, &complete, NULL);
     discard complete;
     if (! appended)
     {
@@ -2896,24 +2801,20 @@ static void ipmanipulatorSendWithDuplicates(tunnel_t *t, line_t *l, sbuf_t *buf,
 
     buffer_pool_t *pool = lineGetBufferPool(l);
 
-    lineRef(l);
-
     for (int i = 0; i < state->trick_packet_duplicate_count; ++i)
     {
         sbuf_t *dup = sbufDuplicateByPool(pool, buf);
 
         forward(t, l, dup);
 
-        if (! lineIsAlive(l))
+        if (! lineCanStartWork(l, t))
         {
             reuseBuffer(buf);
-            lineUnref(l);
             return;
         }
     }
 
     forward(t, l, buf);
-    lineUnref(l);
 }
 
 void ipmanipulatorSendUpstreamDuplicates(tunnel_t *t, line_t *l, sbuf_t *buf)

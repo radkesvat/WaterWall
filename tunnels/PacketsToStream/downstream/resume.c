@@ -9,8 +9,5 @@ void packetstostreamTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     assert(ls->line == l);
     if (ls->paused)
-    {
-        ls->paused = false;
-        tunnelPrevDownStreamResume(t, packet_line);
-    }
+        packetstostreamResumePacketSource(t, packet_line, ls);
 }

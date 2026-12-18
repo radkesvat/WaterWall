@@ -4,7 +4,7 @@
 
 static uint64_t speedlimitNowMs(line_t *line)
 {
-    return wloopNowMS(getWorkerLoop(lineGetWID(line)));
+    return wloopNowMonotonicMS(getWorkerLoop(lineGetWID(line)));
 }
 
 static rate_bucket_t speedlimitReadBucket(const speedlimit_bucket_t *bucket)
@@ -107,28 +107,13 @@ uint32_t speedlimitGetRetryDelayMs(tunnel_t *tunnel, line_t *line, size_t wanted
     return delay == 0 ? kSpeedLimitImmediateMs : (uint32_t) delay;
 }
 
-bool speedlimitScheduleUpstreamDrain(speedlimit_lstate_t *state, uint32_t delay_ms)
-{
-    assert(delay_ms > 0);
-    return trafficshaperSchedule(&state->up, delay_ms);
-}
-
-bool speedlimitScheduleDownstreamDrain(speedlimit_lstate_t *state, uint32_t delay_ms)
-{
-    assert(delay_ms > 0);
-    return trafficshaperSchedule(&state->down, delay_ms);
-}
-
-void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *state, sbuf_t *detached)
+static void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *state, sbuf_t *detached)
 {
     tunnel_t *tunnel = state->tunnel;
     line_t   *line   = state->line;
     if (detached != NULL)
         lineReuseBuffer(line, detached);
-    speedlimitLinestateDestroy(state);
-
-    tunnelNextUpStreamFinish(tunnel, line);
-    tunnelPrevDownStreamFinish(tunnel, line);
+    tunnelCloseFrom(tunnel, line, speedlimitLinestateDestroy);
 }
 
 static traffic_shaper_preview_t speedlimitPreview(void *context, size_t requested, bool queued)

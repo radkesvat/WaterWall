@@ -5,34 +5,88 @@
  */
 #include "TcpUdpListener/structure.h"
 
-#include "test_assert.h"
-
-#define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "UdpListener/interface.h"
+#include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
+static void testMergedIngress(void)
+{
+    twfSetCase("return to the child that accepted each line even after a source rewrite");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 4096, 0);
+    twf_trace_t tcp = {0}, udp = {0}, service = {0};
+    tunnel_t   *wrapper = tunnelCreate(NULL, sizeof(tcpudplistener_tstate_t), 0);
+    twfRequire(wrapper != NULL, "listener wrapper construction failed");
+    wrapper->fnEstD                = tcpudplistenerTunnelDownStreamEst;
+    wrapper->fnFinD                = tcpudplistenerTunnelDownStreamFinish;
+    wrapper->fnPayloadD            = tcpudplistenerTunnelDownStreamPayload;
+    wrapper->fnPauseD              = tcpudplistenerTunnelDownStreamPause;
+    wrapper->fnResumeD             = tcpudplistenerTunnelDownStreamResume;
+    tcpudplistener_tstate_t *state = tunnelGetState(wrapper);
+    state->tcp_listener            = twfCreatePrevTunnel(&tcp);
+    state->udp_listener            = twfCreatePrevTunnel(&udp);
+    tunnel_t *end                  = twfCreateNextTunnel(&service);
+    tunnelBindUp(state->tcp_listener, wrapper);
+    tunnelBindUp(state->udp_listener, wrapper);
+    tunnelBind(wrapper, end);
+    tunnel_t       *path[] = {state->tcp_listener, state->udp_listener, wrapper, end};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *a      = twfObservedLine(state->tcp_listener);
+    line_t         *b      = twfObservedLine(state->udp_listener);
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(a), IP_PROTO_TCP);
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(b), IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(a), IP_PROTO_TCP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(b), IP_PROTO_UDP);
+    tunnelNextUpStreamInit(state->tcp_listener, a);
+    tunnelNextUpStreamInit(state->udp_listener, b);
+    twfRequire(wrapper->prev == NULL && lineCanStartWork(a, end) && lineCanStartWork(b, end),
+               "expected both private listener edges");
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(a), IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(b), IP_PROTO_TCP);
+    tunnelPrevDownStreamEst(end, b);
+    tunnelPrevDownStreamEst(end, a);
+    tunnelPrevDownStreamPause(end, b);
+    tunnelPrevDownStreamPayload(end, a, bufferpoolGetSmallBuffer(lineGetBufferPool(a)));
+    tunnelCloseFrom(end, a, NULL);
+    twfReleaseObservedLine(a);
+    twfRequireEqualText(tcp.seq, "epf", "TCP events were misrouted");
+    twfRequire(lineCanStartWork(b, state->udp_listener), "TCP closure took down the UDP child");
+    tunnelPrevDownStreamResume(end, b);
+    tunnelPrevDownStreamPayload(end, b, bufferpoolGetSmallBuffer(lineGetBufferPool(b)));
+    tunnelCloseFrom(state->udp_listener, b, NULL);
+    twfReleaseObservedLine(b);
+    twfRequireEqualText(udp.seq, "eurp", "UDP events were misrouted");
+    twfRequireEqualText(service.seq, "IIF", "listener finish was missed or reflected");
+    twfRequireNoLeakedBuffers();
+    twfChainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(path); ++i)
+        tunnelDestroy(path[i]);
+    twfWorkerEnvTeardown(&env);
+}
 
 int main(void)
 {
-    testCaseSet("tcpudplistener_dynamic_provider_test");
+    testMergedIngress();
+    twfSetCase("tcpudplistener_dynamic_provider_test");
     tunnel_t *wrapper = tunnelCreate(NULL, sizeof(tcpudplistener_tstate_t), 0);
     tunnel_t *child   = tunnelCreate(NULL, 0, 0);
-    require(wrapper != NULL && child != NULL, "failed to create TcpUdpListener provider delegation fixture");
+    twfRequire(wrapper != NULL && child != NULL, "failed to create TcpUdpListener provider delegation fixture");
 
     tcpudplistener_tstate_t *state = tunnelGetState(wrapper);
     state->udp_listener            = child;
 
     const udplistener_dynamic_provider_t delegated = tcpudplistenerGetDynamicProvider(wrapper);
     const udplistener_dynamic_provider_t direct    = udplistenerGetDynamicProvider(child);
-    require(delegated.instance == child, "TcpUdpListener did not delegate the private UdpListener instance");
-    require(delegated.open == direct.open && delegated.activate == direct.activate && delegated.close == direct.close &&
-                delegated.get_line_info == direct.get_line_info,
-            "TcpUdpListener did not return the exact private UdpListener provider capability");
+    twfRequire(delegated.instance == child, "TcpUdpListener did not delegate the private UdpListener instance");
+    twfRequire(delegated.open == direct.open && delegated.activate == direct.activate &&
+                   delegated.close == direct.close && delegated.get_line_info == direct.get_line_info,
+               "TcpUdpListener did not return the exact private UdpListener provider capability");
 
     state->udp_listener                         = NULL;
     const udplistener_dynamic_provider_t absent = tcpudplistenerGetDynamicProvider(wrapper);
-    require(absent.instance == NULL && absent.open == NULL && absent.activate == NULL && absent.close == NULL &&
-                absent.get_line_info == NULL,
-            "TcpUdpListener reported a provider without its private UdpListener child");
+    twfRequire(absent.instance == NULL && absent.open == NULL && absent.activate == NULL && absent.close == NULL &&
+                   absent.get_line_info == NULL,
+               "TcpUdpListener reported a provider without its private UdpListener child");
 
     tunnelDestroy(child);
     tunnelDestroy(wrapper);

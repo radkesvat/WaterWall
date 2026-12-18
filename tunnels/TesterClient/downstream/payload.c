@@ -28,13 +28,6 @@ static void testerclientTunnelDownStreamPayloadStateless(tunnel_t *t, line_t *l,
     uint8_t                chunk_index = 0;
     const uint8_t          chunk_count = testerclientGetChunkCount(t);
 
-    if (! ls->request_complete)
-    {
-        lineReuseBuffer(l, buf);
-        testerclientFail(t, l, "received packet-mode response payload before request send completed");
-        return;
-    }
-
     if (ls->response_complete)
     {
         lineReuseBuffer(l, buf);
@@ -46,6 +39,13 @@ static void testerclientTunnelDownStreamPayloadStateless(tunnel_t *t, line_t *l,
     {
         lineReuseBuffer(l, buf);
         testerclientFail(t, l, "received packet-mode response with unexpected packet size");
+        return;
+    }
+
+    if (chunk_index >= ls->request_tx_index)
+    {
+        lineReuseBuffer(l, buf);
+        testerclientFail(t, l, "received a stateless packet response for an unsent request");
         return;
     }
 
@@ -112,6 +112,12 @@ void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
     testerclient_lstate_t *ls = lineGetState(l, t);
     testerclient_tstate_t *ts = tunnelGetState(t);
 
+    if (ls->terminal_failure)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
+
     if (ts->packet_mode)
     {
         if (ts->packet_stateless)
@@ -125,13 +131,6 @@ void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
         uint8_t  actual      = 0;
         uint8_t  chunk_count = testerclientGetChunkCount(t);
 
-        if (! ls->request_complete)
-        {
-            lineReuseBuffer(l, buf);
-            testerclientFail(t, l, "received packet-mode response payload before request send completed");
-            return;
-        }
-
         if (ls->response_complete)
         {
             lineReuseBuffer(l, buf);
@@ -143,6 +142,15 @@ void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
         {
             lineReuseBuffer(l, buf);
             testerclientFail(t, l, "received more packet-mode responses than expected");
+            return;
+        }
+
+        // TesterServer replies to each packet. A Pause can delay the
+        // remaining requests while replies to the submitted prefix arrive.
+        if (ls->response_rx_index >= ls->request_tx_index)
+        {
+            lineReuseBuffer(l, buf);
+            testerclientFail(t, l, "received a packet response for an unsent request");
             return;
         }
 

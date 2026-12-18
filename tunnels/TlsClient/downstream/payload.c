@@ -35,8 +35,6 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
 
         sbufSetLength(data_buf, n);
         tunnelPrevDownStreamPayload(t, l, data_buf);
-        if (! lineIsAlive(l) || ls->tunnel != t || ls->resources_released)
-            return kTlsClientReadClosed;
     }
 }
 
@@ -63,27 +61,26 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
     if (UNLIKELY(! ls->handshake_completed))
     {
         const tlsclient_handshake_result_t result = tlsclientConsumeHandshake(t, l, ls, buf);
         if (result == kTlsClientHandshakeFailed)
             goto failed;
         if (result != kTlsClientHandshakeComplete || ts->handshake_takeover_enabled)
-            goto done;
+            return;
     }
     else if (UNLIKELY(! tlsclientFeedCiphertext(ls, buf)))
     {
         goto failed;
     }
 
-    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls)))
+    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls, false)))
         goto failed;
 
     switch (readDecryptedData(t, l, ls))
     {
     case kTlsClientReadClosed:
-        goto done;
+        return;
     case kTlsClientReadFailed:
         goto failed;
     case kTlsClientReadIdle:
@@ -92,19 +89,14 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     /* Input can retire shaping and cancel its timer. Drain ready plaintext
      * here too, so that retirement cannot strand the paused source. */
-    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls) || ! tlsclientDrainPendingPlaintext(t, l)))
+    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls, false) || ! tlsclientDrainPendingPlaintext(t, l, false)))
         goto failed;
 
-done:
-    lineUnref(l);
     return;
 
 failed:
-    if (lineIsAlive(l) && ls->tunnel == t && ! ls->resources_released)
-    {
-        LOGD("TlsClient: downstream TLS processing failed");
+    LOGD("TlsClient: downstream TLS processing failed");
+    if (! ls->resources_released)
         tlsclientLogSSLState(ls);
-        tlsclientCloseLineBidirectional(t, l);
-    }
-    lineUnref(l);
+    tlsclientCloseLineBidirectional(t, l);
 }

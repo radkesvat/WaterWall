@@ -6,11 +6,11 @@ void preconnectserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
 {
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->phase != kPreConnectServerPhaseOpening)
+    if (! ls->gate.opened)
     {
         LOGW("PreConnectServer: unexpected downstream payload before the next node was opened");
         lineReuseBuffer(l, buf);
-        preconnectserverCloseLineFromDownstream(t, l);
+        tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
         return;
     }
     tunnelPrevDownStreamPayload(t, l, buf);

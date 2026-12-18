@@ -3,5 +3,5 @@
 void kcpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
     if (! kcpclientSessionCreate(t, l))
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
 }

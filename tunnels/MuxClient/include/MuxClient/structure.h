@@ -23,7 +23,6 @@ typedef struct muxclient_lstate_s muxclient_lstate_t;
 
 typedef struct muxclient_parent_state_s
 {
-    tunnel_t             *t;
     mux_credit_parent_t  *credit;
     line_t              **selection_slot;
     local_idle_item_t    *ping_item;
@@ -35,6 +34,7 @@ typedef struct muxclient_parent_state_s
     uint64_t              memory_charge;
     unsigned              child_close_depth; // A sibling callback can return through this carrier during Close.
     unsigned              receive_depth;     // Nonzero defers enforcement and Resume's kept-byte reparse.
+    bool                  defer_children;    // A sibling was closing when a local parent close was requested.
     bool                  receive_enforcing; // Close callbacks may re-enter parser/admission.
     mux_frame_t           read_frame;        // Header remains cached while its body is consumed incrementally.
     mux_length_t          read_remaining;
@@ -121,21 +121,22 @@ typedef enum muxclient_child_drain_result_e
 {
     kMuxClientChildDrainBlocked = 0,
     kMuxClientChildDrainReadyToFinish,
-    kMuxClientChildDrainChildGone,
     kMuxClientChildDrainParentGone,
 } muxclient_child_drain_result_t;
 
 struct muxclient_lstate_s
 {
     line_t *l;           // the line this state is associated with
+    tunnel_t *t;
 
     struct muxclient_lstate_s *parent;             // the parent  f is_child is true
     struct muxclient_lstate_s *child_prev;         // previous child in the parent connection
     struct muxclient_lstate_s *child_next;         // next child in the parent connection
     mux_child_flow_t              child_flow;
+    tunnel_feedback_t             startup;
     mux_pressure_reactive_t      *pressure;
     mux_deferred_close_t          deferred_close;
-    buffer_queue_t                pending_child_data;         // ordered decoded byte chunks retained while paused
+    buffer_queue_t                pending_child_data; // decoded chunks parked for startup, pressure or a worker turn
     uint64_t  creation_epoch;             // monotonic creation time in milliseconds, used for timer mode
     mux_cid_t connection_id;              // unique connection id, used for multiplexing
     muxclient_child_close_state_t close_state; // child: monotonic ordered-close/drain state
@@ -146,6 +147,7 @@ struct muxclient_lstate_s
     bool                      flow_paused_sent : 1; // child: FlowPause was sent to the peer for this cid
     bool parent_finishing : 1;                      // parent: main FIN is being handled, suppress parent writes
     bool                      open_frame_submitted : 1; // child: Open has entered ordered parent output for this cid
+    bool                      opening_pause_pending : 1; // reconcile destination pressure after the first write
     bool                      selection_retired : 1;    // Never selected for another child, in any mode.
 };
 
@@ -190,6 +192,7 @@ void muxclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
 void muxclientLinestateDestroy(muxclient_lstate_t *ls);
+void                 muxclientReleaseChild(tunnel_t *t, line_t *child_l);
 mux_credit_parent_t *muxclientCreateCredit(tunnel_t *t, muxclient_lstate_t *parent);
 
 /* Entry guards live in the public flow callbacks. Both Payload adapters take
@@ -201,6 +204,7 @@ void muxclientReactiveDrain(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *p
 
 bool    muxclientCheckConnectionIsExhausted(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void    muxclientForgetParentSelection(muxclient_tstate_t *ts, wid_t wid, line_t *parent_l);
+/* Only from child Init, so a new carrier's Init waits for the child to join. */
 line_t *muxclientGetParentLineForNewChild(tunnel_t *t, line_t *child_l);
 void    muxclientScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 
@@ -219,13 +223,10 @@ void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, 
  * submits the owed Close, preceded by Open if necessary. Credit Mux leaves
  * staged data and terminal markers with the independent wire session.
  *
- * MuxClient does not own the child line, so it never calls lineDestroy() on it.
- *
- * @param notify_child_prev send Finish to the child's previous side. Must be false when this close is the reaction
- *                          to a Finish received from that same side.
- *
- * Both lines may be dead afterwards. A caller that continues must hold its own parent reference and
- * recheck parent life/state; the child state is gone.
+ * Use managed close only for local retirement. A received Finish already
+ * owns the borrowed slot and must never be reflected. The unlinked child
+ * may still be awaiting retirement. Do not access its state afterwards.
+ * Retain and revalidate the parent if continuing.
  */
 void muxclientCloseChildKeepParent(tunnel_t *t, muxclient_tstate_t *ts, line_t *parent_l, muxclient_lstate_t *parent_ls,
                                    muxclient_lstate_t *child_ls, bool notify_child_prev);
@@ -233,6 +234,7 @@ bool muxclientSendControlFrame(tunnel_t *t, line_t *parent_l, muxclient_lstate_t
                                mux_cid_t cid, uint8_t flag);
 bool muxclientReactiveSendPause(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *parent_ls, line_t *child_l,
                                 muxclient_lstate_t *child_ls);
+void muxclientReconcileOpeningPause(tunnel_t *t, muxclient_lstate_t *child);
 /* Releases queue charges and owned buffers without invoking callbacks. */
 void muxclientReleaseParentInputForChildClose(muxclient_lstate_t *parent_ls, muxclient_lstate_t *child_ls);
 bool muxclientPauseChildSource(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *child_ls, bool peer_flow,
@@ -241,6 +243,7 @@ bool muxclientResumeChildSource(tunnel_t *t, line_t *parent_l, muxclient_lstate_
                                 bool parent_write);
 bool muxclientQueueChildPayload(tunnel_t *t, line_t *parent_l, muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls,
                                 muxclient_lstate_t *child_ls, sbuf_t *buf);
+bool muxclientWaitForChildFeedback(tunnel_t *t, muxclient_lstate_t *child);
 bool muxclientDeferOpenChildInput(tunnel_t *t, muxclient_lstate_t *child);
 void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
 void muxclientReactiveResumeInput(tunnel_t *t, muxclient_lstate_t *child);
@@ -270,9 +273,9 @@ bool muxclientSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxcl
                                uint8_t flag);
 void muxclientDrainParentOutput(tunnel_t *t, line_t *parent_l);
 
-void muxclientSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxclient_lstate_t *child);
+bool muxclientSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxclient_lstate_t *child);
 
 bool muxclientEnforceParentReceiveLimit(tunnel_t *t, line_t *parent_l);
 
 /* Complete deferred producer permission after Init/Est; caller holds the child. */
-void muxclientChildSourceStarted(tunnel_t *t, line_t *child_l);
+void muxclientChildSourceStarted(void *userdata);

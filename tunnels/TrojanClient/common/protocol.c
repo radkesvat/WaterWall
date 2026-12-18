@@ -41,6 +41,7 @@ bool trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_
     const size_t   header_len     = request_len + udp_header_len;
     const size_t   body_len       = body == NULL ? 0 : sbufGetLength(body);
     const uint64_t total          = (uint64_t) header_len + body_len;
+    assert(header_len <= t->node->required_padding_left);
     assert(header_len <= kTrojanClientInitialPadding && (! udp || body_len <= kTrojanMaxUdpBody));
 
     buffer_pool_t *pool    = lineGetBufferPool(l);
@@ -68,17 +69,8 @@ bool trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_
         }
     }
 
-    if (udp)
-    {
-        firstPayloadWindowCancel(&ls->first_payload);
-        ls->request_sent = true;
-    }
-    else
-    {
-        /* Retire TCP setup before handoff so nested callbacks take the transparent path. */
-        trojanclientLinestateDestroy(ls);
-        tunnelBypassLine(t, l);
-    }
+    firstPayloadWindowCancel(&ls->first_payload);
+    ls->request_sent = true;
     tunnelNextUpStreamPayload(t, l, buf);
     return true;
 }

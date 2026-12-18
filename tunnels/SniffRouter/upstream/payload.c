@@ -2,22 +2,13 @@
 
 #include "loggers/network_logger.h"
 
-static void closePendingRoute(tunnel_t *t, line_t *l)
-{
-    // Finish the branch only if Init has started. The previous side owns the line.
-    lineRef(l);
-    sniffrouterTunnelUpStreamFinish(t, l);
-    if (lineIsAlive(l))
-        tunnelPrevDownStreamFinish(t, l);
-    lineUnref(l);
-}
-
 static void onSniffTimeout(wtimer_t *timer)
 {
     sniffrouter_lstate_t *ls = weventGetUserdata(timer);
     assert(ls->sniff_timer == timer && ls->route_kind == kSniffRouteUndecided);
     ls->sniff_timer = NULL;
-    closePendingRoute(ls->waiting.router, ls->waiting.line);
+    if (lineCanStartWork(ls->waiting.line, ls->waiting.router))
+        tunnelCloseFrom(ls->waiting.router, ls->waiting.line, sniffrouterCleanup);
 }
 
 static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, uint32_t timeout_ms)
@@ -30,7 +21,7 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
     if (ls->sniff_timer == NULL)
     {
         LOGE("SniffRouter: could not arm classification deadline, closing line");
-        closePendingRoute(t, l);
+        tunnelCloseFrom(t, l, sniffrouterCleanup);
         return;
     }
     ls->waiting.router = t;
@@ -48,63 +39,30 @@ static void forwardSelectedPayload(tunnel_t *t, line_t *l, const sniffrouter_lst
 
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
 {
-    sbuf_t        *first = routerinputDetachFirst(&ls->input);
-    buffer_pool_t *pool  = first == NULL ? NULL : lineGetBufferPool(l);
-    lineRef(l);
     wtimerDeleteAndClear(&ls->sniff_timer);
     ls->selected_target = target;
     ls->route_kind      = target != NULL ? kSniffRouteTarget : kSniffRouteDefault;
-    ls->replaying       = true;
-
-    if (target != NULL)
-        tunnelUpStreamInit(target, l);
-    else
-        tunnelNextUpStreamInit(t, l);
-
-    if (lineIsAlive(l) && ls->replaying && ls->pending_pause)
-        sniffrouterTunnelUpStreamPause(t, l);
-
-    // Keep nested input behind the classified stream batch or original datagrams.
-    // Finish can retire this slot while the owner's line is still alive.
-    while (lineIsAlive(l) && ls->replaying)
-    {
-        sbuf_t *out = first != NULL ? first : routerinputTake(&ls->input);
-        first       = NULL;
-        if (out == NULL)
-        {
-            ls->replaying = false;
-            if (ls->route_kind == kSniffRouteDefault)
-            {
-                sniffrouterLinestateDestroy(l, ls);
-                tunnelBypassLine(t, l);
-            }
-            break;
-        }
-        forwardSelectedPayload(t, l, ls, out);
-    }
-
-    if (first != NULL)
-        bufferpoolReuseBuffer(pool, first);
-    lineUnref(l);
+    routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next, ls->datagram_input);
+    // A configured target remains a routing decision even when it names next.
+    if (target == NULL)
+        tunnelMakeTransparent(t, l, sniffrouterCleanup);
 }
 
 void sniffrouterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
-    if (ls->route_kind != kSniffRouteUndecided && ! ls->replaying)
+    if (ls->route_kind != kSniffRouteUndecided)
     {
         forwardSelectedPayload(t, l, ls, buf);
         return;
     }
 
-    const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->datagram_input, ls->replaying, "SniffRouter");
+    const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->datagram_input, "SniffRouter");
     if (view == NULL)
     {
-        closePendingRoute(t, l);
+        tunnelCloseFrom(t, l, sniffrouterCleanup);
         return;
     }
-    if (ls->replaying)
-        return;
 
     const sniffrouter_tstate_t *ts    = tunnelGetState(t);
     const sniffrouter_match_t   match = sniffrouterClassify(ts, sbufGetRawPtr(view), sbufGetLength(view));

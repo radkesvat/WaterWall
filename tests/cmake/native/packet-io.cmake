@@ -94,3 +94,13 @@ if(TARGET SynReply)
     "unit;tunnels;synreply;packet;checksum;lifecycle"
   )
 endif()
+
+if(TARGET PacketSplitStream AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  waterwall_add_native_executable(packetsplitstream_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetsplitstream_test.c)
+  target_link_libraries(packetsplitstream_test PRIVATE PacketSplitStream ww)
+  target_link_options(packetsplitstream_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+    "-Wl,--wrap=nodemanagerGetConfigNodeByName")
+  add_waterwall_unit_test(waterwall.packetsplitstream_unit packetsplitstream_test
+    "unit;tunnels;packet;topology;lifecycle")
+endif()

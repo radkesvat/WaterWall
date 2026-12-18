@@ -161,6 +161,8 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
     }
 
     ls->resources_released = true;
+    if (wloopDeferPending(&ls->output_wake))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake);
 
     tlsclientCancelShapedOutputTimer(ls);
     if (ls->verbose &&

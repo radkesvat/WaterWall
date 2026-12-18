@@ -16,7 +16,7 @@ void vlessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         line_t *client_l = ls->client_line;
 
-        if (UNLIKELY(client_l == NULL || ! lineIsAlive(client_l)))
+        if (UNLIKELY(client_l == NULL || ! lineCanStartWork(client_l, t)))
         {
             lineReuseBuffer(l, buf);
             vlessserverCloseLineBidirectional(t, l);
@@ -29,10 +29,9 @@ void vlessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
+        assert(t->node->required_padding_left >= kVlessUdpHeaderLen);
         buf = vlessPrependUdpHeader(lineGetBufferPool(l), buf);
-        lineRef(l);
-        discard vlessserverForwardResponse(t, client_l, buf);
-        lineUnref(l);
+        vlessserverForwardResponse(t, client_l, buf);
         return;
     }
 
@@ -47,6 +46,5 @@ void vlessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
     }
-    if (vlessserverForwardResponse(t, l, buf))
-        vlessserverTryBypassTcp(t, l);
+    vlessserverForwardResponse(t, l, buf);
 }

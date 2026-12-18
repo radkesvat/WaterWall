@@ -2,23 +2,10 @@
 
 #include "wwapi.h"
 
-typedef enum connectionfisherserver_phase_e
-{
-    kConnectionFisherServerPhaseClosing = 0,
-    kConnectionFisherServerPhaseWaitPing,
-    kConnectionFisherServerPhaseWaitPayload,
-    kConnectionFisherServerPhaseEstablished
-} connectionfisherserver_phase_e;
-
 typedef struct connectionfisherserver_lstate_s
 {
-    connectionfisherserver_phase_e phase;
-    bool                           pending_next_pause;
-    bool                           dispatching;
-    /* Holds older coalesced body across reply/Init and serializes nested input. */
-    buffer_queue_t  pending_up;
-    size_t          init_payload_bytes;
-    size_t          init_payload_charge;
+    bool            probe_received;
+    bool            pending_next_pause;
     buffer_stream_t in_stream;
 } connectionfisherserver_lstate_t;
 
@@ -40,17 +27,10 @@ void connectionfisherserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t 
 void connectionfisherserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
 void connectionfisherserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
 
-void connectionfisherserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void connectionfisherserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void connectionfisherserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l);
-void connectionfisherserverLinestateDestroy(connectionfisherserver_lstate_t *ls);
-void connectionfisherserverRetireReadStream(connectionfisherserver_lstate_t *ls);
+void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l);
 
-void connectionfisherserverCloseLineFromUpstream(tunnel_t *t, line_t *l);
-void connectionfisherserverCloseLineFromDownstream(tunnel_t *t, line_t *l);
-void connectionfisherserverCloseLineFromProtocolError(tunnel_t *t, line_t *l);
-void connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+/* Consumes buf. Returns only a valid probe's coalesced body, if present. */
+sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf);

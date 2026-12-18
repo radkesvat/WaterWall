@@ -14,6 +14,7 @@
 #include "node_builder/input_hints.h"
 #include "signal_manager.h"
 #include "utils/json_helpers.h"
+#include "wloop_internal.h"
 
 enum
 {
@@ -386,13 +387,24 @@ static void validateConfiguredL4Links(node_manager_config_t *cfg, tunnel_t **t_a
     }
 }
 
+/* Startup and owner teardown can invoke a hook without a loop callback
+ * on the stack. The hook can retire its own resources or even the tunnel. */
+static wloop_t *beginLifecycleCallback(void)
+{
+    worker_t *worker = tryGetCurrentWorker();
+    wloopEnterOperation();
+    return worker != NULL ? worker->loop : NULL;
+}
+
 typedef void (*TunnelLifecycleFn)(tunnel_t *t);
 
 static void runTunnelOnPrepare(tunnel_t *t)
 {
     ww_startup_context_t callback_scope = {0};
     wwStartupContextBegin(&callback_scope);
+    wloop_t *loop = beginLifecycleCallback();
     t->onPrepare(t);
+    wloopLeaveOperation(loop);
     discard wwStartupContextEnd(&callback_scope);
 }
 
@@ -452,7 +464,9 @@ static void startTunnels(node_manager_config_t *cfg)
             assert(tunnel != NULL);
             ww_startup_context_t callback_scope = {0};
             wwStartupContextBegin(&callback_scope);
+            wloop_t *loop = beginLifecycleCallback();
             tunnel->onStart(tunnel);
+            wloopLeaveOperation(loop);
             discard wwStartupContextEnd(&callback_scope);
             if (UNLIKELY(startupFailurePending()))
             {
@@ -1258,7 +1272,9 @@ void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context)
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
+                wloop_t  *loop   = beginLifecycleCallback();
                 tunnel->onQuiesceRequest(tunnel, context);
+                wloopLeaveOperation(loop);
             }
         }
     }
@@ -1285,7 +1301,9 @@ void nodemanagerQuiesceWait(const ww_lifecycle_context_t *context)
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
+                wloop_t  *loop   = beginLifecycleCallback();
                 tunnel->onQuiesceWait(tunnel, context);
+                wloopLeaveOperation(loop);
             }
         }
     }
@@ -1314,7 +1332,9 @@ void nodemanagerStop(const ww_lifecycle_context_t *context)
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
+                wloop_t  *loop   = beginLifecycleCallback();
                 tunnel->onStop(tunnel, context);
+                wloopLeaveOperation(loop);
             }
         }
     }
@@ -1342,7 +1362,9 @@ void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
+                wloop_t  *loop   = beginLifecycleCallback();
                 tunnel->onWorkerQuiesce(tunnel, wid, context);
+                wloopLeaveOperation(loop);
             }
         }
     }
@@ -1382,7 +1404,9 @@ void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *con
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
                 assert(tunnel != NULL);
+                wloop_t *loop = beginLifecycleCallback();
                 tunnel->onWorkerStop(tunnel, wid, context);
+                wloopLeaveOperation(loop);
             }
         }
     }
@@ -1423,7 +1447,9 @@ void nodemanagerDestroyNode(node_t *node)
                                                     ? &nodemanager_gstate->stop_context
                                                     : wwLifecycleStartupRollback();
         nodeApiUnregister(t);
+        wloop_t *loop = beginLifecycleCallback();
         t->onDestroy(t, context);
+        wloopLeaveOperation(loop);
         node->instance = NULL;
     }
     memoryFree(node->name);

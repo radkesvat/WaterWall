@@ -1,21 +1,8 @@
 #include "structure.h"
 
-void httpserverCopyObservedIpDomain(address_context_t *dest, const address_context_t *source)
-{
-    /* The generic endpoint copy selects either the IP or the domain. This
-     * companion continues the same route, including a name observed on an IP. */
-    if (source->type_ip && source->domain != NULL)
-    {
-        const bool copied = addresscontextSetObservedDomain(dest, (const uint8_t *) source->domain, source->domain_len);
-        assert(copied);
-        discard copied;
-        dest->domain_resolved = source->domain_resolved;
-    }
-}
-
 /* The wire and service share a worker, never an allocation lifetime. All links
  * and the owned inventory are published before next Init can call back. */
-bool httpserverServiceStart(tunnel_t *t, line_t *wire)
+void httpserverServiceStart(tunnel_t *t, line_t *wire)
 {
     httpserver_tstate_t *ts      = tunnelGetState(t);
     httpserver_lstate_t *wire_ls = lineGetState(wire, t);
@@ -26,9 +13,10 @@ bool httpserverServiceStart(tunnel_t *t, line_t *wire)
     if (worker->stopping)
     {
         httpserverWireClose(t, wire, true);
-        return false;
+        return;
     }
 
+    list_add(&wire_ls->transport_entry, &worker->transports);
     line_t              *service    = lineCreateForTunnel(t, wid);
     httpserver_lstate_t *service_ls = lineGetState(service, t);
     *service_ls =
@@ -36,10 +24,10 @@ bool httpserverServiceStart(tunnel_t *t, line_t *wire)
     wire_ls->service_line = service;
     list_add(&service_ls->split_entry, &worker->main_lines);
 
-    lineCopyContext(service, wire);
-    httpserverCopyObservedIpDomain(lineGetSourceAddressContext(service), lineGetSourceAddressContext(wire));
-    httpserverCopyObservedIpDomain(lineGetDestinationAddressContext(service), lineGetDestinationAddressContext(wire));
-    memoryCopy(service->active_tunnels_mask, wire->active_tunnels_mask, sizeof(service->active_tunnels_mask));
+    lineCopyIngressContext(service, wire);
+    /* Preserve an observed name even when this destination is already numeric.
+     * Each new service has its own creator and starts with fresh slot masks. */
+    *lineGetDestinationAddressContext(service) = addresscontextSnapshot(lineGetDestinationAddressContext(wire));
     /* The service continues the original route. Protocol/lifetime storage and
      * the wire's transport-close policy remain independent. */
     const line_mark_t *mark = lineGetMark(wire);
@@ -49,11 +37,7 @@ bool httpserverServiceStart(tunnel_t *t, line_t *wire)
     service->prefer_ordinary_read_u = wire->prefer_ordinary_read_u;
     service->prefer_ordinary_read_d = wire->prefer_ordinary_read_d;
 
-    lineRef(wire);
-    discard    lineCallWithRef(service, tunnelNextUpStreamInit, t);
-    const bool active = lineIsAlive(wire) && wire_ls->line == wire;
-    lineUnref(wire);
-    return active;
+    tunnelNextUpStreamInit(t, service);
 }
 
 static line_t *detachService(tunnel_t *t, line_t *service, httpserver_lstate_t *service_ls)
@@ -65,6 +49,7 @@ static line_t *detachService(tunnel_t *t, line_t *service, httpserver_lstate_t *
     {
         httpserver_lstate_t *wire_ls = lineGetState(wire, t);
         assert(wire_ls->line_role == kHttpServerLineWire && wire_ls->service_line == service);
+        tunnelCancelFeedback(&wire_ls->h2_resume);
         wire_ls->service_line  = NULL;
         wire_ls->next_finished = true;
     }
@@ -81,27 +66,21 @@ void httpserverServiceFinish(tunnel_t *t, line_t *service)
         httpserver_lstate_t *wire_ls = lineGetState(wire, t);
         if (wire_ls->runtime_proto == kHttpServerRuntimeHttp2 || httpserverWireWaitingForRequest(wire_ls))
             httpserverStartCloseDrain(wire_ls);
-        /* A wire callback can enter the service sender's still-active close.
-         * Only the distinct wire's final output waits; service dies below. */
+        /* Transfer final output to the wire owner before retiring the service.
+         * Its queued DATA and any unread request remain on that wire. */
         httpserverQueueClose(t, wire, kHttpServerSplitCloseResponse);
     }
     httpserverLinestateDestroy(ls);
-    lineDestroy(service);
 }
 
-void httpserverServiceClose(tunnel_t *t, line_t *service, bool notify_next)
+void httpserverServiceClose(tunnel_t *t, line_t *service)
 {
     httpserver_lstate_t *ls = lineGetState(service, t);
     assert(ls->line_role == kHttpServerLineService);
     line_t *wire = detachService(t, service, ls);
     if (wire != NULL)
         httpserverQueueClose(t, wire, kHttpServerSplitCloseFinish);
-    lineRef(service);
-    httpserverLinestateDestroy(ls);
-    if (notify_next)
-        tunnelNextUpStreamFinish(t, service);
-    lineDestroy(service);
-    lineUnref(service);
+    tunnelCloseFrom(t, service, httpserverCleanupLine);
 }
 
 void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls)
@@ -121,11 +100,11 @@ void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls)
 void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev)
 {
     httpserver_lstate_t *ls = lineGetState(wire, t);
-    notify_prev             = notify_prev && ! ls->prev_finished;
     httpserverWireDetachService(t, ls);
-    lineRef(wire);
-    httpserverLinestateDestroy(ls);
+    ls->prev_finished = true;
+    ls->next_finished = true;
     if (notify_prev)
-        tunnelPrevDownStreamFinish(t, wire);
-    lineUnref(wire);
+        tunnelCloseFrom(t, wire, httpserverCleanupLine);
+    else
+        httpserverLinestateDestroy(ls);
 }

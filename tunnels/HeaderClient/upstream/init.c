@@ -13,11 +13,11 @@ void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (incoming == 0)
     {
         tunnelLogTransportRefusal(t, dest, allowed);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, headerclientLinestateDestroy);
         return;
     }
 
-    // The receiver of Init can rewrite the mark or protocol and deliver the first payload synchronously.
+    // Snapshot before next Init can rewrite the mark or protocol and submit the first payload.
     switch (ts->data_mode)
     {
     case kHeaderClientDataModeSourceProtocol: {
@@ -27,7 +27,7 @@ void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         {
             tunnelLogTransportRequirement(
                 t, source, "an exact TCP or UDP source for settings.data=src_context->protocol");
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, headerclientLinestateDestroy);
             return;
         }
         headerclient_lstate_t *ls = lineGetState(l, t);
@@ -46,7 +46,7 @@ void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         if (mark == NULL)
         {
             LOGW("HeaderClient: line has no mark. Set settings.mark or mark the line before HeaderClient");
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, headerclientLinestateDestroy);
             return;
         }
         headerclient_lstate_t *ls = lineGetState(l, t);

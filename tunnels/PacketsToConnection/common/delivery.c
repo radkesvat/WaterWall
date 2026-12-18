@@ -19,7 +19,7 @@ bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
     }
 
     ls->next_init_sent = true;
-    return lineCallWithRef(l, tunnelNextUpStreamInit, t);
+    return lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->owned_registered;
 }
 
 void ptcOpenLineTask(tunnel_t *t, line_t *l)
@@ -38,11 +38,77 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
         return;
     }
 
-    ls = lineGetState(l, t);
     if (ls->kind == kPtcLineKindUdp && ! ptcArmUdpIdleOnOwnerThread(ls))
     {
         ptcCloseLineFromNetwork(t, l);
     }
+    ptcNextGateLeave(t);
+}
+
+static void ptcSettleFeedback(void *userdata)
+{
+    ptc_lstate_t  *ls                 = userdata;
+    const uint32_t received           = ls->feedback_credit.pending;
+    const bool     resume             = ls->feedback_credit.resume_writer;
+    ls->feedback_credit.pending       = 0;
+    ls->feedback_credit.resume_writer = false;
+    // A Resume can be followed by another Pause in the same wake.
+    // Combine its held subset with newly delivered bytes only after both settle.
+    const bool update_window = ! ls->read_paused && ls->read_paused_len != 0;
+    if (received != 0 || update_window)
+    {
+        ww_lwip_engine_t *previous;
+        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+        assert(entered);
+        discard entered;
+        if (ptcPausedReadAccumulateLocked(ls, received) && ! ls->read_paused &&
+            ptcReturnReceiveCreditLocked(ls, ls->read_paused_len))
+        {
+            ls->read_paused_len = 0;
+            if (update_window && ls->tcp_pcb != NULL)
+                tcp_output(ls->tcp_pcb);
+        }
+        wwLwipEngineLeave(ls->engine, previous);
+    }
+    if (resume && ! ls->write_paused && ls->tcp_pcb != NULL)
+    {
+        tunnel_t *t = ls->tunnel;
+        if (! ptcNextGateEnter(t))
+        {
+            ptcCloseLineForStop(t, ls->line);
+            return;
+        }
+        ls->write_pause_sent = false;
+        tunnelNextUpStreamResume(t, ls->line);
+        ptcNextGateLeave(t);
+    }
+}
+
+void ptcAwaitFeedback(ptc_lstate_t *ls)
+{
+    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, ls->read_paused_len, ptcSettleFeedback, ls);
+}
+
+static void ptcSubmitHeldDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    buffer_pool_t *pool = lineGetBufferPool(l);
+    // Validate the source epoch against this packet's restored route.
+    if (ptcEnsureNextInit(t, l, lineGetState(l, t)))
+        tunnelNextUpStreamPayload(t, l, buf);
+    else
+        bufferpoolReuseBuffer(pool, buf);
+}
+
+static void ptcDeliverHeldDatagram(void *userdata)
+{
+    ptc_lstate_t *ls = userdata;
+    tunnel_t     *t  = ls->tunnel;
+    if (! ptcNextGateEnter(t))
+    {
+        ptcCloseLineForStop(t, ls->line);
+        return;
+    }
+    udpIngressDeliver(&ls->udp_ingress, ls->line, t, ptcSubmitHeldDatagram, ptcDeliverHeldDatagram, ls);
     ptcNextGateLeave(t);
 }
 
@@ -57,8 +123,7 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    ptc_lstate_t *ls       = lineGetState(l, t);
-    uint32_t      tcp_read = sbufGetLength(buf);
+    ptc_lstate_t *ls = lineGetState(l, t);
 
     if (! ptcEnsureNextInit(t, l, ls))
     {
@@ -66,8 +131,6 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         ptcNextGateLeave(t);
         return;
     }
-
-    ls = lineGetState(l, t);
 
     if (ls->kind == kPtcLineKindUdp)
     {
@@ -79,42 +142,15 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
         if (ls->read_paused)
-        {
             lineReuseBuffer(l, buf);
-            ptcNextGateLeave(t);
-            return;
-        }
+        else if (! udpIngressDefer(&ls->udp_ingress, l, buf, ptcDeliverHeldDatagram, ls))
+            tunnelNextUpStreamPayload(t, l, buf);
     }
-
-    if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
+    else
     {
-        ptcNextGateLeave(t);
-        return;
-    }
-
-    ls = lineGetState(l, t);
-
-    if (ls->kind == kPtcLineKindTcp)
-    {
-        if (ls->read_paused)
-        {
-            ww_lwip_engine_t *previous;
-            const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-            assert(entered);
-            discard    entered;
-            const bool accumulated = ptcPausedReadAccumulateLocked(ls, tcp_read);
-            wwLwipEngineLeave(ls->engine, previous);
-            ptcNextGateLeave(t);
-            discard accumulated;
-            return;
-        }
-
-        ww_lwip_engine_t *previous;
-        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-        assert(entered);
-        discard entered;
-        discard ptcReturnReceiveCreditLocked(ls, tcp_read);
-        wwLwipEngineLeave(ls->engine, previous);
+        wwLwipBridgeRecordCredit(&ls->feedback_credit, sbufGetLength(buf));
+        tunnelNextUpStreamPayload(t, l, buf);
+        ptcAwaitFeedback(ls);
     }
     ptcNextGateLeave(t);
 }
@@ -132,13 +168,10 @@ void ptcCloseLineTask(tunnel_t *t, line_t *l)
 
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l)
 {
-    if (! ptcNextGateEnter(t))
+    ptc_lstate_t *ls = lineGetState(l, t);
+    if (! ls->write_paused && ls->write_pause_sent)
     {
-        ptcCloseLineForStop(t, l);
-        return;
+        ls->feedback_credit.resume_writer = true;
+        ptcAwaitFeedback(ls);
     }
-    const ptc_lstate_t *ls = lineGetState(l, t);
-    if (! ls->write_paused)
-        discard lineCallWithRef(l, tunnelNextUpStreamResume, t);
-    ptcNextGateLeave(t);
 }

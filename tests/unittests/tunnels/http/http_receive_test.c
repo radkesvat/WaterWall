@@ -65,12 +65,16 @@ static void caseFifoAndEmpty(buffer_pool_t *pool)
 
     const uint32_t outer  = 3 * kHttpReceiveSliceBytes + 3;
     const uint32_t nested = kHttpReceiveSliceBytes + 5;
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(outer, outer, 0)) == kHttpReceiveDrain,
-            "first delivery did not start the drain");
+    sbuf_t        *source = makeBuffer(outer, outer, 0);
+    sbufSetRecalculateChecksum(source, true);
+    require(httpReceiveAdmit(&receive, pool, source) == kHttpReceiveDrain, "first delivery did not start the drain");
     checkUsage(&receive, 0, 0);
     sbuf_t *slice = httpReceiveNext(&receive, pool);
     checkBody(slice, 0);
     require(sbufGetLength(slice) == kHttpReceiveSliceBytes, "outer delivery was not sliced at 16 KiB");
+    require(sbufGetRecalculateChecksum(slice) && sbufGetHeadroom(slice) >= bufferpoolGetLargeBufferPadding(pool) &&
+                sbufGetQueueCharge(slice) < 2 * kHttpReceiveSliceBytes,
+            "receive slice lost metadata, padding or bounded storage");
     size_t received = sbufGetLength(slice);
     bufferpoolReuseBuffer(pool, slice);
     require(receive.active != NULL && sbufGetLength(receive.active) == outer - received,
@@ -270,6 +274,10 @@ static void caseFrameBuffer(int profile)
     require(sbufGetHeadroom(frame) >= 96 && sbufGetWritableCapacity(frame) == PROPER_MEDIUM_BUFFER_SIZE(profile),
             "HTTP frame skipped the medium tier or lost chain padding");
     bufferpoolReuseBuffer(pool, frame);
+    sbuf_t *data = httpDataBuffer(pool, 16384);
+    require(sbufGetHeadroom(data) >= 96 && sbufGetWritableCapacity(data) == 16384,
+            "cross-line DATA lost required padding or amplified retained charge");
+    bufferpoolReuseBuffer(pool, data);
     bufferpoolDestroy(pool);
     masterpoolMakeEmpty(large);
     masterpoolMakeEmpty(medium);

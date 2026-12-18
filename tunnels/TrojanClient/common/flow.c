@@ -1,24 +1,46 @@
 #include "internal.h"
 
-void trojanclientSendDueRequest(tunnel_t *t, line_t *l)
+/* The caller supplies a flow frame or a physical timer-root reference. */
+static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
     if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
         return;
-    /* Encoding consumes no caller input and performs its sole callback last. */
+
+    const bool direct = ls->kind == kTrojanClientLineKindDirect;
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
         trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+    else if (direct && (! independent || lineCanStartWork(l, t)))
+        tunnelMakeTransparent(t, l, trojanclientCleanup);
+}
+
+static void sendIdleHeader(void *owner)
+{
+    trojanclient_lstate_t *ls   = owner;
+    line_t                *line = ls->line;
+    tunnel_t              *t    = ls->tunnel;
+    if (! lineCanStartWork(line, t) || ls->request_sent || ls->carrier_paused)
+        return;
+    if (ls->kind == kTrojanClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    {
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        return;
+    }
+    lineRef(line);
+    sendDueRequest(t, line, true);
+    lineUnref(line);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     trojanclient_lstate_t *ls = owner;
     if (event == kFirstPayloadWindowDue)
-        trojanclientSendDueRequest(ls->tunnel, ls->line);
+        sendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
-        trojanclientCloseLine(ls->tunnel, ls->line, kTrojanClientCloseInternal);
+        if (lineCanStartWork(ls->line, ls->tunnel))
+            trojanclientCloseLine(ls->tunnel, ls->line, kTrojanClientCloseInternal);
     }
 }
 
@@ -26,40 +48,33 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
 {
     const trojanclient_tstate_t *ts = tunnelGetState(t);
     trojanclient_lstate_t       *ls = lineGetState(l, t);
-    /* Snapshot the application's target on the sending line before the next
-     * transport can replace its destination during Init. */
+    /* The next transport may replace its destination during Init. */
     proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->resolve_domains);
 
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
+    /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
+     * its Init until the application frame returns. In either case the
+     * first request cannot arrive before the deadline is armed. */
     tunnelNextUpStreamInit(t, l);
-    /* Closing either UDP side destroys the owned carrier. Direct TCP can
-     * close or bypass the local state while the borrowed line survives. */
-    if (lineIsAlive(l) && ls->phase != kTrojanClientPhaseClosed && ! ls->request_sent)
+    assert(! ls->request_sent);
+    wloop_t *loop = getWorkerLoop(lineGetWID(l));
+    firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
+    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
     {
-        wloop_t *loop = getWorkerLoop(lineGetWID(l));
-        firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-        switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
-        {
-        case kFirstPayloadWindowArmDue:
-            trojanclientSendDueRequest(t, l);
-            break;
-        case kFirstPayloadWindowArmFailed:
-            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-            break;
-        case kFirstPayloadWindowArmed:
-            break;
-        }
+    case kFirstPayloadWindowArmDue:
+        sendDueRequest(t, l, false);
+        break;
+    case kFirstPayloadWindowArmFailed:
+        trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+        break;
+    case kFirstPayloadWindowArmed:
+        break;
     }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
 }
 
 void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
 {
-    assert(ls->phase != kTrojanClientPhaseClosed);
+    if (ls->phase == kTrojanClientPhaseClosed)
+        return;
     assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
@@ -76,7 +91,8 @@ void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t
 void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kTrojanClientPhaseClosed);
+    if (ls->phase == kTrojanClientPhaseClosed)
+        return;
     assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
@@ -95,11 +111,6 @@ void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         tunnelPrevDownStreamPause(t, application);
         return;
     }
-    lineRef(l);
-    lineRef(application);
     tunnelPrevDownStreamResume(t, application);
-    if (lineIsAlive(l))
-        trojanclientSendDueRequest(t, l);
-    lineUnref(application);
-    lineUnref(l);
+    sendDueRequest(t, l, false);
 }

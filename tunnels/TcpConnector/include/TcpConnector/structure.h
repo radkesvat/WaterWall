@@ -1,7 +1,7 @@
 #pragma once
 
 #include "DomainResolver/interface.h"
-#include "TcpAdapterCommon/adapter_write_queue.h"
+#include "TcpAdapterCommon/adapter_io.h"
 #include "wwapi.h"
 
 typedef struct tcpconnector_socket_options_s
@@ -84,6 +84,7 @@ typedef struct tcpconnector_lstate_s
     wio_t                        *io;          // IO handle for the connection (socket)
     local_idle_item_t            *idle_handle; // reference to the idle item for this connection
     adapter_write_queue_t         write_queue;
+    tunnel_feedback_t             resume_feedback;
     bool           read_paused : 1;
 
 } tcpconnector_lstate_t;
@@ -158,7 +159,6 @@ local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts
 local_idle_table_t *tcpconnectorGetLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 
 bool tcpconnectorApplyFreeBindRandomDestIp(address_context_t *dest_ctx, uint64_t outbound_ip_range);
-void tcpconnectorFlushWriteQueue(tcpconnector_lstate_t *lstate);
 void tcpconnectorOnOutBoundConnected(wio_t *upstream_io);
 void tcpconnectorOnWriteComplete(wio_t *io);
 void tcpconnectorOnClose(wio_t *io);

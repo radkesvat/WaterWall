@@ -8,7 +8,7 @@ void udpovertcpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
 

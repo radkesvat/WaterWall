@@ -1,10 +1,5 @@
 #include "internal.h"
 
-typedef struct vmessclient_close_context_s
-{
-    bool next_finished, prev_finished;
-} vmessclient_close_context_t;
-
 static void setLineProtocol(line_t *l, uint8_t protocol)
 {
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), protocol);
@@ -33,7 +28,7 @@ void vmessclientStartUdpCarrier(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls
     addresscontextCopy(&carrier_ls->target_addr, &ls->target_addr);
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
-    vmessclientStartNext(t, carrier, l);
+    vmessclientStartNext(t, carrier);
 }
 
 static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
@@ -63,72 +58,64 @@ static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
     return frame;
 }
 
+/* A queued peer Init still needs its prepared state. Break both links before
+ * requesting peer cleanup, leaving its slot intact until its own dispatch.
+ * An earlier received Finish can take over that cleanup. */
+void vmessclientCleanup(tunnel_t *t, line_t *l)
+{
+    vmessclient_lstate_t *ls = lineGetState(l, t);
+    line_t *peer             = ls->kind == kVmessClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
+    if (peer != NULL)
+    {
+        vmessclient_lstate_t *other = lineGetState(peer, t);
+        other->application_line = other->carrier_line = NULL;
+        other->phase                                  = kVmessClientPhaseClosed;
+        ls->application_line = ls->carrier_line = NULL;
+        tunnelCloseFrom(t, peer, vmessclientCleanup);
+    }
+    vmessclientLinestateDestroy(ls);
+}
+
 void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t origin)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
+    const bool            direct = ls->kind == kVmessClientLineKindDirect;
     assert(ls->kind != kVmessClientLineKindUdpCarrier || origin != kVmessClientCloseFromPrev);
     assert(ls->kind != kVmessClientLineKindUdpApplication || origin != kVmessClientCloseFromNext);
-    if (ls->phase == kVmessClientPhaseClosed)
+
+    if (ls->phase != kVmessClientPhaseClosed)
     {
-        /* Settle this exact line during final-output reentry. The outer frame
-         * already released protocol ownership; its stack context prevents a
-         * duplicate notification after the synchronous owner-facing close. */
-        if (ls->close_context != NULL)
+        line_t               *wire    = ls->kind == kVmessClientLineKindUdpApplication ? ls->carrier_line : l;
+        vmessclient_lstate_t *carrier = lineGetState(wire, t);
+        vmessclientSetReason(carrier, kVmessClientReasonNormalClose);
+        /* Publish the last write before handing off either slot. No new
+         * application data may follow it, even on a nested same-line send. */
+        carrier->phase = kVmessClientPhaseClosed;
+        if (carrier->application_line != NULL)
         {
-            vmessclient_close_context_t *context = ls->close_context;
-            context->next_finished |= origin == kVmessClientCloseFromNext;
-            context->prev_finished |= origin == kVmessClientCloseFromPrev;
-            bool owned = ls->kind == kVmessClientLineKindUdpCarrier;
-            bool finish_application = ! owned && ! context->prev_finished;
-            context->prev_finished |= finish_application;
-            lineZeroState(ls, sizeof(*ls));
-            if (owned)
-                lineDestroy(l);
-            else if (finish_application)
-                tunnelPrevDownStreamFinish(t, l);
+            vmessclient_lstate_t *application = lineGetState(carrier->application_line, t);
+            application->phase                = kVmessClientPhaseClosed;
         }
+        if (origin != kVmessClientCloseFromNext)
+        {
+            sbuf_t *final = termination(wire, carrier);
+            if (final != NULL)
+                tunnelNextUpStreamPayload(t, wire, final);
+        }
+    }
+
+    if (origin == kVmessClientCloseInternal)
+    {
+        /* The timer or parser wake hands off its final record before
+         * reverse Finish can enter the carrier. */
+        tunnelCloseFrom(t, l, vmessclientCleanup);
         return;
     }
-    bool    direct           = ls->kind == kVmessClientLineKindDirect;
-    bool    from_application = ls->kind == kVmessClientLineKindUdpApplication;
-    line_t *application      = direct || from_application ? l : ls->application_line;
-    line_t *carrier          = direct ? l : (from_application ? ls->carrier_line : l);
-    lineRef(application);
-    if (carrier != application)
-        lineRef(carrier);
-    vmessclient_lstate_t *application_ls = lineGetState(application, t);
-    vmessclient_lstate_t *carrier_ls     = lineGetState(carrier, t);
-    vmessclientSetReason(carrier_ls, kVmessClientReasonNormalClose);
-    vmessclient_close_context_t context = {
-        .next_finished = origin == kVmessClientCloseFromNext,
-        .prev_finished = origin == kVmessClientCloseFromPrev,
-    };
-    sbuf_t *final                = context.next_finished ? NULL : termination(carrier, carrier_ls);
-    application_ls->carrier_line = NULL;
-    carrier_ls->application_line = NULL;
-    vmessclientLinestateDestroy(application_ls);
+    vmessclientCleanup(t, l);
     if (! direct)
-        vmessclientLinestateDestroy(carrier_ls);
-    /* The tombstone owns no protocol resource. A reentered owned-carrier
-     * Finish clears it and marks the carrier logically dead before returning. */
-    carrier_ls->kind          = direct ? kVmessClientLineKindDirect : kVmessClientLineKindUdpCarrier;
-    carrier_ls->close_context = &context;
-    if (final != NULL)
-        tunnelNextUpStreamPayload(t, carrier, final);
-    if (lineIsAlive(carrier) && ! context.next_finished)
-    {
-        context.next_finished = true;
-        tunnelNextUpStreamFinish(t, carrier);
-    }
-    if (lineIsAlive(carrier))
-    {
-        lineZeroState(carrier_ls, sizeof(*carrier_ls));
-        if (! direct)
-            lineDestroy(carrier);
-    }
-    if (lineIsAlive(application) && ! context.prev_finished)
-        tunnelPrevDownStreamFinish(t, application);
-    if (carrier != application)
-        lineUnref(carrier);
-    lineUnref(application);
+        return;
+    if (origin == kVmessClientCloseFromPrev)
+        tunnelNextUpStreamFinish(t, l);
+    else
+        tunnelPrevDownStreamFinish(t, l);
 }

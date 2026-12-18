@@ -40,6 +40,9 @@ target_include_directories(socket_manager_lifetime_test PRIVATE
   ${CMAKE_SOURCE_DIR}/ww/managers
 )
 target_link_libraries(socket_manager_lifetime_test PRIVATE ww)
+if(LINUX)
+  target_link_options(socket_manager_lifetime_test PRIVATE "-Wl,--wrap=udpSendBuffer")
+endif()
 target_link_options(socket_manager_lifetime_test PRIVATE
   "-Wl,--wrap=memoryAllocateZero" "-Wl,--wrap=setsockopt" "-Wl,--wrap=close"
   "-Wl,--wrap=bufferpoolGetLargeBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"

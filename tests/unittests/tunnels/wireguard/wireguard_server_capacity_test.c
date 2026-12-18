@@ -39,13 +39,13 @@ unsigned long long __wrap_getHRTimeUs(void)
 static void ingressFinish(tunnel_t *t, line_t *line)
 {
     discard t;
-    lineDestroy(line);
+    discard line;
 }
 
 static line_t *openIngress(wg_server_fixture_t *f, wid_t wid, uint16_t port)
 {
     const wid_t previous = tosSetCurrentWorker(wid);
-    line_t     *line     = lineCreateForWorker(0, f->chain->line_pools, wid);
+    line_t     *line     = lineCreateForTunnel(f->adapter, wid);
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), "192.0.2.1", 51820, IP_PROTO_UDP);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
     lineGetRoutingContext(line)->peer_source_port = port;
@@ -57,8 +57,7 @@ static line_t *openIngress(wg_server_fixture_t *f, wid_t wid, uint16_t port)
 static void closeIngress(wg_server_fixture_t *f, line_t *line)
 {
     const wid_t previous = tosSetCurrentWorker(lineGetWID(line));
-    tunnelNextUpStreamFinish(f->adapter, line);
-    lineDestroy(line);
+    tunnelCloseFrom(f->adapter, line, NULL);
     discard tosSetCurrentWorker(previous);
 }
 

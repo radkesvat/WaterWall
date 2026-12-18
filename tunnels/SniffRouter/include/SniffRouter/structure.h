@@ -6,7 +6,7 @@
 #include "wwapi.h"
 
 // A layer-4 selector on a borrowed line. Route targets share the chain for
-// per-line storage and downstream dispatch. Only the default path may bypass.
+// per-line storage and downstream dispatch. Only the default path may become transparent.
 enum sniffrouter_route_e
 {
     kSniffRouteUndecided = 0,
@@ -72,9 +72,7 @@ typedef struct sniffrouter_lstate_s
         tunnel_t *selected_target;
     };
     enum sniffrouter_route_e route_kind;
-    bool                     replaying;      // covers branch Init, pending Pause and all startup deliveries
     bool                     datagram_input; // latched before branch Init can rewrite the transport
-    bool                     pending_pause;
 } sniffrouter_lstate_t;
 
 enum
@@ -91,6 +89,7 @@ bool                sniffrouterLoadRouteMatch(sniffrouter_tstate_t *ts, const cJ
 sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);
 bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len);
 void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
+void                sniffrouterCleanup(tunnel_t *t, line_t *l);
 void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
@@ -100,7 +99,6 @@ void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpStreamEst(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void sniffrouterTunnelUpStreamPause(tunnel_t *t, line_t *l);

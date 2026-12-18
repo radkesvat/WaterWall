@@ -3,6 +3,6 @@
 void speedlimitTunnelUpStreamPause(tunnel_t *tunnel, line_t *line)
 {
     speedlimit_lstate_t *state = lineGetState(line, tunnel);
-    if (state->close_phase == kSpeedLimitOpen)
+    if (! line->is_packet_line || state->line != NULL)
         trafficshaperSetExternalPause(&state->down, true);
 }

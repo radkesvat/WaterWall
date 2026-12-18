@@ -5,6 +5,7 @@
 #include "capacity.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
+#include "fixtures/managed_lines.h"
 #include "lwip/priv/tcp_priv.h"
 #include "recovery_packet.h"
 #include <pthread.h>
@@ -27,6 +28,7 @@ static uint32_t     expected_output_length = 64;
 static void        *observed_budget;
 static unsigned     budget_frees;
 static bool         real_input;
+static uint16_t     expected_route;
 
 void __real_memoryFree(void *ptr);
 void __wrap_memoryFree(void *ptr);
@@ -137,6 +139,10 @@ static void packetOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
                "queued packet lost the onward chain's padding");
     twfRequire(memcmp(sbufGetRawPtr(buf), expected_output_bytes, expected_output_length) == 0,
                "queued packet did not preserve its detached bytes");
+    twfRequire(line->routing_context.peer_source_port == expected_route, "CTP used a later packet route");
+    if (expected_route != 0)
+        twfRequire(stringCompare(lineGetDestinationAddressContext(line)->domain, "owner.test") == 0,
+                   "CTP lost a posted packet's domain");
     expected_output_buffer = NULL;
     ++output_deliveries;
     lineReuseBuffer(line, buf);
@@ -301,7 +307,7 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     sbuf_t *ack_buffer      = bufferpoolGetBestFit(worker->buffer_pool, sizeof(packet), 0);
     sbufSetLength(ack_buffer, sizeof(packet));
     memoryCopy(sbufGetMutablePtr(ack_buffer), packet, sizeof(packet));
-    ctpTunnelDownStreamPayload(t, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), ack_buffer);
+    tunnelPrevDownStreamPayload(t->next, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), ack_buffer);
     twfRequire(queued_count == 1, "recovery ACK queue admission");
     const ctp_inject_msg_t *msg = queued[0].args[0];
     twfRequire(msg->recovery_reserved, "ACK did not use reserved compact storage");
@@ -407,10 +413,10 @@ int main(void)
     twfRequire(t != NULL && next != NULL, "handoff tunnel creation failed");
     tunnelBind(t, next);
     next->fnPayloadU            = packetOutput;
-    tunnel_chain_t *chain       = tunnelchainCreate(1);
-    chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
-    t->chain            = chain;
+    t->fnPayloadD               = ctpTunnelDownStreamPayload;
+    tunnel_t       *path[]      = {t, next};
+    tunnel_chain_t *chain       = twfChainCreate(path, 2, true);
+    line_t         *packet_line = tunnelchainGetWorkerPacketLine(chain, 0);
     ctp_tstate_t *state = tunnelGetState(t);
     atomic_init(&state->stopping, false);
     quiescenceGateInit(&state->next_gate);
@@ -451,7 +457,10 @@ int main(void)
                "output exceeded byte budget");
     wwLwipEngineLeave(engine, previous);
     memorySet(bytes, 0xA5, sizeof(bytes));
+    packet_line->routing_context.peer_source_port = 4100;
     settle(&env.worker, false);
+    twfRequire(packet_line->routing_context.peer_source_port == 4100, "CTP failed to restore the packet route");
+    packet_line->routing_context.peer_source_port = 0;
     memoryCopy(bytes, expected_output_bytes, sizeof(bytes));
     twfRequire(output_deliveries == 1, "accepted output did not deliver");
     requireEmpty(state->handoff_budget);
@@ -478,6 +487,36 @@ int main(void)
         requireEmpty(state->handoff_budget);
     }
     refuse_queue = false;
+    ctpHandoffBudgetDetach(state->handoff_budget);
+
+    state->handoff_budget = ctpHandoffBudgetCreate(4096, 2);
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        char name[]                                   = "owner.test";
+        packet_line->routing_context.peer_source_port = expected_route = 4201;
+        addresscontextDomainSetConstMem(lineGetDestinationAddressContext(packet_line), name, sizeof(name) - 1);
+        refuse_queue = mode == 2;
+        twfRequire(wwLwipEngineEnter(engine, &previous), "routed output engine entry");
+        twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == (refuse_queue ? ERR_MEM : ERR_OK),
+                   "routed output admission");
+        wwLwipEngineLeave(engine, previous);
+        if (! refuse_queue)
+        {
+            expected_output_buffer = queued[0].args[1];
+            twfRequire(state->handoff_budget->bytes >=
+                           emit_charge + routingcontextSnapshotCharge(&packet_line->routing_context),
+                       "CTP omitted the retained route from handoff charge");
+            packet_line->routing_context.peer_source_port = 4202;
+            name[0]                                       = 'X';
+            settle(&env.worker, mode == 1);
+            twfRequire(packet_line->routing_context.peer_source_port == 4202, "CTP did not restore its live route");
+            expected_output_buffer = NULL;
+        }
+        requireEmpty(state->handoff_budget);
+        routingcontextReset(&packet_line->routing_context);
+    }
+    expected_route = 0;
+    refuse_queue   = false;
     ctpHandoffBudgetDetach(state->handoff_budget);
 
     /* Detached buffers stay close to packet size, independently of pool tiers. */

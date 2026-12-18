@@ -127,15 +127,22 @@ The DNS module currently builds a real DNS query UDP payload with a question and
 
 ### Lifecycle Notes
 
-`JunkDatagramSender` stores a remaining trigger count and one publication flag per line. Init opens publication in both directions. For an immediate junk batch, the node holds a temporary line reference and checks line life and publication after each send. If a send handles Finish, the batch stops and the node recycles its still-owned application buffer.
+`JunkDatagramSender` stores a remaining trigger count and one publication flag per line. Init opens publication in both directions. The current flow callback protects an immediate batch. A normal receiver
+can close during the first handoff. Its reverse `Finish` waits for the batch
+to return, and dispatch recycles any later buffers addressed to a retired
+receiver. On a worker packet line, a same-direction `Finish` can interrupt
+the batch. The publication gate then stops generation and the node recycles
+its remaining application buffer.
 
-Delayed payloads are best effort. `lineScheduleDelayedTaskWithBuf()` takes ownership of the duplicate on every submission result. Either Finish closes publication before propagation by zeroing normal-line state or clearing the flag on the persistent packet line. The scheduler checks line life. A task that runs on a live line with publication closed recycles its duplicate.
-
-This tunnel never destroys borrowed normal lines or chain-owned packet lines. Init initializes state without generating junk payloads.
+Delayed duplicates keep the triggering packet or datagram's original route.
+The scheduler owns each copy on every submission result. Retirement cancels
+tasks on a normal line. A packet line stays live, so a delayed task also
+checks local publication before forwarding. Either `Finish` closes publication
+in both directions before propagating away from the sender.
 
 ### Splice support
 
-Generated junk and its delayed duplicates remain ordinary buffers. Incoming application payloads pass through opaquely, preserving their private-pipe bodies and existing ordering relative to immediate junk. Closed publication discards input; if sending junk closes the line or retires this node's state, the still-owned application buffer is recycled.
+Generated junk and its delayed duplicates remain ordinary buffers. Incoming application payloads pass through opaquely, preserving their private-pipe bodies and existing ordering relative to immediate junk. Closed publication discards input, including a retained private pipe.
 
 Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
 

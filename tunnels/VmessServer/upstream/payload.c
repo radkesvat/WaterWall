@@ -15,6 +15,15 @@ void vmessserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         discard vmessserverSendFallbackPayload(t, line, ls, buf);
         return;
     }
+    /* A relay can flush its last same-line bytes before forwarding Finish.
+     * Once the loop quiesces a separate service cannot accept that data,
+     * even if its owner has yet to publish the worker's Quiesced stage. */
+    if (UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop()) ||
+                 workerGetLifecycle(getCurrentWorker()) >= kWorkerLifecycleQuiesced))
+    {
+        lineReuseBuffer(line, buf);
+        return;
+    }
     size_t size = sbufGetLength(buf);
     atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.rx_wire_bytes, size);
     if (size == 0)

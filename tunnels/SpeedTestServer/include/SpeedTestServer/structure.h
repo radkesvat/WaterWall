@@ -85,6 +85,9 @@ typedef struct speedtestserver_tstate_s
 
 typedef struct speedtestserver_lstate_s
 {
+    tunnel_feedback_t       feedback;
+    tunnel_t               *tunnel;
+    line_t                 *line;
     splice_stream_t        *recv_stream;
     uint32_t                stream_id;
     uint32_t                duration_ms;
@@ -157,8 +160,8 @@ bool    speedtestserverVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t 
                                      uint16_t flags);
 void    speedtestserverSendTask(tunnel_t *t, line_t *l);
 void    speedtestserverReportTask(tunnel_t *t, line_t *l);
-void    speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
-void    speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
+bool     speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
+bool     speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
 void    speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
-void    speedtestserverMaybeComplete(tunnel_t *t, line_t *l);
+void     speedtestserverReleaseStream(tunnel_t *t, line_t *l);
 void    speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason);

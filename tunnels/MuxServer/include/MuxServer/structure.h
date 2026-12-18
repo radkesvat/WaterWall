@@ -34,7 +34,6 @@ typedef enum muxserver_child_drain_result_e
 {
     kMuxServerChildDrainBlocked = 0,
     kMuxServerChildDrainReadyToFinish,
-    kMuxServerChildDrainChildGone,
     kMuxServerChildDrainParentGone,
 } muxserver_child_drain_result_t;
 
@@ -63,6 +62,7 @@ typedef struct muxserver_parent_state_s
     mux_pressure_t               pressure;
     unsigned                     receive_depth;     // Nonzero defers enforcement and Resume's kept-byte reparse.
     bool                         receive_enforcing; // Close callbacks may re-enter parser/admission.
+    bool                         defer_children;    // a child close initiated this carrier's queued retirement
     mux_frame_t                  read_frame;        // Header remains cached while its body is consumed incrementally.
     mux_length_t                 read_remaining;
     bool                         reading_frame;
@@ -137,7 +137,7 @@ struct muxserver_lstate_s
     mux_child_flow_t              child_flow;
     mux_pressure_reactive_t      *pressure;
     mux_deferred_close_t          deferred_close;
-    buffer_queue_t                pending_child_data;         // ordered decoded byte chunks retained while paused
+    buffer_queue_t                pending_child_data; // decoded chunks parked for startup, pressure or a worker turn
     mux_cid_t connection_id;              // unique connection id, used for multiplexing
     muxserver_child_close_state_t close_state; // child: monotonic ordered-close/drain state
     uint32_t children_count; // number of children in the parent connection, used for concurrency mode counter
@@ -212,8 +212,8 @@ void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l
 void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls);
 void muxserverScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 
-/* Open may reenter through child Init. False stops parent parsing. */
-bool                 muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid);
+/* Both decoders retain and recheck the parent before parsing another frame. */
+void                 muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid);
 mux_credit_parent_t *muxserverCreateCredit(tunnel_t *t, muxserver_lstate_t *parent);
 
 /* Send and Receive consume the caller's buffer and may retire either line. */
@@ -258,6 +258,7 @@ bool muxserverResumeChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_
                                 bool parent_write);
 bool muxserverQueueChildPayload(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
                                 muxserver_lstate_t *child_ls, sbuf_t *buf);
+bool muxserverWaitForChildFeedback(tunnel_t *t, muxserver_lstate_t *child);
 bool muxserverDeferChildDelivery(tunnel_t *t, muxserver_lstate_t *child);
 void muxserverDeliverChildData(tunnel_t *t, muxserver_lstate_t *child);
 void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);

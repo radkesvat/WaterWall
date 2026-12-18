@@ -408,7 +408,7 @@ static void testIncrementalPolicy(void)
 #if defined(AUTHENTICATION_SYNC_HAVE_CONTROLLER)
     tunnel_t *controller = authTestControllerCreate(auth);
     authTestControllerWatchPolicy(controller);
-    line_t *idle = authTestControllerOpen(controller, chain);
+    line_t *idle = authTestControllerOpen(controller);
     require(lineIsAlive(idle), "policy fixture controller failed to admit idle line");
 #endif
     require(policyEvent(15, block) && ! authenticationclientUserHandleIsLive(auth, &handle) && ts->staging.active &&

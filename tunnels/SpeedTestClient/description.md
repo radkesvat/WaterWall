@@ -297,7 +297,11 @@ On start, `SpeedTestClient` schedules one startup task per requested stream. Eac
 - sends upstream `Init` to the next tunnel
 - arms a watchdog for the configured timeout
 
-The tunnel owns those generated lines and destroys them after the test completes or fails.
+The client registers each normal line before `Init`. On completion or
+failure it records the result once, detaches the stream and asks the runtime
+to finish the initialized path. A received `Finish` ends the stream locally.
+Once the UDP handshake succeeds, a late `HELLO` retry cannot start a second
+data sender or move its pacing deadline.
 
 #### Startup and HELLO
 

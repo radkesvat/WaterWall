@@ -20,6 +20,7 @@
 #include "Disturber/structure.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 #include "wfrand.h"
 
 enum
@@ -37,7 +38,8 @@ typedef struct disturber_fixture_s
     tunnel_t        *disturber;
     tunnel_t        *next;
     tunnel_chain_t  *chain;
-    line_t          *packet_lines[kDisturberTestWorkerCount];
+    node_t           node;
+    line_t         **packet_lines;
 } disturber_fixture_t;
 
 static void fixtureUpstreamInit(tunnel_t *t, line_t *line)
@@ -62,7 +64,8 @@ static void fixtureSetup(disturber_fixture_t *fixture)
     tosWorkerEnvSetup(&fixture->env, kDisturberTestWorkerCount, kDisturberTestLargeBuffer, kDisturberTestSmallBuffer);
 
     fixture->prev      = twfCreatePrevTunnel(&fixture->trace);
-    fixture->disturber = tunnelCreate(NULL, sizeof(disturber_tstate_t), sizeof(disturber_lstate_t));
+    fixture->node.type = (char *) "Disturber";
+    fixture->disturber = disturberTunnelCreate(&fixture->node);
     fixture->next      = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->disturber != NULL, "failed to create the Disturber tunnel");
     fixture->prev->fnInitD = fixtureDownstreamInit;
@@ -70,13 +73,9 @@ static void fixtureSetup(disturber_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->disturber);
     tunnelBind(fixture->disturber, fixture->next);
 
-    fixture->chain = memoryAllocateZero(sizeof(tunnel_chain_t) + kDisturberTestWorkerCount * sizeof(generic_pool_t *));
-    twfRequire(fixture->chain != NULL, "failed to allocate the packet-line fixture chain");
-    fixture->chain->workers_count        = kDisturberTestWorkerCount;
-    fixture->chain->contains_packet_node = true;
-    fixture->chain->finalized            = true;
-    fixture->chain->packet_lines         = fixture->packet_lines;
-    fixture->disturber->chain            = fixture->chain;
+    tunnel_t *path[]      = {fixture->prev, fixture->disturber, fixture->next};
+    fixture->chain        = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, kDisturberTestWorkerCount);
+    fixture->packet_lines = fixture->chain->packet_lines;
 
     disturber_tstate_t *state = tunnelGetState(fixture->disturber);
     state->disturb_upstream   = true;
@@ -84,21 +83,26 @@ static void fixtureSetup(disturber_fixture_t *fixture)
 
     for (wid_t wid = 0; wid < kDisturberTestWorkerCount; ++wid)
     {
-        line_t *line               = twfLineCreate(fixture->disturber->lstate_size);
-        line->wid                  = wid;
-        fixture->packet_lines[wid] = line;
-
         const wid_t previous_wid = tosSetCurrentWorker(wid);
-        disturberLinestateInitialize(lineGetState(line, fixture->disturber), state);
+        tunnelNextUpStreamInit(fixture->prev, fixture->packet_lines[wid]);
         discard tosSetCurrentWorker(previous_wid);
     }
+    memoryZero(&fixture->trace, sizeof(fixture->trace));
 }
 
 static void fixtureReinitializeLineState(disturber_fixture_t *fixture, line_t *line)
 {
     const wid_t previous_wid = tosSetCurrentWorker(lineGetWID(line));
-    disturberLinestateInitialize(lineGetState(line, fixture->disturber), tunnelGetState(fixture->disturber));
+    tunnelNextUpStreamInit(fixture->prev, line);
     discard tosSetCurrentWorker(previous_wid);
+}
+
+static line_t *fixtureNormalLine(disturber_fixture_t *fixture)
+{
+    line_t *line = twfObservedLine(fixture->prev);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
+    tunnelNextUpStreamInit(fixture->prev, line);
+    return line;
 }
 
 static void fixtureTeardown(disturber_fixture_t *fixture)
@@ -116,27 +120,16 @@ static void fixtureTeardown(disturber_fixture_t *fixture)
         }
 
         const wid_t previous_wid = tosSetCurrentWorker(wid);
-        disturberLinestateDestroy(line, lineGetState(line, fixture->disturber));
+        disturberTunnelOnWorkerStop(fixture->disturber, wid, wwLifecycleProcessShutdown());
+        twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "packet line not ready for chain teardown");
+        twfRequireLineStateZeroed(line, fixture->disturber, "packet Stop retained Disturber state");
         discard tosSetCurrentWorker(previous_wid);
     }
-
     disturberTunnelDestroy(fixture->disturber, wwLifecycleProcessShutdown());
-    fixture->disturber = NULL;
-
-    for (wid_t wid = 0; wid < kDisturberTestWorkerCount; ++wid)
-    {
-        line_t *line = fixture->packet_lines[wid];
-        if (line == NULL)
-        {
-            continue;
-        }
-
-        /* This frees only the bare test fixture after all runtime assertions.
-         * Production packet lines stay alive until tunnelchainDestroy(). */
-        twfLineDestroy(line);
-    }
-
-    memoryFree(fixture->chain);
+    twfRequireEqualU32(masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool),
+                       kDisturberTestWorkerCount,
+                       "expected only the packet lines to remain checked out");
+    tunnelchainDestroy(fixture->chain);
     tunnelDestroy(fixture->next);
     tunnelDestroy(fixture->prev);
     tosWorkerEnvTeardown(&fixture->env);
@@ -193,32 +186,19 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
         break;
     }
 
-    /* The fixture owns this pooled normal line. Neither exact packet slot is
-     * changed, and recording neighbors absorb Finish while this line drains. */
-    twf_line_pool_t line_pool;
-    twfLinePoolSetup(&line_pool, fixture.disturber->lstate_size, 4);
-    line_t *line = twfLinePoolCreateLine(&line_pool);
+    line_t *line = fixtureNormalLine(&fixture);
     twfRequire(! disturberIsWorkerPacketLine(fixture.disturber, line), "normal fixture became a packet line");
-    if (finish == kDisturberNormalDownstreamFinish)
-    {
-        disturberTunnelDownStreamInit(fixture.disturber, line);
-        twfRequireEqualU32(fixture.trace.prev_init, 1, "downstream Init did not reach prev");
-    }
-    else
-    {
-        disturberTunnelUpStreamInit(fixture.disturber, line);
-        twfRequireEqualU32(fixture.trace.next_init, 1, "upstream Init did not reach next");
-    }
+    twfRequireEqualU32(fixture.trace.next_init, 1, "upstream Init did not reach next");
     const uint32_t refs_before = twfLineRefCount(line);
 
-    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x91)));
-    disturberTunnelDownStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x92)));
+    tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0x91)));
+    tunnelPrevDownStreamPayload(fixture.next, line, fixturePayload(line, UINT8_C(0x92)));
     if (pending == kDisturberPendingReorder)
     {
         twfRequireEqualU32(fixture.trace.next_payload, 0, "reorder did not retain its first upstream payload");
         twfRequireEqualU32(fixture.trace.prev_payload, 0, "reorder did not retain its first downstream payload");
-        disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x93)));
-        disturberTunnelDownStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x94)));
+        tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0x93)));
+        tunnelPrevDownStreamPayload(fixture.next, line, fixturePayload(line, UINT8_C(0x94)));
     }
 
     const uint32_t immediate = pending == kDisturberPendingDelay ? 0 : 1;
@@ -232,18 +212,18 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
 
     if (finish == kDisturberNormalUpstreamFinish)
     {
-        disturberTunnelUpStreamFinish(fixture.disturber, line);
+        tunnelCloseFrom(fixture.prev, line, NULL);
     }
     else if (finish == kDisturberNormalDownstreamFinish)
     {
-        disturberTunnelDownStreamFinish(fixture.disturber, line);
+        tunnelCloseFrom(fixture.next, line, NULL);
     }
     if (finish != kDisturberNormalNoFinish)
     {
         twfRequireLineStateZeroed(line, fixture.disturber, "normal Finish did not zero all Disturber state");
-        twfRequireEqualU32(twfLineRefCount(line), refs_before + 2, "Finish settled scheduler-owned tasks early");
+        twfRequireEqualU32(twfLineRefCount(line), 3, "Finish settled scheduler-owned tasks early");
     }
-    twfRequire(lineIsAlive(line), "Disturber destroyed the borrowed normal line");
+    twfRequire(lineIsAlive(line) == (finish == kDisturberNormalNoFinish), "incorrect normal retirement");
 
     wwSleepMS(20);
     tosPumpWorker(&fixture.env, 0);
@@ -257,7 +237,9 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
     twfRequireEqualU32(fixture.trace.prev_finish,
                        finish == kDisturberNormalDownstreamFinish ? 1 : 0,
                        "downstream Finish count includes a missing, reflected, or late callback");
-    twfRequireEqualU32(twfLineRefCount(line), refs_before, "pending output leaked a task reference");
+    twfRequireEqualU32(twfLineRefCount(line),
+                       finish == kDisturberNormalNoFinish ? refs_before : 1,
+                       "pending output leaked a task reference");
     twfRequireNoLeakedBuffers();
     /* Event-loop reads also use the ledger. Every acquisition must settle;
      * duplicate mode additionally creates exactly two non-pool buffers. */
@@ -271,16 +253,15 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
     }
     else
     {
-        disturberLinestateDestroy(line, lineGetState(line, fixture.disturber));
+        tunnelCloseFrom(fixture.prev, line, NULL);
     }
-    lineDestroy(line);
-    twfLinePoolTeardown(&line_pool);
+    twfReleaseObservedLine(line);
     fixtureTeardown(&fixture);
 }
 
-static void caseNormalOwnerDestroysBeforeDelayedOutput(void)
+static void caseOwnerRetiresBeforeDelayedOutput(void)
 {
-    twfSetCase("disturber normal owner destroys its line before delayed output");
+    twfSetCase("disturber normal owner retires before delayed output");
     tosResetProcessApi(true);
     disturber_fixture_t fixture;
     fixtureSetup(&fixture);
@@ -289,18 +270,14 @@ static void caseNormalOwnerDestroysBeforeDelayedOutput(void)
     state->delay_min_ms         = 1;
     state->delay_max_ms         = 1;
 
-    twf_line_pool_t line_pool;
-    twfLinePoolSetup(&line_pool, fixture.disturber->lstate_size, 4);
-    line_t *line = twfLinePoolCreateLine(&line_pool);
+    line_t *line = fixtureNormalLine(&fixture);
     twfRequire(! disturberIsWorkerPacketLine(fixture.disturber, line), "owner fixture became a packet line");
-    disturberTunnelUpStreamInit(fixture.disturber, line);
-    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x95)));
-    disturberTunnelDownStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0x96)));
-    disturberTunnelDownStreamFinish(fixture.disturber, line);
+    tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0x95)));
+    tunnelPrevDownStreamPayload(fixture.next, line, fixturePayload(line, UINT8_C(0x96)));
+    tunnelCloseFrom(fixture.next, line, NULL);
     twfRequireLineStateZeroed(line, fixture.disturber, "normal Finish did not zero state before owner destruction");
 
-    lineRef(line);
-    lineDestroy(line);
+    twfRequire(! lineIsAlive(line), "Finish left the creator attached");
     wwSleepMS(20);
     tosPumpWorker(&fixture.env, 0);
 
@@ -316,8 +293,7 @@ static void caseNormalOwnerDestroysBeforeDelayedOutput(void)
                        "dead-line cancellation did not settle every buffer exactly once");
     tosRequireNoProcessApiCall();
 
-    lineUnref(line);
-    twfLinePoolTeardown(&line_pool);
+    twfReleaseObservedLine(line);
     fixtureTeardown(&fixture);
 }
 
@@ -334,10 +310,7 @@ static void caseFullRangeDelayArmsExactTimer(void)
     state->delay_min_ms         = 0;
     state->delay_max_ms         = INT_MAX;
 
-    twf_line_pool_t line_pool;
-    twfLinePoolSetup(&line_pool, fixture.disturber->lstate_size, 4);
-    line_t *line = twfLinePoolCreateLine(&line_pool);
-    disturberTunnelUpStreamInit(fixture.disturber, line);
+    line_t *line = fixtureNormalLine(&fixture);
     twfRequireEqualU32(fixture.trace.next_init, 1, "upstream Init did not reach next");
 
     static const uint8_t kDelaySeedKey[32] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba,
@@ -349,7 +322,7 @@ static void caseFullRangeDelayArmsExactTimer(void)
                "seeded delay draw did not exceed 15-bit fastRand range");
     wfrandTestReset(kDelaySeedKey, 0);
 
-    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0xA5)));
+    tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0xA5)));
 
     twfRequireEqualU32(fixture.trace.next_payload, 0, "delayed payload ran inline");
     twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 1, "delayed payload did not arm exactly one timer");
@@ -357,10 +330,9 @@ static void caseFullRangeDelayArmsExactTimer(void)
     const wtimeout_t *armed = (const wtimeout_t *) TIMER_ENTRY(fixture.env.loops[0]->timers.root);
     twfRequireEqualU32(armed->timeout, expected_delay, "armed timer delay did not match full-range RNG draw");
 
-    disturberTunnelUpStreamFinish(fixture.disturber, line);
+    tunnelCloseFrom(fixture.prev, line, NULL);
     twfRequireEqualU32(fixture.trace.next_finish, 1, "upstream Finish did not propagate");
     twfRequireLineStateZeroed(line, fixture.disturber, "Finish did not zero Disturber line state");
-    lineDestroy(line);
 
     workerMessagesCloseAdmission(&fixture.env.workers[0]);
     workerMessagesCleanupPending(&fixture.env.workers[0]);
@@ -371,7 +343,7 @@ static void caseFullRangeDelayArmsExactTimer(void)
         g_twf_buffers.total_recycled, g_twf_buffers.total_acquired, "delayed payload buffer was not settled once");
     tosRequireNoProcessApiCall();
 
-    twfLinePoolTeardown(&line_pool);
+    twfReleaseObservedLine(line);
     fixtureTeardown(&fixture);
 }
 
@@ -393,13 +365,13 @@ static void caseUpstreamFinishSuppressesScheduledDelayedPayload(void)
     const uint32_t recycles_before = twfRecycleCount();
 
     sbuf_t *payload = fixturePayload(line, UINT8_C(0xA1));
-    disturberTunnelUpStreamPayload(fixture.disturber, line, payload);
+    tunnelNextUpStreamPayload(fixture.prev, line, payload);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "the delayed payload ran inline instead of being scheduled");
     twfRequire(twfLineRefCount(line) > 1, "the scheduled payload did not retain the packet line");
     twfRequireEqualU32(
         (uint32_t) fixture.env.loops[0]->ntimers, 1, "the delayed payload did not arm its owner-worker timer");
 
-    disturberTunnelUpStreamFinish(fixture.disturber, line);
+    tunnelNextUpStreamFinish(fixture.prev, line);
     twfRequireEqualU32(fixture.trace.next_finish, 1, "upstream packet Finish was not forwarded toward next");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "upstream packet Finish was reflected toward prev");
     twfRequire(! ((disturber_lstate_t *) lineGetState(line, fixture.disturber))->upstream.publication_open,
@@ -442,12 +414,12 @@ static void caseDownstreamFinishSettlesHeldPayload(void)
     const wid_t    previous_wid    = tosSetCurrentWorker(1);
     const uint32_t recycles_before = twfRecycleCount();
 
-    disturberTunnelDownStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0xB2)));
+    tunnelPrevDownStreamPayload(fixture.next, line, fixturePayload(line, UINT8_C(0xB2)));
     disturber_lstate_t *ls = lineGetState(line, fixture.disturber);
     twfRequire(ls->downstream.held_payload != NULL, "out-of-order downstream payload was not held");
     twfRequireEqualU32(fixture.trace.prev_payload, 0, "the held downstream payload was forwarded early");
 
-    disturberTunnelDownStreamFinish(fixture.disturber, line);
+    tunnelPrevDownStreamFinish(fixture.next, line);
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "downstream packet Finish was not forwarded toward prev");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "downstream packet Finish was reflected toward next");
     twfRequire(! ls->downstream.publication_open,
@@ -478,10 +450,10 @@ static void caseUpstreamFinishSuppressesQueuedDownstreamReflection(void)
     line_t *line = fixture.packet_lines[0];
     fixtureReinitializeLineState(&fixture, line);
     sbuf_t *payload = fixturePayload(line, UINT8_C(0xB3));
-    disturberTunnelDownStreamPayload(fixture.disturber, line, payload);
+    tunnelPrevDownStreamPayload(fixture.next, line, payload);
     twfRequireEqualU32(fixture.trace.prev_payload, 0, "the delayed downstream payload ran inline");
 
-    disturberTunnelUpStreamFinish(fixture.disturber, line);
+    tunnelNextUpStreamFinish(fixture.prev, line);
     disturber_lstate_t *ls = lineGetState(line, fixture.disturber);
     twfRequire(! ls->upstream.publication_open && ! ls->downstream.publication_open,
                "upstream packet Finish did not terminalize both publication directions");
@@ -518,10 +490,10 @@ static void caseDownstreamFinishSuppressesQueuedUpstreamReflection(void)
     line_t *line = fixture.packet_lines[0];
     fixtureReinitializeLineState(&fixture, line);
     sbuf_t *payload = fixturePayload(line, UINT8_C(0xB4));
-    disturberTunnelUpStreamPayload(fixture.disturber, line, payload);
+    tunnelNextUpStreamPayload(fixture.prev, line, payload);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "the delayed upstream payload ran inline");
 
-    disturberTunnelDownStreamFinish(fixture.disturber, line);
+    tunnelPrevDownStreamFinish(fixture.next, line);
     disturber_lstate_t *ls = lineGetState(line, fixture.disturber);
     twfRequire(! ls->upstream.publication_open && ! ls->downstream.publication_open,
                "downstream packet Finish did not terminalize both publication directions");
@@ -558,7 +530,7 @@ static void caseWorkerStopSettlesPacketStateOnOwnerWorker(void)
     const wid_t    previous_wid    = tosSetCurrentWorker(1);
     const uint32_t recycles_before = twfRecycleCount();
 
-    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0xC3)));
+    tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0xC3)));
     twfRequire(((disturber_lstate_t *) lineGetState(line, fixture.disturber))->upstream.held_payload != NULL,
                "the owner-worker fixture did not retain an upstream payload");
 
@@ -611,23 +583,23 @@ static void caseValidNormalLineInPacketChainKeepsNormalFinishRole(void)
     disturber_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    line_t             *normal_line = twfLineCreate(fixture.disturber->lstate_size);
-    disturber_lstate_t *ls          = lineGetState(normal_line, fixture.disturber);
-    disturberLinestateInitialize(ls, tunnelGetState(fixture.disturber));
-    ls->upstream.held_payload = fixturePayload(normal_line, UINT8_C(0xD1));
+    disturber_tstate_t *state          = tunnelGetState(fixture.disturber);
+    state->chance_payload_out_of_order = 100;
+    line_t *normal_line                = fixtureNormalLine(&fixture);
+    tunnelNextUpStreamPayload(fixture.prev, normal_line, fixturePayload(normal_line, UINT8_C(0xD1)));
 
     const uint32_t recycles_before = twfRecycleCount();
-    disturberTunnelUpStreamFinish(fixture.disturber, normal_line);
+    tunnelCloseFrom(fixture.prev, normal_line, NULL);
 
     twfRequireEqualU32(fixture.trace.next_finish, 1, "normal upstream Finish did not propagate toward next");
     twfRequireLineStateZeroed(normal_line, fixture.disturber, "normal Finish retained Disturber line state");
     twfRequireEqualU32(
         twfRecycleCount() - recycles_before, 1, "normal Finish did not recycle its retained payload exactly once");
-    twfRequire(lineIsAlive(normal_line), "Disturber destroyed a borrowed normal line");
+    twfRequire(! lineIsAlive(normal_line) && lineIsAlive(fixture.packet_lines[0]), "normal close reached packet line");
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
 
-    twfLineDestroy(normal_line);
+    twfReleaseObservedLine(normal_line);
     fixtureTeardown(&fixture);
 }
 
@@ -697,11 +669,11 @@ static void finalizedGeometryAbortBody(void *argument)
         break;
     case kDisturberFinalizedGeometryPacketFinishWrongCurrentWorker:
         discard tosSetCurrentWorker(0);
-        disturberPacketLineFinish(fixture.disturber, fixture.packet_lines[1], kDisturberPayloadDirectionUpstream);
+        disturberPacketLineFinish(fixture.disturber, fixture.packet_lines[1]);
         break;
     case kDisturberFinalizedGeometryLineStateDestroyWrongCurrentWorker:
         discard tosSetCurrentWorker(0);
-        disturberLinestateDestroy(fixture.packet_lines[1], lineGetState(fixture.packet_lines[1], fixture.disturber));
+        disturberLinestateDestroy(fixture.disturber, fixture.packet_lines[1]);
         break;
     case kDisturberFinalizedGeometryDestroyMissingSlots:
         fixture.chain->packet_lines = NULL;
@@ -804,7 +776,7 @@ static void residualPacketStateDestroyBody(void *argument)
     line_t *line = fixture.packet_lines[1];
     fixtureReinitializeLineState(&fixture, line);
     const wid_t previous_wid = tosSetCurrentWorker(1);
-    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0xD4)));
+    tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0xD4)));
     discard tosSetCurrentWorker(previous_wid);
 
     /* Destroy runs as worker 0 after worker 1 has gone away in production. It
@@ -841,16 +813,100 @@ static void caseConstructorPreservesUpstreamEst(void)
 {
     disturber_fixture_t fixture;
     fixtureSetup(&fixture);
-    cJSON *settings = cJSON_CreateObject();
-    twfRequire(settings != NULL, "failed to allocate constructor settings");
-    node_t    node = {.node_settings_json = settings};
-    tunnel_t *t    = disturberTunnelCreate(&node);
-    twfRequire(t != NULL, "failed to create the production tunnel");
-    t->next = fixture.next;
-    t->fnEstU(t, fixture.packet_lines[0]);
-    twfRequireEqualU32(fixture.trace.next_est, 1, "production tunnel lost upstream Est forwarding");
-    tunnelDestroy(t);
-    cJSON_Delete(settings);
+    line_t *packet = fixture.packet_lines[0];
+    tunnelPrevDownStreamInit(fixture.next, packet);
+    tunnelNextUpStreamEst(fixture.prev, packet);
+    tunnelNextUpStreamEst(fixture.prev, packet);
+    twfRequireEqualU32(fixture.trace.prev_init, 1, "worker packet downstream Init did not reach prev");
+    twfRequireEqualU32(fixture.trace.next_est, 2, "production tunnel lost repeated upstream Est");
+    fixtureTeardown(&fixture);
+}
+
+static void requireRoute(tunnel_t *next, line_t *line, sbuf_t *buf)
+{
+    const unsigned           id    = sbufReadUI8(buf);
+    const routing_context_t *route = lineGetRoutingContext(line);
+    twfRequire(route->src_ctx.port == id && route->dest_ctx.port == 200 + id &&
+                   route->local_listener_port == 300 + id && route->peer_source_port == 400 + id &&
+                   strcmp(route->src_ctx.domain, id == 1 ? "one" : "two") == 0,
+               "retained datagram arrived with a different endpoint");
+    twfNextPayload(next, line, buf);
+}
+
+static void caseRetainedRoute(bool packet)
+{
+    twfSetCase(packet ? "Disturber retained packet routes" : "Disturber retained UDP routes");
+    disturber_fixture_t fixture;
+    fixtureSetup(&fixture);
+    disturber_tstate_t *state          = tunnelGetState(fixture.disturber);
+    state->chance_payload_out_of_order = 100;
+    state->chance_payload_duplication  = 100;
+    fixture.next->fnPayloadU           = requireRoute;
+    line_t *line                       = packet ? fixture.packet_lines[0] : fixtureNormalLine(&fixture);
+    if (packet)
+        fixtureReinitializeLineState(&fixture, line);
+    routing_context_t *route = lineGetRoutingContext(line);
+    for (unsigned id = 1; id <= 2; ++id)
+    {
+        addresscontextDomainSetByString(&route->src_ctx, id == 1 ? "one" : "two");
+        route->src_ctx.port        = id;
+        route->dest_ctx.port       = 200 + id;
+        route->local_listener_port = 300 + id;
+        route->peer_source_port    = 400 + id;
+        tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, id));
+    }
+    twfRequireEqualU32(fixture.trace.next_payload, 1, "held payload did not precede deferred input");
+    addresscontextDomainSetByString(&route->src_ctx, "new");
+    tosPumpWorker(&fixture.env, 0);
+    twfRequireEqualU32(fixture.trace.next_payload, 4, "deferred data or duplicate was lost");
+    twfRequire(strcmp(route->src_ctx.domain, "new") == 0, "route was not restored");
+    if (! packet)
+    {
+        tunnelCloseFrom(fixture.prev, line, NULL);
+        twfReleaseObservedLine(line);
+    }
+    twfRequireNoLeakedBuffers();
+    fixtureTeardown(&fixture);
+}
+
+static void caseLocalClose(bool instant, bool upstream)
+{
+    twfSetCase(instant ? "Disturber local close before next Init" : "Disturber local close in Payload");
+    disturber_fixture_t fixture;
+    fixtureSetup(&fixture);
+    disturber_tstate_t *state   = tunnelGetState(fixture.disturber);
+    state->chance_instant_close = instant ? 100 : 0;
+    state->chance_middle_close  = instant ? 0 : 100;
+    line_t *line                = fixtureNormalLine(&fixture);
+    if (! instant)
+    {
+        if (upstream)
+            tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line, 1));
+        else
+            tunnelPrevDownStreamPayload(fixture.next, line, fixturePayload(line, 2));
+    }
+    twfRequireEqualU32(fixture.trace.next_init, instant ? 0 : 1, "unexpected next Init");
+    twfRequireEqualU32(fixture.trace.next_finish, instant ? 0 : 1, "wrong upstream close count");
+    twfRequireEqualU32(fixture.trace.prev_finish, 1, "owner did not receive exactly one Finish");
+    twfRequireNoLeakedBuffers();
+    twfReleaseObservedLine(line);
+
+    /* A packet close fault is a directional black hole, not a close. */
+    line_t *packet = fixture.packet_lines[0];
+    if (upstream)
+    {
+        tunnelNextUpStreamInit(fixture.prev, packet);
+        tunnelNextUpStreamPayload(fixture.prev, packet, fixturePayload(packet, 3));
+    }
+    else
+    {
+        tunnelPrevDownStreamInit(fixture.next, packet);
+        tunnelPrevDownStreamPayload(fixture.next, packet, fixturePayload(packet, 4));
+    }
+    twfRequire(lineIsAlive(packet) && fixture.trace.next_payload == 0 && fixture.trace.prev_payload == 0 &&
+                   fixture.trace.next_finish == (instant ? 0U : 1U) && fixture.trace.prev_finish == 1,
+               "close fault affected packet lifetime or published data");
+    twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
 
@@ -861,13 +917,20 @@ int main(void)
     frandInit();
 
     caseConstructorPreservesUpstreamEst();
+    for (int direction = 0; direction < 2; ++direction)
+    {
+        caseLocalClose(true, direction != 0);
+        caseLocalClose(false, direction != 0);
+    }
+    caseRetainedRoute(false);
+    caseRetainedRoute(true);
     for (disturber_pending_kind_e pending = kDisturberPendingDelay; pending <= kDisturberPendingReorder; ++pending)
     {
         caseNormalPendingOutput(pending, kDisturberNormalUpstreamFinish);
         caseNormalPendingOutput(pending, kDisturberNormalDownstreamFinish);
         caseNormalPendingOutput(pending, kDisturberNormalNoFinish);
     }
-    caseNormalOwnerDestroysBeforeDelayedOutput();
+    caseOwnerRetiresBeforeDelayedOutput();
     caseFullRangeDelayArmsExactTimer();
     caseUpstreamFinishSuppressesScheduledDelayedPayload();
     caseDownstreamFinishSettlesHeldPayload();

@@ -13,6 +13,7 @@
 #include "APIServer/structure.h"
 #include "KcpClient/interface.h"
 #include "KcpServer/interface.h"
+#include "fixtures/managed_lines.h"
 #include "test_assert.h"
 #include "wevent.h"
 #include "wwapi.h"
@@ -256,7 +257,7 @@ int main(void)
     apiserverOnPrepair(api);
     nodeApiFreeze();
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
-    connection = lineCreateForWorker(0, chain->line_pools, 0); /* Fixture source owns this normal line. */
+    connection = twfObservedLine(source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(connection), IP_PROTO_TCP);
     tunnelNextUpStreamInit(source, connection);
     static const char request[] =
@@ -298,13 +299,13 @@ int main(void)
     server->onQuiesceRequest(server, context);
     client->onWorkerQuiesce(client, 0, context);
     server->onWorkerQuiesce(server, 0, context);
-    tunnelNextUpStreamFinish(source, connection);
-    lineDestroy(connection);
+    tunnelCloseFrom(source, connection, NULL);
+    twfReleaseObservedLine(connection);
     connection = NULL;
     client->onWorkerStop(client, 0, context);
     server->onWorkerStop(server, 0, context);
     require(carrier && ! lineIsAlive(carrier), "Worker Stop kept an owned reliable transport alive");
-    lineUnref(carrier);
+    twfReleaseObservedLine(carrier);
     carrier = NULL;
     for (size_t direction = 0; direction < 2; ++direction)
         for (size_t i = 0; i < queues[direction].count; ++i)

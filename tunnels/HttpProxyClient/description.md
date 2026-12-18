@@ -351,16 +351,16 @@ packets or the application's writes.
 #### Chunked Upload Completion Limitation
 
 **A finite chunked upload cannot finish sending and then wait for a later
-response.** WaterWall's `Finish` callback tears down the line; it is not a
-send-only completion or TCP half-close signal.
+response.** WaterWall's `Finish` closes the exchange in both directions.
+A finite upload that needs a later response must use a known length.
 
 When the source sends `Finish`, HttpProxyClient may send `0\r\n\r\n` to terminate
 the chunked request. This happens only if the request header has already been
 sent, no older upload buffers or active chunk remain, normal dispatch is still
 allowed, and the response has not already completed. Advisory Pause does not
 suppress this terminal chunk.
-The node then destroys its state and forwards `Finish`; it does not retain the
-line to receive a response. An incomplete upload with older pending work is
+The node then clears its state and forwards `Finish` without waiting for a
+response. An incomplete upload with older pending work is
 closed without a terminal chunk, and final-byte delivery is not guaranteed.
 
 A terminal HTTP chunk can mark the request end without closing TCP. The
@@ -375,20 +375,19 @@ incomplete upload; the origin should consume the bytes it needs before respondin
 
 ### Response and Connection Behavior
 
-The request header is sent as soon as the following Init returns and normal
-dispatch remains allowed, including during advisory Pause. There is no
-first-payload delay, and it does not wait for transport `Est`. Every transport
-`Est` is forwarded independently, including repeats, and does not mean the proxy
-has accepted the request.
+The client submits the request header immediately after the following `Init`,
+even during advisory Pause. The header can reach the transport before the
+source receives feedback from `Init`. Each transport `Est`, including repeats,
+passes to the source independently of the proxy's acceptance decision.
 
 CONNECT holds application data until a successful final response, then relays
 opaque bytes. HTTP mode can send its body immediately after the request header
 and receive a response while uploading. Source pressure combines the latest
 next-side Pause/Resume with startup, CONNECT acceptance and active/pending upload
-holds. The source receives Resume only after both local and transport holds
-clear; neither hold can release the other. Duplicate transport notifications
-pass through when no local hold remains. Ready headers, FIFO drains and chunk
-suffixes do not wait for Resume; protocol barriers and storage bounds still apply.
+holds. A CONNECT backlog drains in order on the owner worker. The source
+receives Resume only after the last write's feedback and both holds clear.
+Duplicate transport notifications pass through when no local hold remains.
+Advisory Pause still permits ready headers, admitted uploads and chunk suffixes.
 Receive-pressure notifications toward the next side continue to pass through.
 
 Both modes remain active for the lifetime of the line: CONNECT retains its

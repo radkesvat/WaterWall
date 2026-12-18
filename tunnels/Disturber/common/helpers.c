@@ -1,3 +1,4 @@
+#include "routed_payload.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -52,7 +53,7 @@ static void disturberScheduleForwardPayload(tunnel_t *t, line_t *l, sbuf_t *buf,
                                             disturber_payload_direction_e direction)
 {
     const line_task_submit_result_e result =
-        lineScheduleTaskWithBuf(l, disturberGetForwardPayloadFn(direction), t, buf, NULL);
+        lineScheduleRoutedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), 0, t, buf, NULL);
     discard result;
 }
 
@@ -99,7 +100,7 @@ bool disturberIsWorkerPacketLine(tunnel_t *t, line_t *l)
     return tunnelchainIsWorkerPacketLine(chain, l);
 }
 
-void disturberPacketLineFinish(tunnel_t *t, line_t *l, disturber_payload_direction_e direction)
+void disturberPacketLineFinish(tunnel_t *t, line_t *l)
 {
     tunnel_chain_t *chain = tunnelGetChain(t);
     if (UNLIKELY(chain == NULL || ! chain->finalized || ! chain->contains_packet_node || l == NULL ||
@@ -109,56 +110,9 @@ void disturberPacketLineFinish(tunnel_t *t, line_t *l, disturber_payload_directi
         abortProgramNow(1);
     }
 
-    assert(chain != NULL && chain->contains_packet_node);
-    assert(lineIsOnCurrentWorker(l));
-    assert(disturberIsWorkerPacketLine(t, l));
-
-    disturber_lstate_t *ls = lineGetState(l, t);
-
-    /* A received Finish creates two terminal publication boundaries. Payload
-     * already queued in the same direction must not overtake the propagated
-     * Finish, and payload queued in the opposite direction must not reflect
-     * toward the side that sent it. Normal-line teardown closes publication by
-     * zeroing all lstate; persistent packet state needs both gates explicitly. */
-    disturber_direction_lstate_t *received = disturberGetDirectionState(ls, direction);
-    disturber_direction_lstate_t *opposite = disturberGetDirectionState(ls,
-                                                                        direction == kDisturberPayloadDirectionUpstream
-                                                                            ? kDisturberPayloadDirectionDownstream
-                                                                            : kDisturberPayloadDirectionUpstream);
-
-    received->publication_open = false;
-    if (received->held_payload != NULL)
-    {
-        lineReuseBuffer(l, received->held_payload);
-        received->held_payload = NULL;
-    }
-
-    opposite->publication_open = false;
-    if (opposite->held_payload != NULL)
-    {
-        lineReuseBuffer(l, opposite->held_payload);
-        opposite->held_payload = NULL;
-    }
-}
-
-static void disturberCloseNormalLine(tunnel_t *t, line_t *l)
-{
-    disturber_lstate_t *ls             = lineGetState(l, t);
-    const bool          init_from_next = ls->init_from_next;
-    disturberLinestateDestroy(l, ls);
-
-    /* Finish the side that received Init before notifying the owner. */
-    if (init_from_next)
-    {
-        if (lineCallWithRef(l, tunnelPrevDownStreamFinish, t))
-        {
-            tunnelNextUpStreamFinish(t, l);
-        }
-    }
-    else if (lineCallWithRef(l, tunnelNextUpStreamFinish, t))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
+    /* The worker line survives. Close both publication gates before
+     * forwarding so no held or delayed data can follow or reflect Finish. */
+    disturberLinestateDestroy(t, l);
 }
 
 void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_payload_direction_e direction)
@@ -196,7 +150,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
             dir_ls->is_deadhang = true;
             return;
         }
-        disturberCloseNormalLine(t, l);
+        tunnelCloseFrom(t, l, disturberLinestateDestroy);
         return;
     }
 
@@ -238,8 +192,10 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
              dir_name,
              ts->chance_payload_out_of_order);
 
-        sbuf_t *held_buf     = dir_ls->held_payload;
+        sbuf_t            *held_buf   = dir_ls->held_payload;
+        routing_context_t *held_route = dir_ls->held_route;
         dir_ls->held_payload = NULL;
+        dir_ls->held_route            = NULL;
 
         if (dup_buf != NULL)
         {
@@ -247,13 +203,14 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
         }
         disturberScheduleForwardPayload(t, l, buf, direction);
 
-        forward(t, l, held_buf);
+        lineDeliverRoutedPayload(l, forward, t, held_buf, held_route);
         return;
     }
 
     if (nonCryptoPercentGateStep(&dir_ls->payload_out_of_order_gate))
     {
         dir_ls->held_payload = buf;
+        dir_ls->held_route   = lineCapturePayloadRoute(l);
         if (dup_buf != NULL)
         {
             disturberScheduleForwardPayload(t, l, dup_buf, direction);
@@ -270,7 +227,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
              ts->chance_payload_delay);
         /* Fault-injection delay traffic is intentionally lossy on refusal. */
         const line_task_submit_result_e result =
-            lineScheduleDelayedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
+            lineScheduleRoutedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
         discard result;
         if (dup_buf != NULL)
         {

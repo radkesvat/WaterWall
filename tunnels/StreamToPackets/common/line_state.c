@@ -16,11 +16,28 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_poo
                                       .active            = false,
                                       .write_paused      = false};
     ipv4streamInputInit(&ls->read_input);
+    bufferbudgetInit(&ls->writer.budget,
+                     (buffer_budget_cost_t) {kStreamToPacketsWriteBytes, kStreamToPacketsWriteCharge});
+    bufferqueueInitEmpty(&ls->writer.pending);
+    bufferqueueAttachBudget(&ls->writer.pending, &ls->writer.budget);
 }
 
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
 {
+    if (wloopDeferPending(&ls->writer.wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
+    bufferqueueDestroy(&ls->writer.pending);
+    bufferbudgetAssertEmpty(&ls->writer.budget);
+    lineDiscardPayloadRoute(ls->writer.route);
     ipv4streamInputDestroy(&ls->read_input);
     bufferstreamDestroy(&ls->read_stream);
     lineZeroState(ls, sizeof(*ls));
+}
+
+void streamtopacketsRetireLine(tunnel_t *t, line_t *l)
+{
+    streamtopackets_lstate_t *ls = lineGetState(l, t);
+    if (ls->tracked)
+        streamtopacketsUnregisterLine(t, l);
+    streamtopacketsLinestateDestroy(ls);
 }

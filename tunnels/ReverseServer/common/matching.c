@@ -44,7 +44,7 @@ static bool tryMatchLocal(tunnel_t *t, reverseserver_worker_state_t *state)
         return false;
 
     // If all users already have transfers coming, keep new local links movable.
-    // Reentrant admission can have put a newer local link ahead of the companion.
+    // A newer local link can arrive before the queued companion handshake.
     if (! spare->migrated && ! reserveUser(state))
     {
         while (spare != NULL && ! spare->migrated)
@@ -66,26 +66,19 @@ static void matchWaitingUser(tunnel_t *t, wid_t wid)
     reverseserver_tstate_t       *ts    = tunnelGetState(t);
     reverseserver_worker_state_t *state = &ts->workers[wid];
     tryMatchLocal(t, state);
-    // Reentrant admission may have paired an older user. Resolve the live list again.
+    // Local matching serves the oldest user.
     if (state->users.head != NULL)
         requestSpare(t, wid, 0);
 }
 
-static void cancelTransfer(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+void reverseserverCompleteTransfer(tunnel_t *t, wid_t wid)
 {
-    reverseserver_worker_state_t *target = arg2;
-    atomicDec(&target->incoming);
-    cancelPairingNotification(arg1, arg2, arg3, reason);
-}
-
-static void completeTransfer(void *worker_ptr, void *arg1, void *arg2, void *arg3)
-{
-    discard                       arg3;
-    worker_t                     *worker = worker_ptr;
-    reverseserver_worker_state_t *target = arg2;
-    atomicDec(&target->incoming);
+    reverseserver_tstate_t *ts = tunnelGetState(t);
+    assert(currentThreadOwnsWorker(wid) && atomicLoad(&ts->workers[wid].incoming) > 0);
+    atomicDec(&ts->workers[wid].incoming);
     // A user could have arrived while this delivery still held its reservation.
-    matchWaitingUser(arg1, worker->wid);
+    if (! wloopIsQuiescing(getWorkerLoop(wid)))
+        matchWaitingUser(t, wid);
 }
 
 static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wid_t user_wid)
@@ -119,16 +112,12 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
         bufferpoolReuseBuffer(pool, body);
     }
     sbufSetLength(replay, length);
-    reverseserverLeaveWaiting(&worker_state->reverse_links, reverse_state, kReverseHalfClosed);
-    reverseserverLinestateDestroy(reverse_state);
+    // The local parser remains a participant until the original wrapper's Finish.
+    reverseserverLeaveWaiting(&worker_state->reverse_links, reverse_state, kReverseHalfMoved);
 
-    /* Pairing on the target releases the waiting reverse source. */
+    /* A worker message after replay can still precede its delivery. The
+     * companion keeps this reservation through matching or opening failure. */
     discard pipeReplayUpStreamPayload(t, reverse_line, replay);
-    /* The worker FIFO puts this release after Init and replay even if replay
-     * closed the companion. Cleanup touches only the shared reservation. */
-    const worker_message_submit_result_e result =
-        sendWorkerMessageForceQueueWithCleanup(user_wid, completeTransfer, cancelTransfer, t, target, NULL);
-    discard result;
     return true;
 }
 

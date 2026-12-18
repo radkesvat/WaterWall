@@ -359,44 +359,24 @@ static headerserver_header_parse_result_t headerserverReadConfiguredHeader(tunne
     }
 }
 
-static bool headerserverStartupStillActive(tunnel_t *t, line_t *l)
-{
-    headerserver_lstate_t *ls = lineGetState(l, t);
-    return ls->phase == kHeaderServerPhaseEstablished;
-}
-
 void headerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     headerserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->phase == kHeaderServerPhaseNone)
+    if (ls->gate.opened)
+    {
+        const headerserver_tstate_t *ts = tunnelGetState(t);
+        assert(ts->override_mode == kHeaderServerOverrideModeConstant);
+        addresscontextSetPort(lineGetDestinationAddressContext(l), ts->constant_port);
+        tunnelNextUpStreamPayload(t, l, buf);
+        return;
+    }
+
+    if (sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);
         return;
     }
-
-    if (ls->phase == kHeaderServerPhaseEstablished)
-    {
-        /* There are no callouts between opening the gate and bypassing the node. */
-        assert(ls->gate.phase == kNextInitGateStarting);
-        next_init_gate_input_t result = nextinitgateSubmit(&ls->gate, &buf);
-        if (UNLIKELY(result == kNextInitGateRejected))
-        {
-            LOGW("HeaderServer: closing connection: next-Init backlog admission refused "
-                 "(queued_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, queued_charge_bytes=%zu, "
-                 "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
-                 bufferqueueGetLength(&ls->gate.pending),
-                 sbufGetLength(buf),
-                 ls->gate.limits.bytes,
-                 bufferqueueGetCharge(&ls->gate.pending),
-                 sbufGetQueueCharge(buf),
-                 ls->gate.limits.charge);
-            lineReuseBuffer(l, buf);
-            headerserverCloseLineFromProtocolError(t, l);
-        }
-        return;
-    }
-
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
     bufferstreamPush(&ls->read_stream, buf);
 
@@ -408,15 +388,9 @@ void headerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (result == kHeaderServerHeaderParseError)
     {
-        headerserverCloseLineFromProtocolError(t, l);
+        tunnelCloseFrom(t, l, headerserverLinestateDestroy);
         return;
     }
 
-    sbuf_t *first = bufferstreamFullRead(&ls->read_stream);
-    ls->phase     = kHeaderServerPhaseEstablished;
-    if (nextinitgateOpen(&ls->gate, t, l, first, headerserverStartupStillActive) == kNextInitGateReady)
-    {
-        headerserverLinestateDestroy(lineGetState(l, t));
-        tunnelBypassLine(t, l);
-    }
+    headerserverOpen(t, l, bufferstreamFullRead(&ls->read_stream));
 }

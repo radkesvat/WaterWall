@@ -35,9 +35,8 @@ line before Init. WireGuard carriers and persistent packet lines consume no user
 connection or inner-IP reservations. Source-IP admission uses the preserved inner
 client source, so endpoint roaming does not change IP slots.
 
-`UserController` is bidirectional: it works whether the line is initiated from its `prev` side (an upstream `Init`) or
-its `next` side (a downstream `Init`), and it records that origin per line. The origin matters for traffic accounting —
-see [Direction Awareness](#direction-awareness-upload-vs-download).
+On normal lines `Init` arrives from `prev`. The controller handles payloads
+in both directions. See [Direction Awareness](#direction-awareness-upload-vs-download).
 
 `UserController` does not open sockets; it requires both a `prev` and a `next` node.
 
@@ -179,13 +178,15 @@ that head became eligible supplies only ordinary burst credit. Canceling or paus
 clamps transferable credit to ordinary capacity. Payloads over 65,535 bytes are refused in datagram mode; smaller
 protocol-specific limits still apply.
 
-Retained data, prepared fragments and queue entries share these hard resource limits in both directions combined:
+Both directions share the following limits. Allocation charge includes
+prepared fragments and the source, destination, names and ports kept for
+each queued datagram. Each direction with queued work needs one ticket.
 
-| Scope | Logical bytes | Allocation charge | Buffers | Queued direction tickets |
-| --- | ---: | ---: | ---: | ---: |
-| One managed line | 1 MiB | 2 MiB | 256 | 2 |
-| One user in one AuthenticationClient | 4 MiB | 8 MiB | 1024 | 1024 |
-| One AuthenticationClient | 64 MiB | 128 MiB | 16384 | 16384 |
+| Scope | Logical bytes | Allocation charge | Queued direction tickets |
+| --- | ---: | ---: | ---: |
+| One managed line | 1 MiB | 2 MiB | 2 |
+| One user in one AuthenticationClient | 4 MiB | 8 MiB | 1024 |
+| One AuthenticationClient | 64 MiB | 128 MiB | 16384 |
 
 These are resource ceilings, not configurable bandwidth rates. Stream admission refusal closes the affected line and
 discards retained bytes. Datagram overflow drops only the newly refused datagram; accepted FIFO entries survive.
@@ -221,7 +222,7 @@ on all manual instances.
 
 Internal creators instead bind `usercontrollerSetPayloadModeResolver(controller, owner, resolver)` immediately after
 construction, before preparation. A configured mode and a resolver cannot both be supplied. The pure owner-worker
-metadata query runs once in either Init direction; every mode source is resolved and saved before admission or forwarding.
+metadata query runs once during upstream Init. The controller saves its result before admission or forwarding.
 The saved mode also governs later promotion and cannot change with destination metadata.
 SOCKS/Trojan/VLESS resolve initialized TCP versus decoded UDP remote-line roles; HTTP fixes stream mode.
 WireGuardServer's private connection pipeline selects stream for PTC-owned inner TCP lines and datagram for inner UDP
@@ -229,18 +230,10 @@ lines. Its binding helper attaches the account before Init. Packet lines and enc
 
 ### Direction Awareness (Upload vs Download)
 
-`UserController` records, per line, which side the line was initiated from, and uses it to map traffic to the user's
-upload and download counters correctly. "Upload" means traffic leaving the user toward the far side; "download" means
-traffic arriving at the user. The user always sits on the side the line started from.
-
-| Line origin | Initiated by | Upstream payload counts as | Downstream payload counts as |
-|---|---|---|---|
-| From `prev` (upstream `Init`) | a head/prev adapter such as `UdpListener` | upload | download |
-| From `next` (downstream `Init`) | a next-side normal-line creator | download | upload |
-
-The forward row applies to authenticated servers and WireGuardServer's inner
-connection pipeline. A reverse-origin normal line reverses this directional
-accounting; quota enforcement otherwise follows the same lifecycle.
+The authenticated user is on the `prev` side of the normal line.
+Upstream payload counts as upload. Downstream payload counts as download.
+This rule also covers inner connections created by WireGuardServer’s
+connection pipeline. Either side can finish the stream.
 
 ## Implementation details
 
@@ -262,14 +255,12 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
 
 ### Lifecycle Behavior
 
-- On `Init` from either side, the node initializes its line state, records the origin direction, resolves and saves the
-  payload mode, and reads the current user handle. An unresolved mode rejects even an anonymous line. For an authenticated
-  line it atomically checks all limits and reserves a connection slot (and an IP slot).
-  On an upstream `Init` (line from `prev`) it forwards `tunnelNextUpStreamInit()` on success and, on rejection, finishes
-  the prev side. On a downstream `Init` (line from `next`) it forwards `tunnelPrevDownStreamInit()` on success and, on
-  rejection, finishes the next side. In both cases the rejection path destroys its own line state and never opens the
-  far side. Lines that carry no user handle at `Init` pass through unmanaged and can be promoted later through the
-  [programmatic promotion API](#programmatic-promotion-api).
+- At upstream `Init`, the controller resolves and saves the payload mode
+  and reads the current user handle. An unusable mode rejects even an
+  anonymous line. For an authenticated user the controller checks all
+  limits and reserves the connection and IP slots atomically. Success
+  forwards `Init` upstream. Rejection closes only the initialized path.
+  An anonymous line can use the [promotion API](#programmatic-promotion-api) later.
 
 - On positive payload arrival, it observes first use and checks eligibility before retaining any data. It prepares exact
   delivery, then commits bandwidth and quota immediately before handoff. A final quota-exhausting candidate is forwarded
@@ -351,6 +342,6 @@ Source-backed metadata:
 
 ### Splice support
 
-Unmanaged and unlimited immediate payloads pass through opaquely in both directions. Shaped queues preserve whole datagrams and split streams through `sbufMoveRangeTo()`, including private pipes with ordinary fallback. Prepared output remains budgeted until handoff or discard. Traffic accounting uses logical payload bytes, including resident prefixes, with the existing reversed upload/download mapping for lines started from next. Rejection recycles the still-owned buffer and discards its private-pipe bytes before closing through the existing lifecycle.
+Unmanaged and unlimited immediate payloads pass through opaquely in both directions. Shaped queues preserve whole datagrams and split streams through `sbufMoveRangeTo()`, including private pipes with ordinary fallback. Prepared output remains budgeted until handoff or discard. Traffic accounting uses logical payload bytes, including resident prefixes. Rejection recycles the still-owned buffer and discards its private-pipe bytes before closing through the existing lifecycle.
 
 Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.

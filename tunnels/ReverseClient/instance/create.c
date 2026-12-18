@@ -13,12 +13,8 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onPrepare  = reverseclientTunnelOnPrepair;
     t->fnInitU    = &reverseclientTunnelUpStreamInit;
-    t->fnEstU     = &reverseclientTunnelUpStreamEst;
-    t->fnFinU     = &reverseclientTunnelUpStreamFinish;
-    t->fnPayloadU = &reverseclientTunnelUpStreamPayload;
-    t->fnPauseU   = &reverseclientTunnelUpStreamPause;
-    t->fnResumeU  = &reverseclientTunnelUpStreamResume;
 
     t->fnEstD     = &reverseclientTunnelDownStreamEst;
     t->fnFinD     = &reverseclientTunnelDownStreamFinish;

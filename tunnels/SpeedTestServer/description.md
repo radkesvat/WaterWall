@@ -113,8 +113,8 @@ Matching client side:
   Default: `1000`
 
 - `json-summary` `(boolean)`
-  Default value for JSON-style per-stream summaries. A client `HELLO` with `json-summary` enabled can also request this
-  per line.
+  Initial setting for JSON summaries. The first valid `HELLO` sets the summary mode for this stream. A clear JSON flag
+  turns summaries in this format off even if the server setting is `true`.
   Default: `false`
 
 - `quiet` `(boolean)`
@@ -279,7 +279,7 @@ At the end of the download interval, the server sends:
 - download `END`
 - sender `REPORT`
 
-The line closes only after every requested direction has finished and every required report has been sent.
+In UDP mode the server sends three copies of each final `END` and `REPORT` while the stream stays open.
 
 #### Stream and datagram framing
 
@@ -291,14 +291,16 @@ payloads as a byte stream.
 
 #### Finish behavior
 
-If upstream closes before a complete test, the server destroys only its own per-line state. It does not destroy the
-`line_t`, because that line was created by the listener or another upstream adapter.
+The server borrows each incoming line. It counts a stream once all
+requested directions have finished and it has submitted a `REPORT` for
+each one. A peer can close as soon as it receives the last required
+report. The server still records the completed stream and its statistics,
+even if that close interrupts the remaining UDP copies.
 
-When the server completes or fails a test itself, it:
-
-- sends any final protocol bytes that are still required
-- destroys its own line state
-- forwards downstream `Finish`
+A received `Finish` releases local state and stops reporting. On local
+completion or failure, the server submits the final protocol frames and
+requests close. The runtime orders downstream `Finish` after that output.
+A pending report timer cannot restart a retired stream.
 
 ### Node Metadata
 

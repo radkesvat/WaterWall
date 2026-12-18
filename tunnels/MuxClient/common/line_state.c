@@ -11,7 +11,6 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
     if (! is_child)
     {
         parent_state              = memoryAllocateZero(sizeof(*parent_state));
-        parent_state->t           = t;
         parent_state->memory_charge = muxMemoryInitParent(&ts->memory_budget,
                                                           &parent_state->child_queue_budget,
                                                           ts->parent_buffer_limit,
@@ -21,6 +20,7 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
         parent_state->child_map = muxclient_child_map_t_init();
     }
     *ls = (muxclient_lstate_t) {.l                    = l,
+                                .t                    = t,
                                 .parent               = NULL,
                                 .child_prev           = NULL,
                                 .child_next           = NULL,
@@ -55,6 +55,7 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
 
 void muxclientLinestateDestroy(muxclient_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->startup);
     if (UNLIKELY(ls->deferred_close.line != NULL))
     {
         LOGF("MuxClient: destroying state with a pending child notification");
@@ -135,7 +136,7 @@ void muxclientLinestateDestroy(muxclient_lstate_t *ls)
         muxParentOutputDestroy(&ls->parent_state->output, lineGetBufferPool(ls->l));
         muxclient_child_map_t_drop(&ls->parent_state->child_map);
         splicestreamDestroy(ls->parent_state->read_stream);
-        muxclient_tstate_t *ts = tunnelGetState(ls->parent_state->t);
+        muxclient_tstate_t *ts = tunnelGetState(ls->t);
         muxMemoryRelease(&ts->memory_budget, ls->parent_state->memory_charge);
         memoryFree(ls->parent_state);
         ls->parent_state = NULL;

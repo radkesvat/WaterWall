@@ -33,12 +33,6 @@ int tunnelsAbortRouterGeoipUnopenedDatabaseCase(void)
     return 0;
 }
 
-static void acceptForwardedEst(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-}
-
 int tunnelsAbortRouterTargetEstCase(void)
 {
     // Exercise Router's callback registration. A regression that forwards
@@ -49,25 +43,14 @@ int tunnelsAbortRouterTargetEstCase(void)
     {
         return kAbortCaseAllocationFailed;
     }
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
-    if (l == NULL)
-    {
-        t->onDestroy(t, wwLifecycleStartupRollback());
+    tunnel_t *branch = tunnelCreate(NULL, 0, 0);
+    if (branch == NULL)
         return kAbortCaseAllocationFailed;
-    }
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive                  = true;
-    l->wid                    = 0;
-    router_lstate_t *ls       = lineGetState(l, t);
-    tunnel_t         fallback = {.fnEstU = acceptForwardedEst};
-    tunnel_t         branch   = {.fnEstU = acceptForwardedEst};
-    tunnelBind(t, &fallback);
-    tunnelBindDown(t, &branch);
-    ls->selected = &branch;
-    tunnelUpStreamEst(t, l);
-
-    memoryFreeAligned(l);
-    t->onDestroy(t, wwLifecycleStartupRollback());
+    line_t *line = tunnelsAbortPacketLine(t, branch);
+    if (line == NULL)
+        return kAbortCaseAllocationFailed;
+    router_lstate_t *ls = lineGetState(line, t);
+    ls->selected        = branch;
+    tunnelUpStreamEst(t, line);
     return 0;
 }

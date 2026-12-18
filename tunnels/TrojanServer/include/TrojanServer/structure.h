@@ -57,13 +57,6 @@ typedef enum trojanserver_branch_e
     kTrojanServerBranchFallback
 } trojanserver_branch_t;
 
-typedef enum trojanserver_close_origin_e
-{
-    kTrojanServerCloseInternal = 0,
-    kTrojanServerCloseFromPrev,
-    kTrojanServerCloseFromNext
-} trojanserver_close_origin_t;
-
 typedef enum trojanserver_auth_result_e
 {
     kTrojanServerAuthRejected = 0,
@@ -108,11 +101,9 @@ typedef struct trojanserver_lstate_s
     trojanserver_phase_t     phase;
     trojanserver_branch_t    branch;
 
-    /* The client pump serializes parser/branch-Init input and permission reentry. */
+    /* Independent UDP and fallback continuations can still receive input. */
     bool pumping : 1;
-    bool branch_initializing : 1;
     bool next_initialized : 1;
-    bool next_established : 1;
     bool prev_est_sent : 1; // Est has been sent toward prev on the client line.
 
     /* UDP aggregates backend pressure and maps client permission to each backend.
@@ -123,14 +114,11 @@ typedef struct trojanserver_lstate_s
     bool prev_pause_sent : 1; // Association pressure was sent toward the carrier source.
     bool next_pause_sent : 1; // Current client pressure was delivered to this producer.
 
-    bool remote_permissions_dirty : 1; // A pressure change or new backend needs a scan.
-
     /* Parser and authentication flags use the same group. */
     bool first_payload_seen : 1;
     bool short_password : 1;
     bool credential_accepted : 1;
     bool frame_ready : 1;
-    bool frame_selected : 1;
 
     /* The reader owns initial/UDP input and accounts for the cached header.
      * CONNECT/fallback transfer unread input to pending_up before binding the
@@ -141,11 +129,12 @@ typedef struct trojanserver_lstate_s
     uint8_t           header[kTrojanMaxRequestLen];
     uint16_t          body_length;
 
-    /* The map owns backend lines; selected_remote borrows the current frame's
-     * backend. Replies are framed and handed to the client synchronously. */
+    /* The client counts handoffs to all backend creators. Each backend
+     * counts its own share until delivery or forced settlement. */
     trojanserver_remote_map_t udp_remote_lines;
-    line_t                   *selected_remote;
     size_t                    paused_remotes;
+    uint16_t                  pending_udp;
+    wloop_deferred_t          input_wake;
 
     /* Backend-side association: holds a physical client reference through cleanup. */
     line_t                    *client_line;
@@ -156,9 +145,8 @@ typedef struct trojanserver_lstate_s
     char         *auth_username;
     char         *auth_password;
 
-    /* Intentional delay owns a real producer backlog. At zero delay this queue
-     * only preserves branch-Init/reentry order within the active dispatch.
-     * Source Finish admits at most one final upstream batch. */
+    /* Holds the branch startup transcript, delayed batches and any input
+     * submitted directly while the caller drives a zero-delay replay. */
     fallback_replay_t fallback;
 } trojanserver_lstate_t;
 

@@ -1,42 +1,50 @@
 #include "internal.h"
 
-void trojanserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
+void trojanserverDetachBackend(tunnel_t *t, trojanserver_lstate_t *remote)
 {
-    trojanserver_lstate_t *remote = lineGetState(remote_l, t);
-    assert(remote->line_kind == kTrojanServerLineKindUdpRemote);
-    lineRef(remote_l);
-    line_t *client_l = remote->client_line; // Persistent association reference remains held through cleanup.
-    trojanserver_lstate_t *client           = lineGetState(client_l, t);
-    bool                   next_initialized = remote->next_initialized;
+    line_t *client_l = remote->client_line;
+    if (client_l == NULL)
+        return;
+    trojanserver_lstate_t *client = lineGetState(client_l, t);
     trojanserver_remote_map_t_erase(&client->udp_remote_lines, remote->remote_key);
+    remote->client_line = NULL;
     if (remote->next_paused)
     {
         assert(client->paused_remotes != 0);
         --client->paused_remotes;
     }
-    if (client->selected_remote == remote_l)
-        client->selected_remote = NULL;
-    remote->client_line = NULL;
-    trojanserverLinestateDestroy(remote);
-    if (close_next && next_initialized)
-        tunnelNextUpStreamFinish(t, remote_l);
-    lineDestroy(remote_l);
-    /* Pump admission suppresses restart during whole-association teardown. */
-    if (lineIsAlive(client_l))
-        trojanserverPump(t, client_l);
+    assert(client->pending_udp >= remote->pending_udp);
+    client->pending_udp -= remote->pending_udp;
+    if (lineCanStartWork(client_l, t))
+    {
+        /* A selected datagram lost before delivery is a carrier error.
+         * Independent idle loss only removes this backend's contribution. */
+        if (remote->pending_udp != 0)
+            trojanserverCloseLineBidirectional(t, client_l);
+        else
+            trojanserverReconcileSource(t, client);
+    }
     lineUnref(client_l);
-    lineUnref(remote_l);
 }
 
-void trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client)
+void trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client, bool orderly)
 {
-    /* Removal happens before callbacks. Restart from the authoritative map:
-     * nested cleanup may remove any sibling, so no raw snapshot survives. */
-    while (trojanserver_remote_map_t_size(&client->udp_remote_lines) != 0)
+    /* Detach the entire group before any notification. Each backend owns
+     * its key until its queued close or a competing Finish actually runs. */
+    c_foreach(i, trojanserver_remote_map_t, client->udp_remote_lines)
     {
-        line_t *remote = trojanserver_remote_map_t_begin(&client->udp_remote_lines).ref->second;
-        trojanserverCloseUdpRemoteLineInternal(t, remote, true);
+        trojanserver_lstate_t *remote = lineGetState(i.ref->second, t);
+        assert(remote->client_line == client->line);
+        remote->client_line = NULL;
+        remote->phase       = kTrojanServerPhaseClosing;
+        /* On orderly Finish the backend still owes its already submitted
+         * datagrams. Protocol rejection and forced cleanup cancel the batch. */
+        if (! orderly)
+            remote->pending_udp = 0;
+        lineUnref(client->line);
     }
+    c_foreach(i, trojanserver_remote_map_t, client->udp_remote_lines)
+        tunnelCloseFrom(t, i.ref->second, trojanserverCleanup);
 }
 
 line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, trojanserver_lstate_t *client,
@@ -48,7 +56,7 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserver_remote_key_t lookup  = {.address = *target, .hash = calcHashBytes(client->header, target->consumed)};
     trojanserver_remote_map_t_iter it = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
     if (it.ref != NULL)
-        return it.ref->second;
+        return lineCanStartWork(it.ref->second, t) ? it.ref->second : NULL;
     trojanserver_remote_key_t *key = memoryAllocate(sizeof(*key));
     *key                           = lookup;
     line_t                *line    = lineCreateForTunnel(t, lineGetWID(client_l));
@@ -64,54 +72,59 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserverApplyDestinationContext(line, target, true);
     trojanserver_remote_map_t_result result = trojanserver_remote_map_t_insert(&client->udp_remote_lines, key, line);
     if (UNLIKELY(! result.inserted))
-        goto unpublished;
-    client->selected_remote = line;
-    if (client->prev_paused)
-        client->remote_permissions_dirty = true;
-    lineRef(line);
-    remote->next_initialized = true;
+    {
+        remote->client_line = NULL;
+        lineUnref(client_l);
+        tunnelCloseFrom(t, line, trojanserverCleanup);
+        return NULL;
+    }
+    /* The creator keeps this line through startup. Reverse Finish waits
+     * for the client frame or parser wake to return. The backend delivery
+     * below checks for a receiver that retired during Init or Pause. */
     tunnelNextUpStreamInit(t, line);
-    /* Client teardown closes every registered backend before returning. */
-    bool remote_alive = lineIsAlive(line);
-    assert(! remote_alive || remote->client_line == client_l);
-    lineUnref(line);
-    return remote_alive ? line : NULL;
-
-unpublished:
-    /* No map membership or next Init: settle only this creator's resources. */
-    remote->client_line = NULL;
-    trojanserverLinestateDestroy(remote);
-    lineDestroy(line);
-    lineUnref(client_l);
-    trojanserverCloseLineBidirectional(t, client_l);
-    return NULL;
+    if (client->prev_paused)
+    {
+        remote->next_pause_sent = true;
+        tunnelNextUpStreamPause(t, line);
+    }
+    return line;
 }
 
-/* Restart traversal after every callback: no iterator or unretained sibling
- * pointer survives notifications, which may close or create other backends. */
-bool trojanserverNotifyRemotePermission(tunnel_t *t, trojanserver_lstate_t *ls)
+void trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *remote, sbuf_t *buf)
 {
-    if (! ls->remote_permissions_dirty)
-        return false;
-
-    c_foreach(i, trojanserver_remote_map_t, ls->udp_remote_lines)
+    line_t *client_l = remote->client_line;
+    if (client_l == NULL)
     {
-        trojanserver_lstate_t *remote = lineGetState(i.ref->second, t);
-        if (remote->next_pause_sent == ls->prev_paused)
-            continue;
-
-        line_t *notify          = i.ref->second;
-        remote->next_pause_sent = ls->prev_paused;
-        lineRef(notify);
-        if (ls->prev_paused)
-            tunnelNextUpStreamPause(t, notify);
+        /* This delivery precedes managed backend close. The dispatcher
+         * still checks its selected receiver and owns the route snapshot.
+         * No reply or failure may follow the detached link. */
+        if (remote->pending_udp == 0)
+            lineReuseBuffer(l, buf);
         else
-            tunnelNextUpStreamResume(t, notify);
-        lineUnref(notify);
-        return true;
+        {
+            --remote->pending_udp;
+            tunnelNextUpStreamPayload(t, l, buf);
+        }
+        return;
     }
-
-    /* Only a callback-free pass proves every backend has the latest permission. */
-    ls->remote_permissions_dirty = false;
-    return false;
+    trojanserver_lstate_t *client = lineGetState(client_l, t);
+    assert(remote->pending_udp != 0 && client->pending_udp != 0);
+    --remote->pending_udp;
+    --client->pending_udp;
+    if (! lineCanStartWork(client_l, t))
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
+    /* The selected receiver may have refused Init or its initial Pause,
+     * or may retire during the write. Its Finish can still be queued. */
+    if (tunnelNeighborIsAttached(t, l, true))
+    {
+        tunnelNextUpStreamPayload(t, l, buf);
+        if (tunnelNeighborIsAttached(t, l, true))
+            return;
+    }
+    else
+        lineReuseBuffer(l, buf);
+    trojanserverCloseLineBidirectional(t, client_l);
 }

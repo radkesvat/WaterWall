@@ -102,10 +102,11 @@ This authenticated TLS 1.3 handoff is wire-incompatible with earlier unpublished
 `TlsClient` invokes a separate completion callback once to start takeover. Neither TLS completion
 nor Reality activation emits another `Est`.
 
-Application input can arrive after `Init` and before transport `Est`. Early plaintext and input
-that arrives during another write wait in order. The queue allows up to 2 MiB of logical bytes
+Application input can arrive after `Init` and before transport `Est`. RealityClient queues
+early plaintext before takeover. It also checks plaintext submitted during another write
+against the same limits when the worker delivers it. The queue allows up to 2 MiB of logical bytes
 and 8 MiB of allocation charge, including the active queued buffer. Exceeding either limit
-closes the line through its owner. After takeover, the writer drains the queue in order
+causes RealityClient to request close. After takeover, the writer drains the queue in order
 without waiting for advisory `Resume`. A direct write can exceed the queue limits.
 
 The first retained plaintext buffer is published before requesting source Pause. Once authenticated activation and
@@ -122,12 +123,23 @@ TLS 1.2 then follows the existing immediate release path. For TLS 1.3, `RealityC
 
 From takeover onward, upstream payload is AEAD-encrypted and framed as TLS application-data records; downstream records are authenticated, decrypted, and forwarded as cleartext. Each direction accepts only its next implicit 64-bit sequence number. Duplicate, deleted, reordered, reflected, or cross-connection records fail authentication and close an authorized line. Counters never wrap.
 
-Shutdown is role-specific. Before an authenticated TLS 1.3 ACK, local finish, cover TLS close, malformed cover input, or raw wire finish closes without a synthetic Reality alert. After handoff, a local upstream finish destroys Reality state and finishes only the wire side; it never synthesizes `close_notify`. An authenticated server `close_notify` is consumed without a response, then RealityClient immediately destroys its state and closes both still-open sides. It never waits for a later TCP FIN, so an authenticated peer cannot pin the connection open by withholding FIN. Authenticated record corruption detected locally is the client's only alert-producing path and emits at most one TLS-shaped fatal `bad_record_mac` before both sides close; a received fatal alert likewise closes both sides immediately without a response. No setting controls this policy.
+Before an authenticated TLS 1.3 ACK, local finish, cover TLS close, malformed
+input or raw wire finish closes without a synthetic Reality alert.
 
-All these paths borrow the original normal line, including TLS handshake and takeover. A terminal WaterWall `Finish`
-received during the final alert handoff immediately retires local state and finishes the still-open direction before
-returning. A wire-side Finish reaches the line owner synchronously; an owner-side Finish never reflects back to it.
-The suspended alert sender stops when the exact line or its Reality association has retired.
+A local upstream `Finish` closes only the wire side. A raw wire `Finish` closes
+only the local side. An authenticated peer `close_notify` or fatal alert starts
+closure of both open sides without a reply or a wait for TCP EOF. Only a
+locally detected authenticated record error can produce one fatal `bad_record_mac`.
+No setting changes this policy.
+
+The TLS handshake, takeover and application path borrow one normal line.
+The client marks the connection terminal before submitting its final alert.
+That alert stays ahead of wire `Finish` even when delivery is queued.
+A competing close cannot interrupt the active callback or cause a second
+alert. A received `Finish` never returns toward its sender.
+
+The last plaintext write can leave a queued Pause. The client waits for that
+feedback before releasing its source.
 
 Reality automatically limits each application plaintext fragment to `16384` bytes and immediately splits larger WaterWall payload callbacks without buffering across callbacks. The visible takeover layout follows the negotiated cover TLS profile:
 

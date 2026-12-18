@@ -56,9 +56,17 @@ static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, bool stopping)
     queue->batch_end = queue->tail;
     while (queue->head != NULL && (stopping || (queue->batch_end != NULL && ! queue->quiesced)))
     {
-        line_t *line = muxDeferredCloseTake(queue, queue->head);
-        if (lineIsAlive(line))
-            queue->deliver(queue->tunnel, line, stopping);
+        mux_deferred_close_t *item = queue->head;
+        line_t               *line = muxDeferredCloseTake(queue, item);
+        if (lineCanStartWork(line, queue->tunnel))
+        {
+            /* The dispatch wake can itself have yielded with older Init,
+             * pressure or a competing Finish still in its FIFO. */
+            if (! stopping && ! tunnelDispatchCanStartBatch(line))
+                muxDeferredCloseAdd(queue, item, line);
+            else
+                queue->deliver(queue->tunnel, line, stopping);
+        }
         lineUnref(line);
     }
     queue->batch_end = NULL;

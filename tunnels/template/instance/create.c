@@ -10,14 +10,14 @@ tunnel_t *templateTunnelCreate(node_t *node)
         return NULL;
     }
 
+    /* This Layer 4 example lists the supported callbacks. A production
+     * relay can inherit unchanged Payload, Est, Pause and Resume handlers. */
     t->fnInitU    = &templateTunnelUpStreamInit;
-    t->fnEstU     = &templateTunnelUpStreamEst;
     t->fnFinU     = &templateTunnelUpStreamFinish;
     t->fnPayloadU = &templateTunnelUpStreamPayload;
     t->fnPauseU   = &templateTunnelUpStreamPause;
     t->fnResumeU  = &templateTunnelUpStreamResume;
 
-    t->fnInitD    = &templateTunnelDownStreamInit;
     t->fnEstD     = &templateTunnelDownStreamEst;
     t->fnFinD     = &templateTunnelDownStreamFinish;
     t->fnPayloadD = &templateTunnelDownStreamPayload;

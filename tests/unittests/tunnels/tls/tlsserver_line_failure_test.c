@@ -11,6 +11,7 @@
  * branch has received Init at that point, so nothing may be sent upstream.
  */
 #include "TlsServer/structure.h"
+#include "fixtures/managed_lines.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
@@ -84,6 +85,7 @@ enum
 typedef struct tlsserver_fixture_s
 {
     twf_worker_env_t env;
+    tunnel_chain_t  *chain;
     twf_trace_t      trace;
     SSL_CTX         *ssl_ctx;
     SSL_CTX         *ssl_ctx_slot[1];
@@ -113,6 +115,9 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
     fixture->tls->fnFinU  = &tlsserverTunnelUpStreamFinish;
     fixture->tls->fnFinD  = &tlsserverTunnelDownStreamFinish;
 
+    tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
+    fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
+    fixture->tls->fnPayloadD     = tlsserverTunnelDownStreamPayload;
     tlsserver_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->handshake_timeout_ms     = kTestHandshakeTimeoutMs;
@@ -123,6 +128,7 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
 static void fixtureTeardown(tlsserver_fixture_t *fixture)
 {
     twfRequireNoLeakedBuffers();
+    twfChainDestroy(fixture->chain);
     SSL_CTX_free(fixture->ssl_ctx);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->tls);
@@ -137,12 +143,12 @@ static void caseHandshakeDeadlineTimerFails(void)
     tlsserver_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    line_t        *l             = twfLineCreate(fixture.tls->lstate_size);
+    line_t        *l             = twfObservedLine(fixture.prev);
     const uint32_t refc_at_start = twfLineRefCount(l);
 
     g_timer_fails = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tlsserverTunnelUpStreamInit(fixture.tls, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     g_timer_fails = false;
 
     twfRequireEqualText(fixture.trace.seq, "f", "the failing line did not close exactly the previous side");
@@ -150,16 +156,16 @@ static void caseHandshakeDeadlineTimerFails(void)
     twfRequireEqualU32(fixture.trace.next_finish, 0, "the protected branch received Finish it never opened");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "the previous side was not finished exactly once");
     twfRequireLineStateZeroed(l, fixture.tls, "the failing TlsServer line state was not zeroed");
-    twfRequireEqualU32(twfLineRefCount(l), refc_at_start, "the line reference count did not return to its start");
+    twfRequireEqualU32(twfLineRefCount(l), refc_at_start - 1U, "the failed line retained more than its observer");
     twfRequireNoLeakedBuffers();
 
-    twfLineDestroy(l);
+    twfReleaseObservedLine(l);
 
     // A second line must still initialize normally once the allocator recovers.
     memoryZero(&fixture.trace, sizeof(fixture.trace));
-    line_t *sibling = twfLineCreate(fixture.tls->lstate_size);
+    line_t *sibling = twfObservedLine(fixture.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(sibling), IP_PROTO_TCP);
-    tlsserverTunnelUpStreamInit(fixture.tls, sibling);
+    tunnelNextUpStreamInit(fixture.prev, sibling);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though its timer was armed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open the protected branch");
@@ -168,9 +174,9 @@ static void caseHandshakeDeadlineTimerFails(void)
     twfRequire(sibling_ls->handshake_deadline_timer != NULL,
                "the sibling line published an armed deadline with no timer");
 
-    tlsserverLinestateDestroy(sibling_ls);
+    tunnelCloseFrom(fixture.prev, sibling, NULL);
     twfRequireLineStateZeroed(sibling, fixture.tls, "the sibling line state was not zeroed");
-    twfLineDestroy(sibling);
+    twfReleaseObservedLine(sibling);
 
     fixtureTeardown(&fixture);
 }
@@ -180,20 +186,20 @@ static void caseTlsAllocationFails(unsigned bio_failure, bool ssl_failure)
     twfSetCase("detached BIOs are released after partial TLS initialization");
     tlsserver_fixture_t fixture;
     fixtureSetup(&fixture);
-    line_t *line    = twfLineCreate(fixture.tls->lstate_size);
+    line_t *line    = twfObservedLine(fixture.prev);
     g_bio_calls     = 0;
     g_bio_failure   = bio_failure;
     g_ssl_fails     = ssl_failure;
     g_tls_injection = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tlsserverTunnelUpStreamInit(fixture.tls, line);
+    tunnelNextUpStreamInit(fixture.prev, line);
     g_tls_injection = false;
     twfRequire(g_detached_bios[0] == NULL && g_detached_bios[1] == NULL,
                "a detached BIO leaked when SSL_new or another BIO allocation failed");
     twfRequire(fixture.trace.prev_finish == 1 && fixture.trace.next_init == 0,
                "allocation failure must close only the initialized side");
     twfRequireLineStateZeroed(line, fixture.tls, "partial TLS initialization retained state");
-    twfLineDestroy(line);
+    twfReleaseObservedLine(line);
     fixtureTeardown(&fixture);
 }
 
@@ -207,12 +213,12 @@ static void caseZeroTimeoutNeedsNoTimer(void)
     tlsserver_tstate_t *ts   = tunnelGetState(fixture.tls);
     ts->handshake_timeout_ms = 0;
 
-    line_t *l = twfLineCreate(fixture.tls->lstate_size);
+    line_t *l = twfObservedLine(fixture.prev);
 
     // Even with every timer allocation failing, a line that needs no deadline must open normally.
     g_timer_fails = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tlsserverTunnelUpStreamInit(fixture.tls, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     g_timer_fails = false;
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "a line that needs no deadline was closed anyway");
@@ -221,8 +227,8 @@ static void caseZeroTimeoutNeedsNoTimer(void)
     tlsserver_lstate_t *ls = lineGetState(l, fixture.tls);
     twfRequire(ls->handshake_deadline_timer == NULL, "a zero timeout still created a timer");
 
-    tlsserverLinestateDestroy(ls);
-    twfLineDestroy(l);
+    tunnelCloseFrom(fixture.prev, l, NULL);
+    twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
 }
 
@@ -233,10 +239,10 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
     fixtureSetup(&fixture);
     tlsserver_tstate_t *ts   = tunnelGetState(fixture.tls);
     ts->handshake_timeout_ms = 0;
-    line_t        *l         = twfLineCreate(fixture.tls->lstate_size);
+    line_t        *l         = twfObservedLine(fixture.prev);
     const uint32_t refs      = twfLineRefCount(l);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tlsserverTunnelUpStreamInit(fixture.tls, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     tlsserver_lstate_t *ls     = lineGetState(l, fixture.tls);
     const unsigned      count  = dimension == 0 ? 1 : 2048;
     const uint32_t      length = dimension == 0 ? 2 * 1024 * 1024 : dimension == 1 ? 0 : 1;
@@ -247,7 +253,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, length, 0);
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
-        tlsserverTunnelDownStreamPayload(fixture.tls, l, buf);
+        tunnelPrevDownStreamPayload(fixture.next, l, buf);
     }
     twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
                    bufferqueueGetLength(&ls->pending_down) == (size_t) count * length &&
@@ -265,7 +271,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
         twfRequire(sbufGetQueueCharge(buf) == remaining, "filler did not reach exact pending charge limit");
-        tlsserverTunnelDownStreamPayload(fixture.tls, l, buf);
+        tunnelPrevDownStreamPayload(fixture.next, l, buf);
         twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
                        bufferqueueGetLength(&ls->pending_down) == (size_t) (count + 1) * length &&
                        bufferqueueGetEntryCount(&ls->pending_down) == count + 1 &&
@@ -283,18 +289,19 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbuf_t        *buf          = bufferpoolGetBestFit(fixture.env.pool, extra_length, 0);
         sbufSetLength(buf, extra_length);
         memorySet(sbufGetMutablePtr(buf), 0x72, extra_length);
-        tlsserverTunnelDownStreamPayload(fixture.tls, l, buf);
-        twfRequireEqualText(fixture.trace.seq, "IFf", "pending plaintext overflow did not close both open sides");
+        tunnelPrevDownStreamPayload(fixture.next, l, buf);
+        twfRequireEqualText(
+            fixture.trace.seq, "IfF", "pending plaintext overflow did not return downstream before queued Finish");
     }
     else
     {
-        tlsserverTunnelUpStreamFinish(fixture.tls, l);
+        tunnelCloseFrom(fixture.prev, l, NULL);
         twfRequireEqualText(fixture.trace.seq, "IF", "ordinary close reflected toward the finished source");
     }
     twfRequireLineStateZeroed(l, fixture.tls, "pending plaintext survived close");
-    twfRequireEqualU32(twfLineRefCount(l), refs, "pending plaintext retained a line reference");
+    twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "pending plaintext retained a line reference");
     twfRequireNoLeakedBuffers();
-    twfLineDestroy(l);
+    twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
 }
 

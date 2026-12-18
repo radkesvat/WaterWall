@@ -1,8 +1,9 @@
 /* Manual payload-mode parsing, preparation refusal, creator/destination resolution,
- * both Init orientations, immutable saved framing and late authenticated promotion.
+ * both terminal directions, packet-only reverse Init, immutable saved framing and late authenticated promotion.
  * The fixture owns normal lines; UserController borrows them. No network traffic.
  * CTest: waterwall.usercontroller_payload_mode_unit. */
 #include "UserController/structure.h"
+#include "fixtures/managed_lines.h"
 #include "global_state.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
@@ -92,7 +93,6 @@ static void finished(tunnel_t *t, line_t *line)
         const unsigned char *state = lineGetState(line, observed_controller);
         for (size_t i = 0; i < observed_controller->lstate_size; ++i)
             require(state[i] == 0, "mode rejection left partial controller state");
-        lineDestroy(line);
     }
 }
 
@@ -100,7 +100,7 @@ static tunnel_t *createController(node_t *node, const char *mode_json)
 {
     char settings[256];
     snprintf(settings, sizeof(settings), "{\"auth-client-node-name\":\"auth-client\"%s}", mode_json);
-    *node = (node_t) {.node_settings_json = cJSON_Parse(settings)};
+    *node = (node_t) {.type = (char *) "UserController", .node_settings_json = cJSON_Parse(settings)};
     require(node->node_settings_json != NULL, "parse fixture settings");
     tunnel_t *controller = usercontrollerTunnelCreate(node);
     return controller;
@@ -174,12 +174,8 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     prev->fnFinD = next->fnFinU = finished;
     tunnelBind(prev, controller);
     tunnelBind(controller, next);
-    tunnel_chain_t *chain      = tunnelchainCreate(1);
-    chain->sum_line_state_size = controller->lstate_size;
-    chain->contains_packet_node = packet;
-    controller->chain          = chain;
-    tunnelchainFinalize(chain);
-    line_t *line = packet ? tunnelchainGetWorkerPacketLine(chain, 0) : lineCreate(tunnelchainGetLinePools(chain), 0);
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {prev, controller, next}, 3, packet);
+    line_t         *line  = packet ? tunnelchainGetWorkerPacketLine(chain, 0) : twfObservedLine(prev);
     const uint8_t offer = source != kDestinationMode || mode == kUserControllerPayloadStream
                               ? kAddressContextTransportBoth
                               : kAddressContextTransportUdp;
@@ -188,13 +184,13 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     owner_endpoint                                    = NULL;
     expected_mode = resolved_mode = mode;
     resolver_calls = init_calls = admissions = releases = prev_finishes = next_finishes = 0;
-    if (reverse)
-        tunnelDownStreamInit(controller, line);
+    if (packet && reverse)
+        tunnelPrevDownStreamInit(next, line);
     else
-        tunnelUpStreamInit(controller, line);
+        tunnelNextUpStreamInit(prev, line);
     usercontroller_lstate_t *ls = usercontrollerGetLineState(controller, line);
     require(init_calls == 1 && resolver_calls == (unsigned) (source == kCreatorMode) &&
-                ls->started_from_next == reverse,
+                ls->started_from_next == (packet && reverse),
             "Init direction or resolver count changed");
     require(! ls->managed && ls->payload_mode == mode && admissions == 0, "anonymous Init lost saved mode");
     logger_t      *logger           = getNetworkLogger();
@@ -238,11 +234,13 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
                     next_finishes == 0,
                 "worker stop failed to release packet state locally");
     }
-    else if (reverse)
-        tunnelDownStreamFin(controller, line);
     else
-        tunnelUpStreamFin(controller, line);
-    require(lineIsAlive(line) && releases == 1, "borrower destroyed line or failed to release promotion");
+    {
+        tunnelCloseFrom(reverse ? next : prev, line, NULL);
+        require(! lineIsAlive(line) && prev_finishes == (unsigned) reverse && next_finishes == (unsigned) ! reverse,
+                "received Finish was lost or reflected");
+    }
+    require(lineIsAlive(line) == packet && releases == 1, "promotion released incorrectly");
     if (mode == kUserControllerPayloadDatagram)
     {
         require(strstr(oversize_diagnostics, "total_drops=2") &&
@@ -252,14 +250,14 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
         loggerSetHandler(logger, previous_handler);
     }
     if (! packet)
-        lineDestroy(line);
-    tunnelchainDestroy(chain);
+        twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     destroyController(&node, controller);
 }
 
-static void testRejectedDestination(bool reverse, unsigned protocols)
+static void testRejectedDestination(bool authenticated, unsigned protocols)
 {
     node_t    node;
     tunnel_t *controller = createController(&node, ",\"payload-mode\":\"dest_context->protocol\"");
@@ -270,11 +268,8 @@ static void testRejectedDestination(bool reverse, unsigned protocols)
     prev->fnFinD = next->fnFinU = finished;
     tunnelBind(prev, controller);
     tunnelBind(controller, next);
-    tunnel_chain_t *chain      = tunnelchainCreate(1);
-    chain->sum_line_state_size = controller->lstate_size;
-    controller->chain          = chain;
-    tunnelchainFinalize(chain);
-    line_t            *line = lineCreate(tunnelchainGetLinePools(chain), 0);
+    tunnel_chain_t    *chain = twfChainCreate((tunnel_t *[]) {prev, controller, next}, 3, false);
+    line_t            *line  = twfObservedLine(prev);
     address_context_t *dest = lineGetDestinationAddressContext(line);
     dest->proto_tcp         = (protocols & 1U) != 0;
     dest->proto_udp         = (protocols & 2U) != 0;
@@ -283,26 +278,22 @@ static void testRejectedDestination(bool reverse, unsigned protocols)
     // A valid source protocol must not replace absent/unsupported destination metadata.
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), IPPROTO_TCP);
     const user_handle_t handle = {.generation = 1, .user_id = 42};
-    lineAddUser(line, &handle, NULL, NULL);
+    if (authenticated)
+        lineAddUser(line, &handle, NULL, NULL);
     observed_controller = controller;
-    owner_endpoint      = reverse ? next : prev;
+    owner_endpoint      = prev;
     resolver_calls = init_calls = admissions = releases = prev_finishes = next_finishes = 0;
     // Rejection may synchronously destroy the owner's line; retain only its allocation for checks.
-    lineRef(line);
-    if (reverse)
-        tunnelDownStreamInit(controller, line);
-    else
-        tunnelUpStreamInit(controller, line);
+    tunnelNextUpStreamInit(prev, line);
     require(! lineIsAlive(line), "rejected line did not reach its owner");
-    require(prev_finishes == (unsigned) ! reverse && next_finishes == (unsigned) reverse,
-            "destination-mode rejection notified the uninitialized side");
+    require(prev_finishes == 1 && next_finishes == 0, "destination-mode rejection notified the uninitialized side");
     require(init_calls == 0 && admissions == 0 && releases == 0 && resolver_calls == 0,
             "invalid destination admitted a user or forwarded Init");
     usercontroller_tstate_t *ts = tunnelGetState(controller);
     require(ts->worker_states[0].line_count == 0, "invalid destination acquired a sweep reference");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     owner_endpoint = NULL;
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     destroyController(&node, controller);

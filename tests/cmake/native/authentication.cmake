@@ -129,7 +129,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationClient)
     endif()
     target_link_options(authentication_sync_test PRIVATE "-Wl,--wrap=gettimeofday" "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=usersSnapshotAccounting" "-Wl,--wrap=fastRand32" "-Wl,--wrap=secureRandomBytes")
     # The 4097-account boundary exercises software X25519 under ASan as well.
-    add_waterwall_unit_test(waterwall.authentication_sync_unit authentication_sync_test "unit;authentication;accounting;worker;line" 300)
+    add_waterwall_unit_test(waterwall.authentication_sync_unit authentication_sync_test "unit;authentication;accounting;worker;line;tsan" 300)
     waterwall_add_native_executable(authentication_ingress_test SUPPORT SOURCES
       ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authentication_ingress_test.c
       ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authentication_sync_peer.c)

@@ -210,6 +210,16 @@ WW_EXPORT user_bandwidth_result_t  authenticationclientUserBandwidthPreview(tunn
                                                                             user_bandwidth_direction_t direction,
                                                                             uint64_t ticket, uint64_t bytes,
                                                                             bool datagram);
+/* The copied handle and grant outlive the sender's slot. Recheck membership
+ * and eligibility at entry, or settle without charging on cancellation. */
+WW_EXPORT user_delivery_decision_t authenticationclientUserReserveDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                           user_bandwidth_direction_t direction,
+                                                                           uint64_t ticket, uint64_t bytes,
+                                                                           bool datagram, bool more,
+                                                                           user_delivery_grant_t *grant);
+WW_EXPORT user_delivery_decision_t authenticationclientUserSettleDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                          const user_delivery_grant_t *grant,
+                                                                          bool                         deliver);
 WW_EXPORT user_delivery_decision_t authenticationclientUserCommitDelivery(tunnel_t *t, const user_handle_t *handle,
                                                                           user_bandwidth_direction_t direction,
                                                                           uint64_t ticket, uint64_t bytes,

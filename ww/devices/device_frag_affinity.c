@@ -4,6 +4,7 @@
 #include "global_state.h"
 #include "loggers/internal_logger.h"
 #include "loggers/log_rate_limiter.h"
+#include "net/line_types.h"
 
 enum
 {
@@ -29,6 +30,7 @@ typedef struct device_frag_affinity_entry_s
     uint8_t             range_count, staged_count;
     device_frag_range_t ranges[kDeviceFragAffinityMaxRanges];
     sbuf_t             *staged[kDeviceFragAffinityMaxStagedPerEntry];
+    routing_context_t  *routes[kDeviceFragAffinityMaxStagedPerEntry];
     sbuf_t             *assembly;
 } device_frag_affinity_entry_t;
 typedef struct device_frag_discard_s
@@ -279,11 +281,25 @@ static void deviceFragRecycle(device_frag_affinity_table_t *table, sbuf_t *buf)
         bufferpoolReuseBuffer(table->release_pool, buf);
 }
 
+static size_t deviceFragStagedCharge(const sbuf_t *buf, const routing_context_t *route)
+{
+    const size_t storage  = sbufGetAllocationCharge(buf);
+    const size_t metadata = route == NULL ? 0 : routingcontextSnapshotCharge(route);
+    return storage > SIZE_MAX - metadata ? SIZE_MAX : storage + metadata;
+}
+
 static void deviceFragReleaseStorage(device_frag_affinity_table_t *table, device_frag_affinity_entry_t *entry)
 {
     for (unsigned i = 0; i < entry->staged_count; ++i)
     {
-        table->retained_bytes -= sbufGetAllocationCharge(entry->staged[i]);
+        routing_context_t *route = entry->routes[i];
+        table->retained_bytes -= deviceFragStagedCharge(entry->staged[i], route);
+        if (route != NULL)
+        {
+            routingcontextReset(route);
+            memoryFree(route);
+            entry->routes[i] = NULL;
+        }
         deviceFragRecycle(table, entry->staged[i]);
     }
     table->staged_total -= entry->staged_count;
@@ -430,11 +446,10 @@ void deviceFragAffinityDestroy(device_frag_affinity_table_t *table)
 }
 
 /* Caller holds the mutex and owns the reader pool. Rejections consume input. */
-static device_frag_affinity_action_t deviceFragOfferLocked(device_frag_affinity_table_t *table,
-                                                           const device_frag_view_t     *view,
-                                                           device_frag_parse_result_t parsed, sbuf_t *buf,
-                                                           device_frag_affinity_result_t *out, uint64_t now,
-                                                           device_frag_discard_t *diagnostic)
+static device_frag_affinity_action_t deviceFragOfferLocked(
+    device_frag_affinity_table_t *table, const device_frag_view_t *view, device_frag_parse_result_t parsed, sbuf_t *buf,
+    device_frag_affinity_result_t *out, uint64_t now, device_frag_discard_t *diagnostic, const routing_context_t *route,
+    routing_context_t **released_routes)
 {
     device_frag_affinity_entry_t *entry = NULL, *free_entry = NULL;
     if (! table->generation_open)
@@ -608,7 +623,7 @@ static device_frag_affinity_action_t deviceFragOfferLocked(device_frag_affinity_
     }
     if (! candidate.wid_known)
     {
-        size_t charge = sbufGetAllocationCharge(buf);
+        size_t charge = deviceFragStagedCharge(buf, route);
         if (candidate.staged_count == kDeviceFragAffinityMaxStagedPerEntry)
         {
             *diagnostic = (device_frag_discard_t) {.reason    = "association_staged_fragment_limit",
@@ -636,6 +651,12 @@ static device_frag_affinity_action_t deviceFragOfferLocked(device_frag_affinity_
                                                    .limit     = kDeviceFragAffinityMaxStagedBytes};
             goto poison;
         }
+        if (route != NULL)
+        {
+            routing_context_t *snapshot              = memoryAllocate(sizeof(*snapshot));
+            *snapshot                                = routingcontextSnapshot(route);
+            candidate.routes[candidate.staged_count] = snapshot;
+        }
         candidate.staged[candidate.staged_count++] = buf;
         ++table->staged_total;
         table->retained_bytes += charge;
@@ -648,7 +669,11 @@ static device_frag_affinity_action_t deviceFragOfferLocked(device_frag_affinity_
     for (unsigned i = 0; i < candidate.staged_count; ++i)
     {
         out->released[i] = candidate.staged[i];
-        table->retained_bytes -= sbufGetAllocationCharge(candidate.staged[i]);
+        table->retained_bytes -= deviceFragStagedCharge(candidate.staged[i], candidate.routes[i]);
+        assert((released_routes != NULL) == (candidate.routes[i] != NULL));
+        if (released_routes != NULL)
+            released_routes[i] = candidate.routes[i];
+        candidate.routes[i] = NULL;
     }
     table->staged_total -= candidate.staged_count;
     candidate.staged_count = 0;
@@ -664,8 +689,10 @@ drop:
     return kDeviceFragAffinityConsumedDrop;
 }
 
-device_frag_affinity_action_t deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
-                                                      uint32_t length, sbuf_t *buf, device_frag_affinity_result_t *out)
+static device_frag_affinity_action_t deviceFragOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
+                                                     uint32_t length, sbuf_t *buf, device_frag_affinity_result_t *out,
+                                                     const routing_context_t *route,
+                                                     routing_context_t      **released_routes)
 {
     *out                            = (device_frag_affinity_result_t) {0};
     device_frag_view_t         view = {0};
@@ -677,8 +704,8 @@ device_frag_affinity_action_t deviceFragAffinityOffer(device_frag_affinity_table
     device_frag_discard_t     diagnostic = {0};
     log_rate_limiter_report_t report     = {0};
     mutexLock(&table->lock);
-    device_frag_affinity_action_t result =
-        deviceFragOfferLocked(table, &view, parsed, buf, out, getHRTimeUs() / 1000ULL, &diagnostic);
+    device_frag_affinity_action_t result = deviceFragOfferLocked(
+        table, &view, parsed, buf, out, getHRTimeUs() / 1000ULL, &diagnostic, route, released_routes);
     if (diagnostic.reason != NULL)
     {
         diagnostic.packet_bytes = length;
@@ -689,4 +716,19 @@ device_frag_affinity_action_t deviceFragAffinityOffer(device_frag_affinity_table
     mutexUnlock(&table->lock);
     deviceFragReportDiscard(report, diagnostic);
     return result;
+}
+
+device_frag_affinity_action_t deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
+                                                      uint32_t length, sbuf_t *buf, device_frag_affinity_result_t *out)
+{
+    return deviceFragOffer(table, packet, length, buf, out, NULL, NULL);
+}
+
+device_frag_affinity_action_t deviceFragAffinityOfferRouted(device_frag_affinity_table_t *table, sbuf_t *buf,
+                                                            const routing_context_t       *route,
+                                                            device_frag_affinity_result_t *out,
+                                                            routing_context_t            **released_routes)
+{
+    assert(table->shared && table->policy == kDeviceFragmentPreserve && route != NULL && released_routes != NULL);
+    return deviceFragOffer(table, sbufGetRawPtr(buf), sbufGetLength(buf), buf, out, route, released_routes);
 }

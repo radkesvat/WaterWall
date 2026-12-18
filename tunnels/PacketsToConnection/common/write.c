@@ -270,37 +270,11 @@ err_t ptcTcpSendCompleteCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
             {
                 tcp_abort(pcb);
             }
-            if (lineIsAlive(ls->line))
-            {
-                const line_task_submit_result_e submit_result =
-                    lineScheduleTask(ls->line, ptcCloseLineTask, ls->tunnel, NULL);
-                if (submit_result == kLineTaskSubmitRejectedSettled)
-                {
-                    discard ptcRequiredControlRefusedLocked(ls, "terminal-write close");
-                }
-                else
-                {
-                    assert(submit_result == kLineTaskSubmitAcceptedAsync);
-                }
-            }
+            discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "terminal-write close");
             return ERR_ABRT;
         }
-        if (! ls->write_paused && lineIsAlive(ls->line))
-        {
-            const line_task_submit_result_e submit_result =
-                lineScheduleTask(ls->line, ptcResumeUpstreamTask, ls->tunnel, NULL);
-            if (submit_result == kLineTaskSubmitRejectedSettled)
-            {
-                if (ptcRequiredControlRefusedLocked(ls, "write Resume"))
-                {
-                    return ERR_ABRT;
-                }
-            }
-            else
-            {
-                assert(submit_result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        if (! ls->write_paused && ptcScheduleTcpControlLocked(ls, ptcResumeUpstreamTask, "write Resume"))
+            return ERR_ABRT;
     }
 
     return ERR_OK;
@@ -314,17 +288,13 @@ err_t ptcTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
     {
         return ERR_OK;
     }
-    if (ls->write_retry_queued)
+    if (ls->write_retry_queued || ! lineCanStartWork(ls->line, ls->tunnel))
     {
         return ERR_OK;
     }
 
-    ls->write_retry_queued                  = true;
-    line_task_submit_result_e submit_result = kLineTaskSubmitRejectedSettled;
-    if (lineIsAlive(ls->line))
-    {
-        submit_result = lineScheduleTask(ls->line, ptcWriteRetryTask, ls->tunnel, NULL);
-    }
+    ls->write_retry_queued                        = true;
+    const line_task_submit_result_e submit_result = lineScheduleTask(ls->line, ptcWriteRetryTask, ls->tunnel, NULL);
     if (submit_result == kLineTaskSubmitRejectedSettled)
     {
         ls->write_retry_queued = false;

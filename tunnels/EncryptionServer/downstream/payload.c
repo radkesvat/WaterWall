@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "net/datagram_peer.h"
 
 void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -14,54 +15,50 @@ void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         return;
     }
 
-    if (ls->pending_encode != NULL)
-    {
-        if (! bufferqueueTryPushBack(ls->pending_encode, &buf))
-        {
-            LOGW("EncryptionServer: nested plaintext backlog limit exceeded, closing line");
-            lineReuseBuffer(l, buf);
-            encryptionserverCloseLineBidirectional(t, l);
-        }
-        return;
-    }
-
+    assert(t->node->required_padding_left >= kEncryptionFramePrefixSize);
     if (plaintext_len > ts->max_frame_payload)
     {
-        buffer_pool_t            *pool = lineGetBufferPool(l);
-        encryption_stream_batch_t batch;
-        encryptionStreamBatchInit(&batch, buf);
-        ls->pending_encode = &batch.pending;
-        sbuf_t *frame_buf;
-        while ((frame_buf = encryptionStreamBatchTake(&batch, pool, ts->max_frame_payload)) != NULL)
+        buffer_pool_t *pool = lineGetBufferPool(l);
+        while (buf != NULL)
         {
-            if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame_buf) != kWCryptoOk)
+            sbuf_t *frame = encryptionStreamTakeChunk(&buf, pool, ts->max_frame_payload);
+            if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame) != kWCryptoOk)
             {
                 LOGW("EncryptionServer: failed to encrypt payload chunk, closing line");
-                bufferpoolReuseBuffer(pool, frame_buf);
-                ls->pending_encode = NULL;
-                encryptionStreamBatchDestroy(&batch, pool);
-                encryptionserverCloseLineBidirectional(t, l);
+                bufferpoolReuseBuffer(pool, frame);
+                if (buf != NULL)
+                    bufferpoolReuseBuffer(pool, buf);
+                tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
                 return;
             }
-
-            if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame_buf) ||
-                ls->pending_encode != &batch.pending)
-            {
-                encryptionStreamBatchDestroy(&batch, pool);
-                return;
-            }
+            tunnelPrevDownStreamPayload(t, l, frame);
         }
-
-        ls->pending_encode = NULL;
-        encryptionStreamBatchDestroy(&batch, pool);
         return;
     }
 
+    /* A packet-balanced reply reserves the beginning of headroom for its
+     * sender. Grow both ends together before the codec can replace it. */
+    const uint16_t tagged_padding = kEncryptionFramePrefixSize + sizeof(datagram_peer_t);
+    if (ls->datagram && (buf->flags & kSbufFlagDatagramPeer) != 0 &&
+        (sbufGetHeadroom(buf) < tagged_padding || sbufGetTailroom(buf) < kEncryptionTagSize))
+    {
+        buffer_pool_t *pool        = lineGetBufferPool(l);
+        sbuf_t        *replacement = bufferpoolGetBestFit(
+            pool, plaintext_len + kEncryptionTagSize, max(tagged_padding, bufferpoolGetLargeBufferPadding(pool)));
+        sbufWriteBuf(replacement, buf, plaintext_len);
+        sbufSetLength(replacement, plaintext_len);
+        sbufSetRecalculateChecksum(replacement, sbufGetRecalculateChecksum(buf));
+        datagramPeerCopy(buf, replacement);
+        lineReuseBuffer(l, buf);
+        buf = replacement;
+    }
+    else
+        buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
     if (encryptionEncodeFrame(ts->algorithm, ts->key, &buf) != kWCryptoOk)
     {
         LOGW("EncryptionServer: failed to encrypt payload, closing line");
         lineReuseBuffer(l, buf);
-        encryptionserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
         return;
     }
 

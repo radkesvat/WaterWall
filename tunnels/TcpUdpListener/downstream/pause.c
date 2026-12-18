@@ -2,6 +2,6 @@
 
 void tcpudplistenerTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
-    tunnel_t *listener = tcpudplistenerSelectDownStreamTunnel(t, l);
-    tunnelDownStreamPause(listener, l);
+    tcpudplistenerValidateSource(l);
+    tunnelPrevDownStreamPause(t, l);
 }

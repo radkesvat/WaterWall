@@ -107,6 +107,9 @@ typedef struct speedtestclient_tstate_s
 
 typedef struct speedtestclient_lstate_s
 {
+    tunnel_feedback_t       feedback;
+    tunnel_t               *tunnel;
+    line_t                 *line;
     splice_stream_t        *recv_stream;
     uint32_t                stream_id;
     uint32_t                expected_reports;
@@ -128,7 +131,7 @@ typedef struct speedtestclient_lstate_s
     speedtestclient_stats_t remote_receiver;
     bool                    est_received;
     bool                    hello_sent;
-    bool                    hello_sending;
+    bool                    retry_scheduled;
     bool                    ack_received;
     bool                    send_paused;
     bool                    send_scheduled;
@@ -137,9 +140,6 @@ typedef struct speedtestclient_lstate_s
     bool                    receiver_finished;
     bool                    remote_sender_report_received;
     bool                    remote_receiver_report_received;
-    bool                    upstream_init_sent;
-    /* A synchronous Resume may update pressure while next Init is still running. */
-    bool init_in_progress;
 } speedtestclient_lstate_t;
 
 WW_EXPORT void         speedtestclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -178,13 +178,13 @@ void    speedtestclientFillPattern(uint8_t *ptr, uint32_t len, uint32_t stream_i
 bool    speedtestclientVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t stream_id, uint64_t sequence,
                                      uint16_t flags);
 void    speedtestclientSendTask(tunnel_t *t, line_t *l);
+void     speedtestclientRetryHelloTask(tunnel_t *t, line_t *l);
 void    speedtestclientReportTask(tunnel_t *t, line_t *l);
 void    speedtestclientWatchdogTask(tunnel_t *t, line_t *l);
 /* Both helpers return false after a refusal has closed the owned line. */
 bool    speedtestclientScheduleSend(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
 bool    speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
 void    speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
-void    speedtestclientMaybeComplete(tunnel_t *t, line_t *l);
 void    speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason);
 void    speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool success, const char *reason);
-void    speedtestclientRemoveOwnedLine(tunnel_t *t, line_t *l, uint32_t stream_id);
+void    speedtestclientReleaseStream(tunnel_t *t, line_t *l);

@@ -220,11 +220,10 @@ configuration error. The scheduled delay including jitter is capped at
   Delay applied to upstream payloads sent to the fallback branch.
   Default: `7`
 
-  The fallback branch still receives `Init` immediately. Only payload is delayed. This small delay exists to reduce
+  The server submits `Init` to the fallback branch before replay. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly an invalid probe is handed to fallback.
-  Set to `0` to disable the intentional delay. At delay zero, an active fallback with no older queued bytes or
-  scheduled drain receives payload inline. Bytes behind an older FIFO batch keep their order; the scheduled drain
-  sends when due without waiting for Resume.
+  Set to `0` to disable the intentional delay. The server then submits the saved bytes first and forwards
+  later input in order without waiting for Resume.
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -391,17 +390,18 @@ Est, Resume and empty TCP replies never send a standalone header; there is no he
 without a backend reply sends no VLESS response bytes. Later replies keep the normal splice-capable forwarding path.
 This avoids a deliberate header-only write, but does not guarantee TCP packet or TLS record boundaries.
 
-TCP on the normal branch permanently bypasses this node after the first response header/body
-handoff, once initialization and retained input/replies have settled. Local line state is destroyed before bypass.
-UDP and fallback remain active for framing, owned-line cleanup and branch routing.
+On accepted TCP, the server submits the first response header and body,
+settles initialization and earlier input, then releases its protocol state.
+The node stays in the line to forward events transparently until Finish.
+UDP and fallback remain active for framing, backend cleanup and branch routing.
 
 TCP and fallback relay every Pause/Resume, including duplicates. TCP replies and due fallback
-replay drain without waiting for Resume. A UDP reply already being delivered can finish during Pause.
-Replies queued during its callback wait for Resume and keep their original order.
+replay drain without waiting for Resume. UDP replies cross from the backend
+to the client line in order. Replies submitted before Pause can still arrive.
+Resume does not repeat those replies.
 A Pause received before backend Init reaches the selected branch once unless a newer signal supersedes it.
 Each new or recreated UDP backend inherits the observed peer and listener ports separately, along with
-current receiver pressure. Nested input waits behind the original bytes during Init and replay.
-Each ordering queue permits 2 MiB of logical bytes and 8 MiB of queue charge. Overflow closes the affected association.
+current receiver pressure. Input submitted during Init or replay follows the original bytes.
 
 Partial two-byte UDP length prefixes and datagram bodies wait for later input.
 
@@ -433,16 +433,16 @@ When fallback is configured, unauthenticated traffic that does not look like a v
 fallback branch with the original buffered bytes preserved. `VlessServer` does not send a VLESS response header before
 doing this.
 
-The fallback branch receives `Init` immediately. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, an active fallback with no older FIFO batch or scheduled drain completes admitted payload
-inline, including through Pause; independently retained bytes remain FIFO and their scheduled drain runs when due
-without requiring Resume. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
+The server submits `Init` to the fallback branch before replay. During normal live operation, nonzero delay uses the configured delay
+and jitter. At delay zero, the server submits the saved bytes in one batch after branch Init. The worker delivers
+input submitted during Init or Pause separately afterward. The server can batch these later bytes for the next turn
+without waiting for Resume. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
 Before refusing ordinary input on charge pressure, it coalesces the batch into best-fit
 storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from fallback
 are not intentionally delayed.
 
 An upstream `Finish` does not keep the remaining intentional delay alive. Outside branch Init, accepted queued bytes
-are synchronously flushed in one FIFO batch before fallback `Finish`, including during advisory Pause. During branch
+are submitted in one FIFO batch before fallback `Finish`, including during advisory Pause. During branch
 Init, the still-local delayed batch is discarded and fallback is closed. The finished source receives no reflected
 callbacks. Delay and jitter are only mitigations; they do not prove timing indistinguishability. Measure the deployment
 path and choose values that match the service being impersonated.
@@ -512,18 +512,34 @@ not every frame is guaranteed zero-copy.
 
 | Retained obligation | Inclusive limit |
 | --- | --- |
-| Upstream Init/reentry and zero-delay fallback backlog | 2,097,152 logical bytes and 8 MiB queue charge |
+| TCP request body retained while opening the branch | 2,097,152 logical bytes and 8 MiB queue charge |
 | Delayed fallback backlog | 2,097,152 logical bytes and 8 MiB buffer charge |
-| Downstream response-header/reentry backlog | 2,097,152 logical bytes and 8 MiB queue charge |
+| First reply before adding the response header | 2,097,152 logical bytes and 8 MiB queue charge |
 | Request/UDP parser, including cached metadata and active input | 2,162,689 logical bytes (2 MiB + 65,537) |
 
 Empty retained output buffers consume charge. Equality is
 accepted; overflow or queue refusal closes the affected association and releases locally owned data. These are retention
 limits, not RSS/kernel-pipe-memory limits or size limits on an already-ready synchronous TCP handoff.
 
-Incomplete UDP bodies and nested UDP input compact when retained buffer charge exceeds 8 MiB,
-including the active head. Compaction preserves byte order and legal fragmented datagrams; it does not
-cap the number of fragments in a datagram. Complete datagrams keep their existing extraction path and body limit.
+The UDP decoder submits up to 64 datagrams per pass. It preserves any
+unread wire suffix in the bounded reader. Later input follows that suffix.
+The same worker continues an admitted batch after earlier deliveries
+settle, even under Pause. If a backend closes, the next unread datagram
+can create another backend for the fixed target. Already submitted
+datagrams stay with their original backend.
+
+Before yielding, waiting for more bytes or storing input while a wakeup is pending,
+the decoder compacts retained UDP input if its charge exceeds 8 MiB,
+including the active head. Compaction preserves byte order and the body
+limit. A valid datagram may span any number of fragments.
+
+### Finish Behavior
+
+The server cleans up its own state before forwarding Finish in the
+received direction along the selected TCP or fallback path. On UDP,
+client closure detaches and closes the backend. If the backend finishes
+first, the client can send another datagram to create a replacement
+without receiving a second Est.
 
 ### Node Metadata
 

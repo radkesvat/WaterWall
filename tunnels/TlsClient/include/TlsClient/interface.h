@@ -25,11 +25,13 @@ WW_EXPORT tunnel_t *tlsclientTunnelCreate(node_t *node);
  * outputs. Refusal reports protocol/state or operational failure, not invalid
  * pointers. Optional arguments are documented on their individual functions. */
 /* Internal owner registration. Called once at the validated handshake record
- * boundary, separately from transport Est. The callback must begin/complete
- * takeover or close the exact line. The owner remains alive with this tunnel. */
+ * boundary, separately from transport Est. The callback runs under TLS
+ * dispatch. Begin or complete takeover, or reject it and return so this
+ * TLS slot closes itself. The owner remains alive with this tunnel. */
 typedef void (*tlsclient_handshake_ready_fn)(tunnel_t *owner, line_t *line);
 WW_EXPORT bool tlsclientTunnelEnableHandshakeTakeover(tunnel_t *t, tunnel_t *owner,
                                                       tlsclient_handshake_ready_fn handshake_ready);
+WW_EXPORT void tlsclientTunnelRejectTakeover(tunnel_t *t, line_t *l);
 WW_EXPORT bool tlsclientTunnelIsHandshakeCompleted(tunnel_t *t, line_t *l);
 WW_EXPORT bool tlsclientTunnelGetHandshakeBinding(tunnel_t *t, line_t *l, tlsclient_handshake_binding_t *binding);
 /*
@@ -53,8 +55,9 @@ WW_EXPORT bool tlsclientTunnelDeinitAfterHandshake(tunnel_t *t, line_t *l, sbuf_
 WW_EXPORT bool tlsclientTunnelBeginTakeoverDrain(tunnel_t *t, line_t *l, sbuf_t **pending_raw);
 /*
  * Takes ownership of one complete raw TLS record on every return path,
- * discards cover plaintext, and synchronously forwards generated TLS protocol
- * output. Close/Fatal also performs TlsClient's silent direct-close sequence.
+ * discards cover plaintext and submits generated TLS protocol output.
+ * On Close/Fatal the caller closes its own active slot without a reply.
+ * A caller outside flow retains the line if it continues after this call.
  */
 WW_EXPORT tlsclient_post_handshake_result_t tlsclientTunnelConsumePostHandshakeRecord(tunnel_t *t, line_t *l,
                                                                                       sbuf_t *record);

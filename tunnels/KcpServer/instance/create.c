@@ -13,7 +13,6 @@ tunnel_t *kcpserverTunnelCreate(node_t *node)
     t->fnPayloadU = &kcpserverTunnelUpStreamPayload;
     t->fnPauseU   = &kcpserverTunnelUpStreamPause;
     t->fnResumeU  = &kcpserverTunnelUpStreamResume;
-    t->fnEstU     = &kcpserverTunnelUpStreamEst;
     t->fnEstD     = &kcpserverTunnelDownStreamEst;
     t->fnPauseD   = &kcpserverTunnelDownStreamPause;
     t->fnResumeD  = &kcpserverTunnelDownStreamResume;

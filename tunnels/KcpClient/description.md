@@ -96,8 +96,9 @@ whichever is smaller. Divide `1572864` by `send-mtu`, round down and cap at
 1024. With FEC, multiply by the data fraction of a complete block, round down
 again and keep at least one segment. At MTU 1500 the default is 1024 without
 FEC, 787 with 10+3 and 682 with 4+2. Explicit `kcp-send-window` values
-override this estimate. Very large bursts can fill a direct pair's 2 MiB
-nested-input queue and close the session.
+override this estimate. Large bursts can increase memory use while datagrams
+wait for delivery. Once the worker delivers input, KCP closes the affected
+line if its internal queue exceeds 2 MiB of payload or 8 MiB of buffer charge.
 
 Estimate the window in each direction from the target payload rate and the
 round-trip time (RTT). At 100 Mbit/s and 50 ms, the sender needs about
@@ -151,11 +152,11 @@ This node expects the next side of the chain to preserve packet boundaries. In p
 
 #### KCP transport model
 
-During application Init, the client borrows the application line and creates a separate owned UDP transport line on the same worker. It copies routing contexts, listener/source ports, credentials and read policy before transport Init. The carrier clears the destination pin and resolver-DNS marker so a connector can select its configured KCP peer. Copied addresses and ports remain available for dynamic routing. Both carrier protocols are set to UDP, and the application context is preserved. The first transport Est is delivered promptly to the attached application, independently of handshake readiness.
+During application Init, the client borrows the application line and creates a separate owned UDP transport line on the same worker. It copies routing contexts, listener/source ports, credentials and read policy before transport Init. The carrier clears the destination pin and resolver-DNS marker so a connector can select its configured KCP peer. Copied addresses and ports remain available for dynamic routing. Both carrier protocols are set to UDP, and the application context is preserved. The client submits HELLO after carrier Init, even if Init is queued. It relays the first carrier Est downstream to the attached application independently of handshake readiness.
 
 The peers establish a fresh session through HELLO, CHALLENGE, CONFIRM and READY. Independent 128-bit client/server nonces identify every KCP/FEC datagram before decoding. Handshake messages carry the close interval and exact FEC settings. The client retries its current request every 250 ms within the original `no-recv-timeout-ms` deadline. The server initializes a distinct service line only after fresh confirmation. Delayed traffic cannot reset an established session or recreate an old service. These identifiers provide no authentication or encryption.
 
-Accepted application data enters KCP's ordered send queue before readiness; ordinary wire output waits for matching READY. Nested callbacks are serialized with bounded retained-buffer storage.
+Accepted application data enters KCP's ordered send queue before readiness; ordinary wire output waits for matching READY. KCP processes any input held in its internal queue in order.
 
 Stream payload arriving from the previous node is split into chunks small enough to fit into the configured KCP write MTU and then sent through KCP.
 
@@ -254,7 +255,7 @@ during the handshake. Allow time for data ACKs, any retransmissions and the
 CLOSE exchange. An idle session with no KCP work sleeps until a keepalive,
 receive timeout or new input.
 
-Application Finish immediately detaches and clears the borrowed application state. Its owner may destroy that line as soon as Finish returns. The owned transport and stable session continue draining previously accepted KCP output for the negotiated interval `D = min(client setting, server setting)`.
+On application Finish, the client detaches the application and clears its state. The runtime releases the line when all participants and lifetime holds have retired. The owned transport and stable session continue draining previously accepted KCP output for the negotiated interval `D = min(client setting, server setting)`.
 
 The fixed send deadline starts at the first local Finish or peer CLOSE. Once preceding data is acknowledged, the sender queues CLOSE exactly once and waits for its KCP acknowledgment. A flush alone never confirms delivery. At the deadline, unacknowledged sending stops and is reported unconfirmed. Received traffic and handshake progress never extend that deadline. Finish before negotiation uses the local interval initially and can only shorten it after negotiation.
 
@@ -281,8 +282,8 @@ compares queued and unacknowledged KCP segments with `kcp-send-buffer-limit`.
 Crossing above the threshold sets the local hold; falling below it clears that
 hold, and equality preserves its state. When the setting is `0`, the threshold
 is derived from the current KCP windows. ACK-only input can clear the local hold
-without another outgoing packet. State is recorded before synchronous
-notification, and no notification targets a finished application.
+without another outgoing packet. The client records pressure before sending the
+notification and stops sending notifications after application Finish.
 
 The setting remains a soft segment-count threshold, not a hard memory or
 admission limit. Ready KCP data, acknowledgements, retransmissions and due pings

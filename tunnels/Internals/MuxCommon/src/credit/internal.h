@@ -47,7 +47,7 @@ struct mux_session_s
     buffer_queue_t      *queue;
     mux_pressure_child_t pressure;
     mux_cid_t            cid;
-    uint32_t             first_size;
+    uint32_t             first_size, pending_delivery;
     bool                 opened : 1;
     bool                 attached_once : 1;
     bool                 paused : 1;
@@ -56,7 +56,6 @@ struct mux_session_s
     bool                 first_received : 1;
     bool                 first_queued : 1;
     bool                 report_due : 1;
-    bool                 pending_delivery : 1;
     bool                 closing : 1;
     bool                 reset : 1;
     bool                 terminal_sent : 1;
@@ -90,13 +89,14 @@ struct mux_credit_parent_s
     mux_list_t           lists[kListCount];
     buffer_budget_t      staging;
     buffer_budget_t     *inbound;
-    bool                 input_failed;
+    bool                 input_failed, finishing;
     mux_frame_t          frame;
     uint32_t             remaining;
     uint32_t             pong;
+    mux_cid_t            pending_writer;
     uint16_t             padding;
     bool                 client, started, sent, received, pong_pending;
-    bool                 running, destroyed, input_ready, check_idle, read_turn;
+    bool                 running, destroyed, input_ready, check_idle, read_turn, wait_feedback;
 };
 
 static inline uint64_t muxNow(const mux_credit_parent_t *p)

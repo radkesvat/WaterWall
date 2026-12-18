@@ -65,7 +65,6 @@ void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool
     if (flow->source_pause_notified == paused)
         return;
     flow->source_pause_notified = paused;
-    lineRef(child_l);
     if (orientation == kMuxChildrenTowardPrev)
     {
         if (paused)
@@ -80,5 +79,4 @@ void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool
         else
             tunnelNextUpStreamResume(t, child_l);
     }
-    lineUnref(child_l);
 }

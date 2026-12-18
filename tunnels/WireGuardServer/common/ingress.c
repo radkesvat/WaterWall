@@ -16,8 +16,7 @@ void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line)
     server_line_t *ls = lineGetState(line, t);
     if (ls->ingress == NULL)
         return;
-    wireguardserverDetachIngress(t, line);
-    tunnelPrevDownStreamFinish(t, line);
+    tunnelCloseFrom(t, line, wireguardserverDetachIngress);
 }
 
 /* bindings_lock pins the borrowed line until scheduling takes its own reference.
@@ -166,7 +165,9 @@ void wireguardserverDetachIngress(tunnel_t *t, line_t *line)
     server_line_t *ls      = lineGetState(line, t);
     ingress_t     *ingress = ls->ingress;
     assert(ingress != NULL);
-    ls->ingress = NULL;
+    lineZeroState(ls, sizeof(*ls));
+    wireguardserverDiscardOutput(&ingress->output);
+    routingcontextReset(&ingress->route);
     if (ingress->previous != NULL)
         ingress->previous->next = ingress->next;
     else

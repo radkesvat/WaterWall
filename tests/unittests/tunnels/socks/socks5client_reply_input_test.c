@@ -5,7 +5,7 @@
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: Large/reentrant bodies, split address/reply boundaries, UDP frames, malformed replies and mixed
  * pipe-prefix handshakes, mixed destination sources and destination preparation before local DNS.
- * Checks: Exact greeting/auth/command and body bytes, FIFO release, capacity refusal, same splice buffer
+ * Checks: Exact greeting/auth/command and body bytes, FIFO release across worker turns, same splice buffer
  * in ready TCP and ordinary UDP/control read preferences.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
@@ -13,6 +13,8 @@
  */
 #include "Socks5Client/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "socks5client_lines.h"
+#include "tunnel_dispatch.h"
 
 #if WW_HAVE_SPLICE
 #include <unistd.h>
@@ -20,7 +22,6 @@
 
 static tunnel_t        *client, *prev, *next;
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
 static tunnel_chain_t  *chain;
 static line_t          *application, *control, *relay;
 static bool             authenticate, automatic, pause_body, inject_body, close_body, close_request;
@@ -90,8 +91,8 @@ static void noop(tunnel_t *t, line_t *l)
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
     discard t;
+    twfRequire(lineIsAlive(l), "retired owner received Finish");
     ++finishes;
-    lineDestroy(l);
 }
 static void est(tunnel_t *t, line_t *l)
 {
@@ -131,8 +132,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
     lineReuseBuffer(l, b);
     if (close_body)
     {
-        tunnelUpStreamFin(client, l);
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
     }
     else
     {
@@ -194,7 +194,7 @@ static void up(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     lineReuseBuffer(l, b);
     if (close_request && command)
-        tunnelDownStreamFin(client, l);
+        tunnelCloseFrom(t, l, NULL);
     else if (automatic)
     {
         if (greeting)
@@ -232,24 +232,14 @@ static void nextInit(tunnel_t *t, line_t *l)
 static void setupBeforeInit(bool auth, bool udp)
 {
     twfWorkerEnvSetup(&env, 16384, 300);
-    client = tunnelCreate(NULL, sizeof(socks5client_tstate_t), sizeof(socks5client_lstate_t));
+    client = twfSocks5Client();
     prev   = tunnelCreate(NULL, 0, 0);
     next   = tunnelCreate(NULL, 0, 0);
     tunnelBind(prev, client);
     tunnelBind(client, next);
-    prev->chain_index   = 0;
-    client->chain_index = 1;
-    next->chain_index   = 2;
-    client->fnInitU     = socks5clientTunnelUpStreamInit;
-    client->fnPayloadU  = socks5clientTunnelUpStreamPayload;
-    client->fnFinU      = socks5clientTunnelUpStreamFinish;
-    client->fnPauseU    = socks5clientTunnelUpStreamPause;
-    client->fnResumeU   = socks5clientTunnelUpStreamResume;
-    client->fnEstD      = socks5clientTunnelDownStreamEst;
-    client->fnPayloadD  = socks5clientTunnelDownStreamPayload;
-    client->fnFinD      = socks5clientTunnelDownStreamFinish;
-    client->fnPauseD    = socks5clientTunnelDownStreamPause;
-    client->fnResumeD   = socks5clientTunnelDownStreamResume;
+    tunnel_t *path[]       = {prev, client, next};
+    chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnEstD     = est;
     prev->fnFinD     = ownerFinish;
     prev->fnPayloadD = down;
@@ -259,14 +249,8 @@ static void setupBeforeInit(bool auth, bool udp)
     next->fnFinU                     = noop;
     next->fnPauseU                   = readPause;
     next->fnResumeU                  = readResume;
-    chain                            = tunnelchainCreate(1);
-    chain->sum_line_state_size       = client->lstate_size;
-    tunnelchainFinalize(chain);
-    client->chain = chain;
-    twfLinePoolSetup(&lines, client->lstate_size, 1);
-    application = twfLinePoolCreateLine(&lines);
+    application                      = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), udp ? IP_PROTO_UDP : IP_PROTO_TCP);
-    lineRef(application);
     socks5client_tstate_t *ts = tunnelGetState(client);
     ts->target_addr_source = ts->target_port_source = kDvsConstant;
     ts->protocol                                    = udp ? kSocks5ClientProtocolUdp : kSocks5ClientProtocolTcp;
@@ -290,7 +274,7 @@ static void initialize(void)
 {
     tunnelUpStreamInit(client, application);
     twfRequire(established == 1 && greetings == 1 && tunnelIsActiveForLine(client, application),
-               "transport Est or greeting missing, or client bypassed before negotiation");
+               "transport Est or greeting missing, or client turned transparent before negotiation");
 }
 static void setup(bool auth, bool udp)
 {
@@ -305,24 +289,26 @@ static void negotiate(void)
         deliver(auth, sizeof(auth));
     twfRequire(commands == 1, "missing CONNECT/ASSOCIATE");
 }
-static void requireTcpBypassed(void)
+static void requireTcpTransparent(void)
 {
-    twfRequire(lineIsAlive(application) && ! tunnelIsActiveForLine(client, application),
-               "settled TCP negotiation did not bypass client");
-    twfRequireLineStateZeroed(application, client, "TCP bypass retained client state");
+    /* A queued application drain waits for last-write pressure before
+     * releasing its local hold and requesting transparent forwarding. */
+    if (wloopDeferPending(&((socks5client_lstate_t *) lineGetState(application, client))->wake))
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(lineIsAlive(application) && tunnelIsTransparentForLine(client, application),
+               "settled TCP client did not turn transparent");
+    twfRequireLineStateZeroed(application, client, "TCP protocol cleanup retained client state");
 }
 static void teardown(void)
 {
     if (lineIsAlive(application))
     {
-        tunnelUpStreamFin(client, application);
-        lineDestroy(application);
+        tunnelCloseFrom(prev, application, NULL);
     }
     twfRequire(twfLineRefCount(application) == 1, "temporary application reference leaked");
-    lineUnref(application);
+    twfReleaseObservedLine(application);
     socks5clientTunnelstateDestroy(tunnelGetState(client));
-    twfLinePoolTeardown(&lines);
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(client);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -339,11 +325,13 @@ static void pausedControlInit(tunnel_t *t, line_t *l)
 
 static void udpControlGreetingWaitsForResume(void)
 {
-    twfSetCase("UDP control greeting honors Pause across Init");
+    twfSetCase("UDP control greeting queues behind Init and later Pause holds the source");
     setupBeforeInit(false, true);
     next->fnInitU = pausedControlInit;
     tunnelUpStreamInit(client, application);
-    twfRequire(established == 1 && greetings == 0, "Est released the paused UDP control greeting");
+    twfRequire(established == 1 && greetings == 1 &&
+                   ((socks5client_lstate_t *) lineGetState(control, client))->next_paused,
+               "Init feedback lost the already submitted greeting or the transport Pause");
     tunnelDownStreamResume(client, control);
     tunnelDownStreamResume(client, control);
     twfRequire(greetings == 1, "UDP control Resume did not send the greeting exactly once");
@@ -429,7 +417,7 @@ static void largeBody(unsigned mode)
     twfRequire(lineIsAlive(application) && down_length == 8192 &&
                    memoryEqual(downstream, wire + sizeof(command_reply), 8192),
                "complete reply body hit incomplete-handshake limit");
-    requireTcpBypassed();
+    requireTcpTransparent();
     teardown();
 }
 static void nestedBodies(void)
@@ -443,75 +431,69 @@ static void nestedBodies(void)
     memoryCopy(wire, command_reply, sizeof(command_reply));
     wire[sizeof(command_reply)] = 'A';
     deliver(wire, sizeof(wire));
+    for (unsigned i = 0; i < 8 && wloopDeferPending(&env.worker.dispatch.wake); ++i)
+        discard wloopProcessEvents(env.loop, 0);
     twfRequire(lineIsAlive(application) && down_length == 101 && downstream[0] == 'A' && up_length == 100,
                "nested replies lost bytes");
     twfRequire(max_body_depth == 1, "response reentry recursively advanced active input");
-    requireTcpBypassed();
+    requireTcpTransparent();
     teardown();
 }
 static unsigned nested_entries;
 static size_t   nested_bytes;
-static bool     overflow_backlog;
 static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     discard t;
+    twfRequire(sbufGetLength(b) == 1 && *sbufGetRawPtr(b) == 'A', "reply tail did not arrive first");
     lineReuseBuffer(l, b);
     prev->fnPayloadD = down;
     tunnelUpStreamPause(client, l);
-    uint8_t *data = memoryAllocate(nested_bytes ? nested_bytes : 1);
-    memset(data, 'B', nested_bytes ? nested_bytes : 1);
-    for (unsigned i = 0; i < nested_entries && lineIsAlive(l); ++i)
+    for (unsigned i = 0; i < nested_entries; ++i)
     {
         sbuf_t *input = twfTrackAcquired(sbufCreateWithPadding(nested_bytes, 300));
-        sbufWrite(input, data, nested_bytes);
         sbufSetLength(input, nested_bytes);
+        memset(sbufGetMutablePtr(input), 'B', nested_bytes);
         tunnelDownStreamPayload(client, control, input);
     }
-    memoryFree(data);
-    socks5client_lstate_t *ls = lineGetState(control, client);
-    twfRequire(lineIsAlive(application) && bufferqueueGetEntryCount(&ls->pending_down) == nested_entries &&
-                   bufferqueueGetLength(&ls->pending_down) == nested_entries * nested_bytes,
-               "exact downstream backlog bound refused");
-    for (unsigned i = 0; i < 2000; ++i)
+    const unsigned empty_entries = 2000;
+    for (unsigned i = 0; i < empty_entries; ++i)
         deliver(NULL, 0);
-    twfRequire(bufferqueueGetEntryCount(&ls->pending_down) == nested_entries, "empty TCP consumed retained entries");
-    if (overflow_backlog)
-    {
-        sbuf_t *extra = nested_entries > 1 ? twfTrackAcquired(sbufCreateWithPadding(kSocks5ClientMaxPendingCharge, 300))
-                                           : bytes("X", 1);
-        sbufSetLength(extra, 1);
-        sbufWrite(extra, "X", 1);
-        tunnelDownStreamPayload(client, control, extra);
-    }
+    sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(8U * 1024U * 1024U, 300));
+    sbufSetLength(extra, 1);
+    sbufWrite(extra, "X", 1);
+    tunnelDownStreamPayload(client, control, extra);
+    twfRequire(lineCanStartWork(application, client) && down_length == 0 &&
+                   linePendingDispatchCount(control) == nested_entries + empty_entries + 2,
+               "reply input was refused or ran before the tail callback returned");
 }
-static void boundaries(void)
+static void queuedReplies(void)
 {
-    for (unsigned scenario = 0; scenario < 4; ++scenario)
+    for (unsigned scenario = 0; scenario < 2; ++scenario)
     {
-        twfSetCase("downstream retained byte/charge equality and refusal");
+        twfSetCase("reply bursts wait behind the CONNECT tail and advisory Pause");
         setup(false, false);
         negotiate();
         prev->fnPayloadD = fillBacklog;
-        nested_entries   = scenario & 1 ? 2048 : 1;
-        nested_bytes     = scenario & 1 ? 1 : kSocks5ClientMaxPendingDownBytes;
-        overflow_backlog = (scenario & 2) != 0;
+        nested_entries   = scenario ? 2048 : 1;
+        nested_bytes     = scenario ? 1 : 2U * 1024U * 1024U + 1;
         uint8_t wire[sizeof(command_reply) + 1];
         memoryCopy(wire, command_reply, sizeof(command_reply));
         wire[sizeof(command_reply)] = 'A';
         deliver(wire, sizeof(wire));
-        if (overflow_backlog)
-            twfRequire(! lineIsAlive(application) && finishes == 1, "downstream overflow did not settle once");
-        else
-            twfRequire(lineIsAlive(application) && down_length == nested_entries * nested_bytes &&
-                           bufferqueueGetEntryCount(
-                               &((socks5client_lstate_t *) lineGetState(control, client))->pending_down) == 0,
-                       "bounded nested backlog did not drain through advisory Pause");
+        const size_t turns = linePendingDispatchCount(control) / kTunnelDispatchQuantum + 2;
+        for (size_t i = 0; i < turns && linePendingDispatchCount(control); ++i)
+            discard wloopProcessEvents(env.loop, 0);
+        twfRequire(! linePendingDispatchCount(control) && lineIsAlive(application) && read_pauses == 1 &&
+                       down_length == nested_entries * nested_bytes + 1 && downstream[0] == 'B' &&
+                       downstream[down_length - 1] == 'X',
+                   "queued reply bytes were lost or reordered across the TCP handoff");
+        requireTcpTransparent();
         teardown();
     }
     twfSetCase("ready reply tail is not capped as backlog");
     setup(false, false);
     negotiate();
-    const size_t length = kSocks5ClientMaxPendingDownBytes + 1;
+    const size_t length = 2U * 1024U * 1024U + 1;
     uint8_t     *wire   = memoryAllocate(sizeof(command_reply) + length);
     memoryCopy(wire, command_reply, sizeof(command_reply));
     memset(wire + sizeof(command_reply), 'L', length);
@@ -601,7 +583,12 @@ static void udpWireVectors(void)
                 sbufSetLength(b, 1);
                 *(uint8_t *) sbufGetMutablePtr(b) = 'X';
             }
-            twfRequire(socks5WrapUdpPayload(application, &b, address), "UDP wrapping failed");
+            const uint16_t reserved             = client->node->required_padding_left;
+            client->node->required_padding_left = 0;
+            twfRequire(! socks5WrapUdpPayload(client, application, &b, address) && sbufGetLength(b) == 1,
+                       "UDP header spent unadvertised padding");
+            client->node->required_padding_left = reserved;
+            twfRequire(socks5WrapUdpPayload(client, application, &b, address), "UDP wrapping failed");
             const uint8_t *raw = sbufGetRawPtr(b);
             twfRequire(sbufGetLength(b) == lengths[i] + 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 &&
                            memoryEqual(raw + 3, vectors[i], lengths[i]) && raw[3 + lengths[i]] == 'X',
@@ -621,15 +608,18 @@ static void udpInvalidAddresses(void)
 {
     const uint8_t empty_domain[] = {5, 0, 0, 3, 0, 0, 80};
     const uint8_t zero_port[]    = {5, 0, 0, 1, 127, 0, 0, 1, 0, 0};
-    for (unsigned i = 0; i < 2; ++i)
+    const uint8_t invalid_domain[] = {5, 0, 0, 3, 3, 'a', 0, 'b', 0, 80};
+    for (unsigned i = 0; i < 3; ++i)
     {
         twfSetCase("unusable UDP relay endpoints close the association before relay Init");
         setup(false, true);
         negotiate();
         if (i == 0)
             deliver(empty_domain, sizeof(empty_domain));
-        else
+        else if (i == 1)
             deliver(zero_port, sizeof(zero_port));
+        else
+            deliver(invalid_domain, sizeof(invalid_domain));
         twfRequire(! lineIsAlive(application) && finishes == 1 && relay == NULL, "invalid UDP relay accepted");
         teardown();
     }
@@ -749,7 +739,7 @@ static void spliceHandshake(void)
                            memoryEqual(downstream, wire + offset, 4097) && up_length == 6 &&
                            memoryEqual(upstream, "queued", 6) && expected_up == NULL,
                        "splice handshake changed reply tail or retained application body");
-            requireTcpBypassed();
+            requireTcpTransparent();
 
             ordinary_down = false;
             expected_up   = spliceBytes("direct-up", 9, 2);
@@ -787,9 +777,8 @@ static void spliceReentry(void)
     memoryCopy(tail, command_reply, sizeof(command_reply));
     tail[sizeof(command_reply)] = 'A';
     deliverSplice(tail, sizeof(tail), 3);
-    socks5client_lstate_t *ls = lineGetState(control, client);
     twfRequire(expected_down == NULL && down_length == 2 && memoryEqual(downstream, "AB", 2) && read_pauses == 1 &&
-                   bufferqueueGetEntryCount(&ls->pending_down) == 0 && max_body_depth == 1,
+                   linePendingDispatchCount(control) == 0 && max_body_depth == 1,
                "nested splice response lost FIFO, representation or advisory drain");
     tunnelUpStreamResume(client, application);
     twfRequire(down_length == 2 && read_resumes == 1, "splice response Resume repeated payload");
@@ -838,7 +827,7 @@ static void spliceUdp(void)
                "UDP control splice tail was not discarded");
     twfRequire(tunnelIsActiveForLine(client, application) && tunnelIsActiveForLine(client, control) &&
                    tunnelIsActiveForLine(client, relay),
-               "UDP association line was bypassed");
+               "UDP association stopped mapping its lines");
     requireUdpOrdinaryReads(relay);
 
     tunnelUpStreamPayload(client, application, spliceBytes("XY", 2, 1));
@@ -859,9 +848,10 @@ static void spliceUdp(void)
         sbuf_t *b           = spliceBytes(payload, length, prefix);
         if (no_headroom)
             twfRequire(sbufGetHeadroom(b) == 0, "UDP fixture retained headroom");
-        twfRequire(socks5WrapUdpPayload(
-                       application, &b, &((socks5client_lstate_t *) lineGetState(application, client))->target_addr),
-                   "UDP splice wrapping failed");
+        twfRequire(
+            socks5WrapUdpPayload(
+                client, application, &b, &((socks5client_lstate_t *) lineGetState(application, client))->target_addr),
+            "UDP splice wrapping failed");
         twfRequire(! sbufIsSplice(b) && sbufGetLength(b) == length + sizeof(encoded) - 2 &&
                        memoryEqual(sbufGetRawPtr(b), encoded, sizeof(encoded) - 2) &&
                        memoryEqual((const uint8_t *) sbufGetRawPtr(b) + sizeof(encoded) - 2, payload, length),
@@ -896,7 +886,7 @@ int main(int argc, char **argv)
     udpWireVectors();
     udpInvalidAddresses();
     rejection();
-    boundaries();
+    queuedReplies();
     addressSplits();
     for (unsigned mode = 0; mode < 3; ++mode)
         largeBody(mode);
@@ -916,7 +906,7 @@ int main(int argc, char **argv)
         negotiate();
         deliver(command_reply, split);
         deliver(command_reply + split, sizeof(command_reply) - split);
-        requireTcpBypassed();
+        requireTcpTransparent();
         teardown();
     }
     twfSetCase("nested response backlog drains through advisory Pause in FIFO order");

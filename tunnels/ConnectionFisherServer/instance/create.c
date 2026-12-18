@@ -15,11 +15,7 @@ tunnel_t *connectionfisherserverTunnelCreate(node_t *node)
     t->fnPayloadU = &connectionfisherserverTunnelUpStreamPayload;
     t->fnPauseU   = &connectionfisherserverTunnelUpStreamPause;
     t->fnResumeU  = &connectionfisherserverTunnelUpStreamResume;
-    t->fnEstD     = &connectionfisherserverTunnelDownStreamEst;
     t->fnFinD     = &connectionfisherserverTunnelDownStreamFinish;
-    t->fnPayloadD = &connectionfisherserverTunnelDownStreamPayload;
-    t->fnPauseD   = &connectionfisherserverTunnelDownStreamPause;
-    t->fnResumeD  = &connectionfisherserverTunnelDownStreamResume;
 
     return t;
 }

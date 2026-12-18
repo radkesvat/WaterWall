@@ -1,22 +1,21 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void connectionfisherclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void connectionfisherclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->role == kConnectionFisherClientRoleChild)
+    connectionfisherclient_lstate_t *ls = lineGetState(child, t);
+    assert(ls->role == kConnectionFisherClientRoleChild);
+    line_t *main_line = ls->main_line;
+    if (main_line != NULL)
     {
-        connectionfisherclientCloseChildLineFromDownstream(t, l, false);
-        return;
+        connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, t);
+        assert(main_ls->child_lines[ls->child_slot] == child && main_ls->open_child_count > 0);
+        ls->main_line                        = NULL;
+        main_ls->child_lines[ls->child_slot] = NULL;
+        if (main_ls->selected_child == child)
+            main_ls->selected_child = NULL;
+        if (--main_ls->open_child_count == 0)
+            connectionfisherclientCloseMainLine(t, main_line);
+        lineUnref(main_line);
     }
-
-    if (ls->role == kConnectionFisherClientRoleMain)
-    {
-        connectionfisherclientCloseMainLine(t, l);
-        return;
-    }
-
-    tunnelPrevDownStreamFinish(t, l);
+    connectionfisherclientLinestateDestroyChild(t, child);
 }

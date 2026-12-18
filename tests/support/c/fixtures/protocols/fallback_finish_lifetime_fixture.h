@@ -20,6 +20,7 @@
  */
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 typedef struct fallback_finish_fixture_s fallback_finish_fixture_t;
 typedef void (*fallback_finish_inject_fn)(fallback_finish_fixture_t *fixture, line_t *line);
@@ -77,10 +78,7 @@ static inline void fallbackFinishBranchEst(fallback_finish_fixture_t *fixture, l
 static inline void fallbackFinishOwnerClosesOnEst(tunnel_t *owner, line_t *line)
 {
     twfPrevEst(owner, line);
-    tunnelNextUpStreamFinish(owner, line);
-    twfRequire(lineIsAlive(line), "fallback server destroyed the source-owned line");
-    twfRequireLineStateZeroed(line, owner->next, "source Finish returned before fallback state retirement");
-    lineDestroy(line);
+    tunnelCloseFrom(owner, line, NULL);
 }
 
 static void fallbackFinishFallbackInit(tunnel_t *t, line_t *line)
@@ -239,13 +237,17 @@ static void fallbackFinishDriveDelayedTask(void)
     const fallback_finish_scheduled_task_t task = g_fallback_finish_task;
     memoryZero(&g_fallback_finish_task, sizeof(g_fallback_finish_task));
 
-    if (lineIsAlive(task.line))
+    if (lineCanStartWork(task.line, task.tunnel))
     {
         task.callback(task.tunnel, task.line);
     }
     else if (task.on_cancel != NULL)
     {
-        task.on_cancel(task.tunnel, task.line, kLineTaskCancelLineDead);
+        task.on_cancel(task.tunnel,
+                       task.line,
+                       ! lineIsAlive(task.line) ? kLineTaskCancelLineDead
+                       : task.line->aborting    ? kLineTaskCancelLineAborting
+                                                : kLineTaskCancelTunnelRetired);
     }
     lineUnref(task.line);
 }

@@ -25,16 +25,7 @@ void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle
         udplistener_worker_registry_t *reg = &ts->worker_registries[wid];
         c_foreach(it, udplistener_endpoint_map_t, reg->endpoints)
         {
-            udplistener_dynamic_endpoint_t *ep = it.ref->second;
-            ep->state                          = kDynamicEndpointClosing;
-            if (ep->wio != NULL)
-            {
-                weventSetUserData(ep->wio, NULL);
-                wioSetCallBackRead(ep->wio, NULL);
-                wioSetCallBackClose(ep->wio, NULL);
-                wioClose(ep->wio);
-                ep->wio = NULL;
-            }
+            udplistenerQuiesceDynamicEndpoint(it.ref->second);
         }
     }
 }
@@ -56,7 +47,7 @@ void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
         while (udplistener_endpoint_map_t_size(&reg->endpoints) > 0)
         {
             udplistener_endpoint_map_t_iter it = udplistener_endpoint_map_t_begin(&reg->endpoints);
-            udplistenerDynamicEndpointClose(t, it.ref->second->handle);
+            udplistenerRetireDynamicEndpoint(it.ref->second);
         }
     }
 }

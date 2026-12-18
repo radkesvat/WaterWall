@@ -1,148 +1,67 @@
 #include "internal.h"
 
-static void vlessserverDetachRemoteFromClient(vlessserver_lstate_t *remote_ls)
+/* Only the remote holds a link reference. Clear both links before
+ * requesting peer cleanup or returning its pressure permission. */
+void vlessserverCleanup(tunnel_t *t, line_t *l)
 {
-    line_t *client_line = remote_ls->client_line;
-
-    if (client_line != NULL && remote_ls->client_line_ref_held)
-    {
-        if (lineIsAlive(client_line))
-        {
-            vlessserver_lstate_t *client_ls = lineGetState(client_line, remote_ls->tunnel);
-            if (client_ls->udp_remote_line == remote_ls->line)
-            {
-                client_ls->udp_remote_line    = NULL;
-                client_ls->udp_backend_paused = false;
-            }
-        }
-
-        lineUnref(client_line);
-    }
-
-    remote_ls->client_line          = NULL;
-    remote_ls->client_line_ref_held = false;
-}
-
-static bool vlessserverHasTcpUpstreamPeer(const vlessserver_lstate_t *ls)
-{
-    return ls->line_kind == kVlessServerLineKindClient &&
-           (ls->phase == kVlessServerPhaseFallback || ls->phase == kVlessServerPhaseTcp);
-}
-
-static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
-{
-    vlessserver_lstate_t *remote_ls = lineGetState(remote_l, t);
-    assert(remote_ls->line_kind == kVlessServerLineKindUdpRemote);
-
-    lineRef(remote_l);
-    /* Detach releases the persistent association reference. Retain the client
-     * independently until the old remote is dead and permission is reconciled. */
-    line_t *client_l = remote_ls->client_line;
-    if (client_l != NULL && lineIsAlive(client_l))
-        lineRef(client_l);
-    else
-        client_l = NULL;
-
-    vlessserverDetachRemoteFromClient(remote_ls);
-    vlessserverLinestateDestroy(remote_ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, remote_l);
-    }
-
-    lineDestroy(remote_l);
-
+    vlessserver_lstate_t *ls       = lineGetState(l, t);
+    line_t               *client_l = ls->client_line;
+    line_t               *remote_l = ls->udp_remote_line;
     if (client_l != NULL)
     {
-        if (lineIsAlive(client_l))
+        vlessserver_lstate_t *client = lineGetState(client_l, t);
+        assert(client->udp_remote_line == l);
+        client->udp_remote_line    = NULL;
+        client->udp_backend_paused = false;
+    }
+    else if (remote_l != NULL)
+    {
+        vlessserver_lstate_t *remote = lineGetState(remote_l, t);
+        assert(remote->client_line == l);
+        remote->client_line = NULL;
+        remote->phase       = kVlessServerPhaseClosing;
+        lineUnref(l);
+    }
+    vlessserverLinestateDestroy(ls);
+
+    if (remote_l != NULL)
+        tunnelCloseFrom(t, remote_l, vlessserverCleanup);
+    if (client_l != NULL)
+    {
+        /* The client remains usable after backend loss. Resume queues
+         * behind this retirement and may install another backend. */
+        if (lineCanStartWork(client_l, t))
             vlessserverReconcileUdpSourcePermission(t, client_l);
         lineUnref(client_l);
     }
-    lineUnref(remote_l);
-}
-
-static void vlessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vlessserver_lstate_t *client_ls)
-{
-    line_t *remote_l = client_ls->udp_remote_line;
-
-    if (remote_l == NULL || ! lineIsAlive(remote_l))
-    {
-        return;
-    }
-
-    vlessserverCloseUdpRemoteLineInternal(t, remote_l, true);
-}
-
-static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origin_t origin)
-{
-    vlessserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->line_kind == kVlessServerLineKindUdpRemote)
-    {
-        assert(origin != kVlessServerCloseFromPrev);
-        vlessserverCloseUdpRemoteLineInternal(t, l, origin == kVlessServerCloseInternal);
-        return;
-    }
-
-    if (UNLIKELY(ls->phase == kVlessServerPhaseClosing))
-    {
-        return;
-    }
-
-    const bool has_peer = vlessserverHasTcpUpstreamPeer(ls);
-    assert(origin != kVlessServerCloseFromNext || has_peer);
-    bool      close_next = origin != kVlessServerCloseFromNext && has_peer;
-    bool      close_prev = origin != kVlessServerCloseFromPrev;
-    bool      use_target = ls->phase == kVlessServerPhaseFallback;
-    tunnel_t *target     = use_target ? ((vlessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
-
-    assert(! use_target || target != NULL);
-    if (origin == kVlessServerCloseFromPrev && use_target)
-    {
-        vlessserverCloseFallbackFromUpstream(t, l, ls, target);
-        return;
-    }
-
-    ls->phase = kVlessServerPhaseClosing;
-    lineRef(l);
-
-    vlessserverCloseOwnedUdpRemoteLine(t, ls);
-    vlessserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        if (use_target)
-        {
-            tunnelUpStreamFin(target, l);
-        }
-        else
-        {
-            tunnelNextUpStreamFinish(t, l);
-        }
-    }
-
-    if (close_prev && LIKELY(lineIsAlive(l)))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-
-    lineUnref(l);
 }
 
 void vlessserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
 {
-    vlessserverCloseLine(t, l, kVlessServerCloseFromPrev);
+    vlessserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->phase == kVlessServerPhaseFallback)
+    {
+        vlessserverCloseFallbackFromUpstream(t, l, ls);
+        return;
+    }
+    const bool tcp = ls->phase == kVlessServerPhaseTcp;
+    vlessserverCleanup(t, l);
+    if (tcp)
+        tunnelNextUpStreamFinish(t, l);
 }
 
 void vlessserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
 {
-    vlessserverCloseLine(t, l, kVlessServerCloseFromNext);
+    const vlessserver_lstate_t *ls     = lineGetState(l, t);
+    const bool                  client = ls->line_kind == kVlessServerLineKindClient;
+    vlessserverCleanup(t, l);
+    if (client)
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 void vlessserverCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
-    vlessserverCloseLine(t, l, kVlessServerCloseInternal);
+    tunnelCloseFrom(t, l, vlessserverCleanup);
 }
 
 void vlessserverTunnelstateDestroy(vlessserver_tstate_t *ts)

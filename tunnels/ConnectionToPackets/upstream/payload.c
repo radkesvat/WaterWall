@@ -46,9 +46,9 @@ void ctpTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ctp_tstate_t *ts = tunnelGetState(t);
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->tunnel == NULL))
+    if (UNLIKELY(ctpTunnelIsStopping(t)))
     {
-        // A close path already released this flow; the bytes have nowhere to go.
+        // The source can still deliver its final batch after network detach.
         lineReuseBuffer(l, buf);
         return;
     }
@@ -117,11 +117,11 @@ void ctpTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     discard                  entered;
     const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
     wwLwipEngineLeave(ls->engine, previous);
-    lineRef(l);
+    // A refused engine callback can enqueue this slot for local cleanup.
+    // Reconciliation consumes that exact marker and can clear the slot.
+    const bool terminal = ls->terminal_pending;
     ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(l));
-    const bool alive = lineIsAlive(l);
-    lineUnref(l);
-    if (! alive)
+    if (terminal)
     {
         return;
     }
@@ -133,6 +133,6 @@ void ctpTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    // May close the line through prev, so nothing may touch `ls` afterwards.
+    // Publish pressure only after reconciling required local cleanup.
     ctpApplyWriteBackpressure(t, l);
 }

@@ -53,6 +53,9 @@ typedef struct testerserver_tstate_s
 
 typedef struct testerserver_lstate_s
 {
+    tunnel_feedback_t feedback;
+    tunnel_t         *tunnel;
+    line_t           *line;
     buffer_stream_t read_stream;
     buffer_queue_t  response_queue;
 
@@ -60,6 +63,7 @@ typedef struct testerserver_lstate_s
     uint8_t  response_tx_index;
     uint8_t  flow_id;
     uint32_t response_tx_offset;
+    uint32_t split_payloads_sent;
 
     bool response_ready;
     bool response_paused;
@@ -100,6 +104,7 @@ void testerserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void     testerserverLinestateInitialize(testerserver_lstate_t *ls, buffer_pool_t *pool);
 void     testerserverLinestateDestroy(testerserver_lstate_t *ls);
+void     testerserverReportFailure(line_t *l, const char *reason);
 void     testerserverFail(tunnel_t *t, line_t *l, const char *reason);
 uint8_t  testerserverGetChunkCount(tunnel_t *t);
 uint32_t testerserverGetChunkSize(tunnel_t *t, uint8_t index);

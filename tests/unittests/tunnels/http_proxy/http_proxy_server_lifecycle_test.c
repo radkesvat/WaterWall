@@ -8,6 +8,7 @@
  * suites.
  */
 #include "AuthenticationClient/structure.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 #include "fixtures/splice_inventory.h"
 
@@ -25,6 +26,9 @@
 
 /* Real pool-backed lines and callbacks; Linux tests track optional trailer ownership. */
 static tunnel_t   *proxy, *prev, *next, *fallback;
+static tunnel_t   *entry, *fallback_proxy, *local_proxy;
+static bool        client_close_requested;
+static line_t     *child_eof_requested;
 static unsigned    fallback_opens, init_action, child_pauses;
 static bool        in_fallback_init;
 static line_t     *client, *child;
@@ -137,13 +141,71 @@ static void startTrailerTracking(void)
 }
 #endif
 
+/* Only the outer fixture root may advance the real loop. A submission
+ * from a handler waits behind its caller, including fresh child Init. */
+static void settleServer(void)
+{
+    worker_t *worker = getWorker(0);
+    if (worker->dispatch.active || worker->dispatch.driving)
+        return;
+    for (unsigned i = 0;; ++i)
+    {
+        hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
+        if (! wloopDeferPending(&worker->dispatch.wake) &&
+            (! s || (! wloopDeferPending(&s->wake) && ! tunnelFeedbackPending(&s->child_ready))))
+            return;
+        require(i < 128 && wloopProcessEvents(worker->loop, 0) >= 0, "proxy server pump did not settle");
+    }
+}
+
 static void clientClose(void)
 {
-    if (! lineIsAlive(client))
+    if (lineCanStartWork(client, prev))
+        tunnelCloseFrom(prev, client, NULL);
+    settleServer();
+}
+
+/* An action on the other endpoint must run in that endpoint's frame.
+ * Drive it with a real control delivery, preserving all earlier events. */
+static void requestClientClose(void)
+{
+    if (! lineCanStartWork(client, prev))
         return;
-    httpproxyserverTunnelUpStreamFinish(proxy, client);
-    require(lineIsAlive(client), "proxy destroyed borrowed client");
-    lineDestroy(client);
+    client_close_requested = true;
+    tunnelDownStreamEst(prev, client);
+}
+
+static void requestChildEof(void)
+{
+    child_eof_requested = child;
+    tunnelUpStreamResume(fallback_opens ? fallback : next, child);
+}
+
+static void submitClientPressure(bool paused)
+{
+    if (paused)
+        tunnelNextUpStreamPause(prev, client);
+    else
+        tunnelNextUpStreamResume(prev, client);
+    settleServer();
+}
+
+static void submitChildPressure(line_t *l, bool paused)
+{
+    if (paused)
+        tunnelDownStreamPause(proxy, l);
+    else
+        tunnelDownStreamResume(proxy, l);
+    settleServer();
+}
+
+static void submitBody(line_t *source, bool downstream, sbuf_t *buf)
+{
+    if (downstream)
+        tunnelDownStreamPayload(proxy, source, buf);
+    else
+        tunnelNextUpStreamPayload(prev, source, buf);
+    settleServer();
 }
 
 static void previousFinish(tunnel_t *t, line_t *l)
@@ -151,13 +213,18 @@ static void previousFinish(tunnel_t *t, line_t *l)
     discard t;
     require(l == client, "callback used child as client");
     require(! child_reporting_eof || ! lineIsAlive(child_reporting_eof), "client Finish preceded child retirement");
-    lineDestroy(l);
 }
 
 static void previousEst(tunnel_t *t, line_t *l)
 {
     discard t;
     require(l == client, "Est identity");
+    if (client_close_requested)
+    {
+        client_close_requested = false;
+        clientClose();
+        return;
+    }
     ++establishments;
     if (close_on == 2)
         clientClose();
@@ -185,19 +252,19 @@ static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         sendBytes(child, true, nested_bytes);
         if (nested_resume)
         {
-            httpproxyserverTunnelUpStreamPause(proxy, client);
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(true);
+            submitClientPressure(false);
             require(client_writes == before, "nested response bypassed active dispatch");
         }
         if (finish_response)
-            childEof();
+            requestChildEof();
     }
     if (close_on == 3)
         clientClose();
     else if (pause_response)
     {
         pause_response = false;
-        httpproxyserverTunnelUpStreamPause(proxy, client);
+        submitClientPressure(true);
     }
 }
 
@@ -209,17 +276,23 @@ static void childPause(tunnel_t *t, line_t *l)
     ++child_pauses;
     producer_paused[1] = true;
     if (close_on == 6)
-        clientClose();
+        requestClientClose();
 }
 
 static void childResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
+    if (child_eof_requested == l)
+    {
+        child_eof_requested = NULL;
+        childEof();
+        return;
+    }
     require(! in_fallback_init, "Resume entered unfinished fallback Init");
     producer_paused[1] = false;
     if (close_on == 7)
-        clientClose();
+        requestClientClose();
 }
 
 static void previousPause(tunnel_t *t, line_t *l)
@@ -249,7 +322,7 @@ static void childFinish(tunnel_t *t, line_t *l)
     ++closes;
     child = NULL;
     if (close_on == 9)
-        clientClose();
+        requestClientClose();
 }
 
 static void childInit(tunnel_t *t, line_t *l)
@@ -274,17 +347,13 @@ static void childInit(tunnel_t *t, line_t *l)
     require(ip_addr_cmp(&lineGetSourceAddressContext(l)->ip_address, &lineGetSourceAddressContext(client)->ip_address),
             "source IP");
     if (close_on == 1)
-        clientClose();
+        requestClientClose();
     else if (refuse)
     {
-        lineRef(l);
-        httpproxyserverTunnelDownStreamFinish(proxy, l);
-        require(! lineIsAlive(l), "owner Finish left child alive");
-        lineUnref(l);
-        child = NULL;
+        childEof();
     }
     else if (! delay_establishment)
-        httpproxyserverTunnelDownStreamEst(proxy, l);
+        tunnelDownStreamEst(proxy, l);
 }
 
 static sbuf_t *makeInput(line_t *l, const char *bytes, unsigned mode)
@@ -319,10 +388,7 @@ static sbuf_t *makeInput(line_t *l, const char *bytes, unsigned mode)
 static void sendBytes(line_t *l, bool downstream, const char *bytes)
 {
     sbuf_t *b = makeInput(l, bytes, representation);
-    if (downstream)
-        httpproxyserverTunnelDownStreamPayload(proxy, l, b);
-    else
-        httpproxyserverTunnelUpStreamPayload(proxy, l, b);
+    submitBody(l, downstream, b);
     requireOrdinarySlots();
 }
 
@@ -350,8 +416,8 @@ static void childPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         sendBytes(client, false, nested_bytes);
         if (nested_resume)
         {
-            httpproxyserverTunnelDownStreamPause(proxy, child);
-            httpproxyserverTunnelDownStreamResume(proxy, child);
+            submitChildPressure(child, true);
+            submitChildPressure(child, false);
             require(request_writes == before, "nested request bypassed active dispatch");
         }
     }
@@ -362,13 +428,13 @@ static void childPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     if (close_on == 8)
     {
-        clientClose();
+        requestClientClose();
         return;
     }
     if (pause_request)
     {
         pause_request = false;
-        httpproxyserverTunnelDownStreamPause(proxy, l);
+        submitChildPressure(l, true);
     }
     if (automatic_response)
         sendBytes(l, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -394,14 +460,16 @@ static void resetClient(tunnel_chain_t *chain)
     refuse                                  = false;
     automatic_response                      = true;
     child                                   = NULL;
-    client                                  = lineCreateForWorker(0, chain->line_pools, 0);
-    lineRef(client); /* test observation reference */
+    client_close_requested                  = false;
+    child_eof_requested                     = NULL;
+    require(proxy->chain == chain && prev->next == proxy, "active proxy was not indexed");
+    client                                             = twfObservedLine(prev);
     lineGetRoutingContext(client)->local_listener_port = 8080;
     lineGetRoutingContext(client)->peer_source_port    = 54321;
     require(addresscontextSetIpAddress(lineGetSourceAddressContext(client), "127.0.0.2"), "source address");
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_TCP);
-    httpproxyserverTunnelUpStreamInit(proxy, client);
+    tunnelNextUpStreamInit(prev, client);
     require(! linePrefersOrdinaryReadUpstream(client) && ! linePrefersOrdinaryReadDownstream(client),
             "server chose read preferences before request selection");
 }
@@ -412,15 +480,59 @@ static void establishOnFirstRequest(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineRef(l);
     childPayload(t, l, buf);
     if (first && lineIsAlive(l))
-        httpproxyserverTunnelDownStreamEst(proxy, l);
+        tunnelDownStreamEst(proxy, l);
     lineUnref(l);
 }
 
 static void pauseRequestDuringInit(tunnel_t *t, line_t *l)
 {
     childInit(t, l);
-    httpproxyserverTunnelDownStreamPause(proxy, l);
+    submitChildPressure(l, true);
     require(! request_writes && ! child_pauses, "HTTP startup entered its unfinished child Init");
+}
+
+static void pauseAfterYield(tunnel_t *t, line_t *l)
+{
+    childInit(t, l);
+    for (unsigned i = 0; i < 130; ++i)
+        tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownStreamPause(t, l);
+}
+
+static void deferredStartup(tunnel_chain_t *chain)
+{
+    const char *request = "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\nearly";
+    /* A client close can win before the prepared child's first turn. */
+    resetClient(chain);
+    automatic_response = false;
+    tunnelNextUpStreamPayload(prev, client, makeInput(client, request, representation));
+    hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
+    require(s && s->child_init_pending && wloopDeferPending(&s->wake) && ! opens,
+            "child preparation did not survive the caller's turn");
+    line_t *waiting = s->child;
+    lineRef(waiting);
+    clientClose();
+    require(! opens && ! closes && ! client_writes && ! request_writes, "uninitialized child received a callback");
+    twfReleaseObservedLine(waiting);
+    twfReleaseObservedLine(client);
+
+    resetClient(chain);
+    automatic_response  = false;
+    delay_establishment = true;
+    next->fnInitU       = pauseAfterYield;
+    tunnelNextUpStreamPayload(prev, client, makeInput(client, request, representation));
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && child && linePendingDispatchCount(child) > 0 &&
+                ! client_writes && ! request_writes,
+            "CONNECT crossed unfinished Init feedback");
+    settleServer();
+    require(establishments == 1 && client_writes == 1 && ! request_writes && producer_paused[0],
+            "late transport Pause lost the early upload");
+    submitChildPressure(child, false);
+    require(request_writes == 1 && ! stringCompare(sent, "early") && ! producer_paused[0],
+            "CONNECT Resume did not release its retained upload once");
+    clientClose();
+    twfReleaseObservedLine(client);
+    next->fnInitU = childInit;
 }
 
 static void httpStartupCases(tunnel_chain_t *chain)
@@ -446,7 +558,7 @@ static void httpStartupCases(tunnel_chain_t *chain)
                 require(! lineIsAlive(client) && ! child && ! closes && ! establishments && request_writes == 1 &&
                             strstr(received, "502 Bad Gateway"),
                         "first HTTP Payload Finish did not settle the owned child and pending request");
-                lineUnref(client);
+                twfReleaseObservedLine(client);
                 continue;
             }
 
@@ -460,14 +572,14 @@ static void httpStartupCases(tunnel_chain_t *chain)
                         strstr(sent, post ? "POST /start HTTP/1.1\r\n" : "GET /start HTTP/1.1\r\n"),
                     "HTTP startup lost header/body ordering before Est");
             const unsigned writes = request_writes;
-            httpproxyserverTunnelDownStreamEst(proxy, child);
-            httpproxyserverTunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
             require(s->child_established && ! s->connect_at && establishments == 1 && request_writes == writes,
                     "late or repeated Est replayed the HTTP request");
             sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             require(lineIsAlive(client) && strstr(received, "\r\n\r\nok"), "HTTP startup response was lost");
             clientClose();
-            lineUnref(client);
+            twfReleaseObservedLine(client);
         }
     }
 
@@ -476,23 +588,23 @@ static void httpStartupCases(tunnel_chain_t *chain)
     delay_establishment = true;
     next->fnInitU       = pauseRequestDuringInit;
     next->fnPayloadU    = childPayload;
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(client,
               false,
               "POST http://127.0.0.1:80/start HTTP/1.1\r\nHost: ignored.test\r\nContent-Length: 6\r\n\r\noldnew");
     require(child && ! establishments && ! request_writes && producer_paused[0] && producer_paused[1] &&
                 child_pauses == 1,
             "HTTP startup failed to reconcile both directions' Pause before Est");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! producer_paused[1] && ! request_writes, "response Resume released the paused HTTP request");
-    httpproxyserverTunnelDownStreamResume(proxy, child);
+    submitChildPressure(child, false);
     const char *body = strstr(sent, "\r\n\r\n");
     require(! establishments && body && ! stringCompare(body + 4, "oldnew") && ! producer_paused[0],
             "HTTP request did not resume in order before Est");
     hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
     require(s && ! s->child_established && s->connect_at, "pre-Est Resume cleared the connection deadline");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     next->fnInitU    = childInit;
     next->fnPayloadU = childPayload;
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "HTTP startup leaked a line");
@@ -587,7 +699,7 @@ static void inputAccumulatorCases(tunnel_chain_t *chain)
             require(sbufGetRawPtr(incoming)[i] == 0x6e, "pending-budget refusal changed incoming source bytes");
         require(! child && lineIsAlive(client), "local accumulator operation dispatched or closed a line");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
 
     resetClient(chain);
@@ -639,7 +751,7 @@ static void inputAccumulatorCases(tunnel_chain_t *chain)
         require(sbufGetLength(*other_slots[i]) == 1 && sbufReadUI8(*other_slots[i]) == 'x',
                 "allocation-charge refusal changed another working buffer");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     settings->max_pending = saved_limit;
 }
 
@@ -649,9 +761,10 @@ static void childEof(void)
     child     = NULL;
     lineRef(l);
     child_reporting_eof = l;
-    httpproxyserverTunnelDownStreamFinish(proxy, l);
+    tunnelCloseFrom(fallback_opens ? fallback : next, l, NULL);
+    settleServer();
     child_reporting_eof = NULL;
-    require(! lineIsAlive(l), "EOF left owned child alive");
+    require(! lineCanStartWork(l, fallback_opens ? fallback : next), "EOF did not retire the sender");
     lineUnref(l);
 }
 
@@ -663,7 +776,7 @@ static void previousFinishWithChildEof(tunnel_t *t, line_t *l)
     const unsigned writes = client_writes;
     tunnelPrevDownStreamPayload(next, child, makeInput(child, "tail", representation));
     require(client_writes == writes, "detached child delivered a payload to the closing client");
-    childEof();
+    requestChildEof();
     previousFinish(t, l);
 }
 
@@ -690,7 +803,7 @@ static void closeChildOnConnectSuccess(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     previousPayload(t, l, buf);
     require(child && client_writes == 1 && ! request_writes, "CONNECT handed off raw bytes before its success reply");
-    childEof();
+    requestChildEof();
 }
 
 static void connectAdmissionCases(tunnel_chain_t *chain)
@@ -704,7 +817,11 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
         resetClient(chain);
         automatic_response  = false;
         delay_establishment = ! synchronous_est;
-        sendBytes(client, false, request);
+        tunnelNextUpStreamPayload(prev, client, makeInput(client, request, representation));
+        require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && client_writes >= 1 &&
+                    ! strncmp(received, success, stringLength(success)),
+                "a later I/O poll could overtake the CONNECT acceptance decision");
+        settleServer();
         hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
         require(lineIsAlive(client) && child && s && s->phase == kHpsRelay && s->final_committed &&
                     s->child_established == synchronous_est && (s->connect_at == 0) == synchronous_est,
@@ -715,15 +832,15 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
                 "CONNECT success did not precede early raw relay or generated a transport Est");
         if (timing == 2)
         {
-            httpproxyserverTunnelDownStreamEst(proxy, child);
-            httpproxyserverTunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
             require(s->child_established && ! s->connect_at && establishments == 1 && client_writes == 2,
                     "late child Est did not clear the deadline or repeated the CONNECT success");
         }
         childEof();
         require(! lineIsAlive(client) && ! child && ! closes && client_writes == 2,
                 "CONNECT EOF after handoff emitted an HTTP reply or reflected child Finish");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     resetClient(chain);
     automatic_response = false;
@@ -734,7 +851,7 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
                 client_writes == 1 && strstr(received, "502 Bad Gateway") && ! strstr(received, "200") &&
                 ! strstr(received, "banner"),
             "child Finish during Init did not override synchronous transport Est and data");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     resetClient(chain);
     automatic_response  = false;
@@ -745,12 +862,12 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
     require(! lineIsAlive(client) && ! child && ! closes && ! establishments && ! request_writes &&
                 client_writes == 1 && ! stringCompare(received, success),
             "child EOF during CONNECT success handoff changed the reply or relayed the queued request");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     resetClient(chain);
     automatic_response  = false;
     delay_establishment = true;
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(client, false, request);
     hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
     require(lineIsAlive(client) && child && s && s->phase == kHpsConnect && ! s->final_committed &&
@@ -760,11 +877,11 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
     childEof();
     require(lineIsAlive(client) && ! child && ! client_writes && ! request_writes,
             "paused child EOF escaped the response queue");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! lineIsAlive(client) && ! closes && ! establishments && ! request_writes && client_writes == 1 &&
                 strstr(received, "502 Bad Gateway") && ! strstr(received, "200") && ! strstr(received, "banner"),
             "child EOF before CONNECT success handoff did not replace the queued reply with 502");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 }
 
 static void fallbackInit(tunnel_t *t, line_t *l)
@@ -780,15 +897,15 @@ static void fallbackInit(tunnel_t *t, line_t *l)
     if (lineIsAlive(l))
     {
         if (init_action == 1 || init_action == 3)
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(false);
         if (init_action == 2 || init_action == 3)
-            httpproxyserverTunnelUpStreamPause(proxy, client);
+            submitClientPressure(true);
         if (init_action == 2)
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(false);
         if (init_action == 6)
         {
-            httpproxyserverTunnelDownStreamPause(proxy, l);
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitChildPressure(l, true);
+            submitClientPressure(false);
         }
         if (init_action == 4)
             sendBytes(client, false, "nested-input");
@@ -843,13 +960,13 @@ static void responseOrdering(tunnel_chain_t *chain, const char *request, bool fa
         if (event == 4 || event == 5)
         {
             require(! lineIsAlive(client) && ! child && closes == 1, "active response overflow/close failed to settle");
-            lineUnref(client);
+            twfReleaseObservedLine(client);
             continue;
         }
         if (event == 2 || event == 3)
         {
             require(lineIsAlive(client) && received_len < n, "Pause lost active response retention");
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(false);
         }
         size_t extra = event == 6 ? 0 : 3;
         require(received_len == n + extra && ! memoryCompare(received, wire, n) &&
@@ -858,7 +975,7 @@ static void responseOrdering(tunnel_chain_t *chain, const char *request, bool fa
         if (! http && finish_response)
             require(! lineIsAlive(client) && ! child && ! closes, "raw EOF failed to drain active response");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     memoryFree(wire);
 }
@@ -879,7 +996,7 @@ static void requestOrdering(tunnel_chain_t *chain, const char *request, bool fal
     require(sent_len == n + 3 && ! memoryCompare(sent, wire, n) && ! stringCompare(sent + n, "NEW"),
             "nested request overtook active delivery");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     memoryFree(wire);
 }
 
@@ -888,15 +1005,14 @@ static void restoreProxy(tunnel_t *saved)
     // Both binds inspect the displaced proxy while invalidating the old links.
     tunnelBind(prev, saved);
     tunnelBind(saved, next);
-    httpproxyserverTunnelDestroy(proxy, NULL);
     proxy = saved;
 }
 
 static void fallbackCases(tunnel_chain_t *chain)
 {
     tunnel_t *saved = proxy;
-    proxy           = localConfig("{\"users\":[{\"username\":\"alice\",\"password\":\"one\"}]}", true);
-    proxy->chain    = chain;
+    proxy           = fallback_proxy;
+    tunnelBindDown(proxy, fallback);
     tunnelBind(prev, proxy);
     tunnelBind(proxy, next);
     hps_tstate_t *ts   = tunnelGetState(proxy);
@@ -936,13 +1052,13 @@ static void fallbackCases(tunnel_chain_t *chain)
         require(fallback_opens == 1 && opens == 1 && strstr(sent, "http://a/"), "fallback was not permanent");
         sendBytes(child, true, "arbitrary non-HTTP response");
         require(! stringCompare(received, "arbitrary non-HTTP response") && ! establishments, "early raw reply");
-        httpproxyserverTunnelUpStreamPause(proxy, client);
-        httpproxyserverTunnelDownStreamEst(proxy, child);
-        httpproxyserverTunnelDownStreamEst(proxy, child);
+        submitClientPressure(true);
+        tunnelDownStreamEst(proxy, child);
+        tunnelDownStreamEst(proxy, child);
         require(establishments == 1, "paused fallback Est latch");
         clientClose();
         require(closes == 1, "fallback Finish branch");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     const char *denials[] = {"GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
                              "GET http://a/ HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Digest a\r\n\r\n",
@@ -956,7 +1072,7 @@ static void fallbackCases(tunnel_chain_t *chain)
         sendBytes(client, false, denials[i]);
         require(fallback_opens == 1 && ! received_len && ! stringCompare(sent, denials[i]), "auth denial replay");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     /* Current receiver permission wins, regardless of when selection/Init occurs. */
     for (unsigned action = 0; action <= 3; ++action)
@@ -964,9 +1080,9 @@ static void fallbackCases(tunnel_chain_t *chain)
         {
             fallbackStart(chain);
             if (before)
-                httpproxyserverTunnelUpStreamPause(proxy, client);
+                submitClientPressure(true);
             if (before == 2)
-                httpproxyserverTunnelUpStreamResume(proxy, client);
+                submitClientPressure(false);
             init_action = action;
             sendBytes(client, false, raw);
             bool want = action == 3 || (action == 0 && before == 1);
@@ -977,16 +1093,16 @@ static void fallbackCases(tunnel_chain_t *chain)
             if (want)
             {
                 require(lineIsAlive(client), "paused EOF discarded reply");
-                httpproxyserverTunnelUpStreamResume(proxy, client);
+                submitClientPressure(false);
             }
             require(! lineIsAlive(client) && ! stringCompare(received, "reply") && ! closes, "EOF reply settlement");
-            lineUnref(client);
+            twfReleaseObservedLine(client);
         }
     for (unsigned paused = 0; paused < 2; ++paused)
     {
         fallbackStart(chain);
         if (paused)
-            httpproxyserverTunnelUpStreamPause(proxy, client);
+            submitClientPressure(true);
         init_action = 5;
         sendBytes(client, false, raw);
         require(! sent_len && ! closes && ! establishments, "Init EOF reflected or emitted replay/Est");
@@ -995,10 +1111,10 @@ static void fallbackCases(tunnel_chain_t *chain)
             require(lineIsAlive(client) && ! received_len, "Init EOF lost paused output");
             require(lineHasPeerWriteShutdown(client),
                     "paused client lost the fallback child's confirmed write shutdown");
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(false);
         }
         require(! lineIsAlive(client) && ! stringCompare(received, "raw local reply\r\n"), "Init reply disappeared");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     /* Larger than D: the outer Payload owns a suffix when parsing selects fallback. */
     fallbackStart(chain);
@@ -1014,16 +1130,16 @@ static void fallbackCases(tunnel_chain_t *chain)
             "outer remainder overtaken by Init reentry");
     memoryFree(big);
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     fallbackStart(chain);
     init_action = 6;
     sendBytes(client, false, raw);
     require(! sent_len && producer_paused[0], "independent request pressure was released");
-    httpproxyserverTunnelDownStreamResume(proxy, child);
+    submitChildPressure(child, false);
     require(sent_len == length && ! stringCompare(sent, raw) && ! producer_paused[0], "paused replay lost");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     /* First handoff at the full P+D boundary remains charged, including the header. */
     fallbackStart(chain);
@@ -1039,14 +1155,14 @@ static void fallbackCases(tunnel_chain_t *chain)
     require(! stringCompare(received, "raw reply while request is paused") && ! producer_paused[1],
             "full request budget blocked unpaused response");
     received_len = 0;
-    httpproxyserverTunnelDownStreamResume(proxy, child);
+    submitChildPressure(child, false);
     require(sent_len == boundary_length && ! memoryCompare(sent, boundary, boundary_length), "P+D replay bytes");
     boundary[boundary_length]     = 'x';
     boundary[boundary_length + 1] = 0;
     sendBytes(client, false, boundary);
     require(! lineIsAlive(client) && ! received_len, "raw overflow invented HTTP error");
     memoryFree(boundary);
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     const char *valid = "GET http://a/ HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic YWxpY2U6b25l\r\n\r\n";
     resetClient(chain);
@@ -1054,25 +1170,25 @@ static void fallbackCases(tunnel_chain_t *chain)
     sendBytes(client, false, denials[0]);
     require(! lineIsAlive(client) && ! fallback_opens && opens == 1 && strstr(received, "407"),
             "later failure fell back");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     ts->auth_mode = kHpsAuthNone;
     sendBytes(client, false, denials[0]);
     require(opens == 1 && ! fallback_opens && strstr(received, "200"), "no-auth fallback was active");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     ts->auth_mode = kHpsAuthLocal;
     resetClient(chain);
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(client,
               false,
               "OPTIONS * HTTP/1.1\r\nHost: a\r\n"
               "Proxy-Authorization: Basic YWxpY2U6b25l\r\n\r\n");
     hps_session_t *options_session = ((hps_lstate_t *) lineGetState(client, proxy))->session;
     require(options_session && options_session->protected_committed && ! opens, "OPTIONS commitment");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! lineIsAlive(client) && ! fallback_opens && strstr(received, "200"), "OPTIONS local response");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     automatic_response = false;
     sendBytes(client,
@@ -1082,7 +1198,7 @@ static void fallbackCases(tunnel_chain_t *chain)
     sendBytes(client, false, denials[0]);
     require(opens == 1 && ! fallback_opens && ! stringCompare(sent, denials[0]), "CONNECT commitment");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     const char *malformed[] = {
         "GET http://a/ HTTP/1.1\r\nHost: a\r\nProxy-Authorization: x\r\nProxy-Authorization: y\r\n\r\n",
         "GET http://a/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
@@ -1092,35 +1208,35 @@ static void fallbackCases(tunnel_chain_t *chain)
         fallbackStart(chain);
         sendBytes(client, false, malformed[i]);
         require(! lineIsAlive(client) && ! opens && ! fallback_opens && received_len, "malformed input fell back");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     fallbackStart(chain);
     for (unsigned i = 0; i < kLineMaxUsers; ++i)
         lineAddAuthenticatedCredentials(client, "inherited", "value");
     sendBytes(client, false, valid);
     require(! lineIsAlive(client) && ! opens && strstr(received, "503"), "post-auth local failure fell back");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     for (unsigned event = 1; event <= 8; ++event)
     {
         fallbackStart(chain);
         close_on = event;
         if (event == 6 || event == 7)
-            httpproxyserverTunnelUpStreamPause(proxy, client);
+            submitClientPressure(true);
         sendBytes(client, false, raw);
         if (event == 2)
-            httpproxyserverTunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
         else if (event == 3)
             sendBytes(child, true, "reply");
         else if (event == 4 || event == 5)
         {
-            httpproxyserverTunnelDownStreamPause(proxy, child);
+            submitChildPressure(child, true);
             if (event == 5)
-                httpproxyserverTunnelDownStreamResume(proxy, child);
+                submitChildPressure(child, false);
         }
         else if (event == 7)
-            httpproxyserverTunnelUpStreamResume(proxy, client);
+            submitClientPressure(false);
         require(! lineIsAlive(client) && ! child && closes == 1, "fallback callback close lifetime");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     for (unsigned idle = 0; idle < 2; ++idle)
     {
@@ -1132,26 +1248,26 @@ static void fallbackCases(tunnel_chain_t *chain)
         wloop_t *loop = getWorkerLoop(lineGetWID(client));
         if (idle)
         {
-            httpproxyserverTunnelDownStreamEst(proxy, child);
+            tunnelDownStreamEst(proxy, child);
             loop->cur_hrtime = (session->progress_at + ts->idle_timeout) * 1000;
         }
         else
             loop->cur_hrtime = (session->connect_at + ts->connect_timeout) * 1000;
         session->timer->cb((wevent_t *) session->timer);
         require(! lineIsAlive(client) && ! child && ! received_len && closes == 1, "raw timeout settlement");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
         wloopUpdateTime(loop);
     }
     fallbackStart(chain);
     sendBytes(client, false, raw);
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(child, true, "pending");
     httpproxyserverTunnelOnWorkerStop(proxy, 0, NULL);
     require(! child && lineIsAlive(client) && ! ts->workers[0].timers, "fallback worker inventory");
     sendBytes(client, false, raw);
     require(opens == 1, "quiescent fallback reopened");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "fallback line leak");
     restoreProxy(saved);
 }
@@ -1188,21 +1304,21 @@ static void pipelinePressure(tunnel_chain_t *chain, const char *get)
     sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     require(strstr(received + received_len - 4, "ok") != NULL, "R1 second response missing");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, get);
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     const size_t overflow_length = UINT64_C(2) * 1024 * 1024 + 1;
     char        *overflow        = memoryAllocate(overflow_length + 1);
     memorySet(overflow, 'x', overflow_length);
     overflow[overflow_length] = 0;
     sendBytes(client, false, overflow); /* True overflow of the fixed delivery allowance. */
     memoryFree(overflow);
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! lineIsAlive(client) && child == NULL, "R1 real overflow did not settle");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     ts->max_pending = saved;
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "R1 line leak");
 }
@@ -1227,7 +1343,7 @@ static void responseEof(tunnel_chain_t *chain, const char *get)
         require(i < 2 ? strstr(received, "502 Bad Gateway") != NULL : received_len == before,
                 "R3 wrong commitment handling");
         require(closes == 0, "R3 reflected Finish toward child");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     const char *complete[] = {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
                               "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
@@ -1238,11 +1354,11 @@ static void responseEof(tunnel_chain_t *chain, const char *get)
         automatic_response = false;
         sendBytes(client, false, get);
         /* EOF must preserve already in-flight input retained behind a blocked consumer. */
-        httpproxyserverTunnelUpStreamPause(proxy, client);
+        submitClientPressure(true);
         sendBytes(child, true, complete[i]); /* already in-flight input */
         childEof();
         require(lineIsAlive(client) && received_len == 0, "R3 discarded paused complete response at EOF");
-        httpproxyserverTunnelUpStreamResume(proxy, client);
+        submitClientPressure(false);
         require(strstr(received, i == 1 ? "2\r\nok\r\n0\r\n\r\n" : "\r\n\r\nok") != NULL && ! strstr(received, "502"),
                 "R3 valid retained response lost on Resume");
         if (i < 2)
@@ -1254,7 +1370,7 @@ static void responseEof(tunnel_chain_t *chain, const char *get)
         }
         else
             require(! lineIsAlive(client), "R3 close-delimited response did not close");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
 
     /* A client can close while receiving the error generated by child EOF. */
@@ -1265,7 +1381,7 @@ static void responseEof(tunnel_chain_t *chain, const char *get)
     childEof();
     require(! lineIsAlive(client) && client_writes == 1 && strstr(received, "502 Bad Gateway") && closes == 0,
             "client close during child EOF returned to the retired child");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "R3 line leak");
 }
 
@@ -1295,7 +1411,7 @@ static void localCloseOrder(tunnel_chain_t *chain, const char *get)
                 "local close did not settle each open direction once");
         require(strstr(received, "\r\n\r\nok") != NULL, "local close lost the accepted response");
         lineUnref(owned);
-        lineUnref(client);
+        twfReleaseObservedLine(client);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "local close leaked a line");
     }
     prev->fnFinD = previousFinish;
@@ -1377,10 +1493,7 @@ static void localConfiguration(void)
 static void localAuthentication(tunnel_chain_t *chain)
 {
     tunnel_t *saved = proxy;
-    proxy           = localConfig("{\"users\":[{\"username\":\"alice\",\"password\":\"one\"},"
-                                  "{\"username\":\"bob\",\"password\":\"two\"}]}",
-                        true);
-    proxy->chain    = chain;
+    proxy           = local_proxy;
     tunnelBind(prev, proxy);
     tunnelBind(proxy, next);
     const char *alice = "GET http://127.0.0.1:80/a HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic "
@@ -1405,13 +1518,13 @@ static void localAuthentication(tunnel_chain_t *chain)
             "L3 pair switch metadata");
     sendBytes(client, false, "GET http://127.0.0.1:80/a HTTP/1.1\r\nHost: a\r\n\r\n");
     require(! lineIsAlive(client) && opens == 2 && strstr(received, "407"), "L3 missing reauthentication");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     for (unsigned i = 0; i < kLineMaxUsers; ++i)
         lineAddUser(client, &inherited, NULL, NULL);
     sendBytes(client, false, alice);
     require(! lineIsAlive(client) && opens == 0 && strstr(received, "503"), "L4 local marker capacity");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     for (unsigned event = 1; event <= 5; ++event)
     {
         resetClient(chain);
@@ -1419,12 +1532,12 @@ static void localAuthentication(tunnel_chain_t *chain)
         sendBytes(client, false, alice);
         if (event >= 4)
         {
-            httpproxyserverTunnelDownStreamPause(proxy, child);
+            submitChildPressure(child, true);
             if (event == 5)
-                httpproxyserverTunnelDownStreamResume(proxy, child);
+                submitChildPressure(child, false);
         }
         require(! lineIsAlive(client) && child == NULL && closes == 1, "L5 local reentrant settlement");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     resetClient(chain);
     sendBytes(client, false, alice);
@@ -1432,7 +1545,7 @@ static void localAuthentication(tunnel_chain_t *chain)
     httpproxyserverTunnelOnWorkerStop(proxy, 0, NULL);
     require(child == NULL && lineIsAlive(client), "L5 local child drain");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "L5 local reference leak");
     restoreProxy(saved);
 }
@@ -1497,17 +1610,17 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
     if (close_retained)
     {
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
         memoryFree(text);
         return;
     }
-    httpproxyserverTunnelDownStreamResume(proxy, child);
+    submitChildPressure(child, false);
     const char *body = strstr(sent, "\r\n\r\n");
     require(body && strlen(body + 4) == n && strspn(body + 4, "q") == n, "large request bytes changed");
     if (delayed)
     {
         require(! establishments, "large HTTP request required Est to drain after Resume");
-        httpproxyserverTunnelDownStreamEst(proxy, child);
+        tunnelDownStreamEst(proxy, child);
     }
     prefix = stringNPrintf(text, n + 6000, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", n);
     memorySet(text + prefix, 'r', n);
@@ -1517,14 +1630,19 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
     require(session->directions[kHpsDownstream].deferred && producer_paused[1],
             "large response lost its deferred remainder");
     requireRetainedBounds(session);
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     body = strstr(received, "\r\n\r\n");
     require(body && strlen(body + 4) == n && strspn(body + 4, "r") == n, "large response bytes changed");
     require(! session->directions[kHpsUpstream].deferred && ! session->directions[kHpsDownstream].deferred,
             "large delivery failed to drain");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     memoryFree(text);
+}
+
+static void restoreCachedClock(void *userdata)
+{
+    getWorkerLoop(0)->cur_hrtime = *(const uint64_t *) userdata;
 }
 
 static void cachedTimeoutClock(tunnel_chain_t *chain, const char *get)
@@ -1542,6 +1660,12 @@ static void cachedTimeoutClock(tunnel_chain_t *chain, const char *get)
          * callbacks below use a controlled cached timestamp, without sleeping. */
         loop->cur_hrtime   = start_ms * 1000 + 789;
         automatic_response = false;
+        /* wloopProcessEvents refreshes the clock before deferred work.
+         * Establish the same controlled time just before the startup pump. */
+        wloop_deferred_t clock  = {0};
+        uint64_t         sample = loop->cur_hrtime;
+        if (mode != 0 && mode != 3)
+            require(wloopDefer(loop, &clock, restoreCachedClock, &sample), "clock wake refused");
         uint32_t duration  = ts->idle_timeout;
         if (mode == 0)
         {
@@ -1577,7 +1701,7 @@ static void cachedTimeoutClock(tunnel_chain_t *chain, const char *get)
                 duration = ts->connect_timeout;
             }
         }
-        require(s->progress_at == start_ms, "payload or Est sampled a fresh clock");
+        require(! wloopDeferPending(&clock) && s->progress_at == start_ms, "payload or Est sampled a fresh clock");
         loop->cur_hrtime = (start_ms + duration - 1) * 1000 + 999;
         if (mode == 4)
         {
@@ -1598,7 +1722,7 @@ static void cachedTimeoutClock(tunnel_chain_t *chain, const char *get)
                 : mode == 3 ? ! received_len
                             : strstr(received, mode == 0 ? "408" : "504") != NULL,
                 "cached deadline changed HTTP timeout behavior");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
         wloopUpdateTime(loop);
     }
 }
@@ -1631,17 +1755,17 @@ static void httpBodyCases(tunnel_chain_t *chain)
             require(strstr(received, "103 Early Hints") && strstr(received, "3\r\nxyz\r\n0\r\nX-End: yes\r\n\r\n"),
                     "chunked response/trailer policy");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, "POST http://a/ HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nfirst");
-    httpproxyserverTunnelDownStreamPause(proxy, child);
+    submitChildPressure(child, true);
     sendBytes(client, false, "held-upload");
     sendBytes(child, true, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\nstop");
     require(! lineIsAlive(client) && ! child && ! strstr(sent, "held-upload") && strstr(received, "\r\n\r\nstop"),
             "early response did not cancel materialized upload");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 }
 
 #ifdef HPS_TRAILER_ALLOC_TEST
@@ -1654,7 +1778,7 @@ static void finishTrailerTracking(void)
     track_trailers = false;
     hpsRelease(observed_session);
     observed_session = NULL;
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 }
 static void trailerOwnerCases(tunnel_chain_t *chain)
 {
@@ -1737,13 +1861,13 @@ static void trailerOwnerCases(tunnel_chain_t *chain)
             if (down)
                 sendBytes(child, true, chunk_response);
             else
-                httpproxyserverTunnelUpStreamPause(proxy, client);
+                submitClientPressure(true);
             sendBytes(
                 down ? child : client, down, nominated ? "0\r\nX-No: bad\r\n\r\n" : "0\r\nContent-Type: bad\r\n\r\n");
             require(! observed_session->directions[down].trailer && trailer_frees == trailer_allocations,
                     "forbidden trailer error retained context");
             if (! down)
-                httpproxyserverTunnelUpStreamResume(proxy, client);
+                submitClientPressure(false);
             require(! lineIsAlive(client), "forbidden trailer was accepted");
             finishTrailerTracking();
         }
@@ -1818,9 +1942,9 @@ static void readPreferenceCases(tunnel_chain_t *chain)
             uintptr_t    identity     = (uintptr_t) b;
             const size_t before       = d ? received_len : sent_len;
             if (d)
-                httpproxyserverTunnelDownStreamPayload(proxy, source, b);
+                submitBody(source, true, b);
             else
-                httpproxyserverTunnelUpStreamPayload(proxy, source, b);
+                submitBody(source, false, b);
             require((d ? received_len : sent_len) == before + 6 &&
                         ! stringCompare((d ? received : sent) + before, "opaque"),
                     "persistent preference changed CONNECT payload");
@@ -1829,14 +1953,14 @@ static void readPreferenceCases(tunnel_chain_t *chain)
                 require(last_wrapper[d] == identity, "persistent preference changed CONNECT buffer forwarding");
         }
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n");
     require(! linePrefersOrdinaryReadUpstream(client) && ! linePrefersOrdinaryReadDownstream(client),
             "fresh CONNECT selected ordinary reads");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     representation = saved_representation;
 }
 
@@ -1878,9 +2002,9 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
                 if (event == 1)
                 {
                     if (d)
-                        httpproxyserverTunnelUpStreamPause(proxy, client);
+                        submitClientPressure(true);
                     else
-                        httpproxyserverTunnelDownStreamPause(proxy, child);
+                        submitChildPressure(child, true);
                 }
                 nested_payload[d] = event == 2 || event == 3;
                 nested_resume     = event == 2;
@@ -1894,22 +2018,25 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
                 sbuf_t   *b        = makeInput(source, "prefix-body", mode);
                 uintptr_t identity = (uintptr_t) b;
                 if (d)
-                    httpproxyserverTunnelDownStreamPayload(proxy, source, b);
+                    submitBody(source, true, b);
                 else
-                    httpproxyserverTunnelUpStreamPayload(proxy, source, b);
+                    submitBody(source, false, b);
                 if (event == 1)
                 {
                     require(! splice_writes[d] && ! (d ? received_len : sent_len), "paused splice escaped");
                     requireOrdinarySlots();
                     if (d)
-                        httpproxyserverTunnelUpStreamResume(proxy, client);
+                        submitClientPressure(false);
                     else
-                        httpproxyserverTunnelDownStreamResume(proxy, child);
+                        submitChildPressure(child, false);
                     require(! splice_writes[d], "retained splice did not materialize");
                 }
                 else
                 {
-                    require(splice_writes[d] == 1, "ready splice was materialized or nested splice escaped");
+                    /* Input submitted from the other line runs only after
+                     * this handoff. A fresh ready splice keeps its wrapper. */
+                    const unsigned delivered = event == 2 || (d && event == 3) ? 2 : 1;
+                    require(splice_writes[d] == delivered, "ready splice delivery changed representation");
                     if (event != 2 && ! (d && event == 3))
                         require(last_wrapper[d] == identity, "ready relay replaced the wrapper");
                 }
@@ -1922,15 +2049,15 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
                             "Pause after direct handoff did not hold next input");
                     requireOrdinarySlots();
                     if (d)
-                        httpproxyserverTunnelUpStreamResume(proxy, client);
+                        submitClientPressure(false);
                     else
-                        httpproxyserverTunnelDownStreamResume(proxy, child);
+                        submitChildPressure(child, false);
                     require(! stringCompare(d ? received : sent, "prefix-bodyheld"), "paused suffix lost");
                 }
                 if (event == 3 || event == 4)
                     require(! lineIsAlive(client) && ! child, "direct callback close leaked association");
                 clientClose();
-                lineUnref(client);
+                twfReleaseObservedLine(client);
                 require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "direct relay reference leak");
             }
         ts->users      = NULL;
@@ -1945,8 +2072,8 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
 static void bypassEntryInit(tunnel_t *t, line_t *l)
 {
     // This helper has no line state or cleanup obligations after Init.
-    tunnelBypassLine(t, l);
     tunnelNextUpStreamInit(t, l);
+    tunnelMakeTransparent(t, l, NULL);
 }
 
 static void bypassEntryUnexpected(tunnel_t *t, line_t *l)
@@ -1964,10 +2091,6 @@ static void bypassEntryPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void bypassChildEntry(tunnel_chain_t *chain)
 {
-    tunnel_t *entry = tunnelCreate(NULL, 0, 0);
-    require(entry != NULL, "failed to create bypassing child entry");
-    entry->chain       = chain;
-    entry->chain_index = 4;
     entry->fnInitU     = bypassEntryInit;
     entry->fnPayloadU  = bypassEntryPayload;
     entry->fnPauseU    = bypassEntryUnexpected;
@@ -1986,9 +2109,9 @@ static void bypassChildEntry(tunnel_chain_t *chain)
             "fixture lost its bypassed branch entry");
     sendBytes(client, false, "after-bypass");
     require(! stringCompare(sent, "after-bypass"), "payload failed to reach the active child tunnel");
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     require(child_pauses == 1 && producer_paused[1], "Pause failed to reach the active child tunnel");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! producer_paused[1], "Resume failed to reach the active child tunnel");
 
     line_t *owned = child;
@@ -1996,10 +2119,9 @@ static void bypassChildEntry(tunnel_chain_t *chain)
     clientClose();
     require(closes == 1 && child == NULL && ! lineIsAlive(owned), "Finish failed to close the exact owned child");
     lineUnref(owned);
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "bypassed child leaked a line reference");
     tunnelBind(proxy, next);
-    tunnelDestroy(entry);
 }
 
 static void runSuite(uint32_t large_size, uint32_t splice_limit)
@@ -2028,6 +2150,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     GSTATE.shortcut_loops        = &loop;
     worker_t worker              = {.wid = 0, .buffer_pool = pool, .wios_pool = io_pool, .loop = loop};
     GSTATE.workers  = &worker;
+    atomicStoreExplicit(&loop->status, WLOOP_STATUS_RUNNING, memory_order_release);
     testWorkerBindWID(0);
     localConfiguration();
     node_t local_node = {
@@ -2036,9 +2159,9 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         .hash_next          = 1,
         .node_settings_json = cJSON_Parse(
             "{\"users\":[{\"username\":\"alice\",\"password\":\"one\"},{\"username\":\"bob\",\"password\":\"two\"}]}")};
-    tunnel_t *local_proxy = httpproxyserverTunnelCreate(&local_node);
-    require(local_proxy != NULL, "L1 local users require no account service");
-    httpproxyserverTunnelDestroy(local_proxy, NULL);
+    tunnel_t *smoke_proxy = httpproxyserverTunnelCreate(&local_node);
+    require(smoke_proxy != NULL, "L1 local users require no account service");
+    httpproxyserverTunnelDestroy(smoke_proxy, NULL);
     cJSON_Delete(local_node.node_settings_json);
     node_t node = {.type               = (char *) "HttpProxyServer",
                    .next               = (char *) "out",
@@ -2060,24 +2183,21 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     next->fnFinU                = childFinish;
     next->fnPauseU              = childPause;
     next->fnResumeU             = childResume;
-    tunnel_chain_t *chain       = tunnelchainCreate(1);
-    chain->masterpool_line_pool = masterpoolCreateWithCapacity(8);
-    uint32_t item_size;
-    require(tunnelchainTryComputeLineItemSize(proxy->lstate_size, &item_size), "item size");
-    chain->line_pools[0] =
-        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(chain->masterpool_line_pool, item_size, 4);
-    proxy->chain         = chain;
     fallback             = tunnelCreate(NULL, 0, 0);
     fallback->fnInitU    = fallbackInit;
     fallback->fnPayloadU = childPayload;
     fallback->fnFinU     = childFinish;
     fallback->fnPauseU   = childPause;
     fallback->fnResumeU  = childResume;
-    prev->chain_index     = 0;
-    proxy->chain_index    = 1;
-    next->chain_index     = 2;
-    fallback->chain_index = 3;
+    fallback_proxy              = localConfig("{\"users\":[{\"username\":\"alice\",\"password\":\"one\"}]}", true);
+    local_proxy                 = localConfig("{\"users\":[{\"username\":\"alice\",\"password\":\"one\"},"
+                                              "{\"username\":\"bob\",\"password\":\"two\"}]}",
+                              true);
+    entry                       = tunnelCreate(NULL, 0, 0);
+    tunnel_t       *path[]      = {prev, proxy, next, fallback, entry, fallback_proxy, local_proxy};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), false);
     httpStartupCases(chain);
+    deferredStartup(chain);
     inputAccumulatorCases(chain);
     bypassChildEntry(chain);
 #if WW_HAVE_SPLICE
@@ -2113,13 +2233,13 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         sendBytes(client, false, get);
         if (event >= 4)
         {
-            httpproxyserverTunnelDownStreamPause(proxy, child);
+            submitChildPressure(child, true);
             if (event == 5)
-                httpproxyserverTunnelDownStreamResume(proxy, child);
+                submitChildPressure(child, false);
         }
         require(! lineIsAlive(client) && child == NULL, "re-entrant close did not settle both lines");
         require(closes == 1, "child closed more than once");
-        lineUnref(client);
+        twfReleaseObservedLine(client);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "line reference leak");
     }
     resetClient(chain);
@@ -2130,21 +2250,21 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     require(opens == 2 && closes == 1 && establishments == 1, "destination replacement or Est count");
     line_t *lost = child;
     lineRef(lost);
-    httpproxyserverTunnelDownStreamFinish(proxy, lost);
+    childEof();
     require(! lineIsAlive(lost) && lineIsAlive(client), "idle child loss killed client or retained child");
     lineUnref(lost);
     child = NULL;
     sendBytes(client, false, get);
     require(opens == 3 && establishments == 1, "idle child loss prevented a fresh request");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     resetClient(chain);
     refuse = true;
     sendBytes(client, false, "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: a\r\n\r\n");
     require(! lineIsAlive(client) && strstr(received, "502") && ! strstr(received, "200"),
             "CONNECT failure became success");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     for (size_t split = 1; split < stringLength(get); ++split)
     {
@@ -2157,15 +2277,15 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         sendBytes(client, false, get + split);
         require(opens == 1 && strstr(received, "\r\n\r\nok"), "fragmented header lost bytes");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, "POST http://127.0.0.1:80/a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n");
-    httpproxyserverTunnelDownStreamPause(proxy, child);
+    submitChildPressure(child, true);
     sendBytes(client, false, "abc");
     require(request_writes == 1, "upload crossed Pause");
-    httpproxyserverTunnelDownStreamResume(proxy, child);
+    submitChildPressure(child, false);
     require(request_writes == 2, "upload did not resume");
     const char *response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     for (size_t i = 0; i < stringLength(response); ++i)
@@ -2175,33 +2295,33 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     }
     require(strstr(received, "\r\n\r\nok") != NULL, "fragmented response lost bytes");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, get);
     sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokUNSOLICITED");
     require(! lineIsAlive(client) && opens == 1, "unsolicited response bytes advanced exchange");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     resetClient(chain);
     automatic_response  = false;
     delay_establishment = true;
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(client, false, "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: a\r\n\r\nearly");
     sendBytes(child, true, "banner");
     require(client_writes == 0 && request_writes == 0, "paused CONNECT success or early data escaped");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(! establishments && strstr(received, "200 Connection Established\r\n\r\nbanner") != NULL &&
                 request_writes == 1,
             "CONNECT success/data ordering");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     refuse   = true;
     close_on = 3;
     sendBytes(client, false, "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: a\r\n\r\n");
     require(! lineIsAlive(client) && closes == 0, "error write reflected child Finish");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, get);
@@ -2210,7 +2330,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         strcat(informationals, "HTTP/1.1 103 Early Hints\r\n\r\n");
     sendBytes(child, true, informationals);
     require(! lineIsAlive(client) && strstr(received, "502"), "informational limit");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
 
     tunnel_t                      *auth = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), 0);
     authenticationclient_tstate_t *ats  = tunnelGetState(auth);
@@ -2249,7 +2369,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     sendBytes(client, false, authenticated_get);
     require(! lineIsAlive(client) && opens == 2 && strstr(received, "407"),
             "disabled account bypassed reauthentication");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     userSetEnabled(usersLookupByIdentifier(&users, 1001), true);
     ats->authenticated = false;
@@ -2262,7 +2382,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     sendBytes(client, false, authenticated_get);
     require(! lineIsAlive(client) && opens == 1 && strstr(received, "503"), "reused HTTP request bypassed rejection");
     ats->auth_rejected = false;
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     resetClient(chain);
     ats->authenticated = true;
     userSetEnabled(usersLookupByIdentifier(&users, 1001), true);
@@ -2270,7 +2390,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         lineAddUser(client, &inherited, NULL, NULL);
     sendBytes(client, false, authenticated_get);
     require(! lineIsAlive(client) && opens == 0 && strstr(received, "503"), "marker capacity did not refuse locally");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     /* Exercise real tracked lookup outcomes without replacing AuthenticationClient. */
     pts->fallback   = fallback;
     user_t *account = usersLookupByIdentifier(&users, 1001);
@@ -2292,7 +2412,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
         require(fallback_opens == 1 && opens == 1 && ! received_len && ! stringCompare(sent, wire),
                 "tracked denial did not select exact fallback");
         clientClose();
-        lineUnref(client);
+        twfReleaseObservedLine(client);
     }
     ats->auth_rejected = false;
     userSetId(account, 1001);
@@ -2309,13 +2429,13 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     resetClient(chain);
     automatic_response = false;
     sendBytes(client, false, get);
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     require(client_writes == 0, "payload crossed Pause");
-    httpproxyserverTunnelUpStreamResume(proxy, client);
+    submitClientPressure(false);
     require(strstr(received, "\r\n\r\nok") != NULL, "Resume lost response order");
     sendBytes(client, false, get);
-    httpproxyserverTunnelUpStreamPause(proxy, client);
+    submitClientPressure(true);
     sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     httpproxyserverTunnelOnWorkerQuiesce(proxy, 0, NULL);
     httpproxyserverTunnelOnWorkerStop(proxy, 0, NULL);
@@ -2323,13 +2443,33 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     sendBytes(client, false, get);
     require(opens == 1, "late drain payload reopened a child");
     clientClose();
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "final line leak");
+    tunnel_t *stopped = proxy;
+    proxy             = local_proxy;
+    tunnelBind(prev, proxy);
+    tunnelBind(proxy, next);
+    resetClient(chain);
+    require(wloopCloseNormalAdmission(loop), "could not request owner quiescence");
+    wloopBeginQuiesce(loop);
+    sendBytes(client, false, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic YWxpY2U6b25l\r\n\r\n");
+    require(! lineIsAlive(client) && ! opens && ! closes && ! client_writes && ! wloopNTimers(loop),
+            "rejected startup wake leaked or notified an uninitialized child");
+    twfReleaseObservedLine(client);
+    resetClient(chain);
+    require(! lineIsAlive(client) && ! opens && ! closes && ! wloopNTimers(loop),
+            "rejected timer left server state alive");
+    twfReleaseObservedLine(client);
+    restoreProxy(stopped);
+    twfChainDestroy(chain);
     httpproxyserverTunnelDestroy(proxy, NULL);
+    httpproxyserverTunnelDestroy(fallback_proxy, NULL);
+    httpproxyserverTunnelDestroy(local_proxy, NULL);
+    tunnelDestroy(entry);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     tunnelDestroy(fallback);
-    tunnelchainDestroy(chain);
+
     cJSON_Delete(node.node_settings_json);
     wloopDestroy(&loop);
     testWorkerUnbindWID();

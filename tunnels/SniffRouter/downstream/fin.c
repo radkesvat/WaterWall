@@ -2,8 +2,6 @@
 
 void sniffrouterTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    sniffrouter_lstate_t *ls = lineGetState(l, t);
-
-    sniffrouterLinestateDestroy(l, ls);
+    sniffrouterCleanup(t, l);
     tunnelPrevDownStreamFinish(t, l);
 }

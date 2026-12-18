@@ -38,6 +38,7 @@ typedef enum tlsclient_takeover_phase_e
     kTlsClientTakeoverHandshake = 0,
     kTlsClientTakeoverDrain,
     kTlsClientTakeoverPassthrough,
+    kTlsClientTakeoverRejected,
 } tlsclient_takeover_phase_t;
 
 typedef struct tlsclient_lstate_s
@@ -54,6 +55,7 @@ typedef struct tlsclient_lstate_s
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
     wtimer_t                       *shaping_output_timer;
+    wloop_deferred_t                output_wake;
     tlsclient_takeover_phase_t      takeover_phase;
     // Reality binds the visible ClientHello, including when ECH hides a different inner random.
     uint8_t                         outer_client_random[SSL3_RANDOM_SIZE];
@@ -140,9 +142,10 @@ WW_EXPORT bool                              tlsclientTunnelCompleteTakeover(tunn
 void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l);
+bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l, bool independent);
 bool tlsclientDrainFinalPlaintext(tunnel_t *t, line_t *l);
-bool tlsclientUpdateSourcePressure(tunnel_t *t, line_t *l);
+bool tlsclientUpdateSourcePressure(tunnel_t *t, line_t *l, bool independent);
+void tlsclientYieldOutput(tlsclient_lstate_t *ls);
 
 void tlsclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void tlsclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
@@ -170,6 +173,7 @@ bool tlsclientLinestateInitializeWithShaping(tlsclient_lstate_t *ls, SSL_CTX *sc
 void tlsclientLinestateDestroy(tlsclient_lstate_t *ls);
 void tlsclientLinestateRelease(tlsclient_lstate_t *ls);
 bool tlsclientConfigureClientHelloExtensions(SSL *ssl, const uint8_t *alpn_wire, size_t alpn_wire_len);
+void tlsclientCleanup(tunnel_t *t, line_t *l);
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l);
 bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, bool *invalid);
 /* Transfers the entire input to the read BIO, including on refusal. */
@@ -182,9 +186,10 @@ bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf);
  * empty BIO succeeds with *out NULL.
  */
 bool   tlsclientDrainBioToBuffer(buffer_pool_t *pool, BIO *bio, sbuf_t **out);
-bool   tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls);
-bool   tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool force);
-bool   tlsclientScheduleShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls);
+bool   tlsclientSendWire(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf, bool independent);
+bool   tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent);
+bool   tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool force, bool independent);
+bool   tlsclientScheduleShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent);
 void   tlsclientCancelShapedOutputTimer(tlsclient_lstate_t *ls);
 size_t tlsclientRecordPaddingCallback(SSL *ssl, uint8_t type, size_t plaintext_len, size_t max_padding, void *arg);
 bool   tlsclientSslReadBoundaryIsClean(tlsclient_lstate_t *ls);

@@ -16,8 +16,7 @@ static void udplistenerRequireDynamicEndpointWorker(udplistener_dynamic_endpoint
     }
 }
 
-udplistener_dynamic_endpoint_t *udplistenerFindDynamicEndpoint(tunnel_t                             *t,
-                                                               udplistener_dynamic_endpoint_handle_t handle)
+static udplistener_dynamic_endpoint_t *lookupDynamicEndpoint(tunnel_t *t, udplistener_dynamic_endpoint_handle_t handle)
 {
     if (t == NULL || ! udplistenerDynamicEndpointHandleIsValid(handle))
     {
@@ -46,6 +45,15 @@ udplistener_dynamic_endpoint_t *udplistenerFindDynamicEndpoint(tunnel_t         
     return it.ref->second;
 }
 
+udplistener_dynamic_endpoint_t *udplistenerFindDynamicEndpoint(tunnel_t                             *t,
+                                                               udplistener_dynamic_endpoint_handle_t handle)
+{
+    udplistener_dynamic_endpoint_t *ep = lookupDynamicEndpoint(t, handle);
+    if (ep == NULL || ep->state == kDynamicEndpointRetiring || (ep->wio != NULL && wioIsClosed(ep->wio)))
+        return NULL;
+    return ep;
+}
+
 static void udplistenerOnDynamicEndpointClose(wio_t *io)
 {
     udplistener_dynamic_endpoint_t *ep = weventGetUserdata(io);
@@ -53,7 +61,7 @@ static void udplistenerOnDynamicEndpointClose(wio_t *io)
     wioSetCallBackRead(io, NULL);
     wioSetCallBackClose(io, NULL);
     ep->wio = NULL;
-    udplistenerDynamicEndpointClose(ep->tunnel, ep->handle);
+    udplistenerRetireDynamicEndpoint(ep);
 }
 
 bool udplistenerDynamicEndpointOpen(tunnel_t *t, wid_t wid, const udplistener_dynamic_endpoint_open_request_t *req,
@@ -192,15 +200,7 @@ bool udplistenerDynamicEndpointActivate(tunnel_t *t, udplistener_dynamic_endpoin
         return false;
     }
 
-    if (ep->wio == NULL || wioIsClosed(ep->wio))
-    {
-        /* A prepared endpoint that cannot arm reads has no usable handle.
-         * Remove it here so failed activation cannot strand an unpublished
-         * socket/registry object if a caller has no later close opportunity. */
-        udplistenerDynamicEndpointClose(t, handle);
-        return false;
-    }
-
+    assert(ep->wio != NULL);
     /* Publish active before arming reads: a backend may report readiness immediately. */
     ep->state = kDynamicEndpointActive;
     if (UNLIKELY(wioRead(ep->wio) != 0))
@@ -212,53 +212,92 @@ bool udplistenerDynamicEndpointActivate(tunnel_t *t, udplistener_dynamic_endpoin
     return true;
 }
 
+void udplistenerQuiesceDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
+{
+    if (ep->state != kDynamicEndpointRetiring)
+        ep->state = kDynamicEndpointClosing;
+    if (ep->wio != NULL)
+    {
+        wio_t *io = ep->wio;
+        ep->wio   = NULL;
+        weventSetUserData(io, NULL);
+        wioSetCallBackRead(io, NULL);
+        wioSetCallBackClose(io, NULL);
+        wioClose(io);
+    }
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &ep->close_wake);
+}
+
+static void releaseDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
+{
+    assert(ep->state == kDynamicEndpointRetiring && ep->line == NULL && ep->wio == NULL);
+    udplistener_tstate_t          *ts  = tunnelGetState(ep->tunnel);
+    udplistener_worker_registry_t *reg = &ts->worker_registries[ep->handle.owner_wid];
+    discard                        wloopDeferCancel(getCurrentWorkerLoop(), &ep->close_wake);
+    if (UNLIKELY(udplistener_endpoint_map_t_erase(&reg->endpoints, ep->handle.generation) != 1))
+    {
+        LOGF("UdpListener: closing endpoint is missing from its owner inventory");
+        abortProgramNow(1);
+    }
+    memoryFree(ep);
+}
+
+void udplistenerDetachDynamicLine(udplistener_lstate_t *ls)
+{
+    udplistener_dynamic_endpoint_t *ep = lookupDynamicEndpoint(ls->tunnel, ls->dynamic_handle);
+    if (UNLIKELY(ep == NULL || ep->line != ls->line))
+    {
+        LOGF("UdpListener: closing line is missing from its dynamic endpoint");
+        abortProgramNow(1);
+    }
+    ep->line = NULL;
+    /* A received Finish can win before the provider's close wake runs. An
+     * active endpoint remains available for another line from its pinned peer. */
+    if (ep->state == kDynamicEndpointRetiring)
+        releaseDynamicEndpoint(ep);
+}
+
+static void closeDynamicLine(void *userdata)
+{
+    udplistener_dynamic_endpoint_t *ep = userdata;
+    tunnelCloseFrom(ep->tunnel, ep->line, udplistenerLinestateDestroy);
+}
+
+/* WIO close runs after the current callback returns. Worker Stop also
+ * enters here and must settle the inventory even if a wake was canceled. */
+void udplistenerRetireDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
+{
+    ep->state = kDynamicEndpointRetiring;
+    udplistenerQuiesceDynamicEndpoint(ep);
+    if (ep->line != NULL)
+        closeDynamicLine(ep);
+    else
+        releaseDynamicEndpoint(ep);
+}
+
 void udplistenerDynamicEndpointClose(tunnel_t *t, udplistener_dynamic_endpoint_handle_t handle)
 {
     if (t == NULL || ! udplistenerDynamicEndpointHandleIsValid(handle))
-    {
         return;
-    }
 
     udplistenerRequireDynamicEndpointWorker(handle, "close");
-
     udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, handle);
     if (ep == NULL)
+        return;
+
+    if (ep->line == NULL || tunnelDispatchCanStartBatch(ep->line))
     {
+        udplistenerRetireDynamicEndpoint(ep);
         return;
     }
 
-    udplistener_tstate_t           *ts  = tunnelGetState(t);
-    udplistener_worker_registry_t  *reg = &ts->worker_registries[handle.owner_wid];
-    udplistener_endpoint_map_t_iter it  = udplistener_endpoint_map_t_find(&reg->endpoints, handle.generation);
-    assert(it.ref != udplistener_endpoint_map_t_end(&reg->endpoints).ref);
-
-    ep->state = kDynamicEndpointClosing;
-    udplistener_endpoint_map_t_erase_at(&reg->endpoints, it);
-
-    if (ep->wio != NULL)
-    {
-        weventSetUserData(ep->wio, NULL);
-        wioSetCallBackRead(ep->wio, NULL);
-        wioSetCallBackClose(ep->wio, NULL);
-        wioClose(ep->wio);
-        ep->wio = NULL;
-    }
-
-    if (ep->line != NULL)
-    {
-        line_t *l = ep->line;
-        ep->line  = NULL;
-
-        /* The provider owns this detached normal line. Retain its allocation
-         * across the callback until owner destruction. */
-        lineRef(l);
-        udplistenerLinestateDestroy(lineGetState(l, t));
-        tunnelNextUpStreamFinish(t, l);
-        lineDestroy(l);
-        lineUnref(l);
-    }
-
-    memoryFree(ep);
+    /* A control tunnel can invalidate a different line from its own handler.
+     * Hide the handle and stop I/O now. The registry and attached creator
+     * slot keep each other alive until the owner runs, Finish wins or Stop
+     * takes over after wake refusal or cancellation. */
+    ep->state = kDynamicEndpointRetiring;
+    udplistenerQuiesceDynamicEndpoint(ep);
+    discard wloopDefer(getCurrentWorkerLoop(), &ep->close_wake, closeDynamicLine, ep);
 }
 
 bool udplistenerGetLineInfo(tunnel_t *t, const line_t *line, udplistener_dynamic_line_info_t *info_out)
@@ -268,7 +307,7 @@ bool udplistenerGetLineInfo(tunnel_t *t, const line_t *line, udplistener_dynamic
         *info_out = (udplistener_dynamic_line_info_t) {0};
     }
 
-    if (t == NULL || line == NULL || info_out == NULL || ! lineIsOnCurrentWorker(line))
+    if (t == NULL || line == NULL || info_out == NULL || ! lineIsOnCurrentWorker(line) || ! lineCanStartWork(line, t))
     {
         return false;
     }
@@ -308,8 +347,8 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
         abortProgramNow(1);
     }
 
-    /* Init may synchronously close the endpoint and reclaim its WIO. Keep the
-     * callback buffer's owning pool independently of that external callback. */
+    /* A provider can retire this endpoint during Init. The callback
+     * retains the buffer independently of the endpoint. */
     buffer_pool_t *const callback_pool = wloopGetBufferPool(loop);
 
     udplistener_dynamic_endpoint_t *ep = weventGetUserdata(io);
@@ -385,25 +424,23 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
                                  .read_paused      = false,
         };
 
-        /* Publish before Init: synchronous Finish can now detach it exactly once. */
+        /* Finish can detach this line while leaving the endpoint active.
+         * Provider close can reclaim the endpoint during Init. */
+        const udplistener_dynamic_endpoint_handle_t handle = ep->handle;
         ep->line = line;
         if (! lineCallWithRef(line, tunnelNextUpStreamInit, listener))
         {
-            /* The endpoint, WIO, and line may all have been reclaimed during
-             * Init. callback_pool remains valid for the current worker. */
+            udplistenerRecycleDynamicBuffer(callback_pool, buf);
+            return;
+        }
+        ep = udplistenerFindDynamicEndpoint(listener, handle);
+        if (ep == NULL || ep->line != line)
+        {
             udplistenerRecycleDynamicBuffer(callback_pool, buf);
             return;
         }
     }
-
-    udplistener_lstate_t *ls = lineGetState(line, listener);
-    if (ls->read_paused)
-    {
-        udplistenerRecycleDynamicBuffer(callback_pool, buf);
-        return;
-    }
-
-    tunnelNextUpStreamPayload(listener, line, buf);
+    udplistenerReceive(lineGetState(line, listener), buf);
 }
 
 udplistener_dynamic_provider_t udplistenerGetDynamicProvider(tunnel_t *t)

@@ -27,6 +27,7 @@ void            __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buf)
 }
 
 #include "fixtures/lwip/lwip_test_runtime.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "loggers/internal_logger.h"
 #include "loggers/network_logger.h"
@@ -70,19 +71,19 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     testWorkerRegistryInstall(&registry);
     testWorkerBindWID(0);
 
-    line_t         line           = {.wid = 0, .alive = true};
-    line_t        *packet_lines[] = {&line};
-    tunnel_chain_t chain          = {.workers_count = 1, .contains_packet_node = true, .packet_lines = packet_lines};
-    tunnel_t      *t              = tunnelCreate(NULL, sizeof(test_state_t), 0);
+    tunnel_t *t = tunnelCreate(NULL, sizeof(test_state_t), 0);
     require(t != NULL, "tunnel creation failed");
-    t->chain            = &chain;
+    tunnel_chain_t *chain = twfChainCreate(&t, 1, true);
+    line_t         *line  = tunnelchainGetWorkerPacketLine(chain, 0);
     test_state_t *state = tunnelGetState(t);
     atomic_init(&state->stopping, false);
     atomic_init(&state->fragment_drops, 0);
 #if TEST_PACKETS_TO_CONNECTION
+    t->fnPayloadU         = ptcTunnelUpStreamPayload;
     state->input_affinity = packetAffinityCreate(t, ptcTunnelUpStreamPayloadAfterAffinity);
     require(state->input_affinity != NULL, "PTC affinity creation failed");
 #else
+    t->fnPayloadD         = ctpTunnelDownStreamPayload;
     state->handoff_budget = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
     require(state->handoff_budget != NULL, "budget creation failed");
     IP4_ADDR(&state->source_ip, 10, 0, 0, 2);
@@ -111,12 +112,12 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
         sbufSetLength(buf, length);
 
 #if TEST_PACKETS_TO_CONNECTION
-    ptcTunnelUpStreamPayload(t, &line, buf);
+        tunnelUpStreamPayload(t, line, buf);
 #else
-    ctpTunnelDownStreamPayload(t, &line, buf);
+        tunnelDownStreamPayload(t, line, buf);
 #endif
 
-    require(lineIsAlive(&line), "packet-line state was not preserved");
+        require(lineIsAlive(line), "packet-line state was not preserved");
     }
     require(recycled >= 2, "rejected packets retained their input buffers");
     require(recycled_with_request == 0, "rejected packets retained checksum requests at recycling");
@@ -129,6 +130,7 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     require(quiescenceGateIsClosedAndQuiesced(&state->packet_ingress_gate), "input gate was not settled");
     ctpHandoffBudgetDetach(state->handoff_budget);
 #endif
+    twfChainDestroy(chain);
     tunnelDestroy(t);
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);

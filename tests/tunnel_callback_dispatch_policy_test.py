@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Keep tunnel flow and retirement on the public dispatch helpers.
 
-Scan tunnel C sources and headers for callback-field reads, including calls,
-captures and callback arguments. Handler assignments are allowed. Comments and
-literals are ignored using the existing lexical scanner; this is not C type
-analysis. CTest: waterwall.tunnel_callback_dispatch_policy.
+Scan tunnel C sources and headers for callback-field reads, direct dispatch
+and access to line participation masks. Handler assignments are allowed.
+The lexical scanner ignores comments and literals. CTest runs this check
+as waterwall.tunnel_callback_dispatch_policy.
 """
 
 import re
@@ -20,7 +20,7 @@ from wwtest.source_policy import line_of, mask_source
 CALLBACK_FIELD = re.compile(r"(?:->|\.)\s*(fn(?:Init|Est|Payload|Fin|Pause|Resume)[UD])\b")
 CORE_DISPATCH = re.compile(
     r"\b(tunnelDispatchDirectional|tunnelDispatchFlow|lineRegisterParticipant|"
-    r"tunnelLineOps|dispatch_flow|line_ops)\b"
+    r"tunnelLineOps|dispatch_flow|line_ops|active_tunnels_mask|live_tunnels_mask)\b"
 )
 HANDLER_ASSIGNMENT = re.compile(r"\s*=(?!=)")
 
@@ -34,8 +34,29 @@ def violations(source: str):
         yield line_of(masked, match.start()), match.group(1)
 
 
+def check_examples():
+    # Packet bypass and unpublished rollback are both legal. Participant
+    # masks are private even when the new line will use the same path.
+    examples = [
+        ("self->fnInitU = receive;\nself->fnFinD = finish;", []),
+        ("tunnelBypassLine(t, packet); lineDestroy(unpublished);", []),
+        ("lineRegisterCreator(l, t); lineTunnelIsAttached(l, t);", []),
+        ('log("line_ops"); /* l->live_tunnels_mask */ // t->fnEstU', []),
+        ("send(t->fnPayloadD);", [(1, "fnPayloadD")]),
+        ("if (t.fnFinU == NULL) return;", [(1, "fnFinU")]),
+        ("t->line_ops->dispatch_flow();", [(1, "line_ops"), (1, "dispatch_flow")]),
+        ("memoryCopy(dst->active_tunnels_mask,\n src->active_tunnels_mask, n);",
+         [(1, "active_tunnels_mask"), (2, "active_tunnels_mask")]),
+        ("l->live_tunnels_mask[0] |= 1;", [(1, "live_tunnels_mask")]),
+    ]
+    for source, expected in examples:
+        found = list(violations(source))
+        if found != expected:
+            yield f"Policy example {source!r} gave {found!r}, expected {expected!r}"
+
+
 def main() -> int:
-    failures = []
+    failures = list(check_examples())
     for path in sorted((ROOT / "tunnels").rglob("*")):
         if path.suffix not in {".c", ".h"} or not path.is_file():
             continue
@@ -51,7 +72,7 @@ def main() -> int:
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print("Tunnel flow callbacks use dispatch helpers; no callback-field reads found.")
+    print("Tunnel flow callbacks and line participation use dispatch helpers.")
     return 0
 
 

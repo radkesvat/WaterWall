@@ -15,7 +15,10 @@ assembled from many real pipes with complete ordinary fallback.
 The optional KeepAliveClient watchdog has native coverage for exact reply
 deadlines, one outstanding ping, fragmented ordinary/pipe pongs, reentrant replies,
 late and nonempty pongs, transport Est, overlapping Pause/Resume, pending-frame
-cleanup on timeout, disabled behavior and strict settings validation. Separate
+cleanup on timeout, disabled behavior and strict settings validation.
+`testPongDuringSweep` queues a reply, then advances the clock from a second
+line in the same sweep. The first reply's submission time decides whether it
+beat the deadline. Separate
 idle items verify that a timely pong cancels only its watchdog, waiting never
 extends a reply deadline, and a tolerance shorter than the ping interval expires
 independently of probes or Resume. Due probes and ready Pong replies proceed
@@ -24,8 +27,8 @@ Ping input waits behind the active reply without a separate control queue.
 The orderly-shutdown fixture checks embedded allocation and zero initialization
 for four worker slots, then exercises two client instances across two workers,
 checking independent idle tables, exact-line removal, surviving-line pings and
-callback-reference settlement. It covers reentrant closes of the current line
-and an unvisited due sibling, lazy table timer failure, late Est after quiescence,
+line references. It checks close requests for the current line and an
+unvisited due sibling, lazy table timer failure, late Est after quiescence,
 and owner-worker table destruction with line cleanup before or after quiescence.
 The `framed_keepalive_client_{watchdog,timeout}_splice_{true,false}` socket
 cases check large transfers and continued pings after timely replies, closure of

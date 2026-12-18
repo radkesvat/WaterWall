@@ -332,7 +332,7 @@ Typical Trojan chain:
 `SoftIpLimiter` waits while the buffer is too short to decide. Once the bytes are definitely invalid for the configured
 mode, `on-identification-failure` decides the next step.
 
-With the default `passthrough` behavior, the node becomes transparent for that line:
+With the default `passthrough` behavior, the node keeps forwarding without IP checks on that line:
 
 - the limiter does not insert an identity row
 - `simultaneous-user-limit` and `tolerance-ms` no longer apply to that line
@@ -420,11 +420,18 @@ Raw VLESS UUIDs and raw Trojan SHA224 values are not logged.
 
 ### Operational Notes
 
+After admission or passthrough the node submits the next `Init`, replays any
+pending upstream `Pause` and sends the original bytes. A `Resume`
+delivered before opening clears the Pause. A `Resume` submitted during
+Init follows the original bytes. The worker holds later input in order.
+The node stays active, relays every `Est` and releases
+any IP admission when its slot retires.
+
 The node advertises `kNodeFlagSupportsSplice`. While identifying the connection,
 it materializes each complete incoming delivery through `sbufEnsureOrdinary()`
 before its ordinary identity parser reads it. After admission or passthrough is
-selected, both directions forward splice buffers unchanged; nested initial input
-stays in the existing FIFO behind the original identity replay. Temporary identity
+selected, both directions forward splice buffers unchanged. Input
+submitted during startup waits behind the original identity bytes. Temporary identity
 inspection does not request permanent ordinary reads. Splice I/O still requires
 support across the complete finalized chain, so a TLS node in that chain disables it.
 

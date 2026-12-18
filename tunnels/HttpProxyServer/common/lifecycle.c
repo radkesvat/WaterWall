@@ -16,13 +16,11 @@ void hpsRelease(hps_session_t *s)
     }
 }
 
-void hpsClearLineState(line_t *l, tunnel_t *t)
-{
-    lineZeroState(lineGetState(l, t), sizeof(hps_lstate_t));
-}
-
 void hpsDetachTimer(hps_session_t *s)
 {
+    tunnelCancelFeedback(&s->child_ready);
+    if (wloopDeferPending(&s->wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &s->wake);
     if (! s->timer)
         return;
     hps_worker_t *w = &hpsSettings(s)->workers[lineGetWID(s->client)];
@@ -39,58 +37,56 @@ void hpsDetachTimer(hps_session_t *s)
     wtimerDelete(timer);
 }
 
-static line_t *detachChild(hps_session_t *s)
+/* Stop using this branch before requesting cleanup. A replaced child can
+ * still receive older feedback or Finish before its close is delivered. */
+static void detachChild(hps_session_t *s)
 {
-    line_t *child = s->child;
-    if (! child)
-        return NULL;
-    hps_lstate_t *ls               = lineGetState(child, s->t);
-    hps_worker_t *w                = &hpsSettings(s)->workers[lineGetWID(child)];
-    s->child_entry                 = NULL;
-    s->child                       = NULL;
-    s->child_established           = false;
-    s->connect_at                  = 0;
-
+    tunnelCancelFeedback(&s->child_ready);
+    s->child_entry                            = NULL;
+    s->child                                  = NULL;
+    s->child_established                      = false;
+    s->child_init_pending                     = false;
+    s->child_initializing                     = false;
+    s->connect_at                             = 0;
     s->directions[kHpsUpstream].paused        = false;
     s->directions[kHpsDownstream].read_paused = false;
+}
+
+void hpsCleanupChild(tunnel_t *t, line_t *l)
+{
+    hps_lstate_t  *ls = lineGetState(l, t);
+    hps_session_t *s  = ls->session;
+    assert(ls->child);
+    if (s->child == l)
+        detachChild(s);
+    hps_worker_t *w = &hpsSettings(s)->workers[lineGetWID(l)];
     if (ls->prev)
         ls->prev->next = ls->next;
     else
         w->children = ls->next;
     if (ls->next)
         ls->next->prev = ls->prev;
-    *ls = (hps_lstate_t) {.child = true};
-    return child;
+    lineZeroState(ls, sizeof(*ls));
+    hpsRelease(s);
 }
 
-static void finishDetachedChild(tunnel_t *t, line_t *child, tunnel_t *entry)
+void hpsCloseChild(hps_session_t *s)
 {
-    lineRef(child);
-    hpsClearLineState(child, t);
-    if (entry)
-        tunnelUpStreamFin(entry, child);
-    lineDestroy(child);
-    lineUnref(child);
+    line_t *child = s->child;
+    if (child == NULL)
+        return;
+    detachChild(s);
+    tunnelCloseFrom(s->t, child, hpsCleanupChild);
 }
 
-void hpsCloseChild(hps_session_t *s, bool from_child)
+void hpsCleanupClient(tunnel_t *t, line_t *l)
 {
-    tunnel_t *entry = s->child_entry;
-    line_t   *child = detachChild(s);
-    if (child)
-        finishDetachedChild(s->t, child, from_child ? NULL : entry);
-}
-
-void hpsClose(hps_session_t *s, bool from_client)
-{
-    assert(s->phase != kHpsClosed);
+    hps_lstate_t  *ls = lineGetState(l, t);
+    hps_session_t *s  = ls->session;
+    assert(! ls->child);
     s->phase = kHpsClosed;
     hpsDetachTimer(s);
-    hpsClearLineState(s->client, s->t);
-    tunnel_t *entry = s->child_entry;
-    line_t   *child = detachChild(s);
-    if (child)
-        lineRef(child);
+    hpsCloseChild(s);
     for (unsigned i = 0; i < 2; ++i)
     {
         hps_direction_state_t *dir = &s->directions[i];
@@ -100,18 +96,18 @@ void hpsClose(hps_session_t *s, bool from_client)
         hpsDiscardBuffer(s, &dir->incoming);
         hpsClearHeader(s, i);
     }
-    /* Finish the client direction before notifying the child branch. Closing
-     * the child can close another session through a shared next transport,
-     * and its client-side close can in turn finish this client. */
-    if (! from_client)
-        tunnelPrevDownStreamFinish(s->t, s->client);
-    if (child)
-    {
-        if (lineIsAlive(child))
-            finishDetachedChild(s->t, child, entry);
-        lineUnref(child);
-    }
-    hpsRelease(s); /* borrowed client slot's session reference */
+    lineZeroState(ls, sizeof(*ls));
+    hpsRelease(s);
+}
+
+void hpsClose(hps_session_t *s)
+{
+    if (s->phase == kHpsClosed)
+        return;
+    s->phase = kHpsClosed;
+    /* Close admission on both sides. Client cleanup requests the sibling
+     * retirement, including if a received client Finish wins this race. */
+    tunnelCloseFrom(s->t, s->client, hpsCleanupClient);
 }
 
 void hpsCreateChild(hps_session_t *s, const char *username, const char *password)
@@ -119,6 +115,7 @@ void hpsCreateChild(hps_session_t *s, const char *username, const char *password
     line_t       *l  = lineCreateForTunnel(s->t, lineGetWID(s->client));
     hps_lstate_t *ls = lineGetState(l, s->t);
     *ls              = (hps_lstate_t) {.session = s, .line = l, .child = true};
+    hpsRetain(s); /* This slot keeps the session through queued retirement. */
     hps_worker_t *w  = &hpsSettings(s)->workers[lineGetWID(l)];
     ls->next         = w->children;
     if (ls->next)
@@ -126,7 +123,6 @@ void hpsCreateChild(hps_session_t *s, const char *username, const char *password
     w->children    = ls;
     s->child       = l;
     s->child_eof   = false;
-    s->connect_at  = hpsNowMs(s);
     lineCopyIngressContext(l, s->client);
     address_context_t *dest = lineGetDestinationAddressContext(l);
     if (s->phase == kHpsFallback)
@@ -152,9 +148,9 @@ void hpsCreateChild(hps_session_t *s, const char *username, const char *password
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
     if (s->phase == kHpsExchange)
         linePreferOrdinaryReadDownstream(l);
-    lineRef(l);
+    /* One service turn owns both Init and the first outbound handoff.
+     * The selected callable entry includes any private predecessor. */
+    s->child_init_pending = true;
     s->child_initializing = true;
-    tunnelUpStreamInit(s->child_entry, l);
-    s->child_initializing = false;
-    lineUnref(l);
+    hpsSchedulePump(s);
 }

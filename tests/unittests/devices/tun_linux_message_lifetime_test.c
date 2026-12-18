@@ -927,12 +927,12 @@ int __wrap_pthread_join(pthread_t thread, void **retval)
     return EINVAL;
 }
 
-wio_t *__wrap_wioGet(wloop_t *loop, int fd);
+wio_t *__wrap_wioGetBorrowed(wloop_t *loop, int fd);
 int    __wrap_wioAdd(wio_t *io, wio_cb callback, int events);
 int    __wrap_wioDel(wio_t *io, int events);
 void   __wrap_wioReleaseNoClose(wio_t *io);
 
-wio_t *__wrap_wioGet(wloop_t *loop, int fd)
+wio_t *__wrap_wioGetBorrowed(wloop_t *loop, int fd)
 {
     const bool second = second_reader_fd >= 0 && fd == second_reader_fd;
     require(currentThreadOwnsWorker(second ? 1 : 0), "watcher installed on its owner worker");

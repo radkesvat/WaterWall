@@ -12,6 +12,7 @@
 #include "global_state.h"
 #include "wdef.h"
 #include "wloop.h"
+#include "wloop_internal.h"
 #include "wmutex.h"
 
 #include "loggers/internal_logger.h"
@@ -581,6 +582,8 @@ void idletableDrainWorkerItems(idle_table_t *self, wid_t wid)
 
     mutexUnlock(&(self->mutex));
 
+    wloop_t *loop = getCurrentWorker()->loop;
+    wloopEnterOperation();
     for (size_t i = 0; i < items_count; ++i)
     {
         if (items[i].worker_message_pending)
@@ -601,6 +604,7 @@ void idletableDrainWorkerItems(idle_table_t *self, wid_t wid)
     }
 
     memoryFree(items);
+    wloopLeaveOperation(loop);
 }
 
 /**

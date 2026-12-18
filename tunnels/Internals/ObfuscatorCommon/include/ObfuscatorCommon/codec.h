@@ -31,7 +31,6 @@ typedef struct obfuscator_stream_s
 {
     buffer_stream_t read_stream;
     uint32_t        retained_charge; // Saturates at the compaction threshold.
-    bool            initialized_from_downstream;
 } obfuscator_stream_t;
 
 /* Ordinary buffers only. No line access, I/O, callbacks, or lifecycle actions. */

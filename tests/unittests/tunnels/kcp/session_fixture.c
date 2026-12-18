@@ -12,6 +12,8 @@
 #include "KcpCommon/session.h"
 #include "KcpServer/interface.h"
 #include "buffer_queue.h"
+#include "fixtures/managed_lines.h"
+#include "net/tunnel_dispatch.h"
 #include "settings_geometry_cases.h"
 #include "test_assert.h"
 #include "wevent.h"
@@ -36,9 +38,9 @@ typedef struct endpoint_s
     kcp_session_t *client_session, *server_session;
     uint8_t        nonce[kKcpNonceSize];
     unsigned       app_finishes, service_finishes, transport_finishes;
-    unsigned       establishments, service_establishments, pauses[2], resumes[2];
+    unsigned       establishments, pauses[2], resumes[2];
     size_t         received[2], received_at_finish[2], sent[2];
-    bool           app_closed, paused[2], carrier_read_paused;
+    bool           app_closed, paused[2], carrier_read_paused, service_est_sent;
 } endpoint_t;
 typedef struct packet_s
 {
@@ -51,19 +53,22 @@ typedef struct session_ref_s
     kcp_session_t *session;
     bool           client;
 } session_ref_t;
-typedef enum carrier_est_phase_e
+typedef enum service_est_phase_e
 {
-    kEstManual,
-    kEstOnCarrierInit,
     kEstOnServiceInit,
-    kEstOnServicePause
-} carrier_est_phase_t;
+    kEstOnServicePause,
+    kEstOnServicePayload,
+    kEstManual
+} service_est_phase_t;
 typedef struct fixture_s
 {
     node_t          nodes[5];
     tunnel_t       *source, *client, *wire, *server, *service;
     tunnel_chain_t *chain;
     line_t         *carrier;
+    line_t         *prior_carriers[kMaxConnections];
+    unsigned        count_prior_carriers;
+    bool            backlog_service_init;
     endpoint_t      endpoints[kMaxConnections];
     unsigned        count, service_inits, carrier_finishes;
     packet_t        queue[kMaxPackets];
@@ -94,7 +99,7 @@ typedef struct fixture_s
     bool     enforce_read_pause, server_read_paused, finish_carrier_on_resume, check_configured_peer;
     unsigned blocked_reads[2], received_on_resume;
     endpoint_t         *drain_resume_endpoint;
-    carrier_est_phase_t first_carrier_est;
+    service_est_phase_t service_est_phase;
     bool                repeat_est;
     unsigned            carrier_est_relays;
     line_t             *reverse_est_reentry_service;
@@ -268,15 +273,14 @@ static void closeApp(endpoint_t *ep)
     if (! lineIsAlive(ep->app))
         return;
     ep->app_closed = true;
-    tunnelNextUpStreamFinish(active->source, ep->app);
-    require(lineIsAlive(ep->app), "client destroyed its borrowed application line");
-    lineDestroy(ep->app);
+    tunnelCloseFrom(active->source, ep->app, NULL);
+    require(! lineCanStartWork(ep->app, active->source), "closed application admitted work");
 }
 static void closeService(endpoint_t *ep)
 {
     require(ep->service && lineIsAlive(ep->service), "service close has no owned live line");
-    tunnelPrevDownStreamFinish(active->service, ep->service);
-    require(! lineIsAlive(ep->service), "server receiving Finish kept its owned service logically alive");
+    tunnelCloseFrom(active->service, ep->service, NULL);
+    require(! lineCanStartWork(ep->service, active->service), "closed service admitted work");
 }
 static void appFinish(tunnel_t *t, line_t *line)
 {
@@ -286,7 +290,6 @@ static void appFinish(tunnel_t *t, line_t *line)
     ep->received_at_finish[1] = ep->received[1];
     if (active->require_dead_transport)
         require(! lineIsAlive(ep->transport), "application Finish ran before owned transport retirement");
-    lineDestroy(line);
 }
 static void appEst(tunnel_t *t, line_t *line)
 {
@@ -295,23 +298,26 @@ static void appEst(tunnel_t *t, line_t *line)
     if (++ep->establishments == 1 && active->repeat_est)
         tunnelPrevDownStreamEst(active->wire, ep->transport);
 }
-static void serviceEst(tunnel_t *t, line_t *line)
+static void signalServiceEst(tunnel_t *t, line_t *line, service_est_phase_t phase)
 {
-    require(t == active->service && lineIsAlive(line), "Est reached a retired or foreign service");
     endpoint_t *ep = byService(line);
-    if (++ep->service_establishments == 1 && active->repeat_est)
-        tunnelNextUpStreamEst(active->wire, active->carrier);
-}
-static bool notifyFirstCarrierEst(carrier_est_phase_t phase)
-{
-    if (active->first_carrier_est != phase)
-        return false;
-    active->first_carrier_est = kEstManual;
-    tunnelNextUpStreamEst(active->wire, active->carrier);
-    return true;
+    if (active->service_est_phase != phase || ep->service_est_sent)
+        return;
+
+    ep->service_est_sent = true;
+    unsigned before      = active->carrier_est_relays;
+    if (active->repeat_est)
+        active->reverse_est_reentry_service = line;
+    tunnelPrevDownStreamEst(t, line);
+    if (active->repeat_est)
+        tunnelPrevDownStreamEst(t, line);
+    require(active->carrier_est_relays == before, "service Est interrupted an upstream handler");
 }
 static void checkPayload(endpoint_t *ep, unsigned direction, line_t *line, sbuf_t *payload)
 {
+    require(sbufGetHeadroom(payload) >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)) &&
+                sbufGetAllocationCharge(payload) <= sbufGetLength(payload) + 1 + kKcpFlightChargeSlack,
+            "KCP record lost reserved headroom or retained excessive pool capacity");
     const uint8_t *bytes = sbufGetRawPtr(payload);
     for (size_t i = 0; i < sbufGetLength(payload); ++i)
         require(bytes[i] == (uint8_t) ((ep->received[direction] + i) * 29U + 17U),
@@ -327,6 +333,7 @@ static void appPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
     require(t == active->service, "unexpected service target");
+    signalServiceEst(t, line, kEstOnServicePayload);
     checkPayload(byService(line), 0, line, payload);
 }
 static void sendBytes(endpoint_t *ep, unsigned direction, size_t size);
@@ -386,8 +393,7 @@ static void servicePause(tunnel_t *t, line_t *line)
     endpoint_t *ep = byService(line);
     ++ep->pauses[1];
     ep->paused[1] = true;
-    if (notifyFirstCarrierEst(kEstOnServicePause))
-        require(ep->service_establishments == 1, "first carrier Est was not delivered during deferred service Pause");
+    signalServiceEst(t, line, kEstOnServicePause);
     if (active->resume_during_pause)
     {
         active->resume_during_pause = false;
@@ -402,9 +408,8 @@ static void servicePause(tunnel_t *t, line_t *line)
     }
     if (active->service_pressure_action == kServicePressureFinishCarrier)
     {
-        tunnelNextUpStreamFinish(active->wire, active->carrier);
-        require(lineIsAlive(active->carrier), "Pause reentry destroyed the borrowed server carrier");
-        lineDestroy(active->carrier);
+        /* Have the actual carrier owner close while applying a read hold. */
+        tunnelPrevDownStreamPause(t, line);
         return;
     }
     if (active->service_pressure_action == kServicePressureFinishOnPause)
@@ -490,16 +495,7 @@ static void serviceInit(tunnel_t *t, line_t *line)
     lineRef(line);
     ++active->service_inits;
     require(lineGetWID(line) == 0, "service line moved workers");
-    if (active->repeat_est)
-        active->reverse_est_reentry_service = line;
-    tunnelPrevDownStreamEst(t, line);
-    if (active->repeat_est)
-    {
-        require(active->reverse_est_reentry_service == NULL, "service Est did not reach the carrier during Init");
-        tunnelPrevDownStreamEst(t, line);
-    }
-    if (notifyFirstCarrierEst(kEstOnServiceInit))
-        require(ep->service_establishments == 1, "first carrier Est was not delivered during service Init");
+    signalServiceEst(t, line, kEstOnServiceInit);
     if (active->early_service_output)
         sendBytes(ep, 1, 130001);
     if (active->pause_during_init)
@@ -546,6 +542,9 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
     kcp_wire_t wire;
     ++active->emitted[direction];
     require(kcpWireDecode(sbufGetRawPtr(packet), sbufGetLength(packet), &wire), "node emitted an invalid envelope");
+    require(sbufGetHeadroom(packet) >= bufferpoolGetLargeBufferPadding(getCurrentWorkerBufferPool()) &&
+                sbufGetAllocationCharge(packet) <= sbufGetLength(packet) + kKcpFlightChargeSlack,
+            "KCP datagram lost reserved headroom or retained excessive pool capacity");
     const unsigned packet_size        = sbufGetLength(packet) + 28U;
     active->largest_packet[direction] = max(active->largest_packet[direction], packet_size);
     require(packet_size <= active->send_mtu[direction],
@@ -649,10 +648,10 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
         active->abort_on_ready = false;
         active->ready_aborted  = true;
         lineReuseBuffer(active->carrier, packet);
-        tunnelNextUpStreamFinish(active->wire, active->carrier);
-        require(lineIsAlive(active->carrier), "server destroyed borrowed carrier during READY abort");
-        lineDestroy(active->carrier);
-        tunnelPrevDownStreamFinish(active->wire, ep->transport);
+        tunnelCloseFrom(active->wire, active->carrier, NULL);
+        tunnelCloseFrom(active->wire, ep->transport, NULL);
+        require(! lineCanStartWork(active->carrier, active->wire) && ! lineCanStartWork(ep->transport, active->wire),
+                "READY abort did not close both wire admissions");
         return;
     }
     if (is_close && active->drop_close && ! active->dropped_close)
@@ -665,6 +664,18 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
     {
         active->dropped_close_ack = true;
         lineReuseBuffer(active->carrier, packet);
+        return;
+    }
+    if (active->backlog_service_init && direction == 0 && wire.kind == kKcpConfirm)
+    {
+        active->backlog_service_init = false;
+        /* Process CONFIRM first. Its READY and service Init must wait
+         * behind a full flight of repeated transport notifications. */
+        deliverAdmitted((packet_t) {packet, ep, direction});
+        for (unsigned i = 0; i < kMaxPackets; ++i)
+            tunnelPrevDownStreamEst(active->wire, ep->transport);
+        require(lineCanStartWork(ep->transport, active->wire) && lineCanStartWork(active->carrier, active->wire),
+                "transport notifications closed the wire before service startup");
         return;
     }
     packet_t queued = {packet, ep, direction};
@@ -681,8 +692,7 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
             const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
             active->client->onQuiesceRequest(active->client, context);
             active->server->onQuiesceRequest(active->server, context);
-            active->client->onWorkerStop(active->client, 0, context);
-            active->server->onWorkerStop(active->server, 0, context);
+            /* The worker performs Stop only after this callback returns. */
         }
     }
 }
@@ -702,7 +712,6 @@ static void carrierFinish(tunnel_t *t, line_t *line)
 {
     require(t == active->wire && line == active->carrier, "carrier Finish mapped to a foreign line");
     ++active->carrier_finishes;
-    lineDestroy(line);
 }
 static void transportFinish(tunnel_t *t, line_t *line)
 {
@@ -755,9 +764,8 @@ static void wireInit(tunnel_t *t, line_t *line)
     if (! active->carrier || ! lineIsAlive(active->carrier))
     {
         if (active->carrier)
-            lineUnref(active->carrier);
-        active->carrier = lineCreate(active->chain->line_pools, 0);
-        lineRef(active->carrier);
+            active->prior_carriers[active->count_prior_carriers++] = active->carrier;
+        active->carrier = twfObservedLine(t);
         addresscontextCopy(lineGetSourceAddressContext(active->carrier), lineGetSourceAddressContext(line));
         addresscontextCopy(lineGetDestinationAddressContext(active->carrier), lineGetDestinationAddressContext(line));
         addresscontextSetDestinationPinned(lineGetDestinationAddressContext(active->carrier), true);
@@ -770,7 +778,7 @@ static void wireInit(tunnel_t *t, line_t *line)
         lineMarkPeerWriteShutdown(active->carrier);
         tunnelNextUpStreamInit(t, active->carrier);
         require(active->service_inits == 0 || active->count > 1, "carrier Init eagerly initialized a service");
-        discard notifyFirstCarrierEst(kEstOnCarrierInit);
+        require(! lineCanStartWork(active->carrier, active->server), "fresh carrier Init nested into wire Init");
     }
     tunnelPrevDownStreamEst(t, line);
     if (active->repeat_est)
@@ -794,7 +802,14 @@ static void wirePause(tunnel_t *t, line_t *line)
     bool    server = line == active->carrier;
     ++active->wire_pauses[server];
     if (server)
+    {
         active->server_read_paused = true;
+        if (active->service_pressure_action == kServicePressureFinishCarrier)
+        {
+            active->service_pressure_action = kServicePressureNone;
+            tunnelCloseFrom(t, line, NULL);
+        }
+    }
     else
         byTransport(line)->carrier_read_paused = true;
 }
@@ -811,17 +826,8 @@ static void wireResume(tunnel_t *t, line_t *line)
     if (active->finish_carrier_on_resume)
     {
         active->finish_carrier_on_resume = false;
-        if (server)
-        {
-            tunnelNextUpStreamFinish(t, line);
-            require(lineIsAlive(line), "Resume reentry destroyed the borrowed server carrier");
-            lineDestroy(line);
-        }
-        else
-        {
-            tunnelPrevDownStreamFinish(t, line);
-            require(! lineIsAlive(line), "Resume reentry kept the owned client carrier alive");
-        }
+        tunnelCloseFrom(t, line, NULL);
+        require(! lineCanStartWork(line, t), "Resume reentry left the carrier open");
         return;
     }
     endpoint_t *closing = active->drain_resume_endpoint;
@@ -846,6 +852,18 @@ static void wireResume(tunnel_t *t, line_t *line)
         }
     }
 }
+/* Let a whole flight reach the wire without advancing the simulated clock.
+ * Only external test roots use this, never a tunnel or native callback. */
+static void dispatchTurns(void)
+{
+    /* In direct mode each datagram crosses the wire and enters its peer,
+     * which may return both an application record and a wire ACK. */
+    const unsigned max_turns = 6 * kMaxPackets / kTunnelDispatchQuantum;
+    for (unsigned i = 0; i < max_turns && wloopDeferPending(&getWorker(0)->dispatch.wake); ++i)
+        discard wloopProcessEvents(getWorkerLoop(0), 0);
+    require(! wloopDeferPending(&getWorker(0)->dispatch.wake), "admitted KCP flight did not settle");
+}
+
 static void flushWire(void)
 {
     const size_t count = active->count_packets;
@@ -872,9 +890,12 @@ static void flushWire(void)
 }
 static void advance(unsigned ms)
 {
+    /* Do not convert a pending owner wake into a fake network delay. */
+    dispatchTurns();
     clock_us += (uint64_t) ms * 1000;
     wloopUpdateTime(getWorkerLoop(0));
     discard wloopProcessEvents(getWorkerLoop(0), 0);
+    dispatchTurns();
     flushWire();
 }
 static void pump(unsigned ms)
@@ -937,22 +958,14 @@ static void setupWithPeerSettings(fixture_t *fixture, bool fec, unsigned client_
     fixture->wire->fnPauseU = fixture->wire->fnPauseD = wirePause;
     fixture->wire->fnResumeU = fixture->wire->fnResumeD = wireResume;
     fixture->service->fnInitU                           = serviceInit;
-    fixture->service->fnEstU                            = serviceEst;
     fixture->service->fnPayloadU                        = servicePayload;
     fixture->service->fnFinU                            = serviceFinish;
     fixture->service->fnPauseU                          = servicePause;
     fixture->service->fnResumeU                         = serviceResume;
     tunnel_t *tunnels[] = {fixture->source, fixture->client, fixture->wire, fixture->server, fixture->service};
-    fixture->chain      = tunnelchainCreate(1);
-    uint32_t offset     = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        if (i)
-            tunnelBind(tunnels[i - 1], tunnels[i]);
-        tunnelchainInsert(fixture->chain, tunnels[i]);
-        tunnels[i]->onIndex(tunnels[i], (uint16_t) i, &offset);
-    }
-    tunnelchainFinalize(fixture->chain);
+    for (unsigned i = 1; i < ARRAY_SIZE(tunnels); ++i)
+        tunnelBind(tunnels[i - 1], tunnels[i]);
+    fixture->chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
 }
 static void setupWithSettings(fixture_t *fixture, bool fec, unsigned client_close, unsigned server_close,
                               unsigned client_mtu, unsigned server_mtu, const char *settings)
@@ -972,8 +985,7 @@ static endpoint_t *openApp(void)
 {
     require(active->count < kMaxConnections, "connection fixture exceeded its bound");
     endpoint_t *ep = &active->endpoints[active->count++];
-    ep->app        = lineCreate(active->chain->line_pools, 0);
-    lineRef(ep->app);
+    ep->app        = twfObservedLine(active->source);
     require(
         addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(ep->app), "127.0.0.2", 45678, IP_PROTO_TCP),
         "fixture source address setup failed");
@@ -1021,12 +1033,12 @@ static void teardown(void)
         closeApp(&active->endpoints[i]);
     if (active->carrier && lineIsAlive(active->carrier))
     {
-        tunnelNextUpStreamFinish(active->wire, active->carrier);
-        require(lineIsAlive(active->carrier), "server destroyed the borrowed UDP carrier");
-        lineDestroy(active->carrier);
+        tunnelCloseFrom(active->wire, active->carrier, NULL);
     }
+    dispatchTurns();
     active->client->onWorkerStop(active->client, 0, context);
     active->server->onWorkerStop(active->server, 0, context);
+    dispatchTurns();
     for (size_t i = 0; i < active->count_packets; ++i)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), active->queue[i].buffer);
     active->count_packets = 0;
@@ -1049,30 +1061,32 @@ static void teardown(void)
         endpoint_t *ep = &active->endpoints[i];
         require(! lineIsAlive(ep->app), "fixture application survived owner cleanup");
         requireStateZero(ep->app, active->client);
-        lineUnref(ep->app);
+        twfReleaseObservedLine(ep->app);
         if (ep->transport)
         {
             require(! lineIsAlive(ep->transport), "owned client transport survived cleanup");
             requireStateZero(ep->transport, active->client);
-            lineUnref(ep->transport);
+            twfReleaseObservedLine(ep->transport);
         }
         if (ep->service)
         {
             require(! lineIsAlive(ep->service), "owned server service survived cleanup");
             requireStateZero(ep->service, active->server);
-            lineUnref(ep->service);
+            twfReleaseObservedLine(ep->service);
         }
     }
     if (active->carrier)
     {
         requireStateZero(active->carrier, active->server);
-        lineUnref(active->carrier);
+        twfReleaseObservedLine(active->carrier);
     }
+    for (unsigned i = 0; i < active->count_prior_carriers; ++i)
+        twfReleaseObservedLine(active->prior_carriers[i]);
     require(live_kcp == 0 && live_encoders == 0 && live_decoders == 0, "KCP/FEC resources survived terminal cleanup");
     tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
+    twfChainDestroy(active->chain);
     for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
         tunnels[i]->onDestroy(tunnels[i], context);
-    tunnelchainDestroy(active->chain);
     for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
     {
         cJSON_Delete(active->nodes[i].node_settings_json);
@@ -1449,16 +1463,56 @@ static void caseEarlyOutput(bool fec)
 }
 static void caseReadyAbort(bool fec)
 {
-    testCaseSet("READY output abort does not Finish a service before Init");
+    testCaseSet("READY output abort settles behind an admitted service Init");
     fixture_t fixture;
     setup(&fixture, fec, 1000, 1000, 1500);
     fixture.abort_on_ready = true;
     endpoint_t *ep         = openApp();
     pump(100);
-    require(fixture.ready_aborted && fixture.service_inits == 0 && ep->service == NULL,
-            "READY abort initialized or notified a never-entered service");
+    require(fixture.ready_aborted && fixture.service_inits == 1 && ep->service_finishes == 1 &&
+                ! lineIsAlive(ep->service),
+            "READY abort did not settle the earlier service Init once");
     require(! lineIsAlive(ep->transport) && ep->app_finishes == 1,
             "READY abort did not settle its client owned transport/application");
+    teardown();
+}
+static void caseServiceInitBacklog(bool fec, bool lose_ready)
+{
+    testCaseSet(lose_ready ? "carrier loss before READY keeps the original client deadline"
+                           : "READY and service Init survive a backlogged carrier");
+    fixture_t fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    fixture.backlog_service_init = true;
+    fixture.drop_kind            = kKcpReady;
+    fixture.drop_direction       = 1;
+    fixture.drop_remaining       = lose_ready;
+    endpoint_t *ep               = openApp();
+    flushWire();
+    flushWire();
+    require(! fixture.backlog_service_init && wloopDeferPending(&getWorker(0)->dispatch.wake) && ! ep->service,
+            "service Init overtook queued transport feedback");
+    dispatchTurns();
+    require(fixture.service_inits == 1 && ep->service_finishes == 0 && lineIsAlive(ep->service) &&
+                ep->establishments == 1 && lineIsAlive(fixture.carrier),
+            "backlogged startup repeated Est or failed to open the service");
+    if (lose_ready)
+    {
+        /* Server-side carrier loss cannot notify the client over UDP. */
+        require(fixture.dropped == 1, "fixture did not drop READY");
+        tunnelCloseFrom(fixture.wire, fixture.carrier, NULL);
+        require(! lineIsAlive(ep->service) && ep->service_finishes == 1, "lost carrier retained its service");
+        advance(1999);
+        require(lineIsAlive(ep->app) && ! kcpSessionIsReady(ep->client_session),
+                "lost READY fabricated a handshake or shortened the receive deadline");
+        advance(1);
+        require(ep->app_finishes == 1 && ! lineIsAlive(ep->app) && ! lineIsAlive(ep->transport),
+                "client survived its original receive deadline after carrier loss");
+    }
+    else
+    {
+        flushWire();
+        require(kcpSessionIsReady(ep->client_session), "backlogged service startup lost READY");
+    }
     teardown();
 }
 static void flushDirection(unsigned direction);
@@ -1771,6 +1825,38 @@ static void caseCombinedPressureResumeFinish(bool server)
     teardown();
 }
 
+static void releaseDuringCarrierBatch(void *context)
+{
+    endpoint_t *ep = context;
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        carrierPressure(ep, side != 0, false);
+        sendBytes(ep, side, 70001);
+        require(ep->resumes[side] == 0, "carrier Resume interrupted the worker callback");
+    }
+}
+
+static void casePressureDuringCarrierBatch(void)
+{
+    testCaseSet("a new KCP hold in the same worker callback prevents a transient Resume");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    carrierPressure(ep, false, true);
+    carrierPressure(ep, true, true);
+    wloop_deferred_t wake = {0};
+    require(wloopDefer(getWorkerLoop(0), &wake, releaseDuringCarrierBatch, ep), "could not submit carrier batch");
+    discard wloopProcessEvents(getWorkerLoop(0), 0);
+    require(! wloopDeferPending(&wake) && ep->resumes[0] == 0 && ep->resumes[1] == 0 && ep->pauses[0] == 1 &&
+                ep->pauses[1] == 1 && ep->paused[0] && ep->paused[1],
+            "a stale Resume escaped before the new KCP hold");
+    pump(500);
+    require(ep->resumes[0] == 1 && ep->resumes[1] == 1 && ep->received[0] == 70001 && ep->received[1] == 70001,
+            "ACKs failed to release both independent holds");
+    teardown();
+}
+
 static void caseSharedCarrierPressure(void)
 {
     testCaseSet("shared server carrier preserves each session's independent KCP hold");
@@ -1803,8 +1889,8 @@ static void caseSharedCarrierPressureReentry(void)
     established(second);
     fixture.resume_during_pause = true;
     carrierPressure(first, true, true);
-    require(! fixture.resume_during_pause && first->pauses[1] + second->pauses[1] == 1,
-            "carrier did not exercise nested Resume or delivered stale outer Pause afterward");
+    require(! fixture.resume_during_pause && first->pauses[1] == 1 && second->pauses[1] == 1,
+            "a later Resume overtook the already submitted sibling Pause");
     require(first->resumes[1] > 0 && second->resumes[1] > 0 && ! first->paused[1] && ! second->paused[1],
             "nested carrier Resume left an unpressured service reader paused");
     teardown();
@@ -1812,7 +1898,7 @@ static void caseSharedCarrierPressureReentry(void)
 
 static void caseSiblingPressureDuringRelay(void)
 {
-    testCaseSet("first service Pause fills its sibling's KCP queue before the shared Pause reaches it");
+    testCaseSet("first service Pause submits sibling output behind the shared Pause");
     fixture_t fixture;
     setup(&fixture, false, 1000, 1000, 1500);
     endpoint_t *a = openApp();
@@ -1832,66 +1918,72 @@ static void caseSiblingPressureDuringRelay(void)
 
     fixture.service_pressure_action = kServicePressureFinishCarrier;
     carrierPressure(a, true, true);
-    require(a->pauses[1] + b->pauses[1] == 3 && a->service_finishes == 1 && b->service_finishes == 1 &&
+    require(a->pauses[1] == 2 && b->pauses[1] == 2 && a->service_finishes == 1 && b->service_finishes == 1 &&
                 ! lineIsAlive(a->service) && ! lineIsAlive(b->service),
-            "carrier loss during Pause did not retire both services and cancel the remaining relay");
+            "carrier loss during Pause failed to settle both admitted siblings");
     requireStateZero(a->service, fixture.server);
     requireStateZero(b->service, fixture.server);
     teardown();
 }
 
-static void caseAssociationReadiness(carrier_est_phase_t phase)
+static void caseAssociationReadiness(service_est_phase_t phase)
 {
-    testCaseSet(phase == kEstOnCarrierInit   ? "KCP readiness before service Init maps once per association"
-                : phase == kEstOnServiceInit ? "KCP transport Est reentry during service Init maps once"
-                                             : "KCP transport Est reentry during deferred carrier Pause maps once");
+    testCaseSet(phase == kEstOnServicePayload ? "KCP service Est after payload maps once per association"
+                : phase == kEstOnServiceInit  ? "KCP service Est during Init maps once"
+                                              : "KCP service Est during deferred Pause maps once");
     fixture_t fixture;
     setup(&fixture, false, 1000, 1000, 1500);
-    fixture.first_carrier_est = phase;
+    fixture.service_est_phase = phase;
     fixture.repeat_est        = true;
-
-    endpoint_t *first = openApp();
-    require(first->establishments == 1 && first->service == NULL,
-            "client did not map repeated and nested carrier Est once before protocol readiness");
-    if (phase == kEstOnServicePause)
-        carrierPressure(first, true, true);
-    established(first);
-    require(fixture.first_carrier_est == kEstManual && first->service_establishments == 1 &&
-                fixture.carrier_est_relays == 1,
-            "first service did not map readiness once in each direction");
-
-    endpoint_t *second = openApp();
-    require(second->establishments == 1 && second->service == NULL, "second application did not receive its own Est");
-    established(second);
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpStreamEst(fixture.wire, fixture.carrier);
-        tunnelPrevDownStreamEst(fixture.service, first->service);
-        tunnelPrevDownStreamEst(fixture.service, second->service);
+        endpoint_t *ep = openApp();
+        require(ep->establishments == 1 && ep->service == NULL,
+                "client did not map repeated and nested carrier Est once before protocol readiness");
+        if (phase == kEstOnServicePause && i == 0)
+            carrierPressure(ep, true, true);
+        established(ep);
+        if (phase == kEstOnServicePayload)
+        {
+            require(! ep->service_est_sent && fixture.carrier_est_relays == i,
+                    "server fabricated Est before service payload");
+            sendBytes(ep, 0, 31);
+            pump(100);
+            require(ep->received[0] == 31, "service bytes waited for Est");
+        }
+        require(ep->service_est_sent && fixture.carrier_est_relays == i + 1 &&
+                    fixture.reverse_est_reentry_service == NULL,
+                "service did not map repeated readiness exactly once to its carrier");
     }
-    require(first->service_establishments == 1 && second->service_establishments == 1 &&
-                fixture.carrier_est_relays == 2,
-            "shared carrier repeated, missed, or crossed a per-association readiness mapping");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        endpoint_t *ep = &fixture.endpoints[i];
+        tunnelPrevDownStreamEst(fixture.wire, ep->transport);
+        tunnelPrevDownStreamEst(fixture.service, ep->service);
+        require(ep->establishments == 1 && fixture.carrier_est_relays == 2,
+                "repeated readiness reached another association");
+    }
     teardown();
 }
 
 static void caseServiceRetiredDuringInitReadiness(void)
 {
-    testCaseSet("KCP skips remembered readiness after a service retires during Init");
+    testCaseSet("KCP never synthesizes service readiness when Init closes");
     fixture_t fixture;
     setup(&fixture, false, 1000, 1000, 1500);
-    fixture.first_carrier_est    = kEstOnCarrierInit;
+    fixture.service_est_phase    = kEstManual;
     fixture.early_service_finish = true;
     endpoint_t *retired          = openApp();
     pump(100);
-    require(retired->service != NULL && ! lineIsAlive(retired->service) && retired->service_establishments == 0,
-            "retired service received pending carrier Est after Init");
+    require(retired->service != NULL && ! lineIsAlive(retired->service) && fixture.carrier_est_relays == 0,
+            "retired service fabricated readiness after Init");
 
     fixture.early_service_finish = false;
+    fixture.service_est_phase    = kEstOnServiceInit;
     endpoint_t *surviving        = openApp();
     established(surviving);
-    tunnelNextUpStreamEst(fixture.wire, fixture.carrier);
-    require(retired->service_establishments == 0 && surviving->service_establishments == 1,
+    tunnelPrevDownStreamEst(fixture.service, surviving->service);
+    require(! retired->service_est_sent && surviving->service_est_sent && fixture.carrier_est_relays == 1,
             "readiness reentry reached a retired service or repeated its sibling's callback");
     teardown();
 }
@@ -1908,6 +2000,7 @@ static void caseServerPressureReentry(bool fec, unsigned action)
     fixture.service_pressure_action = action;
     const uint32_t initial_refs     = atomicLoadU32Relaxed(&ep->service->refc);
     sendBytes(ep, 1, 70001);
+    dispatchTurns();
     require(ep->pauses[1] == 1, "server did not publish one local pressure Pause after admission");
     const bool finish_on_pause = action == kServicePressureFinishOnPause;
     require(fixture.nested_service_payload == ! finish_on_pause,
@@ -1943,6 +2036,7 @@ static void caseServerPressureReentry(bool fec, unsigned action)
 
 static void flushDirection(unsigned direction)
 {
+    dispatchTurns();
     size_t    count = active->count_packets;
     packet_t *batch = memoryAllocate(count * sizeof(*batch) + 1);
     memcpy(batch, active->queue, count * sizeof(*batch));
@@ -1985,6 +2079,7 @@ static bool packetHasAck(sbuf_t *packet)
 }
 static void flushAckOnly(unsigned direction)
 {
+    dispatchTurns();
     size_t    count = active->count_packets;
     packet_t *batch = memoryAllocate(count * sizeof(*batch) + 1);
     memcpy(batch, active->queue, count * sizeof(*batch));
@@ -2098,7 +2193,17 @@ static void caseShutdownPhases(bool fec)
                         "shutdown retention fixture never acknowledged CLOSE");
             }
             if (phase == 4)
-                require(fixture.nested_shutdown, "shutdown did not run inside an output callback");
+            {
+                require(fixture.nested_shutdown, "shutdown was not requested inside an output callback");
+                const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+                fixture.client->onWorkerQuiesce(fixture.client, 0, context);
+                fixture.server->onWorkerQuiesce(fixture.server, 0, context);
+                dispatchTurns();
+                fixture.client->onWorkerStop(fixture.client, 0, context);
+                fixture.server->onWorkerStop(fixture.server, 0, context);
+                require(! kcpSessionIsAlive(ep->client_session) && ! kcpSessionIsAlive(ep->server_session),
+                        "session survived Stop following a nested shutdown request");
+            }
         }
         teardown();
     }
@@ -2139,7 +2244,7 @@ static void caseClientTransportFinish(void)
     endpoint_t *ep = openApp();
     established(ep);
     fixture.require_dead_transport = true;
-    tunnelPrevDownStreamFinish(fixture.wire, ep->transport);
+    tunnelCloseFrom(fixture.wire, ep->transport, NULL);
     require(! lineIsAlive(ep->transport) && ! kcpSessionIsAlive(ep->client_session),
             "transport Finish returned with a live transport or driver");
     require(! lineIsAlive(ep->app) && ep->app_finishes == 1 && ep->transport_finishes == 0,
@@ -2158,9 +2263,7 @@ static void caseServerCarrierFinish(void)
     established(second);
     fixture.finish_sibling_service = first;
     unsigned emitted               = fixture.emitted[1];
-    tunnelNextUpStreamFinish(fixture.wire, fixture.carrier);
-    require(lineIsAlive(fixture.carrier), "server destroyed its borrowed carrier");
-    lineDestroy(fixture.carrier);
+    tunnelCloseFrom(fixture.wire, fixture.carrier, NULL);
     require(fixture.carrier_finishes == 0 && fixture.finish_sibling_service == NULL && first->service_finishes == 0 &&
                 second->service_finishes == 1,
             "carrier loss reflected Finish or repeated a sibling's independently initiated Finish");
@@ -2170,6 +2273,31 @@ static void caseServerCarrierFinish(void)
     require(fixture.emitted[1] == emitted && fixture.wire_pauses[1] == 0 && fixture.wire_resumes[1] == 0,
             "retiring sibling service sent output or pressure toward the closed carrier");
     teardown();
+}
+
+static void caseCarrierInputLimits(void)
+{
+    testCaseSet("server checks byte and allocation limits on each delivered carrier datagram");
+    for (unsigned charge = 0; charge < 2; ++charge)
+    {
+        fixture_t fixture;
+        setup(&fixture, false, 1000, 1000, 1500);
+        endpoint_t *ep = openApp();
+        established(ep);
+        buffer_pool_t *pool = lineGetBufferPool(fixture.carrier);
+        sbuf_t        *buf  = bufferpoolGetBestFit(pool, kKcpInputByteLimit, 0);
+        sbufSetLength(buf, kKcpInputByteLimit);
+        memoryZero(sbufGetMutablePtr(buf), kKcpInputByteLimit);
+        tunnelNextUpStreamPayload(fixture.wire, fixture.carrier, buf);
+        require(lineIsAlive(fixture.carrier), "in-budget malformed datagram retired the carrier");
+        buf = bufferpoolGetBestFit(pool, (charge ? kKcpInputChargeLimit : kKcpInputByteLimit) + 1, 0);
+        sbufSetLength(buf, charge ? 1 : kKcpInputByteLimit + 1);
+        tunnelNextUpStreamPayload(fixture.wire, fixture.carrier, buf);
+        require(! lineIsAlive(fixture.carrier) && ! lineIsAlive(ep->service) && fixture.carrier_finishes == 1 &&
+                    ep->service_finishes == 1,
+                "oversized carrier input did not retire both participants exactly once");
+        teardown();
+    }
 }
 static void caseAdvisorySignals(void)
 {
@@ -2215,7 +2343,7 @@ static void caseDeferredPressure(bool fec)
         tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
         tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
         established(ep);
-        require(ep->pauses[1] == (nested_resume ? 0U : 1U) && ep->resumes[1] == (nested_resume ? 1U : 0U),
+        require(ep->pauses[1] == 1 && ep->resumes[1] == (nested_resume ? 1U : 0U),
                 "deferred Pause was lost/duplicated or replayed after nested Resume");
         teardown();
     }
@@ -2266,10 +2394,10 @@ static void caseDeferredCombinedPressure(bool fec)
 
 static void caseDeferredPauseFinish(bool fec)
 {
-    testCaseSet("service Finish during deferred local Pause cancels remembered Est and drains Init output");
+    testCaseSet("service Finish during deferred local Pause drains Init output without an Est");
     fixture_t fixture;
     setup(&fixture, fec, 1000, 1000, 1500);
-    fixture.first_carrier_est       = kEstOnCarrierInit;
+    fixture.service_est_phase       = kEstManual;
     fixture.early_service_output    = true;
     fixture.resume_during_init      = true;
     fixture.service_pressure_action = kServicePressureFinishOnPause;
@@ -2279,7 +2407,7 @@ static void caseDeferredPauseFinish(bool fec)
     require(ep->pauses[1] == 1 && fixture.service_pressure_closes == 1 && ! lineIsAlive(ep->service),
             "deferred Pause did not synchronously retire the service");
     requireStateZero(ep->service, fixture.server);
-    require(ep->resumes[1] == 0 && ep->service_establishments == 0 && ep->service_finishes == 0,
+    require(ep->resumes[1] == 0 && fixture.carrier_est_relays == 0 && ep->service_finishes == 0,
             "retired service received a pressure, Est or Finish callback");
     require(ep->received_at_finish[1] == 130001 && ep->app_finishes == 1, "deferred Pause lost accepted Init output");
     teardown();
@@ -2578,6 +2706,8 @@ int kcpSessionCases(const char *selection)
             caseFinishBeforeReady(fec != 0);
             caseEarlyOutput(fec != 0);
             caseReadyAbort(fec != 0);
+            caseServiceInitBacklog(fec != 0, false);
+            caseServiceInitBacklog(fec != 0, true);
             caseSimultaneous(fec != 0, false);
             caseSimultaneous(fec != 0, true);
             caseReceiveOnlyExpiry(fec != 0);
@@ -2599,10 +2729,11 @@ int kcpSessionCases(const char *selection)
         }
         caseCarrierStopReentry();
         caseAdvisorySignals();
+        casePressureDuringCarrierBatch();
         caseSharedCarrierPressure();
         caseSharedCarrierPressureReentry();
         caseSiblingPressureDuringRelay();
-        caseAssociationReadiness(kEstOnCarrierInit);
+        caseAssociationReadiness(kEstOnServicePayload);
         caseAssociationReadiness(kEstOnServiceInit);
         caseAssociationReadiness(kEstOnServicePause);
         caseServiceRetiredDuringInitReadiness();
@@ -2616,7 +2747,10 @@ int kcpSessionCases(const char *selection)
     {
         bool server = ! strcmp(selection, "server");
         if (server)
+        {
             caseServerCarrierFinish();
+            caseCarrierInputLimits();
+        }
         else
         {
             caseClientTransportFinish();

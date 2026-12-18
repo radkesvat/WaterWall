@@ -85,14 +85,19 @@ static void fixturePause(tunnel_t *t, line_t *line)
 
 static void fixtureCleanup(tunnel_t *t, line_t *line)
 {
-    line->watch_paused_eof = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t);
+    line->watch_paused_eof = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t) &&
+                             tunnelNeighborIsAttached(t, line, false) && tunnelNeighborIsAttached(t, line, true);
 }
 
 static void fixtureInit(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamInit(t, line);
-    if (! line->is_packet_line)
-        tunnelMakeTransparent(t, line, fixtureCleanup);
+    if (line->is_packet_line)
+    {
+        tunnelNextUpStreamInit(t, line);
+        return;
+    }
+    tunnelSelectUpStreamInit(t, line, t->next);
+    tunnelMakeTransparent(t, line, fixtureCleanup);
 }
 
 static void fixturePayload(tunnel_t *t, line_t *line, sbuf_t *payload)

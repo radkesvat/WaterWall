@@ -8,6 +8,7 @@
 #include "PingClient/interface.h"
 #include "PingServer/interface.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 #include "loggers/network_logger.h"
 
 sbuf_t *__real_sbufDuplicateByPool(buffer_pool_t *pool, const sbuf_t *buffer);
@@ -39,6 +40,7 @@ typedef struct sink_s
     packet_t last;
     unsigned count;
     line_t  *line;
+    unsigned pending;
 } sink_t;
 
 typedef struct endpoint_s
@@ -66,6 +68,7 @@ static void sinkPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
     sink->last.length = sbufGetLength(buffer);
     memoryCopy(sink->last.bytes, sbufGetRawPtr(buffer), sink->last.length);
     sink->line = line;
+    sink->pending = linePendingDispatchCount(line);
     ++sink->count;
     lineReuseBuffer(line, buffer);
 }
@@ -79,7 +82,7 @@ static tunnel_t *createSink(void)
     return sink;
 }
 
-static void createEndpoint(endpoint_t *endpoint, tunnel_chain_t *chain, bool server, const char *json)
+static void createEndpoint(endpoint_t *endpoint, bool server, const char *json)
 {
     endpoint->node                    = server ? nodePingServerGet() : nodePingClientGet();
     endpoint->node.node_settings_json = json != NULL ? cJSON_Parse(json) : NULL;
@@ -89,13 +92,10 @@ static void createEndpoint(endpoint_t *endpoint, tunnel_chain_t *chain, bool ser
     endpoint->tunnel = endpoint->node.createHandle(&endpoint->node);
     twfRequire(endpoint->tunnel != NULL, "failed to create Ping endpoint");
     twfRequireEqualU32(endpoint->tunnel->lstate_size, 0, "Ping should use packet lines without line state");
-    endpoint->tunnel->chain = chain;
     endpoint->wire          = createSink();
     endpoint->native        = createSink();
     tunnelBind(server ? endpoint->wire : endpoint->native, endpoint->tunnel);
     tunnelBind(endpoint->tunnel, server ? endpoint->native : endpoint->wire);
-    endpoint->tunnel->onPrepare(endpoint->tunnel);
-    endpoint->tunnel->onStart(endpoint->tunnel);
 }
 
 static void destroyEndpoint(endpoint_t *endpoint)
@@ -110,14 +110,20 @@ static void destroyEndpoint(endpoint_t *endpoint)
 static void setupFixture(fixture_t *fixture, const char *client_settings, const char *server_settings)
 {
     tosWorkerEnvSetup(&fixture->env, kWorkers, 8192, 1501);
-    fixture->chain                       = tunnelchainCreate(kWorkers);
-    fixture->chain->contains_packet_node = true;
-    fixture->chain->sum_padding_left     = kOverhead;
-    tunnelchainFinalize(fixture->chain);
-    twfRequire(fixture->chain->finalized, "failed to finalize Ping fixture packet lines");
-
-    createEndpoint(&fixture->client, fixture->chain, false, client_settings);
-    createEndpoint(&fixture->server, fixture->chain, true, server_settings);
+    createEndpoint(&fixture->client, false, client_settings);
+    createEndpoint(&fixture->server, true, server_settings);
+    // Each wire sink captures packets for explicit reinjection on the peer's arrival worker.
+    tunnel_t *path[] = {fixture->client.native,
+                        fixture->client.tunnel,
+                        fixture->client.wire,
+                        fixture->server.wire,
+                        fixture->server.tunnel,
+                        fixture->server.native};
+    fixture->chain   = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, kWorkers);
+    fixture->client.tunnel->onPrepare(fixture->client.tunnel);
+    fixture->server.tunnel->onPrepare(fixture->server.tunnel);
+    fixture->client.tunnel->onStart(fixture->client.tunnel);
+    fixture->server.tunnel->onStart(fixture->server.tunnel);
 }
 
 static void teardownFixture(fixture_t *fixture)
@@ -445,6 +451,7 @@ static void caseEchoReplies(void)
         twfRequireEqualU32(native_sink->count, native_before + 1, "Echo Request did not deliver native data");
         requirePacket(&native_sink->last, &native);
         twfRequireEqualU32(reply_wire->count, reply_before + 1, "Echo Reply did not return toward the sender");
+        twfRequire(native_sink->pending == 1 && reply_wire->pending == 0, "reply did not wait for native delivery");
         twfRequire(reply_wire->line == tunnelchainGetWorkerPacketLine(fixture.chain, 1), "Echo Reply changed workers");
         const packet_t reply = reply_wire->last;
         twfRequireEqualU32(reply.length, request.length, "Echo Reply changed the carrier length");

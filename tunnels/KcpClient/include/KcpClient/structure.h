@@ -42,8 +42,10 @@ struct kcpclient_session_s
     kcp_session_t       *engine;
     kcpclient_session_t *prev;
     kcpclient_session_t *next;
+    tunnel_feedback_t    resume_feedback;
     wid_t                wid;
     bool                 carrier_paused;
+    bool                 producer_paused;
     bool                 application_read_hold;
     bool                 application_est_delivered;
 };
@@ -66,11 +68,9 @@ void kcpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void kcpclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void kcpclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
-void kcpclientLinestateDestroy(kcpclient_lstate_t *ls);
+kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls);
 bool kcpclientSessionCreate(tunnel_t *t, line_t *application);
-void kcpclientDetachApplication(kcpclient_session_t *session, bool notify);
-void kcpclientReleaseReadHold(void *user);
-void kcpclientSignalApplication(kcpclient_session_t *session, LineTaskFnNoBuf signal);
+void           kcpclientReleaseReadHold(void *user);
 void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused);
 void kcpclientSetCarrierPaused(kcpclient_session_t *session, bool paused);
 void kcpclientTunnelUpStreamPause(tunnel_t *t, line_t *l);

@@ -19,29 +19,37 @@ static int httpserverOnStreamClosedCallback(nghttp2_session *session, int32_t st
 static int httpserverOnFrameSendCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata);
 static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls);
 
-/* Flow control can hold queued response DATA indefinitely, and releasing it all at once overruns the write queue of
- * the transport below, so bound that backlog at its producer. False when the callback closed this direction. */
+static void releaseHttp2Source(void *userdata)
+{
+    httpserver_lstate_t *ls = userdata;
+    tunnel_t            *t  = ls->tunnel;
+    if (! lineCanStartWork(ls->line, t) || ls->next_finished ||
+        h2DataPendingBytes(&ls->h2_data) >= kHttpServerHttp2ResumeDataBytes)
+        return;
+    line_t *target = httpserverUpstreamTargetLine(ls, ls->line);
+    if (target != ls->line && ! lineCanStartWork(target, t))
+        return;
+    ls->h2_source_paused = false;
+    if (! ls->prev_paused)
+        tunnelNextUpStreamResume(t, target);
+}
+
+/* DATA leaving the provider can still be queued on the wire. Keep its
+ * producer paused until transport feedback and service loss settle. */
 static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
+    if (ls->next_finished)
+        return true;
     const size_t pending = h2DataPendingBytes(&ls->h2_data);
-    const bool   pause   = ! ls->h2_source_paused && pending > kHttpServerHttp2PauseDataBytes;
-    const bool   resume  = ls->h2_source_paused && pending < kHttpServerHttp2ResumeDataBytes;
-    if ((! pause && ! resume) || ls->next_finished)
+    if (! ls->h2_source_paused && pending > kHttpServerHttp2PauseDataBytes)
     {
-        return true;
+        ls->h2_source_paused = true;
+        if (! ls->prev_paused)
+            tunnelNextUpStreamPause(t, httpserverUpstreamTargetLine(ls, l));
     }
-    ls->h2_source_paused = pause;
-    if (ls->prev_paused)
-    {
-        // Prev's own Pause already holds next; its Resume checks this backlog first.
-        return true;
-    }
-    line_t *target = httpserverUpstreamTargetLine(ls, l);
-    if (pause)
-        discard lineCallWithRef(target, tunnelNextUpStreamPause, t);
-    else
-        discard lineCallWithRef(target, tunnelNextUpStreamResume, t);
-    return lineIsAlive(l) && httpserverCanSendDownstream(ls);
+    else if (ls->h2_source_paused && pending < kHttpServerHttp2ResumeDataBytes)
+        return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->h2_resume, releaseHttp2Source, ls);
+    return true;
 }
 
 static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -372,7 +380,7 @@ static int httpserverOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
     while (rem > 0)
     {
         uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpFrameBuffer(pool, chunk);
+        sbuf_t  *buf   = httpDataBuffer(pool, chunk);
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
         if (ts->websocket_enabled)
@@ -653,17 +661,11 @@ static bool drainUpEvents(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             continue;
         }
 
-        lineRef(l);
         contextSwitchLine(ctx, httpserverUpstreamTargetLine(ls, l));
         contextApplyOnNextTunnelU(ctx, t);
         contextDestroy(ctx);
-
-        if (! lineIsAlive(l) || ! httpserverLinestateIsActive(ls))
-        {
-            lineUnref(l);
+        if (! httpserverLinestateIsActive(ls))
             return false;
-        }
-        lineUnref(l);
     }
 
     return true;

@@ -2,6 +2,33 @@
 
 #include "loggers/internal_logger.h"
 #include "splice_buffer.h"
+#include "wloop_internal.h"
+#include "worker_messages.h"
+
+/* There is one route per whole datagram, including a prepared head which
+ * still awaits a grant. A split stream always uses the live line context. */
+struct traffic_shaper_route_s
+{
+    routing_context_t       route;
+    traffic_shaper_route_t *next;
+};
+
+static size_t trafficshaperRouteCharge(const routing_context_t *route)
+{
+    return sizeof(traffic_shaper_route_t) - sizeof(*route) + routingcontextSnapshotCharge(route);
+}
+
+static traffic_shaper_route_t *trafficshaperTakeRoute(traffic_shaper_t *shaper)
+{
+    traffic_shaper_route_t *head = shaper->first_route;
+    if (head != NULL)
+    {
+        shaper->first_route = head->next;
+        if (head->next == NULL)
+            shaper->last_route = NULL;
+    }
+    return head;
+}
 
 /* Cancellation owns only this independently synchronized token. It never
  * inspects line state, worker pools, or the provider. The owner detaches its
@@ -130,17 +157,21 @@ static void trafficshaperDetachContinuation(traffic_shaper_t *shaper)
     }
 }
 
-static void trafficshaperContinuationCancel(tunnel_t *token, line_t *line, line_task_cancel_reason_e reason)
+static void trafficshaperContinuationCancel(void *token, void *unused, void *reserved,
+                                            worker_message_cancel_reason_e reason)
 {
-    discard line;
+    discard unused;
+    discard reserved;
     discard reason;
-    trafficshaperContinuationUnref((traffic_shaper_continuation_t *) token);
+    trafficshaperContinuationUnref(token);
 }
 
-static void trafficshaperContinuationRun(tunnel_t *token, line_t *line)
+static void trafficshaperContinuationRun(void *worker, void *token, void *unused, void *reserved)
 {
-    discard                        line;
-    traffic_shaper_continuation_t *continuation = (traffic_shaper_continuation_t *) token;
+    discard                        worker;
+    discard                        unused;
+    discard                        reserved;
+    traffic_shaper_continuation_t *continuation = token;
     traffic_shaper_t              *shaper       = continuation->shaper;
     if (shaper != NULL)
     {
@@ -205,9 +236,16 @@ bool trafficshaperSchedule(traffic_shaper_t *shaper, uint32_t delay_ms)
     atomic_init(&continuation->references, 2);
     continuation->shaper                   = shaper;
     shaper->continuation                   = continuation;
-    const line_task_submit_result_e result = lineScheduleTask(
-        shaper->line, trafficshaperContinuationRun, (tunnel_t *) continuation, trafficshaperContinuationCancel);
-    if (result == kLineTaskSubmitRejectedSettled)
+    /* The owner unlinks this token before reclaiming the embedded shaper.
+     * A token is not a tunnel and must never serve as a line-task identity. */
+    const worker_message_submit_result_e result =
+        sendWorkerMessageForceQueueWithCleanup(lineGetWID(shaper->line),
+                                               trafficshaperContinuationRun,
+                                               trafficshaperContinuationCancel,
+                                               continuation,
+                                               NULL,
+                                               NULL);
+    if (result != kWorkerMessageSubmitAccepted)
     {
         LOGW("TrafficShaper: drain continuation submission refused (worker=%u, queued_items=%zu, result=%d)",
              (unsigned) lineGetWID(shaper->line),
@@ -220,15 +258,17 @@ bool trafficshaperSchedule(traffic_shaper_t *shaper, uint32_t delay_ms)
     return true;
 }
 
-void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, buffer_budget_t *budget, const traffic_shaper_ops_t *ops,
-                       void *context, traffic_shaper_mode_t mode, uint32_t yield_ms, bool allocation_charge)
+void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, buffer_budget_t *budget,
+                       const traffic_shaper_ops_t *ops, void *context, traffic_shaper_mode_t mode, uint32_t yield_ms,
+                       bool allocation_charge)
 {
-    assert(line != NULL && budget != NULL && ops != NULL && ops->preview != NULL && ops->commit != NULL &&
-           ops->forward != NULL && ops->pressure != NULL && ops->close != NULL);
+    assert(owner != NULL && line != NULL && budget != NULL && ops != NULL && ops->preview != NULL &&
+           ops->commit != NULL && ops->forward != NULL && ops->pressure != NULL && ops->close != NULL);
     *shaper = (traffic_shaper_t) {.budget            = budget,
                                   .ops               = ops,
                                   .context           = context,
                                   .line              = line,
+                                  .owner             = owner,
                                   .yield_ms          = yield_ms,
                                   .mode              = mode,
                                   .allocation_charge = allocation_charge};
@@ -256,6 +296,12 @@ void trafficshaperDiscardPending(traffic_shaper_t *shaper)
         lineReuseBuffer(shaper->line, shaper->candidate);
         shaper->candidate = NULL;
     }
+    traffic_shaper_route_t *route;
+    while ((route = trafficshaperTakeRoute(shaper)) != NULL)
+    {
+        routingcontextReset(&route->route);
+        memoryFree(route);
+    }
     bufferqueueDestroy(&shaper->queue);
     trafficshaperRelease(shaper, shaper->retained_cost);
     trafficshaperNotify(shaper);
@@ -268,21 +314,38 @@ void trafficshaperDestroy(traffic_shaper_t *shaper)
     trafficshaperDiscardPending(shaper);
 }
 
-static void trafficshaperForward(traffic_shaper_t *shaper, sbuf_t *buffer, bool close_after)
+static void trafficshaperForward(traffic_shaper_t *shaper, sbuf_t *buffer, bool close_after,
+                                 traffic_shaper_route_t *route)
 {
     const traffic_shaper_ops_t *ops     = shaper->ops;
     void                       *context = shaper->context;
     line_t                     *line    = shaper->line;
-    if (! close_after)
+    if (! close_after && route == NULL)
     {
         ops->forward(context, buffer);
         return;
     }
+    /* A grant settlement can initiate local close inside forward. Hold
+     * through restoration and settle queued effects only on the live route. */
+    tunnel_t *owner = shaper->owner;
+    wloop_t  *loop  = getCurrentWorker()->loop;
+    wloopEnterOperation();
     lineRef(line);
-    ops->forward(context, buffer);
-    if (lineIsAlive(line))
+    if (route != NULL)
+    {
+        routing_context_t saved = line->routing_context;
+        line->routing_context   = route->route;
+        memoryFree(route);
+        ops->forward(context, buffer);
+        routingcontextReset(&line->routing_context);
+        line->routing_context = saved;
+    }
+    else
+        ops->forward(context, buffer);
+    if (close_after && lineCanStartWork(line, owner))
         ops->close(context);
     lineUnref(line);
+    wloopLeaveOperation(loop);
 }
 
 static void trafficshaperClose(traffic_shaper_t *shaper)
@@ -314,7 +377,7 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
             traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, length, false, false);
             if (result == kTrafficShaperForward || result == kTrafficShaperForwardClose)
             {
-                trafficshaperForward(shaper, buffer, result == kTrafficShaperForwardClose);
+                trafficshaperForward(shaper, buffer, result == kTrafficShaperForwardClose, NULL);
                 return kTrafficShaperConsumed;
             }
             if (result == kTrafficShaperReject)
@@ -326,7 +389,16 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         }
     }
 
+    const routing_context_t *route =
+        shaper->mode == kTrafficShaperDatagram || shaper->line->is_packet_line ? &shaper->line->routing_context : NULL;
     buffer_budget_cost_t cost = trafficshaperCost(shaper, buffer);
+    if (route != NULL)
+    {
+        size_t extra = trafficshaperRouteCharge(route);
+        if (extra > SIZE_MAX - cost.charge)
+            return kTrafficShaperRefused;
+        cost.charge += extra;
+    }
     if (! trafficshaperReserve(shaper, cost, true))
     {
         trafficshaperNotify(shaper);
@@ -338,6 +410,16 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         trafficshaperRefused(shaper, cost, "queue metadata capacity refused");
         trafficshaperNotify(shaper);
         return kTrafficShaperRefused;
+    }
+    if (route != NULL)
+    {
+        traffic_shaper_route_t *entry = memoryAllocate(sizeof(*entry));
+        *entry                        = (traffic_shaper_route_t) {.route = routingcontextSnapshot(route)};
+        if (shaper->last_route != NULL)
+            shaper->last_route->next = entry;
+        else
+            shaper->first_route = entry;
+        shaper->last_route = entry;
     }
     trafficshaperNotify(shaper);
     if (! shaper->externally_paused)
@@ -464,8 +546,16 @@ sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes)
 
 void trafficshaperDrain(traffic_shaper_t *shaper)
 {
-    if (shaper->stopped)
+    if (shaper->stopped || ! lineCanStartWork(shaper->line, shaper->owner))
         return;
+    /* An earlier delivery can still carry a Pause or Finish in the FIFO.
+     * This applies to the empty release turn as well as a queued write. */
+    if (! tunnelDispatchCanStartBatch(shaper->line))
+    {
+        if (! shaper->externally_paused && ! trafficshaperSchedule(shaper, shaper->yield_ms))
+            trafficshaperClose(shaper);
+        return;
+    }
     if (trafficshaperPending(shaper) == 0)
     {
         trafficshaperNotify(shaper);
@@ -502,8 +592,8 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
         return;
     }
     bool remaining = bufferqueueGetEntryCount(&shaper->queue) != 0;
-    /* Establish the next asynchronous obligation before a charge-at-handoff
-     * commit. Its callback cannot execute within this owner-worker callback. */
+    /* Reserve the next asynchronous obligation before claiming a fair turn.
+     * Its callback cannot execute within this owner-worker callback. */
     if ((remaining || shaper->locally_paused) && ! trafficshaperSchedule(shaper, shaper->yield_ms))
     {
         trafficshaperClose(shaper);
@@ -525,13 +615,16 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
     sbuf_t              *output = shaper->candidate;
     buffer_budget_cost_t cost   = trafficshaperCost(shaper, output);
     shaper->candidate           = NULL;
+    traffic_shaper_route_t *route = trafficshaperTakeRoute(shaper);
+    if (route != NULL)
+        cost.charge += trafficshaperRouteCharge(&route->route);
     trafficshaperRelease(shaper, cost);
     /* A datagram direction has no local-pressure release tick. Publish its
      * empty FIFO now, after releasing costs and before reentrant delivery. */
     trafficshaperNotify(shaper);
-    /* Provider commit has already rotated/removed any shared waiter ticket.
-     * No fallible operation may intervene between this commit and handoff. */
-    trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose);
+    /* The provider has already rotated or removed any fair-turn ticket.
+     * Its grant moves into forward, which owns any later settlement. */
+    trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose, route);
 }
 
 void trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused)

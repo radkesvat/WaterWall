@@ -16,6 +16,7 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "devices/device_flow_affinity.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "tricks/portghost/trick.h"
 #include "tricks/protoswap/trick.h"
@@ -86,6 +87,7 @@ static uint16_t            replayed_downstream_dst_ports[kExpectedSmuggleFinQueu
 static uint32_t            replayed_downstream_packet_lengths[kExpectedSmuggleFinQueueCapacity];
 static uint8_t             replay_directions[kExpectedSmuggleFinQueueCapacity * 2U];
 static uint32_t            replay_sequences[kExpectedSmuggleFinQueueCapacity * 2U];
+static uint16_t            replay_ports[kExpectedSmuggleFinQueueCapacity * 2U];
 static uint32_t            replay_count;
 static bool                reject_immediate_messages;
 static bool                g_schedule_should_fail;
@@ -164,7 +166,7 @@ bool ipmanipulatorSmuggleFinTestScheduleImmediate(wid_t wid, WorkerMessageCallba
     return true;
 }
 
-void ipmanipulatorUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard               t;
     const uint8_t        *packet     = (const uint8_t *) sbufGetRawPtr(buf);
@@ -184,6 +186,7 @@ void ipmanipulatorUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     require(replay_count < ARRAY_SIZE(replay_directions), "replay-order capture overflow");
     replay_directions[replay_count] = 0;
     replay_sequences[replay_count]  = lwip_ntohl(tcp_header->seqno);
+    replay_ports[replay_count]      = l->routing_context.peer_source_port;
     replay_count++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
@@ -226,6 +229,7 @@ void ipmanipulatorDownStreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_
     require(replay_count < ARRAY_SIZE(replay_directions), "replay-order capture overflow");
     replay_directions[replay_count] = 1;
     replay_sequences[replay_count]  = lwip_ntohl(tcp_header->seqno);
+    replay_ports[replay_count]      = l->routing_context.peer_source_port;
     replay_count++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
@@ -330,15 +334,6 @@ static void envTeardown(test_env_t *env)
     masterpoolDestroy(env->splice_master);
 }
 
-static void initializeLine(line_t *line, wid_t wid)
-{
-    memoryZero(line, sizeof(*line));
-    atomicStoreU32Relaxed(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = wid;
-}
-
 static sbuf_t *makeTcpPacket(wid_t wid, uint32_t src_addr, uint16_t src_port, uint32_t dst_addr, uint16_t dst_port,
                              uint32_t seq, uint32_t ack, uint8_t flags, uint16_t payload_len)
 {
@@ -376,13 +371,16 @@ static tunnel_t *createTestTunnel(tunnel_t *normal_upstream, tunnel_t *normal_do
     static char   real_name[] = "fin-branch";
     static node_t real_node   = {.name = real_name};
 
-    tunnel_t *t = memoryAllocateAlignedZero(sizeof(tunnel_t) + sizeof(ipmanipulator_tstate_t), kCpuLineCacheSize);
+    tunnel_t *t = tunnelCreate(NULL, sizeof(ipmanipulator_tstate_t), 0);
     require(t != NULL, "failed to allocate test tunnel");
 
-    t->tstate_size                            = sizeof(ipmanipulator_tstate_t);
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
-    t->next                                   = normal_upstream;
-    t->prev                                   = normal_downstream;
+    normal_downstream->onIndex = normal_upstream->onIndex = fin_branch->onIndex = tunnelDefaultOnIndex;
+    tunnelBind(normal_downstream, t);
+    tunnelBind(t, normal_upstream);
+    tunnelBindDown(t, fin_branch);
+    tunnel_t *path[] = {normal_downstream, t, normal_upstream, fin_branch};
+    discard   twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
     fin_branch->fnPayloadU                    = receiveMirroredFin;
     ipmanipulator_tstate_t *state             = tunnelGetState(t);
     state->trick_smuggle_fin                  = true;
@@ -501,7 +499,8 @@ static void destroyTestTunnel(tunnel_t *t)
     cleanupImmediateMessages();
     cleanupTimedMessages();
     smugglefintrickDestroyState(t);
-    memoryFreeAligned(t);
+    twfChainDestroy(t->chain);
+    tunnelDestroy(t);
 }
 
 static void resetCounters(void)
@@ -594,21 +593,20 @@ static void testUnrelatedFlowPasses(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    line;
-    initializeLine(&line, 0);
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
 
     sbuf_t *unrelated = makeTcpPacket(0, 0x0A000002, 23456, 0xC0000202, 443, 300, 400, TCP_ACK | TCP_PSH, 12);
-    require(! smugglefintrickUpStreamPayload(t, &line, unrelated), "unrelated flow was consumed by smuggle-fin");
-    ipmanipulatorUpStreamPayload(t, &line, unrelated);
+    require(! smugglefintrickUpStreamPayload(t, line, unrelated), "unrelated flow was consumed by smuggle-fin");
+    ipmanipulatorUpStreamPayloadAfterAffinity(t, line, unrelated);
     require(normal_upstream_packets == 1, "unrelated flow was held behind the paused flow");
 
     sbuf_t *unrelated_reverse = makeTcpPacket(0, 0xC0000202, 443, 0x0A000002, 23456, 400, 312, TCP_ACK | TCP_PSH, 12);
-    require(! smugglefintrickDownStreamPayload(t, &line, unrelated_reverse),
+    require(! smugglefintrickDownStreamPayload(t, line, unrelated_reverse),
             "unrelated reverse flow was consumed by smuggle-fin");
-    ipmanipulatorDownStreamPayload(t, &line, unrelated_reverse);
+    ipmanipulatorDownStreamPayload(t, line, unrelated_reverse);
     require(normal_downstream_packets == 1, "unrelated reverse flow was held behind the paused flow");
 
     runTimedMessage(0);
@@ -622,15 +620,14 @@ static void testPauseTimeoutReleasesFlow(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    line;
-    initializeLine(&line, 0);
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
     require(timed_messages[0].delay_ms == 25, "pause timeout used the wrong delay");
 
     sbuf_t *second = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 110, 200, TCP_ACK | TCP_PSH, 7);
-    require(smugglefintrickUpStreamPayload(t, &line, second), "second flow packet was not held");
+    require(smugglefintrickUpStreamPayload(t, line, second), "second flow packet was not held");
 
     runTimedMessage(0);
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -650,21 +647,20 @@ static void testQueuedPacketsRetainIndependentChecksumIntent(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    line;
-    initializeLine(&line, 0);
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlowForTuple(t, &line, 0x0A000001, 12345, 0xC0000201, 443, true);
+    startPausedFlowForTuple(t, line, 0x0A000001, 12345, 0xC0000201, 443, true);
 
     sbuf_t *unrelated = makeTcpPacket(0, 0x0A000002, 23456, 0xC0000202, 443, 300, 400, TCP_ACK | TCP_PSH, 12);
     sbufSetRecalculateChecksum(unrelated, true);
-    require(! smugglefintrickUpStreamPayload(t, &line, unrelated),
+    require(! smugglefintrickUpStreamPayload(t, line, unrelated),
             "unrelated packet was consumed while testing checksum isolation");
-    ipmanipulatorUpStreamPayload(t, &line, unrelated);
+    ipmanipulatorUpStreamPayloadAfterAffinity(t, line, unrelated);
     require(replayed_upstream_checksum_intents[0], "unrelated writer lost its own checksum request");
 
     sbuf_t *second = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 110, 200, TCP_ACK | TCP_PSH, 7);
-    require(smugglefintrickUpStreamPayload(t, &line, second), "second checksum fixture packet was not held");
+    require(smugglefintrickUpStreamPayload(t, line, second), "second checksum fixture packet was not held");
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
     require(findPausedFixtureFlow(state)->queued_packets_count == 2, "checksum fixture queue count is wrong");
@@ -687,16 +683,15 @@ static void testQueueCapForcesRelease(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    line;
-    initializeLine(&line, 0);
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
 
     for (uint32_t i = 0; i < 255; ++i)
     {
         sbuf_t *queued = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 110 + i, 200, TCP_ACK | TCP_PSH, 1);
-        require(smugglefintrickUpStreamPayload(t, &line, queued), "packet below queue cap was not held");
+        require(smugglefintrickUpStreamPayload(t, line, queued), "packet below queue cap was not held");
     }
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -705,9 +700,9 @@ static void testQueueCapForcesRelease(void)
 
     sbuf_t *overflow = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 500, 200, TCP_ACK | TCP_PSH, 1);
     sbufSetRecalculateChecksum(overflow, true);
-    require(! smugglefintrickUpStreamPayload(t, &line, overflow), "queue overflow packet was not released");
+    require(! smugglefintrickUpStreamPayload(t, line, overflow), "queue overflow packet was not released");
     require(sbufGetRecalculateChecksum(overflow), "queue-cap replay erased the current packet's checksum intent");
-    lineReuseBuffer(&line, overflow);
+    lineReuseBuffer(line, overflow);
 
     require(! findPausedFixtureFlow(state)->paused, "queue cap left the flow paused");
     require(findPausedFixtureFlow(state)->queued_packets_count == 0, "queue cap left packets allocated");
@@ -722,19 +717,17 @@ static void testCrossWorkerEchoReleasesOwnerFlow(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    owner_line;
-    line_t    echo_line;
-    initializeLine(&owner_line, 0);
-    initializeLine(&echo_line, 1);
+    line_t   *owner_line        = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *echo_line         = tunnelchainGetWorkerPacketLine(t->chain, 1);
 
     resetCounters();
     testWorkerBindWID(0);
-    startPausedFlow(t, &owner_line);
+    startPausedFlow(t, owner_line);
 
     testWorkerBindWID(1);
     sbuf_t *echo =
         makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_FIN | TCP_ACK | TCP_ECE | TCP_CWR, 0);
-    require(smugglefintrickDownStreamPayload(t, &echo_line, echo), "ECN-marked expected echo was not consumed");
+    require(smugglefintrickDownStreamPayload(t, echo_line, echo), "ECN-marked expected echo was not consumed");
 
     require(timed_message_count == 2, "cross-worker echo did not schedule a release");
     require(timed_messages[1].wid == 0, "cross-worker echo release targeted the wrong worker");
@@ -754,19 +747,20 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    owner_line;
-    line_t    foreign_line;
-    initializeLine(&owner_line, 0);
-    initializeLine(&foreign_line, 1);
+    line_t   *owner_line        = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *foreign_line      = tunnelchainGetWorkerPacketLine(t->chain, 1);
 
     resetCounters();
     testWorkerBindWID(0);
-    startPausedFlow(t, &owner_line);
+    owner_line->routing_context.peer_source_port = 321;
+    startPausedFlow(t, owner_line);
+    owner_line->routing_context.peer_source_port = 322;
 
     testWorkerBindWID(1);
+    foreign_line->routing_context.peer_source_port = 323;
     sbuf_t *reverse = makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
     sbufSetRecalculateChecksum(reverse, true);
-    require(smugglefintrickDownStreamPayload(t, &foreign_line, reverse),
+    require(smugglefintrickDownStreamPayload(t, foreign_line, reverse),
             "cross-worker reverse packet was not consumed for handoff");
     require(immediate_message_count == 1, "cross-worker reverse packet did not schedule one handoff");
     require(immediate_messages[0].wid == 0, "cross-worker reverse handoff targeted the wrong worker");
@@ -775,6 +769,7 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
     require(findPausedFixtureFlow(state)->queued_packets_count == 1,
             "cross-worker reverse packet changed the owner queue before its callback");
 
+    foreign_line->routing_context.peer_source_port = 324;
     runImmediateMessage(0);
     require(findPausedFixtureFlow(state)->queued_packets_count == 2,
             "cross-worker reverse packet was not queued on the owner worker");
@@ -792,6 +787,8 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
             "cross-worker flow replayed packets out of queue order");
     require(replay_sequences[0] == 100 && replay_sequences[1] == 200, "cross-worker flow replayed the wrong packets");
     require(replayed_downstream_checksum_intents[0], "cross-worker downstream replay lost its saved checksum request");
+    require(replay_ports[0] == 321 && replay_ports[1] == 323 && owner_line->routing_context.peer_source_port == 322,
+            "cross-worker pause mixed the original routes or changed the owner's live endpoint");
 
     destroyTestTunnel(t);
 }
@@ -802,15 +799,12 @@ static void testCrossWorkerCompositionRestoresProtocolAndPortghostOnce(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    probe_line;
-    line_t    owner_line;
-    line_t    source_line;
     sbuf_t   *wire_packet = NULL;
     wid_t     owner_wid   = UINT8_MAX;
     wid_t     source_wid  = UINT8_MAX;
     uint16_t  client_port = 0;
 
-    initializeLine(&probe_line, 0);
+    line_t *probe_line = tunnelchainGetWorkerPacketLine(t->chain, 0);
     resetCounters();
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
@@ -828,19 +822,18 @@ static void testCrossWorkerCompositionRestoresProtocolAndPortghostOnce(void)
         wid_t forward_wid = UINT8_MAX;
         require(deviceFlowAffineWID(sbufGetRawPtr(forward), sbufGetLength(forward), &forward_wid),
                 "composition fixture could not hash the forward packet");
-        lineReuseBuffer(&probe_line, forward);
+        lineReuseBuffer(probe_line, forward);
 
         wid_t  candidate_source_wid = (wid_t) (1U - forward_wid);
-        line_t candidate_source_line;
-        initializeLine(&candidate_source_line, candidate_source_wid);
+        line_t *candidate_source_line = tunnelchainGetWorkerPacketLine(t->chain, candidate_source_wid);
         testWorkerBindWID(candidate_source_wid);
 
         sbuf_t *candidate_wire = makeTcpPacket(
             candidate_source_wid, 0xC0000201, 443, 0x0A000001, (uint16_t) port, 200, 110, TCP_ACK | TCP_PSH, 8);
-        require(portghosttrickApply(t, &candidate_source_line, &candidate_wire),
+        require(portghosttrickApply(t, candidate_source_line, &candidate_wire),
                 "composition fixture could not apply portghost");
         require(candidate_wire != NULL, "composition fixture lost its wire packet");
-        protoswaptrickUpStreamPayload(t, &candidate_source_line, candidate_wire);
+        protoswaptrickUpStreamPayload(t, candidate_source_line, candidate_wire);
 
         wid_t wire_wid = UINT8_MAX;
         require(deviceFlowAffineWID(sbufGetRawPtr(candidate_wire), sbufGetLength(candidate_wire), &wire_wid),
@@ -855,16 +848,16 @@ static void testCrossWorkerCompositionRestoresProtocolAndPortghostOnce(void)
             break;
         }
 
-        lineReuseBuffer(&candidate_source_line, candidate_wire);
+        lineReuseBuffer(candidate_source_line, candidate_wire);
     }
 
     require(wire_packet != NULL, "composition fixture could not find a cross-worker transformed tuple");
-    initializeLine(&owner_line, owner_wid);
-    initializeLine(&source_line, source_wid);
+    line_t *owner_line  = tunnelchainGetWorkerPacketLine(t->chain, owner_wid);
+    line_t *source_line = tunnelchainGetWorkerPacketLine(t->chain, source_wid);
     sbufSetRecalculateChecksum(wire_packet, true);
 
     testWorkerBindWID(owner_wid);
-    startPausedFlowForTuple(t, &owner_line, 0x0A000001, client_port, 0xC0000201, 443, false);
+    startPausedFlowForTuple(t, owner_line, 0x0A000001, client_port, 0xC0000201, 443, false);
 
     testWorkerBindWID(source_wid);
     require(IPH_PROTO((const struct ip_hdr *) sbufGetRawPtr(wire_packet)) != IPPROTO_TCP,
@@ -872,8 +865,8 @@ static void testCrossWorkerCompositionRestoresProtocolAndPortghostOnce(void)
     require(sbufGetLength(wire_packet) == sizeof(struct ip_hdr) + sizeof(struct tcp_hdr) + 8U + 4U,
             "composition fixture did not carry exactly one portghost trailer");
 
-    protoswaptrickDownStreamPayload(t, &source_line, wire_packet);
-    require(portghosttrickRestore(t, &source_line, &wire_packet),
+    protoswaptrickDownStreamPayload(t, source_line, wire_packet);
+    require(portghosttrickRestore(t, source_line, &wire_packet),
             "composition fixture could not restore the return packet");
     require(wire_packet != NULL, "composition fixture consumed a valid restored packet");
     require(IPH_PROTO((const struct ip_hdr *) sbufGetRawPtr(wire_packet)) == IPPROTO_TCP,
@@ -881,7 +874,7 @@ static void testCrossWorkerCompositionRestoresProtocolAndPortghostOnce(void)
     require(sbufGetLength(wire_packet) == sizeof(struct ip_hdr) + sizeof(struct tcp_hdr) + 8U,
             "composition fixture did not remove exactly one portghost trailer");
 
-    require(smugglefintrickDownStreamPayload(t, &source_line, wire_packet),
+    require(smugglefintrickDownStreamPayload(t, source_line, wire_packet),
             "composition return packet was not handed to its flow owner");
     runImmediateMessage(0);
     runTimedMessage(0);
@@ -906,18 +899,16 @@ static void testStaleCrossWorkerHandoffFailsOpenAfterSmuggleFin(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    owner_line;
-    line_t    foreign_line;
-    initializeLine(&owner_line, 0);
-    initializeLine(&foreign_line, 1);
+    line_t   *owner_line        = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *foreign_line      = tunnelchainGetWorkerPacketLine(t->chain, 1);
 
     resetCounters();
     testWorkerBindWID(0);
-    startPausedFlow(t, &owner_line);
+    startPausedFlow(t, owner_line);
 
     testWorkerBindWID(1);
     sbuf_t *reverse = makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
-    require(smugglefintrickDownStreamPayload(t, &foreign_line, reverse),
+    require(smugglefintrickDownStreamPayload(t, foreign_line, reverse),
             "stale-handoff fixture did not schedule a reverse packet");
 
     runTimedMessage(0);
@@ -926,11 +917,11 @@ static void testStaleCrossWorkerHandoffFailsOpenAfterSmuggleFin(void)
     findPausedFixtureFlow(state)->confirmed = false;
     expireFinFlowNow(state, 0x0A000001, 12345, 0xC0000201, 443);
     sbuf_t *ack = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 1, 1, TCP_ACK, 0);
-    require(! smugglefintrickUpStreamPayload(t, &owner_line, ack), "stale flow cleanup packet was consumed");
-    lineReuseBuffer(&owner_line, ack);
+    require(! smugglefintrickUpStreamPayload(t, owner_line, ack), "stale flow cleanup packet was consumed");
+    lineReuseBuffer(owner_line, ack);
     require(findPausedFixtureFlow(state) == NULL, "stale flow entry was not reclaimed");
 
-    startPausedFlow(t, &owner_line);
+    startPausedFlow(t, owner_line);
     uint32_t new_generation = findPausedFixtureFlow(state)->pause_generation;
 
     runImmediateMessage(0);
@@ -952,31 +943,29 @@ static void testRejectedCrossWorkerHandoffLeavesPacketWithCaller(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    owner_line;
-    line_t    foreign_line;
-    initializeLine(&owner_line, 0);
-    initializeLine(&foreign_line, 1);
+    line_t   *owner_line        = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *foreign_line      = tunnelchainGetWorkerPacketLine(t->chain, 1);
 
     resetCounters();
     testWorkerBindWID(0);
-    startPausedFlow(t, &owner_line);
+    startPausedFlow(t, owner_line);
 
     testWorkerBindWID(1);
     reject_immediate_messages = true;
     sbuf_t *reverse           = makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
     sbufSetRecalculateChecksum(reverse, true);
-    require(! smugglefintrickDownStreamPayload(t, &foreign_line, reverse),
+    require(! smugglefintrickDownStreamPayload(t, foreign_line, reverse),
             "rejected cross-worker handoff consumed the source packet");
     require(sbufGetRecalculateChecksum(reverse), "rejected cross-worker handoff cleared the source checksum intent");
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 2,
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 2,
             "rejected cross-worker handoff leaked the owner-line reference");
 
-    ipmanipulatorDownStreamPayloadAfterSmuggleFin(t, &foreign_line, reverse);
+    ipmanipulatorDownStreamPayloadAfterSmuggleFin(t, foreign_line, reverse);
     require(downstream_after_smuggle_fin_packets == 1 && replayed_downstream_checksum_intents[0],
             "rejected handoff did not fall through with its checksum intent");
 
     runTimedMessage(0);
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 1, "rejected-handoff timeout leaked the owner-line reference");
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 1, "rejected-handoff timeout leaked the owner-line reference");
     destroyTestTunnel(t);
 }
 
@@ -986,27 +975,25 @@ static void testCancelledCrossWorkerHandoffReleasesOwnerReference(void)
     tunnel_t  normal_downstream = {0};
     tunnel_t  fin_branch        = {0};
     tunnel_t *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t    owner_line;
-    line_t    foreign_line;
-    initializeLine(&owner_line, 0);
-    initializeLine(&foreign_line, 1);
+    line_t   *owner_line        = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *foreign_line      = tunnelchainGetWorkerPacketLine(t->chain, 1);
 
     resetCounters();
     testWorkerBindWID(0);
-    startPausedFlow(t, &owner_line);
+    startPausedFlow(t, owner_line);
 
     testWorkerBindWID(1);
     sbuf_t *reverse = makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
-    require(smugglefintrickDownStreamPayload(t, &foreign_line, reverse),
+    require(smugglefintrickDownStreamPayload(t, foreign_line, reverse),
             "cancellation fixture did not schedule a handoff");
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 3,
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 3,
             "handoff and timeout did not hold their expected owner-line references");
 
     cancelImmediateMessage(0);
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 2, "handoff cancellation leaked the owner-line reference");
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 2, "handoff cancellation leaked the owner-line reference");
 
     runTimedMessage(0);
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 1, "timeout completion leaked the owner-line reference");
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 1, "timeout completion leaked the owner-line reference");
     destroyTestTunnel(t);
 }
 
@@ -1016,9 +1003,8 @@ static void testUnconfirmedFlowIsReclaimed(void)
     tunnel_t                normal_downstream = {0};
     tunnel_t                fin_branch        = {0};
     tunnel_t               *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t                  line;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    initializeLine(&line, 0);
+    line_t                 *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     ipmanipulator_smuggle_fin_queued_packet_t *stale_queue = memoryAllocate(sizeof(*stale_queue));
     stale_queue[0]                                         = (ipmanipulator_smuggle_fin_queued_packet_t) {
@@ -1034,8 +1020,8 @@ static void testUnconfirmedFlowIsReclaimed(void)
     resetCounters();
     /* Expiry is per shard, so the cleanup trigger shares the stale flow tuple. */
     sbuf_t *ack = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 1, 1, TCP_ACK, 0);
-    require(! smugglefintrickUpStreamPayload(t, &line, ack), "empty ACK unexpectedly triggered smuggle-fin");
-    lineReuseBuffer(&line, ack);
+    require(! smugglefintrickUpStreamPayload(t, line, ack), "empty ACK unexpectedly triggered smuggle-fin");
+    lineReuseBuffer(line, ack);
     require(findPausedFixtureFlow(state) == NULL, "idle unconfirmed flow was not reclaimed");
 
     destroyTestTunnel(t);
@@ -1047,24 +1033,23 @@ static void testPauseGenerationSurvivesSlotReuse(void)
     tunnel_t                normal_downstream = {0};
     tunnel_t                fin_branch        = {0};
     tunnel_t               *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t                  line;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    initializeLine(&line, 0);
+    line_t                 *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
     uint32_t first_generation = findPausedFixtureFlow(state)->pause_generation;
     runTimedMessage(0);
 
     findPausedFixtureFlow(state)->confirmed = false;
     expireFinFlowNow(state, 0x0A000001, 12345, 0xC0000201, 443);
     sbuf_t *ack = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 1, 1, TCP_ACK, 0);
-    require(! smugglefintrickUpStreamPayload(t, &line, ack), "empty ACK unexpectedly triggered smuggle-fin");
-    lineReuseBuffer(&line, ack);
+    require(! smugglefintrickUpStreamPayload(t, line, ack), "empty ACK unexpectedly triggered smuggle-fin");
+    lineReuseBuffer(line, ack);
     require(findPausedFixtureFlow(state) == NULL, "old flow entry was not reclaimed");
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
     require(findPausedFixtureFlow(state)->pause_generation != first_generation,
             "reused flow slot repeated a live delayed-release generation");
     runTimedMessage(0);
@@ -1078,12 +1063,11 @@ static void testReverseOrientationReuseCancelsPausedFlow(void)
     tunnel_t                normal_downstream = {0};
     tunnel_t                fin_branch        = {0};
     tunnel_t               *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t                  line;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    initializeLine(&line, 0);
+    line_t                 *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
-    startPausedFlow(t, &line);
+    startPausedFlow(t, line);
 
     ipmanipulator_smuggle_fin_flow_t *old_flow = findPausedFixtureFlow(state);
     require(old_flow != NULL && old_flow->paused && old_flow->queued_packets_count == 1,
@@ -1091,7 +1075,7 @@ static void testReverseOrientationReuseCancelsPausedFlow(void)
     uint32_t old_generation = old_flow->pause_generation;
 
     sbuf_t *replacement = makeTcpPacket(0, 0xC0000201, 443, 0x0A000001, 12345, 300, 400, TCP_ACK | TCP_PSH, 8);
-    require(smugglefintrickUpStreamPayload(t, &line, replacement),
+    require(smugglefintrickUpStreamPayload(t, line, replacement),
             "the reverse-orientation replacement payload did not start a pause");
 
     ipmanipulator_smuggle_fin_flow_t *new_flow = findPausedFixtureFlow(state);
@@ -1123,22 +1107,21 @@ static void testDroppedScheduleReleasesPause(void)
     tunnel_t                normal_downstream = {0};
     tunnel_t                fin_branch        = {0};
     tunnel_t               *t                 = createTestTunnel(&normal_upstream, &normal_downstream, &fin_branch);
-    line_t                  line;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    initializeLine(&line, 0);
+    line_t                 *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
 
     resetCounters();
     g_schedule_should_fail = true;
 
     sbuf_t *packet = makeTcpPacket(0, 0x0A000001, 12345, 0xC0000201, 443, 100, 200, TCP_ACK | TCP_PSH, 10);
-    require(smugglefintrickUpStreamPayload(t, &line, packet), "schedule-failure packet did not enter smuggle-fin");
+    require(smugglefintrickUpStreamPayload(t, line, packet), "schedule-failure packet did not enter smuggle-fin");
 
     ipmanipulator_smuggle_fin_flow_t *flow = findPausedFixtureFlow(state);
     require(timed_message_count == 0, "a rejected smuggle-fin release schedule was recorded as accepted");
     require(flow != NULL && ! flow->paused && flow->queued_packets_count == 0,
             "a rejected smuggle-fin release schedule left the flow paused");
     require(normal_upstream_packets == 1, "a rejected smuggle-fin release schedule did not replay the queued packet");
-    require(atomicLoadU32Relaxed(&line.refc) == 1, "rejected smuggle-fin release scheduling leaked a line reference");
+    require(atomicLoadU32Relaxed(&line->refc) == 1, "rejected smuggle-fin release scheduling leaked a line reference");
 
     destroyTestTunnel(t);
 }

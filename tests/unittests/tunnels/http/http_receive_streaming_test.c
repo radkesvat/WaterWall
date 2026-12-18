@@ -8,12 +8,11 @@
  */
 #ifdef TEST_HTTP_CLIENT
 #include "HttpClient/structure.h"
+#include "wfrand.h"
 typedef httpclient_tstate_t http_tstate_t;
 typedef httpclient_lstate_t http_lstate_t;
 #define httpInitialize httpclientLinestateInitialize
-#define httpDestroy    httpclientLinestateDestroy
-#define httpReceive    httpclientTunnelDownStreamPayload
-#define httpFinish     httpclientTunnelDownStreamFinish
+#define httpReceive    tunnelDownStreamPayload
 #define kRuntimeHttp1  kHttpClientRuntimeHttp1
 #define kBodyChunked   kHttpClientH1BodyChunked
 #else
@@ -21,15 +20,14 @@ typedef httpclient_lstate_t http_lstate_t;
 typedef httpserver_tstate_t http_tstate_t;
 typedef httpserver_lstate_t http_lstate_t;
 #define httpInitialize httpserverLinestateInitialize
-#define httpDestroy    httpserverLinestateDestroy
-#define httpReceive    httpserverTunnelUpStreamPayload
-#define httpFinish     httpserverTunnelUpStreamFinish
+#define httpReceive    tunnelUpStreamPayload
 #define kRuntimeHttp1  kHttpServerRuntimeHttp1
 #define kBodyChunked   kHttpServerH1BodyChunked
 #endif
 
 #include "HttpCommon/receive.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "http_managed_fixture.h"
 #ifndef TEST_HTTP_CLIENT
 #include "httpserver_request_framing_cases.h"
 #endif
@@ -38,7 +36,7 @@ enum
 {
     kBodyBytes     = 4U * 1024U * 1024U,
     kDeclaredBytes = 1024U * 1024U * 1024U,
-    kNestedBytes   = 131,
+    kNestedBytes   = kHttpReceiveNestedCharge + 1,
     kOuterBytes    = 32771
 };
 
@@ -50,11 +48,13 @@ typedef struct receive_fixture_s
     tunnel_t        *http;
     tunnel_t        *next;
     line_t          *line;
+    line_t          *owner_line;
+    master_pool_t   *context_master;
+    generic_pool_t  *contexts;
     uint32_t         delivered;
     uint32_t         calls;
     uint32_t         depth;
     uint32_t         max_depth;
-    unsigned         overflow;
     bool             websocket;
     bool             inject;
     bool             close;
@@ -64,6 +64,20 @@ static receive_fixture_t f;
 #ifndef TEST_HTTP_CLIENT
 static const uint8_t mask[4] = {0xa7, 0x31, 0xd2, 0x5c};
 #endif
+
+sbuf_t *__real_sbufCreateWithPadding(size_t length, uint16_t padding);
+sbuf_t *__wrap_sbufCreateWithPadding(size_t length, uint16_t padding);
+sbuf_t *__wrap_sbufCreateWithPadding(size_t length, uint16_t padding)
+{
+    /* A dedicated DATA or receive slice can reuse an allocation retired
+     * by sbufAppendMerge. Clear the old address only on actual allocation.
+     * Pooled checkouts enter the ownership ledger separately. */
+    sbuf_t *buf = __real_sbufCreateWithPadding(length, padding);
+    twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, buf),
+               "allocated an already-live buffer");
+    twfLedgerForget(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, buf);
+    return buf;
+}
 
 sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
 sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
@@ -144,65 +158,60 @@ static void receiveBody(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (f.inject)
     {
         f.inject = false;
+        /* A later delivery waits in the worker FIFO, outside the receive
+         * queue budget. The original handler keeps its entire suffix. */
         receivePattern(kOuterBytes, kNestedBytes);
-    }
-    if (f.overflow != 0)
-    {
-        unsigned mode = f.overflow;
-        f.overflow    = 0;
-        if (mode == 1)
-        {
-            httpReceive(f.http, f.line, allocateInput(kHttpReceiveNestedBytes + 1));
-        }
-        else if (mode == 2)
-        {
-            sbuf_t *nested = allocateInput(kHttpReceiveNestedCharge + 1);
-            sbufSetLength(nested, 1);
-            httpReceive(f.http, f.line, nested);
-        }
-        else
-        {
-            size_t charge = 0;
-            do
-            {
-                twfRequire(state()->tunnel == f.http, "nested input charge limit rejected a fitting prefix");
-                sbuf_t *nested = allocateInput(1);
-                charge += sbufGetQueueCharge(nested);
-                httpReceive(f.http, f.line, nested);
-            } while (charge <= kHttpReceiveNestedCharge);
-        }
+        twfRequire(f.calls == 1 && lineCanStartWork(f.line, f.http), "busy reader ran or refused new input");
     }
     if (f.close)
     {
         f.close = false;
-        httpFinish(f.http, f.line);
+        tunnelCloseFrom(t, line, NULL);
     }
     --f.depth;
 }
 
-static void setup(bool websocket)
+static void parserInit(tunnel_t *http, line_t *line)
+{
+    httpInitialize(lineGetState(line, http), http, line);
+    tunnelNextUpStreamInit(http, line);
+}
+
+static void setupBase(uint32_t large)
 {
     memoryZero(&f, sizeof(f));
-    twfWorkerEnvSetup(&f.env, 4096, 0);
+    twfWorkerEnvSetup(&f.env, large, 0);
     f.prev = twfCreatePrevTunnel(&f.trace);
     f.http = tunnelCreate(NULL, sizeof(http_tstate_t), sizeof(http_lstate_t));
     f.next = twfCreateNextTunnel(&f.trace);
     twfRequire(f.http != NULL, "HTTP fixture tunnel allocation failed");
     tunnelBind(f.prev, f.http);
     tunnelBind(f.http, f.next);
-    f.prev->chain_index = 0;
-    f.http->chain_index = 1;
-    f.next->chain_index = 2;
+    discard httpTestChain(f.http);
+    f.owner_line = httpTestLine(f.prev);
+    f.line       = f.owner_line;
 #ifdef TEST_HTTP_CLIENT
     f.prev->fnPayloadD = receiveBody;
     f.next->fnPayloadU = discardWire;
+    f.http->fnPayloadD = httpclientTunnelDownStreamPayload;
+    f.http->fnFinD     = httpclientTunnelDownStreamFinish;
+    f.http->fnFinU     = httpclientTunnelUpStreamFinish;
 #else
     f.next->fnPayloadU = receiveBody;
     f.prev->fnPayloadD = discardWire;
+    f.http->fnPayloadU = httpserverTunnelUpStreamPayload;
+    f.http->fnFinU     = httpserverTunnelUpStreamFinish;
+    f.http->fnFinD     = httpserverTunnelDownStreamFinish;
 #endif
-    f.line                                                = twfLineCreate(f.http->lstate_size);
     ((http_tstate_t *) tunnelGetState(f.http))->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
-    httpInitialize(state(), f.http, f.line);
+}
+
+static void setup(bool websocket)
+{
+    setupBase(4096);
+    f.http->fnInitU = parserInit;
+    tunnelNextUpStreamInit(f.prev, f.line);
+    memoryZero(&f.trace, sizeof(f.trace));
     state()->runtime_proto                                        = kRuntimeHttp1;
     state()->h1_headers_parsed                                    = true;
     state()->h1_body_mode                                         = kBodyChunked;
@@ -213,19 +222,41 @@ static void setup(bool websocket)
 
 static void teardown(void)
 {
-    if (state()->tunnel != NULL)
-        httpDestroy(state());
-    twfRequireLineStateZeroed(f.line, f.http, "HTTP receive teardown retained state");
-    twfRequireEqualU32(twfLineRefCount(f.line), 1, "HTTP receive leaked a line reference");
-    twfRequireNoLeakedBuffers();
     http_tstate_t *ts = tunnelGetState(f.http);
+    if (lineCanStartWork(f.owner_line, f.prev))
+        tunnelCloseFrom(f.prev, f.owner_line, NULL);
+#ifdef TEST_HTTP_CLIENT
+    if (ts->workers)
+    {
+        httpclientTunnelOnWorkerStop(f.http, 0, wwLifecycleStartupRollback());
+        memoryFree(ts->workers);
+    }
+#else
+    if (ts->split_workers)
+    {
+        httpserverSplitWorkerStop(f.http, 0, wwLifecycleStartupRollback());
+        httpserverSplitDestroyWorkers(ts);
+    }
+#endif
+    httpTestSettle(f.env.loop);
+    if (f.line != f.owner_line)
+        twfReleaseObservedLine(f.line);
+    twfReleaseObservedLine(f.owner_line);
+    twfRequireNoLeakedBuffers();
     if (ts->cbs != NULL)
         nghttp2_session_callbacks_del(ts->cbs);
     memoryFree(ts->h2_headers.fields);
-    twfLineDestroy(f.line);
+    twfChainDestroy(f.http->chain);
     tunnelDestroy(f.prev);
     tunnelDestroy(f.http);
     tunnelDestroy(f.next);
+    if (f.contexts)
+    {
+        GSTATE.shortcut_context_pools = NULL;
+        genericpoolDestroy(f.contexts);
+        masterpoolMakeEmpty(f.context_master);
+        masterpoolDestroy(f.context_master);
+    }
     twfWorkerEnvTeardown(&f.env);
 }
 
@@ -490,23 +521,14 @@ static void caseSmallRetainedTail(bool websocket)
     teardown();
 }
 
-static void caseNestedOverflow(bool websocket, unsigned mode)
+static void prepareHttp2(bool coalesced, bool websocket)
 {
-    twfSetCase("HTTP nested input rejects byte or allocation-charge overflow and closes one line");
-    setup(websocket);
-    startBody();
-    f.overflow = mode;
-    receivePattern(0, kOuterBytes);
-    twfRequireEqualU32(f.calls, 1, "HTTP continued output after nested admission overflow");
-    twfRequireEqualU32(f.max_depth, 1, "nested admission overflow recursively delivered output");
-    twfRequireLineStateZeroed(f.line, f.http, "HTTP nested overflow retained its line state");
-    teardown();
-}
-
-static void prepareHttp2(void)
-{
-    setup(false);
+    setupBase(coalesced ? LARGE_BUFFER_SIZE_RAM_HIGH : 4096);
     http_tstate_t *ts = tunnelGetState(f.http);
+    ts->close_drain_timeout_ms = 30000;
+    f.context_master           = masterpoolCreateWithCapacity(8);
+    f.contexts = genericpoolCreateWithDefaultAllocatorAndCapacity(f.context_master, sizeof(context_t), 8);
+    GSTATE.shortcut_context_pools = &f.contexts;
     twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "HTTP/2 callbacks allocation failed");
 #ifdef TEST_HTTP_CLIENT
     httpclientTransportInitializeHttp2Callbacks(ts->cbs);
@@ -515,7 +537,15 @@ static void prepareHttp2(void)
     ts->scheme = (char *) "http";
     stringCopy(ts->authority, "unit.test");
     twfRequire(httpclientBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
-    twfRequire(httpclientTransportEnsureHttp2Session(f.http, f.line, state()), "HTTP/2 client preparation failed");
+    ts->start_mode   = kHttpClientStartHttp2;
+    ts->worker_count = 1;
+    ts->workers      = memoryAllocateZero(sizeof(*ts->workers));
+    list_init(&ts->workers[0].split_closes);
+    f.http->fnInitU = httpclientTunnelUpStreamInit;
+    tunnelNextUpStreamInit(f.prev, f.owner_line);
+    f.line = state()->carrier_line;
+    twfRequire(f.line && f.line != f.owner_line, "client failed to publish independent carrier");
+    lineRef(f.line);
     /* Empty SETTINGS, then HPACK's indexed :status 200 on the open stream. */
     const uint8_t response[] = {0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88};
     receiveBytes(response, sizeof(response));
@@ -524,8 +554,12 @@ static void prepareHttp2(void)
     httpserverTransportInitializeHttp2Callbacks(ts->cbs);
     ts->status_code = 200;
     twfRequire(httpserverBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
-    twfRequire(httpserverTransportPrepareHttp2Session(f.http, f.line, state()), "HTTP/2 server preparation failed");
-    state()->runtime_proto               = kHttpServerRuntimeHttp2;
+    ts->version_mode = kHttpVersionModeHttp2;
+    httpserverSplitInitWorkers(ts);
+    f.http->fnInitU = httpserverTunnelUpStreamInit;
+    tunnelNextUpStreamInit(f.prev, f.owner_line);
+    twfRequire(state()->service_line && state()->service_line != f.line,
+               "server failed to publish independent service");
     nghttp2_session_callbacks *callbacks = NULL;
     nghttp2_session           *peer      = NULL;
     twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "HTTP/2 peer callbacks allocation failed");
@@ -555,22 +589,22 @@ static void prepareHttp2(void)
 #endif
     /* The handshake itself has independent integration coverage. Establish its
      * accepted state here to exercise the actual nghttp2 DATA receive callback. */
-    ts->websocket_enabled     = true;
-    state()->websocket_active = true;
-    f.websocket               = true;
+    ts->websocket_enabled     = websocket;
+    state()->websocket_active = websocket;
+    f.websocket               = websocket;
     twfRequire(nghttp2_session_set_local_window_size(state()->session, 0, 0, 8 * 1024 * 1024) == 0,
                "HTTP/2 connection receive window setup failed");
     twfRequire(nghttp2_session_set_local_window_size(state()->session, 0, 1, 8 * 1024 * 1024) == 0,
                "HTTP/2 stream receive window setup failed");
 }
 
-static void caseHttp2WebSocket(bool coalesced, bool close)
+static void caseHttp2Data(bool websocket, bool coalesced, bool close)
 {
-    twfSetCase("HTTP/2 WebSocket DATA streams a 1 GiB frame with bounded retained storage");
-    prepareHttp2();
+    twfSetCase(websocket ? "HTTP/2 WebSocket streams a 1 GiB frame" : "HTTP/2 DATA spans multiple dispatch turns");
+    prepareHttp2(coalesced, websocket);
     f.close = close;
     uint8_t        ws_header[14];
-    uint32_t       ws_length      = frameHeader(ws_header, kDeclaredBytes, 2);
+    uint32_t       ws_length      = websocket ? frameHeader(ws_header, kDeclaredBytes, 2) : 0;
     const uint32_t payload_length = ws_length + kBodyBytes;
     const uint32_t frames         = (payload_length + 16383U) / 16384U;
     sbuf_t        *input          = allocateInput(payload_length + 9U * frames);
@@ -598,7 +632,8 @@ static void caseHttp2WebSocket(bool coalesced, bool close)
                 uint32_t body_position = position - ws_length;
                 uint8_t  byte          = pattern(body_position);
 #ifndef TEST_HTTP_CLIENT
-                byte ^= mask[body_position & 3U];
+                if (websocket)
+                    byte ^= mask[body_position & 3U];
 #endif
                 wire[written++] = byte;
             }
@@ -621,14 +656,17 @@ static void caseHttp2WebSocket(bool coalesced, bool close)
         }
         lineReuseBuffer(f.line, input);
     }
+    httpTestSettle(f.env.loop);
     if (close)
     {
-        twfRequireEqualU32(f.calls, 1, "HTTP/2 WebSocket continued output after reentrant Finish");
-        twfRequireLineStateZeroed(f.line, f.http, "HTTP/2 WebSocket retained state after reentrant Finish");
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "HTTP/2 close turn failed");
+        httpTestSettle(f.env.loop);
+        twfRequireEqualU32(f.calls, 1, "HTTP/2 continued output after reentrant Finish");
+        twfRequireLineStateZeroed(f.line, f.http, "HTTP/2 retained state after reentrant Finish");
     }
     else
     {
-        twfRequireEqualU32(f.delivered, kBodyBytes, "HTTP/2 WebSocket body was truncated or retained");
+        twfRequireEqualU32(f.delivered, kBodyBytes, "HTTP/2 body was truncated or retained");
         requireBounded();
     }
     teardown();
@@ -636,6 +674,10 @@ static void caseHttp2WebSocket(bool coalesced, bool close)
 
 int main(void)
 {
+#ifdef TEST_HTTP_CLIENT
+    twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "WebSocket masking source setup failed");
+    frandInit();
+#endif
 #ifndef TEST_HTTP_CLIENT
     caseHeaderBytes();
     checkRequestFraming(caseRequestFraming);
@@ -647,16 +689,22 @@ int main(void)
         caseNestedBody(websocket, false);
         caseNestedBody(websocket, true);
         caseSmallRetainedTail(websocket);
-        for (unsigned mode = 1; mode <= 3; ++mode)
-            caseNestedOverflow(websocket, mode);
     }
     for (unsigned trailer = 0; trailer < 2; ++trailer)
         for (unsigned overflow = 0; overflow < 2; ++overflow)
             for (unsigned terminated = 0; terminated < 2; ++terminated)
                 caseMetadataLimit(trailer, overflow, terminated);
     caseInvalidWebSocketHeader();
-    caseHttp2WebSocket(false, false);
-    caseHttp2WebSocket(true, false);
-    caseHttp2WebSocket(true, true);
+    for (unsigned websocket = 0; websocket < 2; ++websocket)
+    {
+        caseHttp2Data(websocket, false, false);
+        caseHttp2Data(websocket, true, false);
+        caseHttp2Data(websocket, true, true);
+    }
+#ifdef TEST_HTTP_CLIENT
+    frandThreadCleanup();
+    frandGlobalCleanup();
+    globalstateDestroySecureRandom();
+#endif
     return 0;
 }

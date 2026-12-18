@@ -34,6 +34,7 @@ void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
     }
 
     child_ls->paused              = false;
+    child_ls->opening_pause_pending = false;
     muxclient_lstate_t *parent_ls = child_ls->parent;
     if (parent_ls == NULL)
         return;

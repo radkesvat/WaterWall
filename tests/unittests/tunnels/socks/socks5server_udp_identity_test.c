@@ -11,6 +11,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/protocols/splice_source.h"
 #include "net/datagram_peer.h"
+#include "socks5server_lines.h"
 
 static tunnel_t        *server, *prev, *next;
 static tunnel_chain_t  *chain;
@@ -42,10 +43,14 @@ static sbuf_t *spliceBytes(const void *data, size_t len, size_t prefix, bool hea
     return b;
 }
 
+static void retireOwner(tunnel_t *t, line_t *l)
+{
+    tunnelCloseFrom(t, l, NULL);
+}
+
 static void closeClient(void)
 {
-    socks5serverTunnelUpStreamFinish(server, client);
-    lineDestroy(client);
+    tunnelUpStreamPause(prev, client);
 }
 static void initNext(tunnel_t *t, line_t *l)
 {
@@ -96,7 +101,7 @@ static void initNext(tunnel_t *t, line_t *l)
     if (rewrite_destination)
         addresscontextSetIpAddressPort(lineGetDestinationAddressContext(l), "203.0.113.9", 444);
     if (fail_init)
-        socks5serverTunnelDownStreamFinish(server, l);
+        tunnelCloseFrom(t, l, NULL);
     else if (close_client_in_init)
         closeClient();
 }
@@ -123,7 +128,6 @@ static void ownerFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     twfRequire(l == client, "UDP provider finished the wrong line");
-    lineDestroy(l);
 }
 static void finishNext(tunnel_t *t, line_t *l)
 {
@@ -151,22 +155,20 @@ static bool lineInfo(tunnel_t *t, const line_t *l, udplistener_dynamic_line_info
 static void setup(void)
 {
     twfWorkerEnvSetup(&env, 8192, 300);
-    server = tunnelCreate(NULL, sizeof(socks5server_tstate_t), sizeof(socks5server_lstate_t));
+    server = twfSocks5Server();
     prev   = tunnelCreate(NULL, 0, 0);
     next   = tunnelCreate(NULL, 0, 0);
     tunnelBind(prev, server);
     tunnelBind(server, next);
+    prev->fnPauseU             = retireOwner;
     prev->fnPayloadD           = reply;
     prev->fnFinD               = ownerFinish;
     next->fnInitU              = initNext;
     next->fnPayloadU           = payload;
     next->fnFinU               = finishNext;
-    chain                      = tunnelchainCreate(1);
-    chain->sum_line_state_size = server->lstate_size;
-    tunnelchainFinalize(chain);
-    server->chain = chain;
-    client        = lineCreate(tunnelchainGetLinePools(chain), 0);
-    lineRef(client);
+    tunnel_t *path[]           = {prev, server, next};
+    chain                      = twfChainCreate(path, ARRAY_SIZE(path), false);
+    client                     = twfObservedLine(prev);
     addresscontextSetIpAddressPort(lineGetSourceAddressContext(client), "127.0.0.1", 1234);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_UDP);
@@ -186,7 +188,7 @@ static void setup(void)
                                         .auth_password  = stringDuplicate("test"),
                                         .active         = true};
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted, "fixture association");
-    socks5serverTunnelUpStreamInit(server, client);
+    tunnelNextUpStreamInit(prev, client);
     twfRequire(linePrefersOrdinaryReadUpstream(client) && linePrefersOrdinaryReadDownstream(client),
                "UDP provider-client read preferences were not published during Init");
     created = delivered = finished = 0;
@@ -214,7 +216,7 @@ static void sendDatagram(const uint8_t *address, size_t length, line_t *remote)
         sbufSetLength(b, (uint32_t) (length + 4));
         memoryCopy(sbufGetMutablePtr(b), wire, length + 4);
     }
-    socks5serverTunnelUpStreamPayload(server, client, b);
+    tunnelNextUpStreamPayload(prev, client, b);
 }
 static void teardown(void)
 {
@@ -224,15 +226,15 @@ static void teardown(void)
     {
         twfRequire(! lineIsAlive(remotes[i]) && twfLineRefCount(remotes[i]) == 1,
                    "remote death/reference settlement failed");
-        lineUnref(remotes[i]);
+        twfReleaseObservedLine(remotes[i]);
     }
     twfRequire(twfLineRefCount(client) == 1, "parent reference leak");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     socks5server_tstate_t *ts = tunnelGetState(server);
     socks5serverAssocEntryFreeCreds(socks5serverFindWorkerAssociation(server, 0, 1));
     socks5server_assoc_map_t_drop(ts->worker_associations);
     memoryFree(ts->worker_associations);
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(server);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -292,14 +294,14 @@ static void spliceDatagrams(void)
             sbufWrite(b, body, sizeof(body));
             sbufSetLength(b, sizeof(body));
         }
-        socks5serverTunnelDownStreamPayload(server, remotes[0], b);
+        tunnelPrevDownStreamPayload(next, remotes[0], b);
         twfRequire(replies == mode + 1, "UDP framed response was not delivered once");
     }
     teardown();
     twfSetCase("splice malformed UDP header closes and settles its private pipe");
     setup();
     const uint8_t invalid[] = {1, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'X'};
-    socks5serverTunnelUpStreamPayload(server, client, spliceBytes(invalid, sizeof(invalid), 0, true));
+    tunnelNextUpStreamPayload(prev, client, spliceBytes(invalid, sizeof(invalid), 0, true));
     twfRequire(created == 0 && delivered == 0, "malformed pipe backed datagram reached a backend");
     teardown();
     twfSetCase("splice UDP Init failure releases converted input");
@@ -326,15 +328,14 @@ static void sourceIdentity(void)
                    "invalid client destination fixture");
         sendDatagram(destination, sizeof(destination), NULL);
         twfRequire(created == 1 && delivered == 1, "first UDP backend was not created");
-        socks5serverTunnelDownStreamFinish(server, remotes[0]);
+        tunnelCloseFrom(next, remotes[0], NULL);
         twfRequire(! lineIsAlive(remotes[0]) && lineIsAlive(client),
                    "backend Finish leaked its line or destroyed the borrowed client");
         sendDatagram(destination, sizeof(destination), NULL);
         twfRequire(created == 2 && delivered == 2, "UDP backend was not recreated");
-        socks5serverTunnelUpStreamFinish(server, client);
-        twfRequire(lineIsAlive(client) && ! lineIsAlive(remotes[1]),
-                   "client Finish did not preserve borrowed ownership and close the backend");
-        lineDestroy(client);
+        closeClient();
+        twfRequire(! lineIsAlive(client) && ! lineIsAlive(remotes[1]),
+                   "client Finish did not release its owner and close the backend");
         teardown();
     }
 }
@@ -345,23 +346,61 @@ static void queuedReplySources(void)
     const uint8_t target[] = {1, 127, 0, 0, 1, 0, 80};
     sendDatagram(target, sizeof(target), NULL);
 
-    sbuf_t *packets[2];
+    /* A delayed reply goes through BufferQueue. Debug insertion replaces
+     * the allocation, including the reserved sender storage. */
+    buffer_queue_t packets;
+    bufferqueueInitEmpty(&packets);
     for (unsigned i = 0; i < 2; ++i)
     {
         sockaddr_u peer = {0};
         sockaddrSetIpAddressPort(&peer, "127.0.0.2", 81 + i);
-        packets[i] = bufferpoolGetSmallBuffer(env.pool);
-        datagramPeerStore(packets[i], &peer);
+        sbuf_t *packet = bufferpoolGetSmallBuffer(env.pool);
+        datagramPeerStore(packet, &peer);
+        twfRequire(bufferqueueTryPushFront(&packets, &packet), "UDP reply queue refused an empty reply");
     }
 
     uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 2, 0, 82};
     reply_bytes        = response;
     reply_length       = sizeof(response);
-    socks5serverTunnelDownStreamPayload(server, remotes[0], packets[1]);
+    tunnelPrevDownStreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
     response[9] = 81;
-    socks5serverTunnelDownStreamPayload(server, remotes[0], packets[0]);
+    tunnelPrevDownStreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
+    bufferqueueDestroy(&packets);
     twfRequire(replies == 2 && lineGetDestinationAddressContext(remotes[0])->port == 80,
                "reply metadata changed the outbound route");
+    teardown();
+}
+
+static void fixedReply(tunnel_t *owner, line_t *l)
+{
+    discard owner;
+    twfRequire(l == client, "wrong trigger for fixed reply");
+    /* A fixed connector replied after the routing snapshot was restored.
+     * The downstream handoff crosses lines and must keep that sender. */
+    sockaddr_u peer = {0};
+    sockaddrSetIpAddressPort(&peer, "203.0.113.9", 444);
+    sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
+    datagramPeerStore(buf, &peer);
+    tunnelPrevDownStreamPayload(next, remotes[0], buf);
+    twfRequire(replies == 0, "fixed reply interrupted the client line");
+}
+
+static void fixedReplySource(void)
+{
+    twfSetCase("a fixed reply keeps its actual peer after the requested route is restored");
+    setup();
+    rewrite_destination    = true;
+    const uint8_t target[] = {1, 127, 0, 0, 1, 0, 80};
+    sendDatagram(target, sizeof(target), NULL);
+    address_context_t *dest = lineGetDestinationAddressContext(remotes[0]);
+    twfRequire(dest->port == 444 && addresscontextSetIpAddressPortProtocol(dest, "127.0.0.1", 80, IP_PROTO_UDP),
+               "could not restore the requested route");
+    const uint8_t response[] = {0, 0, 0, 1, 203, 0, 113, 9, 1, 188};
+    reply_bytes              = response;
+    reply_length             = sizeof(response);
+    prev->fnResumeU          = fixedReply;
+    tunnelUpStreamResume(prev, client);
+    twfRequire(replies == 1 && dest->port == 80, "fixed reply failed to preserve the requested route");
     teardown();
 }
 
@@ -369,6 +408,7 @@ int main(void)
 {
     invalidDomain();
     queuedReplySources();
+    fixedReplySource();
     sourceIdentity();
     spliceDatagrams();
     const uint8_t ipv4[]      = {1, 127, 0, 0, 1, 0, 80};
@@ -428,7 +468,7 @@ int main(void)
     sendDatagram(ipv4, sizeof(ipv4), NULL);
     close_client_in_init = true;
     sendDatagram(domain_a, sizeof(domain_a), NULL);
-    twfRequire(! lineIsAlive(client) && delivered == 1, "Init endpoint close forwarded after death");
+    twfRequire(! lineIsAlive(client) && delivered == 2, "Init endpoint close lost the earlier accepted datagram");
     teardown();
     twfSetCase("constant-hash endpoint close reenters owner drain");
     setup();

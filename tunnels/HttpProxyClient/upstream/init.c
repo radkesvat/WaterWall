@@ -3,14 +3,11 @@ void httpproxyclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
     hpc_tstate_t *ts = tunnelGetState(t);
     hpc_lstate_t *ls = lineGetState(l, t);
-    *ls              = (hpc_lstate_t) {
-                     .t = t, .line = l, .init_busy = true, .upload_remaining = ts->content_length, .progress_at = hpcNow(l)};
+    *ls = (hpc_lstate_t) {.t = t, .line = l, .upload_remaining = ts->content_length, .progress_at = hpcNow(l)};
     for (unsigned d = 0; d < 2; ++d)
-    {
-        bufferqueueInitEmpty(&ls->pending[d]);
         bufferbudgetInit(&ls->budgets[d], (buffer_budget_cost_t) {kHpcDeliveryLimit, kHpcDeliveryLimit});
-        bufferqueueAttachBudget(&ls->pending[d], &ls->budgets[d]);
-    }
+    bufferqueueInitEmpty(&ls->uploads);
+    bufferqueueAttachBudget(&ls->uploads, &ls->budgets[0]);
     if (! hpcAllowed(t, l) || ! hpcBuildRequest(t, l))
     {
         hpcClose(t, l);
@@ -22,11 +19,13 @@ void httpproxyclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         hpcClose(t, l);
         return;
     }
-    ls->next_init = true;
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
+    tunnelNextUpStreamInit(t, l);
+    if (! hpcAllowed(t, l))
         return;
-    ls->init_busy = false;
-    if (! hpcSendHeader(t, l) || ! hpcDrainUpload(t, l))
-        return;
+
+    sbuf_t *request = ls->request;
+    ls->request     = NULL;
+    ls->connect_at = ls->progress_at = hpcNow(l);
+    tunnelNextUpStreamPayload(t, l, request);
     hpcPressure(t, l);
 }

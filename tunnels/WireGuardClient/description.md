@@ -120,7 +120,8 @@ the client defers initiation without starting the five-second retry timer.
 The client queues matching inner packets while it waits for a key or a
 writable carrier. It retains up to 128 packets and 1 MiB of allocated storage.
 It drops new packets that exceed either limit. Once ready, it sends the packets
-in order. If the carrier pauses during delivery, the remaining packets stay
+in order. The client waits for queued startup and pressure notifications before
+taking the next packet. If the carrier pauses, the remaining packets stay
 queued until it resumes or the queue expires.
 
 The entire queue expires 90 seconds after the last new packet admitted to

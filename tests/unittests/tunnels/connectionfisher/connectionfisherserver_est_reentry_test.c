@@ -6,17 +6,18 @@
  */
 #include "ConnectionFisherServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 typedef struct fixture_s
 {
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
+    tunnel_chain_t  *chain;
     twf_trace_t      trace;
     tunnel_t        *server, *prev, *next;
     line_t          *line;
     unsigned         inits, ests, replies, bodies, finishes, pauses[2], resumes[2];
     bool             close_on_est, nested_reply, nested_est, close_on_init;
-    bool             overflow_at_est, resume_on_init, nested_pause, finish_on_pause;
+    bool             submit_at_init, resume_on_init, nested_pause, finish_on_pause;
     char             body[32];
     size_t           body_len;
 } fixture_t;
@@ -32,28 +33,18 @@ static sbuf_t *payload(const char *text)
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
     discard t;
+    twfRequire(lineIsAlive(l), "retired owner received Finish");
     ++f.finishes;
-    lineDestroy(l);
 }
 static void onEst(tunnel_t *t, line_t *l)
 {
     discard t;
     ++f.ests;
-    if (f.overflow_at_est)
-    {
-        sbuf_t *buf = bufferpoolGetBestFit(f.env.pool, kConnectionFisherServerMaxPendingBytes - 1, 0);
-        sbufSetLength(buf, kConnectionFisherServerMaxPendingBytes - 1);
-        memoryZero(sbufGetMutablePtr(buf), kConnectionFisherServerMaxPendingBytes - 1);
-        tunnelUpStreamPayload(f.server, l, buf);
-        twfRequire(lineIsAlive(l), "exact temporary input bound rejected");
-        tunnelUpStreamPayload(f.server, l, payload("X"));
-        twfRequire(! lineIsAlive(l), "active Init body was omitted from the pending bound");
-        return;
-    }
+    twfRequire(tunnelIsTransparentForLine(f.server, l) && (f.finish_on_pause || f.body_len != 0),
+               "Est overtook accepted replay");
     if (f.close_on_est)
     {
-        tunnelUpStreamFin(f.server, l);
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     if (f.nested_est)
@@ -72,17 +63,24 @@ static void onInit(tunnel_t *t, line_t *l)
 {
     discard t;
     ++f.inits;
-    twfRequire(tunnelIsActiveForLine(f.server, l), "server bypassed before Init completed");
+    twfRequire(tunnelIsActiveForLine(f.server, l), "server retired before Init completed");
+    if (f.submit_at_init)
+    {
+        tunnelUpStreamPayload(f.server, l, payload("B"));
+        tunnelUpStreamPayload(f.server, l, payload("X"));
+        twfRequire(lineCanStartWork(l, f.server) && ! f.bodies, "input interrupted the original Init");
+        return;
+    }
     if (f.resume_on_init)
         tunnelUpStreamResume(f.server, l);
     if (f.close_on_init)
     {
-        tunnelDownStreamFin(f.server, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
-    tunnelDownStreamEst(f.server, l);
-    if (lineIsAlive(l))
-        tunnelDownStreamEst(f.server, l);
+    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownStreamEst(t, l);
+    twfRequire(f.ests == 0, "Est interrupted Init");
 }
 static void onBody(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -102,7 +100,7 @@ static void onPause(tunnel_t *t, line_t *l)
     twfRequire(f.inits == 1, "Pause reached an uninitialized next side");
     if (f.finish_on_pause)
     {
-        tunnelUpStreamFin(f.server, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     if (f.nested_pause)
@@ -116,7 +114,7 @@ static void onResume(tunnel_t *t, line_t *l)
     discard l;
     ++f.resumes[t == f.prev];
     if (t == f.next)
-        twfRequire(f.inits == 1, "Resume reached an uninitialized next side");
+        twfRequire(f.inits == 1 && f.body_len != 0, "Resume overtook Init or first body");
 }
 static void setup(void)
 {
@@ -127,9 +125,6 @@ static void setup(void)
     f.next   = twfCreateNextTunnel(&f.trace);
     tunnelBind(f.prev, f.server);
     tunnelBind(f.server, f.next);
-    f.prev->chain_index   = 0;
-    f.server->chain_index = 1;
-    f.next->chain_index   = 2;
     f.prev->fnEstD        = onEst;
     f.prev->fnPayloadD    = onReply;
     f.prev->fnFinD        = ownerFinish;
@@ -137,23 +132,22 @@ static void setup(void)
     f.next->fnPayloadU    = onBody;
     f.prev->fnPauseD = f.next->fnPauseU = onPause;
     f.prev->fnResumeD = f.next->fnResumeU = onResume;
-    twfLinePoolSetup(&f.lines, f.server->lstate_size, 8);
-    f.line = twfLinePoolCreateLine(&f.lines);
-    lineRef(f.line);
+    tunnel_t *path[]                      = {f.prev, f.server, f.next};
+    f.chain                               = twfChainCreate(path, ARRAY_SIZE(path), false);
+    f.line                                = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
-    tunnelUpStreamInit(f.server, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
 }
 static void teardown(void)
 {
     if (lineIsAlive(f.line))
     {
-        tunnelUpStreamFin(f.server, f.line);
-        lineDestroy(f.line);
+        tunnelCloseFrom(f.prev, f.line, NULL);
     }
     twfRequireLineStateZeroed(f.line, f.server, "server state survived close");
     twfRequire(twfLineRefCount(f.line) == 1, "server line reference leaked");
-    lineUnref(f.line);
-    twfLinePoolTeardown(&f.lines);
+    twfReleaseObservedLine(f.line);
+    twfChainDestroy(f.chain);
     tunnelDestroy(f.next);
     tunnelDestroy(f.server);
     tunnelDestroy(f.prev);
@@ -172,10 +166,10 @@ int main(void)
             tunnelUpStreamPayload(f.server, f.line, payload("A"));
         twfRequire(f.inits == 1 && f.ests == 2 && f.replies == 1, "repeated Init Est did not forward");
         twfRequire(strcmp(f.body, coalesced ? "ABCC" : "ACC") == 0, "nested application input overtook older body");
-        twfRequire(! tunnelIsActiveForLine(f.server, f.line), "completed server remained active");
-        twfRequireLineStateZeroed(f.line, f.server, "bypassed server retained state");
+        twfRequire(tunnelIsTransparentForLine(f.server, f.line), "completed server remained active");
+        twfRequireLineStateZeroed(f.line, f.server, "transparent server retained state");
         tunnelDownStreamEst(f.server, f.line);
-        twfRequire(f.ests == 3, "bypassed server suppressed later Est");
+        twfRequire(f.ests == 3, "transparent server suppressed later Est");
         teardown();
     }
     twfSetCase("Fisher server Init/Est close releases retained body and stops callbacks");
@@ -185,17 +179,20 @@ int main(void)
         f.close_on_est  = mode == 0;
         f.close_on_init = mode != 0;
         tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
-        twfRequire(! lineIsAlive(f.line) && f.bodies == 0, "Init/Est close submitted the retained body");
+        twfRequire(! lineIsAlive(f.line) && f.bodies == (mode == 0) && f.ests == (mode == 0) &&
+                       f.finishes == (mode != 0),
+                   "Init/Est close lost admitted output or reflected Finish");
         teardown();
     }
-    twfSetCase("Fisher server temporary FIFO charges the active Init body");
+    twfSetCase("Fisher server hands off queued input behind the first body");
     setup();
-    f.overflow_at_est = true;
+    f.submit_at_init = true;
     tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
-    twfRequire(! lineIsAlive(f.line) && f.bodies == 0 && f.finishes == 1,
-               "temporary FIFO overflow did not settle line");
+    twfRequire(tunnelIsTransparentForLine(f.server, f.line) && f.bodies == 3 && ! f.finishes &&
+                   strcmp(f.body, "ABX") == 0,
+               "queued input overtook the original body or was lost at handoff");
     teardown();
-    twfSetCase("Fisher server reconciles pre-Init Pause, drains through pressure and bypasses");
+    twfSetCase("Fisher server reconciles pre-Init Pause, drains through pressure and hands off");
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         setup();
@@ -207,11 +204,11 @@ int main(void)
             tunnelUpStreamResume(f.server, f.line);
         f.resume_on_init = mode == 2;
         tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
-        twfRequire(f.pauses[0] == (mode == 0) && f.resumes[0] == (mode == 2),
-                   "startup Pause replay ignored latest notification");
+        twfRequire(f.pauses[0] == (mode != 1) && f.resumes[0] == (mode == 2),
+                   "wrong Pause replay before the queued Resume");
         twfRequire(strcmp(f.body, mode == 0 ? "AP" : "A") == 0,
                    "Pause callback overtook original input or stopped ready replay");
-        twfRequire(! tunnelIsActiveForLine(f.server, f.line), "Pause prevented server bypass");
+        twfRequire(tunnelIsTransparentForLine(f.server, f.line), "Pause prevented transparent handoff");
         const unsigned prior_pauses = f.pauses[0], prior_resumes = f.resumes[0];
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
@@ -222,7 +219,7 @@ int main(void)
         }
         twfRequire(f.pauses[0] == prior_pauses + 2 && f.resumes[0] == prior_resumes + 2 && f.pauses[1] == 2 &&
                        f.resumes[1] == 2,
-                   "bypass lost repeated pressure notifications");
+                   "handoff lost repeated pressure notifications");
         teardown();
     }
     twfSetCase("Fisher server releases retained first body when Pause replay finishes borrowed state");
@@ -230,10 +227,9 @@ int main(void)
     f.finish_on_pause = true;
     tunnelUpStreamPause(f.server, f.line);
     tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
-    twfRequire(lineIsAlive(f.line) && f.bodies == 0 && tunnelIsActiveForLine(f.server, f.line),
-               "borrowed Finish during Pause submitted body or bypassed closed state");
+    twfRequire(! lineIsAlive(f.line) && f.bodies == 0 && f.finishes == 1,
+               "backend Finish during Pause delivered body to a retired receiver");
     twfRequireLineStateZeroed(f.line, f.server, "borrowed Finish retained server state");
-    lineDestroy(f.line);
     teardown();
     puts("connectionfisherserver_est_reentry_test: all cases passed");
     return 0;

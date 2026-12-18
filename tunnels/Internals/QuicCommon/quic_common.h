@@ -5,8 +5,8 @@
 
 typedef struct quic_context quic_context_t;
 
-/* Mappings receive the exact application/carrier line. Calls transfer payload
- * ownership and may synchronously retire either side of the association. */
+/* Mappings submit on the exact application or carrier line and transfer
+ * payload ownership. A queued reversal can outlive the submitting pump. */
 typedef struct quic_output
 {
     TunnelFlowRoutinePayload wire_payload;
@@ -15,10 +15,17 @@ typedef struct quic_output
     TunnelFlowRoutineResume  application_resume;
 } quic_output_t;
 
+typedef struct quic_worker
+{
+    quic_context_t *sessions;
+    size_t          contexts; // Includes detached drivers and deferred slot cleanups.
+    bool            quiescing;
+} quic_worker_t;
+
 typedef struct quic_tstate
 {
     ww_quic_config_t    *config;
-    quic_context_t     **workers;
+    quic_worker_t       *workers;
     const quic_output_t *output;
     uint32_t             max_bytes;
     uint32_t             max_buffers;

@@ -15,13 +15,12 @@ void streamtopacketsTunnelUpStreamInit(tunnel_t *t, line_t *l)
      */
     if (UNLIKELY(! streamtopacketsRegisterCandidateLine(t, l)))
     {
-        // An untracked line could never be authorized, so close it rather than
-        // keep a connection that can only ever drop traffic. The line is
-        // borrowed, so its owner performs the destruction.
-        streamtopacketsLinestateDestroy(line_ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
         return;
     }
 
-    discard lineCallWithRef(l, tunnelPrevDownStreamEst, t);
+    // A selected write may originate on another worker. Its registry token
+    // names this immutable route until Finish retires the association.
+    line_ls->writer.route = lineCapturePayloadRoute(l);
+    tunnelPrevDownStreamEst(t, l);
 }

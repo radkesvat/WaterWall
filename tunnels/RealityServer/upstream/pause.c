@@ -2,7 +2,6 @@
 
 void realityserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
 {
-    realityserver_tstate_t *ts = tunnelGetState(t);
     realityserver_lstate_t *ls = lineGetState(l, t);
 
     if (ls->terminal_closing)
@@ -18,8 +17,8 @@ void realityserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
     }
 
     ls->pending_protected_pause = true;
-    if (! ls->destination_up_finished)
+    if (ls->peer != NULL)
     {
-        tunnelUpStreamPause(ts->destination_tunnel, l);
+        tunnelNextUpStreamPause(t, ls->peer);
     }
 }

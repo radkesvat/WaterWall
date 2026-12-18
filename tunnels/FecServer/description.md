@@ -195,8 +195,10 @@ count and the largest datagram in the block.
 A block can expire or be evicted under memory pressure. Repair stops for
 that block. Within the 64-block window, a late original can still be
 delivered once if its data was never delivered or reconstructed. The output
-queue accounts for both packet bytes and the storage backing the buffers.
-Recovery is best effort when resources run short.
+queue accounts for packet bytes, backing storage and saved routing information,
+including copied names. Each original keeps its route. Repairs use the route
+of the block's first original. Keep one peer per line. Recovery is best effort
+when resources run short.
 
 Finishing the line discards pending partial blocks and cancels outstanding
 timers. The node disables splice for the chain because it needs the datagram

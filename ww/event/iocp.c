@@ -12,6 +12,15 @@ typedef struct iocp_ctx_s
     HANDLE iocp;
 } iocp_ctx_t;
 
+#if defined(WATERWALL_IOCP_TEST_HOOKS)
+static int next_association_error;
+
+void wioIocpTestFailNextAssociation(int error)
+{
+    next_association_error = error;
+}
+#endif
+
 int iowatcherInit(wloop_t *loop)
 {
     if (loop->iowatcher)
@@ -56,6 +65,14 @@ int iowatcherAddEvent(wloop_t *loop, int fd, int events)
     wio_t      *io       = loop->ios.ptr[fd];
     if (io != NULL && ! io->iocp_associated && events != 0)
     {
+#if defined(WATERWALL_IOCP_TEST_HOOKS)
+        if (next_association_error != 0)
+        {
+            int error              = next_association_error;
+            next_association_error = 0;
+            return -error;
+        }
+#endif
         if (CreateIoCompletionPort((HANDLE) (uintptr_t) fd, iocp_ctx->iocp, 0, 0) == NULL)
         {
             return -(int) GetLastError();
@@ -72,10 +89,12 @@ int iowatcherDelEvent(wloop_t *loop, int fd, int events)
     {
         return 0;
     }
-    // Record-aware cancellation replaces the old blanket CancelIo. The default
-    // reason is STOP (read/write stop leaves the socket open). wioClose pre-marks
-    // its records CLOSE before wioDone re-enters here, so that reason is kept.
-    wioIocpCancel(io, events, WOVERLAPPED_CANCEL_STOP);
+    // Every native post requires active interest. Cancel it once, while the
+    // descriptor is still reserved. A live release preserves the external handle.
+    if (io->closed && ! io->borrowed)
+        wioIocpCancel(io, WW_RDWR, WOVERLAPPED_CANCEL_CLOSE);
+    else
+        wioIocpCancel(io, events, WOVERLAPPED_CANCEL_STOP);
     return 0;
 }
 

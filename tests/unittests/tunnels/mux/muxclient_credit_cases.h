@@ -1,7 +1,7 @@
 /*
  * Included by muxclient_capacity_dispatch_test.c. These cases use real
  * MuxClient parents and an independent peer represented by injected frames.
- * The application owns the observed child lines until synchronous Finish.
+ * The application owns the observed child lines through final retirement.
  */
 
 static void creditClientReply(muxclient_capacity_fixture_t *f, line_t *parent, uint32_t slots)
@@ -17,7 +17,7 @@ static void creditClientReply(muxclient_capacity_fixture_t *f, line_t *parent, u
         sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
         sbufSetLength(buf, 1);
         sbufGetMutablePtr(buf)[0] = bytes[i];
-        muxclientTunnelDownStreamPayload(f->mux, parent, buf);
+        tunnelPrevDownStreamPayload(f->next, parent, buf);
         twfRequire(lineIsAlive(parent), "split Credit Mux handshake closed its parent");
     }
 }
@@ -50,7 +50,6 @@ static void caseCreditPendingSelection(uint8_t mode, bool retire_health)
                "negotiation did not drain pending Open and DATA");
     fixtureFinishChild(&f, child);
     twfRequireLineStateZeroed(child, f.mux, "Credit Mux kept a borrowed application for terminal work");
-    lineDestroy(child);
     discard wloopProcessEvents(f.env.loop, 1);
     discard wloopProcessEvents(f.env.loop, 1);
     twfRequire(lineIsAlive(carrier) && parent->children_count == 0 && muxCreditCount(parent->parent_state->credit) == 1,
@@ -123,7 +122,7 @@ static void creditClientPauseDuringSelection(tunnel_t *next, line_t *carrier, sb
     twfNextPayload(next, carrier, buf);
     if (f->trace.next_payload == 1)
     {
-        muxclientTunnelUpStreamPause(f->mux, f->children[0]);
+        tunnelNextUpStreamPause(f->prev, f->children[0]);
         creditClientReply(f, carrier, 1);
     }
     else if (f->trace.next_payload == 2)
@@ -153,7 +152,8 @@ static void caseCreditEarlyPause(void)
     twfRequire(lineIsAlive(child) && f.trace.prev_est == 1 && f.trace.prev_payload == 0 && state->paused &&
                    bufferqueueGetLength(&state->pending_child_data) == 1,
                "synchronous DATA bypassed a Pause received during selection");
-    muxclientTunnelUpStreamResume(f.mux, child);
+    tunnelNextUpStreamResume(f.prev, child);
+    muxTestSettle();
     twfRequire(f.trace.prev_payload_bytes == 1 && bufferqueueGetLength(&state->pending_child_data) == 0,
                "Resume did not settle the paused early reply");
     fixtureTeardown(&f);

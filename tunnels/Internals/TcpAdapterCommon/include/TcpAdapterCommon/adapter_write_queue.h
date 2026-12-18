@@ -68,7 +68,7 @@ static inline void awqRefreshPending(adapter_write_queue_t *q, size_t pending)
  * QueuedPause has already published ownership, accounting and the Pause latch. */
 WW_MUST_USE awq_admit_result_t awqAdmit(adapter_write_queue_t *q, buffer_pool_t *pool, sbuf_t **buf);
 
-/* Caller has revalidated state after its write. Failure blocks further direct
+/* The write callback or flow frame protects the queue. Failure blocks further direct
  * writes and keeps active accounting until terminal cleanup; success releases
  * it only for a complete write.
  * A short write blocks further direct admission but does not consume Pause:
@@ -97,12 +97,17 @@ static inline void awqReleaseCompleted(adapter_write_queue_t *q)
  * direct writes but leaves the Pause latch for a separately revalidated Resume. */
 sbuf_t *awqNextToWrite(adapter_write_queue_t *q, buffer_pool_t *pool);
 
-/* Connector calls this only after Est and its life/pressure rechecks. Publish
+static inline bool awqResumePending(const adapter_write_queue_t *q)
+{
+    return q->pause_sent && ! q->blocked;
+}
+
+/* Connector waits for pressure feedback from Est. Publish
  * the cleared latch before dispatching the Resume, which may reenter or close. */
 static inline bool awqTakeResume(adapter_write_queue_t *q)
 {
     assert(q != NULL);
-    if (q->blocked || ! q->pause_sent)
+    if (! awqResumePending(q))
         return false;
     q->pause_sent = false;
     return true;

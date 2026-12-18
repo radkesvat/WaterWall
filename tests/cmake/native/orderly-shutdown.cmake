@@ -44,6 +44,7 @@ foreach(orderly_case IN ITEMS
       )
     endif()
     if(orderly_tunnel STREQUAL "SpeedTestClient")
+      list(APPEND orderly_labels concurrency tsan)
       target_link_options(${orderly_test} PRIVATE
         "-Wl,--wrap=memoryAllocate"
         "-Wl,--wrap=memoryFree"

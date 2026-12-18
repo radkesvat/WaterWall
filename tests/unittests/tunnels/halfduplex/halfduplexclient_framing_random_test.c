@@ -8,6 +8,7 @@
 #include "HalfDuplexClient/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/halfduplex_splice_fixture.h"
 
 enum
@@ -35,6 +36,8 @@ typedef struct client_framing_fixture_s
 {
     twf_worker_env_t env;
     tunnel_chain_t  *chain;
+    node_t           node;
+    tunnel_t        *prev;
     tunnel_t        *halfduplex;
     tunnel_t        *next;
     tunnel_t        *download_next;
@@ -101,18 +104,17 @@ static void captureFramedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
 static void initializePair(client_framing_fixture_t *fixture, client_pair_t *pair)
 {
     pair->minimum_upload_padding = 64;
-    pair->main_line              = lineCreate(tunnelchainGetLinePools(fixture->chain), 0);
-    pair->upload_line            = lineCreate(tunnelchainGetLinePools(fixture->chain), 0);
-    pair->download_line          = lineCreate(tunnelchainGetLinePools(fixture->chain), 0);
-
-    halfduplexclient_pair_t *state = halfduplexclientCreatePair(fixture->halfduplex, pair->main_line);
-    state->upload                  = pair->upload_line;
-    state->download                = pair->download_line;
-    halfduplexclientSetPair(fixture->halfduplex, state->upload, state);
-    halfduplexclientSetPair(fixture->halfduplex, state->download, state);
+    pair->main_line              = twfObservedLine(fixture->prev);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(pair->main_line), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(fixture->prev, pair->main_line);
+    halfduplexclient_pair_t *state = halfduplexclientGetPair(fixture->halfduplex, pair->main_line);
+    pair->upload_line              = state->upload;
+    pair->download_line            = state->download;
+    lineRef(pair->upload_line);
+    lineRef(pair->download_line);
 }
 
-static void absorbFinish(tunnel_t *t, line_t *line)
+static void absorbEvent(tunnel_t *t, line_t *line)
 {
     discard t;
     discard line;
@@ -123,10 +125,15 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
     memoryZero(fixture, sizeof(*fixture));
     twfWorkerEnvSetup(&fixture->env, kTestBufferSize, 64 + kHLFDIntroSize);
 
-    fixture->halfduplex = tunnelCreate(NULL, kTunnelStateSize, kLineStateSize);
+    fixture->node = (node_t) {
+        .type = (char *) "HalfDuplexClient", .next = (char *) "transport", .required_padding_left = kHLFDIntroSize};
+    fixture->prev       = tunnelCreate(NULL, 0, 0);
+    fixture->halfduplex = halfduplexclientTunnelCreate(&fixture->node);
     fixture->next       = tunnelCreate(NULL, 0, 0);
     twfRequire(fixture->halfduplex != NULL && fixture->next != NULL, "failed to create framing fixture tunnels");
     fixture->download_next = split_paths ? tunnelCreate(NULL, 0, 0) : fixture->next;
+    twfRequire(fixture->prev != NULL && fixture->download_next != NULL, "missing endpoint");
+    tunnelBind(fixture->prev, fixture->halfduplex);
     tunnelBind(fixture->halfduplex, fixture->download_next);
     tunnelBindDown(fixture->halfduplex, fixture->next);
     halfduplexclient_tstate_t *ts      = tunnelGetState(fixture->halfduplex);
@@ -134,14 +141,13 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
     ts->download_tunnel                = fixture->download_next;
     fixture->download_next->fnPayloadU = captureFramedPayload;
     fixture->next->fnPayloadU = captureFramedPayload;
-    fixture->next->fnFinU              = absorbFinish;
-    fixture->next->fnFinD              = absorbFinish;
-    fixture->halfduplex->prev          = fixture->next;
-
-    fixture->chain                      = tunnelchainCreate(1);
-    fixture->chain->sum_line_state_size = fixture->halfduplex->lstate_size;
-    tunnelchainFinalize(fixture->chain);
-    fixture->halfduplex->chain = fixture->chain;
+    fixture->next->fnInitU             = absorbEvent;
+    fixture->download_next->fnInitU    = absorbEvent;
+    fixture->next->fnFinU              = absorbEvent;
+    fixture->download_next->fnFinU     = absorbEvent;
+    fixture->prev->fnFinD              = absorbEvent;
+    tunnel_t *path[]                   = {fixture->prev, fixture->halfduplex, fixture->download_next, fixture->next};
+    fixture->chain                     = twfChainCreate(path, split_paths ? 4 : 3, false);
 
     for (size_t index = 0; index < ARRAY_SIZE(fixture->pairs); ++index)
     {
@@ -152,8 +158,10 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
 
 static void destroyPair(client_framing_fixture_t *fixture, client_pair_t *pair)
 {
-    halfduplexclientTunnelDownStreamFinish(fixture->halfduplex, pair->download_line);
-    lineDestroy(pair->main_line);
+    tunnelCloseFrom(fixture->download_next, pair->download_line, NULL);
+    twfReleaseObservedLine(pair->download_line);
+    twfReleaseObservedLine(pair->upload_line);
+    twfReleaseObservedLine(pair->main_line);
 }
 
 static void fixtureTeardown(client_framing_fixture_t *fixture)
@@ -163,7 +171,8 @@ static void fixtureTeardown(client_framing_fixture_t *fixture)
         destroyPair(fixture, &fixture->pairs[index]);
     }
     twfRequireNoLeakedBuffers();
-    tunnelchainDestroy(fixture->chain);
+    twfChainDestroy(fixture->chain);
+    tunnelDestroy(fixture->prev);
     if (fixture->download_next != fixture->next)
         tunnelDestroy(fixture->download_next);
     tunnelDestroy(fixture->next);
@@ -181,7 +190,7 @@ static void sendFirstPayload(client_framing_fixture_t *fixture, size_t pair_inde
         sbufGetMutablePtr(payload)[index] = (uint8_t) (marker + index);
     }
     fixture->pairs[pair_index].expected_upload = payload;
-    halfduplexclientTunnelUpStreamPayload(fixture->halfduplex, fixture->pairs[pair_index].main_line, payload);
+    tunnelNextUpStreamPayload(fixture->prev, fixture->pairs[pair_index].main_line, payload);
 }
 
 static void caseOrdinaryHeadroom(void)
@@ -208,7 +217,7 @@ static void caseOrdinaryHeadroom(void)
                 pair->expected_upload        = input;
                 pair->minimum_upload_padding = paddings[i] - kHLFDIntroSize;
             }
-            halfduplexclientTunnelUpStreamPayload(fixture.halfduplex, pair->main_line, input);
+            tunnelNextUpStreamPayload(fixture.prev, pair->main_line, input);
             twfRequire(pair->upload_length == kHLFDIntroSize + lengths[j] &&
                            memoryEqual(pair->upload_frame + kHLFDIntroSize, data, lengths[j]),
                        "ordinary first body changed");
@@ -315,10 +324,9 @@ static void caseRepresentations(void)
         uint8_t data[64000];
         for (unsigned j = 0; j < sizeof(data); ++j)
             data[j] = (uint8_t) j;
-        halfduplexclientTunnelUpStreamPayload(
-            fixture.halfduplex,
-            fixture.pairs[0].main_line,
-            halfduplexTestBytes(fixture.env.pool, data, lengths[i], true, prefixes[i]));
+        tunnelNextUpStreamPayload(fixture.prev,
+                                  fixture.pairs[0].main_line,
+                                  halfduplexTestBytes(fixture.env.pool, data, lengths[i], true, prefixes[i]));
         client_pair_t *pair = &fixture.pairs[0];
         twfRequire(pair->upload_length == kHLFDIntroSize + lengths[i] &&
                        memoryEqual(pair->upload_frame + kHLFDIntroSize, data, lengths[i]),
@@ -329,11 +337,10 @@ static void caseRepresentations(void)
 #if WW_HAVE_SPLICE
         fixture.next->fnPayloadU = captureDirect;
         expected_direct          = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-        halfduplexclientTunnelUpStreamPayload(fixture.halfduplex, pair->main_line, expected_direct);
-        fixture.next->fnPayloadD = captureDirect;
-        fixture.halfduplex->prev = fixture.next;
+        tunnelNextUpStreamPayload(fixture.prev, pair->main_line, expected_direct);
+        fixture.prev->fnPayloadD = captureDirect;
         expected_direct          = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-        halfduplexclientTunnelDownStreamPayload(fixture.halfduplex, pair->download_line, expected_direct);
+        tunnelPrevDownStreamPayload(fixture.download_next, pair->download_line, expected_direct);
 #endif
         fixtureTeardown(&fixture);
     }

@@ -9,7 +9,6 @@ add_library(HttpClient STATIC
                     common/http1.c
                     common/http2.c
                     common/websocket.c
-                    common/upgrade.c
                     common/carrier.c
                     common/close.c
                     common/split.c

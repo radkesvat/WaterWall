@@ -121,8 +121,7 @@ static bool sendHeaders(tunnel_t *t, line_t *l, http1_header_t *out, const cJSON
     if (upgrade)
         return httpserverSendBytesDown(t, l, out->data, (uint32_t) out->length);
 
-    /* A nested same-line Finish may start the body as soon as the previous
-     * tunnel receives the headers. Hand off this bounded block whole. */
+    /* Send the bounded header block in one handoff before any response body. */
     sbuf_t *buf = httpFrameBuffer(lineGetBufferPool(l), out->length);
     sbufAppendBytesInPlace(buf, out->data, out->length);
     return httpserverSendRawDown(t, l, lineGetState(l, t), buf);
@@ -170,20 +169,13 @@ bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
     return sendTextDown(t, l, "0\r\n\r\n");
 }
 
-bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
+/* A uint32_t length takes at most eight hex digits and a CRLF. Reuse an
+ * entire ready buffer if possible, otherwise build one complete chunk. */
+static sbuf_t *takeResponseChunk(buffer_pool_t *pool, bool cross_line, sbuf_t **source)
 {
-    buffer_pool_t       *pool = lineGetBufferPool(l);
-    httpserver_lstate_t *ls   = lineGetState(l, t);
-    const uint32_t       length = sbufGetLength(payload);
-    if (length == 0)
-    {
-        bufferpoolReuseBuffer(pool, payload);
-        return true;
-    }
-
-    /* A uint32_t length takes at most eight hex digits and a CRLF. Reuse
-     * even a large ready input when it fits. Bound each fallback allocation
-     * to one 16 KiB chunk and publish any remainder before calling out. */
+    sbuf_t        *payload = *source;
+    const uint32_t length  = sbufGetLength(payload);
+    assert(length != 0);
     enum
     {
         kMaxPrefix    = 10,
@@ -201,25 +193,53 @@ bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
     if (length == body_len && headroom >= (size_t) prefix_len && tailroom >= 2)
     {
         frame = payload;
+        *source = NULL;
         sbufShiftLeft(frame, prefix_len);
         sbufWrite(frame, prefix, prefix_len);
     }
     else
     {
-        frame = httpFrameBuffer(pool, prefix_len + body_len + 2);
+        const size_t frame_len = prefix_len + body_len + 2;
+        frame                  = cross_line ? httpDataBuffer(pool, frame_len) : httpFrameBuffer(pool, frame_len);
         sbufSetRecalculateChecksum(frame, sbufGetRecalculateChecksum(payload));
         sbufAppendBytesInPlace(frame, prefix, prefix_len);
         sbufAppendBytesInPlace(frame, sbufGetRawPtr(payload), body_len);
         if (body_len == length)
-            bufferpoolReuseBuffer(pool, payload);
-        else
         {
-            sbufShiftRight(payload, body_len);
-            ls->pending_down_active = payload;
+            bufferpoolReuseBuffer(pool, payload);
+            *source = NULL;
         }
+        else
+            sbufShiftRight(payload, body_len);
     }
     sbufAppendBytesInPlace(frame, "\r\n", 2);
-    return httpserverSendRawDown(t, l, ls, frame);
+    return frame;
+}
+
+bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
+{
+    buffer_pool_t *pool = lineGetBufferPool(l);
+    if (sbufGetLength(payload) == 0)
+    {
+        bufferpoolReuseBuffer(pool, payload);
+        return true;
+    }
+
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    const bool cross_line   = ls->line_role == kHttpServerLineWire || ls->split_role == kHttpServerSplitRoleDownload;
+    /* This writer owns the suffix through every handoff. Even a direct
+     * helper call that loses its wire still owns the original pool. */
+    while (payload != NULL)
+    {
+        sbuf_t *frame = takeResponseChunk(pool, cross_line, &payload);
+        if (! httpserverSendRawDown(t, l, ls, frame))
+        {
+            if (payload != NULL)
+                bufferpoolReuseBuffer(pool, payload);
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Repeated fields and comma-combined values must agree numerically. A sign,
@@ -288,18 +308,11 @@ bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, 
     if (parseRequestFraming(fields, framing))
         return true;
 
-    /* A 400 handoff can reenter through pressure or Finish. Retire the
-     * initialized service first. An unpaired split half has no service. */
+    /* Detach an independent service before the error reply. A direct
+     * service retires with the wire after handing off the bounded reply. */
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->line_role == kHttpServerLineWire)
         httpserverWireDetachService(t, ls);
-    else if (ls->split_role == kHttpServerSplitRoleNone && ! ls->next_finished)
-    {
-        ls->next_finished = true;
-        tunnelNextUpStreamFinish(t, l);
-        if (! lineIsAlive(l) || ! httpserverCanSendDownstream(ls))
-            return false;
-    }
 
     static const char response[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     sbuf_t           *buf        = httpFrameBuffer(lineGetBufferPool(l), sizeof(response) - 1);
@@ -619,18 +632,14 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         ls->h1_headers_parsed = true;
         ls->websocket_active  = true;
 
-        /* The complete 101 uses the same handoff boundary as ordinary
-         * response headers. A nested Finish can take over the queued frames. */
-        ls->h1_response_headers_sent = true;
-        ls->pending_down_draining    = true;
-        if (! sendSwitchingProtocols(t, l, "websocket", info.sec_websocket_key) ||
-            ! httpserverTransportDrainResponseBody(t, l, ls))
-        {
-            memoryFree(header_text);
-            return false;
-        }
-        ls->pending_down_draining = false;
+        /* Keep responses behind the complete switching-protocols header. */
+        const bool sent = sendSwitchingProtocols(t, l, "websocket", info.sec_websocket_key);
         memoryFree(header_text);
+        if (! sent)
+            return false;
+        ls->h1_response_headers_sent = true;
+        if (! httpserverTransportFlushPendingDown(t, l, ls))
+            return false;
         return httpserverTransportDrainWebSocketUp(t, l, ls);
     }
 
@@ -672,8 +681,16 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         ls->h1_headers_parsed = true;
         if (! h2c)
         {
+            /* Custom upgrade requires "both". The wire keeps its
+             * independent service mapping after the HTTP parser finishes. */
+            assert(ls->line_role == kHttpServerLineWire);
             ls->runtime_proto = kHttpServerRuntimeUpgradedRaw;
-            return sendSwitchingProtocols(t, l, protocol, NULL) && httpserverTransportFinishCustomUpgrade(t, l, ls);
+            if (! sendSwitchingProtocols(t, l, protocol, NULL))
+                return false;
+            while (! bufferstreamIsEmpty(&ls->in_stream))
+                if (! httpserverForwardUpstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
+                    return false;
+            return httpserverTransportFlushPendingDown(t, l, ls);
         }
         /* Send 101 before initial HTTP/2 output. The caller feeds any
          * coalesced HTTP/2 tail after this handoff. */

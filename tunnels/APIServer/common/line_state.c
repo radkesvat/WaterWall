@@ -100,11 +100,14 @@ void apiserverLinestateDestroy(apiserver_lstate_t *ls)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void apiserverCloseSession(tunnel_t *t, line_t *line)
+static void releaseSession(tunnel_t *t, line_t *line)
 {
     apiserverLinestateDestroy(lineGetState(line, t));
-    /* This endpoint borrows the normal line. Its creator closes downstream. */
-    tunnelPrevDownStreamFinish(t, line);
+}
+
+void apiserverCloseSession(tunnel_t *t, line_t *line)
+{
+    tunnelCloseFrom(t, line, releaseSession);
 }
 
 uint64_t apiserverNextToken(apiserver_tstate_t *ts)

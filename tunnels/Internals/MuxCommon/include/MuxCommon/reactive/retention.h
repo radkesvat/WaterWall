@@ -2,6 +2,30 @@
 
 #include "MuxCommon/mux_wire.h"
 
+/* An admitted carrier input can contain more complete frames than the
+ * worker can queue. Bound the direct handoffs from that input. Later
+ * payloads use the same charged FIFO as an already blocked destination. */
+typedef struct mux_receive_batch_s
+{
+    size_t   charge;
+    unsigned submitted;
+} mux_receive_batch_t;
+
+static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, const sbuf_t *buf)
+{
+    enum
+    {
+        kMaxDeliveries = 64,
+        kMaxCharge     = 4 * kMuxMaxDataFrameLength
+    };
+    const size_t cost = sbufGetQueueCharge(buf);
+    if (batch->submitted >= kMaxDeliveries || cost > kMaxCharge - batch->charge)
+        return false;
+    ++batch->submitted;
+    batch->charge += cost;
+    return true;
+}
+
 /* Only paused-child queue admission should trade an ordinary allocation for a
  * smaller retained tier. Immediately forwarded frames keep their whole-chunk
  * fast path. Candidate sizes come from reusable small/medium/large tiers. */

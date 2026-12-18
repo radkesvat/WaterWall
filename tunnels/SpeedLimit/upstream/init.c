@@ -12,7 +12,7 @@ void speedlimitTunnelUpStreamInit(tunnel_t *t, line_t *l)
         if (transport == 0)
         {
             tunnelLogTransportRequirement(t, dest, "TCP for settings.work-mode=pause");
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, NULL);
             return;
         }
         addresscontextSetTransportOffer(dest, transport);

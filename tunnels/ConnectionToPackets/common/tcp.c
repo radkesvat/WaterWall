@@ -301,7 +301,7 @@ ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
  * records the terminal line for owner reconciliation. */
 static bool ctpQueueWriteRetryLocked(ctp_lstate_t *ls)
 {
-    if (ls->write_retry_queued || ! lineIsAlive(ls->line))
+    if (ls->write_retry_queued || ! lineCanStartWork(ls->line, ls->tunnel))
     {
         return false;
     }
@@ -339,6 +339,20 @@ err_t ctpTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
     return ctpQueueWriteRetryLocked(ls) ? ERR_ABRT : ERR_OK;
 }
 
+/* The PCB callback has detached the network side. Only an active borrower
+ * still needs to report the close after leaving the owner engine. */
+static void ctpScheduleTcpCloseLocked(ctp_lstate_t *ls, const char *reason)
+{
+    if (! lineCanStartWork(ls->line, ls->tunnel))
+        return;
+
+    const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpCloseLineTask, ls->tunnel, NULL);
+    if (result == kLineTaskSubmitRejectedSettled)
+        discard ctpRequiredControlRefusedLocked(ls->tunnel, ls, reason);
+    else
+        assert(result == kLineTaskSubmitAcceptedAsync);
+}
+
 err_t ctpTcpConnectedCallback(void *arg, struct tcp_pcb *tpcb, err_t err)
 {
     ctp_lstate_t *ls = arg;
@@ -359,24 +373,13 @@ err_t ctpTcpConnectedCallback(void *arg, struct tcp_pcb *tpcb, err_t err)
         // connection never came up and never will.
         discard ctpTcpAbortFlowLocked(ls->tunnel, ls);
 
-        if (lineIsAlive(ls->line))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpCloseLineTask, ls->tunnel, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ctpRequiredControlRefusedLocked(ls->tunnel, ls, "TCP connect-error close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        ctpScheduleTcpCloseLocked(ls, "TCP connect-error close");
         return ERR_ABRT;
     }
 
     assert(lineIsOnCurrentWorker(ls->line));
 
-    if (lineIsAlive(ls->line))
+    if (lineCanStartWork(ls->line, ls->tunnel))
     {
         /* Win the deadline race in this callback, before any queued task runs. */
         ls->connected = true;
@@ -429,18 +432,7 @@ err_t ctpTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         /* A receive error is terminal and resets the flow. */
         const bool aborted = ctpDetachFlowLocked(t, ls, false);
 
-        if (lineIsAlive(l))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(l, ctpCloseLineTask, t, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ctpRequiredControlRefusedLocked(t, ls, "TCP receive-error close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        ctpScheduleTcpCloseLocked(ls, "TCP receive-error close");
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
@@ -457,18 +449,7 @@ err_t ctpTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
          */
         const bool aborted = ctpDetachFlowLocked(t, ls, true);
 
-        if (lineIsAlive(l))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(l, ctpCloseLineTask, t, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ctpRequiredControlRefusedLocked(t, ls, "TCP peer-FIN close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        ctpScheduleTcpCloseLocked(ls, "TCP peer-FIN close");
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
@@ -484,25 +465,14 @@ err_t ctpTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         lineReuseBuffer(l, buf);
         pbuf_free(p);
         const bool aborted = ctpTcpAbortFlowLocked(t, ls);
-        if (lineIsAlive(l))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(l, ctpCloseLineTask, t, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ctpRequiredControlRefusedLocked(t, ls, "TCP receive-overflow close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        ctpScheduleTcpCloseLocked(ls, "TCP receive-overflow close");
         return aborted ? ERR_ABRT : ERR_OK;
     }
     /*
      * Delivery has to leave the owner engine first, so it is handed to the owner
      * worker as a line task instead of calling prev from inside lwIP.
      */
-    if (! lineIsAlive(l))
+    if (! lineCanStartWork(l, t))
     {
         /* The owner-pool pointer was captured while the line was alive. */
         bufferpoolReuseBuffer(pool, buf);
@@ -563,18 +533,7 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
          */
         const bool aborted = ctpTcpAbortFlowLocked(ls->tunnel, ls);
 
-        if (lineIsAlive(ls->line))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpCloseLineTask, ls->tunnel, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ctpRequiredControlRefusedLocked(ls->tunnel, ls, "terminal-write close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        ctpScheduleTcpCloseLocked(ls, "terminal-write close");
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
@@ -606,16 +565,5 @@ void ctpTcpErrorCallback(void *arg, err_t err)
     ls->tcp_pcb = NULL;
     ctpFlowUnregister(ls->tunnel, ls);
 
-    if (lineIsAlive(ls->line))
-    {
-        const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpCloseLineTask, ls->tunnel, NULL);
-        if (result == kLineTaskSubmitRejectedSettled)
-        {
-            discard ctpRequiredControlRefusedLocked(ls->tunnel, ls, "TCP error close");
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitAcceptedAsync);
-        }
-    }
+    ctpScheduleTcpCloseLocked(ls, "TCP error close");
 }

@@ -9,5 +9,5 @@ void domainresolverTunnelDownStreamPause(tunnel_t *t, line_t *l)
         return;
     }
     ls->next_paused = true;
-    discard domainresolverUpdateSourcePressure(t, l);
+    domainresolverUpdateSourcePressure(t, l);
 }

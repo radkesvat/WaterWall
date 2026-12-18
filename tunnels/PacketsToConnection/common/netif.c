@@ -1,17 +1,43 @@
 #include "structure.h"
 
+#include "routed_payload.h"
+
 #include "loggers/network_logger.h"
 
 static void  ptcEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3);
 static err_t ptcCreateTcpListener(interface_route_context_t *route_ctx);
 static err_t ptcCreateUdpListener(interface_route_context_t *route_ctx);
 
+enum
+{
+    kPtcScopedOutputEntries = 4096,
+    kPtcScopedOutputCharge  = 16U * 1024U * 1024U,
+    kPtcScopedOutputTurn    = 64
+};
+
+struct ptc_output_record_s
+{
+    routing_context_t    route;
+    uint64_t             epoch;
+    ptc_output_record_t *next;
+    sbuf_t              *buf;
+    size_t               charge;
+};
+
+static void ptcOutputRecordDestroy(ptc_output_record_t *record)
+{
+    if (record != NULL)
+    {
+        routingcontextReset(&record->route);
+        memoryFree(record);
+    }
+}
+
 static void ptcEmitPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard reason;
     discard arg1;
-    discard arg3;
-    memoryFree(arg3);
+    ptcOutputRecordDestroy(arg3);
     sbufDestroy(arg2);
 }
 
@@ -34,63 +60,129 @@ static void ptcEmitPacketBufferAdmitted(tunnel_t *t, line_t *packet_line, sbuf_t
 #endif
 }
 
-bool ptcEmitPacketBuffer(tunnel_t *t, line_t *packet_line, sbuf_t *buf)
+static void ptcPublishOutput(tunnel_t *t, line_t *packet_line, sbuf_t *buf, ptc_output_record_t *record)
 {
-    ptc_tstate_t *state = tunnelGetState(t);
-
-    if (UNLIKELY(ptcTunnelIsStopping(t) || ! quiescenceGateEnter(&state->output_gate)))
-    {
+    if (record != NULL && ! ptcPacketEpochValid(t, buf, true, record->epoch))
         lineReuseBuffer(packet_line, buf);
-        return false;
-    }
+    else
+        lineDeliverPayloadSnapshot(
+            packet_line, ptcEmitPacketBufferAdmitted, t, buf, record == NULL ? NULL : &record->route);
+    ptcOutputRecordDestroy(record);
+}
 
-    if (UNLIKELY(ptcTunnelIsStopping(t)))
+static ptc_output_record_t *ptcPopScopedOutput(interface_route_context_t *route)
+{
+    ptc_output_record_t *record = route->output_head;
+    route->output_head          = record->next;
+    if (route->output_head == NULL)
+        route->output_tail = NULL;
+    assert(route->output_count != 0 && route->output_charge >= record->charge);
+    --route->output_count;
+    route->output_charge -= record->charge;
+    return record;
+}
+
+static void ptcCancelScopedOutput(interface_route_context_t *route)
+{
+    if (wloopDeferPending(&route->output_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &route->output_wake);
+    while (route->output_head != NULL)
     {
+        ptc_output_record_t *record = ptcPopScopedOutput(route);
+        sbufDestroy(record->buf);
+        ptcOutputRecordDestroy(record);
+    }
+}
+
+static void ptcFlushScopedOutput(void *userdata)
+{
+    interface_route_context_t *route = userdata;
+    tunnel_t                  *t     = route->tunnel;
+    ptc_tstate_t              *state = tunnelGetState(t);
+    line_t                    *line  = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), route->packet_wid);
+    for (unsigned i = 0; i < kPtcScopedOutputTurn && route->output_head != NULL; ++i)
+    {
+        if (! tunnelDispatchCanStartBatch(line))
+            break;
+        if (! quiescenceGateEnter(&state->output_gate))
+        {
+            ptcCancelScopedOutput(route);
+            return;
+        }
+        ptc_output_record_t *record = ptcPopScopedOutput(route);
+        if (! ptcTunnelIsStopping(t))
+            ptcPublishOutput(t, line, record->buf, record);
+        else
+        {
+            sbufDestroy(record->buf);
+            ptcOutputRecordDestroy(record);
+        }
         quiescenceGateLeave(&state->output_gate);
-        lineReuseBuffer(packet_line, buf);
-        return false;
     }
+    if (route->output_head != NULL &&
+        ! wloopDefer(getCurrentWorkerLoop(), &route->output_wake, ptcFlushScopedOutput, route))
+        ptcCancelScopedOutput(route);
+}
 
-    ptcEmitPacketBufferAdmitted(t, packet_line, buf);
-    quiescenceGateLeave(&state->output_gate);
+static bool ptcQueueScopedOutput(interface_route_context_t *route, sbuf_t *buf, ptc_output_record_t *record)
+{
+    const size_t extra  = sizeof(*record) - sizeof(record->route) + routingcontextSnapshotCharge(&record->route);
+    const size_t charge = sbufGetAllocationCharge(buf);
+    if (route->output_count == kPtcScopedOutputEntries || charge > kPtcScopedOutputCharge - route->output_charge ||
+        extra > kPtcScopedOutputCharge - route->output_charge - charge)
+        return false;
+    if (route->output_head == NULL &&
+        ! wloopDefer(getCurrentWorkerLoop(), &route->output_wake, ptcFlushScopedOutput, route))
+        return false;
+    record->buf    = buf;
+    record->charge = charge + extra;
+    if (route->output_tail != NULL)
+        route->output_tail->next = record;
+    else
+        route->output_head = record;
+    route->output_tail = record;
+    ++route->output_count;
+    route->output_charge += record->charge;
     return true;
 }
 
 static void ptcEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
-    const uint64_t *epoch = arg3;
-
-    tunnel_t     *t     = arg1;
-    sbuf_t       *buf   = arg2;
+    tunnel_t            *t      = arg1;
+    sbuf_t              *buf    = arg2;
+    ptc_output_record_t *record = arg3;
     ptc_tstate_t *state = tunnelGetState(t);
-
-    const uint64_t captured = epoch != NULL ? *epoch : 0;
-    memoryFree(arg3);
-    if (UNLIKELY(! ptcPacketEpochValid(t, buf, true, captured)))
+    if (UNLIKELY(! quiescenceGateEnter(&state->output_gate)))
     {
+        ptcOutputRecordDestroy(record);
         bufferpoolReuseBuffer(worker->buffer_pool, buf);
         return;
     }
-
-    /* Worker messages settle before tunnel destruction. No cancellation path
-     * depends on this tunnel, its packet line, or an owner-local pool. */
-    if (UNLIKELY(ptcTunnelIsStopping(t) || ! quiescenceGateEnter(&state->output_gate)))
-    {
-        bufferpoolReuseBuffer(worker->buffer_pool, buf);
-        return;
-    }
-
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
     assert(packet_line != NULL);
-    if (UNLIKELY(ptcTunnelIsStopping(t)))
+    if (! ptcTunnelIsStopping(t))
     {
-        quiescenceGateLeave(&state->output_gate);
-        bufferpoolReuseBuffer(worker->buffer_pool, buf);
-        return;
+        const bool                 scoped = state->source_epoch != NULL;
+        interface_route_context_t *route = scoped && state->routes_v4 != NULL && worker->wid < state->route_worker_count
+                                               ? state->routes_v4[worker->wid]
+                                               : NULL;
+        // A scoped response cannot enter the ordinary dispatcher FIFO with
+        // a checked epoch. Hold it here and check again at the actual handoff.
+        if (! scoped || (route != NULL && route->output_head == NULL && tunnelDispatchCanStartBatch(packet_line)))
+        {
+            ptcPublishOutput(t, packet_line, buf, record);
+            quiescenceGateLeave(&state->output_gate);
+            return;
+        }
+        if (route != NULL && ptcQueueScopedOutput(route, buf, record))
+        {
+            quiescenceGateLeave(&state->output_gate);
+            return;
+        }
     }
-
-    ptcEmitPacketBufferAdmitted(t, packet_line, buf);
     quiescenceGateLeave(&state->output_gate);
+    ptcOutputRecordDestroy(record);
+    bufferpoolReuseBuffer(worker->buffer_pool, buf);
 }
 
 static err_t interfaceInit(struct netif *netif)
@@ -171,6 +263,7 @@ void ptcDestroyWorkerRoute(tunnel_t *t, wid_t wid)
     state->routes_v4[wid]            = NULL;
     if (route != NULL)
     {
+        ptcCancelScopedOutput(route);
         ww_lwip_engine_t *engine = route->engine;
         ww_lwip_engine_t *previous;
         const bool        entered = wwLwipEngineEnter(engine, &previous);
@@ -380,14 +473,15 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
 
     /* Arbitrary neighbours can reenter TCP input scratch. Queue the same sbuf;
      * synchronous refusal and foreign cancellation destroy it exactly once. */
-    uint64_t *epoch = NULL;
-    if (state->source_epoch != NULL)
+    ptc_output_record_t *record = NULL;
+    if (captured_epoch != 0 || lineHasPacketRoute(packet_line))
     {
-        epoch  = memoryAllocate(sizeof(*epoch));
-        *epoch = captured_epoch;
+        record        = memoryAllocateZero(sizeof(*record));
+        record->epoch = captured_epoch;
+        record->route = routingcontextSnapshot(&packet_line->routing_context);
     }
     const worker_message_submit_result_e queued = sendWorkerMessageForceQueueWithCleanup(
-        packet_wid, (WorkerMessageCallback) ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, epoch);
+        packet_wid, (WorkerMessageCallback) ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, record);
     quiescenceGateLeave(&state->output_gate);
     return queued == kWorkerMessageSubmitAccepted ? ERR_OK : ERR_MEM;
 }

@@ -165,14 +165,8 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         assert(reply_built);
         discard reply_built;
 
-        lineRef(l);
+        // The reversed reply queues. The original remains owned by this flow frame.
         tunnelNextUpStreamPayload(t, l, reply);
-        if (UNLIKELY(! lineIsAlive(l)))
-        {
-            LOGF("Ping6Client: worker packet line died during generated Echo Reply callback");
-            abortProgramNow(1);
-        }
-        lineUnref(l);
     }
 
     if (replay == kPingWireReplayDuplicate)

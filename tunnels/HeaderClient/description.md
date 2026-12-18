@@ -347,6 +347,7 @@ If `HeaderServer.settings.override` is a number, the server sets a constant dest
 | --- | --- |
 | WaterWall port header | `2 bytes` |
 | WaterWall protocol header | `1 byte` |
+| WaterWall line mark | `16 bytes` |
 | PROXY protocol v1 header | up to `108 bytes` |
 | PROXY protocol v2 header | `16` or `28 bytes` |
 | `required_padding_left` | `108 bytes` |
@@ -410,7 +411,11 @@ If the first upstream payload is empty, the tunnel still sends the configured he
 
 ### One-time header state
 
-`HeaderClient` does not open sockets and does not create lines. It only mutates the first upstream payload and permanently bypasses itself before handing that payload onward. Protocol and line-mark modes keep a small per-line snapshot from `Init` until that handoff or `Finish`; port and PROXY modes keep no per-line state. The line's active-node mask enforces the one-time behavior. Later callbacks go directly to the adjacent active nodes. Pause/Resume remain transparent and repeatable throughout startup.
+`HeaderClient` borrows the line. It hands off the first payload with its header,
+then releases the saved bytes and stays in the chain as a transparent relay.
+A payload submitted during this handoff keeps its original bytes.
+Protocol and line-mark modes snapshot their values in `Init`.
+Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 
 ### What It Does
 
@@ -421,7 +426,7 @@ If the first upstream payload is empty, the tunnel still sends the configured he
 - Supports IPv4-only HAProxy PROXY protocol v1 and v2 headers with a configured frontend IPv4 address.
 - Forwards every later upstream payload unchanged.
 - Forwards downstream payload, `Est`, `Pause`, and `Resume` unchanged.
-- Clears the saved header before bypass or directional `Finish`. Port and PROXY modes use the default `Finish` callbacks.
+- Clears the saved header at handoff or on an earlier `Finish`. Port and PROXY modes use the default `Finish` callbacks.
 
 ### Direction Behavior
 
@@ -438,16 +443,13 @@ If the first upstream payload is empty, the tunnel still sends the configured he
 
 ### Finish Behavior
 
-Before the first upstream payload, protocol and line-mark modes zero their per-line snapshot
-before forwarding Finish in its received direction. Other modes use the default
-Finish callbacks. After bypass, Finish travels directly to the next active node;
-the saved header has already been zeroed.
+A missing mark, an unusable transport offer or an invalid source protocol
+closes the line before the next node receives `Init`. If header construction
+or prepend fails, the client recycles the input and requests local close.
 
-On upstream `Finish`, `HeaderClient` forwards the finish to `next`.
-
-On downstream `Finish`, it forwards the finish to the previous node.
-
-The tunnel does not call `lineDestroy()` because it does not create the line.
+On received `Finish`, the node releases any snapshot and forwards the event
+only in the incoming direction. Once the header has been sent, the dispatcher
+forwards `Finish` through the same hop without running the client again.
 
 ### Splice support
 

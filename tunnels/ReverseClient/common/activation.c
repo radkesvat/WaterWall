@@ -72,6 +72,90 @@ static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
     }
     activation->reentry_bytes += (uint32_t) length;
     ++activation->reentry_deliveries;
+    if (! activation->source_held)
+    {
+        activation->source_held = true;
+        if (! activation->destination_paused)
+            tunnelNextUpStreamPause(pair->t, pair->transport_line);
+    }
+}
+
+static void replay(void *userdata)
+{
+    reverseclient_pair_t *pair        = userdata;
+    tunnel_t             *t           = pair->t;
+    line_t               *destination = pair->destination_line;
+    line_t               *transport   = pair->transport_line;
+    if (! lineCanStartWork(destination, t) || (transport && ! lineCanStartWork(transport, t)))
+        return;
+    if (pair->handshake == kReverseHandshakePending)
+    {
+        reverseclientTrySendHandshake(pair);
+        return;
+    }
+    reverseclient_activation_t *activation = &pair->activation;
+    // Pair retirement cancels this wake. A downstream Finish cannot
+    // detach either member until this callback returns.
+    unsigned remaining = 64;
+    while (activation->dispatching)
+    {
+        if (closeDrainIsActive(&pair->drain) && closeDrainTimeRemaining(&pair->drain) == 0)
+        {
+            reverseclientClosePair(pair, kReverseClientCloseInternal);
+            break;
+        }
+        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(destination) ||
+            (transport && ! tunnelDispatchCanStartBatch(transport)))
+        {
+            reverseclientScheduleWake(pair);
+            break;
+        }
+        if (! transport && pair->destination_read_paused)
+        {
+            pair->destination_read_paused = false;
+            tunnelNextUpStreamResume(t, destination);
+            continue;
+        }
+        if (pair->pending_destination_pause)
+        {
+            pair->pending_destination_pause = false;
+            pair->destination_read_paused   = true;
+            tunnelNextUpStreamPause(t, destination);
+            continue;
+        }
+        if (! activation->initial_payload && bufferqueueGetEntryCount(&activation->pending) == 0)
+        {
+            activation->dispatching = false;
+            if (! transport)
+                reverseclientClosePair(pair, kReverseClientCloseInternal);
+            else if (activation->source_held && ! activation->destination_paused)
+            {
+                activation->source_held = false;
+                tunnelNextUpStreamResume(t, transport);
+            }
+            break;
+        }
+        if (activation->destination_paused)
+            break;
+
+        sbuf_t *buf = activation->initial_payload;
+        if (buf)
+        {
+            activation->initial_payload = NULL;
+            bufferbudgetReservationRelease(&activation->initial_reservation);
+        }
+        else
+            buf = bufferqueuePopFront(&activation->pending);
+        tunnelNextUpStreamPayload(t, destination, buf);
+    }
+}
+
+void reverseclientScheduleWake(reverseclient_pair_t *pair)
+{
+    // The pair is registered through cancellation or delivery. Stop
+    // handles any refusal after the loop has closed normal admission.
+    if (! wloopDeferPending(&pair->wake))
+        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, replay, pair);
 }
 
 static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
@@ -98,40 +182,9 @@ static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
 
     activation->dispatching     = true;
     pair->destination_init_sent = true;
-    if (! lineCallWithRef(destination, tunnelPrevDownStreamInit, t))
-    {
-        return;
-    }
-
-    /* A newer transport signal during Init supersedes the earlier Pause. */
-    if (pair->pending_destination_pause)
-    {
-        pair->pending_destination_pause = false;
-        if (! lineCallWithRef(destination, tunnelPrevDownStreamPause, t))
-        {
-            return;
-        }
-    }
-
-    if (activation->initial_payload != NULL)
-    {
-        buf                         = activation->initial_payload;
-        activation->initial_payload = NULL;
-        bufferbudgetReservationRelease(&activation->initial_reservation);
-        if (! lineCallWithRefWithBuf(destination, tunnelPrevDownStreamPayload, t, buf))
-        {
-            return;
-        }
-    }
-    while (bufferqueueGetEntryCount(&activation->pending) != 0)
-    {
-        buf = bufferqueuePopFront(&activation->pending);
-        if (! lineCallWithRefWithBuf(destination, tunnelPrevDownStreamPayload, t, buf))
-        {
-            return;
-        }
-    }
-    activation->dispatching = false;
+    const reverseclient_tstate_t *ts = tunnelGetState(t);
+    tunnelSelectUpStreamInit(t, destination, ts->destination_entry);
+    reverseclientScheduleWake(pair);
 }
 
 void reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf)

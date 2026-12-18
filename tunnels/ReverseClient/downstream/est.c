@@ -8,7 +8,11 @@ void reverseclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
     reverseclient_pair_t         *pair   = ((reverseclient_lstate_t *) lineGetState(l, t))->pair;
     reverseclient_worker_state_t *worker = &ts->workers[lineGetWID(l)];
 
+    if (pair->closing)
+        return;
     lineMarkEstablished(l);
+    if (l == pair->destination_line)
+        return;
     if (pair->phase != kReverseClientPairConnecting)
     {
         return;

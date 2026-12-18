@@ -11,8 +11,7 @@ tunnel_t *tcpudpconnectorSelectUpStreamTunnel(tunnel_t *t, line_t *l)
         return NULL;
 
     addresscontextSetTransportOffer(destination, transport);
-    return transport == kAddressContextTransportTcp ? tcpconnectorTunnelGetEntryTunnel(ts->tcp_connector)
-                                                    : udpconnectorTunnelGetEntryTunnel(ts->udp_connector);
+    return transport == kAddressContextTransportTcp ? ts->tcp_entry : ts->udp_entry;
 }
 
 tunnel_t *tcpudpconnectorGetSelectedUpStreamTunnel(tunnel_t *t, line_t *l)

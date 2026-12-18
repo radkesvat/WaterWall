@@ -1,12 +1,13 @@
 #include "structure.h"
 
-void obfuscatorserverLinestateInitialize(obfuscatorserver_lstate_t *ls, line_t *l, bool from_downstream)
+void obfuscatorserverLinestateInitialize(obfuscatorserver_lstate_t *ls, line_t *l)
 {
-    *ls = (obfuscatorserver_lstate_t) {.read_stream                 = bufferstreamCreate(lineGetBufferPool(l), 0),
-                                       .initialized_from_downstream = from_downstream};
+    ls->read_stream = bufferstreamCreate(lineGetBufferPool(l), 0);
 }
-void obfuscatorserverLinestateDestroy(obfuscatorserver_lstate_t *ls)
+
+void obfuscatorserverLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    obfuscatorserver_lstate_t *ls = lineGetState(l, t);
     bufferstreamDestroy(&ls->read_stream);
     lineZeroState(ls, sizeof(*ls));
 }

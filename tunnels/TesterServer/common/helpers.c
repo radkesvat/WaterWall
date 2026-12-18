@@ -470,22 +470,35 @@ static bool testerserverDecodePacketIpv4(tunnel_t *t, sbuf_t *buf, testerserver_
     return true;
 }
 
-/*
- * Category B (orderly runtime failure): the test driver has reached a verdict,
- * so the process must end, but this runs on an arbitrary worker with the caller
- * still owning its callback frame. Request an orderly shutdown and return; every
- * caller returns immediately afterwards, and worker 0 performs the real
- * teardown. Impossible internal states must not come here - they hard-abort.
- */
-void testerserverFail(tunnel_t *t, line_t *l, const char *reason)
+static void testerserverReleaseStream(tunnel_t *t, line_t *l)
+{
+    testerserverLinestateDestroy(lineGetState(l, t));
+}
+
+void testerserverReportFailure(line_t *l, const char *reason)
 {
     LOGE("TesterServer: worker %u failed: %s", (unsigned int) lineGetWID(l), reason);
-    discard t;
-
     if (! requestProgramShutdown(1))
     {
         LOGF("TesterServer: worker %u failed: %s; orderly shutdown unavailable", (unsigned int) lineGetWID(l), reason);
         abortProgramNow(1);
+    }
+}
+
+/* A local failure must retire the borrower even while shutdown waits
+ * for the coordinator. A received Finish only reports the verdict. */
+void testerserverFail(tunnel_t *t, line_t *l, const char *reason)
+{
+    testerserver_tstate_t *ts = tunnelGetState(t);
+    testerserverReportFailure(l, reason);
+    if (ts->packet_mode)
+    {
+        testerserver_lstate_t *ls = lineGetState(l, t);
+        ls->terminal_failure      = true;
+    }
+    else
+    {
+        tunnelCloseFrom(t, l, testerserverReleaseStream);
     }
 }
 
@@ -795,31 +808,6 @@ void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbu
     testerserverScheduleResponseSend(t, l, ls);
 }
 
-static void testerserverFailResponseProgressAdmission(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
-{
-    testerserver_tstate_t *ts = tunnelGetState(t);
-
-    if (ts->packet_mode)
-    {
-        /* The chain owns this persistent packet line. Record a terminal local
-         * verdict so no later packet callback can restart response progress;
-         * owner-worker Stop remains responsible for the queued buffers and
-         * line state. A packet-line Finish would be a contract violation for
-         * the peer rather than an orderly failure signal. */
-        ls->terminal_failure = true;
-        testerserverFail(t, l, "response progress task admission failed");
-        return;
-    }
-
-    LOGF("TesterServer: response progress cannot continue after required task admission failed");
-    testerserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-    if (! requestProgramShutdown(1))
-    {
-        abortProgramNow(1);
-    }
-}
-
 void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
@@ -847,7 +835,7 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
     {
         ls->response_send_scheduled = false;
         LOGE("TesterServer: failed to schedule response progress");
-        testerserverFailResponseProgressAdmission(t, l, ls);
+        testerserverFail(t, l, "response progress task admission failed");
     }
     else
     {
@@ -855,10 +843,60 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
     }
 }
 
+static void testerserverBurstSettled(void *userdata)
+{
+    testerserver_lstate_t       *ls = userdata;
+    tunnel_t                    *t  = ls->tunnel;
+    line_t                      *l  = ls->line;
+    const testerserver_tstate_t *ts = tunnelGetState(t);
+    if (ts->packet_mode)
+    {
+        ls->response_send_scheduled = false;
+        if (ls->terminal_failure)
+            return;
+        const uint8_t count = testerserverGetChunkCount(t);
+        if (ls->request_rx_index == count && ls->response_tx_index == count &&
+            bufferqueueGetEntryCount(&ls->response_queue) == 0)
+            ls->response_sent = true;
+        else
+            testerserverScheduleResponseSend(t, l, ls);
+        return;
+    }
+    if (ls->response_paused || ls->response_tx_index == ls->request_rx_index)
+    {
+        ls->response_send_scheduled = false;
+        ls->split_payloads_sent     = 0;
+        return;
+    }
+
+    // A queued request can extend the writable prefix. Resume must not
+    // start a second sender or bypass the configured inter-burst delay.
+    if (ts->max_payload_size == 0 || ls->split_payloads_sent < ts->split_payload_burst)
+    {
+        ls->response_send_scheduled = false;
+        testerserverScheduleResponseSend(t, l, ls);
+        return;
+    }
+
+    ls->split_payloads_sent                = 0;
+    const uint32_t                  delay  = ts->split_payload_delay_ms;
+    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerserverResponseSendTask, delay, t, NULL);
+    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
+    {
+        ls->response_send_scheduled = false;
+        LOGE("TesterServer: failed to schedule split response progress");
+        testerserverFail(t, l, "response progress task admission failed");
+    }
+    else
+    {
+        assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
+    }
+}
+
 void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->read_stream.pool == NULL)
+    if (ls->terminal_failure || ! ls->response_send_scheduled)
     {
         return;
     }
@@ -866,11 +904,14 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
     testerserver_tstate_t *ts   = tunnelGetState(t);
     buffer_pool_t         *pool = lineGetBufferPool(l);
 
+    ls->line   = l;
+    ls->tunnel = t;
     if (ts->packet_mode)
     {
-        ls->response_send_scheduled = false;
         while (! ls->response_paused && bufferqueueGetEntryCount(&ls->response_queue) > 0)
         {
+            if (! tunnelDispatchCanStartBatch(l))
+                break;
             LineTaskFnWithBuf send_response =
                 ls->response_to_next ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
             sbuf_t *buf = bufferqueuePopFront(&ls->response_queue);
@@ -881,25 +922,22 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
                 LOGF("TesterServer: packet line died during packet-mode response send");
                 abortProgramNow(1);
             }
+            /* The reply can bring back a rejected request before this
+             * handoff returns. Stop owns the rest of the packet queue. */
+            if (ls->terminal_failure)
+            {
+                ls->response_send_scheduled = false;
+                return;
+            }
         }
 
-        const uint8_t chunk_count = testerserverGetChunkCount(t);
-
-        if (ls->request_rx_index == chunk_count && ls->response_tx_index == chunk_count &&
-            bufferqueueGetEntryCount(&ls->response_queue) == 0)
-        {
-            ls->response_sent = true;
-        }
-
+        if (! tunnelAfterFeedback(l, &ls->feedback, testerserverBurstSettled, ls))
+            ls->response_send_scheduled = false;
         return;
     }
 
-    /* A nested request or Resume shares this sender and its split delay. */
-    assert(ls->response_send_scheduled);
-    const uint8_t chunk_count         = testerserverGetChunkCount(t);
-    uint32_t      split_payloads_sent = 0;
-
-    while (! ls->response_paused && ls->response_tx_index < ls->request_rx_index)
+    const uint8_t chunk_count = testerserverGetChunkCount(t);
+    while (! ls->response_paused && ls->response_tx_index < ls->request_rx_index && tunnelDispatchCanStartBatch(l))
     {
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
         uint32_t remaining  = chunk_size - ls->response_tx_offset;
@@ -931,31 +969,12 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
             ls->response_sent = ls->response_tx_index == chunk_count;
         }
 
-        /* The previous tunnel can retire this endpoint before Finish reaches the line owner. */
-        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) || ls->read_stream.pool == NULL)
-        {
-            return;
-        }
-
-        ++split_payloads_sent;
-        if (ts->max_payload_size > 0 && split_payloads_sent >= ts->split_payload_burst && ! ls->response_paused &&
-            ls->response_tx_index < ls->request_rx_index)
-        {
-            const uint32_t                  delay = ts->split_payload_delay_ms;
-            const line_task_submit_result_e result =
-                lineScheduleDelayedTask(l, testerserverResponseSendTask, delay, t, NULL);
-            if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-            {
-                ls->response_send_scheduled = false;
-                LOGE("TesterServer: failed to schedule split response progress");
-                testerserverFailResponseProgressAdmission(t, l, ls);
-            }
-            else
-            {
-                assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
-            }
-            return;
-        }
+        tunnelPrevDownStreamPayload(t, l, buf);
+        if (ts->max_payload_size > 0 && ++ls->split_payloads_sent >= ts->split_payload_burst)
+            break;
     }
-    ls->response_send_scheduled = false;
+    if (ls->response_sent)
+        ls->response_send_scheduled = false;
+    else if (! tunnelAfterFeedback(l, &ls->feedback, testerserverBurstSettled, ls))
+        ls->response_send_scheduled = false;
 }

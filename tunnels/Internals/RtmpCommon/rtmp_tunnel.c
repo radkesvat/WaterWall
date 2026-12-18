@@ -29,14 +29,17 @@ typedef struct rtmp_lstate_s
     wloop_t            *loop;
     wtimer_t           *timer;
     wloop_deferred_t    pump_deferred;
+    tunnel_feedback_t   pump_feedback;
     uint64_t            started_us;
     uint64_t            deadline_us;
+    uint8_t             pump_work;
     rtmp_deadline_t     deadline : 8;
     rtmp_close_origin_t draining_from : 8;
-    bool                pumping : 1;
+    bool                independent_pump : 1;
     bool                next_admitted : 1;
 
     /* Pressure on application input, toward the carrier. */
+    bool defer_app_resume : 1;
     bool deferred_carrier_pause : 1;
     bool carrier_write_paused : 1;
     bool application_read_paused : 1;
@@ -56,42 +59,49 @@ static void rtmpCancelDeadline(rtmp_lstate_t *ls)
 
 static void rtmpCancelWakeups(rtmp_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->pump_feedback);
     if (wloopDeferPending(&ls->pump_deferred))
         discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
     rtmpCancelDeadline(ls);
 }
 
-static void rtmpClose(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
+static void rtmpDestroyLine(tunnel_t *t, line_t *l)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    const bool     finish_next =
-        origin != kRtmpCloseFromNext && ls->draining_from != kRtmpCloseFromNext && ls->next_admitted;
-    const bool finish_prev = origin != kRtmpCloseFromPrev && ls->draining_from != kRtmpCloseFromPrev;
-
-    lineRef(l);
-    /* The borrowed line keeps this embedded record alive until Finish. */
     rtmpCancelWakeups(ls);
     if (ls->session != NULL)
-    {
         rtmpSessionDestroy(ls->session);
-    }
     lineZeroState(ls, sizeof(*ls));
+}
 
-    if (finish_next)
+/* An independent pump has no active slot. Same-direction input can
+ * enter it inline and close locally on a session limit failure. */
+static bool pumpStopped(tunnel_t *t, line_t *l, bool independent)
+{
+    return independent && ! lineCanStartWork(l, t);
+}
+
+static void rtmpClose(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
+{
+    if (origin == kRtmpCloseLocal)
     {
-        tunnelNextUpStreamFinish(t, l);
+        tunnelCloseFrom(t, l, rtmpDestroyLine);
+        return;
     }
-    if (finish_prev && lineIsAlive(l))
-    {
+    const rtmp_lstate_t *ls            = lineGetState(l, t);
+    bool                 next_admitted = ls->next_admitted;
+    rtmpDestroyLine(t, l);
+    if (origin == kRtmpCloseFromNext)
         tunnelPrevDownStreamFinish(t, l);
-    }
-    lineUnref(l);
+    else if (next_admitted)
+        tunnelNextUpStreamFinish(t, l);
 }
 
 static void rtmpFail(tunnel_t *t, line_t *l, const char *reason)
 {
     LOGW("%s: %s", tunnelGetNode(t)->type, reason);
-    rtmpClose(t, l, kRtmpCloseLocal);
+    const rtmp_lstate_t *ls = lineGetState(l, t);
+    rtmpClose(t, l, ls->draining_from == kRtmpOpen ? kRtmpCloseLocal : ls->draining_from);
 }
 
 static void rtmpTimeout(rtmp_lstate_t *ls)
@@ -108,7 +118,8 @@ static void rtmpDeadlineExpired(wtimer_t *timer)
 
     /* The event loop releases the executing one-shot. */
     ls->timer = NULL;
-    rtmpTimeout(ls);
+    if (lineCanStartWork(ls->line, ls->tunnel))
+        rtmpTimeout(ls);
 }
 
 static bool rtmpSetDeadline(rtmp_lstate_t *ls, rtmp_deadline_t deadline, uint32_t delay_ms)
@@ -159,27 +170,21 @@ static bool rtmpUpdateSendDeadline(rtmp_lstate_t *ls, const rtmp_tstate_t *ts, b
     return rtmpSetDeadline(ls, kRtmpSendDeadline, ts->settings.send_timeout_ms);
 }
 
-/* Dispatch callers retain the exact line while checking this predicate. */
-static bool rtmpLineIsLive(const rtmp_lstate_t *ls, line_t *l)
-{
-    return lineIsAlive(l) && ls->session != NULL;
-}
-
 static bool rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
 {
     if (ts->role == kRtmpServerRole && ! ls->next_admitted)
     {
-        return true;
+        return false;
     }
     const bool received = ls->carrier_write_paused && ! ls->deferred_carrier_pause;
-    const bool paused   = received || rtmpSessionHasTxTail(ls->session);
+    const bool paused   = received || ls->defer_app_resume || rtmpSessionHasTxTail(ls->session);
     if (ls->application_read_paused == paused)
     {
-        return true;
+        return false;
     }
     ls->application_read_paused = paused;
     ts->output->application_pressure(t, l, paused);
-    return rtmpLineIsLive(ls, l);
+    return true;
 }
 
 static bool rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
@@ -193,11 +198,11 @@ static bool rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls
                         rtmpSessionIsActive(ls->session) && ! reading_for_ack;
     if (ls->carrier_read_paused == paused)
     {
-        return true;
+        return false;
     }
     ls->carrier_read_paused = paused;
     ts->output->carrier_pressure(t, l, paused);
-    return rtmpLineIsLive(ls, l);
+    return true;
 }
 
 static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool wire, size_t length)
@@ -234,33 +239,33 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
         rtmpFail(t, l, "could not update the application output deadline");
         return false;
     }
+    /* A last write can cause a reverse Pause. Keep the existing producer
+     * hold until that feedback has had its turn. */
+    if (sent_application_data && ! rtmpSessionHasTxTail(ls->session))
+        ls->defer_app_resume = true;
     if (wire)
         ts->output->wire_payload(t, l, buf);
     else
         ts->output->application_payload(t, l, buf);
-    return rtmpLineIsLive(ls, l);
+    return true;
 }
 
-/* Finish the finite accepted receive batch before notifying the application.
- * Reject reentrant input before any handoff; nested Finish may retire the
- * session. The receive-only parser never writes or resumes a finished carrier. */
-static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
+/* Terminal input has a finite bound. A received Finish can still submit
+ * complete application bytes before forwarding Finish. At an independent
+ * EOF an earlier relay can finish this idle slot in the same direction. */
+static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin, bool independent)
 {
     rtmp_lstate_t       *ls = lineGetState(l, t);
     const rtmp_tstate_t *ts = tunnelGetState(t);
-    lineRef(l);
-    ls->draining_from = origin;
+    ls->draining_from       = origin;
     rtmpCancelWakeups(ls);
-    for (;;)
+    while (tunnelNeighborIsAttached(t, l, ts->role == kRtmpServerRole))
     {
         const size_t length = rtmpSessionPeekPlain(ls->session);
         if (length != 0)
         {
-            if (! rtmpSend(t, l, ls, ts, false, length))
-            {
-                lineUnref(l);
+            if (! rtmpSend(t, l, ls, ts, false, length) || (independent && ! lineCanStartWork(l, t)))
                 return;
-            }
             continue;
         }
         bool progress;
@@ -268,19 +273,88 @@ static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin
             break;
     }
     rtmpClose(t, l, origin);
-    lineUnref(l);
 }
 
-static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
-{
-    ls->next_admitted = true;
-    tunnelNextUpStreamInit(t, l);
-    if (! rtmpLineIsLive(ls, l))
-        return false;
+static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, bool independent);
+static void rtmpPumpDeferred(void *userdata);
 
-    ls->deferred_carrier_pause = false;
-    if (! rtmpPublishAppPressure(t, l, ls, ts))
+static void rtmpYield(rtmp_lstate_t *ls)
+{
+    ls->independent_pump = false;
+    /* Quiescence can cancel or refuse this wake. The borrowed slot and
+     * its bounded receive batch remain available to carrier Finish. */
+    discard wloopDefer(ls->loop, &ls->pump_deferred, rtmpPumpDeferred, ls);
+}
+
+static void rtmpPumpAfterFeedback(void *userdata)
+{
+    rtmp_lstate_t *ls = userdata;
+    tunnel_t      *t  = ls->tunnel;
+    line_t        *l  = ls->line;
+    if (! lineCanStartWork(l, t))
+        return;
+    ls->defer_app_resume = false;
+    rtmpPump(t, l, ls, true);
+}
+
+static void rtmpWaitForFeedback(rtmp_lstate_t *ls)
+{
+    ls->independent_pump = false;
+    /* A reverse refill and its Pause can span a dispatch quantum. Keep
+     * the same work budget until the pump actually yields to the loop. */
+    const bool waiting = tunnelAfterFeedback(ls->line, &ls->pump_feedback, rtmpPumpAfterFeedback, ls);
+    discard    waiting;
+}
+
+static void rtmpPumpDeferred(void *userdata)
+{
+    rtmp_lstate_t *ls = userdata;
+    ls->pump_work     = 0;
+    rtmpWaitForFeedback(ls);
+}
+
+static bool rtmpPumpPending(const rtmp_lstate_t *ls)
+{
+    return ls->independent_pump || wloopDeferPending(&ls->pump_deferred) || tunnelFeedbackPending(&ls->pump_feedback);
+}
+
+static void rtmpPressureChanged(rtmp_lstate_t *ls, bool paused)
+{
+    /* A Resume can be revoked in this same worker callback. During
+     * owner drain there is no future wake to check a send deadline. */
+    if (! paused && ! rtmpPumpPending(ls) && ! wloopIsQuiescing(ls->loop))
+        rtmpPumpDeferred(ls);
+    else
+        rtmpPump(ls->tunnel, ls->line, ls, false);
+}
+
+static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool independent)
+{
+    if (! ls->next_admitted)
+    {
+        ls->next_admitted = true;
+        tunnelNextUpStreamInit(t, l);
+        if (pumpStopped(t, l, independent))
+            return false;
+    }
+    /* A delayed Init still owes its ordered delivery. Do not
+     * accept a publication whose service retired from inside Init. */
+    if (! tunnelNeighborIsAttached(t, l, true))
+    {
+        rtmpYield(ls);
         return false;
+    }
+    ls->deferred_carrier_pause = false;
+    if (rtmpPublishAppPressure(t, l, ls, ts))
+    {
+        if (pumpStopped(t, l, independent))
+            return false;
+        if (! tunnelNeighborIsAttached(t, l, true))
+        {
+            rtmpYield(ls);
+            return false;
+        }
+    }
 
     /* The backend may need application bytes to establish its transport. */
     if (! rtmpSessionAccept(ls->session))
@@ -291,62 +365,66 @@ static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, con
     return true;
 }
 
-static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls);
-
-static void rtmpPumpDeferred(void *userdata)
-{
-    rtmp_lstate_t *ls = userdata;
-    rtmpPump(ls->tunnel, ls->line, ls);
-}
-
-static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
+static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, bool independent)
 {
     const rtmp_tstate_t *ts = tunnelGetState(t);
-    if (ls->pumping || wloopDeferPending(&ls->pump_deferred))
+    if (rtmpPumpPending(ls))
     {
-        /* A nested or newly queued payload leaves the current continuation
-         * in charge. Publish its producer hold before returning. */
-        lineRef(l);
-        discard rtmpPublishAppPressure(t, l, ls, ts);
-        lineUnref(l);
+        /* More input can arrive while a batch awaits feedback. Hold a
+         * growing producer now. Only the pump can consume the backlog. */
+        if (! ls->application_read_paused)
+            rtmpPublishAppPressure(t, l, ls, ts);
+        if (rtmpSessionPendingRx(ls->session) >= RTMP_SESSION_HIGH_WATER && ! ls->carrier_read_paused)
+            rtmpPublishCarrierPressure(t, l, ls, ts);
         return;
     }
-
-    lineRef(l);
-    ls->pumping   = true;
-    unsigned work = 0;
-    /* Output and Resume callbacks can synchronously refill the session. Bound
-     * this turn even when its memory usage stays below the session limits. */
-    for (; work < kRtmpPumpWorkLimit; ++work)
+    ls->independent_pump = independent;
+    if (! independent)
+        ls->pump_work = 0;
+    while (ls->pump_work < kRtmpPumpWorkLimit)
     {
         const uint64_t now = getHRTimeUs();
         if (ls->deadline != kRtmpNoDeadline && now >= ls->deadline_us)
         {
             rtmpTimeout(ls);
-            goto done;
+            return;
         }
         if (ls->deadline == kRtmpSetupDeadline && rtmpSessionIsActive(ls->session))
         {
             rtmpCancelDeadline(ls);
         }
-        if (! rtmpPublishAppPressure(t, l, ls, ts) || ! rtmpPublishCarrierPressure(t, l, ls, ts))
+        if (rtmpPublishAppPressure(t, l, ls, ts) && pumpStopped(t, l, independent))
+            return;
+        if (rtmpPublishCarrierPressure(t, l, ls, ts) && pumpStopped(t, l, independent))
+            return;
+        if (independent && ! tunnelDispatchCanStartBatch(l))
         {
-            goto done;
+            rtmpWaitForFeedback(ls);
+            return;
         }
 
+        ++ls->pump_work;
         if (rtmpSessionPublishPending(ls->session))
         {
-            if (! rtmpAcceptPublication(t, l, ls, ts))
-                goto done;
+            if (! rtmpAcceptPublication(t, l, ls, ts, independent))
+                return;
             continue;
         }
 
         const size_t wire = rtmpSessionPeekWire(ls->session);
         if (wire != 0)
         {
-            if (! rtmpSend(t, l, ls, ts, true, wire))
+            if (! rtmpSend(t, l, ls, ts, true, wire) || pumpStopped(t, l, independent))
+                return;
+            if (ls->defer_app_resume && tunnelDispatchCanStartBatch(l))
+                ls->defer_app_resume = false;
+            if (ls->defer_app_resume && ! wloopIsQuiescing(ls->loop))
             {
-                goto done;
+                if (independent)
+                    rtmpWaitForFeedback(ls);
+                else
+                    rtmpYield(ls);
+                return;
             }
             continue;
         }
@@ -356,9 +434,18 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
         const size_t plain = ls->application_write_paused ? 0 : rtmpSessionPeekPlain(ls->session);
         if (plain != 0)
         {
-            if (! rtmpSend(t, l, ls, ts, false, plain))
+            if (! rtmpSend(t, l, ls, ts, false, plain) || pumpStopped(t, l, independent))
+                return;
+            /* The consumer can Pause on this exact record. At a flow
+             * boundary its signal is queued, even if delivery ran inline. */
+            if ((rtmpSessionPendingRx(ls->session) != 0 || ls->rx_high_water_reached) &&
+                ! tunnelDispatchCanStartBatch(l))
             {
-                goto done;
+                if (independent)
+                    rtmpWaitForFeedback(ls);
+                else
+                    rtmpYield(ls);
+                return;
             }
             continue;
         }
@@ -367,35 +454,29 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
         if (! rtmpSessionStep(ls->session, (uint32_t) ((now - ls->started_us) / 1000U), &progress))
         {
             rtmpFail(t, l, "RTMP protocol or session limit failure");
-            goto done;
+            return;
         }
         /* Settle terminal input and credit stalls even on the last step of this turn. */
         if (rtmpSessionPeerClosed(ls->session))
         {
-            rtmpFinishReceive(t, l, kRtmpCloseLocal);
-            goto done;
+            rtmpFinishReceive(t, l, kRtmpCloseLocal, independent);
+            return;
         }
         if (! rtmpUpdateSendDeadline(ls, ts, false))
         {
             rtmpFail(t, l, "could not arm the application output deadline");
-            goto done;
+            return;
         }
         if (! progress)
-            break;
+        {
+            ls->independent_pump = false;
+            return;
+        }
     }
-    if (work == kRtmpPumpWorkLimit)
-    {
-        /* The last step may have opened or closed the ACK read window. The
-         * loop polls before deferred callbacks run, so publish that change now. */
-        if (! rtmpPublishCarrierPressure(t, l, ls, ts))
-            goto done;
-        /* Quiescence may cancel or refuse the continuation. Keep the borrowed
-         * session and its accepted input for synchronous carrier Finish. */
-        discard wloopDefer(ls->loop, &ls->pump_deferred, rtmpPumpDeferred, ls);
-    }
-    ls->pumping = false;
-done:
-    lineUnref(l);
+    /* The last step may have opened or closed the ACK read window. The
+     * loop polls before deferred callbacks run, so publish that change now. */
+    if (! rtmpPublishCarrierPressure(t, l, ls, ts) || ! pumpStopped(t, l, independent))
+        rtmpYield(ls);
 }
 
 bool rtmpInitLine(tunnel_t *t, line_t *l)
@@ -410,7 +491,7 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return false;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
@@ -433,19 +514,12 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
 void rtmpStartCarrier(tunnel_t *t, line_t *l)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    lineRef(l);
-    ls->pumping       = true;
     ls->next_admitted = true;
     tunnelNextUpStreamInit(t, l);
-    if (rtmpLineIsLive(ls, l))
-    {
-        ls->pumping = false;
-        if (rtmpSessionStart(ls->session))
-            rtmpPump(t, l, ls);
-        else
-            rtmpFail(t, l, "could not start the RTMP handshake");
-    }
-    lineUnref(l);
+    if (rtmpSessionStart(ls->session))
+        rtmpPump(t, l, ls, false);
+    else
+        rtmpFail(t, l, "could not start the RTMP handshake");
 }
 
 void rtmpNextEstablished(tunnel_t *t, line_t *l)
@@ -465,52 +539,40 @@ static bool rtmpCanAcceptInput(const rtmp_lstate_t *ls)
     return ls->session != NULL && ls->draining_from == kRtmpOpen;
 }
 
-static bool rtmpAdmitPayload(line_t *l, const rtmp_lstate_t *ls, sbuf_t *buf)
+static void rtmpQueuePayload(tunnel_t *t, line_t *l, sbuf_t *buf, bool application)
 {
+    rtmp_lstate_t *ls = lineGetState(l, t);
     if (! rtmpCanAcceptInput(ls))
     {
         lineReuseBuffer(l, buf);
-        return false;
+        return;
     }
-    return true;
-}
-
-typedef bool (*rtmp_queue_input_fn)(rtmp_session_t *session, const uint8_t *bytes, size_t length);
-
-static void rtmpQueuePayload(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, sbuf_t *buf, rtmp_queue_input_fn enqueue)
-{
+    assert((((const rtmp_tstate_t *) tunnelGetState(t))->role == kRtmpClientRole) == application || ls->next_admitted);
     if (sbufIsSplice(buf))
     {
         lineReuseBuffer(l, buf);
         rtmpFail(t, l, "received a nonresident buffer");
         return;
     }
-    const bool queued = enqueue(ls->session, sbufGetRawPtr(buf), sbufGetLength(buf));
+    const bool queued = application ? rtmpSessionQueuePlain(ls->session, sbufGetRawPtr(buf), sbufGetLength(buf))
+                                    : rtmpSessionQueueCarrier(ls->session, sbufGetRawPtr(buf), sbufGetLength(buf));
     lineReuseBuffer(l, buf);
     if (! queued)
     {
         rtmpFail(t, l, "pending stream input exceeded its limit");
         return;
     }
-    rtmpPump(t, l, ls);
+    rtmpPump(t, l, ls, false);
 }
 
 void rtmpSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    rtmp_lstate_t *ls = lineGetState(l, t);
-    if (! rtmpAdmitPayload(l, ls, buf))
-        return;
-    assert(((const rtmp_tstate_t *) tunnelGetState(t))->role == kRtmpClientRole || ls->next_admitted);
-    rtmpQueuePayload(t, l, ls, buf, rtmpSessionQueuePlain);
+    rtmpQueuePayload(t, l, buf, true);
 }
 
 void rtmpSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    rtmp_lstate_t *ls = lineGetState(l, t);
-    if (! rtmpAdmitPayload(l, ls, buf))
-        return;
-    assert(((const rtmp_tstate_t *) tunnelGetState(t))->role == kRtmpServerRole || ls->next_admitted);
-    rtmpQueuePayload(t, l, ls, buf, rtmpSessionQueueCarrier);
+    rtmpQueuePayload(t, l, buf, false);
 }
 
 void rtmpSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
@@ -519,7 +581,7 @@ void rtmpSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
     if (! rtmpCanAcceptInput(ls))
         return;
     ls->application_write_paused = paused;
-    rtmpPump(t, l, ls);
+    rtmpPressureChanged(ls, paused);
 }
 
 void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
@@ -530,32 +592,21 @@ void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     ls->carrier_write_paused   = paused;
     ls->deferred_carrier_pause = ts->role == kRtmpServerRole && paused && ! ls->next_admitted;
-    rtmpPump(t, l, ls);
+    rtmpPressureChanged(ls, paused);
 }
 
-/* rtmpClose clears the slot before notifying next, then prev. Only prev can
- * still send its first Finish once the slot has been cleared. */
 void rtmpApplicationFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
-    rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->session == NULL && origin == kRtmpCloseFromPrev)
-        return;
-    assert(ls->session != NULL && (origin != kRtmpCloseFromNext || ls->next_admitted));
     rtmpClose(t, l, origin);
 }
 
 void rtmpCarrierFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->session == NULL && origin == kRtmpCloseFromPrev)
-        return;
-    assert(ls->session != NULL && (origin != kRtmpCloseFromNext || ls->next_admitted));
     if (ls->draining_from == kRtmpOpen)
-    {
-        rtmpFinishReceive(t, l, origin);
-        return;
-    }
-    rtmpClose(t, l, origin);
+        rtmpFinishReceive(t, l, origin, false);
+    else
+        rtmpClose(t, l, origin);
 }
 
 tunnel_t *rtmpTunnelCreate(node_t *node, const rtmp_settings_t *settings, rtmp_role_t role, const rtmp_output_t *output)

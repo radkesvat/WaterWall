@@ -1,96 +1,120 @@
 #include "structure.h"
 
-bool halfduplexserverPairAlive(tunnel_t *t, line_t *main, line_t *upload, line_t *download)
+void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
 {
-    if (! lineIsAlive(main) || ! lineIsAlive(upload) || ! lineIsAlive(download))
-        return false;
-    halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    // Detaching either transport also clears its slot on a surviving service line.
-    return ls->upload_line == upload && ls->download_line == download;
+    halfduplexserver_tstate_t *ts     = tunnelGetState(t);
+    halfduplexserver_lstate_t *ls     = lineGetState(main, t);
+    halfduplexserver_worker_t *worker = &ts->workers[lineGetWID(main)];
+    ls->state                         = kCsService;
+    ls->ingress_tunnel                = t;
+    ls->service_link                  = &worker->services;
+    ls->next_service                  = worker->services;
+    if (ls->next_service != NULL)
+        ls->next_service->service_link = &ls->next_service;
+    worker->services = ls;
 }
 
-void halfduplexserverAbortPair(tunnel_t *t, line_t *main)
+static sbuf_t *takeStartupTail(halfduplexserver_lstate_t *ls)
 {
-    halfduplexserver_lstate_t *ls            = lineGetState(main, t);
-    line_t                    *upload        = ls->upload_line;
-    tunnel_t                  *upload_tunnel = ls->upload_tunnel;
-    lineRef(upload);
-    // Internal refusal closes both directions. The normal upload-close path
-    // detaches the association and settles main storage before next callbacks.
-    halfduplexserverAbortDirectTransportPair(upload_tunnel, upload, false);
-    if (lineIsAlive(upload))
-        tunnelPrevDownStreamFinish(upload_tunnel, upload);
-    lineUnref(upload);
-}
-
-void halfduplexserverReplayStartup(tunnel_t *t, line_t *main)
-{
-    halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    if (ls->startup_initializing || ls->startup_dispatching || ls->next_paused)
-        return;
-    line_t *upload   = ls->upload_line;
-    line_t *download = ls->download_line;
-    lineRef(main);
-    lineRef(upload);
-    lineRef(download);
-    ls->startup_dispatching = true;
-    if (ls->startup_active)
+    if (bufferqueueGetEntryCount(&ls->startup_pending) == 1)
+        return bufferqueuePopFront(&ls->startup_pending);
+    const size_t length = bufferqueueGetLength(&ls->startup_pending);
+    assert(length <= kHalfDuplexServerStartupBytes);
+    sbuf_t *tail = bufferpoolGetBestFit(ls->startup_pool, length, bufferpoolGetLargeBufferPadding(ls->startup_pool));
+    sbuf_t *entry;
+    while ((entry = bufferqueuePopFront(&ls->startup_pending)) != NULL)
     {
-        sbuf_t *initial     = ls->startup_initial;
-        ls->startup_initial = NULL;
-        if (initial != NULL)
+        assert(! sbufIsSplice(entry));
+        sbufConcatNoCheck(tail, entry);
+        bufferpoolReuseBuffer(ls->startup_pool, entry);
+    }
+    return tail;
+}
+
+/* The service owns preparation through Init, permission feedback and
+ * the last startup write. A subsequent upload Finish can transfer this
+ * same work to the service's independently timed drain. */
+static void replayStartup(void *userdata)
+{
+    halfduplexserver_lstate_t *ls   = userdata;
+    tunnel_t                  *t    = ls->ingress_tunnel;
+    line_t                    *main = ls->main_line;
+    if (! lineCanStartWork(main, t) || ls->state != kCsService)
+        return;
+    // Only the service receives feedback from these writes. Its reverse
+    // callbacks and any upload handoff wait for this owner wake to return.
+    const bool draining  = closeDrainIsActive(&ls->close_drain);
+    unsigned remaining = 64;
+    for (;;)
+    {
+        if (draining && closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            tunnelNextUpStreamPayload(t, main, initial);
-            if (! halfduplexserverPairAlive(t, main, upload, download))
-                goto done;
-            if (ls->next_paused)
-                goto live_done;
+            halfduplexserverCloseGroup(t, main, NULL, "service close drain deadline ended");
+            break;
         }
-        // No callbacks while preparing the complete admitted tail. At most one
-        // more Payload is needed, even if that callback generates further input.
-        sbuf_t *tail = NULL;
-        if (bufferqueueGetEntryCount(&ls->startup_pending) == 1)
-            tail = bufferqueuePopFront(&ls->startup_pending);
-        else if (bufferqueueGetEntryCount(&ls->startup_pending) != 0)
+        if (remaining-- == 0)
         {
-            const size_t length = bufferqueueGetLength(&ls->startup_pending);
-            assert(length <= kHalfDuplexServerStartupBytes);
-            tail = bufferpoolGetBestFit(ls->startup_pool, length, bufferpoolGetLargeBufferPadding(ls->startup_pool));
-            sbuf_t *entry;
-            while ((entry = bufferqueuePopFront(&ls->startup_pending)) != NULL)
+            halfduplexserverScheduleStartup(t, main);
+            return;
+        }
+        // A service write can queue pressure here, more input on the
+        // upload, or a terminal event on either linked transport.
+        line_t *companion = NULL;
+        if (! draining && ls->upload_line != NULL && tunnelDispatchHasFeedback(ls->upload_line))
+            companion = ls->upload_line;
+        else if (! draining && ls->download_line != NULL && tunnelDispatchHasFeedback(ls->download_line))
+            companion = ls->download_line;
+        if (companion != NULL || tunnelDispatchHasFeedback(main))
+        {
+            const bool waiting = tunnelAfterLinkedFeedback(main, companion, &ls->startup_feedback, replayStartup, ls);
+            discard    waiting; // Worker Stop owns the service if quiescence refuses.
+            return;
+        }
+        if (ls->startup_initial == NULL && bufferqueueGetEntryCount(&ls->startup_pending) == 0)
+        {
+            ls->startup_active = false;
+            bufferbudgetAssertEmpty(&ls->startup_budget);
+            if (draining)
+                halfduplexserverCloseGroup(t, main, NULL, NULL);
+            else if (! ls->next_paused && ls->source_paused)
             {
-                assert(! sbufIsSplice(entry));
-                sbufConcatNoCheck(tail, entry);
-                bufferpoolReuseBuffer(ls->startup_pool, entry);
+                ls->source_paused = false;
+                tunnelPrevDownStreamResume(ls->upload_tunnel, ls->upload_line);
+            }
+            break;
+        }
+        if (ls->next_paused)
+        {
+            if (draining && ! closeDrainArm(&ls->close_drain, getCurrentWorkerLoop()))
+                halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
+            break;
+        }
+
+        sbuf_t *buf         = ls->startup_initial;
+        ls->startup_initial = NULL;
+        if (buf == NULL)
+        {
+            if (draining)
+                buf = bufferqueuePopFront(&ls->startup_pending);
+            else
+            {
+                buf                = takeStartupTail(ls);
+                // Ready input can follow this tail directly. Keep the
+                // source hold until pressure from the tail settles.
+                ls->startup_active = false;
             }
         }
-        bufferbudgetAssertEmpty(&ls->startup_budget);
-        ls->startup_active = false;
-        if (tail != NULL)
-        {
-            tunnelNextUpStreamPayload(t, main, tail);
-            if (! halfduplexserverPairAlive(t, main, upload, download))
-                goto done;
-        }
+        tunnelNextUpStreamPayload(t, main, buf);
     }
-    // A Resume nested in Init/replay records permission only. Release source
-    // pressure after every older startup byte has reached the next receiver.
-    if (! ls->next_paused && ! ls->startup_active && ls->source_paused)
-    {
-        ls->source_paused       = false;
-        ls->startup_dispatching = false;
-        tunnelPrevDownStreamResume(ls->upload_tunnel, upload);
-        goto done;
-    }
-live_done:
-    ls->startup_dispatching = false;
-done:
-    if (lineIsAlive(main) && closeDrainIsActive(&ls->close_drain))
-    {
-        ls->startup_dispatching = false;
-        halfduplexserverPumpClose(t, main);
-    }
-    lineUnref(download);
-    lineUnref(upload);
-    lineUnref(main);
+}
+
+void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main)
+{
+    halfduplexserver_lstate_t *ls = lineGetState(main, t);
+    if (ls->state != kCsService || tunnelFeedbackPending(&ls->startup_feedback) ||
+        wloopDeferPending(&ls->close_deferred))
+        return;
+    /* Quiescence can refuse or cancel this wake. The worker's service
+     * inventory still owns the line, both buffered inputs and its deadline. */
+    discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, replayStartup, ls);
 }

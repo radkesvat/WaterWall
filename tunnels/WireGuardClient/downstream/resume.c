@@ -6,6 +6,6 @@ void wireguardclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
     assert(currentThreadOwnsWorker(0) && state->carrier == l);
     discard l;
     state->paused = false;
-    wireguardclientFlushPending(state);
-    wireguardclientStartPendingHandshake(state);
+    /* Even an empty FIFO can receive fresh demand later in this worker batch. */
+    wireguardclientWaitForCarrier(state);
 }

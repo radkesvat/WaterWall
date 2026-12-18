@@ -24,6 +24,24 @@ Scenario-only helpers remain beside their suite. Public CMake execution and
 portable/Windows registration entry files keep their paths in this directory;
 [cmake/native](../cmake/README.md) contains the explicit registration bodies.
 
+## Callback ordering fixtures
+
+Exercise the [outer callback](../../WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#callback-boundary)
+through a real wake or pending event on its owner. Keep a direct variant
+for operation exit. A direct helper call alone cannot test a captured batch.
+
+- `worker_context_helpers_unit` fills a 256-message batch, surrounds it with
+  raw control and custom work and forces the owner retry path.
+- `tunnel_dispatch_unit` uses `net/tunnel_dispatch_boundary.h` to check a
+  separate pending root, a second loop, fairness yields, linked decisions
+  and ordered socket loss with a pending grant.
+- `wloop_wakeup_pipe`, `wloop_wakeup_socketpair`, `wio_fd_unit` and
+  `iocp_native` cover owner notification, descriptor identity and
+  reclamation. Select the backend registrations available on the target.
+- The TCP and UDP fixtures repeat startup and pressure cases with older
+  queued work. Preserve exact first-read, byte, route, Finish and pool
+  checks when changing the point at which the test observes delivery.
+
 ## Run focused native tests
 
 Select all fixtures that exercise the changed contract and its affected callers.

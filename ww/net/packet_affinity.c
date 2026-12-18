@@ -8,6 +8,7 @@
 #include "objects/node.h"
 #include "packet_batch.h"
 #include "packet_tunnel.h"
+#include "routed_payload.h"
 #include "worker_messages.h"
 
 enum
@@ -26,6 +27,7 @@ typedef struct packet_affinity_record_s
     sbuf_t                          *buf;
     size_t                           charge;
     uint64_t                         token;
+    routing_context_t                route;
 } packet_affinity_record_t;
 
 typedef struct packet_affinity_queue_s
@@ -96,6 +98,7 @@ static void packetAffinityReleaseRecord(packet_affinity_t *affinity, packet_affi
     --affinity->packets;
     affinity->charge -= record->charge;
     mutexUnlock(&affinity->lock);
+    routingcontextReset(&record->route);
     memoryFree(record);
 }
 
@@ -162,12 +165,19 @@ static void packetAffinityDrain(worker_t *worker, packet_affinity_queue_t *queue
             break;
         ++packets;
         bytes += sbufGetLength(record->buf);
-        if (lineIsAlive(line))
+        if (lineCanStartWork(line, affinity->tunnel))
         {
+            // A destination can already have its own route, including while
+            // draining a same-worker batch reentrantly. Restore it after each
+            // continuation, even if the consumer rewrites either endpoint.
+            routing_context_t saved = line->routing_context;
+            line->routing_context   = record->route;
             if (affinity->tagged_continuation != NULL)
                 affinity->tagged_continuation(affinity->tunnel, line, record->buf, record->token);
             else
                 affinity->continuation(affinity->tunnel, line, record->buf);
+            record->route         = line->routing_context;
+            line->routing_context = saved;
             if (! lineIsAlive(line))
             {
                 LOGF("PacketAffinity: continuation destroyed its worker packet line");
@@ -256,12 +266,17 @@ void packetAffinityDestroy(packet_affinity_t *affinity)
     memoryFree(affinity);
 }
 
+/* A released fragment already owns its route. Other inputs borrow the
+ * source worker's current context only until FIFO admission. */
 static void packetAffinityPublish(packet_affinity_t *affinity, line_t *source_line, sbuf_t *buf, wid_t wid,
-                                  uint64_t token)
+                                  uint64_t token, routing_context_t *staged_route)
 {
     assert(wid < affinity->workers);
     packet_affinity_queue_t *queue  = &affinity->queues[wid];
-    const size_t             charge = sbufGetAllocationCharge(buf) + sizeof(packet_affinity_record_t);
+    const routing_context_t *route  = staged_route == NULL ? &source_line->routing_context : staged_route;
+    const size_t overhead = sizeof(packet_affinity_record_t) - sizeof(*route) + routingcontextSnapshotCharge(route);
+    const size_t storage  = sbufGetAllocationCharge(buf);
+    const size_t charge   = storage > SIZE_MAX - overhead ? SIZE_MAX : storage + overhead;
     mutexLock(&affinity->lock);
     if (queue->closed || affinity->packets == kPacketAffinityPacketLimit ||
         charge > kPacketAffinityChargeLimit - affinity->charge)
@@ -283,11 +298,18 @@ static void packetAffinityPublish(packet_affinity_t *affinity, line_t *source_li
         }
         mutexUnlock(&affinity->lock);
         packetAffinityLogCapacityDrop(affinity, report, sample);
+        lineDiscardPayloadRoute(staged_route);
         lineReuseBuffer(source_line, buf);
         return;
     }
     packet_affinity_record_t *record = memoryAllocate(sizeof(*record));
-    *record                          = (packet_affinity_record_t) {.buf = buf, .charge = charge, .token = token};
+    *record                          = (packet_affinity_record_t) {
+                                 .buf    = buf,
+                                 .charge = charge,
+                                 .token  = token,
+                                 .route  = staged_route == NULL ? routingcontextSnapshot(route) : *staged_route,
+    };
+    memoryFree(staged_route);
     if (queue->tail != NULL)
         queue->tail->next = record;
     else
@@ -348,21 +370,22 @@ void packetAffinityForwardTagged(packet_affinity_t *affinity, line_t *source_lin
             return;
         }
         device_frag_affinity_result_t       fragment;
-        const device_frag_affinity_action_t action =
-            deviceFragAffinityOffer(affinity->fragments, sbufGetRawPtr(buf), sbufGetLength(buf), buf, &fragment);
+        routing_context_t                  *released_routes[kDeviceFragAffinityMaxStagedPerEntry];
+        const device_frag_affinity_action_t action = deviceFragAffinityOfferRouted(
+            affinity->fragments, buf, &source_line->routing_context, &fragment, released_routes);
         if (action == kDeviceFragAffinityConsumedDrop || action == kDeviceFragAffinityStaged)
             return;
         assert(action == kDeviceFragAffinityDispatch);
         for (unsigned i = 0; i < fragment.released_count; ++i)
-            packetAffinityPublish(affinity, source_line, fragment.released[i], fragment.wid, 0);
-        packetAffinityPublish(affinity, source_line, buf, fragment.wid, 0);
+            packetAffinityPublish(affinity, source_line, fragment.released[i], fragment.wid, 0, released_routes[i]);
+        packetAffinityPublish(affinity, source_line, buf, fragment.wid, 0, NULL);
         return;
     }
     wid_t      wid;
     const bool identified = deviceFlowAffineWID(sbufGetRawPtr(buf), sbufGetLength(buf), &wid);
     assert(identified);
     discard identified;
-    packetAffinityPublish(affinity, source_line, buf, wid, token);
+    packetAffinityPublish(affinity, source_line, buf, wid, token, NULL);
 }
 
 void packetAffinityForward(packet_affinity_t *affinity, line_t *source_line, sbuf_t *buf)

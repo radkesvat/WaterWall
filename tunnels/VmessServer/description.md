@@ -293,18 +293,24 @@ Its transport establishment, read preferences and tunnel states start independen
 The extra line represents a lifetime boundary; it adds no socket, dial or user session.
 Managed UserController sees decoded application traffic once, on the service leg.
 
-A service Finish detaches both association links, removes the owner inventory entry,
-clears service state and destroys that exact line before returning. This also applies
-when Finish reenters an active response or Est callback. Accepted response buffers,
-the active response suffix, crypto state and any final framed EOF belong to the separate
-wire line. They drain in FIFO order on that line, then its owner receives Finish once.
-No queued output, pressure signal or decoded request body can target the retired service.
-The response byte and allocation-charge limits remain in force.
+The service can start on a later worker turn. Its target and identity stay
+available while Init waits. Pending pressure and the first decoded bytes
+follow Init in order without waiting for Est. For TCP and UDP, each input
+pass allows up to 64 records including earlier pending deliveries across
+all destinations. The carrier keeps any remaining input within its limits.
 
-Wire closure or a terminal protocol/admission failure settles local buffers and any
-still-attached service synchronously. Worker Stop drains the owned service inventory
-alongside UDP backends; it does not depend on source-owner shutdown order. Normal
-UDP destination recreation and same-line raw fallback retain their existing roles.
+When the service receives Finish, it clears the association and leaves
+the worker inventory. The wire line owns the accepted response buffers,
+any partially emitted response, the crypto state and the optional framed
+EOF. It drains those bytes in order under the response limits, then closes
+once. The handshake timeout applies during authentication only.
+
+Wire loss cancels unsent output and requests service cleanup. Work already
+submitted to another line may settle later. Worker shutdown drains TCP
+services and UDP backends regardless of source-owner shutdown order. During
+worker drain a final same-line write can still follow raw fallback. It
+cannot start a new protected service.
+
 The public `applications` counter still counts authenticated logical associations,
 and `backends` retains its UDP-destination meaning.
 
@@ -318,6 +324,11 @@ Add `fallback-node-name` to select an existing stream branch for unknown
 credentials or unavailable authentication. The original inspected prefix and
 remaining bytes are replayed exactly and in order. No rejected identity is
 published to the fallback branch, and the internal UserController is bypassed.
+
+At zero delay, the server submits the saved bytes in one batch after branch
+Init. When a payload callback starts fallback, the worker delivers any input
+submitted during Init or Pause separately afterward. The server can batch
+these later bytes for the next turn.
 
 Fallback is unavailable after VMess authentication is recognized. Replayed or
 expired AuthIDs, duplicate sessions, invalid tags, malformed authenticated
@@ -338,9 +349,10 @@ in both endpoint directions, with explicit unsupported cells. Long stop-and-wait
 cases force more than 65,536 records over one counted transport connection.
 Native Debug/Release tests drive two real wraps, independent boundary checkpoints,
 packetaddr ownership/bounds, strict policy, parser mutations, stats and replay.
-Service-lifetime cases assert exact-line destruction inside nested response/Est callbacks,
-retention of a partially emitted response and later queued bytes, context publication,
-startup refusal, pressure reentry and owner-worker shutdown.
+Service-lifetime cases check Init behind a large backlog, startup pressure,
+service retirement during Est or response delivery, ordered output after
+service loss, bursts of 4,097 records and worker shutdown.
+
 See `tests/cases/vmess_interop/README.md` and the Developer Guide Part 6 for commands.
 
 ## Implementation details

@@ -316,24 +316,9 @@ static void streamtopacketsCloseEvictedLineNow(tunnel_t *t, line_t *l)
 {
     assert(lineIsOnCurrentWorker(l));
 
-    streamtopackets_lstate_t *ls = lineIsAlive(l) ? lineGetState(l, t) : NULL;
-
-    /*
-     * A natural Finish for this line may already have run on this same worker
-     * between the takeover and this task. It unregisters and releases everything
-     * this task would, so there is nothing left to close and no second Finish to
-     * send toward the previous side.
-     */
-    if (ls == NULL || ! ls->tracked)
-    {
-        return;
-    }
-
-    streamtopacketsLinestateDestroy(ls);
-
-    // The line is borrowed: ask its owner to close it, and never destroy it
-    // here. Nothing is sent toward the packet side.
-    tunnelPrevDownStreamFinish(t, l);
+    // The message pins the allocation. If natural Finish won, managed
+    // close ignores the already-retired participant.
+    tunnelCloseFrom(t, l, streamtopacketsRetireLine);
 }
 
 static void streamtopacketsCloseEvictedLineOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -738,8 +723,7 @@ static void streamtopacketsWriteSelectedLineOnWorker(worker_t *worker, void *arg
     assert(worker->wid == lineGetWID(msg->line));
     discard worker;
 
-    // The payload callback may close this line re-entrantly, so nothing below
-    // reads line or registry state again.
+    // The message owns the selected identity until submission or disposal.
     streamtopacketsDeliverSelectedWrite(msg->tunnel, msg->line, msg->line_id, msg->generation, msg->buf);
 
     lineUnref(msg->line);
@@ -793,42 +777,75 @@ void streamtopacketsQueueSelectedWrite(tunnel_t *t, streamtopackets_selected_lin
                                                      NULL);
 }
 
-/*
- * Final validated delivery of one return packet, always on @p l's own worker and
- * always holding a temporary reference to it. Takes ownership of @p buf.
- *
- * The payload callback may close the line re-entrantly, so the caller must not
- * read line or registry state after this returns - only release its reference.
- */
+/* A selected return is independent work. Its line ID, source generation
+ * and return route remain fixed until that exact slot retires. Preserve the
+ * local FIFO across same-worker reversals and foreign worker messages. */
+static bool canWrite(tunnel_t *t, const streamtopackets_lstate_t *ls)
+{
+    return ls->tracked && ls->active && ! ls->write_paused &&
+           streamtopacketsPublishedGeneration(tunnelGetState(t)) == ls->source_generation;
+}
+
+static void drainSelectedWrites(void *userdata)
+{
+    streamtopackets_writer_t *writer = userdata;
+    tunnel_t                 *t      = writer->owner;
+    line_t                   *l      = writer->carrier;
+    if (! lineCanStartWork(l, t))
+        return;
+
+    streamtopackets_lstate_t *ls = lineGetState(l, t);
+    // A reversal cannot interrupt this owner wake. Stop before another
+    // write while the previous handoff still has queued feedback.
+    for (unsigned sent = 0; sent < kIpv4StreamTurnPackets && bufferqueueGetEntryCount(&writer->pending) != 0; ++sent)
+    {
+        if (! tunnelDispatchCanStartBatch(l))
+            break;
+        sbuf_t *buf = bufferqueuePopFront(&writer->pending);
+        if (! canWrite(t, ls))
+        {
+            lineReuseBuffer(l, buf);
+            continue;
+        }
+        lineDeliverRoutedPayload(l, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+    }
+
+    if (bufferqueueGetEntryCount(&writer->pending) != 0)
+        discard wloopDefer(getCurrentWorkerLoop(), &writer->wake, drainSelectedWrites, writer);
+}
+
 void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_id, uint64_t generation, sbuf_t *buf)
 {
-    streamtopackets_tstate_t *ts = tunnelGetState(t);
-
     assert(lineIsOnCurrentWorker(l));
-
-    if (! lineIsAlive(l))
+    if (! lineCanStartWork(l, t))
     {
-        /* The caller is the selected line's owner worker, but its retained
-         * reference does not revive a logically dead line. */
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), buf);
         return;
     }
-
-    if (streamtopacketsPublishedGeneration(ts) != generation)
-    {
-        // A takeover linearized after this write was selected.
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
     streamtopackets_lstate_t *ls = lineGetState(l, t);
-
-    if (! ls->tracked || ! ls->active || ls->write_paused || ls->line_id != line_id ||
-        ls->source_generation != generation)
+    if (ls->line_id != line_id || ls->source_generation != generation || ! canWrite(t, ls))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    streamtopackets_writer_t *writer = &ls->writer;
+    if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l))
+    {
+        lineDeliverRoutedPayload(l, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        return;
+    }
+
+    if (! wloopDeferPending(&writer->wake))
+    {
+        writer->owner   = t;
+        writer->carrier = l;
+        if (! wloopDefer(getCurrentWorkerLoop(), &writer->wake, drainSelectedWrites, writer))
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
+    }
+    if (! bufferqueueTryPushBack(&writer->pending, &buf))
+        lineReuseBuffer(l, buf);
 }

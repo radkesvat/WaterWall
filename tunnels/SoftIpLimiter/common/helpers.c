@@ -519,7 +519,7 @@ bool softiplimiterAdmitLine(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls, 
 
     if (ok)
     {
-        ls->admitted = true;
+        ls->admitted   = true;
         ls->generation = result->generation;
     }
     return ok;
@@ -618,45 +618,6 @@ void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lst
     softiplimiterLogLine(t, l, ls, "closing active connection", reason, result);
 }
 
-void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t origin)
-{
-    softiplimiter_lstate_t *ls = lineGetState(l, t);
-    bool                    close_next = origin != kSoftIpLimiterCloseFromNext && softiplimiterPhaseForwards(ls->phase);
-    bool                    close_prev = origin != kSoftIpLimiterCloseFromPrev;
-    lineRef(l);
-
-    softiplimiterReleaseLine(t, ls);
-    /* Finish must not reflect to the initiating side; close targets are captured before destroying this state. */
-    softiplimiterLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    if (close_prev && lineIsAlive(l))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-
-    lineUnref(l);
-}
-
-static bool softiplimiterStartupStillActive(tunnel_t *t, line_t *l)
-{
-    softiplimiter_lstate_t *ls = lineGetState(l, t);
-    return softiplimiterPhaseForwards(ls->phase);
-}
-
-static void softiplimiterEnsureNextInitAndFlushAs(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls,
-                                                  softiplimiter_phase_t phase)
-{
-    assert(ls->phase == kSoftIpLimiterPhaseWaitIdentity && softiplimiterPhaseForwards(phase));
-    sbuf_t *first = bufferstreamFullRead(&ls->in_stream);
-    ls->phase     = phase;
-    nextinitgateOpen(&ls->gate, t, l, first, softiplimiterStartupStillActive);
-}
-
 void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     softiplimiter_tstate_t *ts = tunnelGetState(t);
@@ -685,24 +646,24 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             ls->ip_key_valid = softiplimiterBuildIpKey(l, &ls->ip_key);
             softiplimiterLogRejected(t, l, ls, "malformed or unsupported early identity", NULL);
-            softiplimiterCloseLine(t, l, kSoftIpLimiterCloseInternal);
+            tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
+            return;
         }
-        else
-        {
-            softiplimiterEnsureNextInitAndFlushAs(t, l, ls, kSoftIpLimiterPhasePassthrough);
-        }
-        return;
     }
-
-    ls->identifier = identifier;
-
-    softiplimiter_table_result_t result = {0};
-    if (UNLIKELY(! softiplimiterAdmitLine(t, l, ls, softiplimiterNowMs(), &result)))
+    else
     {
-        softiplimiterLogRejected(t, l, ls, softiplimiterTableReasonName(result.reason), &result);
-        softiplimiterCloseLine(t, l, kSoftIpLimiterCloseInternal);
-        return;
+        ls->identifier                      = identifier;
+        softiplimiter_table_result_t result = {0};
+        if (UNLIKELY(! softiplimiterAdmitLine(t, l, ls, softiplimiterNowMs(), &result)))
+        {
+            softiplimiterLogRejected(t, l, ls, softiplimiterTableReasonName(result.reason), &result);
+            tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
+            return;
+        }
     }
 
-    softiplimiterEnsureNextInitAndFlushAs(t, l, ls, kSoftIpLimiterPhaseEstablished);
+    sbuf_t *first = bufferstreamFullRead(&ls->in_stream);
+    bufferstreamDestroy(&ls->in_stream);
+    ls->in_stream = (buffer_stream_t) {0};
+    nextinitgateOpen(&ls->gate, t, l, first);
 }

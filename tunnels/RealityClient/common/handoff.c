@@ -74,7 +74,8 @@ bool realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind
     {
         ls->handoff_confirm_sent = true;
     }
-    return lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame);
+    tunnelNextUpStreamPayload(t, l, frame);
+    return true;
 }
 
 static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
@@ -101,20 +102,10 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
         return false;
     }
 
-    ls                                 = lineGetState(l, t);
-    ls->phase                          = kRealityClientPhaseRealityActive;
-    ls->handoff_completion_in_progress = true;
+    ls->phase = kRealityClientPhaseRealityActive;
     if (! realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffConfirm) ||
-        ls->phase != kRealityClientPhaseRealityActive)
-    {
+        ! realityclientFlushPendingUpstream(t, l))
         return false;
-    }
-
-    ls->handoff_completion_in_progress = false;
-    if (! realityclientFlushPendingUpstream(t, l))
-    {
-        return false;
-    }
     return realityclientProcessDownstream(t, l, NULL);
 }
 
@@ -124,31 +115,14 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kRealityClientPhaseTls13AwaitAck || ! ls->session_keys_ready || ! ls->handoff_request_sent)
     {
-        if (buf != NULL)
-        {
-            lineReuseBuffer(l, buf);
-        }
+        lineReuseBuffer(l, buf);
         realityclientCloseLineBidirectional(t, l);
         return false;
     }
 
-    if (buf != NULL)
-    {
-        bufferstreamPush(&ls->handoff_stream, buf);
-    }
-
-    /*
-     * Consuming a requested KeyUpdate may synchronously emit TLS protocol
-     * output.  The destination can answer that output while this stack is
-     * still inside BoringSSL.  Queue such downstream records and let the
-     * outer dispatcher authenticate ACK only after Consume has returned, so
-     * CompleteTakeover can never free SSL/BIO state beneath it.
-     */
-    if (ls->handoff_cover_consume_in_progress)
-    {
-        return true;
-    }
-
+    /* A KeyUpdate response and CONFIRM both reverse through private TLS.
+     * Later input cannot enter this slot before Consume has returned. */
+    bufferstreamPush(&ls->handoff_stream, buf);
     while (true)
     {
         sbuf_t                           *record = NULL;
@@ -191,27 +165,11 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             return realityclientCompleteTls13Handoff(t, l);
         }
 
-        ls->handoff_cover_consume_in_progress = true;
-        lineRef(l);
         tlsclient_post_handshake_result_t consume_result =
             tlsclientTunnelConsumePostHandshakeRecord(ts->tls_tunnel, l, record);
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return false;
-        }
-
-        ls = lineGetState(l, t);
-        /* Teardown clears the handoff flags and changes the phase. */
-        if (ls->phase != kRealityClientPhaseTls13AwaitAck)
-        {
-            lineUnref(l);
-            return false;
-        }
-        ls->handoff_cover_consume_in_progress = false;
-        lineUnref(l);
         if (consume_result != kTlsClientPostHandshakeNeedMore)
         {
+            realityclientCloseLineBidirectional(t, l);
             return false;
         }
     }

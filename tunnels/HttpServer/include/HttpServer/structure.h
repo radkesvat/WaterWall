@@ -50,7 +50,8 @@ typedef enum httpserver_split_role_e
     kHttpServerSplitRoleUnknown  = 1,
     kHttpServerSplitRoleUpload   = 2,
     kHttpServerSplitRoleDownload = 3,
-    kHttpServerSplitRoleMain     = 4
+    kHttpServerSplitRoleMain     = 4,
+    kHttpServerSplitRoleMoved
 } httpserver_split_role_t;
 
 typedef enum httpserver_split_close_e
@@ -63,6 +64,7 @@ typedef enum httpserver_split_close_e
 typedef struct httpserver_split_worker_s
 {
     struct list_head main_lines;
+    struct list_head transports;
     struct list_head pending_close;
     wloop_deferred_t close_deferred;
     bool             stopping;
@@ -82,11 +84,11 @@ typedef struct httpserver_lstate_s
     uint64_t         close_drain_deadline_ms;
 
     buffer_stream_t in_stream;
-    sbuf_t         *pending_down_active; // Ready input or its remaining suffix, ahead of the backlog.
     buffer_queue_t  pending_down;
     buffer_budget_t pending_down_budget;
     context_queue_t events_up;
     h2_data_queue_t h2_data;
+    tunnel_feedback_t h2_resume;
 
     httpserver_runtime_proto_t runtime_proto;
 
@@ -111,9 +113,9 @@ typedef struct httpserver_lstate_s
     line_t                  *split_main_line;
     line_t                  *split_upload_line;
     line_t                  *split_download_line;
-    buffer_queue_t           split_pending_up;
     hash_t                   split_hash;
     struct list_head         split_entry;
+    struct list_head         transport_entry;
     httpserver_split_close_t split_close;
 
     bool h1_headers_parsed : 1;
@@ -225,7 +227,6 @@ WW_EXPORT tunnel_t    *httpserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t httpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void httpserverTunnelUpStreamEst(tunnel_t *t, line_t *l);
 void httpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
@@ -238,6 +239,7 @@ void httpserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
+void httpserverCleanupLine(tunnel_t *t, line_t *l);
 void httpserverLinestateDestroy(httpserver_lstate_t *ls);
 
 bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
@@ -261,16 +263,13 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 /* Takes ownership on both success and refusal; the caller closes on refusal. */
 bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
-bool httpserverTransportDrainResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
-void httpserverTransportQueueUpgradePayload(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);
 bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
-void httpserverTransportCloseNextDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportClosePrevDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
 /* A "both" wire can still switch to h2c while its first header is incomplete. */
@@ -291,15 +290,14 @@ bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls);
 bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
 void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
 
-void httpserverCopyObservedIpDomain(address_context_t *dest, const address_context_t *source);
 
 /* Independent HTTP/2-capable wire/service lifetimes. */
-bool httpserverServiceStart(tunnel_t *t, line_t *wire);
+void httpserverServiceStart(tunnel_t *t, line_t *wire);
 void httpserverServiceFinish(tunnel_t *t, line_t *service);
-void httpserverServiceClose(tunnel_t *t, line_t *service, bool notify_next);
+void httpserverServiceClose(tunnel_t *t, line_t *service);
 void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls);
 void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
-void httpserverFinishResponse(tunnel_t *t, line_t *wire);
+bool httpserverFinishResponse(tunnel_t *t, line_t *wire);
 void httpserverResumeInput(tunnel_t *t, line_t *wire);
 void httpserverQueueClose(tunnel_t *t, line_t *line, httpserver_split_close_t how);
 
@@ -311,7 +309,6 @@ void httpserverSplitInitWorkers(httpserver_tstate_t *ts);
 void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts);
 void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void httpserverSplitUpStreamInit(tunnel_t *t, line_t *l);
-void httpserverSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitUpStreamFinish(tunnel_t *t, line_t *l);
 void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l);
@@ -324,8 +321,7 @@ static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 }
 
 /* Internal receive dispatch; public split input uses the serialized Payload entry. */
-void httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool httpserverTransportFinishCustomUpgrade(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
+bool httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpserverSplitRejectInput(tunnel_t *t, line_t *l);
 

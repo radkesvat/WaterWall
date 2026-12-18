@@ -7,6 +7,8 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
     speedtestclient_tstate_t *state = tunnelGetState(t);
 
     *ls = (speedtestclient_lstate_t) {
+        .tunnel                          = t,
+        .line                            = l,
         .recv_stream                     = splicestreamCreate(lineGetBufferPool(l), kSpeedTestClientFrameHeaderSize),
         .stream_id                       = stream_id,
         .expected_reports                = (state->upload ? 1U : 0U) + (state->download ? 1U : 0U),
@@ -32,12 +34,12 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
         .receiver_finished               = ! state->download,
         .remote_sender_report_received   = false,
         .remote_receiver_report_received = false,
-        .upstream_init_sent              = false,
     };
 }
 
 void speedtestclientLinestateDestroy(speedtestclient_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->feedback);
     splicestreamDestroy(ls->recv_stream);
 
     lineZeroState(ls, sizeof(*ls));

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "TcpAdapterCommon/adapter_write_queue.h"
+#include "TcpAdapterCommon/adapter_io.h"
 #include "wwapi.h"
 
 typedef struct tcplistener_tstate_s
@@ -29,6 +29,8 @@ typedef struct tcplistener_lstate_s
     local_idle_item_t *idle_handle; // reference to the idle item for this connection
 
     adapter_write_queue_t write_queue;
+    tunnel_feedback_t     feedback;
+    bool                  starting : 1;
     bool   read_paused : 1;
 
 } tcplistener_lstate_t;
@@ -73,7 +75,6 @@ void tcplistenerLinestateDestroy(tunnel_t *t, line_t *l);
 void tcplistenerInitiateClose(tunnel_t *t, line_t *l);
 
 local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l);
-void                tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate);
 void                tcplistenerOnInboundConnected(wevent_t *ev);
 void                tcplistenerOnWriteComplete(wio_t *io);
 

@@ -22,7 +22,7 @@ static wcrypto_status_t decryptAead(uint32_t algorithm, unsigned char *dst, size
     return kWCryptoUnavailable;
 }
 
-sbuf_t *encryptionAllocFrameBuffer(buffer_pool_t *pool, uint32_t frame_length)
+static sbuf_t *encryptionAllocFrameBuffer(buffer_pool_t *pool, uint32_t frame_length)
 {
     if (frame_length <= bufferpoolGetSmallBufferSize(pool))
         return bufferpoolGetSmallBuffer(pool);
@@ -31,48 +31,18 @@ sbuf_t *encryptionAllocFrameBuffer(buffer_pool_t *pool, uint32_t frame_length)
     return sbufCreateWithPadding(frame_length, bufferpoolGetLargeBufferPadding(pool));
 }
 
-void encryptionStreamBatchInit(encryption_stream_batch_t *batch, sbuf_t *input)
+sbuf_t *encryptionStreamTakeChunk(sbuf_t **input, buffer_pool_t *pool, uint32_t max_payload)
 {
-    *batch = (encryption_stream_batch_t) {.active = input};
-    bufferbudgetInit(&batch->budget,
-                     (buffer_budget_cost_t) {.bytes = 2U * 1024U * 1024U, .charge = 8U * 1024U * 1024U});
-    bufferqueueInitEmpty(&batch->pending);
-    bufferqueueAttachBudget(&batch->pending, &batch->budget);
-}
-
-sbuf_t *encryptionStreamBatchTake(encryption_stream_batch_t *batch, buffer_pool_t *pool, uint32_t max_payload)
-{
-    if (batch->active == NULL)
+    const uint32_t length = min(sbufGetLength(*input), max_payload);
+    assert(length != 0 && length <= kEncryptionHardMaxFramePayload);
+    sbuf_t *chunk = encryptionAllocFrameBuffer(pool, kEncryptionFrameOverhead + length);
+    sbufMoveTo(chunk, *input, length);
+    if (sbufGetLength(*input) == 0)
     {
-        batch->active = bufferqueuePopFrontReserved(&batch->pending, &batch->active_cost);
-        if (batch->active == NULL)
-            return NULL;
+        bufferpoolReuseBuffer(pool, *input);
+        *input = NULL;
     }
-
-    const uint32_t length = min(sbufGetLength(batch->active), max_payload);
-    sbuf_t        *chunk  = encryptionAllocFrameBuffer(pool, kEncryptionFrameOverhead + length);
-    sbufMoveTo(chunk, batch->active, length);
-
-    /* Publish consumption before the handoff. A queued suffix keeps its entire
-     * allocation charge until the last byte has been copied. */
-    if (sbufGetLength(batch->active) == 0)
-    {
-        bufferpoolReuseBuffer(pool, batch->active);
-        batch->active = NULL;
-        bufferbudgetReservationRelease(&batch->active_cost);
-    }
-    else if (batch->active_cost.budget != NULL)
-        bufferbudgetReservationSetBytes(&batch->active_cost, sbufGetLength(batch->active));
     return chunk;
-}
-
-void encryptionStreamBatchDestroy(encryption_stream_batch_t *batch, buffer_pool_t *pool)
-{
-    if (batch->active != NULL)
-        bufferpoolReuseBuffer(pool, batch->active);
-    bufferbudgetReservationRelease(&batch->active_cost);
-    bufferqueueDestroy(&batch->pending);
-    bufferbudgetAssertEmpty(&batch->budget);
 }
 
 wcrypto_status_t encryptionEncodeFrame(uint32_t algorithm, const uint8_t key[32], sbuf_t **buffer)

@@ -263,7 +263,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
     }
     if (UNLIKELY(wioIsClosed(io)))
     {
-        // socket init rejected the fd and already closed it
+        // WIO owns the rejected descriptor through terminal release
         sockfd = -1;
         goto fail;
     }
@@ -301,7 +301,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
     wioSetCallBackClose(io, tcpconnectorOnClose);
     wioSetConnectTimeout(io, kConnectTimeoutMs);
 
-    // Connect settles a refused WIO through its close callback and may do so inline.
+    // A refused connect publishes terminal state and owes this slot a close notification.
     discard wioConnect(io);
     return;
 

@@ -13,10 +13,8 @@ add_library(HttpServer STATIC
                     common/http1.c
                     common/http2.c
                     common/websocket.c
-                    common/upgrade.c
                     common/split.c
                     upstream/init.c
-                    upstream/est.c
                     upstream/fin.c
                     upstream/payload.c
                     upstream/pause.c

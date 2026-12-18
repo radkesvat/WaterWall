@@ -57,6 +57,7 @@ void                          testTunnelApiHelpersRejectUnregisteredThreads(void
 void                          testResolverRejectsForeignCallers(void);
 void                          testLineResolverRejectsForeignCallers(void);
 void                          testCheckedAccessorsAbortOffWorkers(void);
+void                          testWorkerMessageTunnelBoundary(void);
 void                          testWorkerMessageInitialCapacity(void);
 void                          testTransactionalEnqueueFailureStages(void);
 void                          testWorkerMessagePoolCrossWorkerReturn(void);
@@ -87,6 +88,7 @@ void                          testPipePayloadFinishLateAndRefused(void);
 void                          testPipePausedReceiverReplay(void);
 void                          testHalfDuplexWorkers(void);
 void                          testConnectionStripeWorkers(void);
+void                          testHttpSplitWorkers(void);
 const ww_lifecycle_context_t *testShutdownContext(void);
 WTHREAD_ROUTINE(messagePoolForeignRoutine);
 void pipeTunnelAfterFastStopCheckTestSeam(tunnel_t *wrapper, line_t *source_line);

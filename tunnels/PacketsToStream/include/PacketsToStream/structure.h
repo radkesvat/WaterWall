@@ -32,6 +32,7 @@ typedef struct packetstostream_lstate_s
     bool            awaiting_pong;    // On packet lines: whether a ping is in flight
     bool               recreation_queued;
     wloop_deferred_t   recreate_retry;
+    tunnel_feedback_t  resume_feedback;
 
 } packetstostream_lstate_t;
 
@@ -79,14 +80,14 @@ bool packetstostreamIsForwardableIpv4Packet(const sbuf_t *packet);
 bool packetstostreamFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool packetstostreamValidatePacket(packetstostream_packet_validation_level_t level, sbuf_t *packet,
                                    const char *direction);
-void packetstostreamForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_t *packet);
 void packetstostreamHeartbeatTimerCallback(wtimer_t *timer);
 void packetstostreamTimeoutTimerCallback(wtimer_t *timer);
+void packetstostreamOpenOutputLine(tunnel_t *t, line_t *packet_line);
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
 void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
+void packetstostreamDetachOutputLine(tunnel_t *t, line_t *stream_line);
 void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
-// created is true only when this call's newly initialized stream remains attached.
+// created means the new stream is attached. Its Init can still be queued.
 // The caller must settle any current packet/ping before resuming the packet source.
 line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls, bool *created);
-void    packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
-                                          line_t *stream_line);
+void    packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);

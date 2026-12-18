@@ -1,15 +1,15 @@
 /*
  * Covers: normal transparent forwarding and permanent worker packet bypass.
- * Setup: A 256-tunnel chain with shuffled link order, real line pools, and one bound
- * logical worker. The fixture owns normal lines; the chain owns its packet line.
+ * Setup: A 256-tunnel chain with shuffled link order, real line pools, and two registered
+ * workers bound in turn. The fixture owns normal lines and the chain owns both packet lines.
  * Checks: default/explicit/context dispatch across all four mask words, consecutive boundary skips,
- * line isolation and reuse, normal Init/Est directions, repeatable Est and advisory Pause/Resume, Finish ownership,
+ * line isolation and reuse, normal Init chain identity, Init/Est directions, repeated Est, Pause/Resume, Finish,
  * packet publication and the certified packet enqueue boundary. Normal relays clear state once and stay in the
  * route until Finish. Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
  */
 #include "wwapi.h"
 
-#include "test_assert.h"
+#include "fixtures/packet_workers.h"
 
 #if defined(OS_LINUX)
 #include <signal.h>
@@ -209,25 +209,19 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
     }
 }
 
-/* Repeated Init and Finish on a single mask are packet-line operations.
- * These independent fixtures own their packet lines like chain teardown. */
-static line_t *createPacketFixture(tunnel_chain_t *chain)
-{
-    line_t *packet         = lineCreate(chain->line_pools, 0);
-    packet->is_packet_line = true;
-    return packet;
-}
-
+/* Each window shares a still-active endpoint with the next window.
+ * Keep earlier bypasses in place on worker 0. Worker 1 must retain the
+ * complete path even as all four mask words change on the first worker. */
 static void testBoundaryDispatch(tunnel_chain_t *chain, tunnel_t **tunnels, tunnel_t **path)
 {
-    // Windows cover interior index pairs 255/0, 63/64, 127/128 and 191/192.
-    for (unsigned window = 0; window < 8; window += 2)
+    line_t *line                   = tunnelchainGetWorkerPacketLine(chain, 0);
+    line_t *other                  = tunnelchainGetWorkerPacketLine(chain, 1);
+    bool    bypassed[kMaxChainLen] = {false};
+    require(line != other && tunnelchainIsWorkerPacketLine(chain, line) && tunnelchainIsWorkerPacketLine(chain, other),
+            "chain omitted an independent worker packet line");
+    requireAllEnabled(line, "new line did not enable every tunnel");
+    for (unsigned window = 0; window < 12; window += 3)
     {
-        line_t *line                   = createPacketFixture(chain);
-        line_t *other                  = createPacketFixture(chain);
-        bool    bypassed[kMaxChainLen] = {false};
-        requireAllEnabled(line, "new line did not enable every tunnel");
-        requireAllEnabled(other, "independent line did not enable every tunnel");
         testDispatch(line, &path[window], 0);
         for (unsigned disabled = 1; disabled <= 2; ++disabled)
         {
@@ -237,19 +231,12 @@ static void testBoundaryDispatch(tunnel_chain_t *chain, tunnel_t **tunnels, tunn
             bypassed[t->chain_index] = true;
             requireOnlyBypassed(line, tunnels, bypassed);
             testDispatch(line, &path[window], disabled);
-            requireAllEnabled(other, "bypass affected another line");
+            testWorkerBindWID(1);
+            requireAllEnabled(other, "bypass affected another worker");
             testDispatch(other, &path[window], 0);
+            testWorkerBindWID(0);
+            requireOnlyBypassed(line, tunnels, bypassed);
         }
-        lineDestroy(other);
-        line_t *retired = line;
-        lineDestroy(line);
-        line = createPacketFixture(chain);
-#if BYPASS_GENERIC_POOL != 1
-        require(line == retired, "fixture did not exercise pooled line reuse");
-#endif
-        discard retired;
-        requireAllEnabled(line, "pooled line retained disabled tunnels");
-        lineDestroy(line);
     }
 }
 
@@ -334,17 +321,16 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
         {tunnelDownStreamPause, tunnelUpStreamPause},
         {tunnelDownStreamResume, tunnelUpStreamResume},
     };
+    line_t *line = tunnelchainGetWorkerPacketLine(chain, 0);
     for (unsigned up = 0; up < 2; ++up)
     {
         for (unsigned event = 0; event <= kPayload; ++event)
         {
-            line_t *line      = createPacketFixture(chain);
             expected_line     = line;
             expected_tunnel   = path[up ? kMaxChainLen - 1 : 0];
             expected_event    = event;
             expected_upstream = up != 0;
             forwarding_visits = deliveries = 0;
-            lineRef(line);
             if (event == kPayload)
                 (up ? tunnelUpStreamPayload
                     : tunnelDownStreamPayload)(path[up ? 0 : kMaxChainLen - 1], line, makePayload());
@@ -354,8 +340,7 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
                     "full active path did not visit all 256 tunnels");
             require(lineIsAlive(line), "full packet path unexpectedly destroyed its line");
             requireAllEnabled(line, "full active path disabled a tunnel");
-            lineDestroy(line);
-            lineUnref(line);
+            require(atomicLoadU32Relaxed(&line->refc) == 1, "full packet traversal leaked a reference");
         }
     }
     /* The creator is already attached. Drive all 255 receivers through
@@ -404,7 +389,7 @@ static void markEstablished(tunnel_t *t, line_t *line)
 
 static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
 {
-    line_t *line = createPacketFixture(chain);
+    line_t *line = tunnelchainGetWorkerPacketLine(chain, getCurrentWorkerWID());
     require(! lineIsEstablished(line), "new line was already established");
     path[0]->fnEstD   = markEstablished; // Model a listener consuming transport notifications.
     path[1]->fnEstD   = tunnelDefaultDownStreamEst;
@@ -422,7 +407,6 @@ static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
         require(deliveries == 1 && lineIsEstablished(line), "repeated Est was lost or changed establishment");
     }
 
-    lineDestroy(line);
     installRecorders(path[0]);
     installRecorders(path[1]);
 }
@@ -456,7 +440,7 @@ static void checkAdvisoryPauseResume(line_t *line, tunnel_t *owner, tunnel_t *ta
 
 static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
 {
-    line_t *line = createPacketFixture(chain);
+    line_t *line = tunnelchainGetWorkerPacketLine(chain, getCurrentWorkerWID());
     for (unsigned i = 1; i <= 2; ++i)
     {
         path[i]->fnPauseU   = tunnelDefaultUpStreamPause;
@@ -469,7 +453,6 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
 
     checkAdvisoryPauseResume(line, path[0], path[3]);
     requireAllEnabled(line, "transparent notification forwarding bypassed an active tunnel");
-    lineDestroy(line);
     installRecorders(path[1]);
     installRecorders(path[2]);
 }
@@ -595,7 +578,8 @@ static void testTransparentRoute(tunnel_t **path)
 
 static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t *t, bool packet)
 {
-    line_t *line = packet ? createPacketFixture(chain) : lineCreateForTunnel(t->prev, 0);
+    line_t *line =
+        packet ? tunnelchainGetWorkerPacketLine(chain, getCurrentWorkerWID()) : lineCreateForTunnel(t->prev, 0);
     if (! packet)
     {
         t->fnInitU = acceptInit;
@@ -635,7 +619,6 @@ static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t
     {
         tunnelBypassLine(t, line);
         require(! tunnelIsActiveForLine(t, line), "destroyed packet state could not be bypassed");
-        lineDestroy(line);
     }
     else
     {
@@ -776,6 +759,16 @@ static void attemptForeignTransparency(tunnel_t *t, line_t *line)
     _Exit(24);
 }
 
+static void attemptAlternateTransparency(tunnel_t *t, line_t *line)
+{
+    tunnel_t *alternate = t->next->next;
+    tunnelSelectUpStreamInit(t, line, alternate);
+    if (! lineTunnelIsAttached(line, alternate) || lineTunnelIsAttached(line, t->next))
+        _Exit(25);
+    tunnelMakeTransparent(t, line, NULL);
+    _Exit(24);
+}
+
 static void attemptNormalBypass(tunnel_t *t, line_t *line)
 {
     tunnelBypassLine(t, line);
@@ -798,6 +791,7 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
     } cases[] = {
         {attemptForeignClose, unexpectedDelivery, "a callback closed its caller's slot"},
         {attemptForeignTransparency, unexpectedDelivery, "a callback made another tunnel transparent"},
+        {attemptAlternateTransparency, unexpectedDelivery, "a selector made its alternate route transparent"},
         {attemptNormalBypass, unexpectedDelivery, "a callback physically bypassed a normal relay"},
         {acceptInit, attemptCloseDuringFinish, "a receiver originated a second Finish"},
     };
@@ -810,12 +804,53 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
             path[1]->fnInitU = cases[i].init;
             path[1]->fnFinU  = cases[i].finish;
             path[2]->fnInitU = acceptInit;
+            path[3]->fnInitU = acceptInit;
             tunnelNextUpStreamInit(path[0], line);
             tunnelCloseFrom(path[0], line, NULL);
             _Exit(25);
         }
         int status;
         require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, cases[i].failure);
+    }
+}
+
+/* Both default edges are reciprocal. Using the second target on the
+ * first line must fail even when both pairs have identical mask indices. */
+static void testInitRejectsForeignChain(void)
+{
+    tunnel_t       *pairs[2][2];
+    tunnel_chain_t *chains[2];
+    for (unsigned i = 0; i < ARRAY_SIZE(pairs); ++i)
+    {
+        pairs[i][0] = tunnelCreate(NULL, 0, 0);
+        pairs[i][1] = tunnelCreate(NULL, 0, 0);
+        require(pairs[i][0] != NULL && pairs[i][1] != NULL, "failed to create reciprocal pair");
+        tunnelBind(pairs[i][0], pairs[i][1]);
+        pairs[i][1]->fnInitU = unexpectedDelivery;
+        chains[i]            = twfChainCreate(pairs[i], ARRAY_SIZE(pairs[i]), false);
+    }
+    require(pairs[0][0]->chain_index == pairs[1][0]->chain_index &&
+                pairs[0][1]->chain_index == pairs[1][1]->chain_index,
+            "test requires colliding indices");
+
+    line_t *line  = twfObservedLine(pairs[0][0]);
+    pid_t   child = fork();
+    require(child >= 0, "could not fork mismatched Init test");
+    if (child == 0)
+    {
+        tunnelUpStreamInit(pairs[1][1], line);
+        _Exit(24);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+            "normal Init admitted another chain's reciprocal edge");
+    tunnelCloseFrom(pairs[0][0], line, NULL);
+    twfReleaseObservedLine(line);
+    for (unsigned i = 0; i < ARRAY_SIZE(pairs); ++i)
+    {
+        twfChainDestroy(chains[i]);
+        tunnelDestroy(pairs[i][1]);
+        tunnelDestroy(pairs[i][0]);
     }
 }
 
@@ -851,12 +886,10 @@ static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
         {
             const struct rlimit no_core = {0, 0};
             discard             setrlimit(RLIMIT_CORE, &no_core);
-            workerUnbindCurrentThread();
-            worker_t workers[2]  = {{.wid = 0}, {.wid = 1}};
-            GSTATE.workers       = workers;
-            GSTATE.workers_count = 2;
             if (registered)
-                workerBindCurrentThread(&workers[1]);
+                testWorkerBindWID(1);
+            else
+                testWorkerUnbindWID();
             t->fnPauseU = unexpectedDelivery;
             tunnelUpStreamPause(t, packet);
             _Exit(24);
@@ -871,27 +904,24 @@ static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
 int main(void)
 {
     testCaseSet("tunnel_bypass_test");
-    worker_t worker         = {.wid = 0};
-    GSTATE.workers          = &worker;
-    GSTATE.workers_count    = 1;
-    GSTATE.flag_initialized = true;
-    workerBindCurrentThread(&worker);
+    twf_packet_workers_t workers;
+    twfPacketWorkersSetup(&workers);
+#if defined(OS_LINUX)
+    testInitRejectsForeignChain();
+#endif
 
     node_t          node  = {.type = (char *) "TestTunnel"};
-    tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnel_t       *tunnels[kMaxChainLen];
     tunnel_t       *path[kMaxChainLen];
-    uint32_t        offset = 0;
     for (uint16_t i = 0; i < kMaxChainLen; ++i)
     {
         const uint32_t lstate_size = i == 0 ? 1 : i == 255 ? 33 : 0;
         tunnels[i]                 = tunnelCreate(&node, sizeof(packet_lifecycle_anchor_t), lstate_size);
         require(tunnels[i] != NULL, "failed to create tunnel");
-        tunnelchainInsert(chain, tunnels[i]);
-        tunnels[i]->onIndex(tunnels[i], i, &offset);
         installRecorders(tunnels[i]);
     }
-    const unsigned prefix[] = {7, 255, 0, 63, 64, 127, 128, 191, 192};
+    // The four windows cover the boundary pairs 255/0, 63/64, 127/128 and 191/192.
+    const unsigned prefix[] = {7, 255, 0, 1, 63, 64, 2, 127, 128, 3, 191, 192};
     unsigned       slot     = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(prefix); ++i)
         path[slot++] = tunnels[prefix[i]];
@@ -906,23 +936,16 @@ int main(void)
     require(slot == kMaxChainLen, "invalid shuffled path");
     for (unsigned i = 1; i < kMaxChainLen; ++i)
         tunnelBind(path[i - 1], path[i]);
-    chain->contains_packet_node = true;
-    chain->masterpool_line_pool = masterpoolCreateWithCapacity(4);
-    uint32_t line_item_size;
-    require(tunnelchainTryComputeLineItemSize(chain->sum_line_state_size, &line_item_size),
-            "failed to compute line pool item size");
-    chain->line_pools[0] =
-        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(chain->masterpool_line_pool, line_item_size, 4);
-    require(chain->line_pools[0] != NULL, "failed to create line pool");
-    chain->packet_lines    = memoryAllocate(sizeof(*chain->packet_lines));
-    chain->packet_lines[0] = createPacketFixture(chain);
-
-    testBoundaryDispatch(chain, tunnels, path);
+    tunnel_chain_t *chain = twfChainCreateForWorkers(tunnels, ARRAY_SIZE(tunnels), true, ARRAY_SIZE(workers.pools));
     testFullActivePath(chain, path);
-    testTransitionRequiresDestroyedState(chain, path[1], true);
-    testTransitionRequiresDestroyedState(chain, path[1], false);
-    testRepeatedEst(chain, path);
     testAdvisoryPauseResume(chain, path);
+    testBoundaryDispatch(chain, tunnels, path);
+
+    testWorkerBindWID(1);
+    testTransitionRequiresDestroyedState(chain, path[1], true);
+    testRepeatedEst(chain, &path[2]);
+    testWorkerBindWID(0);
+    testTransitionRequiresDestroyedState(chain, path[1], false);
 
     line_t *line = lineCreateForTunnel(path[0], 0);
     require(line->pools == chain->line_pools && lineGetWID(line) == 0 && ! line->is_packet_line,
@@ -935,14 +958,14 @@ int main(void)
 
     testFinishQueuesCompanion(path, line);
     testTransparentRoute(path);
-    testPacketDispatch(chain, path);
+    // Use four still-active packet hops after all boundary bypasses.
+    testPacketDispatch(chain, &path[ARRAY_SIZE(prefix)]);
 #if defined(OS_LINUX)
-    testDispatchRequiresOwner(path[0], chain->packet_lines[0]);
+    testDispatchRequiresOwner(path[0], tunnelchainGetWorkerPacketLine(chain, 0));
 #endif
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
         tunnelDestroy(tunnels[i]);
-    workerUnbindCurrentThread();
-    GSTATE = (ww_global_state_t) {0};
+    twfPacketWorkersTeardown(&workers);
     return 0;
 }

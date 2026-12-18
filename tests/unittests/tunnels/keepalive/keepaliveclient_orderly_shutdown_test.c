@@ -3,12 +3,14 @@
  * Setup: Real runtime/component code with owner, worker, line and buffer fixtures.
  * Cases: embedded worker allocation, lazy table refusal, worker/instance isolation,
  * reentrant close of a due sibling or the current line, and late Est during quiescence.
- * Checks: separate worker tables, suppressed closed items, retained current-line
- * references, and owner-worker table destruction after the last borrowed line.
+ * Checks: separate worker tables, deferred close during a single sweep
+ * and owner-worker table destruction after the last borrowed line.
  * Limits: Worker identities are simulated on one thread; no throughput measurements.
  * CTest: waterwall.keepaliveclient_orderly_shutdown_test_unit
  */
+#include "KeepAliveClient/interface.h"
 #include "KeepAliveClient/structure.h"
+#include "fixtures/managed_lines.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "wloop_internal.h"
@@ -41,7 +43,6 @@ static tos_worker_env_t g_env;
 
 typedef struct owner_state_s
 {
-    line_t  *unretained_line;
     uint32_t est_count;
     uint32_t finish_count;
 } owner_state_t;
@@ -59,7 +60,6 @@ typedef struct fixture_s
     node_t          metadata;
     tunnel_chain_t *chain;
     tunnel_t       *owner, *client, *next;
-    twf_line_pool_t lines;
 } fixture_t;
 
 static void noop(tunnel_t *t, line_t *l)
@@ -79,10 +79,8 @@ static void ownerEst(tunnel_t *t, line_t *l)
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
     owner_state_t *state = tunnelGetState(t);
-    if (l == state->unretained_line)
-        twfRequireEqualU32(twfLineRefCount(l), 1, "idle table retained an unvisited sibling line");
+    twfRequire(lineIsAlive(l), "retired owner received a Finish");
     ++state->finish_count;
-    lineDestroy(l);
 }
 
 static void nextFinish(tunnel_t *t, line_t *l)
@@ -96,15 +94,23 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     next_state_t *state = tunnelGetState(t);
     twfRequire(lineIsOnCurrentWorker(l), "idle callback sent a ping on another worker's line");
-    twfRequire(twfLineRefCount(l) >= 3, "idle callback did not retain the current line across Payload");
+    twfRequire(wloopCurrentThreadInNormalCallback(getWorkerLoop(lineGetWID(l))) && lineTunnelIsAttached(l, t->prev),
+               "ping lost the borrowed slot or its timer context");
     ++state->payload_count;
     ++state->worker_payload_counts[lineGetWID(l)];
     lineReuseBuffer(l, buf);
     if (state->line_to_close != NULL)
     {
+        twfRequireEqualU32(twfLineRefCount(l), 1, "ping retained a redundant line reference");
         line_t *closing      = state->line_to_close;
         state->line_to_close = NULL;
-        tunnelPrevDownStreamFinish(t, closing);
+        if (closing != l)
+            twfRequireEqualU32(twfLineRefCount(closing), 1, "idle table retained an unvisited sibling line");
+        tunnelCloseFrom(t, closing, NULL);
+        twfRequire(lineIsAlive(closing) && lineTunnelIsAttached(closing, t) == (closing != l),
+                   "ping close did not retire the current slot or defer the sibling close");
+        twfRequire(lineTunnelIsAttached(closing, t->prev) && linePendingDispatchCount(closing) != 0,
+                   "peer Finish interrupted the idle sweep");
     }
 }
 
@@ -120,30 +126,30 @@ static void setupWorkers(void)
                                            kKeepAliveFramePrefixSize);
 }
 
-static void bindFixture(tunnel_t *owner, tunnel_t *client, tunnel_t *next, tunnel_chain_t *chain)
+static tunnel_chain_t *bindFixture(tunnel_t *owner, tunnel_t *client, tunnel_t *next)
 {
     tunnelBind(owner, client);
     tunnelBind(client, next);
-    client->chain                                                           = chain;
     owner->fnFinD                                                           = ownerFinish;
     owner->fnEstD                                                           = ownerEst;
     next->fnInitU                                                           = noop;
     next->fnFinU                                                            = nextFinish;
     next->fnPayloadU                                                        = nextPayload;
     ((keepaliveclient_tstate_t *) tunnelGetState(client))->ping_interval_ms = kTestPingIntervalMs;
+    tunnel_t *path[]                                                        = {owner, client, next};
+    return twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, kTestWorkerCount);
 }
 
 static void fixtureSetup(fixture_t *fixture)
 {
     memoryZero(fixture, sizeof(*fixture));
     setupWorkers();
-    fixture->chain  = memoryAllocateZero(sizeof(*fixture->chain));
+    fixture->metadata = nodeKeepAliveClientGet();
     fixture->owner  = tunnelCreate(NULL, sizeof(owner_state_t), 0);
     fixture->client = keepaliveclientTunnelCreate(&fixture->metadata);
     fixture->next   = tunnelCreate(NULL, sizeof(next_state_t), 0);
     twfRequire(fixture->owner != NULL && fixture->client != NULL && fixture->next != NULL, "construct idle fixture");
-    bindFixture(fixture->owner, fixture->client, fixture->next, fixture->chain);
-    twfLinePoolSetup(&fixture->lines, fixture->client->lstate_size, 4);
+    fixture->chain = bindFixture(fixture->owner, fixture->client, fixture->next);
 }
 
 static void fixtureTeardown(fixture_t *fixture)
@@ -155,21 +161,21 @@ static void fixtureTeardown(fixture_t *fixture)
     }
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
-    twfLinePoolTeardown(&fixture->lines);
+    twfChainDestroy(fixture->chain);
     keepaliveclientTunnelDestroy(fixture->client, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->next);
     tunnelDestroy(fixture->owner);
-    memoryFree(fixture->chain);
+    memoryFree(fixture->metadata.type);
     tosWorkerEnvTeardown(&g_env);
 }
 
 static line_t *fixtureCreateLine(fixture_t *fixture, bool establish)
 {
-    line_t *l = twfLinePoolCreateLine(&fixture->lines);
+    line_t *l = lineCreateForTunnel(fixture->owner, getCurrentWorkerWID());
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
-    keepaliveclientTunnelUpStreamInit(fixture->client, l);
+    tunnelNextUpStreamInit(fixture->owner, l);
     if (establish)
-        keepaliveclientTunnelDownStreamEst(fixture->client, l);
+        tunnelPrevDownStreamEst(fixture->next, l);
     return l;
 }
 
@@ -208,7 +214,7 @@ static void timerFailureBody(void *argument)
     fixtureSetup(&fixture);
     line_t *l      = fixtureCreateLine(&fixture, false);
     g_failing_loop = g_env.loops[0];
-    keepaliveclientTunnelDownStreamEst(fixture.client, l);
+    tunnelPrevDownStreamEst(fixture.next, l);
 }
 
 static void caseIdleTableTimerFailure(void)
@@ -255,13 +261,12 @@ static void caseIdleTableAdmissionClosed(void)
     wloopBeginQuiesce(loop);
     lineRef(l);
     keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    tunnelNextUpStreamFinish(fixture.owner, l);
-    lineDestroy(l);
+    tunnelCloseFrom(fixture.owner, l, NULL);
     next_state_t *next = tunnelGetState(fixture.next);
     twfRequire(next->finish_count == 1 && owner->finish_count == 0 && ts->worker_states[0].active_lines == 0,
                "owner shutdown did not finish the borrowed line exactly once toward next");
     twfRequireLineStateZeroed(l, fixture.client, "owner shutdown retained KeepAlive state");
-    lineUnref(l);
+    twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
 }
 
@@ -281,7 +286,6 @@ static void caseReentrantClose(bool close_current)
     {
         g_env.loops[0]->cur_hrtime += 1000U;
         next->line_to_close    = fixtureCreateLine(&fixture, true);
-        owner->unretained_line = next->line_to_close;
     }
     g_env.loops[0]->cur_hrtime += (uint64_t) kTestPingIntervalMs * 1000U;
     localidletableTestRunExpiry(ts->worker_states[0].idle_table);
@@ -297,7 +301,7 @@ static void caseReentrantClose(bool close_current)
         twfRequire(ts->worker_states[0].idle_table != NULL &&
                        localidletableTestIsQuiesced(ts->worker_states[0].idle_table),
                    "quiescence destroyed a table before borrowed lines drained");
-        tunnelPrevDownStreamFinish(fixture.next, first);
+        tunnelCloseFrom(fixture.next, first, NULL);
         twfRequire(ts->worker_states[0].idle_table == NULL, "last owner close did not release the quiesced table");
     }
     fixtureTeardown(&fixture);
@@ -312,14 +316,12 @@ static void caseQuiescenceBeforeEst(void)
     keepaliveclient_tstate_t *ts = tunnelGetState(fixture.client);
     twfRequire(ts->worker_states[0].idle_table == NULL, "Init created a timer before Est");
     keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    keepaliveclientTunnelDownStreamEst(fixture.client, l);
-    g_env.loops[0]->cur_hrtime += (uint64_t) kTestPingIntervalMs * 1000U;
-    twfRequire(keepaliveclientSendPingFrame(fixture.client, l) && ts->worker_states[0].idle_table == NULL &&
-                   wloopNTimers(g_env.loops[0]) == 0,
+    tunnelPrevDownStreamEst(fixture.next, l);
+    twfRequire(ts->worker_states[0].idle_table == NULL && wloopNTimers(g_env.loops[0]) == 0,
                "late Est recreated a timer after quiescence");
     next_state_t *next = tunnelGetState(fixture.next);
     twfRequire(next->payload_count == 0, "late Est admitted a ping after quiescence");
-    tunnelPrevDownStreamFinish(fixture.next, l);
+    tunnelCloseFrom(fixture.next, l, NULL);
     fixtureTeardown(&fixture);
 }
 
@@ -337,35 +339,28 @@ static void caseWorkerAndInstanceIsolation(void)
     tunnel_t                 *owners[kInstances], *clients[kInstances], *nexts[kInstances];
     keepaliveclient_tstate_t *states[kInstances];
     line_t                   *lines[kInstances][kTestWorkerCount][kLinesPerWorker];
-    master_pool_t            *master = masterpoolCreateWithCapacity(16);
-    generic_pool_t           *pools[kTestWorkerCount];
-    twfRequire(master != NULL, "create isolation line master pool");
     for (unsigned instance = 0; instance < kInstances; ++instance)
     {
-        chains[instance]  = memoryAllocateZero(sizeof(*chains[instance]));
-        owners[instance]  = tunnelCreate(NULL, sizeof(owner_state_t), 0);
-        clients[instance] = keepaliveclientTunnelCreate(&metadata[instance]);
-        nexts[instance]   = tunnelCreate(NULL, sizeof(next_state_t), 0);
+        metadata[instance] = nodeKeepAliveClientGet();
+        owners[instance]   = tunnelCreate(NULL, sizeof(owner_state_t), 0);
+        clients[instance]  = keepaliveclientTunnelCreate(&metadata[instance]);
+        nexts[instance]    = tunnelCreate(NULL, sizeof(next_state_t), 0);
         twfRequire(owners[instance] != NULL && clients[instance] != NULL && nexts[instance] != NULL,
                    "construct isolation tunnels");
-        bindFixture(owners[instance], clients[instance], nexts[instance], chains[instance]);
+        chains[instance] = bindFixture(owners[instance], clients[instance], nexts[instance]);
         states[instance] = tunnelGetState(clients[instance]);
     }
     for (wid_t wid = 0; wid < kTestWorkerCount; ++wid)
     {
         discard tosSetCurrentWorker(wid);
-        pools[wid] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-            master, sizeof(line_t) + clients[0]->lstate_size, 8);
-        twfRequire(pools[wid] != NULL, "create isolation line pool");
         for (unsigned instance = 0; instance < kInstances; ++instance)
         {
             for (unsigned i = 0; i < kLinesPerWorker; ++i)
             {
-                line_t *l = lines[instance][wid][i] = lineCreate(pools, wid);
+                line_t *l = lines[instance][wid][i] = twfObservedLine(owners[instance]);
                 addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
-                lineRef(l);
-                keepaliveclientTunnelUpStreamInit(clients[instance], l);
-                keepaliveclientTunnelDownStreamEst(clients[instance], l);
+                tunnelNextUpStreamInit(owners[instance], l);
+                tunnelPrevDownStreamEst(nexts[instance], l);
             }
             keepaliveclient_worker_state_t *state = &states[instance]->worker_states[wid];
             twfRequire(state->active_lines == kLinesPerWorker &&
@@ -401,9 +396,9 @@ static void caseWorkerAndInstanceIsolation(void)
         {
             tunnel_t                       *client = clients[instance];
             keepaliveclient_worker_state_t *state  = &states[instance]->worker_states[wid];
-            tunnelPrevDownStreamFinish(nexts[instance], lines[instance][wid][1]);
+            tunnelCloseFrom(nexts[instance], lines[instance][wid][1], NULL);
             twfRequireLineStateZeroed(lines[instance][wid][1], client, "removed line retained KeepAlive state");
-            lineUnref(lines[instance][wid][1]);
+            twfReleaseObservedLine(lines[instance][wid][1]);
             twfRequire(state->active_lines == 2 && localidletableGetItemCount(state->idle_table) == 2,
                        "line removal retained idle entries");
             localidletableTestRunExpiry(state->idle_table);
@@ -417,10 +412,10 @@ static void caseWorkerAndInstanceIsolation(void)
             {
                 line_t *l = lines[instance][wid][i];
                 twfRequireEqualU32(twfLineRefCount(l), 2, "idle callback leaked a line reference");
-                tunnelPrevDownStreamFinish(nexts[instance], l);
+                tunnelCloseFrom(nexts[instance], l, NULL);
                 twfRequire(! lineIsAlive(l), "line owner did not destroy the removed line");
                 twfRequireLineStateZeroed(l, client, "closed line retained KeepAlive state");
-                lineUnref(l);
+                twfReleaseObservedLine(l);
             }
             keepaliveclientTunnelOnWorkerQuiesce(client, wid, wwLifecycleProcessShutdown());
             twfRequire(state->idle_table == NULL && state->active_lines == 0, "quiesced owner drain retained a table");
@@ -438,14 +433,12 @@ static void caseWorkerAndInstanceIsolation(void)
     tosRequireNoProcessApiCall();
     for (unsigned instance = 0; instance < kInstances; ++instance)
     {
+        twfChainDestroy(chains[instance]);
         keepaliveclientTunnelDestroy(clients[instance], wwLifecycleProcessShutdown());
         tunnelDestroy(nexts[instance]);
         tunnelDestroy(owners[instance]);
-        memoryFree(chains[instance]);
+        memoryFree(metadata[instance].type);
     }
-    for (wid_t wid = 0; wid < kTestWorkerCount; ++wid)
-        genericpoolDestroy(pools[wid]);
-    masterpoolDestroy(master);
     tosWorkerEnvTeardown(&g_env);
 }
 

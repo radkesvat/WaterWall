@@ -5,9 +5,11 @@
 #include "devices/capture/capture_private.h"
 #include "devices/raw/raw_private.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 #include "RawSocket/structure.h"
 
+static unsigned g_echo;
 static uint32_t g_raw_write_count;
 static uint32_t g_capture_forward_count;
 static bool     g_written_checksum_requested;
@@ -19,6 +21,7 @@ bool __wrap_rawdeviceWrite(raw_device_t *rdev, sbuf_t *buf);
 bool __wrap_rawdeviceWrite(raw_device_t *rdev, sbuf_t *buf)
 {
     discard rdev;
+    twfRequire(g_echo != 1, "a return write reentered the raw reader callback");
     ++g_raw_write_count;
     g_written_checksum_requested = sbufGetRecalculateChecksum(buf);
     g_written_header_checksum    = GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 10);
@@ -30,8 +33,18 @@ bool __wrap_rawdeviceWrite(raw_device_t *rdev, sbuf_t *buf)
 
 static void captureForward(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    discard t;
+    twfRequire(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
+               "native capture used another worker or a normal line");
+    twfRequire(line->routing_context.peer_source_port == 0, "capture inherited a previous packet route");
     ++g_capture_forward_count;
+    line->routing_context.peer_source_port = 4012;
+    if (g_echo != 0)
+    {
+        sbufSetRecalculateChecksum(buf, true);
+        tunnelPrevDownStreamPayload(t, line, buf);
+        g_echo = 2;
+        return;
+    }
     lineReuseBuffer(line, buf);
 }
 
@@ -67,7 +80,7 @@ static void requireOutputDropped(tunnel_t *t, line_t *line, sbuf_t *buf, const c
 {
     twfBufferLedgerReset();
     g_raw_write_count = 0;
-    rawsocketWriteStreamPayload(t, line, buf);
+    tunnelPrevDownStreamPayload(t->next, line, buf);
     twfRequireEqualU32(g_raw_write_count, 0, message);
     twfRequireEqualU32(g_twf_buffers.total_recycled, 1, "RawSocket did not recycle invalid output exactly once");
 }
@@ -76,7 +89,7 @@ static void requireOutputOffered(tunnel_t *t, line_t *line, sbuf_t *buf, const c
 {
     twfBufferLedgerReset();
     g_raw_write_count = 0;
-    rawsocketWriteStreamPayload(t, line, buf);
+    tunnelPrevDownStreamPayload(t->next, line, buf);
     twfRequireEqualU32(g_raw_write_count, 1, message);
     twfRequireEqualU32(g_twf_buffers.total_recycled, 1, "RawSocket did not recycle a refused valid output once");
 }
@@ -104,32 +117,29 @@ static void requireIngressForwarded(capture_device_t *capture, tunnel_t *t, sbuf
 int main(void)
 {
     twf_worker_env_t env;
-    twf_line_pool_t  line_pool;
     twfWorkerEnvSetup(&env, 4096, 0);
-    twfLinePoolSetup(&line_pool, 0, 2);
 
-    tunnel_t *t          = tunnelCreate(NULL, sizeof(rawsocket_tstate_t), 0);
+    tunnel_t *t          = packettunnelCreate(NULL, sizeof(rawsocket_tstate_t), 0);
     tunnel_t *forwarding = tunnelCreate(NULL, 0, 0);
-    line_t   *line       = twfLinePoolCreateLine(&line_pool);
-    twfRequire(t != NULL && forwarding != NULL && line != NULL, "failed to create the RawSocket boundary fixture");
+    twfRequire(t != NULL && forwarding != NULL, "failed to create the RawSocket boundary fixture");
 
     raw_device_t        fake_raw = {0};
     rawsocket_tstate_t *state    = tunnelGetState(t);
     state->raw_device            = &fake_raw;
 
     forwarding->fnPayloadU = captureForward;
-    t->next                = forwarding;
-    forwarding->prev       = t;
+    tunnelBind(t, forwarding);
+    tunnel_t       *path[] = {t, forwarding};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *line   = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequire(packettunnelConfigureLifecycleAnchor(
                    t, "RawSocket test", rawsocketWriteStreamPayload, kPacketLifecycleAnchorPublishUpstream),
                "failed to configure the RawSocket lifecycle anchor");
     twfRequire(packettunnelLifecycleAnchorBind(t), "failed to bind the RawSocket lifecycle anchor");
 
-    line_t          *packet_lines[] = {line};
-    tunnel_chain_t   chain          = {.workers_count = 1, .packet_lines = packet_lines};
     capture_device_t capture        = {0};
     atomic_init(&capture.up, true);
-    t->chain = &chain;
+    line->routing_context.peer_source_port = 3107;
 
     buffer_pool_t *pool = lineGetBufferPool(line);
 
@@ -189,10 +199,20 @@ int main(void)
     IPH_OFFSET_SET((struct ip_hdr *) (void *) sbufGetMutablePtr(packet), lwip_htons(1U));
     requireIngressForwarded(&capture, t, packet, "a valid later IPv4 fragment was not dispatched");
 
-    lineDestroy(line);
+    twfSetCase("RawSocket reader and writer have independent dispatcher turns");
+    g_echo            = 1;
+    g_raw_write_count = 0;
+    requireIngressForwarded(&capture, t, makeIpv4(pool, IP_HLEN), "raw return path was not reached");
+    twfRequire(g_echo == 2 && g_raw_write_count == 1 && g_written_header_residual == 0,
+               "raw reply lost checksum intent or order");
+    atomicStore(&capture.up, false);
+    requireIngressDropped(&capture, t, pool, makeIpv4(pool, IP_HLEN), "late capture crossed stop");
+    twfRequire(lineIsAlive(line) && linePendingDispatchCount(line) == 0 &&
+                   line->routing_context.peer_source_port == 3107,
+               "device replaced the live packet route");
+    twfChainDestroy(chain);
     tunnelDestroy(forwarding);
     tunnelDestroy(t);
-    twfLinePoolTeardown(&line_pool);
     twfWorkerEnvTeardown(&env);
     puts("RawSocket IPv4 boundary tests passed");
     return 0;

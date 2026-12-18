@@ -31,7 +31,7 @@ static bool pingipv4Transform(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream
     {
         if (reply != NULL)
         {
-            lineRef(l);
+            // The reversed reply queues. The original remains owned by this flow frame.
             if (upstream)
             {
                 tunnelPrevDownStreamPayload(t, l, reply);
@@ -40,12 +40,6 @@ static bool pingipv4Transform(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream
             {
                 tunnelNextUpStreamPayload(t, l, reply);
             }
-            if (UNLIKELY(! lineIsAlive(l)))
-            {
-                LOGF("%s: worker packet line died during generated Echo Reply callback", name);
-                abortProgramNow(1);
-            }
-            lineUnref(l);
         }
         return true;
     }

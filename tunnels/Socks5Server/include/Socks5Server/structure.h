@@ -100,8 +100,6 @@ typedef struct socks5server_lstate_s
     tunnel_t                             *tunnel;
     line_t                               *line;
     buffer_stream_t                       in_stream;
-    buffer_queue_t                        pending_up;
-    buffer_queue_t                        pending_down;
     socks5server_remote_map_t             udp_remote_lines;
     line_t                               *client_line;
     user_handle_t                         user_handle;
@@ -110,24 +108,17 @@ typedef struct socks5server_lstate_s
     socks5server_phase_t                  phase;
     socks5server_line_kind_t              kind;
 
-    bool control_draining : 1;
-    bool input_draining : 1;
     bool next_initialized : 1;
-    bool next_initializing : 1;
     bool pending_read_pause : 1; // Replay only a Pause received before the next side was initialized.
     bool connect_reply_sent : 1;
     bool client_line_ref_held : 1;
     bool udp_first_payload_validated : 1;
-    bool prev_finished : 1; // prev/downstream side already finished this control line
-    bool next_finished : 1; // next/upstream side already finished this control line
 } socks5server_lstate_t;
 
 enum
 {
     kTunnelStateSize              = sizeof(socks5server_tstate_t),
     kLineStateSize                = sizeof(socks5server_lstate_t),
-    kSocks5ServerMaxPendingBytes  = 1024 * 1024,
-    kSocks5ServerMaxPendingCharge = 8U * 1024U * 1024U,
     kSocks5ServerUdpHeaderMaxLen  = 3 + kSocksAddressMaxEncoded
 };
 

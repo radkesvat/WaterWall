@@ -9,27 +9,13 @@ void httpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->line_role == kHttpClientLineCarrier)
     {
-        ls->next_finished = true;
-        httpclientCarrierClose(t, l);
+        httpclientCarrierFinish(t, l);
         return;
     }
 
     if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
     {
         httpclientSplitDownStreamFinish(t, l);
-        return;
-    }
-
-    lineRef(l);
-
-    ls->next_finished = true;
-
-    if (ls->prev_finished)
-    {
-        // Re-entrant downstream Finish: our own upStreamFinish is currently flushing final
-        // bytes toward next and has already marked prev as finished. That frame owns the
-        // line-state destruction, and nothing may be sent back toward the finished prev.
-        lineUnref(l);
         return;
     }
 
@@ -65,5 +51,4 @@ void httpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     httpclientLinestateDestroy(ls);
     tunnelPrevDownStreamFinish(t, l);
-    lineUnref(l);
 }

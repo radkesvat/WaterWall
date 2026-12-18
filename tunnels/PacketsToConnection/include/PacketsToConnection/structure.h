@@ -3,7 +3,9 @@
 #include "interface.h"
 #include "wwapi.h"
 
+#include "lwip/bridge_credit.h"
 #include "lwip/priv/tcp_priv.h"
+#include "net/udp_ingress.h"
 
 typedef struct ptc_udp_flow_key_s
 {
@@ -134,6 +136,7 @@ enum
 
 typedef struct interface_route_context_s interface_route_context_t;
 typedef struct ptc_tcp_drain_s           ptc_tcp_drain_t;
+typedef struct ptc_output_record_s       ptc_output_record_t;
 
 typedef enum ptc_line_kind_e
 {
@@ -152,6 +155,11 @@ struct interface_route_context_s
     wid_t              packet_wid;
     ww_lwip_engine_t  *engine;
     ptc_tcp_drain_t   *drains;
+    // Source-scoped outputs wait here when the packet line is busy.
+    ptc_output_record_t *output_head, *output_tail;
+    wloop_deferred_t     output_wake;
+    size_t               output_charge;
+    uint32_t             output_count;
 };
 
 struct ptc_fake_dns_entry_s
@@ -243,6 +251,8 @@ typedef struct ptc_lstate_s
      * written one has already been shifted, so its visible length shrank.
      */
     uint32_t           pending_bytes;
+    ww_lwip_bridge_credit_t feedback_credit;
+    udp_ingress_t          *udp_ingress;
     uint32_t           rx_uncredited;
     uint32_t           read_paused_len;
     ptc_udp_flow_key_t udp_flow_key;
@@ -254,7 +264,8 @@ typedef struct ptc_lstate_s
     line_t            *owned_next;
     uint64_t           source_epoch;
     uint8_t            kind;
-    bool               write_paused;
+    bool                    write_paused;     // Local queue or ACK budget is blocked.
+    bool                    write_pause_sent; // The service still holds our Pause.
     bool               read_paused;
     bool               next_init_sent;
     bool               write_poll_armed;
@@ -319,9 +330,6 @@ void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
-/* Takes ownership of buf and emits it only while the quiesce gate is admitted. */
-bool ptcEmitPacketBuffer(tunnel_t *t, line_t *packet_line, sbuf_t *buf);
-
 /* Initializes state and retains one line reference until LinestateDestroy. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb);
 void ptcLinestateDestroy(ptc_lstate_t *ls);
@@ -332,6 +340,7 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
 bool ptcTunnelIsStopping(tunnel_t *t);
 /* Requires the current owner engine. Returns true only when this call aborted a TCP pcb. */
 bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation);
+bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const char *operation);
 void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
 bool ptcNextGateEnter(tunnel_t *t);
 void ptcNextGateLeave(tunnel_t *t);
@@ -385,6 +394,7 @@ bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls);
 void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
 bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcOpenLineTask(tunnel_t *t, line_t *l);
+void ptcAwaitFeedback(ptc_lstate_t *ls);
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);

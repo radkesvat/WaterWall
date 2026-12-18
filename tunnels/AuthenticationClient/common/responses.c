@@ -7,7 +7,7 @@ static bool authenticationclientErrorEquals(const uint8_t *data, uint32_t length
 
 static void authenticationclientEscapeError(const uint8_t *data, uint32_t length, char output[528]);
 
-static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t request_type, const uint8_t *data,
+static bool authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t request_type, const uint8_t *data,
                                             uint32_t length);
 
 void authenticationclientDeferPull(tunnel_t *t, authenticationclient_failure_t failure)
@@ -62,7 +62,7 @@ static void authenticationclientEscapeError(const uint8_t *data, uint32_t length
     output[at] = '\0';
 }
 
-static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t request_type, const uint8_t *data,
+static bool authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t request_type, const uint8_t *data,
                                             uint32_t length)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
@@ -70,7 +70,7 @@ static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
         authenticationclientRejectMissingBatch(t, data, length))
     {
         authenticationclientResumeSync(t);
-        return;
+        return true;
     }
     if (request_type == kAuthenticationRequestTypeLive)
     {
@@ -81,7 +81,7 @@ static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
         {
             authenticationclientLiveRejected(t, disabled);
             authenticationclientResumeSync(t);
-            return;
+            return true;
         }
     }
     const bool continuity   = authenticationclientErrorEquals(data, length, "accounting-continuity-lost");
@@ -103,7 +103,7 @@ static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
         ! authentication)
     {
         authenticationclientDeferPull(t, kAuthenticationClientFailureRemoteError);
-        return;
+        return true;
     }
     authenticationclientRecordFailure(t,
                                       continuity || inconsistent ? kAuthenticationClientFailureContinuity
@@ -135,7 +135,7 @@ static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
             LOGE("AuthenticationClient: accounting continuity error; retained batch requires reconciliation");
             authenticationclientCloseControlLine(t, l, true);
-            return;
+            return false;
         }
     }
     else if (push && ! authentication)
@@ -148,6 +148,7 @@ static void authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
         mutexUnlock(&ts->control_mutex);
     }
     authenticationclientRecoverControlLine(t, l, true);
+    return false;
 }
 
 /* One request owns an image through validation and its finite policy suffix.
@@ -221,7 +222,7 @@ static bool sessionShape(const authenticationclient_tstate_t *ts, const uint8_t 
             data[177] <= (unsigned) ts->brotli_enabled && GET_BE64(data + 178) != 0);
 }
 
-void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t response_type, uint32_t correlation_id,
+bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t response_type, uint32_t correlation_id,
                                              const uint8_t *data, uint32_t data_len, uint64_t config_revision,
                                              uint64_t stats_revision, uint64_t received_at_ms)
 {
@@ -233,8 +234,9 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             authenticationclientRecordFailure(
                 t, kAuthenticationClientFailureInvalidResponse, kAuthenticationClientRequestTypeGetUsersPage);
             authenticationclientRecoverControlLine(t, l, true);
+            return false;
         }
-        return;
+        return true;
     }
     uint8_t                        request_type = 0;
     mutexLock(&ts->control_mutex);
@@ -250,12 +252,11 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
     const uint64_t generation = ts->remote_revision_generation;
     mutexUnlock(&ts->control_mutex);
     if (! found)
-        return; /* A stale correlation cannot enroll or settle accounting. */
+        return true; /* A stale correlation cannot enroll or settle accounting. */
     authenticationclientUpdateRequestTimer(t);
     if (response_type == kAuthenticationClientResponseTypeError)
     {
-        authenticationclientHandleError(t, l, request_type, data, data_len);
-        return;
+        return authenticationclientHandleError(t, l, request_type, data, data_len);
     }
     switch (request_type)
     {
@@ -264,7 +265,7 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
             authenticationclientRecoverControlLine(t, l, true);
-            return;
+            return false;
         }
         mutexLock(&ts->control_mutex);
         if ((ts->accounting_epoch[0] != '\0' && ! memoryEqual(ts->accounting_epoch, data + 64, 64)) ||
@@ -274,7 +275,7 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             mutexUnlock(&ts->control_mutex);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
             authenticationclientCloseControlLine(t, l, true);
-            return;
+            return false;
         }
         if (ts->accounting_epoch[0] == '\0')
         {
@@ -307,17 +308,17 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             mutexUnlock(&ts->control_mutex);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
             authenticationclientCloseControlLine(t, l, true);
-            return;
+            return false;
         }
         if (ts->distributed &&
             ! authenticationclientLiveSession(t, GET_BE64(data + 178), GET_BE32(data + 186), received_at_ms))
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
             authenticationclientRecoverControlLine(t, l, true);
-            return;
+            return false;
         }
         authenticationclientResumeSync(t);
-        return;
+        return true;
     }
     case kAuthenticationClientRequestTypeGetUsersPage: {
         const bool resuming    = ts->resume_policy;
@@ -331,8 +332,11 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             if (ts->resume_through == ts->policy_revision)
                 installed(t);
             else if (! retainStream(t, correlation_id))
+            {
                 authenticationclientRecoverControlLine(t, l, true);
-            return;
+                return false;
+            }
+            return true;
         }
         authenticationclient_failure_t failure = kAuthenticationClientFailureInvalidResponse;
         if (response_type == kAuthenticationClientResponseTypeUsers && ts->pending_batch == NULL)
@@ -354,16 +358,22 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
                 authenticationclientRecoverControlLine(t, l, true);
             }
             else
+            {
                 authenticationclientDeferPull(t, failure);
-            return;
+                return true;
+            }
+            return false;
         }
         if (ts->distributed)
         {
             if (! ts->staging.active)
                 installed(t);
             else if (! retainStream(t, correlation_id))
+            {
                 authenticationclientRecoverControlLine(t, l, true);
-            return;
+                return false;
+            }
+            return true;
         }
         break;
     }
@@ -373,17 +383,17 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
             authenticationclientRecoverControlLine(t, l, true);
-            return;
+            return false;
         }
         authenticationclientResumeSync(t);
-        return;
+        return true;
     case kAuthenticationClientRequestTypePushUserStats:
         if (response_type != kAuthenticationClientResponseTypeOk ||
             ! authenticationclientAcknowledgeUsageBatch(t, data, data_len))
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
             authenticationclientRecoverControlLine(t, l, true);
-            return;
+            return false;
         }
         break;
     case kAuthenticationClientRequestTypePing:
@@ -391,7 +401,7 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
             authenticationclientRecoverControlLine(t, l, true);
-            return;
+            return false;
         }
         break;
     default:
@@ -405,4 +415,5 @@ void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         authenticationclientScheduleSyncProgress(t);
     else
         authenticationclientResumeSync(t);
+    return true;
 }

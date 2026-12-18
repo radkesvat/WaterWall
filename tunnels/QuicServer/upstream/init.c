@@ -5,14 +5,11 @@ void quicserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     quic_context_t *context = quicBeginLineInit(t, l);
     if (context == NULL)
     {
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
 
     /* The new next-side line has independent ownership from the caller. */
-    line_t *next = quicNextLine(context);
-    lineRef(next);
-    tunnelNextUpStreamInit(t, next);
-    lineUnref(next);
+    tunnelNextUpStreamInit(t, quicNextLine(context));
     quicCompleteLineInit(context);
 }

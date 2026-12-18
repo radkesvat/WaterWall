@@ -24,6 +24,7 @@ enum
     kKcpMaximumSessions  = 64,
     kKcpInputByteLimit   = 2 * 1024 * 1024,
     kKcpInputChargeLimit = 8 * 1024 * 1024,
+    kKcpFlightChargeSlack = (kKcpInputChargeLimit - kKcpInputByteLimit) / kKcpDefaultMaxDatagrams,
 };
 
 typedef struct kcp_settings_s

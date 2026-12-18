@@ -40,6 +40,14 @@ static void muxserverNotifyParentGate(tunnel_t *t, line_t *parent_l)
     muxserver_lstate_t *parent = muxserverOutputParent(t, parent_l);
     if (! parent || parent->parent_state->output.notifying)
         return;
+    /* Publish the aggregate hold now. The output pump notifies siblings
+     * from an independent root, rechecking after each callback. */
+    if (! tunnelDispatchCanStartBatch(parent_l))
+    {
+        parent->parent_state->output.notify_pending = true;
+        return;
+    }
+    parent->parent_state->output.notify_pending = false;
     parent->parent_state->output.notifying = true;
     size_t   count;
     line_t **lines = muxserverSnapshotChildren(t, parent_l, false, &count);
@@ -48,7 +56,7 @@ static void muxserverNotifyParentGate(tunnel_t *t, line_t *parent_l)
     for (size_t i = 0; i < count; ++i)
     {
         if (muxserverParentActive(t, parent_l) && parent->parent_state->output.sources_throttled &&
-            lineIsAlive(lines[i]))
+            lineCanStartWork(lines[i], t))
         {
             muxserver_lstate_t *child = lineGetState(lines[i], t);
             if (child->parent == parent && child->close_state == kMuxServerChildCloseOpen)
@@ -61,6 +69,8 @@ static void muxserverNotifyParentGate(tunnel_t *t, line_t *parent_l)
     if (parent)
         parent->parent_state->output.notifying = false;
 }
+
+static void muxserverWakeOutput(void *userdata);
 
 static void muxserverReleaseLocalHolds(tunnel_t *t, line_t *parent_l)
 {
@@ -75,12 +85,19 @@ static void muxserverReleaseLocalHolds(tunnel_t *t, line_t *parent_l)
     {
         releasing =
             releasing && muxserverLocalReleaseReady(t, parent_l) && ! parent->parent_state->output.sources_throttled;
-        if (releasing && lineIsAlive(lines[i]))
+        if (releasing && lineCanStartWork(lines[i], t))
         {
             muxserver_lstate_t *child = lineGetState(lines[i], t);
             if (child->parent == parent && child->close_state == kMuxServerChildCloseOpen &&
                 child->child_flow.parent_write_paused && ! child->child_flow.source_starting)
-                discard muxserverResumeChildSource(t, parent_l, child, false, true);
+            {
+                if (muxserverResumeChildSource(t, parent_l, child, false, true) &&
+                    linePendingDispatchCount(lines[i]) != 0 && lineIsAlive(lines[i]))
+                {
+                    muxParentOutputDefer(&parent->parent_state->output, t, parent_l, lines[i], muxserverWakeOutput);
+                    releasing = false;
+                }
+            }
         }
         lineUnref(lines[i]);
     }
@@ -94,18 +111,49 @@ static void muxserverReleaseLocalHolds(tunnel_t *t, line_t *parent_l)
     }
 }
 
+static void muxserverHoldWriter(tunnel_t *t, line_t *parent_l, line_t *writer_l);
+
+static void muxserverWakeOutput(void *userdata)
+{
+    mux_parent_output_t *output = userdata;
+    muxserverReactiveDrain(output->owner, output->carrier);
+}
+
 void muxserverReactiveDrain(tunnel_t *t, line_t *parent_l)
 {
     if (! muxserverParentActive(t, parent_l))
         return;
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (parent->parent_state->output.pumping)
+    if (muxParentOutputBusy(&parent->parent_state->output))
         return;
     lineRef(parent_l);
     parent->parent_state->output.pumping = true;
     while (muxserverParentActive(t, parent_l))
     {
+        mux_parent_output_t *waiting = &parent->parent_state->output;
+        if (! tunnelDispatchCanStartBatch(parent_l))
+        {
+            if (waiting->notify_pending || waiting->writer ||
+                (! waiting->transport_paused &&
+                 (waiting->sources_throttled || parent->parent_state->local_holds.count ||
+                  bufferqueueGetEntryCount(&waiting->pending))))
+                muxParentOutputDefer(waiting, t, parent_l, NULL, muxserverWakeOutput);
+            break;
+        }
+        if (waiting->notify_pending && ! waiting->notifying)
+        {
+            muxserverNotifyParentGate(t, parent_l);
+            continue;
+        }
+        if (waiting->writer != NULL)
+        {
+            line_t *writer  = waiting->writer;
+            waiting->writer = NULL;
+            muxserverHoldWriter(t, parent_l, writer);
+            if (! muxserverParentActive(t, parent_l))
+                break;
+        }
         parent                      = lineGetState(parent_l, t);
         mux_parent_output_t *output = &parent->parent_state->output;
         if (output->transport_paused)
@@ -121,6 +169,10 @@ void muxserverReactiveDrain(tunnel_t *t, line_t *parent_l)
             break;
         parent = lineGetState(parent_l, t);
         output = &parent->parent_state->output;
+        if (output->wake.companion != NULL)
+            break;
+        if (! tunnelDispatchCanStartBatch(parent_l))
+            continue;
         if (output->transport_paused || ! bufferqueueGetEntryCount(&output->pending))
             break;
         /* A new snapshot requires FIFO progress; starting children finish in Init/Est. */
@@ -135,15 +187,18 @@ void muxserverReactiveDrain(tunnel_t *t, line_t *parent_l)
     lineUnref(parent_l);
 }
 
-/* Writer and parent references belong to the submission, including non-opening Data. */
+/* Only a child Payload supplies a Data writer. Its frame protects it
+ * throughout submission. An output wake borrows it only while linked. */
 static void muxserverHoldWriter(tunnel_t *t, line_t *parent_l, line_t *writer_l)
 {
-    if (! writer_l || ! muxserverParentActive(t, parent_l) || ! lineIsAlive(writer_l))
+    if (! writer_l || ! muxserverParentActive(t, parent_l) || ! lineCanStartWork(writer_l, t))
         return;
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
     muxserver_lstate_t *writer = lineGetState(writer_l, t);
     if (writer->parent == parent && writer->close_state == kMuxServerChildCloseOpen &&
-        (parent->parent_state->output.transport_paused || parent->parent_state->output.sources_throttled))
+        (parent->parent_state->output.transport_paused || parent->parent_state->output.sources_throttled ||
+         (! muxParentOutputBusy(&parent->parent_state->output) && ! tunnelDispatchCanStartBatch(parent_l) &&
+          bufferqueueGetEntryCount(&parent->parent_state->output.pending))))
         discard muxserverPauseChildSource(t, parent_l, writer, false, true);
 }
 
@@ -159,13 +214,11 @@ bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxse
     }
     lineRef(parent_l);
     line_t *writer_l = child && flag == kMuxFlagData ? child->l : NULL;
-    if (writer_l)
-        lineRef(writer_l);
     mux_parent_output_t *output = &parent->parent_state->output;
     assert((flag != kMuxFlagPing && flag != kMuxFlagPong) ||
            (sbufGetLength(buf) == kMuxFrameLength && (sbufGetRawPtr(buf))[3] == flag));
-    const bool direct =
-        ! output->pumping && ! output->transport_paused && bufferqueueGetEntryCount(&output->pending) == 0;
+    const bool direct = ! muxParentOutputBusy(output) && ! output->transport_paused &&
+                        ! tunnelDispatchHasFeedback(parent_l) && bufferqueueGetEntryCount(&output->pending) == 0;
     if (! direct)
     {
         buf                 = muxPrepareRetainedCandidate(pool, buf, false);
@@ -185,8 +238,6 @@ bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxse
                  ts->parent_write_limit);
             bufferpoolReuseBuffer(pool, buf);
             muxserverHandleParentLoss(t, parent_l, true);
-            if (writer_l)
-                lineUnref(writer_l);
             lineUnref(parent_l);
             return false;
         }
@@ -210,6 +261,9 @@ bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxse
     }
     if (direct)
     {
+        /* An asynchronous Pause belongs to the writer which was admitted
+         * before it. Unlink clears the borrowed association. */
+        output->writer  = writer_l;
         output->pumping = true;
         tunnelPrevDownStreamPayload(t, parent_l, buf);
         parent = muxserverOutputParent(t, parent_l);
@@ -223,10 +277,7 @@ bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxse
     }
     muxserverHoldWriter(t, parent_l, writer_l);
     muxserverReactiveDrain(t, parent_l);
-    muxserverHoldWriter(t, parent_l, writer_l);
     const bool alive = muxserverOutputParent(t, parent_l) != NULL;
-    if (writer_l)
-        lineUnref(writer_l);
     lineUnref(parent_l);
     return alive;
 }
@@ -238,7 +289,6 @@ void muxserverSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxs
     mux_parent_output_t *output = &parent->parent_state->output;
     lineRef(parent_l);
     line_t *writer_l = child->l;
-    lineRef(writer_l);
     const size_t input_bytes   = sbufGetLength(input);
     const size_t queued_charge = output->charge;
     if (! muxEncodeSpliceBatch(
@@ -250,7 +300,6 @@ void muxserverSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxs
              input_bytes,
              ts->parent_write_limit);
         muxserverHandleParentLoss(t, parent_l, true);
-        lineUnref(writer_l);
         lineUnref(parent_l);
         return;
     }
@@ -268,7 +317,5 @@ void muxserverSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxs
     }
     muxserverHoldWriter(t, parent_l, writer_l);
     muxserverReactiveDrain(t, parent_l);
-    muxserverHoldWriter(t, parent_l, writer_l);
-    lineUnref(writer_l);
     lineUnref(parent_l);
 }

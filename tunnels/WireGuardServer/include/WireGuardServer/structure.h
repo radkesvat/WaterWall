@@ -36,9 +36,19 @@ struct binding_s
     bool     usable, retiring;
 };
 
+typedef struct wireguardserver_delivery_s wireguardserver_delivery_t;
+typedef struct wireguardserver_queue_s
+{
+    wloop_deferred_t            wake;
+    wireguardserver_delivery_t *head, *tail;
+} wireguardserver_queue_t;
+
 struct ingress_s
 {
     atomic_uint       references;
+    // The line owner alone touches routing metadata and queued output.
+    routing_context_t       route;
+    wireguardserver_queue_t output;
     wmutex_t          lock;
     line_t           *line;            /* Borrowed normal, created by the UDP ingress adapter. */
     ingress_t        *next, *previous; /* Owner-worker inventory. */
@@ -61,6 +71,7 @@ struct server_s
 {
     wireguard_device_t       engine;
     wireguard_dispatch_t     dispatch;
+    wireguardserver_queue_t  packet_output; // Worker 0.
     tunnel_t                *tunnel;
     wmutex_t                 bindings_lock;
     binding_t               *binding_head, *provisional, *received_binding;
@@ -111,6 +122,7 @@ wireguard_peer_t *wireguardserverCandidate(void *context, const uint8_t public_k
 bool              wireguardserverAuthenticated(void *context, wireguard_peer_t *peer);
 
 /* Protocol output and packets held while a peer rekeys. */
+void wireguardserverDiscardOutput(wireguardserver_queue_t *queue);
 bool wireguardserverOutput(void *context, sbuf_t *packet, wireguard_peer_t *selected_peer, const ip_addr_t *ip,
                            uint16_t port);
 void wireguardserverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer);

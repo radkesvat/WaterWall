@@ -14,6 +14,7 @@
 #include "EnetServer/interface.h"
 
 #include "enet_runtime.h"
+#include "fixtures/managed_lines.h"
 
 enum
 {
@@ -40,14 +41,14 @@ typedef struct fixture_s
     size_t          count_packets;
     size_t sent[2], received[2], received_at_finish[2]; /* 0 = toward the service, 1 = toward the application */
     unsigned        app_finishes, app_ests, app_pauses, app_resumes;
-    unsigned        service_inits, service_finishes, service_ests, service_pauses, service_resumes;
+    unsigned        service_inits, service_finishes, service_pauses, service_resumes;
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
     unsigned        payload_calls[2];
     bool            wire_read_paused[2];
     bool            pulse_on_wire_write[2];
     bool            finish_on_wire_write[2], finished_during_write[2];
-    bool            carrier_est_during_service_init;
+    bool            defer_service_est;
     bool            fallback;
     bool            hold_wire; /* datagrams wait in the queue */
     bool            drop_wire; /* datagrams are lost */
@@ -100,7 +101,6 @@ static void appFinish(tunnel_t *t, line_t *line)
     active->received_at_finish[1] = active->received[1];
     if (active->finished_during_write[0])
         enetRequire(! lineIsAlive(active->transport), "application Finish ran before owned carrier retirement");
-    lineDestroy(line);
 }
 
 static void appEst(tunnel_t *t, line_t *line)
@@ -198,18 +198,16 @@ static void wireInit(tunnel_t *t, line_t *line)
     active->transport = line;
     lineRef(line);
     /* The UDP side: one incoming carrier line, owned here, opened toward the server. */
-    active->carrier = lineCreate(active->chain->line_pools, 0);
-    lineRef(active->carrier);
+    active->carrier = twfObservedLine(t);
     addresscontextCopy(lineGetSourceAddressContext(active->carrier), lineGetSourceAddressContext(line));
     addresscontextCopy(lineGetDestinationAddressContext(active->carrier), lineGetDestinationAddressContext(line));
     active->carrier->routing_context.local_listener_port = 34567;
     active->carrier->routing_context.peer_source_port    = 45678;
     tunnelNextUpStreamInit(t, active->carrier);
+    enetRequire(! lineTunnelIsAttached(active->carrier, active->server) &&
+                    linePendingDispatchCount(active->carrier) == 1,
+                "companion Init ran inside the wire callback");
     enetRequire(active->service_inits == 0, "the server created a service line before the native handshake");
-    if (lineIsAlive(active->carrier) && ! active->carrier_est_during_service_init)
-    {
-        tunnelNextUpStreamEst(t, active->carrier);
-    }
     if (lineIsAlive(line))
     {
         tunnelPrevDownStreamEst(t, line);
@@ -246,17 +244,8 @@ static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned dire
     active->finished_during_write[direction] = true;
     enetRequire(active->received[1U - direction] == 0, "the fixture reached the wire after delivering the tail");
     lineReuseBuffer(line, packet);
-    if (direction == 0)
-    {
-        tunnelPrevDownStreamFinish(t, line);
-        enetRequire(! lineIsAlive(line), "client kept its owned carrier alive on return from Finish");
-    }
-    else
-    {
-        tunnelNextUpStreamFinish(t, line);
-        enetRequire(lineIsAlive(line), "server destroyed the fixture's borrowed carrier");
-        lineDestroy(line);
-    }
+    tunnelCloseFrom(t, line, NULL);
+    enetRequire(! lineCanStartWork(line, t), "wire still accepts work after local closure");
 }
 
 static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
@@ -279,7 +268,6 @@ static void carrierFinish(tunnel_t *t, line_t *line)
 {
     enetRequire(t == active->wire && line == active->carrier, "Finish reached a foreign carrier");
     active->carrier_finishes += 1;
-    lineDestroy(line);
 }
 
 static void carrierEst(tunnel_t *t, line_t *line)
@@ -302,7 +290,7 @@ static void wireResume(tunnel_t *t, line_t *line)
     const unsigned side = line == active->carrier ? 1 : 0;
     active->wire_resumes[side] += 1;
     active->wire_read_paused[side] = false;
-    flushWire(); /* A resumed carrier can enter the association before Resume returns. */
+    flushWire(); /* Submissions made here queue behind Resume. */
 }
 
 /* Fixture service: stands where TcpConnector would be. */
@@ -319,17 +307,8 @@ static void serviceInit(tunnel_t *t, line_t *line)
     active->service_line = line;
     lineRef(line);
     active->service_inits += 1;
-    if (active->carrier_est_during_service_init)
-    {
-        tunnelNextUpStreamEst(active->wire, active->carrier);
-    }
-    tunnelPrevDownStreamEst(t, line);
-}
-
-static void serviceEst(tunnel_t *t, line_t *line)
-{
-    enetRequire(t == active->service && line == active->service_line, "Est reached a foreign service line");
-    active->service_ests += 1;
+    if (! active->defer_service_est)
+        tunnelPrevDownStreamEst(t, line);
 }
 
 static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -344,7 +323,7 @@ static void serviceFinish(tunnel_t *t, line_t *line)
     active->service_finishes += 1;
     active->received_at_finish[0] = active->received[0];
     if (active->finished_during_write[1])
-        enetRequire(lineIsAlive(active->carrier), "service Finish destroyed the borrowed carrier");
+        enetRequire(! lineTunnelIsAttached(active->carrier, active->server), "service Finish preceded carrier detach");
 }
 
 static void servicePause(tunnel_t *t, line_t *line)
@@ -398,30 +377,19 @@ static void setup(fixture_t *fixture, const char *settings)
     fixture->wire->fnResumeU     = wireResume;
     fixture->wire->fnResumeD     = wireResume;
     fixture->service->fnInitU    = serviceInit;
-    fixture->service->fnEstU     = serviceEst;
     fixture->service->fnPayloadU = servicePayload;
     fixture->service->fnFinU     = serviceFinish;
     fixture->service->fnPauseU   = servicePause;
     fixture->service->fnResumeU  = serviceResume;
     tunnel_t *tunnels[]          = {fixture->source, fixture->client, fixture->wire, fixture->server, fixture->service};
-    fixture->chain               = tunnelchainCreate(1);
-    uint32_t offset              = 0;
-    for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        if (i)
-        {
-            tunnelBind(tunnels[i - 1], tunnels[i]);
-        }
-        tunnelchainInsert(fixture->chain, tunnels[i]);
-        tunnels[i]->onIndex(tunnels[i], (uint16_t) i, &offset);
-    }
-    tunnelchainFinalize(fixture->chain);
+    for (unsigned i = 1; i < ARRAY_SIZE(tunnels); ++i)
+        tunnelBind(tunnels[i - 1], tunnels[i]);
+    fixture->chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
 }
 
 static void openApp(void)
 {
-    active->app = lineCreate(active->chain->line_pools, 0);
-    lineRef(active->app);
+    active->app = twfObservedLine(active->source);
     enetRequire(addresscontextSetIpAddressPortProtocol(
                     lineGetSourceAddressContext(active->app), "127.0.0.2", 45678, IP_PROTO_TCP),
                 "fixture source address setup failed");
@@ -489,12 +457,8 @@ static void requireRetired(line_t *line, tunnel_t *tunnel, const char *message)
         return;
     }
     enetRequire(! lineIsAlive(line), message);
-    const uint8_t *state = lineGetState(line, tunnel);
-    for (size_t i = 0; i < tunnel->lstate_size; ++i)
-    {
-        enetRequire(state[i] == 0, "a retired line kept node state");
-    }
-    lineUnref(line);
+    enetRequire(! lineTunnelIsAttached(line, tunnel), "participant survived close");
+    twfReleaseObservedLine(line);
 }
 
 static void teardown(void)
@@ -506,15 +470,13 @@ static void teardown(void)
     active->server->onWorkerQuiesce(active->server, 0, context);
     if (active->app != NULL && lineIsAlive(active->app))
     {
-        tunnelNextUpStreamFinish(active->source, active->app);
-        enetRequire(lineIsAlive(active->app), "the client destroyed its borrowed application line");
-        lineDestroy(active->app);
+        tunnelCloseFrom(active->source, active->app, NULL);
+        enetRequire(! lineIsAlive(active->app), "owner close did not retire both participants");
     }
     if (active->carrier != NULL && lineIsAlive(active->carrier))
     {
-        tunnelNextUpStreamFinish(active->wire, active->carrier);
-        enetRequire(lineIsAlive(active->carrier), "the server destroyed the borrowed carrier");
-        lineDestroy(active->carrier);
+        tunnelCloseFrom(active->wire, active->carrier, NULL);
+        enetRequire(! lineIsAlive(active->carrier), "owner close did not retire both participants");
     }
     active->client->onWorkerStop(active->client, 0, context);
     active->server->onWorkerStop(active->server, 0, context);
@@ -526,12 +488,12 @@ static void teardown(void)
     requireRetired(active->transport, active->client, "the client's owned carrier survived cleanup");
     requireRetired(active->service_line, active->server, "the server's owned service line survived cleanup");
     requireRetired(active->carrier, active->server, "the borrowed carrier survived its owner's cleanup");
+    twfChainDestroy(active->chain);
     tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
     for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
     {
         tunnels[i]->onDestroy(tunnels[i], context);
     }
-    tunnelchainDestroy(active->chain);
     for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
     {
         cJSON_Delete(active->nodes[i].node_settings_json);
@@ -584,7 +546,6 @@ static void caseTransferAndOwnership(void)
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     enetRequire(fixture.app_ests == 1, "the carrier's Est was not relayed once to the application");
-    enetRequire(fixture.service_ests == 1, "the carrier's Est was not relayed to the new service line");
     enetRequire(fixture.carrier_ests == 1, "the service line's Est was not relayed to the carrier");
     for (int i = 0; i < 12; ++i)
     {
@@ -606,14 +567,38 @@ static void caseRepeatedEst(void)
     static fixture_t fixture;
     setup(&fixture, kDefaultSettings);
     fixture.fallback                        = true;
-    fixture.carrier_est_during_service_init = true;
+    fixture.defer_service_est               = true;
     openApp();
     enetRequire(pumpUntil(500, serviceOpened), "the service did not open");
     tunnelPrevDownStreamEst(fixture.wire, fixture.transport);
-    tunnelNextUpStreamEst(fixture.wire, fixture.carrier);
+    enetRequire(fixture.carrier_ests == 0, "server published readiness before service Est");
+    sendBytes(0, 37);
+    enetRequire(pumpUntil(500, transferDone), "application input waited for service Est");
     tunnelPrevDownStreamEst(fixture.service, fixture.service_line);
-    enetRequire(fixture.app_ests == 1 && fixture.service_ests == 1 && fixture.carrier_ests == 1,
+    tunnelPrevDownStreamEst(fixture.service, fixture.service_line);
+    enetRequire(fixture.app_ests == 1 && fixture.carrier_ests == 1,
                 "repeated or reentrant transport readiness notified an association twice");
+    teardown();
+}
+
+static void refuseService(tunnel_t *service, line_t *line)
+{
+    serviceInit(service, line);
+    tunnelCloseFrom(service, line, NULL);
+    enetRequire(! lineCanStartWork(line, service), "refused service still admits input");
+}
+
+static void caseServiceInitRefusal(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.defer_service_est = true;
+    fixture.service->fnInitU  = refuseService;
+    openApp();
+    enetRequire(pumpUntil(500, serviceOpened) && pumpUntil(3000, allFinished),
+                "rejected service did not retire the connection");
+    enetRequire(fixture.carrier_ests == 0 && fixture.service_finishes == 0 && fixture.app_finishes == 1,
+                "service refusal published readiness, reflected Finish or stranded the application");
     teardown();
 }
 
@@ -639,12 +624,11 @@ static void caseFinishWithReadHold(void)
         fixture.hold_wire = false;
         if (side == 0)
         {
-            tunnelNextUpStreamFinish(fixture.source, fixture.app);
-            lineDestroy(fixture.app);
+            tunnelCloseFrom(fixture.source, fixture.app, NULL);
         }
         else
         {
-            tunnelPrevDownStreamFinish(fixture.service, fixture.service_line);
+            tunnelCloseFrom(fixture.service, fixture.service_line, NULL);
         }
         enetRequire(fixture.wire_resumes[side] == 1, "application Finish stranded its carrier read hold");
         enetRequire(pumpUntil(500, allFinished), "the healthy peer did not complete the graceful close");
@@ -662,10 +646,10 @@ static void caseApplicationFinish(void)
     {
         sendBytes(0, kChunk);
     }
-    /* The application's owner finishes and destroys its line at once. The bytes it sent still arrive. */
-    tunnelNextUpStreamFinish(fixture.source, fixture.app);
-    enetRequire(lineIsAlive(fixture.app), "the client destroyed its borrowed application line");
-    lineDestroy(fixture.app);
+    /* The application detaches. Its carrier retains already accepted bytes until acknowledged. */
+    tunnelCloseFrom(fixture.source, fixture.app, NULL);
+    enetRequire(! lineIsAlive(fixture.app), "owner close did not retire both participants");
+
     enetRequire(pumpUntil(3000, allFinished), "the close did not retire every line");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received[0], 4 * (size_t) kChunk, "bytes sent before Finish were lost");
     enetRequire(fixture.app_finishes == 0, "Finish was reflected to the application's owner");
@@ -683,8 +667,8 @@ static void caseServiceFinish(void)
     {
         sendBytes(1, kChunk);
     }
-    /* The service line belongs to the server, so it must be dead when this Finish returns. */
-    tunnelPrevDownStreamFinish(fixture.service, fixture.service_line);
+    /* Outside dispatch, close drains this unblocked service line at the boundary. */
+    tunnelCloseFrom(fixture.service, fixture.service_line, NULL);
     enetRequire(! lineIsAlive(fixture.service_line), "the server kept its owned service line alive after Finish");
     enetRequire(pumpUntil(3000, appFinished), "the application was not finished after the peer closed");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received[1], 4 * (size_t) kChunk, "bytes sent before Finish were lost");
@@ -699,14 +683,14 @@ static void caseCarrierFinish(void)
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     /* The UDP owner finishes the borrowed carrier: the server aborts at once and reflects nothing. */
-    tunnelNextUpStreamFinish(fixture.wire, fixture.carrier);
-    enetRequire(lineIsAlive(fixture.carrier), "the server destroyed the borrowed carrier");
+    tunnelCloseFrom(fixture.wire, fixture.carrier, NULL);
+    enetRequire(! lineIsAlive(fixture.carrier), "owner close did not retire both participants");
     enetRequire(fixture.service_finishes == 1 && ! lineIsAlive(fixture.service_line),
                 "the service line was not finished and destroyed with its carrier");
     enetRequire(fixture.carrier_finishes == 0, "Finish was reflected to the carrier's owner");
-    lineDestroy(fixture.carrier);
-    /* The next node finishes the client's owned carrier: it must be dead when this Finish returns. */
-    tunnelPrevDownStreamFinish(fixture.wire, fixture.transport);
+
+    /* The other wire slot now closes the independent client transport. */
+    tunnelCloseFrom(fixture.wire, fixture.transport, NULL);
     enetRequire(! lineIsAlive(fixture.transport), "the client kept its owned carrier alive after Finish");
     enetRequire(fixture.app_finishes == 1, "the application was not finished with its carrier");
     enetRequire(fixture.transport_finishes == 0, "Finish was reflected to the carrier's neighbour");
@@ -793,40 +777,59 @@ static void casePressure(void)
     teardown();
 }
 
-/* A synchronous producer checks for Pause after every 64 KiB write. With the default limit the ninth
- * write must stop it, even when the session cannot pass the bytes to the driver until we return. */
-static void sendUntilPaused(unsigned direction)
+/* Reversing from Est, Init or payload queues the whole burst. No Pause may interrupt the source callback.
+ * Nine unacknowledged writes cross the default 512 KiB soft threshold. */
+static void submitBurst(unsigned direction)
 {
-    const size_t    write_size = 64U * 1024U;
-    const unsigned *pauses     = direction ? &active->service_pauses : &active->app_pauses;
-    for (unsigned i = 0; i < 18 && *pauses == 0; ++i)
-    {
+    const size_t write_size = 64U * 1024U;
+    while (active->sent[direction] < 9U * write_size)
         sendBytes(direction, write_size);
+    enetRequire((direction ? active->service_pauses : active->app_pauses) == 0,
+                "flow control interrupted the active producer");
+}
+
+static void caseSendThreshold(void)
+{
+    static fixture_t fixture;
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        openPair(&fixture, "{}");
+        fixture.hold_wire = true;
+        for (unsigned i = 0; i < 9; ++i)
+        {
+            sendBytes(direction, 64U * 1024U);
+            enetRequire((direction ? fixture.service_pauses : fixture.app_pauses) == (i == 8 ? 1U : 0U),
+                        "send pressure crossed at the wrong write");
+        }
+        fixture.hold_wire = false;
+        enetRequire(pumpUntil(3000, transferDone), "threshold burst did not arrive");
+        enetRequire((direction ? fixture.service_resumes : fixture.app_resumes) == 1,
+                    "acknowledgements did not release the send hold once");
+        teardown();
     }
-    TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, active->sent[direction], 9U * write_size, "unexpected send hold threshold");
 }
 
 static void appEstWithBurst(tunnel_t *t, line_t *line)
 {
     appEst(t, line);
-    sendUntilPaused(0);
+    submitBurst(0);
 }
 
 static void serviceInitWithBurst(tunnel_t *t, line_t *line)
 {
     serviceInit(t, line);
-    sendUntilPaused(1);
+    submitBurst(1);
 }
 
 static void caseStartupPressure(void)
 {
     static fixture_t fixture;
     setup(&fixture, "{}");
-    fixture.source->fnEstD   = appEstWithBurst;      /* client session has not started yet */
-    fixture.service->fnInitU = serviceInitWithBurst; /* server is delivering its connect event */
+    fixture.source->fnEstD   = appEstWithBurst;
+    fixture.service->fnInitU = serviceInitWithBurst;
     fixture.hold_wire        = true;
     openApp();
-    /* A carrier hold predating the service cannot suppress the first Pause inside its Init. */
+    /* A carrier hold predating the service is delivered behind service Init. */
     tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
     fixture.hold_wire = false;
     enetRequire(pumpUntil(500, serviceOpened) && pumpUntil(3000, transferDone), "startup bytes did not arrive");
@@ -842,7 +845,7 @@ static void caseStartupPressure(void)
 static void serviceReplyWithBurst(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
     servicePayload(t, line, payload);
-    sendUntilPaused(1);
+    submitBurst(1);
 }
 
 static void casePressureDuringPayload(void)
@@ -1041,6 +1044,8 @@ static void caseConstructorErrors(void)
     memoryFree(node.type);
 }
 
+#include "fixtures/protocols/reliable_pair_cases.h"
+
 int main(void)
 {
     /* Two runtimes in one process: nothing of the first may be needed by, or left for, the second. */
@@ -1048,8 +1053,12 @@ int main(void)
     {
         enetRuntimeStart();
         timers_at_start = wloopNTimers(getWorkerLoop(0));
+        TEST_RUN_CASE(caseIncompatibleOffers);
+        TEST_RUN_CASE(caseCarrierInitRefusal);
+        TEST_RUN_CASE(caseCarrierResumeRevoked);
         TEST_RUN_CASE(caseTransferAndOwnership);
         TEST_RUN_CASE(caseRepeatedEst);
+        TEST_RUN_CASE(caseServiceInitRefusal);
         TEST_RUN_CASE(caseFinishWithReadHold);
         TEST_RUN_CASE(caseApplicationFinish);
         TEST_RUN_CASE(caseServiceFinish);
@@ -1059,6 +1068,7 @@ int main(void)
         TEST_RUN_CASE(caseAdmissionDeadline);
         TEST_RUN_CASE(caseRecoveredBurst);
         TEST_RUN_CASE(caseCarrierResumeDuringEmit);
+        TEST_RUN_CASE(caseSendThreshold);
         TEST_RUN_CASE(caseStartupPressure);
         TEST_RUN_CASE(casePressureDuringPayload);
         TEST_RUN_CASE(caseWorkerStop);

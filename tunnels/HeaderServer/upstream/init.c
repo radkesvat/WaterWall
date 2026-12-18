@@ -14,19 +14,17 @@ void headerserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         if (transport == 0)
         {
             tunnelLogTransportRefusal(t, dest, kAddressContextTransportTcp);
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, NULL);
             return;
         }
         addresscontextSetTransportOffer(dest, transport);
     }
 
-    headerserverLinestateInitialize(ls, l, ts);
+    headerserverLinestateInitialize(ls, l);
 
     if (ts->override_mode == kHeaderServerOverrideModeConstant)
     {
         addresscontextSetPort(lineGetDestinationAddressContext(l), ts->constant_port);
-        headerserverLinestateDestroy(ls);
-        tunnelBypassLine(t, l);
-        tunnelNextUpStreamInit(t, l);
+        headerserverOpen(t, l, NULL);
     }
 }

@@ -10,5 +10,6 @@ void wireguardclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *pack
         return;
     }
     wireguardCommonReceiveOnCarrier(&state->engine, packet, state->carrier_id);
-    wireguardclientFlushPending(state);
+    if (state->pending_count != 0)
+        wireguardclientWaitForCarrier(state);
 }

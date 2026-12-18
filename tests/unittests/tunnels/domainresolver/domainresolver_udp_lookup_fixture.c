@@ -19,6 +19,9 @@ static dns_resolve_cb   second_callback;
 static void            *second_userdata;
 static bool             changed_domain;
 static unsigned         established;
+static const char       settings[] = "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\","
+                                     "\"port\":\"dest_context->port\",\"dns-behaviour\":{\"resolve\":true,"
+                                     "\"mode\":\"native\",\"strategy\":\"accept-dns-returned-order\"}}";
 
 int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const char *service, int socktype,
                                          LineDnsResolveFn callback, tunnel_t *resolver, void *userdata);
@@ -115,11 +118,7 @@ void testMutableRouteDuringLookup(void)
                           : "datagram queued for the initial domain reuses the initial lookup");
         changed_domain   = change != 0;
         established      = 0;
-        tunnel_t *source = routeFixtureOpen(false,
-                                            observeEstablished,
-                                            "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\","
-                                            "\"port\":\"dest_context->port\",\"dns-behaviour\":{\"resolve\":true,"
-                                            "\"mode\":\"native\",\"strategy\":\"accept-dns-returned-order\"}}");
+        tunnel_t *source = routeFixtureOpen(false, observeEstablished, settings);
         line_t   *line   = routeFixtureCreateLine(source);
         routeFixtureBeginLookup(source, line);
         twfRequire(established == 0, "UDP established before initial DNS");
@@ -147,6 +146,69 @@ void testMutableRouteDuringLookup(void)
         twfRequire(route_write_count == 2 && route_bytes[1] == '2' && route_addresses[1] == expected &&
                        route_ports[1] == kRoutePort && second_callback == NULL,
                    "initial DNS completion changed routing of the next datagram");
+        routeFixtureClose(source, line);
+    }
+}
+
+typedef enum
+{
+    kChangedName,
+    kSourceClose,
+    kSocketLoss,
+    kProviderShutdown
+} packet_answer_case_t;
+
+void testPendingPacketAnswers(void)
+{
+    static const char *names[] = {"queued DNS owns the borrowed peer name",
+                                  "source close precedes raw DNS",
+                                  "socket loss precedes raw DNS",
+                                  "provider cancellation precedes application stop"};
+    for (unsigned mode = 0; mode < ARRAY_SIZE(names); ++mode)
+    {
+        twfSetCase(names[mode]);
+        changed_domain   = false;
+        established      = 0;
+        tunnel_t *source = routeFixtureOpen(mode == kSocketLoss, observeEstablished, settings);
+        line_t   *line   = routeFixtureCreateLine(source);
+        routeFixtureBeginLookup(source, line);
+        routeFixtureSettleLookup(line);
+        sendMarker(source, line, 'A');
+        twfRequire(established == 1 && route_write_count == 1 && route_output != NULL,
+                   "failed to establish initial UDP binding");
+
+        changed_domain                 = true;
+        char               name[]      = "second.test";
+        address_context_t *destination = lineGetDestinationAddressContext(line);
+        addresscontextDomainSetConstMem(destination, name, sizeof(name) - 1);
+        addresscontextSetPort(destination, kRoutePort);
+        addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
+        sendMarker(source, line, 'B');
+        twfRequire(second_callback != NULL && route_write_count == 1, "raw DNS did not retain the datagram");
+        if (mode == kChangedName)
+        {
+            // A different peer cannot use the only slot while its lookup is pending.
+            name[0] = 'x';
+            sendMarker(source, line, 'C');
+        }
+        else if (mode == kSourceClose)
+            tunnelCloseFrom(source, line, NULL);
+        else if (mode == kSocketLoss)
+            wioClose(route_output);
+
+        bool alive = mode == kChangedName || mode == kProviderShutdown;
+        twfRequire(lineIsAlive(line) == alive, "socket or source close failed to retire the application line");
+        dns_resolved_addr_t answer   = ipv4Answer(kSecondIp);
+        dns_resolve_cb      complete = second_callback;
+        second_callback              = NULL;
+        complete(second_userdata, mode == kProviderShutdown ? ARES_ECANCELLED : ARES_SUCCESS, NULL, &answer, 1);
+        twfRequire(lineIsAlive(line) == alive && second_callback == NULL, "raw DNS reopened the line or lookup");
+        if (mode == kChangedName)
+            twfRequire(route_write_count == 2 && route_bytes[1] == 'B' && route_addresses[1] == htonl(kSecondIp) &&
+                           route_ports[1] == kRoutePort,
+                       "stale name corrupted the original datagram peer");
+        else
+            twfRequire(route_write_count == 1, "late raw DNS produced output");
         routeFixtureClose(source, line);
     }
 }

@@ -9,12 +9,10 @@ typedef enum socks5_input_result_e
     kSocks5InputClosed
 } socks5_input_result_t;
 
-/* Publish the new phase and identity before handing off a successful reply.
- * A reentrant Finish can retire our state while the borrowed line is still alive. */
+/* Publish phase and identity before queueing each successful reply. */
 static socks5_input_result_t sendControlReply(tunnel_t *t, line_t *l, sbuf_t *reply)
 {
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, reply) || ! socks5serverHasControlState(t, l))
-        return kSocks5InputClosed;
+    tunnelPrevDownStreamPayload(t, l, reply);
     return kSocks5InputAdvanced;
 }
 
@@ -118,21 +116,8 @@ static socks5_input_result_t startConnect(tunnel_t *t, line_t *l, socks5server_l
     address_context_t *destination = lineGetDestinationAddressContext(l);
     addresscontextCopy(destination, target);
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
-    /* Finish now owes next a notification. Success still waits for Init and
-     * the outstanding Pause to return on a live control line. */
-    ls->phase             = kSocks5ServerPhaseConnectStarting;
-    ls->next_initializing = true;
-    ls->next_initialized  = true;
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t) || ! socks5serverHasControlState(t, l))
+    if (! socks5serverOpenTcp(t, l, ls))
         return kSocks5InputClosed;
-
-    if (ls->pending_read_pause)
-    {
-        ls->pending_read_pause = false;
-        if (! lineCallWithRef(l, tunnelNextUpStreamPause, t) || ! socks5serverHasControlState(t, l))
-            return kSocks5InputClosed;
-    }
-    ls->next_initializing = false;
     return kSocks5InputAdvanced;
 }
 
@@ -160,7 +145,6 @@ static socks5_input_result_t startUdpAssociation(tunnel_t *t, line_t *l, socks5s
     ls->phase              = kSocks5ServerPhaseUdpControl;
     ls->connect_reply_sent = true;
     bufferstreamEmpty(&ls->in_stream);
-    bufferqueueDestroy(&ls->pending_up);
     return sendControlReply(t, l, reply);
 }
 
@@ -200,11 +184,9 @@ static socks5_input_result_t parseRequest(tunnel_t *t, line_t *l, socks5server_l
     return result;
 }
 
-/* Only this loop advances negotiation. Nested input follows the active stream. */
+/* Only the current control delivery advances negotiation. */
 bool socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
 {
-    assert(! ls->input_draining);
-    ls->input_draining = true;
     for (;;)
     {
         socks5_input_result_t result;
@@ -217,28 +199,14 @@ bool socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t
             result = parseAuthentication(t, l, ls);
             break;
         case kSocks5ServerPhaseWaitRequest:
-            result = parseRequest(t, l, ls);
-            break;
-        case kSocks5ServerPhaseConnectStarting:
-            ls->input_draining = false;
-            return socks5serverDrainControl(t, l);
+            /* CONNECT may hand off the slot as its last action. */
+            return parseRequest(t, l, ls) != kSocks5InputClosed;
         default:
             assert(ls->phase == kSocks5ServerPhaseUdpControl);
-            ls->input_draining = false;
             return true;
         }
 
-        if (result == kSocks5InputClosed)
-            return false;
-        if (result == kSocks5InputAdvanced)
-            continue;
-
-        sbuf_t *queued = bufferqueuePopFront(&ls->pending_up);
-        if (queued == NULL)
-        {
-            ls->input_draining = false;
-            return true;
-        }
-        bufferstreamPush(&ls->in_stream, queued);
+        if (result != kSocks5InputAdvanced)
+            return result == kSocks5InputNeedMore;
     }
 }

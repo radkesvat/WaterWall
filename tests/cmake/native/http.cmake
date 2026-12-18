@@ -68,7 +68,7 @@ foreach(node IN ITEMS HttpClient HttpServer)
     endif()
     waterwall_line_failure_test_use_tunnel(${lower}_receive_streaming_test ${node})
     target_link_options(${lower}_receive_streaming_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=sbufAppendMerge")
+      "-Wl,--wrap=sbufAppendMerge" "-Wl,--wrap=sbufCreateWithPadding")
     target_link_libraries(${lower}_receive_streaming_test PRIVATE ww)
     add_waterwall_unit_test(waterwall.${lower}_receive_streaming_unit ${lower}_receive_streaming_test
       "unit;tunnels;http;framing;limits;reentrant" 60)

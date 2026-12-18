@@ -13,6 +13,7 @@
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "tricks/portghost/trick.h"
 #include "tricks/protoswap/trick.h"
@@ -66,12 +67,14 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
     return NULL;
 }
 
-static tunnel_t *createTestTunnel(void)
+static tunnel_t *createPacketTransform(void)
 {
-    tunnel_t *t = memoryAllocateAlignedZero(sizeof(tunnel_t) + sizeof(ipmanipulator_tstate_t), kCpuLineCacheSize);
+    tunnel_t *t = packettunnelCreate(NULL, sizeof(ipmanipulator_tstate_t), 0);
     require(t != NULL, "failed to allocate test tunnel");
 
-    t->tstate_size = sizeof(ipmanipulator_tstate_t);
+    t->fnPayloadU                                       = ipmanipulatorUpStreamPayload;
+    t->fnPayloadD                                       = ipmanipulatorDownStreamPayload;
+    t->fnInitU                                          = ipmanipulatorUpStreamInit;
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
@@ -80,9 +83,28 @@ static tunnel_t *createTestTunnel(void)
     return t;
 }
 
+static tunnel_t *createTestTunnel(test_env_t *env, TunnelFlowRoutinePayload receive)
+{
+    tunnel_t *t    = createPacketTransform();
+    tunnel_t *prev = tunnelCreate(NULL, 0, 0);
+    tunnel_t *next = tunnelCreate(NULL, 0, 0);
+    require(prev != NULL && next != NULL, "test endpoint creation failed");
+    prev->fnPayloadD = next->fnPayloadU = receive;
+    tunnelBind(prev, t);
+    tunnelBind(t, next);
+    tunnel_t       *path[] = {prev, t, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
+    env->line              = tunnelchainGetWorkerPacketLine(chain, 0);
+    return t;
+}
+
 static void destroyTestTunnel(tunnel_t *t)
 {
-    memoryFreeAligned(t);
+    require(captured_count == 0, "test retained a packet during chain teardown");
+    twfChainDestroy(t->chain);
+    tunnelDestroy(t->prev);
+    tunnelDestroy(t->next);
+    tunnelDestroy(t);
 }
 
 static void envSetup(test_env_t *env)
@@ -114,12 +136,6 @@ static void envSetup(test_env_t *env)
     CORE_DEFAULT_MTU  = 1500;
     testWorkerBindWID(0);
 
-    env->line = memoryAllocateZero(sizeof(line_t));
-    require(env->line != NULL, "failed to allocate test line");
-    atomicStoreU32Relaxed(&env->line->refc, 1);
-    memorySet(env->line->active_tunnels_mask, 0xFF, sizeof(env->line->active_tunnels_mask));
-    env->line->alive = true;
-    env->line->wid   = 0;
 }
 
 static void recycleCaptured(test_env_t *env)
@@ -148,7 +164,6 @@ static void envTeardown(test_env_t *env)
     testWorkerRegistryRestore(&g_test_worker_registry);
     CORE_DEFAULT_MTU = env->original_mtu;
 
-    memoryFree(env->line);
     bufferpoolDestroy(env->buffer_pool);
     masterpoolMakeEmpty(env->large_master);
     masterpoolMakeEmpty(env->small_master);
@@ -169,10 +184,10 @@ static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     captured[captured_count++] = buf;
 }
 
-static void captureFirstThenKillLine(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void captureFirstThenBypass(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     capturePacket(t, l, buf);
-    l->alive = false;
+    tunnelBypassLine(t->prev != NULL ? t->prev : t->next, l);
 }
 
 static sbuf_t *makeTcpPacket(test_env_t *env, uint16_t packet_len)
@@ -309,16 +324,14 @@ node_t nodeIpOverriderGet(void);
 
 static void testAddressTranslationAcrossEndpoints(test_env_t *env)
 {
-    tunnel_t                output  = {.fnPayloadU = finalizeAndCapture};
-    tunnel_t               *encoder = createTestTunnel();
-    tunnel_t               *decoder = createTestTunnel();
+    tunnel_t                output1 = {.fnPayloadU = finalizeAndCapture, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t                output2 = {.fnPayloadU = finalizeAndCapture, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t               *encoder = createPacketTransform();
+    tunnel_t               *decoder = createPacketTransform();
     ipmanipulator_tstate_t *enc     = tunnelGetState(encoder);
     ipmanipulator_tstate_t *dec     = tunnelGetState(decoder);
     enc->trick_proto_swap = dec->trick_proto_swap = true;
     enc->trick_proto_swap_tcp_number = dec->trick_proto_swap_tcp_number = 50;
-    decoder->fnPayloadU                                                 = ipmanipulatorUpStreamPayload;
-    decoder->next                                                       = &output;
-
     node_t first              = nodeIpOverriderGet();
     node_t second             = nodeIpOverriderGet();
     first.node_settings_json  = cJSON_Parse("{\"up\":{\"source-ip\":{\"ipv4\":\"192.0.2.10\"},"
@@ -328,13 +341,16 @@ static void testAddressTranslationAcrossEndpoints(test_env_t *env)
     tunnel_t *rewrite1        = first.createHandle(&first);
     tunnel_t *rewrite2        = second.createHandle(&second);
     require(rewrite1 != NULL && rewrite2 != NULL, "failed to create address rewriters");
-    encoder->next  = rewrite1;
-    rewrite1->next = &output;
-    rewrite2->next = decoder;
-
-    line_t receiver = {
-        .alive = true, .wid = 0, .refc = 1, .active_tunnels_mask = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}};
-    ipmanipulatorUpStreamPayload(encoder, env->line, makeTcpPacket(env, 97));
+    tunnelBind(encoder, rewrite1);
+    tunnelBind(rewrite1, &output1);
+    tunnelBind(rewrite2, decoder);
+    tunnelBind(decoder, &output2);
+    tunnel_t *sender_path[]   = {encoder, rewrite1, &output1};
+    tunnel_t *receiver_path[] = {rewrite2, decoder, &output2};
+    env->line = tunnelchainGetWorkerPacketLine(twfChainCreate(sender_path, ARRAY_SIZE(sender_path), true), 0);
+    line_t *receiver =
+        tunnelchainGetWorkerPacketLine(twfChainCreate(receiver_path, ARRAY_SIZE(receiver_path), true), 0);
+    tunnelUpStreamPayload(encoder, env->line, makeTcpPacket(env, 97));
     require(captured_count == 1, "encoder did not emit one packet");
     const struct ip_hdr *wire_ip = (const struct ip_hdr *) sbufGetRawPtr(captured[0]);
     require(IPH_PROTO(wire_ip) == 50 && wire_ip->src.addr == PP_HTONL(0xc000020a) &&
@@ -343,7 +359,7 @@ static void testAddressTranslationAcrossEndpoints(test_env_t *env)
     /* Only bytes cross the wire; receiver metadata starts independently empty. */
     sbuf_t *wire = sbufDuplicate(captured[0]);
     recycleCaptured(env);
-    rewrite2->fnPayloadU(rewrite2, &receiver, wire);
+    tunnelUpStreamPayload(rewrite2, receiver, wire);
     require(captured_count == 1, "decoder did not emit one packet");
     const struct ip_hdr *native = (const struct ip_hdr *) sbufGetRawPtr(captured[0]);
     require(IPH_PROTO(native) == IPPROTO_TCP && native->src.addr == PP_HTONL(0xcb00711e) &&
@@ -352,14 +368,16 @@ static void testAddressTranslationAcrossEndpoints(test_env_t *env)
     requireTcpChecksumMatchesRealProtocol(captured[0]);
     require(! sbufGetRecalculateChecksum(captured[0]), "receiver leaked checksum metadata");
     recycleCaptured(env);
+    twfChainDestroy(encoder->chain);
+    twfChainDestroy(decoder->chain);
     rewrite1->onDestroy(rewrite1, wwLifecycleStartupRollback());
     rewrite2->onDestroy(rewrite2, wwLifecycleStartupRollback());
     cJSON_Delete(first.node_settings_json);
     cJSON_Delete(second.node_settings_json);
     memoryFree(first.type);
     memoryFree(second.type);
-    destroyTestTunnel(encoder);
-    destroyTestTunnel(decoder);
+    tunnelDestroy(encoder);
+    tunnelDestroy(decoder);
 }
 
 #endif
@@ -382,9 +400,9 @@ static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
         require(sbufGetRecalculateChecksum(duplicate_source_probe), "consuming a clone changed its original request");
         sbuf_t *nested = makeTcpPacket(duplicate_reentry_env, 61);
         if (t == duplicate_reentry_tunnel->next)
-            ipmanipulatorUpStreamPayload(duplicate_reentry_tunnel, l, nested);
+            tunnelNextUpStreamPayload(duplicate_reentry_tunnel->prev, l, nested);
         else
-            ipmanipulatorDownStreamPayload(duplicate_reentry_tunnel, l, nested);
+            tunnelPrevDownStreamPayload(duplicate_reentry_tunnel->next, l, nested);
         require(sbufGetRecalculateChecksum(duplicate_source_probe),
                 "nested delivery changed the retained original request");
     }
@@ -392,11 +410,7 @@ static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void testDuplicateRequestsSurviveReentry(test_env_t *env)
 {
-    tunnel_t  next                      = {.fnPayloadU = captureWithDuplicateReentry};
-    tunnel_t  prev                      = {.fnPayloadD = captureWithDuplicateReentry};
-    tunnel_t *t                         = createTestTunnel();
-    t->next                             = &next;
-    t->prev                             = &prev;
+    tunnel_t               *t           = createTestTunnel(env, captureWithDuplicateReentry);
     ipmanipulator_tstate_t *state       = tunnelGetState(t);
     state->trick_packet_duplicate       = true;
     state->trick_packet_duplicate_count = 1;
@@ -409,9 +423,9 @@ static void testDuplicateRequestsSurviveReentry(test_env_t *env)
         sbufSetRecalculateChecksum(duplicate_source_probe, true);
         duplicate_reentry_done = false;
         if (down)
-            ipmanipulatorDownStreamPayload(t, env->line, duplicate_source_probe);
+            tunnelPrevDownStreamPayload(t->next, env->line, duplicate_source_probe);
         else
-            ipmanipulatorUpStreamPayload(t, env->line, duplicate_source_probe);
+            tunnelNextUpStreamPayload(t->prev, env->line, duplicate_source_probe);
         duplicate_source_probe = NULL;
         require(captured_count == 4 && duplicate_request_snapshots[0] && ! duplicate_request_snapshots[1] &&
                     ! duplicate_request_snapshots[2] && duplicate_request_snapshots[3],
@@ -430,9 +444,7 @@ static void testDuplicateRequestsSurviveReentry(test_env_t *env)
 
 static void testPendingRequestsAndDuplicateDirections(test_env_t *env)
 {
-    tunnel_t  output = {.fnPayloadU = finalizeAndCapture, .fnPayloadD = finalizeAndCapture};
-    tunnel_t *t      = createTestTunnel();
-    t->next = t->prev                   = &output;
+    tunnel_t               *t           = createTestTunnel(env, finalizeAndCapture);
     ipmanipulator_tstate_t *state       = tunnelGetState(t);
     state->trick_proto_swap             = true;
     state->trick_packet_duplicate       = true;
@@ -451,9 +463,9 @@ static void testPendingRequestsAndDuplicateDirections(test_env_t *env)
                         sbufGetMutablePtr(buf)[96] ^= 1;
                     sbufSetRecalculateChecksum(buf, pending != 0);
                     if (down)
-                        ipmanipulatorDownStreamPayload(t, env->line, buf);
+                        tunnelPrevDownStreamPayload(t->next, env->line, buf);
                     else
-                        ipmanipulatorUpStreamPayload(t, env->line, buf);
+                        tunnelNextUpStreamPayload(t->prev, env->line, buf);
                     require(captured_count == 2, "egress duplication lost a packet");
                     require(! sbufGetRecalculateChecksum(captured[0]), "egress leaked consumed request");
                     require(memoryEqual(sbufGetRawPtr(captured[0]), sbufGetRawPtr(captured[1]), 97),
@@ -482,7 +494,7 @@ static void testPendingRequestsAndDuplicateDirections(test_env_t *env)
                     IPH_PROTO_SET(ip, 99);
                     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(unrelated), sbufGetLength(unrelated)),
                             "unrelated header failed");
-                    ipmanipulatorUpStreamPayload(t, env->line, unrelated);
+                    tunnelNextUpStreamPayload(t->prev, env->line, unrelated);
                     require(captured_count == 2 && ! sbufGetRecalculateChecksum(captured[0]),
                             "request leaked into unrelated packet");
                     recycleCaptured(env);
@@ -492,7 +504,7 @@ static void testPendingRequestsAndDuplicateDirections(test_env_t *env)
     state->trick_proto_swap_udp_number = -1;
     uint16_t saved_mtu                 = state->mtu;
     state->mtu                         = 80;
-    ipmanipulatorDownStreamPayload(t, env->line, makeTcpPacket(env, 137));
+    tunnelPrevDownStreamPayload(t->next, env->line, makeTcpPacket(env, 137));
     require(captured_count == 6, "downstream encoding skipped segmentation or duplication");
     for (unsigned i = 0; i < captured_count; ++i)
     {
@@ -506,11 +518,7 @@ static void testPendingRequestsAndDuplicateDirections(test_env_t *env)
 
 static void testEgressOrderAndDownstreamRoundTrip(test_env_t *env)
 {
-    tunnel_t  next = {.fnPayloadU = capturePacket};
-    tunnel_t  prev = {.fnPayloadD = capturePacket};
-    tunnel_t *t    = createTestTunnel();
-    t->next        = &next;
-    t->prev        = &prev;
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     state->trick_source_port_ghost     = true;
@@ -539,7 +547,7 @@ static void testEgressOrderAndDownstreamRoundTrip(test_env_t *env)
 
     captured[0]    = NULL;
     captured_count = 0;
-    ipmanipulatorDownStreamPayload(t, env->line, wire);
+    tunnelPrevDownStreamPayload(t->next, env->line, wire);
 
     require(captured_count == 1, "downstream round trip did not forward exactly one packet");
     sbuf_t               *restored    = captured[0];
@@ -564,11 +572,7 @@ static void testEgressOrderAndDownstreamRoundTrip(test_env_t *env)
 
 static void testDownstreamResumeAfterSmuggleFinDoesNotRepeatRestoration(test_env_t *env)
 {
-    tunnel_t  next = {.fnPayloadU = capturePacket};
-    tunnel_t  prev = {.fnPayloadD = capturePacket};
-    tunnel_t *t    = createTestTunnel();
-    t->next        = &next;
-    t->prev        = &prev;
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     state->trick_source_port_ghost     = true;
@@ -622,7 +626,7 @@ static void testDownstreamResumeAfterSmuggleFinDoesNotRepeatRestoration(test_env
 
 static void testAlreadyMappedEgressUnwraps(test_env_t *env)
 {
-    tunnel_t *t = createTestTunnel();
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     state->trick_proto_swap            = true;
@@ -635,7 +639,7 @@ static void testAlreadyMappedEgressUnwraps(test_env_t *env)
             "failed to checksum mapped-layer fixture");
 
     sbufSetRecalculateChecksum(buf, true);
-    ipmanipulatorEmitUpstream(t, env->line, buf, capturePacket);
+    ipmanipulatorEmitUpstream(t, env->line, buf, tunnelNextUpStreamPayload);
 
     require(captured_count == 1, "layered egress did not forward exactly one packet");
     const struct ip_hdr *wire_ip = (const struct ip_hdr *) sbufGetRawPtr(captured[0]);
@@ -650,7 +654,7 @@ static void testAlreadyMappedEgressUnwraps(test_env_t *env)
 
 static void testTuplePreservingHelperEgress(test_env_t *env)
 {
-    tunnel_t *t = createTestTunnel();
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     state->trick_source_port_ghost     = true;
@@ -662,7 +666,7 @@ static void testTuplePreservingHelperEgress(test_env_t *env)
     uint32_t original_len = sbufGetLength(buf);
 
     sbufSetRecalculateChecksum(buf, true);
-    ipmanipulatorEmitUpstreamPreservingTuple(t, env->line, buf, capturePacket);
+    ipmanipulatorEmitUpstreamPreservingTuple(t, env->line, buf, tunnelNextUpStreamPayload);
 
     require(captured_count == 1, "tuple-preserving egress did not forward exactly one packet");
     const struct ip_hdr  *wire_ip = (const struct ip_hdr *) sbufGetRawPtr(captured[0]);
@@ -682,7 +686,7 @@ static void testTuplePreservingHelperEgress(test_env_t *env)
 
 static void runPortghostSegmentationCase(test_env_t *env, bool ghost_dest)
 {
-    tunnel_t               *t      = createTestTunnel();
+    tunnel_t               *t      = createTestTunnel(env, capturePacket);
     ipmanipulator_tstate_t *state  = tunnelGetState(t);
     state->mtu                     = 100;
     state->trick_source_port_ghost = true;
@@ -699,7 +703,7 @@ static void runPortghostSegmentationCase(test_env_t *env, bool ghost_dest)
             "failed to checksum the DF segmentation fixture");
     memoryCopy(source_payload, (const uint8_t *) sbufGetRawPtr(buf) + headers_len, source_payload_len);
 
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, tunnelNextUpStreamPayload),
             "segmentation unexpectedly killed the packet line");
     require(captured_count > 1, "oversized packet was not segmented");
 
@@ -751,7 +755,7 @@ static void testPortghostSegmentation(test_env_t *env)
     runPortghostSegmentationCase(env, false);
     runPortghostSegmentationCase(env, true);
 
-    tunnel_t               *t      = createTestTunnel();
+    tunnel_t               *t      = createTestTunnel(env, capturePacket);
     ipmanipulator_tstate_t *state  = tunnelGetState(t);
     state->trick_source_port_ghost = true;
     state->trick_dest_port_ghost   = true;
@@ -759,7 +763,7 @@ static void testPortghostSegmentation(test_env_t *env)
     /* Deliberately corrupt constructed state to exercise subtraction safety. */
     state->mtu      = sizeof(struct ip_hdr) + sizeof(struct tcp_hdr) + 4U;
     sbuf_t *buf     = makeTcpPacket(env, 80);
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, tunnelNextUpStreamPayload),
             "header/trailer boundary unexpectedly killed the packet line");
     require(captured_count == 0, "header/trailer boundary did not bail before underflow");
 
@@ -768,7 +772,7 @@ static void testPortghostSegmentation(test_env_t *env)
 
 static void testTrailerBoundaryAndExactFitGrowth(test_env_t *env)
 {
-    tunnel_t               *t         = createTestTunnel();
+    tunnel_t               *t         = createTestTunnel(env, capturePacket);
     ipmanipulator_tstate_t *state     = tunnelGetState(t);
     uint16_t                saved_mtu = state->mtu;
 
@@ -777,7 +781,7 @@ static void testTrailerBoundaryAndExactFitGrowth(test_env_t *env)
 
     state->mtu       = 100;
     sbuf_t *boundary = makeTcpPacket(env, 96);
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, boundary, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, boundary, tunnelNextUpStreamPayload),
             "prospective-MTU boundary unexpectedly killed the line");
     require(captured_count == 1 && sbufGetLength(captured[0]) == state->mtu,
             "prospective-MTU boundary was not emitted as one exact-MTU packet");
@@ -813,9 +817,7 @@ static void testTrailerBoundaryAndExactFitGrowth(test_env_t *env)
 
 static void testPreservedFlagsAndPortghostSegmentTogether(test_env_t *env)
 {
-    tunnel_t  prev = {.fnPayloadD = capturePacket};
-    tunnel_t *t    = createTestTunnel();
-    t->prev        = &prev;
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     uint16_t                saved_mtu  = state->mtu;
@@ -836,7 +838,7 @@ static void testPreservedFlagsAndPortghostSegmentTogether(test_env_t *env)
 
     tcpbitchangetrickUpStreamPayload(t, env->line, &buf);
     require(buf != NULL, "preserved-flags encoder consumed a segmentable packet");
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, tunnelNextUpStreamPayload),
             "combined trailer segmentation unexpectedly killed the line");
     require(captured_count == 3, "combined flag/portghost trailers did not produce three segments");
 
@@ -866,7 +868,7 @@ static void testPreservedFlagsAndPortghostSegmentTogether(test_env_t *env)
 
     for (uint32_t i = 0; i < ARRAY_SIZE(wire_segments); ++i)
     {
-        ipmanipulatorDownStreamPayload(t, env->line, wire_segments[i]);
+        tunnelPrevDownStreamPayload(t->next, env->line, wire_segments[i]);
     }
 
     require(captured_count == 3, "combined trailer segments were not independently restorable");
@@ -896,11 +898,9 @@ static void testPreservedFlagsAndPortghostSegmentTogether(test_env_t *env)
 
 static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
 {
-    tunnel_t                prev      = {.fnPayloadD = capturePacket};
-    tunnel_t               *t         = createTestTunnel();
+    tunnel_t               *t         = createTestTunnel(env, capturePacket);
     ipmanipulator_tstate_t *state     = tunnelGetState(t);
     uint16_t                saved_mtu = state->mtu;
-    t->prev                           = &prev;
 
     state->trick_source_port_ghost = true;
     state->trick_dest_port_ghost   = true;
@@ -908,13 +908,13 @@ static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
 
     sbuf_t *rst = makeTcpPacket(env, 100);
     setTcpFlags(rst, TCP_RST | TCP_ACK);
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, rst, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, rst, tunnelNextUpStreamPayload),
             "oversized RST drop unexpectedly killed the line");
     require(captured_count == 0, "oversized RST packet was partially emitted");
 
     sbuf_t *urg = makeTcpPacket(env, 100);
     setTcpFlags(urg, TCP_URG | TCP_ACK);
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, urg, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, urg, tunnelNextUpStreamPayload),
             "oversized URG drop unexpectedly killed the line");
     require(captured_count == 0, "oversized URG packet was partially emitted");
 
@@ -926,7 +926,7 @@ static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
     setTcpFlags(rst, TCP_RST | TCP_ACK);
     tcpbitchangetrickUpStreamPayload(t, env->line, &rst);
     require(rst != NULL, "preserved RST fixture was consumed before final egress");
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, rst, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, rst, tunnelNextUpStreamPayload),
             "preserved-original RST drop unexpectedly killed the line");
     require(captured_count == 0, "preserved-original RST evaded segmentation rejection");
 
@@ -937,7 +937,7 @@ static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
     setTcpFlags(urg, TCP_URG | TCP_ACK);
     tcpbitchangetrickUpStreamPayload(t, env->line, &urg);
     require(urg != NULL, "preserved URG fixture was consumed before final egress");
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, urg, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, urg, tunnelNextUpStreamPayload),
             "preserved-original URG drop unexpectedly killed the line");
     require(captured_count == 0, "preserved-original URG evaded segmentation rejection");
 
@@ -966,7 +966,7 @@ static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
     state->down_tcp_bit_urg_action     = kDvsNoAction;
 
     sbuf_t *udp = makeUdpPacket(env, 77);
-    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, udp, capturePacket),
+    require(ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, udp, tunnelNextUpStreamPayload),
             "oversized UDP drop unexpectedly killed the line");
     require(captured_count == 0, "oversized UDP packet was emitted instead of dropped");
 
@@ -976,11 +976,7 @@ static void testUnsupportedOversizedPacketsDrop(test_env_t *env)
 
 static void testDownstreamEncoderAndPostSegmentationDuplication(test_env_t *env)
 {
-    tunnel_t  prev = {.fnPayloadD = capturePacket};
-    tunnel_t  next = {.fnPayloadU = capturePacket};
-    tunnel_t *t    = createTestTunnel();
-    t->prev        = &prev;
-    t->next        = &next;
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state      = tunnelGetState(t);
     uint16_t                saved_mtu  = state->mtu;
@@ -1037,9 +1033,9 @@ static void testDownstreamEncoderAndPostSegmentationDuplication(test_env_t *env)
     destroyTestTunnel(t);
 }
 
-static void testSegmentSendStopsWhenLineDies(test_env_t *env)
+static void testSegmentsStopAtBypass(test_env_t *env)
 {
-    tunnel_t               *t         = createTestTunnel();
+    tunnel_t               *t         = createTestTunnel(env, captureFirstThenBypass);
     ipmanipulator_tstate_t *state     = tunnelGetState(t);
     uint16_t                saved_mtu = state->mtu;
 
@@ -1047,49 +1043,43 @@ static void testSegmentSendStopsWhenLineDies(test_env_t *env)
     state->mtu                     = 80;
 
     sbuf_t *buf = makeTcpPacket(env, 180);
-    require(! ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, captureFirstThenKillLine),
-            "multi-segment send reported a line alive after its first callback killed it");
-    require(captured_count == 1, "multi-segment send continued after the line died");
+    require(! ipmanipulatorSendWithForwardMaybeSegmented(t, env->line, buf, tunnelNextUpStreamPayload),
+            "multi-segment send reported a bypassed relay as active");
+    require(captured_count == 1, "multi-segment send continued after relay bypass");
 
-    env->line->alive = true;
+    require(lineIsAlive(env->line) && ! lineCanStartWork(env->line, t), "bypass changed line lifetime");
     recycleCaptured(env);
     state->mtu = saved_mtu;
     destroyTestTunnel(t);
 }
 
-static void testDuplicateSendStopsWhenLineDies(test_env_t *env)
+static void testDuplicateStopsAtBypass(test_env_t *env)
 {
-    tunnel_t  next                      = {.fnPayloadU = captureFirstThenKillLine};
-    tunnel_t  prev                      = {.fnPayloadD = captureFirstThenKillLine};
-    tunnel_t *t                         = createTestTunnel();
-    t->next                             = &next;
-    t->prev                             = &prev;
-    ipmanipulator_tstate_t *state       = tunnelGetState(t);
-    state->trick_packet_duplicate       = true;
-    state->trick_packet_duplicate_count = 2;
     for (unsigned down = 0; down < 2; ++down)
     {
+        tunnel_t               *t           = createTestTunnel(env, captureFirstThenBypass);
+        ipmanipulator_tstate_t *state       = tunnelGetState(t);
+        state->trick_packet_duplicate       = true;
+        state->trick_packet_duplicate_count = 2;
         sbuf_t *buf = makeTcpPacket(env, 97);
         sbufSetRecalculateChecksum(buf, true);
         if (down)
-            ipmanipulatorDownStreamPayload(t, env->line, buf);
+            tunnelPrevDownStreamPayload(t->next, env->line, buf);
         else
-            ipmanipulatorUpStreamPayload(t, env->line, buf);
-        require(! lineIsAlive(env->line) && captured_count == 1,
-                "duplicate delivery continued after its callback closed the line");
+            tunnelNextUpStreamPayload(t->prev, env->line, buf);
+        require(! lineCanStartWork(env->line, t) && captured_count == 1,
+                "duplicate delivery continued after its callback bypassed the relay");
         require(sbufGetRecalculateChecksum(captured[0]), "first duplicate lost the original packet request");
         require(atomicLoadU32Relaxed(&env->line->refc) == 1, "duplicate closure leaked its temporary line reference");
-        env->line->alive = true;
+        require(lineIsAlive(env->line) && ! lineCanStartWork(env->line, t), "bypass changed line lifetime");
         recycleCaptured(env);
+        destroyTestTunnel(t);
     }
-    destroyTestTunnel(t);
 }
 
 static void testSniBlenderBoundsAndProtocolSwap(test_env_t *env)
 {
-    tunnel_t  next = {.fnPayloadU = capturePacket};
-    tunnel_t *t    = createTestTunnel();
-    t->next        = &next;
+    tunnel_t *t = createTestTunnel(env, capturePacket);
 
     ipmanipulator_tstate_t *state          = tunnelGetState(t);
     state->trick_sni_blender_packets_count = 2;
@@ -1170,34 +1160,39 @@ static void resetInitCounters(tunnel_t *normal, tunnel_t *helper1, tunnel_t *hel
 
 static void testHelperInitDeduplication(test_env_t *env)
 {
-    tunnel_t  normal              = {.fnInitU = countInit};
-    tunnel_t  helper1             = {.fnInitU = countInit};
-    tunnel_t  helper2             = {.fnInitU = countInit};
-    tunnel_t *t                   = createTestTunnel();
-    t->next                       = &normal;
+    tunnel_t  normal  = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t  helper1 = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t  helper2 = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t *t       = createPacketTransform();
+    tunnelBind(t, &normal);
+    tunnelBindDown(t, &helper1);
+    tunnelBindDown(t, &helper2);
+    tunnel_t *path[]              = {t, &normal, &helper1, &helper2};
+    env->line                     = tunnelchainGetWorkerPacketLine(twfChainCreate(path, ARRAY_SIZE(path), true), 0);
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
     resetInitCounters(&normal, &helper1, &helper2);
     state->trick_real_sni_upstream_tunnel = &helper1;
     state->trick_real_fin_upstream_tunnel = &helper2;
-    ipmanipulatorUpStreamInit(t, env->line);
+    tunnelUpStreamInit(t, env->line);
     require(init_counts[0] == 1 && init_counts[1] == 1 && init_counts[2] == 1,
             "distinct helper branches were not initialized once each");
 
     resetInitCounters(&normal, &helper1, &helper2);
     state->trick_real_sni_upstream_tunnel = &helper1;
     state->trick_real_fin_upstream_tunnel = &helper1;
-    ipmanipulatorUpStreamInit(t, env->line);
+    tunnelUpStreamInit(t, env->line);
     require(init_counts[0] == 1 && init_counts[1] == 1, "aliased helper branch received duplicate Init");
 
     resetInitCounters(&normal, &helper1, &helper2);
     state->trick_real_sni_upstream_tunnel = NULL;
     state->trick_real_fin_upstream_tunnel = NULL;
-    ipmanipulatorUpStreamInit(t, env->line);
+    tunnelUpStreamInit(t, env->line);
     require(init_counts[0] == 1 && init_counts[1] == 0 && init_counts[2] == 0,
             "empty helper configuration initialized a helper");
 
-    destroyTestTunnel(t);
+    twfChainDestroy(t->chain);
+    tunnelDestroy(t);
 }
 
 static tunnel_t *createFromSettings(const char *settings_text)
@@ -1278,8 +1273,8 @@ int main(void)
     testPreservedFlagsAndPortghostSegmentTogether(&env);
     testUnsupportedOversizedPacketsDrop(&env);
     testDownstreamEncoderAndPostSegmentationDuplication(&env);
-    testSegmentSendStopsWhenLineDies(&env);
-    testDuplicateSendStopsWhenLineDies(&env);
+    testSegmentsStopAtBypass(&env);
+    testDuplicateStopsAtBypass(&env);
     testSniBlenderBoundsAndProtocolSwap(&env);
     testHelperInitDeduplication(&env);
     envTeardown(&env);

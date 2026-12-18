@@ -22,6 +22,7 @@
 #include "net/datagram_peer.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
 #include "wloop_internal.h"
 
@@ -121,6 +122,9 @@ enum
 typedef struct test_fixture_s
 {
     twf_worker_env_t env;
+    node_t            source_node;
+    node_t            connector_node;
+    bool              wants_peer;
     tunnel_t        *prev;
     tunnel_t        *connector;
     tunnel_chain_t  *chain;
@@ -138,6 +142,8 @@ typedef struct test_fixture_s
     bool             close_reentrant_on_finish;
     bool             close_reentrant_on_est;
     bool             pause_reentrant_on_est;
+    bool              resume_after_est_pause;
+    bool              check_receive_order;
     bool             inject_on_pause;
     bool             finish_on_pause;
     void (*on_finish)(struct test_fixture_s *, line_t *);
@@ -258,12 +264,13 @@ static void prevDownStreamEst(tunnel_t *t, line_t *l)
     ++fixture->est_calls;
     if (fixture->pause_reentrant_on_est && l == fixture->reentrant_close_line)
     {
-        udpconnectorTunnelUpStreamPause(fixture->connector, l);
+        tunnelNextUpStreamPause(t, l);
+        if (fixture->resume_after_est_pause)
+            tunnelNextUpStreamResume(t, l);
     }
     if (fixture->close_reentrant_on_est && l == fixture->reentrant_close_line)
     {
-        udpconnectorTunnelUpStreamFinish(fixture->connector, l);
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 
@@ -282,6 +289,13 @@ static void prevDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     memoryCopy(fixture->last_payload_data, sbufGetRawPtr(buf), len);
     fixture->last_payload_data[len] = '\0';
     fixture->last_payload_len       = len;
+    if (fixture->check_receive_order)
+    {
+        const uint32_t i = fixture->payload_calls;
+        twfRequire(i <= 2 && len == 1 && fixture->last_payload_data[0] == "AB"[i - 1] &&
+                       fixture->last_sender.port == 20000 + i && lineGetDestinationAddressContext(l)->port == 21000 + i,
+                   "Est feedback changed datagram order, route, or sender");
+    }
     lineReuseBuffer(l, buf);
 }
 
@@ -302,10 +316,9 @@ static void prevDownStreamFinish(tunnel_t *t, line_t *l)
         fixture->close_reentrant_on_finish = false;
         line_t *target                     = fixture->retirement_lines[l == fixture->retirement_lines[0] ? 1 : 0];
         twfRequire(lineIsAlive(target), "sibling must still be live when its owner finishes it");
-        tunnelNextUpStreamFinish(t, target);
-        lineDestroy(target);
+        tunnelCloseFrom(t, target, NULL);
+        twfRequire(! lineCanStartWork(target, t) && lineIsAlive(target), "sibling close ran inside Finish");
     }
-    lineDestroy(l);
 }
 
 static void prevDownStreamPause(tunnel_t *t, line_t *l)
@@ -319,15 +332,16 @@ static void prevDownStreamPause(tunnel_t *t, line_t *l)
                    "UDP Pause preceded FIFO/latch publication");
         if (fixture->finish_on_pause)
         {
-            udpconnectorTunnelUpStreamFinish(fixture->connector, l);
-            lineDestroy(l);
+            tunnelCloseFrom(t, l, NULL);
             return;
         }
         fixture->inject_on_pause = false;
         sbuf_t *buf              = sbufCreate(1);
         sbufSetLength(buf, 1);
         sbufWrite(buf, "B", 1);
-        udpconnectorTunnelUpStreamPayload(fixture->connector, l, buf);
+        tunnelNextUpStreamPayload(t, l, buf);
+        twfRequire(bufferqueueGetEntryCount(&ls->packet_destinations[0].pending_queue) == 1,
+                   "reversal ran while the Pause handler was active");
     }
 }
 
@@ -338,7 +352,7 @@ static void prevDownStreamResume(tunnel_t *t, line_t *l)
     ++fixture->resume_calls;
 }
 
-static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_mode_e mode)
+static void setupFixtureSettings(test_fixture_t *fixture, const char *settings)
 {
     memoryZero(fixture, sizeof(*fixture));
     g_udpconnector_pool_test_force_hash_zero        = false;
@@ -352,7 +366,9 @@ static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_
 #endif
     twfWorkerEnvSetup(&fixture->env, kTestLargeBuffer, 32);
 
-    fixture->prev = tunnelCreate(NULL, sizeof(test_fixture_t *), 0);
+    fixture->source_node =
+        (node_t) {.type = (char *) "UDP-test-owner", .required_padding_left = sizeof(datagram_peer_t)};
+    fixture->prev = tunnelCreate(&fixture->source_node, sizeof(test_fixture_t *), 0);
     twfRequire(fixture->prev != NULL, "failed to create prev tunnel");
     *(test_fixture_t **) tunnelGetState(fixture->prev) = fixture;
 
@@ -362,138 +378,84 @@ static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_
     fixture->prev->fnPauseD   = prevDownStreamPause;
     fixture->prev->fnResumeD  = prevDownStreamResume;
 
-    fixture->connector = tunnelCreate(NULL, sizeof(udpconnector_tstate_t), sizeof(udpconnector_lstate_t));
+    fixture->connector_node                    = nodeUdpConnectorGet();
+    fixture->connector_node.name               = (char *) "udp-test";
+    fixture->connector_node.node_settings_json = cJSON_Parse(settings);
+    twfRequire(fixture->connector_node.node_settings_json != NULL, "invalid UDP fixture settings");
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    fixture->connector = udpconnectorTunnelCreate(&fixture->connector_node);
     twfRequire(fixture->connector != NULL, "failed to create UdpConnector tunnel");
-    fixture->connector->fnFinU     = udpconnectorTunnelUpStreamFinish;
-    fixture->connector->fnPayloadU = udpconnectorTunnelUpStreamPayload;
+    tunnel_t *resolver = udpconnectorTunnelGetEntryTunnel(fixture->connector);
+    tunnelBind(fixture->prev, resolver);
+    tunnelBind(resolver, fixture->connector);
+    tunnel_t *path[] = {fixture->prev, resolver, fixture->connector};
+    fixture->chain   = twfChainCreate(path, ARRAY_SIZE(path), false);
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "fixture startup failed");
+}
 
-    udpconnector_tstate_t *ts = tunnelGetState(fixture->connector);
-    ts->balance_mode          = mode;
-    ts->send_buffer_size      = 0;
-    ts->recv_buffer_size      = 0;
-    ts->fwmark                = -1;
-    ts->domain_strategy       = (uint32_t) kDsOnlyIpV4;
-    ts->worker_pools          = memoryAllocateZero(sizeof(*ts->worker_pools) * getWorkersCount());
-    twfRequire(ts->worker_pools != NULL, "failed to allocate worker pools");
-    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
-    {
-        ts->worker_pools[wid].wid = wid;
-    }
-
-    tunnelBind(fixture->prev, fixture->connector);
-
-    fixture->chain = tunnelchainCreate(1);
-    twfRequire(fixture->chain != NULL, "failed to allocate chain");
-    fixture->chain->sum_line_state_size = fixture->connector->lstate_size;
-    tunnelchainFinalize(fixture->chain);
-    twfRequire(fixture->chain->finalized, "failed to finalize test chain");
-    fixture->connector->chain = fixture->chain;
-    fixture->prev->chain      = fixture->chain;
+static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_mode_e mode)
+{
+    setupFixtureSettings(
+        fixture,
+        mode == kUdpConnectorBalanceModeConnection
+            ? "{\"address\":\"dest_context->address\",\"port\":\"dest_context->port\"}"
+            : "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\",\"port\":\"dest_context->port\"}");
 }
 
 static void teardownFixture(test_fixture_t *fixture)
 {
-    udpconnector_tstate_t *ts = tunnelGetState(fixture->connector);
-    if (ts->worker_pools != NULL)
-    {
-        for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
-        {
-            udpconnector_worker_pool_t *pool = &ts->worker_pools[wid];
-            if (pool->idle_table != NULL)
-            {
-                localidletableDrainItems(pool->idle_table);
-            }
-            while (pool->v4_sockets != NULL)
-            {
-                udpconnectorPoolSocketRetire(pool->v4_sockets);
-            }
-            while (pool->v6_sockets != NULL)
-            {
-                udpconnectorPoolSocketRetire(pool->v6_sockets);
-            }
-            if (pool->idle_table != NULL)
-            {
-                localidletableDestroy(pool->idle_table);
-                pool->idle_table = NULL;
-            }
-        }
-        memoryFree(ts->worker_pools);
-        ts->worker_pools = NULL;
-    }
-
-    if (fixture->chain != NULL)
-    {
-        fixture->connector->chain = NULL;
-        fixture->prev->chain      = NULL;
-        tunnelchainDestroy(fixture->chain);
-        fixture->chain = NULL;
-    }
-
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    fixture->connector->onWorkerQuiesce(fixture->connector, 0, context);
+    fixture->connector->onWorkerStop(fixture->connector, 0, context);
+    twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->prev);
-    tunnelDestroy(fixture->connector);
+    udpconnectorTunnelDestroy(fixture->connector, context);
+    cJSON_Delete(fixture->connector_node.node_settings_json);
+    memoryFree(fixture->connector_node.type);
     twfWorkerEnvTeardown(&fixture->env);
 }
 
-static line_t *createFixtureNormalLine(test_fixture_t *fixture)
+static line_t *startFixtureLine(test_fixture_t *fixture, const char *address, uint16_t port, bool pinned)
 {
-    line_t *l = lineCreate(tunnelchainGetLinePools(fixture->chain), 0);
-    twfRequire(l != NULL, "failed to create normal fixture line");
+    line_t            *l           = twfObservedLine(fixture->prev);
+    address_context_t *destination = lineGetDestinationAddressContext(l);
+    twfRequire(addresscontextSetIpAddressPortProtocol(destination, address, port, IP_PROTO_UDP), "bad test address");
+    addresscontextSetDestinationPinned(destination, pinned);
+    l->wants_datagram_peer = fixture->wants_peer;
+    tunnelNextUpStreamInit(fixture->prev, l);
     return l;
 }
 
 static line_t *createAndInitLineIpv4(test_fixture_t *fixture, const char *ip_str, uint16_t port)
 {
-    line_t            *l        = createFixtureNormalLine(fixture);
-    address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
-    sockaddr_u         addr     = {0};
-    twfRequire(sockaddrSetIpAddressPort(&addr, ip_str, port) == 0, "failed to set sockaddr");
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    addresscontextFromSockAddr(dest_ctx, &addr);
+    line_t *line = startFixtureLine(fixture, ip_str, port, false);
+    twfRequire(lineCanStartWork(line, fixture->connector), "expected attached connector");
+    return line;
+}
 
-    udpconnector_lstate_t *ls = lineGetState(l, fixture->connector);
-    twfRequire(udpconnectorLinestateInitialize(ls, fixture->connector, l), "failed to initialize linestate");
+static void closeFixtureLine(tunnel_t *owner, line_t *line)
+{
+    tunnelCloseFrom(owner, line, NULL);
+    twfReleaseObservedLine(line);
+}
 
-    udpconnector_tstate_t      *ts          = tunnelGetState(fixture->connector);
-    udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    ls->line_idle_id                        = ++worker_pool->next_line_idle_id;
-    ls->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
-                                               (hash_t) ls->line_idle_id,
-                                               ls,
-                                               udpconnectorOnIdleConnectionExpire,
-                                               kUdpInitExpireTime);
-    twfRequire(ls->idle_handle != NULL, "failed to create idle item");
-
-    udpconnector_binding_t *binding = udpconnectorAcquireBinding(fixture->connector, l, ls, &addr);
-    twfRequire(binding != NULL, "failed to acquire binding");
-    return l;
+/* Scope IDs are socket keys, outside address_context_t. Isolate that map
+ * contract and the multi-worker pool test with a binding-only Init. */
+static void initBindingSlot(tunnel_t *t, line_t *line)
+{
+    twfRequire(udpconnectorLinestateInitialize(lineGetState(line, t), t, line), "binding slot initialization failed");
 }
 
 static line_t *createAndInitLineIpv6(test_fixture_t *fixture, const char *ip_str, uint16_t port, uint32_t scope_id)
 {
-    line_t            *l        = createFixtureNormalLine(fixture);
-    address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
-    sockaddr_u         addr     = {0};
+    sockaddr_u addr = {0};
     twfRequire(sockaddrSetIpAddressPort(&addr, ip_str, port) == 0, "failed to set sockaddr");
     addr.sin6.sin6_scope_id = scope_id;
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    addresscontextFromSockAddr(dest_ctx, &addr);
-
-    udpconnector_lstate_t *ls = lineGetState(l, fixture->connector);
-    twfRequire(udpconnectorLinestateInitialize(ls, fixture->connector, l), "failed to initialize linestate");
-
-    udpconnector_tstate_t      *ts          = tunnelGetState(fixture->connector);
-    udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    ls->line_idle_id                        = ++worker_pool->next_line_idle_id;
-    ls->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
-                                               (hash_t) ls->line_idle_id,
-                                               ls,
-                                               udpconnectorOnIdleConnectionExpire,
-                                               kUdpInitExpireTime);
-    twfRequire(ls->idle_handle != NULL, "failed to create idle item");
-
-    udpconnector_binding_t *binding = udpconnectorAcquireBinding(fixture->connector, l, ls, &addr);
-    twfRequire(binding != NULL, "failed to acquire binding");
-    return l;
+    line_t                *line = startFixtureLine(fixture, ip_str, port, false);
+    udpconnector_lstate_t *ls   = lineGetState(line, fixture->connector);
+    twfRequire(udpconnectorAcquireBinding(fixture->connector, line, ls, &addr) != NULL, "failed to acquire binding");
+    return line;
 }
 
 static sbuf_t *makeDatagram(test_fixture_t *fixture, const char *msg)
@@ -507,27 +469,6 @@ static sbuf_t *makeDatagram(test_fixture_t *fixture, const char *msg)
 }
 
 #if defined(OS_LINUX)
-static bool prepareAdmissionFixture(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
-{
-    discard resolver;
-    discard owner;
-    discard line;
-    discard user_lstate;
-    return true;
-}
-
-static line_t *initAdmissionFixtureLine(test_fixture_t *fixture, tunnel_t *resolver, uint16_t port)
-{
-    line_t            *line = createFixtureNormalLine(fixture);
-    address_context_t *dest = lineGetDestinationAddressContext(line);
-    addresscontextSetIpAddress(dest, "127.0.0.1");
-    addresscontextSetPort(dest, port);
-    addresscontextSetOnlyProtocol(dest, IP_PROTO_UDP);
-    lineRef(line);
-    tunnelUpStreamInit(resolver, line);
-    return line;
-}
-
 static void testInitAdmissionSettlement(void)
 {
     for (unsigned stage = 0; stage < 4; ++stage)
@@ -542,28 +483,10 @@ static void testInitAdmissionSettlement(void)
         setupFixtureMode(&fixture, kUdpConnectorBalanceModeConnection);
         twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare UDP fixture wakeup");
 
-        node_t    resolver_node = nodeDomainResolverGet();
-        tunnel_t *resolver      = resolver_node.createHandle(&resolver_node);
-        twfRequire(resolver != NULL, "failed to create UDP Init resolver fixture");
-        domainresolverTunnelSetPrepareHook(
-            resolver, fixture.connector, sizeof(udpconnector_domain_resolver_lstate_t), prepareAdmissionFixture, NULL);
-        tunnelBind(fixture.prev, resolver);
-        tunnelBind(resolver, fixture.connector);
-        fixture.prev->chain_index        = 0;
-        resolver->chain_index            = 1;
-        fixture.connector->chain_index   = 2;
-        fixture.connector->lstate_offset = resolver->lstate_size;
-        fixture.connector->fnInitU       = udpconnectorTunnelUpStreamInit;
-        tunnelchainDestroy(fixture.chain);
-        fixture.chain                      = tunnelchainCreate(1);
-        fixture.chain->sum_line_state_size = resolver->lstate_size + fixture.connector->lstate_size;
-        tunnelchainFinalize(fixture.chain);
-        fixture.prev->chain = resolver->chain = fixture.connector->chain = fixture.chain;
-
+        tunnel_t                   *resolver = udpconnectorTunnelGetEntryTunnel(fixture.connector);
         udpconnector_tstate_t      *ts   = tunnelGetState(fixture.connector);
         udpconnector_worker_pool_t *pool = &ts->worker_pools[0];
-        ts->domain_resolver_tunnel       = resolver;
-        line_t             *existing     = stage == 0 ? initAdmissionFixtureLine(&fixture, resolver, 20001) : NULL;
+        line_t             *existing     = stage == 0 ? startFixtureLine(&fixture, "127.0.0.1", 20001, false) : NULL;
         local_idle_table_t *old_table    = pool->idle_table;
         if (existing != NULL)
         {
@@ -578,7 +501,7 @@ static void testInitAdmissionSettlement(void)
                                            : kIdleTimerStopNone;
         g_fail_wio_read     = stage == 3;
         const uint32_t fds  = countOpenFileDescriptors();
-        line_t        *line = initAdmissionFixtureLine(&fixture, resolver, 20002);
+        line_t        *line = startFixtureLine(&fixture, "127.0.0.1", 20002, false);
         twfRequire(g_idle_timer_stop == kIdleTimerStopNone && ! g_fail_wio_read,
                    "UDP Init did not reach its admission checkpoint");
         twfRequire(! lineIsAlive(line) && fixture.finish_calls == 1 && twfLineRefCount(line) == 1,
@@ -593,7 +516,7 @@ static void testInitAdmissionSettlement(void)
                 pool->active_bindings_count == (existing != NULL) && pool->v4_sockets_count == (existing != NULL) &&
                 pool->v6_sockets_count == 0 && countOpenFileDescriptors() == fds,
             "refused UDP Init left an unexpected idle ID, table item, binding or fd");
-        lineUnref(line);
+        twfReleaseObservedLine(line);
 
         twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close UDP admission before drain");
         udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, wwLifecycleOwnedChildStop());
@@ -602,14 +525,12 @@ static void testInitAdmissionSettlement(void)
         if (existing != NULL)
         {
             twfRequire(! lineIsAlive(existing), "UDP Stop omitted the established borrowed line");
-            lineUnref(existing);
+            twfReleaseObservedLine(existing);
         }
         twfRequire(pool->idle_table == NULL && pool->active_bindings_count == 0 && pool->next_line_idle_id == 0 &&
                        wloopNTimers(fixture.env.loop) == 0 && fixture.finish_calls == (stage == 0 ? 2U : 1U) &&
                        masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0,
                    "UDP Stop retained an inventory or repeated Finish");
-        resolver->onDestroy(resolver, wwLifecycleStartupRollback());
-        memoryFree(resolver_node.type);
         teardownFixture(&fixture);
     }
 }
@@ -626,9 +547,9 @@ static void sendFinalPacketsAcrossStop(void *context)
     test_fixture_t                *fixture = test->fixture;
     line_t                        *line    = test->line;
     twfRequire(wloopCloseNormalAdmission(fixture->env.loop), "failed to close packet binding admission");
-    udpconnectorTunnelUpStreamPayload(fixture->connector, line, makeDatagram(fixture, "existing binding"));
+    tunnelNextUpStreamPayload(fixture->prev, line, makeDatagram(fixture, "existing binding"));
     addresscontextSetPort(lineGetDestinationAddressContext(line), 20002);
-    udpconnectorTunnelUpStreamPayload(fixture->connector, line, makeDatagram(fixture, "no binding yet"));
+    tunnelNextUpStreamPayload(fixture->prev, line, makeDatagram(fixture, "no binding yet"));
 }
 
 static void testFinalPacketBindingAdmission(void)
@@ -637,11 +558,8 @@ static void testFinalPacketBindingAdmission(void)
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
     line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
-    lineRef(line);
     udpconnector_tstate_t *ts       = tunnelGetState(fixture.connector);
     udpconnector_lstate_t *ls       = lineGetState(line, fixture.connector);
-    ts->dest_addr_selected.status   = kDvsFromDest;
-    ts->dest_port_selected.status   = kDvsFromDest;
     udpconnector_binding_t *initial = ls->bindings_head;
     twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare packet admission wakeup");
     const uint32_t          fds  = countOpenFileDescriptors();
@@ -661,7 +579,7 @@ static void testFinalPacketBindingAdmission(void)
     udpconnectorTunnelOnWorkerStop(fixture.connector, 0, wwLifecycleOwnedChildStop());
     twfRequire(! lineIsAlive(line) && fixture.finish_calls == 1 && ts->worker_pools[0].idle_table == NULL,
                "UDP Stop omitted the packet-balanced borrowed line");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     teardownFixture(&fixture);
 }
 #endif
@@ -686,10 +604,8 @@ static void testCase1_DifferentPeersShareSocket(void)
                        sockaddrPort(wioGetLocaladdrU(ls2->fixed_binding->socket->io)),
                        "source ports must match");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 
@@ -698,14 +614,16 @@ static void testCase1_DifferentPeersShareSocket(void)
     fixture.reentrant_close_line      = l1;
     fixture.close_reentrant_on_est    = true;
     udpconnector_lstate_t *est_ls     = lineGetState(l1, fixture.connector);
+    // Exercise the receive-time Est fallback independently of normal Init.
+    est_ls->established               = false;
+    fixture.est_calls                 = 0;
     wio_t                 *io         = est_ls->fixed_binding->socket->io;
     sockaddr_u             est_source = {0};
     sockaddrSetIpAddressPort(&est_source, "127.0.0.1", 20001);
     wioSetPeerAddr(io, &est_source.sa, sockaddrLen(&est_source));
-    lineRef(l1);
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "close_during_est"));
     twfRequire(! lineIsAlive(l1), "re-entrant Est close left the owner line logically alive");
-    lineUnref(l1);
+    twfReleaseObservedLine(l1);
 
     teardownFixture(&fixture);
 
@@ -715,6 +633,8 @@ static void testCase1_DifferentPeersShareSocket(void)
     fixture.reentrant_close_line   = l1;
     fixture.pause_reentrant_on_est = true;
     est_ls                         = lineGetState(l1, fixture.connector);
+    est_ls->established            = false;
+    fixture.est_calls              = 0;
     io                             = est_ls->fixed_binding->socket->io;
     wioSetPeerAddr(io, &est_source.sa, sockaddrLen(&est_source));
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "pause_during_est"));
@@ -723,13 +643,110 @@ static void testCase1_DifferentPeersShareSocket(void)
     twfRequireEqualU32(fixture.payload_calls, 0, "fallback Est Pause was followed by Payload");
     twfRequireNoLeakedBuffers();
 
-    udpconnectorTunnelUpStreamResume(fixture.connector, l1);
+    tunnelNextUpStreamResume(fixture.prev, l1);
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "after_resume"));
     twfRequireEqualU32(fixture.est_calls, 1, "Resume repeated Est");
     twfRequireEqualU32(fixture.payload_calls, 1, "Resume failed to restore datagram delivery");
     twfRequire(strcmp(fixture.last_payload_data, "after_resume") == 0, "Resume delivered the wrong datagram");
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
+    teardownFixture(&fixture);
+}
+
+typedef enum
+{
+    kEstDeliver,
+    kEstFinish,
+    kEstPause,
+    kEstPauseResume,
+    kEstSocketLoss,
+    kEstQuiesce
+} receive_est_case_t;
+
+static void receiveBeforeEstFeedback(wevent_t *event)
+{
+    test_fixture_t        *fixture = weventGetUserdata(event);
+    line_t                *line    = fixture->reentrant_close_line;
+    udpconnector_lstate_t *ls      = lineGetState(line, fixture->connector);
+    wio_t                 *io      = ls->bindings_head->socket->io;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sockaddr_u from;
+        twfRequire(sockaddrSetIpAddressPort(&from, "127.0.0.1", 20001 + i) == 0, "prepare datagram source");
+        wioSetPeerAddr(io, &from.sa, sockaddrLen(&from));
+        addresscontextSetPort(lineGetDestinationAddressContext(line), 21001 + i);
+        wioHandleRead(io, makeDatagram(fixture, i == 0 ? "A" : "B"));
+    }
+    // Even an empty datagram consumes retained allocation charge.
+    wioHandleRead(io, twfTrackAcquired(sbufCreateWithPadding(8U << 20, 32)));
+    addresscontextSetPort(lineGetDestinationAddressContext(line), 22000);
+    twfRequire(lineIsAlive(line) && fixture->payload_calls == 0 && fixture->est_calls == 1 && ! ls->read_paused &&
+                   ls->ingress != NULL && tunnelFeedbackPending(&ls->ingress->feedback),
+               "UDP receive escaped before Est feedback");
+    if (event->privdata != NULL)
+        wioClose(io);
+}
+
+static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
+{
+    twfSetCase("UdpConnector preserves order and ownership through Est feedback");
+    test_fixture_t fixture;
+    setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
+    fixture.wants_peer          = true;
+    line_t                *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
+    udpconnector_lstate_t *ls   = lineGetState(line, fixture.connector);
+    sockaddr_u             other;
+    twfRequire(sockaddrSetIpAddressPort(&other, "127.0.0.1", 20002) == 0 &&
+                   udpconnectorAcquireBinding(fixture.connector, line, ls, &other) != NULL,
+               "failed to add the second Est reply binding");
+    ls->established                = false;
+    fixture.est_calls              = 0;
+    fixture.reentrant_close_line   = line;
+    fixture.close_reentrant_on_est = mode == kEstFinish;
+    fixture.pause_reentrant_on_est = mode == kEstPause || mode == kEstPauseResume || mode == kEstQuiesce;
+    fixture.resume_after_est_pause = mode == kEstPauseResume;
+    fixture.check_receive_order    = true;
+    twf_adapter_yield_t test       = {0};
+    if (yield_first)
+        twfAdapterYieldStart(&test, kTunnelDispatchQuantum);
+    wevent_t event = {
+        .cb = receiveBeforeEstFeedback, .userdata = &fixture, .privdata = mode == kEstSocketLoss ? &fixture : NULL};
+    twfRequire(wloopPostEvent(fixture.env.loop, &event) && wloopProcessEvents(fixture.env.loop, 0) >= 0,
+               "UDP receive callback failed to dispatch");
+    if (yield_first)
+    {
+        twfAdapterYieldFinish(&test);
+        if (fixture.pause_reentrant_on_est || mode == kEstFinish)
+            twfRequire(linePendingDispatchCount(line) != 0 && fixture.payload_calls == 0,
+                       "pending Est feedback was overtaken across the yield");
+        if (mode == kEstQuiesce)
+        {
+            twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "UDP admission closed before Stop");
+            wloopBeginQuiesce(fixture.env.loop);
+            tunnelDispatchQuiesce(&fixture.env.worker);
+            twfRequire(ls->ingress != NULL && ! tunnelFeedbackPending(&ls->ingress->feedback),
+                       "quiescence left receive service armed or lost the owned datagrams");
+            fixture.connector->onWorkerQuiesce(fixture.connector, 0, wwLifecycleProcessShutdown());
+            wloopQuiesceNormalWork(fixture.env.loop);
+            tunnelDispatchDrain(&fixture.env.worker);
+        }
+        else
+            discard wloopProcessEvents(fixture.env.loop, 0);
+    }
+    twfRequireEqualU32(fixture.payload_calls, mode == kEstDeliver ? 2 : 0, "incorrect UDP startup delivery count");
+    if (mode == kEstFinish || mode == kEstSocketLoss || mode == kEstQuiesce)
+    {
+        twfRequire(! lineIsAlive(line) && fixture.finish_calls == (mode != kEstFinish),
+                   "UDP startup did not retire exactly once");
+        twfReleaseObservedLine(line);
+    }
+    else
+    {
+        twfRequire(ls->read_paused == (mode == kEstPause) && ls->ingress == NULL &&
+                       lineGetDestinationAddressContext(line)->port == 22000,
+                   "UDP startup lost pressure, retained a datagram, or corrupted the live route");
+        closeFixtureLine(fixture.prev, line);
+    }
+    twfRequireNoLeakedBuffers();
     teardownFixture(&fixture);
 }
 
@@ -751,10 +768,8 @@ static void testCase2_SamePeerCollidesToNewSocket(void)
                    sockaddrPort(wioGetLocaladdrU(ls2->fixed_binding->socket->io)),
                "source ports must differ");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -775,10 +790,8 @@ static void testCase3_DomainAndLiteralCollision(void)
     twfRequire(ls1->fixed_binding->socket != ls2->fixed_binding->socket,
                "same resolved peer must collide to different sockets");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -791,6 +804,7 @@ static void testCase4_FamilyAndScopeIsolation(void)
     setupFixtureMode(&fixture, kUdpConnectorBalanceModeConnection);
 
     line_t *l_v4     = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
+    fixture.connector->fnInitU = initBindingSlot;
     line_t *l_v6_s0  = createAndInitLineIpv6(&fixture, "::1", 20001, 0);
     line_t *l_v6_s1  = createAndInitLineIpv6(&fixture, "::1", 20001, 1);
     line_t *l_v6_s0b = createAndInitLineIpv6(&fixture, "::1", 20001, 0);
@@ -806,14 +820,10 @@ static void testCase4_FamilyAndScopeIsolation(void)
     twfRequire(ls_v6_s0->fixed_binding->socket != ls_v6_s0b->fixed_binding->socket,
                "two v6 lines with same scope 0 must collide to different sockets");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l_v4);
-    lineDestroy(l_v4);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l_v6_s0);
-    lineDestroy(l_v6_s0);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l_v6_s1);
-    lineDestroy(l_v6_s1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l_v6_s0b);
-    lineDestroy(l_v6_s0b);
+    closeFixtureLine(fixture.prev, l_v4);
+    closeFixtureLine(fixture.prev, l_v6_s0);
+    closeFixtureLine(fixture.prev, l_v6_s1);
+    closeFixtureLine(fixture.prev, l_v6_s0b);
 
     teardownFixture(&fixture);
 }
@@ -853,10 +863,8 @@ static void testCase5_HashCollisionSeamRouting(void)
     sbuf_t *buf1 = makeDatagram(&fixture, "reply_1");
     udpconnectorOnSocketRecvFrom(io, buf1);
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     g_udpconnector_pool_test_force_hash_zero = false;
 
@@ -893,47 +901,42 @@ static void testCase6_WorkerAndConnectorPoolIsolation(void)
         ts2->worker_pools[wid].wid = wid;
     }
 
-    tunnel_chain_t *chain = memoryAllocateZero(sizeof(*chain) + 2 * sizeof(generic_pool_t *));
-    twfRequire(chain != NULL, "failed to allocate isolation-test chain");
-    chain->workers_count       = 2;
-    master_pool_t *line_master = masterpoolCreateWithCapacity(16);
-    twfRequire(line_master != NULL, "failed to allocate isolation-test line master pool");
-    for (wid_t wid = 0; wid < chain->workers_count; ++wid)
-    {
-        chain->line_pools[wid] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-            line_master, sizeof(line_t) + c1->lstate_size, 8);
-        twfRequire(chain->line_pools[wid] != NULL, "failed to allocate isolation-test worker line pool");
-    }
-    c1->chain = chain;
-    c2->chain = chain;
+    twf_trace_t trace       = {0};
+    tunnel_t   *first       = twfCreatePrevTunnel(&trace);
+    tunnel_t   *second      = twfCreatePrevTunnel(&trace);
+    node_t      source_node = {.type = (char *) "UDP-test-owner", .required_padding_left = sizeof(datagram_peer_t)};
+    first->node             = &source_node;
+    c1->fnInitU = c2->fnInitU = initBindingSlot;
+    c1->fnFinU = c2->fnFinU = udpconnectorTunnelUpStreamFinish;
+    tunnelBind(first, c1);
+    tunnelBind(second, c2);
+    tunnel_t       *path[] = {first, c1, second, c2};
+    tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, 2);
 
     sockaddr_u peer_a = {0};
     sockaddr_u peer_b = {0};
     twfRequire(sockaddrSetIpAddressPort(&peer_a, "127.0.0.1", 20001) == 0, "failed to prepare peer A");
     twfRequire(sockaddrSetIpAddressPort(&peer_b, "127.0.0.1", 20002) == 0, "failed to prepare peer B");
 
-    line_t *c1_w0_line = lineCreateForWorker(0, chain->line_pools, 0);
-    twfRequire(c1_w0_line != NULL, "failed to create connector 1 worker 0 line");
+    line_t *c1_w0_line = twfObservedLine(first);
+    addresscontextFromSockAddrWithProtocol(lineGetDestinationAddressContext(c1_w0_line), &peer_a, IP_PROTO_UDP);
+    tunnelNextUpStreamInit(first, c1_w0_line);
     udpconnector_lstate_t *c1_w0_ls = lineGetState(c1_w0_line, c1);
-    twfRequire(udpconnectorLinestateInitialize(c1_w0_ls, c1, c1_w0_line),
-               "failed to initialize connector 1 worker 0 line");
     udpconnector_binding_t *c1_w0_binding = udpconnectorAcquireBinding(c1, c1_w0_line, c1_w0_ls, &peer_a);
     twfRequire(c1_w0_binding != NULL, "failed to acquire connector 1 worker 0 binding");
 
-    line_t *c2_w0_line = lineCreateForWorker(0, chain->line_pools, 0);
-    twfRequire(c2_w0_line != NULL, "failed to create connector 2 worker 0 line");
+    line_t *c2_w0_line = twfObservedLine(second);
+    addresscontextFromSockAddrWithProtocol(lineGetDestinationAddressContext(c2_w0_line), &peer_b, IP_PROTO_UDP);
+    tunnelNextUpStreamInit(second, c2_w0_line);
     udpconnector_lstate_t *c2_w0_ls = lineGetState(c2_w0_line, c2);
-    twfRequire(udpconnectorLinestateInitialize(c2_w0_ls, c2, c2_w0_line),
-               "failed to initialize connector 2 worker 0 line");
     udpconnector_binding_t *c2_w0_binding = udpconnectorAcquireBinding(c2, c2_w0_line, c2_w0_ls, &peer_b);
     twfRequire(c2_w0_binding != NULL, "failed to acquire connector 2 worker 0 binding");
 
     discard tosSetCurrentWorker(1);
-    line_t *c1_w1_line = lineCreateForWorker(1, chain->line_pools, 1);
-    twfRequire(c1_w1_line != NULL, "failed to create connector 1 worker 1 line");
+    line_t *c1_w1_line = twfObservedLine(first);
+    addresscontextFromSockAddrWithProtocol(lineGetDestinationAddressContext(c1_w1_line), &peer_a, IP_PROTO_UDP);
+    tunnelNextUpStreamInit(first, c1_w1_line);
     udpconnector_lstate_t *c1_w1_ls = lineGetState(c1_w1_line, c1);
-    twfRequire(udpconnectorLinestateInitialize(c1_w1_ls, c1, c1_w1_line),
-               "failed to initialize connector 1 worker 1 line");
     udpconnector_binding_t *c1_w1_binding = udpconnectorAcquireBinding(c1, c1_w1_line, c1_w1_ls, &peer_a);
     twfRequire(c1_w1_binding != NULL, "failed to acquire connector 1 worker 1 binding");
 
@@ -952,14 +955,11 @@ static void testCase6_WorkerAndConnectorPoolIsolation(void)
                    c1_w0_binding->socket->io != c2_w0_binding->socket->io,
                "worker and connector isolation must extend to WIO ownership");
 
-    udpconnectorLineDetach(c1, c1_w1_line, c1_w1_ls, false);
-    lineDestroy(c1_w1_line);
+    closeFixtureLine(first, c1_w1_line);
 
     discard tosSetCurrentWorker(0);
-    udpconnectorLineDetach(c1, c1_w0_line, c1_w0_ls, false);
-    lineDestroy(c1_w0_line);
-    udpconnectorLineDetach(c2, c2_w0_line, c2_w0_ls, false);
-    lineDestroy(c2_w0_line);
+    closeFixtureLine(first, c1_w0_line);
+    closeFixtureLine(second, c2_w0_line);
 
     twfRequireEqualU32(
         udpconnectorTestGetSocketCount(c1, 0, AF_INET), 0, "connector 1 worker 0 socket must be reclaimed");
@@ -968,15 +968,9 @@ static void testCase6_WorkerAndConnectorPoolIsolation(void)
     twfRequireEqualU32(
         udpconnectorTestGetSocketCount(c2, 0, AF_INET), 0, "connector 2 worker 0 socket must be reclaimed");
 
-    c1->chain = NULL;
-    c2->chain = NULL;
-    for (wid_t wid = 0; wid < chain->workers_count; ++wid)
-    {
-        genericpoolDestroy(chain->line_pools[wid]);
-    }
-    masterpoolDestroy(line_master);
-    memoryFree(chain);
-
+    twfChainDestroy(chain);
+    tunnelDestroy(first);
+    tunnelDestroy(second);
     memoryFree(ts1->worker_pools);
     memoryFree(ts2->worker_pools);
     tunnelDestroy(c1);
@@ -1012,10 +1006,8 @@ static void testCase7_ReverseOrderReplies(void)
     twfRequireEqualU32(fixture.payload_calls, 2, "payload 2 delivered");
     twfRequire(fixture.last_payload_line == l1, "must route to l1");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -1039,8 +1031,7 @@ static void testCase8_UnknownPeerDropped(void)
 
     twfRequireEqualU32(fixture.payload_calls, 0, "unknown peer must produce 0 payload calls");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
 
     teardownFixture(&fixture);
 }
@@ -1055,7 +1046,7 @@ static void testCase9_LinePauseAndResume(void)
     line_t *l1 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     line_t *l2 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20002);
 
-    udpconnectorTunnelUpStreamPause(fixture.connector, l1);
+    tunnelNextUpStreamPause(fixture.prev, l1);
 
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
     wio_t                 *io  = ls1->fixed_binding->socket->io;
@@ -1072,7 +1063,7 @@ static void testCase9_LinePauseAndResume(void)
     twfRequireEqualU32(fixture.payload_calls, 1, "active line B must receive reply");
     twfRequire(fixture.last_payload_line == l2, "payload must be for line B");
 
-    udpconnectorTunnelUpStreamResume(fixture.connector, l1);
+    tunnelNextUpStreamResume(fixture.prev, l1);
 
     sockaddrSetIpAddressPort(&src, "127.0.0.1", 20001);
     wioSetPeerAddr(io, &src.sa, sockaddrLen(&src));
@@ -1080,10 +1071,8 @@ static void testCase9_LinePauseAndResume(void)
     twfRequireEqualU32(fixture.payload_calls, 2, "resumed line A must receive reply");
     twfRequire(fixture.last_payload_line == l1, "payload must be for line A");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -1103,8 +1092,7 @@ static void testCase10_FinishLineAMarksDraining(void)
 
     twfRequire(sock->state == kUdpConnectorPoolSocketAccepting, "socket must be accepting initially");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
 
     twfRequire(sock->state == kUdpConnectorPoolSocketDraining, "socket must become draining after line A detach");
     twfRequireEqualU32(sock->active_bindings_count, 1, "active bindings count must be 1");
@@ -1117,15 +1105,14 @@ static void testCase10_FinishLineAMarksDraining(void)
     twfRequireEqualU32(fixture.payload_calls, 1, "line B must receive reply on draining socket");
 #if defined(OS_LINUX)
     g_capture_wio_write = true;
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l2, makeDatagram(&fixture, "draining send"));
+    tunnelNextUpStreamPayload(fixture.prev, l2, makeDatagram(&fixture, "draining send"));
     g_capture_wio_write = false;
     twfRequireEqualU32(g_captured_wio_write_calls, 1, "Draining must admit an existing binding's send");
     twfRequire(g_captured_wio_write_io == io && g_captured_wio_write_result == 13,
                "Draining must preserve the real datagram send");
 #endif
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -1143,8 +1130,7 @@ static void testCase11_NewCannotJoinDrainingSocket(void)
     udpconnector_lstate_t      *ls2   = lineGetState(l2, fixture.connector);
     udpconnector_pool_socket_t *sock1 = ls2->fixed_binding->socket;
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
 
     twfRequire(sock1->state == kUdpConnectorPoolSocketDraining, "socket must be draining");
 
@@ -1155,10 +1141,8 @@ static void testCase11_NewCannotJoinDrainingSocket(void)
     twfRequire(sock3 != sock1, "line C must not join draining socket");
     twfRequire(sock3->state == kUdpConnectorPoolSocketAccepting, "new socket must be accepting");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l3);
-    lineDestroy(l3);
+    closeFixtureLine(fixture.prev, l2);
+    closeFixtureLine(fixture.prev, l3);
 
     teardownFixture(&fixture);
 }
@@ -1176,8 +1160,7 @@ static void testCase12_DelayedDatagramToDrainingSocketDropped(void)
     udpconnector_lstate_t      *ls2   = lineGetState(l2, fixture.connector);
     udpconnector_pool_socket_t *sock1 = ls2->fixed_binding->socket;
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
 
     line_t *l3 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
 
@@ -1189,10 +1172,8 @@ static void testCase12_DelayedDatagramToDrainingSocketDropped(void)
 
     twfRequireEqualU32(fixture.payload_calls, 0, "delayed reply to draining socket must be dropped");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l3);
-    lineDestroy(l3);
+    closeFixtureLine(fixture.prev, l2);
+    closeFixtureLine(fixture.prev, l3);
 
     teardownFixture(&fixture);
 }
@@ -1210,12 +1191,10 @@ static void testCase13_FinishLastBindingReclaimsSocket(void)
     udpconnector_tstate_t      *ts          = tunnelGetState(fixture.connector);
     udpconnector_worker_pool_t *worker_pool = &ts->worker_pools[0];
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
     twfRequire(worker_pool->v4_sockets != NULL, "socket must still exist while l2 is alive");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l2);
     twfRequire(worker_pool->v4_sockets == NULL, "socket must be retired after last binding closes");
 
     teardownFixture(&fixture);
@@ -1234,8 +1213,6 @@ static void testCase14_IdleDeadlinesExpireSeparately(void)
     line_t *l1 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     localidletableTestSetNowMS(table, 200);
     line_t *l2 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20002);
-    lineRef(l1);
-    lineRef(l2);
 
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
     udpconnector_lstate_t *ls2 = lineGetState(l2, fixture.connector);
@@ -1249,8 +1226,8 @@ static void testCase14_IdleDeadlinesExpireSeparately(void)
     localidletableTestSetNowMS(table, localidletableTestGetDeadline(ls2->idle_handle));
     localidletableTestRunExpiry(table);
     twfRequire(fixture.finish_calls == 2 && ! lineIsAlive(l2), "second expiry must close its own line");
-    lineUnref(l1);
-    lineUnref(l2);
+    twfReleaseObservedLine(l1);
+    twfReleaseObservedLine(l2);
 
     udpconnector_worker_pool_t *worker_pool = &ts->worker_pools[0];
     twfRequire(worker_pool->v4_sockets == NULL, "socket must be retired after all idle expires");
@@ -1267,8 +1244,6 @@ static void testCase15_UnexpectedSocketCloseReentrancy(void)
 
     line_t *l1 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     line_t *l2 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20002);
-    lineRef(l1);
-    lineRef(l2);
 
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
     wio_t                 *io  = ls1->fixed_binding->socket->io;
@@ -1281,8 +1256,8 @@ static void testCase15_UnexpectedSocketCloseReentrancy(void)
 
     twfRequireEqualU32(fixture.finish_calls, 1, "sibling's own Finish must cancel its pending notification");
     twfRequire(! lineIsAlive(l1) && ! lineIsAlive(l2), "both line owners must complete their close");
-    lineUnref(l1);
-    lineUnref(l2);
+    twfReleaseObservedLine(l1);
+    twfReleaseObservedLine(l2);
 
     teardownFixture(&fixture);
 }
@@ -1302,10 +1277,8 @@ static void testCase17_PacketModeNormalLinesShareSocket(void)
 
     twfRequire(ls1->bindings_head->socket == ls2->bindings_head->socket, "packet mode normal lines must share socket");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -1338,8 +1311,7 @@ static void testCase18_MultiPeerPacketModeLineAcquisitionAndReplies(void)
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "reply_p1"));
     twfRequireEqualU32(fixture.payload_calls, 2, "reply 1 delivered");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     teardownFixture(&fixture);
 }
@@ -1365,10 +1337,8 @@ static void testCase19_PacketModeLinesOverlappingPeerCollision(void)
     twfRequire(b2_p1 != NULL, "l2 acquires binding to p1");
     twfRequire(b2_p1->socket != ls1->bindings_head->socket, "overlapping peer must acquire distinct socket");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l2);
-    lineDestroy(l2);
+    closeFixtureLine(fixture.prev, l1);
+    closeFixtureLine(fixture.prev, l2);
 
     teardownFixture(&fixture);
 }
@@ -1391,8 +1361,7 @@ static void testCase20_UnregisteredPacketSourceDropped(void)
 
     twfRequireEqualU32(fixture.payload_calls, 0, "unregistered source must be dropped");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     teardownFixture(&fixture);
 }
@@ -1402,10 +1371,11 @@ static void testCase21_PacketDnsFailurePreservesExistingBindings(void)
 {
     twfSetCase("Case 21: Resolved packet binding failure drops only that peer queue");
     test_fixture_t fixture;
-    setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
-
+    setupFixtureSettings(&fixture,
+                         "{\"balance-mode\":\"packet\",\"addresses\":["
+                         "{\"address\":\"dest_context->address\",\"port\":\"dest_context->port\",\"weight\":1},"
+                         "{\"address\":\"dest_context->address\",\"port\":\"dest_context->port\",\"weight\":1}]}");
     udpconnector_tstate_t *ts = tunnelGetState(fixture.connector);
-    ts->destinations_count    = 2;
 
     line_t                *l  = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     udpconnector_lstate_t *ls = lineGetState(l, fixture.connector);
@@ -1454,8 +1424,7 @@ static void testCase21_PacketDnsFailurePreservesExistingBindings(void)
                        1,
                        "line-map rollback changed the existing socket binding count");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     teardownFixture(&fixture);
 }
@@ -1469,11 +1438,8 @@ static void testCase22_MutableContextChangeRetainsOldBinding(void)
 
     line_t                *l      = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     udpconnector_lstate_t *ls     = lineGetState(l, fixture.connector);
-    udpconnector_tstate_t *ts     = tunnelGetState(fixture.connector);
-    ts->dest_addr_selected.status = kDvsFromDest;
-    ts->dest_port_selected.status = kDvsFromDest;
 
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l, makeDatagram(&fixture, "send_p1"));
+    tunnelNextUpStreamPayload(fixture.prev, l, makeDatagram(&fixture, "send_p1"));
     twfRequireEqualU32(ls->bindings_count, 1, "the initial peer binding must be reused");
 
     sockaddr_u addr2 = {0};
@@ -1482,7 +1448,7 @@ static void testCase22_MutableContextChangeRetainsOldBinding(void)
     addresscontextFromSockAddr(dest_ctx, &addr2);
     addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
 
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l, makeDatagram(&fixture, "send_p2"));
+    tunnelNextUpStreamPayload(fixture.prev, l, makeDatagram(&fixture, "send_p2"));
     twfRequireEqualU32(ls->bindings_count, 2, "mutable context change must acquire P2");
 
     udpconnector_peer_key_t                    key2 = udpconnectorPeerKeyFromSockAddr(&addr2);
@@ -1524,7 +1490,7 @@ static void testCase22_MutableContextChangeRetainsOldBinding(void)
     addresscontextDomainSetByString(dest_ctx, "localhost");
     addresscontextSetPort(dest_ctx, 20003);
     addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l, makeDatagram(&fixture, "same_resolved_domain"));
+    tunnelNextUpStreamPayload(fixture.prev, l, makeDatagram(&fixture, "same_resolved_domain"));
     twfRequireEqualU32(bufferqueueGetEntryCount(&cache->pending_queue), 0, "same mutable domain started redundant DNS");
     twfRequireEqualU32(ls->bindings_count, 3, "same resolved domain did not acquire its concrete peer binding");
 
@@ -1544,7 +1510,7 @@ static void testCase22_MutableContextChangeRetainsOldBinding(void)
     memoryCopy(&changed_resolution.addr, &addr4, (size_t) changed_resolution.addrlen);
     twfRequire(udpconnectorApplyResolvedAddress(dest_ctx, &changed_resolution),
                "failed to prepare changed mutable domain resolution");
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l, makeDatagram(&fixture, "changed_domain_resolution"));
+    tunnelNextUpStreamPayload(fixture.prev, l, makeDatagram(&fixture, "changed_domain_resolution"));
     twfRequireEqualU32(ls->bindings_count, 4, "changed concrete domain resolution reused the stale peer binding");
 
     addresscontextReset(&cache->dest_ctx);
@@ -1558,14 +1524,13 @@ static void testCase22_MutableContextChangeRetainsOldBinding(void)
     addresscontextReset(dest_ctx);
     addresscontextFromSockAddr(dest_ctx, &addr5);
     addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, l, makeDatagram(&fixture, "new_context_during_dns"));
+    tunnelNextUpStreamPayload(fixture.prev, l, makeDatagram(&fixture, "new_context_during_dns"));
     twfRequireEqualU32(bufferqueueGetEntryCount(&cache->pending_queue),
                        0,
                        "mutable-context datagram was queued behind a different in-flight DNS peer");
     twfRequireEqualU32(ls->bindings_count, 4, "in-flight DNS context change created an unrequested binding");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     teardownFixture(&fixture);
 }
@@ -1577,40 +1542,46 @@ static void testCase23_PinnedNormalLineUsesFixedBinding(void)
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
 
-    line_t            *l_pinned        = createFixtureNormalLine(&fixture);
-    address_context_t *dest_ctx_pinned = lineGetDestinationAddressContext(l_pinned);
-    sockaddr_u         addr_pinned     = {0};
-    twfRequire(sockaddrSetIpAddressPort(&addr_pinned, "127.0.0.1", 20001) == 0, "failed to set sockaddr");
-    addresscontextSetOnlyProtocol(dest_ctx_pinned, IP_PROTO_UDP);
-    addresscontextFromSockAddr(dest_ctx_pinned, &addr_pinned);
-    addresscontextSetDestinationPinned(dest_ctx_pinned, true);
-
+    line_t                *l_pinned  = startFixtureLine(&fixture, "127.0.0.1", 20001, true);
     udpconnector_lstate_t *ls_pinned = lineGetState(l_pinned, fixture.connector);
-    twfRequire(udpconnectorLinestateInitialize(ls_pinned, fixture.connector, l_pinned),
-               "failed to initialize linestate");
-    ls_pinned->route_destination_pinned = true;
-
-    udpconnector_tstate_t      *ts          = tunnelGetState(fixture.connector);
-    udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l_pinned);
-    ls_pinned->line_idle_id                 = ++worker_pool->next_line_idle_id;
-    ls_pinned->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
-                                                      (hash_t) ls_pinned->line_idle_id,
-                                                      ls_pinned,
-                                                      udpconnectorOnIdleConnectionExpire,
-                                                      kUdpInitExpireTime);
-    twfRequire(ls_pinned->idle_handle != NULL, "failed to create idle item");
-
-    udpconnector_binding_t *binding_pinned =
-        udpconnectorAcquireBinding(fixture.connector, l_pinned, ls_pinned, &addr_pinned);
-    twfRequire(binding_pinned != NULL, "failed to acquire binding");
+    twfRequire(ls_pinned->route_destination_pinned &&
+                   ! addresscontextDestinationIsPinned(lineGetDestinationAddressContext(l_pinned)),
+               "the UDP selector did not consume the pin exactly once");
 
     twfRequire(ls_pinned->fixed_binding != NULL, "pinned line has fixed binding");
     twfRequire(ls_pinned->bindings_count == 1, "pinned line publishes exactly one binding");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l_pinned);
-    lineDestroy(l_pinned);
+    closeFixtureLine(fixture.prev, l_pinned);
 
     teardownFixture(&fixture);
+}
+
+static void testFixedReplyPeer(void)
+{
+    for (unsigned pinned = 0; pinned < 2; ++pinned)
+    {
+        twfSetCase(pinned ? "pinned UDP reply retains the actual sender"
+                          : "connection-balanced UDP reply retains the actual sender");
+        test_fixture_t fixture;
+        setupFixtureMode(&fixture, pinned ? kUdpConnectorBalanceModePacket : kUdpConnectorBalanceModeConnection);
+        fixture.wants_peer          = true;
+        line_t                *line = startFixtureLine(&fixture, "127.0.0.1", 20001, pinned != 0);
+        udpconnector_lstate_t *ls   = lineGetState(line, fixture.connector);
+        wio_t                 *io   = ls->fixed_binding->socket->io;
+        address_context_t     *live = lineGetDestinationAddressContext(line);
+        twfRequire(addresscontextSetIpAddressPortProtocol(live, "127.0.0.2", 53, IP_PROTO_UDP),
+                   "failed to restore the requested peer");
+        sockaddr_u sender = {0};
+        sockaddrSetIpAddressPort(&sender, "127.0.0.1", 20001);
+        wioSetPeerAddr(io, &sender.sa, sockaddrLen(&sender));
+        udpconnectorOnSocketRecvFrom(io, sbufCreate(0));
+        twfRequire(fixture.payload_calls == 1 && fixture.last_payload_len == 0 && fixture.last_sender.port == 20001 &&
+                       addresscontextIsIpv4(&fixture.last_sender) &&
+                       fixture.last_sender.ip_address.u_addr.ip4.addr == htonl(0x7f000001U) && live->port == 53,
+                   "fixed reply used the live route as its sender");
+        closeFixtureLine(fixture.prev, line);
+        teardownFixture(&fixture);
+    }
 }
 
 // Case 25: One normal packet-mode line uses IPv4 and IPv6 bindings and routes both reply families to the same line.
@@ -1620,10 +1591,10 @@ static void testCase25_DualFamilyPacketModeLineReplies(void)
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
 
+    fixture.wants_peer        = true;
     line_t                *l  = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     udpconnector_lstate_t *ls = lineGetState(l, fixture.connector);
 
-    l->wants_datagram_peer = true;
     wio_t     *io_v4   = ls->bindings_head->socket->io;
     sockaddr_u addr_v6 = {0};
     sockaddrSetIpAddressPort(&addr_v6, "::1", 20002);
@@ -1643,13 +1614,14 @@ static void testCase25_DualFamilyPacketModeLineReplies(void)
     sockaddr_u src_v6 = {0};
     sockaddrSetIpAddressPort(&src_v6, "::1", 20002);
     wioSetPeerAddr(io_v6, &src_v6.sa, sockaddrLen(&src_v6));
-    udpconnectorOnSocketRecvFrom(io_v6, makeDatagram(&fixture, "v6_reply"));
+    // No headroom, so the receiver must replace the buffer before storing the sender.
+    udpconnectorOnSocketRecvFrom(io_v6, sbufCreate(0));
+    twfRequire(fixture.last_payload_len == 0, "empty response gained bytes");
     twfRequireEqualU32(fixture.payload_calls, 2, "v6 reply delivered");
     twfRequire(addresscontextIsIpv6(&fixture.last_sender) && fixture.last_sender.port == 20002,
                "IPv6 response lost its peer");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     teardownFixture(&fixture);
 }
@@ -1675,8 +1647,7 @@ static void testCase26_MultiPeerPacketModeLineFinishRemovesAllBindings(void)
 
     twfRequireEqualU32(ls->bindings_count, 3, "must have 3 bindings");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l);
-    lineDestroy(l);
+    closeFixtureLine(fixture.prev, l);
 
     udpconnector_tstate_t      *ts          = tunnelGetState(fixture.connector);
     udpconnector_worker_pool_t *worker_pool = &ts->worker_pools[0];
@@ -1703,6 +1674,7 @@ static void testCase27_UnexpectedSocketCloseMultiBindingDeduplication(void)
     twfRequire(b2 != NULL && b2->socket->active_bindings_count == 2, "both bindings on same socket");
 
     wioClose(b2->socket->io);
+    twfReleaseObservedLine(l);
 
     twfRequireEqualU32(fixture.finish_calls, 1, "exactly one downstream Finish emitted");
 
@@ -1729,24 +1701,14 @@ static void testCase28_BindingPublicationFailureRollback(void)
                "wioRead failure published a pool socket");
 #endif
 
-    line_t            *l        = createFixtureNormalLine(&fixture);
-    address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
-    sockaddr_u         addr     = {0};
-    sockaddrSetIpAddressPort(&addr, "127.0.0.1", 20001);
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    addresscontextFromSockAddr(dest_ctx, &addr);
-
-    udpconnector_lstate_t *ls = lineGetState(l, fixture.connector);
-    twfRequire(udpconnectorLinestateInitialize(ls, fixture.connector, l), "failed to initialize line state");
     g_udpconnector_pool_test_fail_socket_map_insert = true;
-    udpconnector_binding_t *binding                 = udpconnectorAcquireBinding(fixture.connector, l, ls, &addr);
-    twfRequire(binding == NULL, "socket-map publication must fail");
+    line_t *l                                       = startFixtureLine(&fixture, "127.0.0.1", 20001, false);
+    twfRequire(! lineIsAlive(l), "socket-map publication must fail");
     g_udpconnector_pool_test_fail_socket_map_insert = false;
 
     twfRequire(worker_pool->v4_sockets == NULL && worker_pool->v4_sockets_count == 0,
                "socket-map failure retained an empty socket");
-    twfRequireEqualU32(ls->bindings_count, 0, "socket-map failure published a line binding");
-    udpconnectorLineDetach(fixture.connector, l, ls, true);
+    twfReleaseObservedLine(l);
     twfRequireEqualU32(fixture.finish_calls, 1, "Init rollback must notify the downstream line owner");
 
     teardownFixture(&fixture);
@@ -1764,21 +1726,12 @@ static void testCase29_SecondSocketFailurePreservesExisting(void)
     udpconnector_tstate_t *ts                  = tunnelGetState(fixture.connector);
     char                  *saved_source_ip     = ts->source_ip;
     ts->source_ip                              = stringDuplicate("::1");
-    line_t            *l2                      = createFixtureNormalLine(&fixture);
-    address_context_t *dest_ctx                = lineGetDestinationAddressContext(l2);
-    sockaddr_u         addr                    = {0};
-    sockaddrSetIpAddressPort(&addr, "127.0.0.1", 20001);
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    addresscontextFromSockAddr(dest_ctx, &addr);
-
-    udpconnector_lstate_t *ls2 = lineGetState(l2, fixture.connector);
-    udpconnectorLinestateInitialize(ls2, fixture.connector, l2);
-    udpconnector_binding_t *b2 = udpconnectorAcquireBinding(fixture.connector, l2, ls2, &addr);
-    twfRequire(b2 == NULL, "second socket creation must fail");
+    line_t *l2                                 = startFixtureLine(&fixture, "127.0.0.1", 20001, false);
+    twfRequire(! lineIsAlive(l2) && fixture.finish_calls == 1, "second socket creation must fail");
+    twfReleaseObservedLine(l2);
 
     memoryFree(ts->source_ip);
     ts->source_ip = saved_source_ip;
-    udpconnectorLineDetach(fixture.connector, l2, ls2, true);
 
     // Line 1 still works
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
@@ -1789,8 +1742,7 @@ static void testCase29_SecondSocketFailurePreservesExisting(void)
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "l1_alive"));
     twfRequireEqualU32(fixture.payload_calls, 1, "line 1 payload delivered");
 
-    udpconnectorTunnelUpStreamFinish(fixture.connector, l1);
-    lineDestroy(l1);
+    closeFixtureLine(fixture.prev, l1);
 
     teardownFixture(&fixture);
 }
@@ -1849,8 +1801,6 @@ static void testCase30_WorkerQuiesceStopCleanup(void)
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
     twfRequire(ls1->fixed_binding->socket->active_bindings_count == 2,
                "active drain subcase did not create a shared socket");
-    lineRef(l1);
-    lineRef(l2);
 
     udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, &ctx);
     udpconnectorTunnelOnWorkerStop(fixture.connector, 0, &ctx);
@@ -1860,8 +1810,8 @@ static void testCase30_WorkerQuiesceStopCleanup(void)
     twfRequire(fixture_ts->worker_pools[0].v4_sockets == NULL && fixture_ts->worker_pools[0].active_bindings_count == 0,
                "worker drain retained shared socket ownership");
     twfRequire(! lineIsAlive(l1) && ! lineIsAlive(l2), "worker drain did not settle both owners");
-    lineUnref(l1);
-    lineUnref(l2);
+    twfReleaseObservedLine(l1);
+    twfReleaseObservedLine(l2);
     teardownFixture(&fixture);
 }
 
@@ -1876,8 +1826,8 @@ static void sendOnRetiringSibling(test_fixture_t *f, line_t *notified)
     line_t *sibling = f->retirement_lines[notified == f->retirement_lines[0] ? 1 : 0];
     twfRequire(lineIsAlive(sibling), "sibling must still be alive before its Finish");
     udpconnector_lstate_t *ls = lineGetState(sibling, f->connector);
-    twfRequire(ls->retirement != NULL && ls->idle_handle == NULL && ls->bindings_head == NULL &&
-                   ls->bindings_count == 0 && ls->packet_destinations == NULL,
+    twfRequire((! lineTunnelIsAttached(sibling, f->connector) || ls->socket_lost) && ls->idle_handle == NULL &&
+                   ls->bindings_head == NULL && ls->bindings_count == 0 && ls->packet_destinations == NULL,
                "all retiring sibling bindings, idle handles and DNS caches must be detached before Finish");
     twfRequire(bufferbudgetGetUsage(&ls->write_budget).charge == 0, "retired sibling retained queued datagrams");
     ++f->sibling_actions;
@@ -1889,7 +1839,6 @@ static void sendOnRetiringSibling(test_fixture_t *f, line_t *notified)
         sbufWrite(buf, "pre", 3);
     }
     tunnelNextUpStreamPayload(f->prev, sibling, buf);
-    g_nested_retirement_send = false;
     twfRequire(lineIsAlive(sibling), "admission refusal must leave notification to close handler");
     twfRequire(bufferbudgetGetUsage(&ls->write_budget).bytes == 0, "nested refusal retained queued bytes");
 }
@@ -1905,8 +1854,6 @@ static void testRetiringSibling(unsigned mode, unsigned path)
     line_t *a           = createAndInitLineIpv4(&f, "127.0.0.1", 20001);
     line_t *b           = createAndInitLineIpv4(&f, "127.0.0.1", 20002);
     line_t *other       = createAndInitLineIpv4(&f, "127.0.0.1", 20001);
-    lineRef(a);
-    lineRef(b);
     udpconnector_lstate_t *a_ls     = lineGetState(a, f.connector);
     udpconnector_lstate_t *b_ls     = lineGetState(b, f.connector);
     udpconnector_lstate_t *other_ls = lineGetState(other, f.connector);
@@ -1941,11 +1888,12 @@ static void testRetiringSibling(unsigned mode, unsigned path)
     f.retirement_path     = path;
     f.on_finish           = sendOnRetiringSibling;
     udp_test_retire_send  = true;
-    udpconnectorTunnelUpStreamPayload(f.connector, a, udpTestSplicePayload(f.env.pool));
+    tunnelNextUpStreamPayload(f.prev, a, udpTestSplicePayload(f.env.pool));
+    g_nested_retirement_send = false;
     twfRequire(! udp_test_retire_send, "retirement injection did not reach the shared sender");
     twfRequireEqualU32(f.sibling_actions, 1, "nested sibling action did not execute exactly once");
     twfRequireEqualU32(f.finish_calls, 2, "retirement reflected or duplicated Finish");
-    twfRequire(! lineIsAlive(a) && ! lineIsAlive(b), "affected owners must destroy both normal lines");
+    twfRequire(! lineIsAlive(a) && ! lineIsAlive(b), "both affected lines must retire");
     twfRequireEqualU32(atomicLoadU32Relaxed(&a->refc), 1, "retirement leaked first line reference");
     twfRequireEqualU32(atomicLoadU32Relaxed(&b->refc), 1, "retirement leaked sibling line reference");
     udpconnector_tstate_t *ts = tunnelGetState(f.connector);
@@ -1954,21 +1902,75 @@ static void testRetiringSibling(unsigned mode, unsigned path)
     wio_t *unrelated = other_ls->bindings_head->socket->io;
     twfRequire(! wioIsClosed(unrelated), "retirement closed unrelated socket");
     g_capture_wio_write = true;
-    udpconnectorTunnelUpStreamPayload(f.connector, other, makeDatagram(&f, "still usable"));
+    tunnelNextUpStreamPayload(f.prev, other, makeDatagram(&f, "still usable"));
     g_capture_wio_write = false;
     twfRequireEqualU32(g_captured_wio_write_calls, 1, "unrelated socket did not send");
     twfRequire(g_captured_wio_write_io == unrelated, "unrelated send changed socket");
     twfRequire(g_captured_wio_write_result == 12, "real unrelated datagram send failed");
-    lineUnref(a);
-    lineUnref(b);
-    udpconnectorTunnelUpStreamFinish(f.connector, other);
-    lineDestroy(other);
+    twfReleaseObservedLine(a);
+    twfReleaseObservedLine(b);
+    closeFixtureLine(f.prev, other);
     twfRequireNoLeakedBuffers();
     teardownFixture(&f);
     /* Lazy-created healthy pipe pairs outlive this worker fixture. Account for
      * exactly the shared inventory's retained descriptors in the leak check. */
     const uint32_t expected_fd_count = fd_count - retained_pipe_fds + 2U * sbufSplicePoolCount();
     twfRequireEqualU32(countOpenFileDescriptors(), expected_fd_count, "sibling retirement leaked descriptors");
+}
+
+static void poisonAndFinish(wevent_t *event)
+{
+    test_fixture_t        *fixture = weventGetUserdata(event);
+    line_t                *a       = fixture->retirement_lines[0];
+    line_t                *b       = fixture->retirement_lines[1];
+    udpconnector_lstate_t *first   = lineGetState(a, fixture->connector);
+    udpconnector_lstate_t *second  = lineGetState(b, fixture->connector);
+    wio_t                 *io      = first->bindings_head->socket->io;
+    twfRequire(second->bindings_head->socket->io == io, "expected a shared socket");
+    udp_test_retire_send = true;
+    tunnelNextUpStreamPayload(fixture->prev, a, udpTestSplicePayload(fixture->env.pool));
+    twfRequire(! udp_test_retire_send && wioIsClosed(io) && wioGetFD(io) >= 0 && first->socket_lost &&
+                   second->socket_lost && ! udpconnectorBindingCanSend(second->bindings_head) &&
+                   fixture->finish_calls == 0,
+               "poisoned shared socket was usable until its notification");
+
+    // Neither the old peer nor a new peer may borrow or replace the failed socket.
+    g_nested_retirement_send = true;
+    tunnelNextUpStreamPayload(fixture->prev, b, makeDatagram(fixture, "same peer"));
+    addresscontextSetPort(lineGetDestinationAddressContext(b), 20300);
+    tunnelNextUpStreamPayload(fixture->prev, b, makeDatagram(fixture, "different peer"));
+    g_nested_retirement_send = false;
+    twfRequire(second->bindings_count == 1, "poisoned line acquired a new binding");
+
+    tunnelCloseFrom(fixture->prev, a, NULL);
+    twfRequire(! lineIsAlive(a) && lineIsAlive(b) && fixture->finish_calls == 0,
+               "source Finish did not win the race with a pending close");
+}
+
+static void testPoisonedSocketBatch(void)
+{
+    twfSetCase("UDP socket poisoning blocks later work before close notification");
+    test_fixture_t fixture;
+    setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
+    line_t *a = fixture.retirement_lines[0] = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
+    line_t *b = fixture.retirement_lines[1]   = createAndInitLineIpv4(&fixture, "127.0.0.1", 20002);
+    udpconnector_packet_dns_request_t *first  = udpconnectorTestCreatePacketDnsRequest(fixture.connector, a, 0);
+    udpconnector_packet_dns_request_t *second = udpconnectorTestCreatePacketDnsRequest(fixture.connector, b, 0);
+    wevent_t                           event  = {.cb = poisonAndFinish, .userdata = &fixture};
+    twfRequire(wloopPostEvent(fixture.env.loop, &event) && wloopProcessEvents(fixture.env.loop, 0) >= 0,
+               "failed to dispatch UDP poisoning");
+    twfRequire(! lineIsAlive(a) && ! lineIsAlive(b) && fixture.finish_calls == 1 &&
+                   udpconnectorTestGetSocketCount(fixture.connector, 0, AF_INET) == 0,
+               "pending socket close retained a binding or reflected Finish");
+    twfRequire(first->cancelled && second->cancelled && twfLineRefCount(a) == 2 && twfLineRefCount(b) == 2,
+               "pending DNS requests retained authority or lost their allocation holds");
+    udpconnectorTestCompletePacketDnsShutdown(first);
+    udpconnectorTestCompletePacketDnsShutdown(second);
+    twfRequire(fixture.finish_calls == 1 && fixture.resume_calls == 0, "late DNS completion called a retired sibling");
+    twfReleaseObservedLine(a);
+    twfReleaseObservedLine(b);
+    twfRequireNoLeakedBuffers();
+    teardownFixture(&fixture);
 }
 
 static void testSpliceRetirementDuringDnsFlush(void)
@@ -1978,8 +1980,6 @@ static void testSpliceRetirementDuringDnsFlush(void)
     setupFixtureMode(&f, kUdpConnectorBalanceModePacket);
     line_t *a = createAndInitLineIpv4(&f, "127.0.0.1", 20001);
     line_t *b = createAndInitLineIpv4(&f, "127.0.0.1", 20002);
-    lineRef(a);
-    lineRef(b);
     udpconnector_lstate_t             *ls    = lineGetState(a, f.connector);
     udpconnector_packet_destination_t *cache = &ls->packet_destinations[0];
     addresscontextCopy(&cache->dest_ctx, lineGetDestinationAddressContext(a));
@@ -1992,8 +1992,8 @@ static void testSpliceRetirementDuringDnsFlush(void)
     twfRequire(! udp_test_retire_send && ! lineIsAlive(a) && ! lineIsAlive(b),
                "failed DNS queue send did not retire both owners");
     twfRequireEqualU32(f.finish_calls, 2, "retirement reflected or duplicated Finish");
-    lineUnref(a);
-    lineUnref(b);
+    twfReleaseObservedLine(a);
+    twfReleaseObservedLine(b);
     twfRequireNoLeakedBuffers();
     teardownFixture(&f);
 }
@@ -2001,11 +2001,7 @@ static void testSpliceRetirementDuringDnsFlush(void)
 
 static void setPendingPacketDns(test_fixture_t *fixture, line_t *line)
 {
-    udpconnector_tstate_t *ts      = tunnelGetState(fixture->connector);
     udpconnector_lstate_t *ls      = lineGetState(line, fixture->connector);
-    ts->dns_policy.resolve         = true;
-    ts->dest_addr_selected.status  = kDvsFromDest;
-    ts->dest_port_selected.status  = kDvsFromDest;
     address_context_t *destination = lineGetDestinationAddressContext(line);
     addresscontextReset(destination);
     addresscontextDomainSetByString(destination, "pending.test");
@@ -2017,6 +2013,60 @@ static void setPendingPacketDns(test_fixture_t *fixture, line_t *line)
     cache->resolving   = true;
 }
 
+static void queueDuringDnsCompletion(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    tunnelNextUpStreamPayload(t, line, buf);
+}
+
+static void refuseResolvedPeer(test_fixture_t *fixture, line_t *line)
+{
+    udpconnector_lstate_t             *ls    = lineGetState(line, fixture->connector);
+    udpconnector_packet_destination_t *cache = &ls->packet_destinations[0];
+    addresscontextReset(&cache->dest_ctx);
+    twfRequire(addresscontextSetIpAddressPortProtocol(&cache->dest_ctx, "127.0.0.1", 20002, IP_PROTO_UDP),
+               "cannot set resolved peer");
+    g_udpconnector_pool_test_fail_line_map_insert = true;
+    twfRequire(udpconnectorTestFlushPacketDestinationQueue(fixture->connector, line, 0), "failed to settle DNS queue");
+    g_udpconnector_pool_test_fail_line_map_insert = false;
+}
+
+static void completeBeforeQueuedDatagram(wevent_t *event)
+{
+    test_fixture_t *fixture   = weventGetUserdata(event);
+    line_t         *line      = fixture->reentrant_close_line;
+    fixture->prev->fnPayloadD = queueDuringDnsCompletion;
+    tunnelPrevDownStreamPayload(fixture->connector, line, makeDatagram(fixture, "B"));
+    refuseResolvedPeer(fixture, line);
+    setPendingPacketDns(fixture, line);
+}
+
+static void testPacketDnsPressureFeedback(void)
+{
+    twfSetCase("UDP DNS completion keeps Pause while an earlier reply starts another lookup");
+    test_fixture_t fixture;
+    setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
+    line_t *line                 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
+    fixture.reentrant_close_line = line;
+    udpconnector_lstate_t *ls    = lineGetState(line, fixture.connector);
+    setPendingPacketDns(&fixture, line);
+    sbuf_t *first = twfTrackAcquired(sbufCreate(kUdpMinPauseQueueSize));
+    sbufSetLength(first, 1);
+    tunnelNextUpStreamPayload(fixture.prev, line, first);
+    twfRequire(fixture.pause_calls == 1, "initial DNS wait did not pause");
+    wevent_t event = {.cb = completeBeforeQueuedDatagram, .userdata = &fixture};
+    twfRequire(wloopPostEvent(fixture.env.loop, &event) && wloopProcessEvents(fixture.env.loop, 0) >= 0,
+               "UDP DNS completion wake did not run");
+    twfRequire(fixture.resume_calls == 0 && fixture.pause_calls == 1 && ls->queue_pause_sent &&
+                   bufferqueueGetEntryCount(&ls->packet_destinations[0].pending_queue) == 1,
+               "UDP DNS completion released Pause before a queued datagram");
+    refuseResolvedPeer(&fixture, line);
+    twfRequire(fixture.resume_calls == 1 && ! ls->queue_pause_sent,
+               "UDP DNS queue did not release its final hold once");
+    closeFixtureLine(fixture.prev, line);
+    twfRequireNoLeakedBuffers();
+    teardownFixture(&fixture);
+}
+
 static void testQueueAdmission(void)
 {
     for (unsigned close_on_pause = 0; close_on_pause < 2; ++close_on_pause)
@@ -2025,7 +2075,6 @@ static void testQueueAdmission(void)
         test_fixture_t fixture;
         setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
         line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
-        lineRef(line);
         setPendingPacketDns(&fixture, line);
         udpconnector_lstate_t *ls = lineGetState(line, fixture.connector);
         fixture.inject_on_pause   = ! close_on_pause;
@@ -2033,7 +2082,7 @@ static void testQueueAdmission(void)
         sbuf_t *buf               = sbufCreate(kUdpMinPauseQueueSize);
         sbufSetLength(buf, 1);
         sbufWrite(buf, "A", 1);
-        udpconnectorTunnelUpStreamPayload(fixture.connector, line, buf);
+        tunnelNextUpStreamPayload(fixture.prev, line, buf);
         twfRequireEqualU32(fixture.pause_calls, 1, "UDP Pause was duplicated by reentry");
         if (! close_on_pause)
         {
@@ -2048,11 +2097,10 @@ static void testQueueAdmission(void)
             twfRequire(bufferbudgetGetUsage(&ls->write_budget).bytes == 0 &&
                            bufferbudgetGetUsage(&ls->write_budget).charge == 0,
                        "UDP pop leaked accounting");
-            udpconnectorTunnelUpStreamFinish(fixture.connector, line);
-            lineDestroy(line);
+            tunnelCloseFrom(fixture.prev, line, NULL);
         }
         twfRequire(! lineIsAlive(line), "UDP Pause Finish left owned line alive");
-        lineUnref(line);
+        twfReleaseObservedLine(line);
         teardownFixture(&fixture);
     }
 
@@ -2060,20 +2108,19 @@ static void testQueueAdmission(void)
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
     line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
-    lineRef(line);
     udpconnector_lstate_t *ls = lineGetState(line, fixture.connector);
     setPendingPacketDns(&fixture, line);
     const size_t capacity     = kUdpMaxPauseQueueSize / 2 - sizeof(sbuf_t) - kSbufAllocationAlignment;
     sbuf_t      *first        = sbufCreate((uint32_t) capacity);
     sbuf_t      *second       = sbufCreate((uint32_t) capacity);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, line, first);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, line, second);
+    tunnelNextUpStreamPayload(fixture.prev, line, first);
+    tunnelNextUpStreamPayload(fixture.prev, line, second);
     twfRequire(bufferbudgetGetUsage(&ls->write_budget).charge == kUdpMaxPauseQueueSize &&
                    bufferbudgetGetUsage(&ls->write_budget).bytes == 0,
                "UDP exact capacity ceiling was not admitted");
-    udpconnectorTunnelUpStreamPayload(fixture.connector, line, sbufCreate(0));
+    tunnelNextUpStreamPayload(fixture.prev, line, sbufCreate(0));
     twfRequire(! lineIsAlive(line) && fixture.finish_calls == 1, "UDP capacity overflow did not settle owner");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     teardownFixture(&fixture);
 }
 
@@ -2086,15 +2133,13 @@ static void testDisabledPacketDnsDropsUnresolvedPeer(void)
     udpconnector_tstate_t *ts      = tunnelGetState(fixture.connector);
     udpconnector_lstate_t *ls      = lineGetState(line, fixture.connector);
     ts->dns_policy                 = (dns_policy_t) {.supplied = true, .resolve = false};
-    ts->dest_addr_selected.status  = kDvsFromDest;
-    ts->dest_port_selected.status  = kDvsFromDest;
     address_context_t *destination = lineGetDestinationAddressContext(line);
     addresscontextReset(destination);
     addresscontextDomainSetByString(destination, "disabled.example");
     addresscontextSetPort(destination, 20002);
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
     const uint32_t refs = twfLineRefCount(line);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, line, makeDatagram(&fixture, "drop unresolved"));
+    tunnelNextUpStreamPayload(fixture.prev, line, makeDatagram(&fixture, "drop unresolved"));
     twfRequire(lineIsAlive(line) && fixture.finish_calls == 0, "disabled DNS closed its borrowed line");
     twfRequire(twfLineRefCount(line) == refs && ls->packet_dns_requests == NULL,
                "disabled DNS submitted an asynchronous request");
@@ -2104,10 +2149,9 @@ static void testDisabledPacketDnsDropsUnresolvedPeer(void)
     twfRequire(addresscontextSetIpAddress(destination, "127.0.0.1"), "set numeric destination");
     addresscontextSetPort(destination, 20002);
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
-    udpconnectorTunnelUpStreamPayload(fixture.connector, line, makeDatagram(&fixture, "numeric succeeds"));
+    tunnelNextUpStreamPayload(fixture.prev, line, makeDatagram(&fixture, "numeric succeeds"));
     twfRequireEqualU32(ls->bindings_count, 2, "disabled DNS refused a numeric destination");
-    udpconnectorTunnelUpStreamFinish(fixture.connector, line);
-    lineDestroy(line);
+    closeFixtureLine(fixture.prev, line);
     teardownFixture(&fixture);
 }
 
@@ -2123,15 +2167,14 @@ static void testPacketDnsQuiesceDoesNotResume(void)
     cache->resolving     = true;
     ls->queue_pause_sent = true;
     const uint32_t refs  = twfLineRefCount(line);
-    udpconnectorTestCompletePacketDnsShutdown(fixture.connector, line, 0);
+    udpconnectorTestCompletePacketDnsShutdown(udpconnectorTestCreatePacketDnsRequest(fixture.connector, line, 0));
     twfRequire(fixture.resume_calls == 0 && fixture.finish_calls == 0,
                "DNS quiescence emitted an application callback");
     twfRequire(lineIsAlive(line) && twfLineRefCount(line) == refs && ls->packet_dns_requests == NULL,
                "DNS quiescence failed to settle its borrowed-line reference");
     twfRequire(! cache->resolving && ! cache->has_context && bufferbudgetGetUsage(&ls->write_budget).charge == 0,
                "DNS quiescence retained pending datagrams or destination state");
-    udpconnectorTunnelUpStreamFinish(fixture.connector, line);
-    lineDestroy(line);
+    closeFixtureLine(fixture.prev, line);
     teardownFixture(&fixture);
 }
 
@@ -2142,6 +2185,7 @@ int main(int argc, char **argv)
     testDomainSettings();
     testRandomPortSettings();
     testQueueAdmission();
+    testPacketDnsPressureFeedback();
 #if defined(OS_LINUX)
     testInitAdmissionSettlement();
     testFinalPacketBindingAdmission();
@@ -2158,9 +2202,16 @@ int main(int argc, char **argv)
     for (unsigned mode = 0; mode < 2; ++mode)
         for (unsigned path = 0; path < (mode ? 3U : 2U); ++path)
             testRetiringSibling(mode, path);
+    testPoisonedSocketBatch();
     testSpliceRetirementDuringDnsFlush();
 #endif
     testCase1_DifferentPeersShareSocket();
+    for (receive_est_case_t mode = kEstDeliver; mode <= kEstSocketLoss; ++mode)
+    {
+        testReceiveEstFeedback(mode, false);
+        testReceiveEstFeedback(mode, true);
+    }
+    testReceiveEstFeedback(kEstQuiesce, true);
     testCase2_SamePeerCollidesToNewSocket();
     testCase3_DomainAndLiteralCollision();
     testCase4_FamilyAndScopeIsolation();
@@ -2179,9 +2230,15 @@ int main(int argc, char **argv)
     testCase18_MultiPeerPacketModeLineAcquisitionAndReplies();
     testCase19_PacketModeLinesOverlappingPeerCollision();
     testCase20_UnregisteredPacketSourceDropped();
+    twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "failed to initialize weighted selection");
+    frandInit();
     testCase21_PacketDnsFailurePreservesExistingBindings();
+    frandThreadCleanup();
+    frandGlobalCleanup();
+    globalstateDestroySecureRandom();
     testCase22_MutableContextChangeRetainsOldBinding();
     testCase23_PinnedNormalLineUsesFixedBinding();
+    testFixedReplyPeer();
     testCase25_DualFamilyPacketModeLineReplies();
     testCase26_MultiPeerPacketModeLineFinishRemovesAllBindings();
     testCase27_UnexpectedSocketCloseMultiBindingDeduplication();

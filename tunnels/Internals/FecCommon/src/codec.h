@@ -11,7 +11,9 @@ extern "C"
     typedef struct fec_decoder_s fec_decoder_t;
 
     /* Synchronous staging only. The callback copies the borrowed bytes and must
-     * never enter a neighbor. A NULL header denotes a decoded application datagram. */
+     * never enter a neighbor. A NULL header denotes a decoded application datagram.
+     * When processing an original, stage that original before any repairs.
+     * Only the first delivery can inherit the input datagram's sender. */
     typedef void (*fec_stage_fn)(void *context, const fec_header_t *header, const uint8_t *data, size_t length);
 
     fec_codec_t *fecCodecCreate(const fec_options_t *options);

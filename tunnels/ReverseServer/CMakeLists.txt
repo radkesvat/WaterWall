@@ -1,6 +1,7 @@
 
 add_library(ReverseServer STATIC
                     instance/create.c
+                    instance/prepair.c
                     instance/destroy.c
                     instance/api.c
                     instance/node.c
@@ -16,17 +17,13 @@ add_library(ReverseServer STATIC
                     upstream/payload.c
                     upstream/pause.c
                     upstream/resume.c
-                    downstream/init.c
-                    downstream/fin.c
-                    downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
                     downstream/est.c
   
 )
 
 target_include_directories(ReverseServer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../ReverseClient/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Bridge/include
 )
 
 target_include_directories(ReverseServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -1,10 +1,5 @@
 #include "structure.h"
 
-static void muxserverCreditOpen(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
-{
-    discard muxserverOpenChild(t, parent_l, cid);
-}
-
 static void muxserverCreditClose(tunnel_t *t, line_t *child_l)
 {
     muxserver_lstate_t *child = lineGetState(child_l, t);
@@ -38,7 +33,7 @@ mux_credit_parent_t *muxserverCreateCredit(tunnel_t *t, muxserver_lstate_t *pare
         .write_limit      = ts->parent_write_limit,
         .keepalive        = ts->keepalive,
         .adaptive_window  = ts->adaptive_window,
-        .open             = muxserverCreditOpen,
+        .open             = muxserverOpenChild,
         .close            = muxserverCreditClose,
         .loss             = muxserverHandleParentLoss,
         .activity         = muxserverCreditActivity,

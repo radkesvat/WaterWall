@@ -271,12 +271,7 @@ static void speedtestclientWriteHelloPayload(speedtestclient_tstate_t *state, sp
     speedtestclientWriteU32(ptr + 28, ls->stream_id);
 }
 
-static bool speedtestclientSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    return lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf);
-}
-
-static bool speedtestclientSendHello(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
+static void speedtestclientSendHello(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
 {
     speedtestclient_tstate_t *state  = tunnelGetState(t);
     const uint16_t            flags  = speedtestclientBaseFlags(state);
@@ -301,14 +296,7 @@ static bool speedtestclientSendHello(tunnel_t *t, line_t *l, speedtestclient_lst
         ls->last_report_ms   = ls->measure_start_ms;
         ls->hello_sent       = true;
     }
-    /* The send task sees any synchronous ACK or pressure change after this handoff. */
-    ls->hello_sending = true;
-    if (! speedtestclientSendFrame(t, l, buf))
-    {
-        return false;
-    }
-    ls->hello_sending = false;
-    return true;
+    tunnelNextUpStreamPayload(t, l, buf);
 }
 
 static uint32_t speedtestclientPayloadSizeForNextFrame(tunnel_t *t, line_t *l)
@@ -373,6 +361,25 @@ static bool speedtestclientShouldWaitForPace(speedtestclient_tstate_t *state, sp
     return true;
 }
 
+static bool speedtestclientTryComplete(tunnel_t *t, line_t *l);
+
+// This sender owns the line until a local terminal result or queued
+// feedback. A quiet handoff can make the next decision in this task.
+static void speedtestclientSettleSend(speedtestclient_lstate_t *ls, void (*run)(void *))
+{
+    if (! tunnelDispatchHasFeedback(ls->line))
+        run(ls);
+    else if (! tunnelAfterFeedback(ls->line, &ls->feedback, run, ls))
+        ls->send_scheduled = false;
+}
+
+static void speedtestclientEndSettled(void *userdata)
+{
+    speedtestclient_lstate_t *ls = userdata;
+    ls->send_scheduled           = false;
+    discard speedtestclientTryComplete(ls->tunnel, ls->line);
+}
+
 static void speedtestclientSendEnd(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
 {
     speedtestclient_tstate_t *state   = tunnelGetState(t);
@@ -380,10 +387,7 @@ static void speedtestclientSendEnd(tunnel_t *t, line_t *l, speedtestclient_lstat
                                  (uint16_t) ~kSpeedTestClientFlagDownload);
     const int                 repeats = (state->mode == kSpeedTestClientModeUdp) ? kSpeedTestClientUdpFinalRepeats : 1;
 
-    if (ls->sender_finished)
-    {
-        return;
-    }
+    assert(! ls->sender_finished);
     ls->sender_finished = true;
 
     for (int i = 0; i < repeats; ++i)
@@ -398,21 +402,18 @@ static void speedtestclientSendEnd(tunnel_t *t, line_t *l, speedtestclient_lstat
                                                  speedtestclientNowUs(),
                                                  ls->sender.bytes,
                                                  ls->sender.packets);
-        if (! speedtestclientSendFrame(t, l, buf))
-        {
-            return;
-        }
+        tunnelNextUpStreamPayload(t, l, buf);
     }
 
-    speedtestclientMaybeComplete(t, l);
+    speedtestclientSettleSend(ls, speedtestclientEndSettled);
 }
 
 bool speedtestclientScheduleSend(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
 {
     const speedtestclient_tstate_t *state            = tunnelGetState(t);
     const bool                      awaiting_udp_ack = state->mode == kSpeedTestClientModeUdp && ! ls->ack_received;
-    if (ls->init_in_progress || ls->send_scheduled || ls->send_paused || ls->hello_sending ||
-        (ls->sender_finished && ls->hello_sent && ! awaiting_udp_ack))
+    if (atomicLoadRelaxed(&state->stopping) || ls->send_scheduled || ls->send_paused ||
+        (awaiting_udp_ack && ls->retry_scheduled) || (ls->sender_finished && ls->hello_sent && ! awaiting_udp_ack))
     {
         return true;
     }
@@ -433,7 +434,7 @@ bool speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstat
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
 
-    if (ls->report_scheduled)
+    if (ls->report_scheduled || atomicLoadRelaxed(&state->stopping))
     {
         return true;
     }
@@ -451,39 +452,48 @@ bool speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstat
     return true;
 }
 
-void speedtestclientSendTask(tunnel_t *t, line_t *l)
+/* An ACK can start the data sender before an outstanding HELLO timer
+ * expires. Its late callback must never consume the sender's pacing turn. */
+void speedtestclientRetryHelloTask(tunnel_t *t, line_t *l)
 {
-    speedtestclient_tstate_t *state = tunnelGetState(t);
-    speedtestclient_lstate_t *ls    = lineGetState(l, t);
-    int                       burst = 0;
-
-    ls->send_scheduled = false;
-
-    if (ls->send_paused)
-    {
+    speedtestclient_lstate_t *ls = lineGetState(l, t);
+    if (! ls->retry_scheduled)
         return;
-    }
+    ls->retry_scheduled = false;
+    if (! ls->ack_received)
+        discard speedtestclientScheduleSend(t, l, ls);
+}
 
-    const bool first_hello = ! ls->hello_sent;
-    if (first_hello || (state->mode == kSpeedTestClientModeUdp && ! ls->ack_received))
-    {
-        if (! speedtestclientSendHello(t, l, ls) || (first_hello && ! speedtestclientScheduleReport(t, l, ls)))
-        {
-            return;
-        }
-    }
+static void speedtestclientNextBurst(void *userdata)
+{
+    speedtestclient_lstate_t *ls = userdata;
+    ls->send_scheduled           = false;
+    discard speedtestclientScheduleSend(ls->tunnel, ls->line, ls);
+}
+
+static void speedtestclientSendData(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
+
+static void speedtestclientHelloSettled(void *userdata)
+{
+    speedtestclient_lstate_t *ls    = userdata;
+    tunnel_t                 *t     = ls->tunnel;
+    line_t                   *l     = ls->line;
+    speedtestclient_tstate_t *state = tunnelGetState(t);
+    if (atomicLoadRelaxed(&state->stopping) || ! speedtestclientScheduleReport(t, l, ls))
+        return;
 
     if (state->mode == kSpeedTestClientModeUdp && ! ls->ack_received)
     {
+        ls->send_scheduled = false;
         if (! ls->send_paused)
         {
             uint32_t retry_ms  = min(state->report_interval_ms, 250U);
-            ls->send_scheduled = true;
+            ls->retry_scheduled = true;
             const line_task_submit_result_e result =
-                lineScheduleDelayedTask(l, speedtestclientSendTask, retry_ms, t, NULL);
+                lineScheduleDelayedTask(l, speedtestclientRetryHelloTask, retry_ms, t, NULL);
             if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
             {
-                ls->send_scheduled = false;
+                ls->retry_scheduled = false;
                 speedtestclientFailLine(t, l, "failed to schedule UDP handshake retry");
             }
             else
@@ -494,7 +504,40 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
         return;
     }
 
-    while (! ls->send_paused && ! ls->sender_finished && burst < kSpeedTestClientMaxBurstFrames)
+    speedtestclientSendData(t, l, ls);
+}
+
+void speedtestclientSendTask(tunnel_t *t, line_t *l)
+{
+    speedtestclient_tstate_t *state = tunnelGetState(t);
+    speedtestclient_lstate_t *ls    = lineGetState(l, t);
+    if (! ls->send_scheduled || atomicLoadRelaxed(&state->stopping))
+        return;
+    if (ls->send_paused || ! tunnelDispatchCanStartBatch(l))
+    {
+        speedtestclientSettleSend(ls, speedtestclientNextBurst);
+        return;
+    }
+
+    if (! ls->hello_sent || (state->mode == kSpeedTestClientModeUdp && ! ls->ack_received))
+    {
+        speedtestclientSendHello(t, l, ls);
+        // An ACK from this submission makes the UDP retry unnecessary.
+        speedtestclientSettleSend(ls, speedtestclientHelloSettled);
+        return;
+    }
+    speedtestclientSendData(t, l, ls);
+}
+
+static void speedtestclientSendData(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
+{
+    speedtestclient_tstate_t *state = tunnelGetState(t);
+    if (ls->send_paused || ls->sender_finished)
+    {
+        ls->send_scheduled = false;
+        return;
+    }
+    for (int burst = 0; burst < kSpeedTestClientMaxBurstFrames && tunnelDispatchCanStartBatch(l); ++burst)
     {
         const uint64_t now_ms = speedtestclientNowMs();
         const uint64_t now_us = speedtestclientNowUs();
@@ -509,7 +552,6 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
         uint32_t delay_ms = 0;
         if (speedtestclientShouldWaitForPace(state, ls, now_us, &delay_ms))
         {
-            ls->send_scheduled = true;
             const line_task_submit_result_e result =
                 lineScheduleDelayedTask(l, speedtestclientSendTask, delay_ms, t, NULL);
             if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
@@ -559,15 +601,10 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
             ls->sender.valid_packets += state->verify_payload ? 1U : 0U;
         }
         ls->paced_bytes += payload_size;
-        burst += 1;
-
-        if (! speedtestclientSendFrame(t, l, buf))
-        {
-            return;
-        }
+        tunnelNextUpStreamPayload(t, l, buf);
     }
 
-    discard speedtestclientScheduleSend(t, l, ls);
+    speedtestclientSettleSend(ls, speedtestclientNextBurst);
 }
 
 static void speedtestclientLogInterval(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls, bool final)
@@ -637,6 +674,8 @@ void speedtestclientReportTask(tunnel_t *t, line_t *l)
 {
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
+    if (! ls->report_scheduled)
+        return;
     ls->report_scheduled = false;
     speedtestclientLogInterval(t, l, ls, false);
     discard speedtestclientScheduleReport(t, l, ls);
@@ -784,7 +823,8 @@ static void speedtestclientHandleReport(tunnel_t *t, line_t *l, const speedtestc
          target->jitter_us / 1000.0);
 }
 
-static void speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame)
+/* False stops the parser immediately, even while the transport still owes Finish. */
+static bool speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame)
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
     speedtestclient_lstate_t *ls    = lineGetState(l, t);
@@ -792,7 +832,7 @@ static void speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestcl
     if (frame->stream_id != ls->stream_id)
     {
         speedtestclientFailLine(t, l, "received a frame for a different stream id");
-        return;
+        return false;
     }
 
     switch (frame->type)
@@ -801,60 +841,42 @@ static void speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestcl
         if (ls->hello_sent && ! ls->ack_received)
         {
             ls->ack_received = true;
-            if (state->mode == kSpeedTestClientModeUdp && ! ls->hello_sending && ! ls->send_paused &&
-                ! ls->sender_finished)
-            {
-                ls->send_scheduled                     = true;
-                const line_task_submit_result_e result = lineScheduleTask(l, speedtestclientSendTask, t, NULL);
-                if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-                {
-                    ls->send_scheduled = false;
-                    speedtestclientFailLine(t, l, "failed to schedule acknowledged send");
-                }
-                else
-                {
-                    assert(result == kLineTaskSubmitAcceptedAsync);
-                }
-            }
+            if (state->mode == kSpeedTestClientModeUdp)
+                return speedtestclientScheduleSend(t, l, ls);
         }
-        return;
+        return true;
     case kSpeedTestClientFrameData:
         speedtestclientHandleData(t, l, frame);
-        return;
+        return true;
     case kSpeedTestClientFrameEnd:
         if (state->mode == kSpeedTestClientModeUdp && ls->receiver_finished)
         {
-            return;
+            return true;
         }
         speedtestclientFinalizeReceiver(ls, frame);
         speedtestclientLogInterval(t, l, ls, true);
-        speedtestclientMaybeComplete(t, l);
-        return;
+        return ! speedtestclientTryComplete(t, l);
     case kSpeedTestClientFrameReport:
         speedtestclientHandleReport(t, l, frame);
-        speedtestclientMaybeComplete(t, l);
-        return;
+        return ! speedtestclientTryComplete(t, l);
     case kSpeedTestClientFrameError:
         LOGE("SpeedTestClient: server reported an error on stream %u", (unsigned int) ls->stream_id);
         speedtestclientFailLine(t, l, "server error frame");
-        return;
+        return false;
     default:
         speedtestclientFailLine(t, l, "received an unknown frame type");
-        return;
+        return false;
     }
 }
 
 static bool speedtestclientProcessFrame(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame, sbuf_t *payload)
 {
-    lineRef(l);
-    speedtestclientHandleFrame(t, l, frame);
+    const bool keep_parsing = speedtestclientHandleFrame(t, l, frame);
     if (payload != NULL)
     {
         lineReuseBuffer(l, payload);
     }
-    bool alive = lineIsAlive(l);
-    lineUnref(l);
-    return alive;
+    return keep_parsing;
 }
 
 static void speedtestclientProcessDatagram(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
@@ -1010,8 +1032,10 @@ static void speedtestclientLogAggregate(tunnel_t *t, bool success)
     }
 }
 
-void speedtestclientRemoveOwnedLine(tunnel_t *t, line_t *l, uint32_t stream_id)
+void speedtestclientReleaseStream(tunnel_t *t, line_t *l)
 {
+    speedtestclient_lstate_t *ls        = lineGetState(l, t);
+    const uint32_t            stream_id = ls->stream_id;
     speedtestclient_tstate_t *state = tunnelGetState(t);
     if (UNLIKELY(stream_id >= state->connection_count || state->owned_lines[stream_id] != l))
     {
@@ -1019,9 +1043,10 @@ void speedtestclientRemoveOwnedLine(tunnel_t *t, line_t *l, uint32_t stream_id)
         abortProgramNow(1);
     }
     state->owned_lines[stream_id] = NULL;
+    speedtestclientLinestateDestroy(ls);
 }
 
-static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool send_upstream_finish)
+static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success)
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
     speedtestclient_lstate_t *ls    = lineGetState(l, t);
@@ -1043,31 +1068,15 @@ static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool
     const bool final_success = state->failed_streams == 0;
     mutexUnlock(&state->aggregate_mutex);
 
-    lineRef(l);
-    speedtestclientRemoveOwnedLine(t, l, ls->stream_id);
-    speedtestclientLinestateDestroy(ls);
-
-    if (send_upstream_finish)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    lineDestroy(l);
-    lineUnref(l);
+    speedtestclientReleaseStream(t, l);
 
     if (all_done)
     {
         speedtestclientLogAggregate(t, final_success);
         if (state->terminate_on_complete)
         {
-            /*
-             * Category A (expected test-driver completion). The last stream can
-             * finish on any worker, so terminating here used to skip every
-             * registered cleanup callback. The aggregate report is committed,
-             * aggregate_mutex is released and the line is destroyed and its
-             * temporary reference is released above, so this thread owns
-             * nothing: request an orderly shutdown and unwind.
-             */
+            /* The aggregate is committed and this worker detached its slot.
+             * The dispatcher settles any remaining terminal deliveries. */
             if (! requestProgramShutdown(final_success ? 0 : 1))
             {
                 LOGF("SpeedTestClient: test completed (success=%u), but orderly shutdown unavailable",
@@ -1079,21 +1088,32 @@ static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool
     }
 }
 
-void speedtestclientMaybeComplete(tunnel_t *t, line_t *l)
+static void speedtestclientComplete(tunnel_t *t, line_t *l)
+{
+    speedtestclientFinishLine(t, l, true);
+}
+
+static void speedtestclientFail(tunnel_t *t, line_t *l)
+{
+    speedtestclientFinishLine(t, l, false);
+}
+
+static bool speedtestclientTryComplete(tunnel_t *t, line_t *l)
 {
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
     if (! ls->sender_finished || ! ls->receiver_finished)
     {
-        return;
+        return false;
     }
 
     if (ls->received_reports < ls->expected_reports)
     {
-        return;
+        return false;
     }
 
-    speedtestclientFinishLine(t, l, true, true);
+    tunnelCloseFrom(t, l, speedtestclientComplete);
+    return true;
 }
 
 void speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason)
@@ -1101,7 +1121,7 @@ void speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason)
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
     LOGE("SpeedTestClient: stream %u failed: %s", (unsigned int) ls->stream_id, reason);
-    speedtestclientFinishLine(t, l, false, true);
+    tunnelCloseFrom(t, l, speedtestclientFail);
 }
 
 void speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool success, const char *reason)
@@ -1113,7 +1133,7 @@ void speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool succ
         LOGE("SpeedTestClient: stream %u failed: %s", (unsigned int) ls->stream_id, reason);
     }
 
-    speedtestclientFinishLine(t, l, success, false);
+    speedtestclientFinishLine(t, l, success);
 }
 
 void speedtestclientWatchdogTask(tunnel_t *t, line_t *l)

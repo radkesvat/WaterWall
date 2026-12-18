@@ -28,6 +28,9 @@ socks_address_result_t trojanGatherAddress(buffer_reader_t *reader, uint16_t bas
     }
     if (! bufferreaderGather(reader, base + length + trailer))
         return kSocksAddressNeedMore;
+    /* A byte-counted domain must reach DNS and routing unchanged. */
+    if (header[base] == kSocksAddressDomain && memchr(header + base + 2, 0, header[base + 1]) != NULL)
+        return kSocksAddressInvalid;
     return target == NULL ? kSocksAddressComplete : socksAddressDecode(header + base, length, target);
 }
 

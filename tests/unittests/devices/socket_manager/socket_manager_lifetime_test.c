@@ -11,6 +11,7 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
 #include "fixtures/assertions.h"
+#include "fixtures/protocols/udp_splice_fixture.h"
 #include "fixtures/worker_lines.h"
 #include "socket_manager.h"
 
@@ -391,7 +392,42 @@ static void caseListenerBindCollision(twf_worker_env_t *env, bool tcp)
     socketmanagerDestroy();
 }
 
-static void caseEndpointRetirement(twf_worker_env_t *env)
+static void closeDuringDispatch(wevent_t *event)
+{
+    listener_endpoint_t *endpoint = weventGetUserdata(event);
+    wio_t               *io       = endpoint->listen_io;
+    /* A failed backend request and rollback can occur during the same
+     * captured wake. Rollback must detach callback ownership immediately. */
+    wioClose(io);
+    require(wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0,
+            "terminal listener released its descriptor inside the callback");
+    socketmanagerCloseListenersForLoop(event->loop);
+    require(udpsockIsRetired(endpoint->udp_socket) && endpoint->listen_io == NULL && endpoint->udp_socket->io == NULL &&
+                weventGetUserdata(io) == NULL && wioGetCallBackClose(io) == NULL && g_watched_closes == 0,
+            "rollback left a queued callback or a published listener");
+}
+
+#if WW_HAVE_SPLICE
+static void poisonDuringDispatch(wevent_t *event)
+{
+    listener_endpoint_t *endpoint = weventGetUserdata(event);
+    udpsock_t           *socket   = endpoint->udp_socket;
+    wio_t               *io       = endpoint->listen_io;
+    const sockaddr_u     peer     = *wioGetLocaladdrU(io);
+    buffer_pool_t       *pool     = wloopGetBufferPool(event->loop);
+    udp_test_retire_send          = true;
+    postUdpWrite(socket, 0, udpTestSplicePayload(pool), peer);
+    require(! udp_test_retire_send && udpsockIsRetired(socket) && socket->io == NULL && endpoint->listen_io == NULL &&
+                wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0,
+            "terminal UDP send failed to publish retirement before the next write");
+    udp_test_retire_send = true;
+    postUdpWrite(socket, 0, udpTestSplicePayload(pool), peer);
+    require(udp_test_retire_send && g_watched_closes == 0, "second send used a retiring UDP socket");
+    udp_test_retire_send = false;
+}
+#endif
+
+static void caseEndpointRetirement(twf_worker_env_t *env, wevent_cb retire)
 {
     ww_startup_context_t setup = {0};
     wwStartupContextBegin(&setup);
@@ -410,7 +446,14 @@ static void caseEndpointRetirement(twf_worker_env_t *env)
     require(localidletableCreateItem(table, 123, NULL, onIdleDrain, 1000) != NULL, "UDP inventory fixture failed");
     g_watched_fd     = socket->listener_fd;
     g_watched_closes = 0;
-    wioClose(socket->io);
+    if (retire != NULL)
+    {
+        wevent_t event = {.cb = retire, .userdata = datagram};
+        require(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
+                "failed to dispatch listener retirement");
+    }
+    else
+        wioClose(socket->io);
     require(udpsockIsRetired(socket) && socket->io == NULL && datagram->listen_io == NULL,
             "UDP close failed to retire and clear authoritative slots");
     socketmanagerCloseListenersForLoop(env->loop);
@@ -600,7 +643,13 @@ int main(void)
     testCaseSet("socket_manager_udp_port_collision");
     caseListenerBindCollision(&env, false);
     testCaseSet("socket_manager_endpoint_retirement");
-    caseEndpointRetirement(&env);
+    caseEndpointRetirement(&env, NULL);
+    testCaseSet("socket_manager_endpoint_pending_close");
+    caseEndpointRetirement(&env, closeDuringDispatch);
+#if WW_HAVE_SPLICE
+    testCaseSet("socket_manager_endpoint_terminal_send");
+    caseEndpointRetirement(&env, poisonDuringDispatch);
+#endif
     testCaseSet("socket_manager_delivery_settlement");
     caseDeliverySettlement(&env);
     workerMessagesDestroy(&env.worker);

@@ -27,24 +27,13 @@ static int rejectUdpInit(socks5client_line_kind_t kind)
         cJSON_Delete(settings);
         return kAbortCaseAllocationFailed;
     }
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
+    line_t *l = tunnelsAbortPacketLine(t, NULL);
     if (l == NULL)
-    {
-        socks5clientTunnelDestroy(t, wwLifecycleStartupRollback());
-        cJSON_Delete(settings);
         return kAbortCaseAllocationFailed;
-    }
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive                  = true;
-    l->wid                    = 0;
     socks5client_lstate_t *ls = lineGetState(l, t);
     ls->kind                  = kind;
-    t->fnInitD(t, l);
+    tunnelDownStreamInit(t, l);
 
-    memoryFreeAligned(l);
-    socks5clientTunnelDestroy(t, wwLifecycleStartupRollback());
-    cJSON_Delete(settings);
     return 0;
 }
 

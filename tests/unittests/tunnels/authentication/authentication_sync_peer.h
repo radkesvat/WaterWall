@@ -1,14 +1,14 @@
 #pragma once
 #include "wwapi.h"
 
-tunnel_t   *authTestPeerCreate(uint32_t offset);
+tunnel_t   *authTestPeerCreate(void);
 void        authTestPeerEnableSync(tunnel_t *t);
 void        authTestPeerLimitPolicy(tunnel_t *t, size_t records);
 void        authTestPeerExpectPolicy(tunnel_t *t, uint64_t gaps, uint64_t resumes, bool staging);
 void        authTestPeerEnableCompression(tunnel_t *server);
 bool        authTestPeerBulkAllowed(tunnel_t *server, line_t *line, const sbuf_t *message);
 void        authTestPeerDestroy(tunnel_t *server);
-uint32_t    authTestPeerLineSize(void);
+bool        authTestPeerOutputPending(tunnel_t *server, line_t *line);
 user_stat_t authTestPeerStats(tunnel_t *server, uint64_t id);
 uint64_t    authTestPeerFirstUse(tunnel_t *server);
 void        authTestPeerTickPolicy(tunnel_t *server);
@@ -29,14 +29,13 @@ void        authTestPeerInsertUser(tunnel_t *server, uint64_t id, const char *pa
 cJSON      *authTestPeerApi(tunnel_t *server, const char *operation, const char *body, enum api_result_e expected);
 void        authTestPeerSetConfigRevision(tunnel_t *server, uint64_t revision);
 tunnel_t   *authTestControllerCreate(tunnel_t *auth);
-line_t     *authTestControllerOpen(tunnel_t *controller, tunnel_chain_t *chain);
+line_t     *authTestControllerOpen(tunnel_t *controller);
 void        authTestControllerPayload(tunnel_t *controller, line_t *line);
 void        authTestControllerSweep(tunnel_t *controller);
 void        authTestControllerWatchPolicy(tunnel_t *controller);
 void        authTestControllerDestroy(tunnel_t *controller);
 
-void authTestControllerBandwidthCases(tunnel_t *auth, tunnel_chain_t *chain, void (*advance)(unsigned));
-void authTestControllerMultiplierCases(tunnel_t *auth, tunnel_chain_t *chain, void (*advance)(unsigned),
-                                       uint32_t scale);
+void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned));
+void authTestControllerMultiplierCases(tunnel_t *auth, void (*advance)(unsigned), uint32_t scale);
 
 void authTestControllerUpdateUser(tunnel_t *auth, const user_update_t *update);

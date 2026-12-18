@@ -1,26 +1,14 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l)
 {
-    *ls = (connectionfisherserver_lstate_t) {
-        .phase     = kConnectionFisherServerPhaseWaitPing,
-        .in_stream = bufferstreamCreate(lineGetBufferPool(l), 0),
-    };
-    bufferqueueInitEmpty(&ls->pending_up);
+    *ls = (connectionfisherserver_lstate_t) {0};
+    bufferstreamInitEmpty(&ls->in_stream, lineGetBufferPool(l), 0);
 }
 
-void connectionfisherserverLinestateDestroy(connectionfisherserver_lstate_t *ls)
+void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l)
 {
-    bufferqueueDestroy(&ls->pending_up);
+    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
     bufferstreamDestroy(&ls->in_stream);
     lineZeroState(ls, sizeof(*ls));
-}
-
-void connectionfisherserverRetireReadStream(connectionfisherserver_lstate_t *ls)
-{
-    assert(bufferstreamIsEmpty(&ls->in_stream));
-    bufferstreamDestroy(&ls->in_stream);
-    ls->in_stream = (buffer_stream_t) {0};
 }

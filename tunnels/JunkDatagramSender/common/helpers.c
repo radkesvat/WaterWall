@@ -1,3 +1,4 @@
+#include "routed_payload.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -146,7 +147,7 @@ static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender
         /* Synthetic junk traffic is intentionally lossy on refusal or later
          * cancellation. The task checks local publication permission, which
          * also closes when normal-line teardown zeroes this node's state. */
-        const line_task_submit_result_e result = lineScheduleDelayedTaskWithBuf(
+        const line_task_submit_result_e result = lineScheduleRoutedTaskWithBuf(
             l, junkdatagramsenderDelayedPayloadFn(direction), delay_ms, t, scheduled, NULL);
         discard result;
     }
@@ -160,10 +161,8 @@ static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender
         tunnelPrevDownStreamPayload(t, l, buf);
     }
 
-    if (! lineIsAlive(l))
-    {
-        return false;
-    }
+    /* A packet Finish can reenter in the same direction. Normal Finish
+     * waits for this handler, and dispatch discards writes to retired hops. */
     const junkdatagramsender_lstate_t *ls = lineGetState(l, t);
     return ls->publication_open;
 }
@@ -186,8 +185,7 @@ void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l)
     ls->publication_open            = false;
 }
 
-/* The caller holds a reference to a live line and has admitted publication in
- * this direction. Success preserves both conditions, even for an empty batch. */
+/* Called within the current line's admitted batch. */
 bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction)
 {
     assert(((const junkdatagramsender_lstate_t *) lineGetState(l, t))->publication_open);

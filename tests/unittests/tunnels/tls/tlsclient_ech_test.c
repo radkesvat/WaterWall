@@ -8,6 +8,7 @@
  * CTest: waterwall.tlsclient_ech_unit
  */
 #include "TlsClient/structure.h"
+#include "fixtures/managed_lines.h"
 #ifdef TLSCLIENT_ECH_REALITY_BINDING
 #include "RealityServer/structure.h"
 #endif
@@ -42,6 +43,7 @@ typedef struct ech_fixture_s
     SSL_CTX               *server_context;
     SSL                   *server;
     line_t                *line;
+    tunnel_chain_t        *chain;
     sbuf_t                *hello;
     sbuf_t                *server_hello;
     SSL_new_session_cb     cache_callback;
@@ -109,8 +111,7 @@ static void nextFinish(tunnel_t *t, line_t *line)
 static void prevFinish(tunnel_t *t, line_t *line)
 {
     discard t;
-    /* The fixture is the normal-line owner and retains its allocation until cleanup. */
-    line->alive = false;
+    discard line;
 }
 
 static void fixtureEnvironment(ech_fixture_t *f)
@@ -146,20 +147,14 @@ static void connectionStart(ech_fixture_t *f)
     BIO_set_mem_eof_return(wbio, -1);
     SSL_set_bio(f->server, rbio, wbio);
     SSL_set_accept_state(f->server);
-    /* This fixture owns the normal line; the production TlsClient borrows it. */
-    f->line = memoryAllocateCacheAlignedZero(sizeof(line_t) + f->tls->lstate_size);
-    require(f->line != NULL, "failed to allocate ECH fixture line");
-    atomic_init(&f->line->refc, 1);
-    memorySet(f->line->active_tunnels_mask, 0xFF, sizeof(f->line->active_tunnels_mask));
-    f->line->alive          = true;
-    f->line->wid            = 0;
+    f->line                 = twfObservedLine(f->prev);
     f->plaintext_bytes      = 0;
     f->verify_result        = -1;
     f->verified_public_name = false;
     f->inner_psk            = false;
     f->server_accepted      = false;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
-    tlsclientTunnelUpStreamInit(f->tls, f->line);
+    tunnelNextUpStreamInit(f->prev, f->line);
     require(lineIsAlive(f->line) && f->hello != NULL, "ordinary Init failed to emit a ClientHello");
 }
 
@@ -167,12 +162,9 @@ static void connectionDestroy(ech_fixture_t *f)
 {
     if (f->line != NULL)
     {
-        tlsclient_lstate_t *ls = lineGetState(f->line, f->tls);
-        if (ls->tunnel != NULL)
-            tlsclientLinestateDestroy(ls);
-        require(atomicLoadU32(&f->line->refc) == 1, "session connection leaked a line reference");
-        f->line->alive = false;
-        memoryFreeAligned(f->line);
+        if (lineIsAlive(f->line))
+            tunnelCloseFrom(f->prev, f->line, NULL);
+        twfReleaseObservedLine(f->line);
         f->line = NULL;
     }
     SSL_free(f->server);
@@ -188,6 +180,8 @@ static void connectionDestroy(ech_fixture_t *f)
 static void fixtureDestroy(ech_fixture_t *f)
 {
     connectionDestroy(f);
+    if (f->chain != NULL)
+        twfChainDestroy(f->chain);
     for (size_t i = 0; i < f->session_count; ++i)
         SSL_SESSION_free(f->sessions[i]);
     if (f->tls != NULL)
@@ -230,7 +224,7 @@ static void feedServerOutput(ech_fixture_t *f)
             sbufWrite(f->server_hello, sbufGetRawPtr(record), sbufGetLength(record));
             sbufSetLength(f->server_hello, sbufGetLength(record));
         }
-        tlsclientTunnelDownStreamPayload(f->tls, f->line, record);
+        tunnelPrevDownStreamPayload(f->next, f->line, record);
     }
 }
 
@@ -264,7 +258,7 @@ static void exchangePayload(ech_fixture_t *f)
     sbuf_t *payload = bufferpoolGetSmallBuffer(f->pools[0]);
     sbufWrite(payload, "ping", 4);
     sbufSetLength(payload, 4);
-    tlsclientTunnelUpStreamPayload(f->tls, f->line, payload);
+    tunnelNextUpStreamPayload(f->prev, f->line, payload);
     uint8_t received[4];
     require(SSL_read(f->server, received, sizeof(received)) == sizeof(received) &&
                 memoryCompare(received, "ping", sizeof(received)) == 0,
@@ -403,6 +397,7 @@ static void fixtureSetup(ech_fixture_t *f, bool correct_keys, bool secret_certif
     char         *encoded = encodedEchKeys(keys);
     f->settings           = newSettings(encoded, verify, large_alpn);
     memoryFree(encoded);
+    f->node.type               = (char *) "TlsClient";
     f->node.node_settings_json = f->settings;
     f->tls                     = tlsclientTunnelCreate(&f->node);
     f->prev                    = tunnelCreate(NULL, 0, 0);
@@ -447,6 +442,8 @@ static void fixtureSetup(ech_fixture_t *f, bool correct_keys, bool secret_certif
     f->next->fnFinU     = nextFinish;
     f->prev->fnPayloadD = prevPayload;
     f->prev->fnFinD     = prevFinish;
+    tunnel_t *path[]    = {f->prev, f->tls, f->next};
+    f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
     f->prev->fnPauseD   = nextFinish;
     f->prev->fnResumeD  = nextFinish;
 }
@@ -581,7 +578,7 @@ static void testRejected(bool correct_keys, bool verify)
     sbuf_t *pending = bufferpoolGetSmallBuffer(f.pools[0]);
     sbufWrite(pending, "ping", 4);
     sbufSetLength(pending, 4);
-    tlsclientTunnelUpStreamPayload(f.tls, f.line, pending);
+    tunnelNextUpStreamPayload(f.prev, f.line, pending);
     require(! handshake(&f) && ! lineIsAlive(f.line) && f.plaintext_bytes == 0 && f.init_count == 1,
             "rejected ECH leaked application data or silently retried a cleartext connection");
     if (correct_keys)

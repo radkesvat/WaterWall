@@ -47,6 +47,8 @@ socks_address_result_t socks5serverParseAddressBytes(const uint8_t *buf, size_t 
     const socks_address_result_t result = socksAddressDecode(buf, len, &value);
     if (result != kSocksAddressComplete)
         return result;
+    if (! socks5AddressCanRoute(&value))
+        return kSocksAddressInvalid;
     socks5AddressToContext(&value, out);
     *consumed = value.consumed;
     return kSocksAddressComplete;

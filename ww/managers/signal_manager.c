@@ -930,19 +930,22 @@ bool signalmanagerStart(void)
         return false;
     }
 
-    // Worker 0 watches the read end at high priority and runs the real shutdown.
-    wio_t *io = wRead(loop, signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ], worker0ShutdownPipeReadCB);
-    if (io == NULL)
+    // After adoption the loop owns the read end even when registration
+    // fails. Closing its numeric descriptor again could hit a replacement.
+    wio_t *io = wioGet(loop, signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
+    if (io != NULL)
+        wioSetCallBackRead(io, worker0ShutdownPipeReadCB);
+    if (io == NULL || wioRead(io) != 0)
     {
         printError("Failed to register shutdown self-pipe with worker 0 event loop\n");
-        discard close(signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
+        if (io == NULL)
+            discard close(signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
         discard close(signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_WRITE]);
         signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]  = -1;
         signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_WRITE] = -1;
         signalmanager_gstate->started                            = false;
         return false;
     }
-    assert(io != NULL);
     weventSetPriority(io, WEVENT_HIGH_PRIORITY);
 
     // Publish the write end into signal-safe storage before any handler that
@@ -1081,7 +1084,7 @@ void signalmanagerDestroy(void)
     posix_stop_signal_seen = 0;
     posix_pending_signal   = 0;
 
-    // The read end is owned by worker 0's loop (added via wRead) and is closed
+    // The read end is owned by worker 0's loop and is closed
     // when that loop is destroyed, so only close the write end here.
     if (signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_WRITE] >= 0)
     {

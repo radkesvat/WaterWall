@@ -6,6 +6,7 @@
  */
 #include "MuxServer/structure.h"
 
+#include "fixtures/managed_lines.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -52,12 +53,10 @@ struct admission_race_fixture_s
     master_pool_t             *medium_masters[kRaceWorkers];
     master_pool_t             *splice_masters[kRaceWorkers];
     master_pool_t             *wios_master;
-    master_pool_t             *parent_master;
     buffer_pool_t             *pools[kRaceWorkers];
     threadsafe_generic_pool_t *wios_pools[kRaceWorkers];
     wloop_t                   *loops[kRaceWorkers];
     worker_t                   workers[kRaceWorkers];
-    generic_pool_t            *parent_pools[kRaceWorkers];
     tunnel_chain_t            *chain;
     node_t                     node;
     tunnel_t                  *prev;
@@ -145,7 +144,6 @@ static void racePrevFinish(tunnel_t *prev, line_t *parent_l)
                      "refused parent retained MuxServer state at Finish");
     atomicIncRelaxed(&fixture->refused[wid]);
     fixture->parents[wid] = NULL;
-    lineDestroy(parent_l);
 }
 
 static void racePrevPayload(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
@@ -195,7 +193,7 @@ static void raceSendOpen(admission_race_fixture_t *fixture, wid_t wid, mux_cid_t
     sbuf_t *frame             = bufferpoolGetLargeBuffer(fixture->pools[wid]);
     sbufSetLength(frame, kMuxFrameLength);
     writeOpenFrame(sbufGetMutablePtr(frame), cid);
-    muxserverTunnelUpStreamPayload(fixture->mux, fixture->parents[wid], frame);
+    tunnelNextUpStreamPayload(fixture->prev, fixture->parents[wid], frame);
 }
 
 static void racePublishTimerCount(admission_race_fixture_t *fixture, wid_t wid)
@@ -231,7 +229,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         if (command == kAdmissionRaceCommandConnect && atomicLoadRelaxed(&fixture->established[wid]) == 0)
         {
             // After the first race only the refused worker retries.
-            line_t *parent        = lineCreate(fixture->parent_pools, wid);
+            line_t *parent        = lineCreateForTunnel(fixture->prev, wid);
             fixture->parents[wid] = parent;
             addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent), IP_PROTO_TCP);
             const bool alive = lineCallWithRef(parent, tunnelNextUpStreamInit, fixture->prev);
@@ -254,16 +252,15 @@ static WTHREAD_ROUTINE(admissionRaceMain)
             muxserver_lstate_t *parent_ls = lineGetState(fixture->parents[wid], fixture->mux);
             require(parent_ls->child_next != NULL, "selected race worker had no admitted child to destroy");
             fixture->expected_child_close_cid[wid] = parent_ls->child_next->connection_id;
-            muxserverTunnelDownStreamFinish(fixture->mux, parent_ls->child_next->l);
+            tunnelCloseFrom(fixture->next, parent_ls->child_next->l, NULL);
             require(fixture->expected_child_close_cid[wid] == 0,
                     "explicit child destruction did not emit its matching Close");
         }
         else if ((command == kAdmissionRaceCommandDisconnect || command == kAdmissionRaceCommandCleanupAndExit) &&
                  fixture->parents[wid] != NULL)
         {
-            tunnelNextUpStreamFinish(fixture->prev, fixture->parents[wid]);
+            tunnelCloseFrom(fixture->prev, fixture->parents[wid], NULL);
             require(fixture->parents[wid] != NULL, "MuxServer reflected a parent Finish");
-            lineDestroy(fixture->parents[wid]);
             fixture->parents[wid] = NULL;
         }
 
@@ -292,9 +289,7 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *sett
 {
     memoryZero(fixture, sizeof(*fixture));
     fixture->wios_master   = masterpoolCreateWithCapacity(32);
-    fixture->parent_master = masterpoolCreateWithCapacity(32);
-    require(fixture->wios_master != NULL && fixture->parent_master != NULL,
-            "failed to create aggregate race shared pools");
+    require(fixture->wios_master != NULL, "failed to create aggregate race shared pools");
 
     GSTATE.flag_initialized      = true;
     GSTATE.workers               = fixture->workers;
@@ -335,14 +330,11 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *sett
                                                  .loop        = fixture->loops[wid],
                                                  .buffer_pool = fixture->pools[wid],
                                                  .wios_pool   = fixture->wios_pools[wid]};
-        fixture->parent_pools[wid] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-            fixture->parent_master,
-            sizeof(line_t) + tunnelGetCorrectAlignedLineStateSize(sizeof(muxserver_lstate_t)),
-            4);
-        require(fixture->parent_pools[wid] != NULL, "failed to create race parent line pool");
     }
     testWorkerUnbindWID();
 
+    fixture->node.type                  = (char *) "MuxServer";
+    fixture->node.required_padding_left = kMuxFrameLength;
     fixture->node.node_settings_json = cJSON_Parse(settings);
     require(fixture->node.node_settings_json != NULL, "invalid MuxServer race settings");
     fixture->prev = tunnelCreate(NULL, 0, 0);
@@ -358,10 +350,8 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *sett
     fixture->next->fnInitU    = raceNextInit;
     fixture->next->fnFinU     = raceNextFinish;
 
-    fixture->chain                      = tunnelchainCreate(kRaceWorkers);
-    fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
-    tunnelchainFinalize(fixture->chain);
-    fixture->mux->chain = fixture->chain;
+    fixture->chain =
+        twfChainCreateForWorkers((tunnel_t *[]) {fixture->prev, fixture->mux, fixture->next}, 3, false, kRaceWorkers);
     fixture->mux->onPrepare(fixture->mux);
     g_race_fixture = fixture;
 
@@ -441,10 +431,9 @@ static void raceFixtureTeardown(admission_race_fixture_t *fixture)
     require(atomicLoadRelaxed(&ts->live_children_count) == 0,
             "aggregate race retained a live-child reservation during teardown");
 
-    tunnelchainDestroy(fixture->chain);
+    twfChainDestroy(fixture->chain);
     for (wid_t wid = 0; wid < kRaceWorkers; ++wid)
     {
-        genericpoolDestroy(fixture->parent_pools[wid]);
         wloopDestroy(&fixture->loops[wid]);
         threadsafegenericpoolDestroy(fixture->wios_pools[wid]);
         bufferpoolDestroy(fixture->pools[wid]);
@@ -457,7 +446,6 @@ static void raceFixtureTeardown(admission_race_fixture_t *fixture)
         masterpoolDestroy(fixture->medium_masters[wid]);
         masterpoolDestroy(fixture->splice_masters[wid]);
     }
-    masterpoolDestroy(fixture->parent_master);
     masterpoolMakeEmpty(fixture->wios_master);
     masterpoolDestroy(fixture->wios_master);
     tunnelDestroy(fixture->prev);

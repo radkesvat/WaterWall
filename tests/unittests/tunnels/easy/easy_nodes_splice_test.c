@@ -8,8 +8,10 @@
  * or application-throughput behavior.
  * CTest: waterwall.easy_nodes_splice_unit
  */
+#include "BlackHole/interface.h"
 #include "easy_nodes_splice_fixture.h"
 #include "fixtures/failure/buffer_disposal_probe.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/splice_inventory.h"
 #include "global_state.h"
 
@@ -126,17 +128,14 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (f->close_on_payload)
     {
-        f->node->fnFinD(f->node, l);
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 static void finish(tunnel_t *t, line_t *l)
 {
+    easyRequire(l == fixture->line && (t == fixture->prev || t == fixture->next),
+                "Finish reached the wrong participant");
     ++fixture->finishes;
-    if (t == fixture->prev)
-    {
-        lineDestroy(l);
-        fixture->line = NULL;
-    }
 }
 static void init(tunnel_t *t, line_t *l)
 {
@@ -164,26 +163,53 @@ void easySetup(easy_fixture_t *f, tunnel_t *node)
     f->prev->fnInitD = f->next->fnInitU = init;
     f->prev->fnEstD                     = established;
     tunnelBind(f->prev, node);
-    tunnelBind(node, f->next);
-    f->chain                      = tunnelchainCreate(1);
-    f->chain->sum_line_state_size = node->lstate_size;
-    node->chain                   = f->chain;
-    tunnelchainFinalize(f->chain);
-    f->line = lineCreate(tunnelchainGetLinePools(f->chain), 0);
+    const bool terminal = node->node != NULL && (node->node->flags & kNodeFlagChainEnd) != 0;
+    if (! terminal)
+        tunnelBind(node, f->next);
+    tunnel_t *path[] = {f->prev, node, f->next};
+    f->chain         = twfChainCreate(path, terminal ? 2 : 3, false);
+    f->line          = twfObservedLine(f->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
 }
 void easyTeardown(easy_fixture_t *f)
 {
-    if (f->line)
-    {
-        memoryZero(lineGetState(f->line, f->node), f->node->lstate_size);
-        lineDestroy(f->line);
-    }
-    tunnelchainDestroy(f->chain);
+    if (lineIsAlive(f->line))
+        tunnelCloseFrom(f->prev, f->line, NULL);
+    twfReleaseObservedLine(f->line);
+    twfChainDestroy(f->chain);
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
     tunnelDestroy(f->node);
     fixture = NULL;
+}
+
+static void testBlackHoleSplice(bool splice)
+{
+    for (unsigned active = 0; active < 2; ++active)
+    {
+        node_t node             = nodeBlackHoleGet();
+        node.node_settings_json = cJSON_Parse(active ? "{\"mode\":\"active\"}" : "{\"mode\":\"passive\"}");
+        easy_fixture_t f;
+        easySetup(&f, node.createHandle(&node));
+        tunnelNextUpStreamInit(f.prev, f.line);
+        if (active)
+            easyRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.established == 0,
+                        "active sink must close during Init");
+        else
+        {
+            easyRequire(f.established == 1, "passive sink must establish");
+            sbuf_t *buf = easyPayload(splice);
+            easyWatch(buf);
+            tunnelNextUpStreamPayload(f.prev, f.line, buf);
+            easyRequireDisposed();
+            easyRequire(lineIsAlive(f.line) && f.finishes == 0, "passive sink must borrow its line");
+            tunnelCloseFrom(f.prev, f.line, NULL);
+            easyRequire(! lineIsAlive(f.line) && f.finishes == 0, "passive sink reflected Finish");
+        }
+        easyTeardown(&f);
+        cJSON_Delete(node.node_settings_json);
+        memoryFree(node.type);
+    }
 }
 
 int main(void)
@@ -201,10 +227,19 @@ int main(void)
     globalstateUpdateAllocationPadding(192);
     for (unsigned splice = 0; splice <= WW_HAVE_SPLICE; ++splice)
     {
+        testCaseSet("HeaderClient");
         testHeaderSplice(splice);
-        testBridgeAndBlackHoleSplice(splice);
-        testUserControllerSplice(splice);
+        testCaseSet("BlackHole");
+        testBlackHoleSplice(splice);
+    }
+    for (unsigned splice = 0; splice <= WW_HAVE_SPLICE; ++splice)
+    {
+        testCaseSet("JunkDatagramSender");
         testJunkSplice(splice);
+        testCaseSet("UserController");
+        testUserControllerSplice(splice);
+        testCaseSet("Bridge");
+        testBridgeSplice(splice);
     }
     worker_t                     *worker  = getWorker(0);
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();

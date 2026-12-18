@@ -2,12 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-static bool sendBufferUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    return lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf) && socks5clientHasLineState(t, l);
-}
-
-bool socks5clientSendGreeting(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
+void socks5clientSendGreeting(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
 {
     const socks5client_tstate_t *ts       = tunnelGetState(t);
     const uint8_t                methods  = ts->username_len > 0 ? 2 : 1;
@@ -19,10 +14,10 @@ bool socks5clientSendGreeting(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
     ls->phase = kSocks5ClientPhaseWaitMethod;
     if (ts->verbose)
         LOGD("Socks5Client: sending method selection with %u method(s)", (unsigned int) methods);
-    return sendBufferUpstream(t, l, buf);
+    tunnelNextUpStreamPayload(t, l, buf);
 }
 
-bool socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
+void socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
 {
     const socks5client_tstate_t *ts     = tunnelGetState(t);
     const size_t                 length = 3U + ts->username_len + ts->password_len;
@@ -38,7 +33,7 @@ bool socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *
     ls->phase = kSocks5ClientPhaseWaitAuth;
     if (ts->verbose)
         LOGD("Socks5Client: sending username/password authentication request");
-    return sendBufferUpstream(t, l, buf);
+    tunnelNextUpStreamPayload(t, l, buf);
 }
 
 bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
@@ -71,5 +66,6 @@ bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
         LOGD("Socks5Client: sending proxy command %u for target port %u",
              (unsigned int) ptr[1],
              (unsigned int) target.port);
-    return sendBufferUpstream(t, l, buf);
+    tunnelNextUpStreamPayload(t, l, buf);
+    return true;
 }

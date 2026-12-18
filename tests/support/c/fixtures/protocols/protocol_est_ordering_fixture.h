@@ -13,6 +13,7 @@
 #pragma once
 
 #include "fixtures/buffer_ledger.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/process_guard.h"
 #include "fixtures/worker_lines.h"
 
@@ -21,7 +22,6 @@ typedef void (*est_inject_fn)(est_fixture_t *, line_t *);
 struct est_fixture_s
 {
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
     tunnel_t        *prev;
     tunnel_t        *node;
     tunnel_t        *next;
@@ -88,14 +88,12 @@ static void estPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void estFinish(tunnel_t *t, line_t *l)
 {
+    discard        l;
     est_fixture_t *f = estContext(t);
     if (t == f->next)
         ++f->up_finish_count;
     else
-    {
         ++f->down_finish_count;
-        lineDestroy(l); /* The mock previous endpoint owns its normal line. */
-    }
 }
 
 static void estPause(tunnel_t *t, line_t *l)
@@ -110,12 +108,20 @@ static void estFlow(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void estFixtureSetup(est_fixture_t *f, size_t tstate, size_t lstate)
+/* Constructors that depend on the worker run between Begin and BindNode.
+ * Bind once so the real state layout and padding reach the pooled lines. */
+static void estFixtureBegin(est_fixture_t *f)
 {
     memoryZero(f, sizeof(*f));
     twfWorkerEnvSetup(&f->env, 65536, 16);
+}
+
+/* A caller-provided head leaves prev as a real middle relay, useful
+ * for flushing final bytes from a received upstream Finish. */
+static void estFixtureBindNodeFrom(est_fixture_t *f, tunnel_t *node, tunnel_t *head)
+{
     f->prev = tunnelCreate(NULL, sizeof(est_fixture_t *), 0);
-    f->node = tunnelCreate(NULL, (uint32_t) tstate, (uint32_t) lstate);
+    f->node = node;
     f->next = tunnelCreate(NULL, sizeof(est_fixture_t *), 0);
     twfRequire(f->prev != NULL && f->node != NULL && f->next != NULL, "Est fixture tunnel allocation");
     tunnelBind(f->prev, f->node);
@@ -131,23 +137,39 @@ static void estFixtureSetup(est_fixture_t *f, size_t tstate, size_t lstate)
     f->next->fnPauseU                           = estPause;
     f->next->fnResumeU                          = estFlow;
     f->prev->fnPauseD = f->prev->fnResumeD = estFlow;
-    twfLinePoolSetup(&f->lines, f->node->lstate_size, 8);
-    f->chain                = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    f->chain->line_pools[0] = f->lines.pools[0];
-    f->node->chain          = f->chain;
-    f->line                 = twfLinePoolCreateLine(&f->lines);
-    lineRef(f->line); /* Observation reference survives mock-owner Finish. */
+    if (head)
+        tunnelBind(head, f->prev);
+    tunnel_t      *path[] = {head, f->prev, f->node, f->next};
+    const uint16_t first  = head == NULL;
+    f->chain              = twfChainCreate(path + first, ARRAY_SIZE(path) - first, false);
+    f->line               = twfObservedLine(path[first]);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
+}
+
+static void estFixtureBindNode(est_fixture_t *f, tunnel_t *node)
+{
+    estFixtureBindNodeFrom(f, node, NULL);
+}
+
+static void estFixtureSetup(est_fixture_t *f, size_t tstate, size_t lstate)
+{
+    estFixtureBegin(f);
+    estFixtureBindNode(f, tunnelCreate(NULL, (uint32_t) tstate, (uint32_t) lstate));
+}
+
+/* Tests with a production constructor run the corresponding destructor
+ * after returning all observed lines and before tearing down the worker. */
+static void estFixtureReleaseLines(est_fixture_t *f)
+{
+    twfReleaseObservedLine(f->line);
+    twfChainDestroy(f->chain);
 }
 
 static void estFixtureDestroy(est_fixture_t *f)
 {
-    twfRequire(! lineIsAlive(f->line), "Est fixture owner line remains live");
-    twfRequireEqualU32(twfLineRefCount(f->line), 1, "Est fixture leaked exact-line reference");
-    lineUnref(f->line);
-    twfLinePoolTeardown(&f->lines);
+    estFixtureReleaseLines(f);
     tunnelDestroy(f->prev);
     tunnelDestroy(f->node);
     tunnelDestroy(f->next);
-    memoryFree(f->chain);
     twfWorkerEnvTeardown(&f->env);
 }

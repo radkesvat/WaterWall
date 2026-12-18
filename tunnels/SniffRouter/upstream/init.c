@@ -10,8 +10,7 @@ void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, dest, kAddressContextTransportBoth);
-        sniffrouterLinestateDestroy(l, ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, sniffrouterCleanup);
         return;
     }
     addresscontextSetTransportOffer(dest, transport);

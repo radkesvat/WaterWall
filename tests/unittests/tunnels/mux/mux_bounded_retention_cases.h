@@ -101,16 +101,17 @@ static void caseIndependentSpliceRetention(void)
                 "SKIP: host granted only %zu bytes nominal pipe capacity; >8 MiB coverage unavailable\n",
                 kernel_capacity);
     pqParentResume(&f);
+    muxTestSettle();
     pqResumeDecodedChild(&f);
 #ifdef MUX_OUTPUT_CLIENT
-    muxclientTunnelUpStreamResume(f.mux, pqRetentionSibling);
+    tunnelNextUpStreamResume(f.prev, pqRetentionSibling);
 #else
-    muxserverTunnelDownStreamResume(f.mux, pqRetentionSibling);
+    tunnelPrevDownStreamResume(f.next, pqRetentionSibling);
 #endif
+    muxTestSettle();
     twfRequire(pqRetentionChildDeliveries == children && pqOutput(&f)->charge == 0,
                "independent retention drain lost data");
     pqCheckQueueCharges();
-    pqDestroySibling(&f, pqRetentionSibling);
     pqRetentionSibling = NULL;
     fixtureTeardown(&f);
 }
@@ -149,6 +150,7 @@ static void caseQueuedSpliceOutlivesChild(void)
     f.child_l = NULL;
 #endif
     pqParentResume(&f);
+    muxTestSettle();
     twfRequire(pqSpliceParentDeliveries == 1 && pqOutput(&f)->charge == 0,
                "parent backlog failed to settle after its originating child closed");
     frame_view_t   frames[3];
@@ -172,6 +174,7 @@ static void caseQueuedSpliceNestedOutput(void)
     twfRequire(pqMaterializedBodyBytes == 0, "queued reentrancy fixture materialized its body early");
     pqNestedAt = pqToggleAt = 1;
     pqParentResume(&f);
+    muxTestSettle();
     twfRequire(pqDeliveries == 2 && pqSpliceParentDeliveries == 1 && pqOutput(&f)->charge == 0,
                "reentrant queued output stranded a buffer or leaked queue charge");
     frame_view_t   frames[3];
@@ -185,9 +188,6 @@ static void pqFinishOnPipeDelivery(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     pqAccountingChildSink(t, l, buf);
     pqFinish(pqFixture->mux, l);
-#ifdef MUX_OUTPUT_CLIENT
-    lineDestroy(l); // The fake previous source owns the borrowed client child.
-#endif
 }
 
 static void caseQueuedSpliceChildDiesOnDelivery(void)
@@ -277,6 +277,7 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
             twfRequire(pqOutput(&f)->charge == ts->parent_write_limit,
                        "parent output did not admit equality for retained splice output");
             pqParentResume(&f);
+            muxTestSettle();
             frame_view_t   frames[2];
             const unsigned count = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
             twfRequire(count == 1 && frames[0].flags == kMuxFlagData && frames[0].length == 32,

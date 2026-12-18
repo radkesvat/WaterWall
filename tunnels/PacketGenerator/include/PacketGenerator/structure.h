@@ -11,11 +11,13 @@ typedef struct packetgenerator_worker_state_s
     tunnel_t *tunnel;
     line_t   *line;
     wtimer_t *timer;
+    wloop_deferred_t wake;
     uint64_t  packet_index_begin;
     uint64_t  packet_index_end;
     uint64_t  next_packet_index;
     wid_t     wid;
     bool      stopped;
+    bool             paused;
 } packetgenerator_worker_state_t;
 
 typedef struct packetgenerator_source_range_s
@@ -114,6 +116,7 @@ void packetgeneratorLinestateDestroy(packetgenerator_lstate_t *ls);
 
 void packetgeneratorPrepareRuntime(tunnel_t *t);
 void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot);
+void packetgeneratorWakeWorker(packetgenerator_worker_state_t *slot);
 void packetgeneratorStartWorker(void *worker_ptr, void *arg1, void *arg2, void *arg3);
 void packetgeneratorWorkerTimerCallback(wtimer_t *timer);
 void packetgeneratorHandleUnexpectedDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

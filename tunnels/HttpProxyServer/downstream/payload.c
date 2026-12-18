@@ -8,19 +8,17 @@ void httpproxyserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     hps_session_t *s  = ls->session;
     hps_tstate_t  *ts = tunnelGetState(t);
     assert(ls->child);
-    if (! s || ts->workers[lineGetWID(l)].quiescing)
+    if (s->child != l || ! hpsIsActive(s) || ts->workers[lineGetWID(l)].quiescing)
     {
         lineReuseBuffer(l, buf);
         return;
     }
     hps_direction_state_t *down = &s->directions[kHpsDownstream];
     hpsRetain(s);
-    lineRef(l);
-    ++down->receiving;
+    down->receiving = true;
     hpsAcceptPayload(s, l, buf, kHpsDownstream);
-    --down->receiving;
+    down->receiving = false;
     hpsPump(s);
-    lineUnref(l);
     hpsRelease(s);
 }
 

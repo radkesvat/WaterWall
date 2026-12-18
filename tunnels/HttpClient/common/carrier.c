@@ -37,38 +37,44 @@ void httpclientOwnedLineUnlink(httpclient_lstate_t *ls)
         ls->inventory_next->inventory_prev = ls->inventory_prev;
 }
 
-void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
+static void closeCarrier(tunnel_t *t, line_t *carrier, bool received)
 {
     httpclient_lstate_t *ls = lineGetState(carrier, t);
     assert(ls->line_role == kHttpClientLineCarrier);
-    lineRef(carrier);
-    line_t              *application = ls->application_line;
-    httpclient_lstate_t *app_ls      = NULL;
-    const bool           send_next   = ! ls->next_finished;
-    if (application != NULL)
+    line_t *application  = ls->application_line;
+    ls->application_line = NULL;
+    ls->next_finished    = true;
+    ls->prev_finished    = true;
+    if (application)
     {
         lineRef(application);
-        app_ls = lineGetState(application, t);
-        assert(app_ls->carrier_line == carrier);
-        /* Closing next can independently finish the application through prev.
-         * Keep its role available to that Finish after removing the carrier. */
-        app_ls->carrier_line = NULL;
-        ls->application_line = NULL;
+        httpclient_lstate_t *app = lineGetState(application, t);
+        assert(app->carrier_line == carrier);
+        app->carrier_line = NULL;
     }
-    httpclientLinestateDestroy(ls);
-    if (send_next)
-        tunnelNextUpStreamFinish(t, carrier);
-    lineDestroy(carrier);
-    if (application != NULL)
+
+    /* A received Finish can supersede a queued sibling close. Retire only
+     * its sender's slot here. The other line keeps its own cleanup. */
+    if (received)
+        httpclientLinestateDestroy(ls);
+    else
+        tunnelCloseFrom(t, carrier, httpclientCleanupLine);
+    if (application)
     {
-        if (lineIsAlive(application) && app_ls->line_role == kHttpClientLineApplication)
-        {
-            httpclientLinestateDestroy(app_ls);
-            tunnelPrevDownStreamFinish(t, application);
-        }
+        if (lineCanStartWork(application, t))
+            tunnelCloseFrom(t, application, httpclientCleanupLine);
         lineUnref(application);
     }
-    lineUnref(carrier);
+}
+
+void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
+{
+    closeCarrier(t, carrier, false);
+}
+
+void httpclientCarrierFinish(tunnel_t *t, line_t *carrier)
+{
+    closeCarrier(t, carrier, true);
 }
 
 void httpclientCarrierStart(tunnel_t *t, line_t *application)
@@ -78,7 +84,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     httpclient_tstate_t *ts     = tunnelGetState(t);
     if (ts->workers[wid].split_stopping)
     {
-        tunnelPrevDownStreamFinish(t, application);
+        tunnelCloseFrom(t, application, NULL);
         return;
     }
 
@@ -90,26 +96,15 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
         .tunnel = t, .line = application, .line_role = kHttpClientLineApplication, .carrier_line = carrier};
     ls->line_role           = kHttpClientLineCarrier;
     ls->application_line    = application;
-    ls->startup_in_progress = true;
 
-    lineCopyContext(carrier, application);
+    lineCopyIngressContext(carrier, application);
+    *lineGetDestinationAddressContext(carrier) = addresscontextSnapshot(lineGetDestinationAddressContext(application));
 
     httpclientOwnedLineRegister(ls);
 
-    lineRef(carrier);
+    /* Carrier Init and its opening bytes wait behind this application
+     * callback. No upload or Finish can have run on the new association. */
     httpclientStartTransport(t, carrier);
-    if (lineIsAlive(carrier))
-    {
-        ls->startup_in_progress = false;
-        if (! httpclientTransportFlushPendingUp(t, carrier, ls))
-        {
-            if (lineIsAlive(carrier))
-                httpclientCarrierClose(t, carrier);
-        }
-        else
-            httpclientProgressClose(t, carrier, ls);
-    }
-    lineUnref(carrier);
 }
 
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

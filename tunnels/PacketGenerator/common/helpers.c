@@ -311,6 +311,7 @@ static void packetgeneratorApplyRoutingContext(const packetgenerator_tstate_t *s
     dest_ip.u_addr.ip4.addr = state->dest_addr_network;
 
     route->local_listener_port = 0;
+    route->peer_source_port    = 0;
 
     if (protocol == IP_PROTO_TCP || protocol == IP_PROTO_UDP || protocol == IP_PROTO_ICMP)
     {
@@ -369,13 +370,9 @@ void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot)
 
     slot->stopped = true;
 
-    wtimer_t *timer = slot->timer;
-    slot->timer     = NULL;
-    if (timer != NULL)
-    {
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
-    }
+    if (wloopDeferPending(&slot->wake))
+        discard wloopDeferCancel(getWorkerLoop(slot->wid), &slot->wake);
+    wtimerDeleteAndClear(&slot->timer);
 }
 
 static void packetgeneratorReportInitialTimerFailure(packetgenerator_worker_state_t *slot)
@@ -413,6 +410,7 @@ static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, 
         slot->timer = wtimerAdd(getWorkerLoop(slot->wid), packetgeneratorWorkerTimerCallback, delay_ms, 1);
         if (slot->timer == NULL)
         {
+            slot->stopped = true;
             packetgeneratorReportInitialTimerFailure(slot);
             return false;
         }
@@ -429,6 +427,7 @@ static bool packetgeneratorArmWorkerTimer(packetgenerator_worker_state_t *slot, 
     wtimer_t *timer = slot->timer;
     slot->timer     = NULL;
     weventSetUserData(timer, NULL);
+    slot->stopped = true;
     packetgeneratorReportTimerRearmFailure(slot);
     return false;
 }
@@ -468,12 +467,33 @@ static packetgenerator_deadline_result_t packetgeneratorWaitUntilDeadline(packet
     return kPacketGeneratorDeadlineWaiting;
 }
 
-static void packetgeneratorSendReadyPackets(packetgenerator_worker_state_t *slot)
+static void packetgeneratorSendReadyPackets(void *userdata)
 {
+    packetgenerator_worker_state_t *slot  = userdata;
     packetgenerator_tstate_t *state = tunnelGetState(slot->tunnel);
 
-    while (! slot->stopped && slot->next_packet_index < slot->packet_index_end)
+    while (! slot->stopped && ! wloopDeferPending(&slot->wake))
     {
+        /* A reverse Pause or Finish can outlast the dispatch turn. Leave the
+         * next packet in the store and delay completion until feedback runs. */
+        if (! tunnelDispatchCanStartBatch(slot->line))
+        {
+            slot->timer = NULL;
+            packetgeneratorWakeWorker(slot);
+            return;
+        }
+        if (slot->next_packet_index == slot->packet_index_end)
+        {
+            slot->timer = NULL;
+            packetgeneratorMarkWorkerComplete(slot);
+            return;
+        }
+        if (slot->paused)
+        {
+            slot->timer = NULL;
+            return;
+        }
+
         const uint64_t current_index       = slot->next_packet_index;
         const uint32_t current_deadline_ms = packetgeneratorGlobalDeadlineMs(state, current_index);
         const uint8_t *packet_ptr          = NULL;
@@ -497,22 +517,24 @@ static void packetgeneratorSendReadyPackets(packetgenerator_worker_state_t *slot
 
         packetgeneratorApplyRoutingContext(state, slot->line, src_addr_network, src_addr_host, protocol);
 
+        /* A due one-shot that was not reset is reclaimed by the loop.
+         * Publish progress before a receiver can pause or stop this worker. */
+        slot->timer             = NULL;
+        slot->next_packet_index = current_index + 1U;
         if (! lineCallWithRefWithBuf(slot->line, tunnelNextUpStreamPayload, slot->tunnel, buf))
         {
             LOGF("PacketGenerator: worker packet line died during payload send");
             abortProgramNow(1);
         }
-
-        slot->next_packet_index = current_index + 1U;
     }
+}
 
-    if (slot->stopped)
-    {
-        return;
-    }
-
-    slot->timer = NULL;
-    packetgeneratorMarkWorkerComplete(slot);
+void packetgeneratorWakeWorker(packetgenerator_worker_state_t *slot)
+{
+    assert(currentThreadOwnsWorker(slot->wid) && ! slot->stopped && slot->timer == NULL);
+    wloop_t *loop = getWorkerLoop(slot->wid);
+    if (! wloopDeferPending(&slot->wake) && ! wloopDefer(loop, &slot->wake, packetgeneratorSendReadyPackets, slot))
+        packetgeneratorStopWorker(slot);
 }
 
 void packetgeneratorPrepareRuntime(tunnel_t *t)
@@ -737,12 +759,6 @@ void packetgeneratorStartWorker(void *worker_ptr, void *arg1, void *arg2, void *
     {
         LOGF("PacketGenerator: worker %u packet line is not available", (unsigned int) worker->wid);
         abortProgramNow(1);
-    }
-
-    if (slot->packet_index_begin == slot->packet_index_end)
-    {
-        packetgeneratorMarkWorkerComplete(slot);
-        return;
     }
 
     slot->next_packet_index = slot->packet_index_begin;

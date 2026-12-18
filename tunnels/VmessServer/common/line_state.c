@@ -38,6 +38,13 @@ void vmessserverLinestateDestroy(vmessserver_lstate_t *ls)
         atomicSubU64(&ts->stats.applications, 1);
     assert(ls->tcp_service_line == NULL && ls->client_line == NULL && ! ls->client_line_ref_held);
     assert(ls->udp_destination_count == 0);
+    tunnelCancelFeedback(&ls->branch_feedback);
+    if (wloopDeferPending(&ls->input_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
+    if (wloopDeferPending(&ls->response_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->response_wake);
+    if (wloopDeferPending(&ls->permission_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->permission_wake);
     memoryFree(ls->udp_destinations);
     vmessserverAuthLineDetach(ls);
     vmessBodyDestroy(&ls->input_crypto);

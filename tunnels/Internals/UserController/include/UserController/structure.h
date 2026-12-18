@@ -12,6 +12,7 @@ typedef struct usercontroller_direction_s
     tunnel_t        *tunnel;
     line_t          *line;
     uint64_t         ticket;
+    user_delivery_grant_t grant; // Moved to the dispatcher by the following forward.
     bool             upstream;
     log_rate_limiter_t oversize_drops;
     size_t             last_oversize_bytes;
@@ -58,17 +59,15 @@ struct usercontroller_lstate_s
     enum
     {
         kUserControllerClosed,
-        kUserControllerOpen,
-        kUserControllerFlushingToPrev,
-        kUserControllerFlushingToNext
+        kUserControllerOpen
     } phase;
     user_handle_t handle;            // copy of the authenticated user handle (empty when anonymous)
     user_ip_key_t ip_key;            // connecting peer IP, used to release the IP slot on close
     bool          managed;           // true once we reserved a connection slot for this line
     bool          registered;        // true while the worker sweep registry holds a line reference
-    bool          started_from_next; // line was initiated from the next side (downstream Init); flips
-                                     // the upload/download mapping for traffic accounting
+    bool                          started_from_next; // Only the worker packet role accepts downstream Init.
     usercontroller_payload_mode_t payload_mode;
+    struct usercontroller_meter_s *meter;
     buffer_budget_t               budget;
     usercontroller_direction_t    directions[2]; // upstream, downstream; user direction is resolved separately
 };

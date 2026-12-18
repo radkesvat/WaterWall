@@ -30,8 +30,11 @@ typedef struct traffic_shaper_ops_s
 {
     /* Preview never consumes credit. queued distinguishes a retained FIFO head
      * from immediate input. A zero-length candidate is eligible when bytes==0
-     * and retry_ms==0. No hook may emit a neighbor callback except the final
-     * forward/pressure/close actions. */
+     * and retry_ms==0. Commit can reserve a reversible grant in context.
+     * Every forward decision transfers that grant to forward exactly once,
+     * without intervening fallible work or flow callbacks. A quota provider
+     * debits only at eligible receiver entry. Only the final forward, pressure
+     * and close hooks may emit a neighboring callback. */
     traffic_shaper_preview_t (*preview)(void *context, size_t requested, bool queued);
     traffic_shaper_commit_t (*commit)(void *context, size_t bytes, bool queued, bool remaining);
     void (*forward)(void *context, sbuf_t *buffer);
@@ -47,6 +50,7 @@ typedef struct traffic_shaper_ops_s
 } traffic_shaper_ops_t;
 
 typedef struct traffic_shaper_continuation_s traffic_shaper_continuation_t;
+typedef struct traffic_shaper_route_s        traffic_shaper_route_t;
 
 typedef struct traffic_shaper_refusal_sample_s
 {
@@ -66,6 +70,9 @@ typedef struct traffic_shaper_s
     sbuf_t                         *candidate;
     wtimer_t                       *timer;
     traffic_shaper_continuation_t  *continuation;
+    tunnel_t                       *owner;
+    traffic_shaper_route_t         *first_route;
+    traffic_shaper_route_t         *last_route;
     const traffic_shaper_ops_t     *ops;
     void                           *context;
     line_t                         *line;
@@ -86,14 +93,17 @@ typedef enum traffic_shaper_submit_e
     kTrafficShaperRefused   /* Caller still owns its unchanged input. */
 } traffic_shaper_submit_t;
 
-/* budget is stable and may be shared by both directions. Queues allocate lazily.
+/* owner is the actual participant in this line's dispatch. The stable budget
+ * may be shared by both directions. Queues allocate lazily. Packet and
+ * datagram costs include the route retained for each queued delivery.
  * yield_ms==0 uses one force-queued continuation per turn; a positive value
  * retains a consumer's historical timer cadence. allocation_charge chooses
  * resident allocation cost rather than splice logical queue geometry. Datagram
  * backlog never originates producer Pause/Resume; explicit consumer pressure
  * still gates output and is propagated to its producer. */
-void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, buffer_budget_t *budget, const traffic_shaper_ops_t *ops,
-                       void *context, traffic_shaper_mode_t mode, uint32_t yield_ms, bool allocation_charge);
+void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, buffer_budget_t *budget,
+                       const traffic_shaper_ops_t *ops, void *context, traffic_shaper_mode_t mode, uint32_t yield_ms,
+                       bool allocation_charge);
 traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *buffer);
 void                    trafficshaperDrain(traffic_shaper_t *shaper);
 void                    trafficshaperTimerCallback(wtimer_t *timer);

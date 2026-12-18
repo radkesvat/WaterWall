@@ -22,6 +22,16 @@ Pause and exact retention limits. Socket cases check later TCP splice traffic
 after the deliberately materialized first request, timer fallback and shutdown
 while waiting. The client/server source comments give the native selections.
 
+The native cases use pooled normal lines and keep observation references
+through retirement. `testUdpParserTurns` sends 4,096 datagrams to 64 new
+destinations while the client is paused. A later payload opens a 65th
+destination. The test checks body and endpoint order, pressure release,
+first Init behind 4,097 queued Resume notifications and Stop with a parser
+wakeup pending. The client `testUdpPause` also checks close on the first and
+65th deliveries.
+`caseSourceCloseDuringStartup` in the fallback lifetime fixture distinguishes
+a reply submitted during Init from the later delivery of that reply.
+
 ## Server operation counts
 
 One Linux GCC Debug run per implementation used the same no-splice fixture

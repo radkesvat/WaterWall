@@ -105,7 +105,7 @@ This keeps the close path aligned with Waterwall’s normal middle-tunnel direct
 ### Splice Support
 
 `KeepAliveServer` advertises `kNodeFlagSupportsSplice`. Its upstream decoder uses
-a five-byte `splice_stream_t` header cache; its downstream encoder prepends the
+a `splice_frame_reader_t` with a five-byte header cache. The encoder prepends the
 same five-byte header in real left padding. Framing continues for the whole
 connection, with payload bodies eligible for private-pipe forwarding. Payloads
 larger than 1 MiB are split with representation-aware range operations.
@@ -118,23 +118,20 @@ produce several Payload callbacks. If the connection ends midway through it,
 its already delivered prefix stays delivered. Control bodies are discarded as
 they arrive, but Ping/Pong actions occur only when the declared body ends.
 
-Nested encoder input stays behind the active payload under a shared 8 MiB
-logical-byte and 16 MiB retained-charge reentry bound, counting the active suffix. The decoder serializes nested input,
-limits nested retained bytes to 8 MiB, and limits retained allocation charge to
-16 MiB, attempting beneficial ordinary compaction before refusing excess charge.
-Available body bytes drain before the retained-charge check. Validated frame lengths
+The worker holds later deliveries in order until the current batch finishes.
+The decoder drains available body bytes, then checks the 16 MiB storage
+charge limit on incomplete input. It tries beneficial compaction before
+closing a line for excess charge. Validated frame lengths
 guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
 Pause is forwarded promptly and does not interrupt
 that synchronous batch. Pause and Resume relay transparently, including repeats;
-ready Pong output does not wait for Resume. The parser serializes nested Ping
-input behind the active reply under its existing storage limits, without a separate
-pending-Pong queue. Framing continues for the whole connection, so this node
+ready Pong output does not wait for Resume. The worker queues Pong replies
+in order. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
 remains active and cannot permanently bypass itself.
 
-Zero or oversized frame body lengths, admission failure and retained-storage overflow
-close the borrowed line through its owner. Finish releases incomplete frames,
-active encoder suffixes and queued reentrant input; this node never destroys
-`line_t` itself.
+Malformed frame lengths or a failure to retain incomplete input trigger
+managed close. The node clears its reader on the borrowed line. The
+worker releases buffers for canceled deliveries.
 
 ### Node Metadata
 

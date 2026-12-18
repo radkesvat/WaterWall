@@ -11,6 +11,7 @@
 #include "IpManipulator/structure.h"
 #include "devices/device_flow_affinity.h"
 #include "fixtures/failure/buffer_disposal_probe.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "test_assert.h"
 #include "tricks/portghost/trick.h"
@@ -201,24 +202,20 @@ static void fixtureSetupConfigured(wid_t workers, const char *settings)
         GSTATE.workers[wid].wios_pool   = fixture.wio_pools[wid];
     }
     testWorkerBindWID(0);
-    fixture.chain                       = tunnelchainCreate(workers);
-    fixture.chain->contains_packet_node = true;
-    tunnelchainFinalize(fixture.chain);
-    require(fixture.chain->finalized, "packet chain finalization failed");
     fixture.settings = cJSON_Parse(settings);
-    fixture.node     = (node_t) {.name = node_name, .node_settings_json = fixture.settings};
+    fixture.node =
+        (node_t) {.type = (char *) "IpManipulator", .name = node_name, .node_settings_json = fixture.settings};
     fixture.tunnel   = ipmanipulatorCreate(&fixture.node);
     require(fixture.tunnel != NULL, "IpManipulator creation failed");
     fixture.next = tunnelCreate(NULL, 0, 0);
     fixture.prev = tunnelCreate(NULL, 0, 0);
     require(fixture.next != NULL && fixture.prev != NULL, "neighbour creation failed");
-    fixture.next->chain      = fixture.chain;
     fixture.next->fnPayloadU = capturePacket;
-    fixture.prev->chain      = fixture.chain;
     fixture.prev->fnPayloadD = capturePacket;
-    fixture.tunnel->chain    = fixture.chain;
-    fixture.tunnel->next     = fixture.next;
-    fixture.tunnel->prev     = fixture.prev;
+    tunnelBind(fixture.prev, fixture.tunnel);
+    tunnelBind(fixture.tunnel, fixture.next);
+    tunnel_t *path[] = {fixture.prev, fixture.tunnel, fixture.next};
+    fixture.chain    = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, workers);
 }
 
 static void fixtureSetup(wid_t workers)
@@ -314,9 +311,9 @@ static void invokeSubmission(void *context)
 {
     submission_t *submission = context;
     if (submission->upstream)
-        ipmanipulatorUpStreamPayload(fixture.tunnel, packetLine(submission->source), submission->buf);
+        tunnelNextUpStreamPayload(fixture.prev, packetLine(submission->source), submission->buf);
     else
-        ipmanipulatorDownStreamPayload(fixture.tunnel, packetLine(submission->source), submission->buf);
+        tunnelPrevDownStreamPayload(fixture.next, packetLine(submission->source), submission->buf);
 }
 
 static void submit(sbuf_t *buf, wid_t source, bool upstream)
@@ -592,6 +589,47 @@ static void testPlainFragmentsStayLocal(void)
     fixtureTeardown();
 }
 
+static tunnel_t *finish_target;
+static unsigned  finishes;
+
+static void observeFinish(tunnel_t *target, line_t *packet)
+{
+    require(target == finish_target && lineIsOnCurrentWorker(packet), "Finish changed direction or worker");
+    require(lineIsAlive(packet) && ! lineCanStartWork(packet, fixture.tunnel),
+            "Finish left pending publication enabled or destroyed the packet line");
+    ++finishes;
+}
+
+static void testFinishDuringHandoff(void)
+{
+    for (unsigned upstream = 0; upstream < 2; ++upstream)
+    {
+        fixtureSetupConfigured(kWorkers, "{\"first-sni\":\"example.test\"}");
+        fixture.prev->fnFinD = fixture.next->fnFinU = observeFinish;
+        finish_target                               = upstream ? fixture.next : fixture.prev;
+        finishes                                    = 0;
+        sbuf_t     *buf                             = makePacket(IPPROTO_TCP, 12345, false);
+        const wid_t target                          = flowWorker(buf);
+        const wid_t source                          = (wid_t) ((target + 1U) % kWorkers);
+        atomic_uint disposals;
+        atomic_init(&disposals, 0);
+        watchBufferDisposal(buf, &disposals);
+        submit(buf, source, upstream != 0);
+        require(fixture.message_count == 1, "stateful packet did not queue at its target");
+        testWorkerBindWID(target);
+        if (upstream)
+            tunnelNextUpStreamFinish(fixture.prev, packetLine(target));
+        else
+            tunnelPrevDownStreamFinish(fixture.next, packetLine(target));
+        runMessages();
+        require(finishes == 1 && fixture.capture_count == 0 && atomicLoadRelaxed(&disposals) == 1,
+                "Finish duplicated or leaked a pending handoff");
+        testWorkerBindWID(source);
+        require(lineCanStartWork(packetLine(source), fixture.tunnel), "Finish retired another worker's relay");
+        fixtureTeardown();
+    }
+}
+
 static void testCancelledHandoff(void)
 {
     fixtureSetupConfigured(kWorkers, "{\"first-sni\":\"example.test\"}");
@@ -631,6 +669,7 @@ int main(void)
     testEncodingStaysLocal();
     testPlainFragmentsStayLocal();
     testCancelledHandoff();
+    testFinishDuringHandoff();
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

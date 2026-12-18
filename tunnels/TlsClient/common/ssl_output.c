@@ -51,7 +51,18 @@ bool tlsclientDrainBioToBuffer(buffer_pool_t *pool, BIO *bio, sbuf_t **out)
     return true;
 }
 
-bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
+bool tlsclientSendWire(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf, bool independent)
+{
+    /* During takeover, protocol output and owner controls must enter the
+     * same upstream FIFO. A queued owner write has not reached next yet. */
+    if (ls->takeover_phase == kTlsClientTakeoverDrain)
+        tunnelUpStreamPayload(t, l, buf);
+    else
+        tunnelNextUpStreamPayload(t, l, buf);
+    return ! independent || (lineCanStartWork(l, t) && ! ls->resources_released);
+}
+
+bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent)
 {
     assert(t != NULL && l != NULL && ls != NULL && ls->wbio != NULL);
     BIO *wbio = ls->wbio;
@@ -75,16 +86,8 @@ bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
             continue;
         }
 
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, ssl_buf))
-        {
+        if (! tlsclientSendWire(t, l, ls, ssl_buf, independent) || ls->wbio != wbio)
             return false;
-        }
-
-        ls = lineGetState(l, t);
-        if (ls->tunnel != t || ls->resources_released || ls->wbio != wbio)
-        {
-            return false;
-        }
     }
 
     if (! shape_output)
@@ -107,7 +110,7 @@ bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
     ls->shaping_state.maximum_queued_ciphertext_bytes =
         max(ls->shaping_state.maximum_queued_ciphertext_bytes, tlsrecordshapingOutputQueueBytes(&ls->shaping_output));
     /* Only a terminal handoff may bypass the ordinary release deadlines. */
-    if (! tlsclientDrainShapedOutput(t, l, ls, ls->upstream_finished))
+    if (! tlsclientDrainShapedOutput(t, l, ls, ls->upstream_finished, independent))
         return false;
-    return tlsclientScheduleShapedOutput(t, l, ls);
+    return tlsclientScheduleShapedOutput(t, l, ls, independent);
 }

@@ -97,6 +97,7 @@ typedef struct domainresolver_lstate_s
     const domainresolver_datagram_route_t *current_route;
     address_context_t                     *initial_datagram_destination;
     domainresolver_replay_t               *replay;
+    bool                                   capture_datagram_routes;
     bool                                   init_dispatching;
     bool                                   draining;
     bool                   drain_on_finish; // Framing on the application side, captured after destination preparation.
@@ -136,15 +137,19 @@ void  domainresolverLinestateDestroy(tunnel_t *t, line_t *l);
 void *domainresolverGetUserLineState(domainresolver_tstate_t *ts, domainresolver_lstate_t *ls);
 
 bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, bool *started_out);
+int  domainresolverResolveWithStrategy(tunnel_t *provider, line_t *line, const char *domain, const char *service,
+                                       int socktype, enum domain_strategy strategy, LineDnsResolveFn cb,
+                                       tunnel_t *callback_tunnel, void *userdata);
 void domainresolverDestroyPendingRoutes(domainresolver_lstate_t *ls);
-bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf);
+void domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf);
 void domainresolverCloseLine(tunnel_t *t, line_t *l);
 
-void domainresolverOpenPath(tunnel_t *t, line_t *l);
-/* False ends the caller's access to resolver protocol state on this line. */
-bool domainresolverDrainPending(tunnel_t *t, line_t *l);
+/* Both operations can close the line or make the resolver transparent.
+ * DNS completions and loop wakes run independently of a flow frame. */
+void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent);
+void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent);
 
-bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l);
+void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l);
 
 bool      domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
 tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head);

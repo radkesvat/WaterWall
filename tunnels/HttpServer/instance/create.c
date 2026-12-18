@@ -70,7 +70,6 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &httpserverTunnelUpStreamInit;
-    t->fnEstU     = &httpserverTunnelUpStreamEst;
     t->fnFinU     = &httpserverTunnelUpStreamFinish;
     t->fnPayloadU = &httpserverTunnelUpStreamPayload;
     t->fnPauseU   = &httpserverTunnelUpStreamPause;

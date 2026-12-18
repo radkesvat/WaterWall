@@ -1,30 +1,37 @@
 #include "internal.h"
 
-bool vmessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
-{
-    if (! lineIsAlive(next_line))
-        return false;
-    /* UDP teardown kills the owned carrier before the interrupted dispatch
-     * resumes. TCP teardown can clear the slot on the live borrowed line. */
-    return next_line != prev_line ||
-           ((vmessclient_lstate_t *) lineGetState(next_line, t))->phase != kVmessClientPhaseClosed;
-}
-
-void vmessclientSendDueRequest(tunnel_t *t, line_t *l)
+static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused))
+    if (ls->phase != kVmessClientPhaseClosed && ! ls->request_sent && firstPayloadWindowIsDue(&ls->first_payload) &&
+        ! ls->carrier_paused)
+        vmessclientTransmit(t, l, NULL);
+}
+
+static void sendIdleHeader(void *owner)
+{
+    vmessclient_lstate_t *ls   = owner;
+    line_t               *line = ls->line;
+    tunnel_t             *t    = ls->tunnel;
+    if (! lineCanStartWork(line, t) || ls->phase == kVmessClientPhaseClosed || ls->request_sent || ls->carrier_paused ||
+        (ls->kind == kVmessClientLineKindUdpCarrier && ! lineCanStartWork(ls->application_line, t)))
         return;
-    vmessclientTransmit(t, l);
+    /* A pending carrier Pause has priority over an idle timer. Quiescence
+     * cancels the wake, leaving cleanup to the application owner's drain. */
+    if (ls->kind == kVmessClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    {
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        return;
+    }
+    sendDueRequest(t, line);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vmessclient_lstate_t *ls = owner;
     if (event == kFirstPayloadWindowDue)
-        vmessclientSendDueRequest(ls->tunnel, ls->line);
-    else
+        sendIdleHeader(owner);
+    else if (lineCanStartWork(ls->line, ls->tunnel))
     {
         assert(event == kFirstPayloadWindowRearmFailed);
         vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
@@ -32,37 +39,29 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
     }
 }
 
-void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
+void vmessclientStartNext(tunnel_t *t, line_t *l)
 {
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
+    vmessclient_lstate_t *ls = lineGetState(l, t);
+    /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
+     * its Init until the application frame returns. In either case the
+     * first request cannot arrive before the deadline is armed. */
     tunnelNextUpStreamInit(t, l);
-    if (vmessclientAssociationAlive(t, l, application))
+    assert(! ls->request_sent);
+    vmessclient_tstate_t *ts   = tunnelGetState(t);
+    wloop_t              *loop = getWorkerLoop(lineGetWID(l));
+    firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
+    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
     {
-        vmessclient_lstate_t *ls   = lineGetState(l, t);
-        wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent)
-        {
-            vmessclient_tstate_t *ts = tunnelGetState(t);
-            firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-            switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
-            {
-            case kFirstPayloadWindowArmDue:
-                vmessclientSendDueRequest(t, l);
-                break;
-            case kFirstPayloadWindowArmFailed:
-                vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
-                vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-                break;
-            case kFirstPayloadWindowArmed:
-                break;
-            }
-        }
+    case kFirstPayloadWindowArmDue:
+        sendDueRequest(t, l);
+        break;
+    case kFirstPayloadWindowArmFailed:
+        vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
+        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+        break;
+    case kFirstPayloadWindowArmed:
+        break;
     }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
 }
 
 void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls)
@@ -98,39 +97,25 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         tunnelPrevDownStreamPause(t, application);
         return;
     }
-    lineRef(l);
-    lineRef(application);
     tunnelPrevDownStreamResume(t, application);
-    if (vmessclientAssociationAlive(t, l, application))
-        vmessclientSendDueRequest(t, l);
-    lineUnref(application);
-    lineUnref(l);
+    sendDueRequest(t, l);
 }
 
-/* Complete each accepted batch before later nested batches. Active input and its
- * reservation stay in line state so synchronous closure settles them exactly once. */
-void vmessclientTransmit(tunnel_t *t, line_t *l)
+/* Only application Payload supplies a body. A first-write deadline can
+ * send a header alone and immediately lose its slot. A UDP application
+ * owns a separate carrier, with exactly one body per handoff. */
+void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->transmitting)
+    vmessclient_tstate_t       *ts          = tunnelGetState(t);
+    const bool                  header_only = buf == NULL;
+    buffer_budget_reservation_t active      = {0};
+    if (! header_only && ! vmessclientAdmitInput(ls, &buf, &active))
         return;
-    line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
-    vmessclient_tstate_t *ts = tunnelGetState(t);
-    ls->transmitting = true;
-    while (vmessclientAssociationAlive(t, l, application))
+
+    do
     {
-        if (ls->transmit_head == NULL)
-            ls->transmit_head = bufferqueuePopFrontReserved(&ls->pending_up, &ls->transmit_reservation);
-        bool header_only = ls->transmit_head == NULL;
-        if (header_only && (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload)))
-        {
-            ls->transmitting = false;
-            break;
-        }
-        size_t available = header_only ? 0 : sbufGetLength(ls->transmit_head);
+        size_t available = header_only ? 0 : sbufGetLength(buf);
         size_t take =
             ls->kind == kVmessClientLineKindUdpCarrier ? available : min(available, (size_t) VMESS_TCP_RECORD_SIZE);
         size_t capacity = ls->request_sent ? 0 : VMESS_REQUEST_WIRE_MAX;
@@ -143,14 +128,13 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
         {
             lineReuseBuffer(l, frame);
             vmessclientSetReason(ls, kVmessClientReasonProviderFailure);
-            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-            break;
+            goto failed;
         }
         if (! header_only)
         {
             const uint32_t   ordinal = ls->output_crypto.counter;
             wcrypto_status_t status  = vmessBodySeal(&ls->output_crypto,
-                                                    sbufGetRawPtr(ls->transmit_head),
+                                                    sbufGetRawPtr(buf),
                                                     take,
                                                     false,
                                                     sbufGetMutablePtr(frame) + prefix,
@@ -162,8 +146,7 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
                 vmessclientSetReason(ls,
                                      status == kVmessCounterExhausted ? kVmessClientReasonStrictExhaustion
                                                                       : kVmessClientReasonProviderFailure);
-                vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-                break;
+                goto failed;
             }
             size_t envelope = ts->packetaddr && ls->kind == kVmessClientLineKindUdpCarrier
                                   ? vmessPacketAddrHeaderSize(&ls->packet_target)
@@ -175,21 +158,25 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
                 ts->counter_policy == kVmessCounterWrap)
                 atomicIncU64Relaxed(&ts->stats.tx_wraps);
 
-            sbufShiftRight(ls->transmit_head, take);
-            bufferbudgetReservationSetBytes(&ls->transmit_reservation, sbufGetLength(ls->transmit_head));
-            if (sbufGetLength(ls->transmit_head) == 0)
+            sbufShiftRight(buf, take);
+            bufferbudgetReservationSetBytes(&active, sbufGetLength(buf));
+            if (sbufGetLength(buf) == 0)
             {
-                lineReuseBuffer(l, ls->transmit_head);
-                ls->transmit_head = NULL;
-                bufferbudgetReservationRelease(&ls->transmit_reservation);
+                lineReuseBuffer(l, buf);
+                buf = NULL;
+                bufferbudgetReservationRelease(&active);
             }
         }
         sbufSetLength(frame, prefix + written);
         atomicAddU64Explicit(&ts->stats.tx_wire_bytes, prefix + written, memory_order_relaxed);
-        /* Request marker and both cipher contexts are published before this callback. */
+        assert(buf == NULL || (! header_only && ls->kind == kVmessClientLineKindDirect));
         tunnelNextUpStreamPayload(t, l, frame);
-    }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
+    } while (buf != NULL);
+    return;
+
+failed:
+    if (buf != NULL)
+        lineReuseBuffer(l, buf);
+    bufferbudgetReservationRelease(&active);
+    vmessclientCloseLine(t, l, kVmessClientCloseInternal);
 }

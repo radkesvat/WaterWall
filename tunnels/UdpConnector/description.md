@@ -347,22 +347,18 @@ In `"packet"` balance mode, the weighted choice happens for every upstream paylo
 
 #### Domain resolution
 
-If local resolution is enabled and the selected address is an unresolved hostname, the internal `DomainResolver` submits asynchronous DNS on the line's worker during upstream `init`. Payloads that arrive before resolution completes are kept in the resolver's bounded pending queue. If resolution fails, the line is finished immediately.
+The initial destination and lookup strategy survive routing changes until
+the connector establishes its binding or the line closes. A fixed peer
+needs only this initial selection.
+
+If local resolution is enabled and the selected address is an unresolved hostname, the internal `DomainResolver` submits asynchronous DNS on the line's worker during upstream `init`. Payloads that arrive before resolution completes are kept in the resolver's bounded pending queue. If the initial lookup fails, the resolver initiates close.
 
 With local resolution enabled, `"packet"` balance mode resolves additional hostnames lazily per destination object on each WaterWall line. The first packet that selects an unresolved domain starts one async DNS request for that destination and packets for that destination wait in a bounded queue. Destination resources are prepared before that queue is flushed; failure drops only the affected destination queue. Static destination contexts are cached, while destinations sourced from mutable line context are rebuilt before use. If mutable context changes while an earlier DNS request for the same destination slot is still pending, the new packet is dropped instead of being queued for the obsolete request. There is no time-based DNS cache and no per-packet DNS request.
 
 #### Establishment semantics
 
-There is no true UDP connect handshake here.
-
-Establishment works as follows:
-
-- upstream `init` prepares the local UDP resources
-- downstream `est` is emitted after those resources are ready to send
-- upstream payload can be sent immediately after that
-
-So from the previous node's point of view, this tunnel becomes established when
-the local UDP path is ready, not after a remote reply.
+UDP Est reports a ready local binding. A producer can send after Init
+as flow control permits, before Est or any remote reply.
 
 #### Worker-local socket management
 
@@ -377,7 +373,9 @@ Pause and idle state remain per line.
 - Remote peer to previous node: UDP receive -> downstream payload
 
 In both balance modes, received datagrams are accepted only from registered
-peers and routed to the originating line.
+peers and routed to the originating line. If the owner requests the sender,
+each reply carries the IP address and port of the responding peer, including
+on fixed and pinned lines.
 
 #### Pause behavior
 
@@ -390,12 +388,10 @@ If a datagram arrives while reads are paused:
 
 #### Idle timeout behavior
 
-Idle UDP lines expire automatically, and continuing traffic extends the idle
-deadline. On expiry, connector state is released and downstream `finish` is sent
-to the previous node.
-
-If shutdown refuses the first idle timer on the owner worker, Init finishes the
-borrowed line before it acquires a socket binding.
+Continuing traffic extends the idle deadline. On expiry the connector
+initiates close on its own slot. The previous node receives Finish.
+If worker shutdown prevents registration of the first idle entry, the
+line closes before acquiring a socket binding.
 
 #### Random destination port selection
 
@@ -424,4 +420,7 @@ Pressure before assembly retains the existing drop policy, without a UDP retry q
 
 The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the final expanded/merged chain. No end-to-end zero-copy or measured performance gain is promised.
 
-Socket retirement removes all affected peer bindings and pending DNS sends before notifying the first owner. If another owner finishes its line during those notifications, the connector skips its pending Finish.
+Socket retirement detaches all affected bindings and discards their
+pending datagrams before notifying any owner. A late DNS answer cannot
+send them through a replacement socket. If a source finishes its own
+line first, it receives no Finish in reply.

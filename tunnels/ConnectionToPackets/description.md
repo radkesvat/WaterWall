@@ -448,9 +448,9 @@ would need a separate metadata protocol and is not part of this node.
 TCP applies real backpressure in both directions:
 
 - application data that lwIP cannot accept yet is queued, bounded by `max-pending-bytes` plus delivery headroom, and a `Pause` is sent toward
-  the previous node until the send window drains
-- received data is delivered downstream first; if the previous node pauses re-entrantly, the receive credit is withheld
-  instead of being returned to lwIP, which closes the TCP window until it resumes
+  the previous node until the send window has room after queued replies
+- received data goes downstream first. The bridge waits for queued feedback before
+  returning receive credit. A Pause withholds that credit until Resume settles
 
 The total pending-byte bound is `P + L`, where `P = max-pending-bytes` and `L`
 is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
@@ -461,16 +461,17 @@ that flow without a graceful drain.
 
 In addition to the byte limit, one TCP flow may retain at most 1,024 queued payload entries. This internal
 allocation-safety limit is not JSON-configurable: it bounds per-buffer/deque overhead even when callbacks contain only
-one byte. Crossing it resets and closes only the offending TCP flow. UDP has no stream pending queue and is unaffected
-by either retained-entry accounting or queue allocation pressure.
+one byte. Crossing it resets and closes only the offending TCP flow.
 
-UDP backpressure is intentionally lossy: while the previous node is paused, received datagrams are dropped rather than
-queued without bound.
+UDP uses a separate per-line queue for datagrams waiting for Init, Est or
+delivery feedback. A Pause discards held and incoming datagrams. Resume
+only admits fresh input.
 
 ### Lifecycle Notes
 
-- The connection line is **borrowed**. This node initializes and destroys only its own line state and never calls
-  `lineDestroy()`; the listener or adapter that created the line destroys it.
+- The connection line is **borrowed**. Local failure initiates managed close from
+  this tunnel. On received `Finish` it detaches the flow and clears only its own slot.
+  The dispatcher releases the creator reference after the final participant leaves.
 - The per-worker packet lines belong to the chain. They are never initialized as flows and never destroyed at runtime.
   A `Finish` on a packet line is a contract violation and aborts the process.
 - Construction is staged: the netif pointer array and the flow registry are each committed before
@@ -544,7 +545,6 @@ queued without bound.
   the exact PCB callbacks and route inside the owner engine and publishes the borrowed line in the preallocated
   owner-worker terminal registry. Orderly process shutdown is escalation after that terminal handoff; cleanup does not
   depend on the refused queue or on Stop rediscovering the flow.
-- Borrowed lines are finished and destroyed later by their real owners.
 
 ### Node Metadata
 
@@ -578,6 +578,6 @@ Worker-local detached drain lists retain each node's aggregate 4,096-object and
 16 MiB allowance. Pool/quota locks never cover stack traversal or output.
 
 Worker quiescence detaches engine timers before normal-loop admission closes. Nodes
-remove their local stack roots during owner drain; runtime teardown then releases
+remove their local stack roots during owner drain. Runtime teardown then releases
 engines after detached messages settle and before loops and pools disappear. Shared
 pools, occupancy accounts and the process ISN secret finalize after all workers exit.

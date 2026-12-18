@@ -1,0 +1,6 @@
+received-total-packets: 6
+lost-total-packets: 0
+198.51.100.0 | total | 3 | 3 | 0
+198.51.100.1 | total | 3 | 3 | 0
+198.51.100.0 | 17 | 3 | 3 | 0
+198.51.100.1 | 17 | 3 | 3 | 0

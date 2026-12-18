@@ -1,14 +1,25 @@
 /*
  * Covers: obfuscator large stream.
- * Cases: runCase, testFixedRetention, testRetainedSuffix
+ * Cases: runCase, testFixedRetention, testRetainedSuffix, testDatagrams, testPacketClonePadding
  * CTest: waterwall.obfuscator_large_stream_unit
  */
 #include "ObfuscatorCommon/codec.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
-extern tunnel_t *obfuscatorclientTunnelCreate(node_t *node);
-extern tunnel_t *obfuscatorserverTunnelCreate(node_t *node);
+#include "ObfuscatorClient/interface.h"
+#include "ObfuscatorServer/interface.h"
+#include "fixtures/managed_lines.h"
+
+static node_t makeNode(bool server, cJSON *settings)
+{
+    node_t node = server ? nodeObfuscatorServerGet() : nodeObfuscatorClientGet();
+    twfRequire((node.flags & kNodeFlagBlocksSplice) != 0 &&
+                   node.required_padding_left == kObfuscatorTlsRecordHeaderSize,
+               "incorrect Obfuscator framing metadata");
+    node.node_settings_json = settings;
+    return node;
+}
 
 static unsigned  interruption;
 static uint32_t  pool_size = SPLICE_PAYLOAD_LIMIT;
@@ -22,11 +33,6 @@ static void      recordFinish(tunnel_t *t, line_t *l)
         twfPrevFinish(t, l);
     else
         twfNextFinish(t, l);
-}
-static void ownerFinish(tunnel_t *t, line_t *l)
-{
-    recordFinish(t, l);
-    lineDestroy(l);
 }
 static sbuf_t  *wire;
 static uint32_t received;
@@ -69,18 +75,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetLength(nested, sizeof(nested_record));
         sbufWrite(nested, nested_record, sizeof(nested_record));
         if (decoder_receives_upstream)
-            decoder->fnPayloadU(decoder, l, nested);
+            tunnelUpStreamPayload(decoder, l, nested);
         else
-            decoder->fnPayloadD(decoder, l, nested);
+            tunnelDownStreamPayload(decoder, l, nested);
     }
     if (interruption == 1)
     {
-        if (decoder_receives_upstream)
-            decoder->fnFinD(decoder, l);
-        else
-            decoder->fnFinU(decoder, l);
-        if (lineIsAlive(l))
-            lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     if (pause_on_delivery)
@@ -99,9 +100,10 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
         &env, min(pool_size, (uint32_t) LARGE_BUFFER_SIZE_RAM_HIGH), 4096, 128, pool_size, pool_size);
     cJSON *settings =
         cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90,\"skip\":\"transport\",\"tls_record_header\":true}");
-    node_t      node   = {.node_settings_json = settings};
-    tunnel_t   *client = obfuscatorclientTunnelCreate(&node);
-    tunnel_t   *server = obfuscatorserverTunnelCreate(&node);
+    node_t    client_node = makeNode(false, settings), server_node = makeNode(true, settings);
+    tunnel_t *client = client_node.createHandle(&client_node);
+    tunnel_t *server = server_node.createHandle(&server_node);
+    twfRequire(client != NULL && server != NULL, "Obfuscator construction");
     twf_trace_t trace  = {0};
     tunnel_t   *cp = twfCreatePrevTunnel(&trace), *cn = twfCreateNextTunnel(&trace);
     tunnel_t   *sp = twfCreatePrevTunnel(&trace), *sn = twfCreateNextTunnel(&trace);
@@ -109,20 +111,17 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
     tunnelBind(client, cn);
     tunnelBind(sp, server);
     tunnelBind(server, sn);
-    twf_line_pool_t lines;
-    twfLinePoolSetup(&lines, max(client->lstate_size, server->lstate_size), 8);
-    line_t *cl = twfLinePoolCreateLine(&lines), *sl = twfLinePoolCreateLine(&lines);
+    tunnel_t       *client_path[] = {cp, client, cn}, *server_path[] = {sp, server, sn};
+    tunnel_chain_t *cc = twfChainCreate(client_path, ARRAY_SIZE(client_path), false);
+    tunnel_chain_t *sc = twfChainCreate(server_path, ARRAY_SIZE(server_path), false);
+    line_t         *cl = twfObservedLine(cp), *sl = twfObservedLine(sp);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(cl), kAddressContextTransportBoth);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(sl), kAddressContextTransportBoth);
-    lineRef(cl);
-    lineRef(sl);
-    cp->fnFinD                = ownerFinish;
-    sp->fnFinD                = ownerFinish;
     decoder                   = reverse ? client : server;
     decoder_receives_upstream = ! reverse;
     encoder                   = reverse ? server : client;
-    client->fnInitU(client, cl);
-    server->fnInitU(server, sl);
+    tunnelNextUpStreamInit(cp, cl);
+    tunnelNextUpStreamInit(sp, sl);
     cn->fnPayloadU = captureWire;
     sp->fnPayloadD = captureWire;
     cp->fnPayloadD = receive;
@@ -138,9 +137,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             sbufGetMutablePtr(input)[i] = pattern(i);
         const uintptr_t input_identity = (uintptr_t) input;
         if (reverse)
-            server->fnPayloadD(server, sl, input);
+            tunnelDownStreamPayload(server, sl, input);
         else
-            client->fnPayloadU(client, cl, input);
+            tunnelUpStreamPayload(client, cl, input);
         twfRequire(wire != NULL, "encoder dropped input");
         if (length <= UINT16_MAX && headroom >= 5)
             twfRequire((uintptr_t) wire == input_identity, "single record copied despite sufficient headroom");
@@ -207,9 +206,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
                 tunnelDownStreamPause(decoder, line);
             }
             if (reverse)
-                client->fnPayloadD(client, cl, encoded);
+                tunnelDownStreamPayload(client, cl, encoded);
             else
-                server->fnPayloadU(server, sl, encoded);
+                tunnelUpStreamPayload(server, sl, encoded);
             if (interruption == 1 || interruption == 2)
             {
                 twfRequire(! lineIsAlive(reverse ? cl : sl), "decoder interruption did not close through owner");
@@ -243,9 +242,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
                 sbuf_t  *part = sbufCreateWithPadding(n, 128);
                 sbufMoveTo(part, encoded, n);
                 if (reverse)
-                    client->fnPayloadD(client, cl, part);
+                    tunnelDownStreamPayload(client, cl, part);
                 else
-                    server->fnPayloadU(server, sl, part);
+                    tunnelUpStreamPayload(server, sl, part);
             }
             lineReuseBuffer(cl, encoded);
         }
@@ -257,24 +256,21 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
         twfRequire(received == length, "decoder lost stream bytes");
     }
     if (lineIsAlive(cl))
-        client->fnFinU(client, cl);
+        tunnelCloseFrom(cp, cl, NULL);
     if (lineIsAlive(sl))
-        server->fnFinU(server, sl);
-    twfRequireLineStateZeroed(cl, client, "client retained state after Finish");
-    twfRequireLineStateZeroed(sl, server, "server retained state after Finish");
-    if (lineIsAlive(cl))
-        lineDestroy(cl);
-    if (lineIsAlive(sl))
-        lineDestroy(sl);
-    lineUnref(cl);
-    lineUnref(sl);
-    twfLinePoolTeardown(&lines);
+        tunnelCloseFrom(sp, sl, NULL);
+    twfReleaseObservedLine(cl);
+    twfReleaseObservedLine(sl);
+    twfChainDestroy(cc);
+    twfChainDestroy(sc);
     tunnelDestroy(cp);
     tunnelDestroy(cn);
     tunnelDestroy(sp);
     tunnelDestroy(sn);
     tunnelDestroy(client);
     tunnelDestroy(server);
+    memoryFree(client_node.type);
+    memoryFree(server_node.type);
     cJSON_Delete(settings);
     twfRequireNoLeakedBuffers();
     twfWorkerEnvTeardown(&env);
@@ -315,18 +311,18 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
     twf_worker_env_t env;
     twfWorkerEnvSetupWithSmallBuffers(&env, 128 * 1024, 4096, 128);
     cJSON    *settings = cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90,\"tls_record_header\":true}");
-    node_t    node     = {.node_settings_json = settings};
-    tunnel_t *t        = server ? obfuscatorserverTunnelCreate(&node) : obfuscatorclientTunnelCreate(&node);
-    twfRequire(t != NULL, "Obfuscator construction failed");
+    node_t    node     = makeNode(server, settings);
+    tunnel_t *t        = node.createHandle(&node);
+    twfRequire(t != NULL, "Obfuscator construction");
     twf_trace_t trace = {0};
     tunnel_t   *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
     tunnelBind(prev, t);
     tunnelBind(t, next);
-    twf_line_pool_t lines;
-    twfLinePoolSetup(&lines, t->lstate_size, 8);
-    line_t *line = twfLinePoolCreateLine(&lines);
+    tunnel_t       *path[] = {prev, t, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line   = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelUpStreamInit(t, line);
+    tunnelNextUpStreamInit(prev, line);
 
     /* A complete one-byte record followed by all but five bytes of the next record. */
     const obfuscator_stream_t *state    = lineGetState(line, t);
@@ -378,40 +374,37 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
                        charge == fit.allocation_charge,
                    "normal input was unnecessarily compacted");
     }
-    tunnelUpStreamFin(t, line);
+    tunnelCloseFrom(server ? prev : next, line, NULL);
     twfRequireLineStateZeroed(line, t, "Finish kept an incomplete record");
-    lineDestroy(line);
-    twfLinePoolTeardown(&lines);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     tunnelDestroy(t);
+    memoryFree(node.type);
     cJSON_Delete(settings);
     twfWorkerEnvTeardown(&env);
 }
 
-static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t splice_limit, bool owner_at_next)
+static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t splice_limit, bool repeat_est)
 {
     twf_worker_env_t env;
     twfWorkerEnvSetupWithBufferSizes(&env, ordinary_size, 4096, 128, splice_limit, ordinary_size);
     cJSON *settings =
         cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90,\"skip\":\"transport\",\"tls_record_header\":true}");
-    node_t      node  = {.node_settings_json = settings};
-    tunnel_t   *t     = server ? obfuscatorserverTunnelCreate(&node) : obfuscatorclientTunnelCreate(&node);
+    node_t    node = makeNode(server, settings);
+    tunnel_t *t    = node.createHandle(&node);
+    twfRequire(t != NULL, "Obfuscator construction");
     twf_trace_t trace = {0};
     tunnel_t   *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
     tunnelBind(prev, t);
     tunnelBind(t, next);
-    prev->fnFinD = owner_at_next ? recordFinish : ownerFinish;
-    next->fnFinU = owner_at_next ? ownerFinish : recordFinish;
-    twf_line_pool_t lines;
-    twfLinePoolSetup(&lines, t->lstate_size, 8);
-    line_t *line = twfLinePoolCreateLine(&lines);
+    prev->fnFinD = next->fnFinU = recordFinish;
+    tunnel_t       *path[]      = {prev, t, next};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line        = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    lineRef(line);
-    if (owner_at_next)
-        tunnelDownStreamInit(t, line);
-    else
-        tunnelUpStreamInit(t, line);
+    tunnelNextUpStreamInit(prev, line);
     tunnelUpStreamPause(t, line);
 
     // The fixed decoder bound is 2 MiB plus one maximum five-byte-header record.
@@ -420,9 +413,9 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     sbufSetLength(input, limit);
     const uint32_t records = fillRecords(input, 0);
     if (server)
-        t->fnPayloadU(t, line, input);
+        tunnelUpStreamPayload(t, line, input);
     else
-        t->fnPayloadD(t, line, input);
+        tunnelDownStreamPayload(t, line, input);
     twfRequire(lineIsAlive(line) && (server ? trace.next_payload : trace.prev_payload) == 1 &&
                    (server ? trace.next_payload_bytes : trace.prev_payload_bytes) == limit - 5U * records,
                "Obfuscator refused its exact fixed retention boundary or waited for Resume");
@@ -432,31 +425,37 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     sbufSetLength(input, sizeof(partial_header));
     sbufWrite(input, partial_header, sizeof(partial_header));
     if (server)
-        t->fnPayloadU(t, line, input);
+        tunnelUpStreamPayload(t, line, input);
     else
-        t->fnPayloadD(t, line, input);
+        tunnelDownStreamPayload(t, line, input);
     twfRequire(lineIsAlive(line) && (server ? trace.next_payload : trace.prev_payload) == 1,
                "incomplete record was not retained");
+    if (repeat_est)
+    {
+        tunnelPrevDownStreamEst(next, line);
+        tunnelPrevDownStreamEst(next, line);
+    }
     input = bufferpoolGetBestFit(env.pool, limit - sizeof(partial_header) + 1U, 128);
     sbufSetLength(input, limit - sizeof(partial_header) + 1U);
     // Complete that empty record and fill the rest with valid frames: only the admission limit should refuse it.
     fillRecords(input, 1);
     if (server)
-        t->fnPayloadU(t, line, input);
+        tunnelUpStreamPayload(t, line, input);
     else
-        t->fnPayloadD(t, line, input);
+        tunnelDownStreamPayload(t, line, input);
     twfRequire(! lineIsAlive(line), "Obfuscator retention limit grew with pool geometry");
     twfRequire(
         trace.prev_finish == 1 && trace.next_finish == 1 &&
-            strcmp(trace.seq, server ? (owner_at_next ? "iUPfF" : "IUPFf") : (owner_at_next ? "iUpfF" : "IUpFf")) == 0,
-        "Obfuscator did not finish the borrower before the owner exactly once");
+            strcmp(trace.seq, server ? (repeat_est ? "IUPeeFf" : "IUPFf") : (repeat_est ? "IUpeefF" : "IUpfF")) == 0,
+        "Obfuscator lost Est or failed to finish each side once in dispatch order");
     twfRequireLineStateZeroed(line, t, "Obfuscator overflow retained stream state");
     twfRequire(twfLineRefCount(line) == 1, "Obfuscator overflow did not settle its line references");
-    lineUnref(line);
-    twfLinePoolTeardown(&lines);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     tunnelDestroy(t);
+    memoryFree(node.type);
     cJSON_Delete(settings);
     twfRequireNoLeakedBuffers();
     twfWorkerEnvTeardown(&env);
@@ -469,26 +468,25 @@ static void testPacketClonePadding(bool server)
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 128);
     cJSON *settings = cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90,\"skip\":\"none\",\"tls_record_header\":true}");
-    node_t node     = {.node_settings_json = settings};
-    tunnel_t *t     = server ? obfuscatorserverTunnelCreate(&node) : obfuscatorclientTunnelCreate(&node);
-    twfRequire(t != NULL, "packet Obfuscator construction failed");
+    node_t    node     = makeNode(server, settings);
+    tunnel_t *t        = node.createHandle(&node);
+    twfRequire(t != NULL, "Obfuscator construction");
     twf_trace_t trace = {0};
     tunnel_t   *next  = twfCreateNextTunnel(&trace);
     tunnel_t   *prev  = twfCreatePrevTunnel(&trace);
     tunnelBind(prev, t);
     tunnelBind(t, next);
-    next->fnPayloadU            = captureWire;
-    prev->fnPayloadD            = captureWire;
-    encoder                     = t;
-    tunnel_chain_t *chain       = tunnelchainCreate(1);
-    chain->sum_line_state_size  = t->lstate_size;
-    chain->sum_padding_left     = 128;
-    chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
-    t->chain     = chain;
-    line_t *line = tunnelchainGetWorkerPacketLine(chain, 0);
+    next->fnPayloadU       = captureWire;
+    prev->fnPayloadD       = captureWire;
+    encoder                = t;
+    tunnel_t       *path[] = {prev, t, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *line   = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequire(tunnelchainIsWorkerPacketLine(chain, line), "fixture did not create the exact worker packet line");
-    tunnelUpStreamInit(t, line);
+    tunnelNextUpStreamInit(prev, line);
+    tunnelPrevDownStreamInit(next, line);
+    tunnelNextUpStreamEst(prev, line);
+    tunnelPrevDownStreamEst(next, line);
 
     const uint32_t length = bufferpoolGetLargeBufferSize(env.pool) + 1;
     sbuf_t        *input  = twfTrackAcquired(sbufCreateWithPadding(length, 0));
@@ -546,13 +544,83 @@ static void testPacketClonePadding(bool server)
         tunnelUpStreamPayload(t, line, oversized);
     twfRequire(wire == NULL && lineIsAlive(line), "oversized packet escaped or destroyed its packet line");
     tunnelUpStreamFin(t, line);
-    twfRequire(lineIsAlive(line) && trace.next_init == 1 && trace.next_finish == 1,
+    tunnelDownStreamFin(t, line);
+    twfRequire(lineIsAlive(line) && strcmp(trace.seq, "IiEeFf") == 0 && twfLineRefCount(line) == 1,
                "packet lifecycle was not forwarded without destroying its line");
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(next);
     tunnelDestroy(prev);
     tunnelDestroy(t);
+    memoryFree(node.type);
     cJSON_Delete(settings);
+    twfWorkerEnvTeardown(&env);
+}
+
+static void testDatagrams(bool server, bool framed)
+{
+    twfSetCase(framed ? "framed Obfuscator refuses UDP before opening" : "raw Obfuscator borrowed datagrams");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 8192, 128);
+    cJSON *settings = cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90}");
+    cJSON_AddBoolToObject(settings, "tls_record_header", framed);
+    node_t    node = makeNode(server, settings);
+    tunnel_t *t    = node.createHandle(&node);
+    twfRequire(t != NULL && (t->lstate_size != 0) == framed, "wrong datagram state reservation");
+    twf_trace_t trace = {0};
+    tunnel_t   *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
+    tunnelBind(prev, t);
+    tunnelBind(t, next);
+    tunnel_t       *path[] = {prev, t, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *packet = tunnelchainGetWorkerPacketLine(chain, 0);
+    line_t         *line   = twfObservedLine(prev);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
+    tunnelNextUpStreamInit(prev, line);
+    if (framed)
+    {
+        twfRequire(strcmp(trace.seq, "f") == 0, "UDP refusal initialized an unvisited receiver");
+    }
+    else
+    {
+        encoder          = t;
+        next->fnPayloadU = prev->fnPayloadD = captureWire;
+        wire                                = NULL;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            line_t *active = i == 0 ? line : packet;
+            if (i != 0)
+                tunnelPrevDownStreamInit(next, active);
+            for (unsigned size = 0; size <= 1; ++size)
+            {
+                const uint8_t value = 37;
+                sbuf_t       *buf   = bufferpoolGetSmallBuffer(env.pool);
+                sbufAppendBytesInPlace(buf, &value, size);
+                tunnelNextUpStreamPayload(prev, active, buf);
+                twfRequire(wire == buf && sbufGetLength(wire) == size &&
+                               (size == 0 || sbufGetRawPtr(wire)[0] == (value ^ 90)) &&
+                               sbufGetRecalculateChecksum(wire) == (active == packet),
+                           "raw XOR length, bytes or checksum");
+                wire = NULL;
+                tunnelPrevDownStreamPayload(next, active, buf);
+                twfRequire(wire == buf && sbufGetLength(wire) == size && (size == 0 || sbufGetRawPtr(wire)[0] == value),
+                           "raw datagram failed round trip");
+                lineReuseBuffer(active, wire);
+                wire = NULL;
+            }
+        }
+        tunnelCloseFrom(prev, line, NULL);
+        tunnelPrevDownStreamFinish(next, packet);
+        twfRequire(strcmp(trace.seq, "IiFf") == 0, "wrong raw lifecycle or packet identity");
+    }
+    twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "datagram teardown retired a worker packet line");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    tunnelDestroy(prev);
+    tunnelDestroy(next);
+    tunnelDestroy(t);
+    memoryFree(node.type);
+    cJSON_Delete(settings);
+    twfRequireNoLeakedBuffers();
     twfWorkerEnvTeardown(&env);
 }
 
@@ -587,6 +655,8 @@ int main(void)
     runCase(true, SPLICE_PAYLOAD_LIMIT, 65521, 128);
     for (unsigned server = 0; server < 2; ++server)
     {
+        testDatagrams(server != 0, false);
+        testDatagrams(server != 0, true);
         testRetainedSuffix(server != 0, 65536, 128 * 1024);
         testRetainedSuffix(server != 0, 8192, 128 * 1024);
         testRetainedSuffix(server != 0, 65536, 1024 * 1024);

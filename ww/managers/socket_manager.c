@@ -131,7 +131,7 @@ local_idle_table_t *udpsockGetWorkerIdleTable(udpsock_t *socket)
     local_idle_table_t *table = socket->idle_tables[wid];
     if (table == NULL)
     {
-        table                    = localIdleTableCreate(getWorkerLoop(wid));
+        table                    = localIdleTableTryCreate(getWorkerLoop(wid));
         socket->idle_tables[wid] = table;
     }
 
@@ -171,10 +171,20 @@ static void drainRetiredUdpSocket(void *worker_ptr, void *arg1, void *arg2, void
     socketmanagerDrainUdpSocketForWorker(arg1, worker->wid);
 }
 
+static void detachListener(wio_t *io)
+{
+    wioSetCallBackAccept(io, NULL);
+    wioSetCallBackRead(io, NULL);
+    wioSetCallBackClose(io, NULL);
+    weventSetUserData(io, NULL);
+}
+
 void udpsockRetire(udpsock_t *socket)
 {
     if (atomicExchangeExplicit(&socket->retired, true, memory_order_acq_rel))
         return;
+    if (socket->io != NULL)
+        detachListener(socket->io);
     socket->io = NULL;
     if (socket->owner_slot != NULL)
         *socket->owner_slot = NULL;
@@ -190,15 +200,33 @@ void udpsockRetire(udpsock_t *socket)
     }
 }
 
+static void retireListener(listener_endpoint_t *endpoint)
+{
+    if (endpoint->udp_socket != NULL)
+        udpsockRetire(endpoint->udp_socket);
+    else
+    {
+        detachListener(endpoint->listen_io);
+        endpoint->listen_io = NULL;
+    }
+}
+
 static void onListenerSocketClose(wio_t *io)
 {
     listener_endpoint_t *endpoint = weventGetUserdata(io);
-    endpoint->listen_io           = NULL;
-    weventSetUserData(io, NULL);
-    wioSetCallBackRead(io, NULL);
-    wioSetCallBackClose(io, NULL);
-    if (endpoint->udp_socket != NULL)
-        udpsockRetire(endpoint->udp_socket);
+    assert(endpoint->listen_io == io);
+    retireListener(endpoint);
+}
+
+/* Setup failure can close the socket before returning, or leave its
+ * notification pending. Rollback must own retirement in either case. */
+static void closeListener(listener_endpoint_t *endpoint)
+{
+    wio_t *io = endpoint->listen_io;
+    if (io == NULL)
+        return;
+    retireListener(endpoint);
+    wioClose(io);
 }
 
 static bool startUdpListener(wio_t *io, wread_cb read_cb)
@@ -1260,8 +1288,12 @@ void socketacceptorUpdateBufferOptions(tunnel_t *tunnel, int send_buffer_size, i
 /**
  * @brief Forward an accepted TCP socket to the selected worker.
  */
-static void distributeSocket(void *io, socket_filter_t *filter, uint16_t local_port)
+static void distributeSocket(wio_t *io, socket_filter_t *filter, uint16_t local_port)
 {
+    /* A canceled handoff may free this socket without a worker loop. */
+    assert(wioGetCallBackClose(io) == NULL);
+    wioSetCallBackAccept(io, NULL);
+    weventSetUserData(io, NULL);
     wioDetach(io);
 
     wid_t wid = getNextDistributionWID();
@@ -1602,7 +1634,7 @@ static listener_endpoint_t *endpointRegistryFind(endpoint_registry_t *reg, uint8
     c_foreach(it, endpoint_registry_t, *reg)
     {
         listener_endpoint_t *ep = *it.ref;
-        if (ep->listen_io == NULL || ep->protocol != protocol || ep->port != port)
+        if (! wioIsOpened(ep->listen_io) || ep->protocol != protocol || ep->port != port)
         {
             continue;
         }
@@ -1779,7 +1811,7 @@ static bool registryHasBoundTcpWildcard(const endpoint_registry_t *reg, uint16_t
     c_foreach(it, endpoint_registry_t, *reg)
     {
         const listener_endpoint_t *ep = *it.ref;
-        if (ep->listen_io == NULL || ep->protocol != IPPROTO_TCP || ! ep->is_wildcard || ep->port != port)
+        if (! wioIsOpened(ep->listen_io) || ep->protocol != IPPROTO_TCP || ! ep->is_wildcard || ep->port != port)
         {
             continue;
         }
@@ -1845,10 +1877,13 @@ static listener_endpoint_t *createTcpListener(wloop_t *loop, socket_filter_t *fi
     if (! publishEndpoint(reg, endpoint, io))
         return NULL;
     wioSetCallBackAccept(io, callback);
-    /* wioAccept closes on failure. The endpoint remains owned for rollback,
-     * with a NULL authoritative slot, and cannot be reused as a bound socket. */
+    /* Registration can fail before the close notification. Clear the
+     * authoritative slot before another filter can reuse this endpoint. */
     if (wioAccept(io) != 0)
+    {
+        closeListener(endpoint);
         return NULL;
+    }
     return endpoint;
 }
 
@@ -1887,8 +1922,7 @@ static listener_endpoint_t *createUdpEndpoint(wloop_t *loop, socket_filter_t *fi
         return NULL;
     if (! startUdpListener(io, callback))
     {
-        if (endpoint->listen_io != NULL)
-            wioClose(endpoint->listen_io);
+        closeListener(endpoint);
         if (stop_on_read_failure)
         {
             LOGF("SocketManager: could not register UDP redirect listener on %s:[%u]", host, port);
@@ -1922,11 +1956,15 @@ static listener_endpoint_t *createUdpListener(wloop_t *loop, socket_filter_t *fi
                      loop, &ipv4, ipv4.option.host, endpoint->port, reg, callback, stop_on_read_failure) == NULL)
         {
             // Retire the IPv6 half too. The caller handles a refused port like any other bind failure.
-            wioClose(endpoint->listen_io);
+            closeListener(endpoint);
             return NULL;
         }
         if (startupFailurePending())
-            return NULL; // The registry owns both published sockets through rollback.
+        {
+            // An incompatible pre-existing IPv4 endpoint keeps its original owner.
+            closeListener(endpoint);
+            return NULL;
+        }
     }
 #endif
     return endpoint;
@@ -2627,14 +2665,19 @@ static void listenUdp(wloop_t *loop, endpoint_registry_t *reg)
     }
 }
 
-static void writeUdpDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
+static void writeUdpDatagram(udpsock_t *socket, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
 {
+    wio_t *io = socket->io;
+    int    result;
     if (local_addr->sa.sa_family == AF_UNSPEC || sockaddrCmpIP(wioGetLocaladdrU(io), local_addr))
-    {
-        discard wioWriteDatagram(io, buf, peer_addr);
-        return;
-    }
-    discard wioWriteDatagramFrom(io, buf, peer_addr, local_addr);
+        result = wioWriteDatagram(io, buf, peer_addr);
+    else
+        result = wioWriteDatagramFrom(io, buf, peer_addr, local_addr);
+
+    /* A failed datagram alone does not retire the socket. An incomplete
+     * assembly does. Publish the latter before the next worker message. */
+    if (UNLIKELY(result < 0 && socket->io != NULL && wioIsClosed(socket->io)))
+        udpsockRetire(socket);
 }
 
 static void runUdpWriteCallback(void *worker_ptr, void *arg1, void *arg2, void *arg3)
@@ -2646,14 +2689,14 @@ static void runUdpWriteCallback(void *worker_ptr, void *arg1, void *arg2, void *
     udp_payload_t *upl  = arg1;
     udpsock_t     *sock = upl->sock;
 
-    if (sock == NULL || sock->io == NULL || wioIsClosed(sock->io))
+    if (sock == NULL || wioIsClosed(sock->io))
     {
         sbufDestroy(upl->buf);
         udppayloadDestroy(upl);
         return;
     }
 
-    writeUdpDatagram(sock->io, upl->buf, &upl->peer_addr, &upl->reply_source);
+    writeUdpDatagram(sock, upl->buf, &upl->peer_addr, &upl->reply_source);
     udppayloadDestroy(upl);
 }
 
@@ -2678,12 +2721,12 @@ void postUdpWriteFrom(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockadd
 {
     if (wid_from == socketmanager_gstate->wid)
     {
-        if (UNLIKELY(socket_io->io == NULL))
+        if (UNLIKELY(wioIsClosed(socket_io->io)))
         {
             reuseBuffer(buf);
             return;
         }
-        writeUdpDatagram(socket_io->io, buf, &peer_addr, &local_addr);
+        writeUdpDatagram(socket_io, buf, &peer_addr, &local_addr);
         return;
     }
 
@@ -2993,11 +3036,7 @@ void socketmanagerCloseListenersForLoop(wloop_t *loop)
     {
         listener_endpoint_t *endpoint = *it.ref;
         if (endpoint->listen_io != NULL && weventGetLoop(endpoint->listen_io) == loop)
-        {
-            wioClose(endpoint->listen_io);
-            /* The close callback clears the one authoritative slot. */
-            assert(endpoint->listen_io == NULL);
-        }
+            closeListener(endpoint);
     }
 }
 

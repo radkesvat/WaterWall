@@ -91,6 +91,8 @@ struct wloop_s
     // Owner-local binding installed with message admission and cleared before
     // queue/loop detachment. Its gate closes before raw-event admission.
     struct worker_s *message_owner;
+    // One-shot owner request. Standalone loops do not need a worker or a dispatcher.
+    void (*on_boundary)(wloop_t *loop, bool first_pass);
     // pendings: with priority as array.index
     wevent_t *pendings[WEVENT_PRIORITY_SIZE];
     // idles
@@ -107,6 +109,9 @@ struct wloop_s
     // ios: with fd as array.index
     struct io_array ios;
     uint32_t        nios;
+    // Owner-only FIFO. Each terminal WIO holds its descriptor and allocation until notification returns.
+    wio_t *closing_head;
+    wio_t *closing_tail;
     // Worker-owned buffer pool used by this loop's I/O handles.
     buffer_pool_t *bufpool;
     void          *iowatcher;
@@ -196,15 +201,13 @@ struct wio_s
     unsigned recvfrom : 1;
     unsigned sendto : 1;
     unsigned close : 1;
-    unsigned release_no_close : 1;
     unsigned splice_enabled : 1;
     unsigned udp_track_local_address : 1;
 #ifdef OS_WIN
     unsigned fd_is_socket : 1; // Capture the native close kind when the descriptor is adopted.
 #endif
-#ifndef EVENT_IOCP
-    unsigned close_in_progress : 1; // Defer callback-driven wioFree until the close frame returns.
-#endif
+    unsigned close_in_progress : 1; // Pins through cancellation, pending notification and descriptor release.
+    unsigned borrowed : 1;          // A readiness watcher never owns its external descriptor.
     // public:
     wio_type_e io_type;
     uint32_t   id; // fd cannot be used as unique identifier, so we provide an id
@@ -215,7 +218,7 @@ struct wio_s
     // back to SOCKET explicitly at any call taking the handle *by address* --
     // see SO_UPDATE_ACCEPT_CONTEXT in overlapio.c, where the option length is
     // derived from the value's type.
-    int       fd;      // Owned descriptor; -1 after close or release without close.
+    int       fd;      // Primary descriptor, -1 after close or release without close.
     int       io_slot; // Dense-array membership; retained after releasing the descriptor, never used for I/O.
     int error;
     int events;
@@ -251,6 +254,7 @@ struct wio_s
     wclose_cb   close_cb;
     waccept_cb  accept_cb;
     wconnect_cb connect_cb;
+    wio_t      *close_next;
     // timers
     int                   connect_timeout;    // ms
     int                   close_timeout;      // ms
@@ -294,9 +298,6 @@ struct wio_s
     wtimer_t *iocp_accept_retry_timer;    // one-shot replenishment timer, NULL when none is scheduled
     uint32_t  iocp_accept_retry_attempts; // consecutive failed replenishment rounds (backoff/budget)
     int       iocp_accept_last_error;     // last AcceptEx submission error, published on fatal failure
-    unsigned  iocp_deferred_finalize : 1; // return to pool once records retire
-    unsigned  iocp_pending_dispatch : 1;  // generic pending loop still holds its cursor
-    unsigned  iocp_close_in_progress : 1; // wioClose still owns a stack reference
     unsigned  iocp_associated : 1;        // socket handle is already bound to this loop's IOCP
     unsigned  iocp_read_paused : 1;
 #endif
@@ -305,30 +306,37 @@ struct wio_s
  * wio lifeline:
  *
  * fd =>
- * wioGet => EVENTLOOP_ALLOC_SIZEOF(io) => wioInit => wioReady
+ * wioGet => pool checkout or released wrapper => wioReady
  *
- * wioRead  => wioAdd(WW_READ) => wioReadCallBack
- * wioWrite => wioAdd(WW_WRITE) => wioWriteCallBack
- * wioClose => wioDone => wioDel(WW_RDWR) => wioCloseCallBack
+ * wioRead  => wioAdd(WW_READ) => wioHandleRead
+ * wioWrite => wioAdd(WW_WRITE) => wloopInvokeWriteCallback
+ * wioClose => wioDone => wioDel(WW_RDWR) => wioSettleCloseBatch
  *
- * wloopStop => wloopDestroy => wioFree => EVENTLOOP_FREE(io)
+ * wloopStop => wloopDestroy => wioFree => wioTryFinalize
  */
-void     wioInit(wio_t *io);
-void     wioReady(wio_t *io);
+// Acquire an exclusive readiness watcher without taking descriptor ownership.
+// Returns NULL on refusal or setup failure. Release a live watcher with wioReleaseNoClose.
+wio_t   *wioGetBorrowed(wloop_t *loop, int fd);
+bool     wioReady(wio_t *io);
 void     wioDone(wio_t *io);
+// Admitted operations. Public entry points hold the loop boundary across inline completions.
+int wioBackendWriteStream(wio_t *io, sbuf_t *buf, bool more_after);
+int wioBackendWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr);
+int wioFailWrite(wio_t *io, int result);
+// Drain one captured prefix at an owner-loop safe point. A notification may start another close.
+void     wioSettleCloseBatch(wloop_t *loop);
 uint32_t wioSetNextID(void);
-// Return a closed, detached WIO after all callback/IOCP references have retired.
-void wioFinalizeNow(wio_t *io);
-// Drop WIO ownership; keep_fd returns the primary descriptor to its external owner.
-void wioReleaseFD(wio_t *io, bool keep_fd);
+// Retire a freed WIO after notification, pending dispatch and native records. May reclaim io.
+void wioTryFinalize(wio_t *io);
+// Drop the primary descriptor, leaving external descriptors open.
+void wioReleaseFD(wio_t *io);
 
 void wioAcceptCallBack(wio_t *io);
 void wioConnectCallBack(wio_t *io);
 void wioHandleRead(wio_t *io, sbuf_t *buf);
 void wioHandleReadEOF(wio_t *io);
-void wioReadCallBack(wio_t *io, sbuf_t *buf);
-void wioWriteCallBack(wio_t *io);
-void wioCloseCallBack(wio_t *io);
+void wioCancelTimers(wio_t *io);
+void wioConnectTimeout(wtimer_t *timer);
 
 void wioDelConnectTimer(wio_t *io);
 void wioDelCloseTimer(wio_t *io);

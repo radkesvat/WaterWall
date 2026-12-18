@@ -20,5 +20,8 @@ enum
     kTrojanUdpTrailerLen   = 2 + kTrojanCrlfLen,
     kTrojanMaxUdpHeaderLen = kSocksAddressMaxEncoded + kTrojanUdpTrailerLen,
     kTrojanMaxUdpBody      = UINT16_MAX,
-    kTrojanMaxUdpFrame     = kTrojanMaxUdpHeaderLen + kTrojanMaxUdpBody
+    kTrojanMaxUdpFrame     = kTrojanMaxUdpHeaderLen + kTrojanMaxUdpBody,
+
+    /* Keep a large wire batch in its reader across worker turns. */
+    kTrojanUdpBurst = 64
 };

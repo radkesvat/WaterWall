@@ -3,36 +3,39 @@
  * define this suite.
  * CTest: waterwall.signal_manager_registration_failure_unit
  */
+#include "wevent.h"
 #include "wwapi.h"
 
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static bool force_wread_failure;
+static bool  refuse_adoption;
+static wio_t reader;
+static int   replacement = -1;
 
-wio_t *__real_wRead(wloop_t *loop, int fd, wread_cb read_cb);
-wio_t *__wrap_wRead(wloop_t *loop, int fd, wread_cb read_cb);
+wio_t *__wrap_wioGet(wloop_t *loop, int fd);
+int    __wrap_wioRead(wio_t *io);
 
-wio_t *__wrap_wRead(wloop_t *loop, int fd, wread_cb read_cb)
+wio_t *__wrap_wioGet(wloop_t *loop, int fd)
 {
-    if (force_wread_failure)
-    {
-        discard loop;
-        discard read_cb;
-        if (fd >= 0)
-        {
-            close(fd);
-        }
-        return NULL;
-    }
-
-    return __real_wRead(loop, fd, read_cb);
+    reader = (wio_t) {.loop = loop, .fd = fd};
+    return refuse_adoption ? NULL : &reader;
 }
 
+int __wrap_wioRead(wio_t *io)
+{
+    require(io == &reader && io->read_cb != NULL, "registered an unexpected self-pipe reader");
+    // Simulate watcher failure and immediate fd reuse before rollback.
+    require(close(io->fd) == 0, "could not retire the adopted descriptor");
+    replacement = open("/dev/null", O_RDONLY);
+    require(replacement == io->fd, "could not reuse the registered descriptor");
+    return -1;
+}
 
 int main(void)
 {
@@ -49,18 +52,17 @@ int main(void)
         GSTATE.workers_count    = 1;
         GSTATE.shortcut_loops   = loops;
         GSTATE.main_thread_id   = (uint64_t) getTID();
-        force_wread_failure     = true;
         signal_manager_t *sm    = signalmanagerCreate();
-        if (sm == NULL)
-        {
-            _Exit(97);
-        }
+        require(sm != NULL, "signal manager creation failed");
         GSTATE.signal_manager = sm;
-        if (signalmanagerStart())
-        {
-            _Exit(98);
-        }
+        refuse_adoption       = true;
+        require(! signalmanagerStart(), "accepted an unregistered reader");
+        require(fcntl(reader.fd, F_GETFD) == -1 && errno == EBADF, "refused self-pipe leaked its read end");
+        refuse_adoption = false;
+        require(! signalmanagerStart(), "accepted a failed watcher registration");
         signalmanagerDestroy();
+        require(fcntl(replacement, F_GETFD) != -1, "shutdown rollback closed a replacement descriptor");
+        close(replacement);
         _Exit(EXIT_SUCCESS);
     }
 

@@ -8,6 +8,7 @@ void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
     assert(currentThreadOwnsWorker(wid));
     preconnectclient_tstate_t      *ts   = tunnelGetState(t);
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
+    tunnelCancelFeedback(&pool->open_feedback);
     wtimerDeleteAndClear(&pool->retry_timer);
     if (pool->unused_spares != NULL)
     {

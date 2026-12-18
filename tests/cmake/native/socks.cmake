@@ -74,9 +74,8 @@ if(LINUX)
   endforeach()
 endif()
 
-# A client-side Payload callback may re-enter Socks5Server and drain the
-# response's UDP remote.  Retain that remote across the cross-line callback;
-# next/upstream Finish recipients remain borrowers and may not destroy it.
+# Client loss during a queued UDP response drains the association. Check
+# exact remote ownership and independent sibling loss during that drain.
 if(TARGET Socks5Server)
   waterwall_add_native_executable(socks5server_udp_close_reentrant_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/socks/socks5server_udp_close_reentrant_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})

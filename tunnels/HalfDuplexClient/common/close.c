@@ -2,29 +2,15 @@
 
 #include "loggers/network_logger.h"
 
-void halfduplexclientCloseChild(halfduplexclient_pair_t *pair, line_t **slot, bool notify)
-{
-    line_t *child = *slot;
-    if (child == NULL)
-        return;
-    halfduplexclient_tstate_t *ts    = tunnelGetState(pair->tunnel);
-    tunnel_t                  *entry = slot == &pair->upload ? ts->upload_tunnel : ts->download_tunnel;
-    *slot                            = NULL;
-    halfduplexclientSetPair(pair->tunnel, child, NULL);
-    lineRef(child);
-    if (notify)
-        tunnelUpStreamFin(entry, child);
-    lineDestroy(child);
-    lineUnref(child);
-}
-
 void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
 {
     assert(! pair->ending);
     pair->ending = true;
-    line_t *main = pair->main;
-    if (main != NULL)
-        lineRef(main);
+    *pair->link  = pair->next;
+    if (pair->next != NULL)
+        pair->next->link = pair->link;
+    if (wloopDeferPending(&pair->wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &pair->wake);
     closeDrainEnd(&pair->deadline);
     if (reason != NULL)
     {
@@ -34,19 +20,24 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
         LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes", reason, bytes);
     }
     halfduplexclientDiscardUpload(pair);
-    halfduplexclientCloseChild(pair, &pair->upload, true);
-    halfduplexclientCloseChild(pair, &pair->download, true);
-    // Either child callback can finish the application or its sibling.
-    const bool notify_main = pair->main != NULL;
-    pair->main             = NULL;
-    if (notify_main && lineIsAlive(main))
-    {
-        halfduplexclientSetPair(pair->tunnel, main, NULL);
-        tunnelPrevDownStreamFinish(pair->tunnel, main);
-    }
-    if (main != NULL)
-        lineUnref(main);
+
+    // Revoke the whole association before the first sibling notification.
+    // Older queued callbacks still own their slot until Finish or cleanup.
+    tunnel_t *t       = pair->tunnel;
+    line_t   *lines[] = {pair->upload, pair->download, pair->main};
+    pair->upload = pair->download = pair->main = NULL;
+    for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
+        if (lines[i] != NULL)
+            lineRef(lines[i]);
     halfduplexclientReleasePair(pair);
+    for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
+    {
+        if (lines[i] == NULL)
+            continue;
+        if (lineCanStartWork(lines[i], t))
+            tunnelCloseFrom(t, lines[i], halfduplexclientCleanup);
+        lineUnref(lines[i]);
+    }
 }
 
 static void closeDrainExpired(close_drain_t *drain)
@@ -56,9 +47,13 @@ static void closeDrainExpired(close_drain_t *drain)
 
 void halfduplexclientBeginDrain(halfduplexclient_pair_t *pair)
 {
-    halfduplexclient_tstate_t *ts = tunnelGetState(pair->tunnel);
-    closeDrainBegin(&pair->deadline, &ts->drains[lineGetWID(pair->upload)], closeDrainExpired);
-    halfduplexclientPump(pair, NULL);
+    closeDrainBegin(&pair->deadline, NULL, closeDrainExpired);
+    if (! closeDrainArm(&pair->deadline, getCurrentWorkerLoop()))
+    {
+        halfduplexclientEndPair(pair, "close drain timer refused");
+        return;
+    }
+    halfduplexclientSchedulePump(pair);
 }
 
 void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -66,8 +61,11 @@ void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     discard                    context;
     halfduplexclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
-    for (close_drain_t *drain = ts->drains[wid]; drain != NULL; drain = drain->next)
-        closeDrainCancelTimer(drain);
+    for (halfduplexclient_pair_t *pair = ts->pairs[wid]; pair != NULL; pair = pair->next)
+    {
+        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
+        closeDrainCancelTimer(&pair->deadline);
+    }
 }
 
 void halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -75,7 +73,6 @@ void halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     discard                    context;
     halfduplexclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
-    while (ts->drains[wid] != NULL)
-        halfduplexclientEndPair(container_of(ts->drains[wid], halfduplexclient_pair_t, deadline),
-                                "worker stopped during close drain");
+    while (ts->pairs[wid] != NULL)
+        halfduplexclientEndPair(ts->pairs[wid], "worker stopped");
 }

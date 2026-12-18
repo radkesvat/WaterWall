@@ -1,6 +1,7 @@
 #include "structure.h"
 
-void headerclientLinestateDestroy(headerclient_lstate_t *ls)
+void headerclientLinestateDestroy(tunnel_t *t, line_t *l)
 {
-    lineZeroState(ls, sizeof(*ls));
+    if (t->lstate_size != 0)
+        lineZeroState(lineGetState(l, t), sizeof(headerclient_lstate_t));
 }

@@ -79,6 +79,25 @@ static bool initializeCrypto(vmessserver_lstate_t *ls)
     return ok;
 }
 
+static void replayServicePause(vmessserver_lstate_t *ls)
+{
+    if (ls->response_paused)
+    {
+        ls->response_paused = false;
+        tunnelNextUpStreamPause(ls->tunnel, ls->tcp_service_line);
+    }
+}
+
+static void serviceReady(void *userdata)
+{
+    vmessserver_lstate_t *ls = userdata;
+    if (! lineCanStartWork(ls->line, ls->tunnel) || ! ls->tcp_service_line ||
+        ! lineCanStartWork(ls->tcp_service_line, ls->tunnel))
+        return;
+    replayServicePause(ls);
+    vmessserverProcessInput(ls->tunnel, ls->line);
+}
+
 static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 {
     const wid_t           wid        = lineGetWID(line);
@@ -92,19 +111,6 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
     service_ls->phase                = kVmessServerPhaseTcpConnecting;
     lineRef(line); /* Association allocation reference; not logical-life permission. */
     lineCopyContext(service, line);
-    /* Generic context copying keeps an IP endpoint alone. Preserve its observed
-     * ingress name for this same logical request without changing the selected
-     * VMess destination or sharing owned domain storage between the two lines. */
-    const address_context_t *source = lineGetSourceAddressContext(line);
-    if (source->type_ip && source->domain != NULL)
-    {
-        address_context_t *service_source = lineGetSourceAddressContext(service);
-        const bool         copied =
-            addresscontextSetObservedDomain(service_source, (const uint8_t *) source->domain, source->domain_len);
-        assert(copied);
-        discard copied;
-        service_source->domain_resolved = source->domain_resolved;
-    }
     /* The service continues this authenticated logical request, including a
      * mark used by later routing. It starts with fresh transport/read state. */
     const line_mark_t *mark = lineGetMark(line);
@@ -112,30 +118,25 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
         lineSetMark(service, mark);
     ls->tcp_service_line    = service;
     ls->phase               = kVmessServerPhaseTcpConnecting;
-    ls->branch_initializing = true;
     service_ls->owned_next  = ts->owned_backends[wid];
     if (service_ls->owned_next != NULL)
         service_ls->owned_next->owned_prev = service_ls;
     ts->owned_backends[wid] = service_ls;
 
-    /* Both roles and the owner inventory precede even an inline Finish at Init. */
-    lineRef(line);
-    lineRef(service);
+    /* A wire frame queues Init, pressure and body in order. Authentication
+     * can also open a service directly. In that case its Est can trigger
+     * a newer permission, superseding the remembered Pause. Keep the
+     * first body in the charged reader until both lines settle. */
+    const bool independent = ls->response_paused && tunnelDispatchCanStartBatch(line);
     tunnelNextUpStreamInit(t, service);
-    bool active = lineIsAlive(line) && ls->tunnel == t && ls->tcp_service_line == service && lineIsAlive(service);
-    if (active)
+    if (independent && (tunnelDispatchHasFeedback(service) || tunnelDispatchHasFeedback(line)))
     {
-        ls->branch_initializing = false;
-        if (ls->response_paused)
-        {
-            ls->response_paused = false;
-            tunnelNextUpStreamPause(t, service);
-            active = lineIsAlive(line) && ls->tunnel == t && ls->tcp_service_line == service && lineIsAlive(service);
-        }
+        if (! tunnelAfterLinkedFeedback(line, service, &ls->branch_feedback, serviceReady, ls))
+            vmessserverCloseLineBidirectional(t, line);
+        return false;
     }
-    lineUnref(service);
-    lineUnref(line);
-    return active;
+    replayServicePause(ls);
+    return true;
 }
 
 bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
@@ -227,9 +228,8 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         /* The authenticated carrier itself is the local UDP association endpoint.
          * No magic address is ever published to a resolver or connector. */
         ls->transport_est_sent = true;
-        if (! lineCallWithRef(line, tunnelPrevDownStreamEst, t))
-            return false;
-        return ((vmessserver_lstate_t *) lineGetState(line, t))->tunnel == t;
+        tunnelPrevDownStreamEst(t, line);
+        return true;
     }
     address_context_t target = {0};
     decodeDestination(&ls->request, &target);

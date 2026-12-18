@@ -5,7 +5,7 @@
 static atomic_log_rate_limiter_t kcpserver_session_limit_log;
 static atomic_ullong             kcpserver_session_limit_refusals;
 
-void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const uint8_t client[kKcpNonceSize],
+bool kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const uint8_t client[kKcpNonceSize],
                              const uint8_t server[kKcpNonceSize], const kcp_settings_t *settings)
 {
     assert(carrier->active);
@@ -13,12 +13,10 @@ void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
     if (packet == NULL)
     {
         kcpserverCarrierClose(carrier, true);
-        return;
+        return false;
     }
-    line_t *line = carrier->line;
-    lineRef(line);
-    tunnelPrevDownStreamPayload(carrier->tunnel, line, packet);
-    lineUnref(line);
+    tunnelPrevDownStreamPayload(carrier->tunnel, carrier->line, packet);
+    return true;
 }
 
 static kcpserver_session_t *findSession(kcpserver_carrier_t *carrier, const kcp_wire_t *wire, bool exact_pair)
@@ -136,25 +134,25 @@ static void processControl(kcpserver_carrier_t *carrier, const kcp_wire_t *wire,
 
 void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
 {
-    assert(carrier->active);
-    if (carrier->driving)
-        buf = kcpCompactWireInput(carrier->pool, buf);
-    if (! bufferqueueTryPushBack(&carrier->input, &buf))
+    if (! carrier->active)
     {
-        const buffer_budget_cost_t used   = bufferbudgetGetUsage(&carrier->input_budget);
-        const buffer_budget_cost_t limits = bufferbudgetGetLimits(&carrier->input_budget);
-        size_t                     charge;
-        if (sbufTryGetQueueCharge(buf, &charge))
-            LOGW("KcpServer: closing carrier: input retention admission refused "
-                 "(worker=%u, retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, "
-                 "retained_charge_bytes=%zu, incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
+        bufferpoolReuseBuffer(carrier->pool, buf);
+        return;
+    }
+    /* The carrier slot serializes datagrams. Preserve the admission
+     * limits for this delivery before handing it to the session. */
+    buffer_budget_cost_t cost;
+    const bool           valid_cost = bufferbudgetTryGetCost(buf, &cost);
+    if (! valid_cost || cost.bytes > kKcpInputByteLimit || cost.charge > kKcpInputChargeLimit)
+    {
+        if (valid_cost)
+            LOGW("KcpServer: closing carrier: input admission refused "
+                 "(worker=%u, incoming_bytes=%zu, byte_limit=%u, incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
                  (unsigned) carrier->wid,
-                 used.bytes,
-                 sbufGetLength(buf),
-                 limits.bytes,
-                 used.charge,
-                 charge,
-                 limits.charge);
+                 cost.bytes,
+                 (unsigned) kKcpInputByteLimit,
+                 cost.charge,
+                 (unsigned) kKcpInputChargeLimit);
         else
             LOGW("KcpServer: closing carrier: input allocation charge is unrepresentable (incoming_bytes=%zu)",
                  sbufGetLength(buf));
@@ -162,49 +160,29 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
         kcpserverCarrierClose(carrier, true);
         return;
     }
-    if (carrier->driving)
+    uint64_t now = wloopNowMonotonicMS(getWorkerLoop(carrier->wid));
+    if (carrier->pending && now >= carrier->pending_deadline)
+        carrier->pending = false;
+
+    kcp_wire_t wire;
+    if (! kcpWireDecode(sbufGetRawPtr(buf), sbufGetLength(buf), &wire))
     {
+        lineReuseBuffer(carrier->line, buf);
         return;
     }
-    kcpserverCarrierRetain(carrier);
-    carrier->driving = true;
-    while (carrier->active && (buf = bufferqueuePopFront(&carrier->input)) != NULL)
+    if (wire.kind == kKcpWirePacket || wire.kind == kKcpWireFec)
     {
-        uint64_t now = wloopNowMonotonicMS(getWorkerLoop(carrier->wid));
-        if (carrier->pending && now >= carrier->pending_deadline)
-        {
-            carrier->pending = false;
-        }
-        kcp_wire_t wire;
-        if (! kcpWireDecode(sbufGetRawPtr(buf), sbufGetLength(buf), &wire))
-        {
-            lineReuseBuffer(carrier->line, buf);
-            continue;
-        }
-        if (wire.kind == kKcpWirePacket || wire.kind == kKcpWireFec)
-        {
-            kcpserver_session_t *session = findSession(carrier, &wire, true);
-            if (session != NULL)
-            {
-                kcpSessionInput(session->engine, buf);
-            }
-            else
-            {
-                lineReuseBuffer(carrier->line, buf);
-            }
-        }
+        kcpserver_session_t *session = findSession(carrier, &wire, true);
+        if (session != NULL)
+            kcpSessionInput(session->engine, buf);
         else
-        {
-            kcp_settings_t settings;
-            bool           valid = (wire.kind == kKcpHello || wire.kind == kKcpConfirm) &&
-                         kcpSettingsDecode(wire.body, wire.body_len, &settings);
             lineReuseBuffer(carrier->line, buf);
-            if (valid)
-            {
-                processControl(carrier, &wire, &settings, now);
-            }
-        }
+        return;
     }
-    carrier->driving = false;
-    kcpserverCarrierRelease(carrier);
+    kcp_settings_t settings;
+    bool           valid =
+        (wire.kind == kKcpHello || wire.kind == kKcpConfirm) && kcpSettingsDecode(wire.body, wire.body_len, &settings);
+    lineReuseBuffer(carrier->line, buf);
+    if (valid)
+        processControl(carrier, &wire, &settings, now);
 }

@@ -6,18 +6,17 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls);
 void vmessclientTunnelstateDestroy(vmessclient_tstate_t *ts);
 bool vmessclientApplyTargetContext(tunnel_t *t, line_t *l);
 void vmessclientStartUdpCarrier(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls);
-void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application);
+void vmessclientStartNext(tunnel_t *t, line_t *l);
 void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls);
 void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t origin);
-bool vmessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line);
-void vmessclientSendDueRequest(tunnel_t *t, line_t *l);
+void vmessclientCleanup(tunnel_t *t, line_t *l);
 void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 bool vmessclientCommitRequest(vmessclient_lstate_t *ls, uint8_t *out, size_t capacity, size_t *written);
-void vmessclientTransmit(tunnel_t *t, line_t *l);
+void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf);
 void vmessclientReceive(tunnel_t *t, line_t *l);
 
 /* Consumes buf on every path. On refusal the association is already closed. */
-bool vmessclientQueueInput(vmessclient_lstate_t *ls, buffer_queue_t *queue, sbuf_t *buf);
+bool vmessclientAdmitInput(vmessclient_lstate_t *ls, sbuf_t **buf, buffer_budget_reservation_t *transmit);
 
 bool        vmessclientRegisterApi(tunnel_t *t);
 const char *vmessclientReasonName(vmessclient_reason_t reason);

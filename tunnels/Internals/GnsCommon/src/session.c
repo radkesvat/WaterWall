@@ -447,11 +447,11 @@ static void sessionUpdatePressure(gns_session_t *s)
     const uint32_t limit   = s->config.settings.send_buffer_limit;
     const size_t   waiting = s->outstanding_messages;
     bool           hold    = s->send_pressure;
-    if (s->outstanding > limit || waiting >= kGnsMessagesHold)
+    if (! s->started || s->outstanding > limit || waiting >= kGnsMessagesHold)
     {
         hold = true;
     }
-    else if (s->outstanding <= limit / 2U && waiting <= kGnsMessagesHold / 2U)
+    else if (gns_work_queue_t_is_empty(&s->work) && s->outstanding <= limit / 2U && waiting <= kGnsMessagesHold / 2U)
     {
         hold = false;
     }
@@ -684,6 +684,11 @@ static void sessionSubmit(gns_session_t *s, sbuf_t *buffer, bool is_datagram)
         else
         {
             gns_work_queue_t_push_back(&s->work, event);
+            /* A producer may run before the client startup wake. Native
+             * counters cannot yet include these bytes. Pause after admitting
+             * the first write and keep the hold through the queued batch. */
+            if (! s->started && ! is_datagram)
+                sessionUpdatePressure(s);
             sessionDrive(s);
         }
     }
@@ -702,7 +707,6 @@ void gnsSessionInput(gns_session_t *s, sbuf_t *packet)
 
 void gnsSessionAppFinish(gns_session_t *s)
 {
-    gnsSessionRetain(s);
     if (s->quiesced)
     {
         gnsSessionAbort(s, kGnsSessionAborted);
@@ -714,18 +718,15 @@ void gnsSessionAppFinish(gns_session_t *s)
         s->close_deadline_us = sessionDeadline(getHRTimeUs(), s->config.settings.close_drain_timeout_ms);
         sessionDrive(s);
     }
-    gnsSessionRelease(s);
 }
 
 void gnsSessionStart(gns_session_t *s)
 {
-    gnsSessionRetain(s);
     if (! s->dead && ! s->quiesced && ! s->started)
     {
         s->started = true;
         sessionDrive(s);
     }
-    gnsSessionRelease(s);
 }
 
 void gnsSessionQuiesce(gns_session_t *s)

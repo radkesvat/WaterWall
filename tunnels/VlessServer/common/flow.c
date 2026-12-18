@@ -1,34 +1,4 @@
 #include "internal.h"
-#include "loggers/network_logger.h"
-
-void vlessserverTryBypassTcp(tunnel_t *t, line_t *l)
-{
-    vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase != kVlessServerPhaseTcp || ! ls->response_sent || ls->input_dispatching || ls->response_dispatching ||
-        bufferqueueGetEntryCount(&ls->pending_up) != 0 || bufferqueueGetEntryCount(&ls->pending_down) != 0)
-        return;
-
-    assert(ls->line_kind == kVlessServerLineKindClient);
-    assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
-           bufferreaderEntryCount(&ls->reader) == 0);
-    vlessserverLinestateDestroy(ls);
-    tunnelBypassLine(t, l);
-}
-
-/* Each Init snapshots receiver pressure. A signal relayed during Init supersedes the snapshot. */
-bool vlessserverReplayReceiverPause(tunnel_t *t, line_t *branch, vlessserver_lstate_t *client)
-{
-    if (! client->pending_receiver_pause)
-        return true;
-
-    client->pending_receiver_pause = false;
-    if (client->phase == kVlessServerPhaseFallback)
-    {
-        vlessserver_tstate_t *ts = tunnelGetState(t);
-        return lineCallWithRef(branch, tunnelUpStreamPause, ts->fallback_tunnel);
-    }
-    return lineCallWithRef(branch, tunnelNextUpStreamPause, t);
-}
 
 /* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
 static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
@@ -59,92 +29,52 @@ static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
     return out;
 }
 
-bool vlessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted)
+void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->response_dispatching)
+    if (ls->response_sent)
     {
-        return true;
+        tunnelPrevDownStreamPayload(t, l, buf);
+        return;
     }
-    lineRef(l);
-    ls->response_dispatching = true;
-    const bool tcp           = ls->phase == kVlessServerPhaseTcp;
-    while (tcp || admitted || ! ls->response_paused)
-    {
-        sbuf_t *out = bufferqueuePopFront(&ls->pending_down);
-        if (out == NULL)
-        {
-            break;
-        }
-        /* Admission covers this reply only. Nested UDP replies must observe any new Pause. */
-        admitted = false;
-        if (! ls->response_sent)
-        {
-            if (UNLIKELY(sbufGetLength(out) == 0))
-            {
-                lineReuseBuffer(l, out);
-                continue;
-            }
-            out = vlessserverPrependFirstResponse(l, out);
-            if (UNLIKELY(out == NULL))
-            {
-                vlessserverCloseLineBidirectional(t, l);
-                lineUnref(l);
-                return false;
-            }
-            ls->response_sent = true;
-        }
-        tunnelPrevDownStreamPayload(t, l, out);
-        if (UNLIKELY(! lineIsAlive(l)))
-        {
-            lineUnref(l);
-            return false;
-        }
-        ls = lineGetState(l, t);
-        if (UNLIKELY(ls->tunnel != t || ls->phase == kVlessServerPhaseClosing))
-        {
-            lineUnref(l);
-            return false;
-        }
-    }
-    ls->response_dispatching = false;
-    lineUnref(l);
-    return true;
-}
 
-bool vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    vlessserver_lstate_t *ls        = lineGetState(l, t);
-    bool                  has_older = bufferqueueGetEntryCount(&ls->pending_down) != 0;
-    if (ls->response_sent && ! ls->response_dispatching && ! has_older)
+    /* The first reply (including UDP length, excluding the response
+     * header) must fit even if it is empty. */
+    buffer_budget_cost_t cost;
+    if (! bufferbudgetTryGetCost(buf, &cost) || cost.bytes > kVlessServerMaxPendingBytes ||
+        cost.charge > kVlessServerMaxPendingCharge)
     {
-        return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf);
-    }
-    if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_down, &buf)))
-    {
-        const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->response_budget);
-        const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->response_budget);
-        const size_t               incoming_bytes  = sbufGetLength(buf);
-        const size_t               incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("VlessServer: closing connection: response ordering queue refused: %s "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-             incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-             : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                              : "queue admission failed",
-             usage.bytes,
-             incoming_bytes,
-             limits.bytes,
-             usage.charge,
-             incoming_charge,
-             limits.charge);
         lineReuseBuffer(l, buf);
         vlessserverCloseLineBidirectional(t, l);
-        return false;
+        return;
     }
-    /* TCP ordering storage drains through advisory Pause. The UDP association
-     * still controls its independent response producer; admitted replies complete. */
-    return vlessserverDrainResponse(t, l, ! has_older);
+    if (cost.bytes == 0)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
+    const bool tcp = ls->phase == kVlessServerPhaseTcp;
+    assert(t->node->required_padding_left >= kVlessResponseLen + (tcp ? 0 : kVlessUdpHeaderLen));
+    buf = vlessserverPrependFirstResponse(l, buf);
+    if (UNLIKELY(buf == NULL))
+    {
+        vlessserverCloseLineBidirectional(t, l);
+        return;
+    }
+    ls->response_sent = true;
+    if (! tcp)
+    {
+        /* The backend owns this frame. Keep the association for later
+         * datagram framing and pressure, including backend replacement. */
+        tunnelPrevDownStreamPayload(t, l, buf);
+        return;
+    }
+
+    /* The request and original tail completed before this first reply.
+     * Subsequent TCP events, including queued replies, use the defaults. */
+    assert(bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferreaderLength(&ls->reader) == 0);
+    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelMakeTransparent(t, l, vlessserverCleanup);
 }
 
 void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
@@ -153,49 +83,30 @@ void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
     if (client->phase == kVlessServerPhaseClosing || client->tunnel != t ||
         client->udp_backend_paused == client->udp_source_pause_sent)
         return;
-    /* Publish before reentry. Resume may replace the backend and acquire a new
-     * hold, or destroy this client; nothing writes state after the callback. */
+    /* Publish before submission. A later Resume delivery can close
+     * the client or install a paused replacement backend. */
     client->udp_source_pause_sent = client->udp_backend_paused;
     if (client->udp_source_pause_sent)
-        discard lineCallWithRef(client_l, tunnelPrevDownStreamPause, t);
+        tunnelPrevDownStreamPause(t, client_l);
     else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        discard lineCallWithRef(client_l, tunnelPrevDownStreamResume, t);
+        tunnelPrevDownStreamResume(t, client_l);
 }
 
 void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
-    line_t *client = l;
     if (ls->line_kind == kVlessServerLineKindUdpRemote)
     {
-        client = ls->client_line;
-        if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
-        {
-            vlessserverCloseLineBidirectional(t, l);
+        line_t *client = ls->client_line;
+        if (client == NULL || ! lineCanStartWork(client, t))
             return;
-        }
-    }
-    lineRef(l);
-    lineRef(client);
-    vlessserver_lstate_t *client_ls = lineGetState(client, t);
-    if (client == l || ! client_ls->transport_est_sent)
-    {
-        bool was_dispatching            = client_ls->response_dispatching;
-        client_ls->transport_est_sent   = true;
-        client_ls->response_dispatching = true;
-        tunnelPrevDownStreamEst(t, client);
-        /* An owned UDP backend may finish while the client association survives.
-         * Its death must not strand the client's response-ordering guard. */
-        if (lineIsAlive(client))
+        vlessserver_lstate_t *client_ls = lineGetState(client, t);
+        if (! client_ls->transport_est_sent)
         {
-            client_ls = lineGetState(client, t);
-            if (client_ls->tunnel == t && client_ls->phase != kVlessServerPhaseClosing)
-            {
-                client_ls->response_dispatching = was_dispatching;
-                if (vlessserverDrainResponse(t, client, false))
-                    vlessserverTryBypassTcp(t, client);
-            }
+            client_ls->transport_est_sent = true;
+            tunnelPrevDownStreamEst(t, client);
         }
+        return;
     }
-    lineUnref(client);
-    lineUnref(l);
+
+    tunnelPrevDownStreamEst(t, l);
 }

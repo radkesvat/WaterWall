@@ -28,39 +28,40 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
     vlessclientStartNext(t, carrier, l);
 }
 
-void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t origin)
+/* Every member detaches its peer before handing it to the dispatcher.
+ * A queued Finish can win on that peer while older submissions still owe
+ * delivery, so keep its storage intact and stop using the detached link. */
+void vlessclientCleanup(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kVlessClientPhaseClosed);
-    /* Both creation paths enter next-side Init before any callback can close the line. */
-    if (ls->kind == kVlessClientLineKindDirect)
+    line_t *peer             = ls->kind == kVlessClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
+    if (peer != NULL)
     {
-        lineRef(l);
-        vlessclientLinestateDestroy(ls);
-        if (origin != kVlessClientCloseFromNext)
-            tunnelNextUpStreamFinish(t, l);
-        if (lineIsAlive(l) && origin != kVlessClientCloseFromPrev)
-            tunnelPrevDownStreamFinish(t, l);
-        lineUnref(l);
+        vlessclient_lstate_t *other = lineGetState(peer, t);
+        other->application_line = other->carrier_line = NULL;
+        other->phase                                  = kVlessClientPhaseClosed;
+        ls->application_line = ls->carrier_line = NULL;
+        tunnelCloseFrom(t, peer, vlessclientCleanup);
+    }
+    vlessclientLinestateDestroy(ls);
+}
+
+void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t origin)
+{
+    if (origin == kVlessClientCloseInternal)
+    {
+        tunnelCloseFrom(t, l, vlessclientCleanup);
         return;
     }
-    const bool from_application = ls->kind == kVlessClientLineKindUdpApplication;
-    assert(origin != (from_application ? kVlessClientCloseFromNext : kVlessClientCloseFromPrev));
-    line_t *application = from_application ? l : ls->application_line;
-    line_t *carrier     = from_application ? ls->carrier_line : l;
-    lineRef(application);
-    lineRef(carrier);
-    vlessclient_lstate_t *application_ls = lineGetState(application, t);
-    vlessclient_lstate_t *carrier_ls     = lineGetState(carrier, t);
-    application_ls->carrier_line         = NULL;
-    carrier_ls->application_line         = NULL;
-    vlessclientLinestateDestroy(application_ls);
-    vlessclientLinestateDestroy(carrier_ls);
-    if (origin != kVlessClientCloseFromNext)
-        tunnelNextUpStreamFinish(t, carrier);
-    lineDestroy(carrier);
-    if (lineIsAlive(application) && origin != kVlessClientCloseFromPrev)
-        tunnelPrevDownStreamFinish(t, application);
-    lineUnref(carrier);
-    lineUnref(application);
+
+    const vlessclient_lstate_t *ls     = lineGetState(l, t);
+    const bool                  direct = ls->kind == kVlessClientLineKindDirect;
+    assert(direct || (ls->kind == kVlessClientLineKindUdpApplication) == (origin == kVlessClientCloseFromPrev));
+    vlessclientCleanup(t, l);
+    if (! direct)
+        return;
+    if (origin == kVlessClientCloseFromPrev)
+        tunnelNextUpStreamFinish(t, l);
+    else
+        tunnelPrevDownStreamFinish(t, l);
 }

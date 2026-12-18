@@ -37,16 +37,10 @@ No node may be inserted in either gap. For example,
 `Bridge -> SpeedLimit -> ReverseClient` and `ReverseServer -> SpeedLimit -> Bridge`
 are forbidden. Place any additional processing outside these gaps.
 
-This rule preserves the ownership assumptions of ordinary stream tunnels.
-ReverseClient's downstream Init goes directly into Bridge, which forwards
-upstream Init on its paired branch. Bridge passes the same line and never takes
-ownership of it. Keep the direction change at this boundary instead of placing
-a middle tunnel there that assumes the owner is toward `prev`.
-
-These are chain-design rules that users must follow; the code does not automatically
-validate these adjacency requirements. They apply to these reverse-node connections
-and do not require every Bridge to have a reverse-node neighbor.
-
+Both reverse nodes check these adjacencies during startup. The paired
+Bridge must also have a local destination after it for `ReverseClient`, or a
+user inlet before it for `ReverseServer`. Put transport and processing nodes
+outside the two required gaps. Other Bridge pairs can serve packet paths.
 
 ## Minimal practical example
 
@@ -116,8 +110,7 @@ Bridge B:
 ### What It Does
 
 - Pairs itself with another node by name.
-- Forwards upstream events arriving on one bridge into the paired bridge's previous side.
-- Forwards downstream events arriving on one bridge into the paired bridge's next side.
+- Selects a normal stream route or connects two directions on a worker packet line.
 - Relays `init`, `est`, `payload`, `finish`, `pause`, and `resume` without adding its own protocol.
 
 This node is a pure relay. It does not create its own transport and it does not parse payload.
@@ -132,25 +125,15 @@ After that, both bridges can relay line events into each other.
 
 #### Event forwarding behavior
 
-For a line arriving at one bridge:
+On normal lines, `Init` always goes upstream and `Est` returns downstream.
+The user Bridge selects the `ReverseServer` immediately before its paired
+Bridge. For a local destination, `ReverseClient` starts a separate line
+upstream at the paired service Bridge. Payload, pressure and `Finish` follow
+the selected route back to the correct creator.
 
-- upstream `init` is forwarded as downstream `init` into the paired bridge's previous side
-- upstream `est` is forwarded as downstream `est`
-- upstream `payload` is forwarded as downstream `payload`
-- upstream `finish` is forwarded as downstream `finish`
-- upstream `pause` is forwarded as downstream `pause`
-- upstream `resume` is forwarded as downstream `resume`
-
-And in the other direction:
-
-- downstream `init` is forwarded as upstream `init` into the paired bridge's next side
-- downstream `est` is forwarded as upstream `est`
-- downstream `payload` is forwarded as upstream `payload`
-- downstream `finish` is forwarded as upstream `finish`
-- downstream `pause` is forwarded as upstream `pause`
-- downstream `resume` is forwarded as upstream `resume`
-
-`Bridge` reserves no per-line state and reroutes callbacks through its partner using the same line.
+Only a worker packet line changes direction across a Bridge pair. Upstream
+events leave through the paired Bridge's previous side. Downstream events
+leave through its next side. This includes both directions of `Finish`.
 
 #### Why it helps with reverse tunnels
 

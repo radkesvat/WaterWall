@@ -1,12 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
-
-typedef struct bridge_tstate_s
-{
-    node_t   *pair_node;
-    tunnel_t *pair_tun;
-} bridge_tstate_t;
+#include "Bridge/peer.h"
 
 enum
 {

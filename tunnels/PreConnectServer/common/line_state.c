@@ -2,15 +2,14 @@
 
 void preconnectserverLinestateInitialize(preconnectserver_lstate_t *ls, tunnel_t *t, line_t *l)
 {
-    *ls = (preconnectserver_lstate_t) {.t = t, .l = l, .phase = kPreConnectServerPhaseWaiting};
-    nextinitgateInit(&ls->gate, kPreConnectServerMaxReentryBytes, kPreConnectServerMaxReentryCharge);
+    *ls = (preconnectserver_lstate_t) {.t = t, .l = l};
 }
 
-void preconnectserverLinestateDestroy(preconnectserver_lstate_t *ls)
+void preconnectserverLinestateDestroy(tunnel_t *t, line_t *l)
 {
-    assert(ls->phase != kPreConnectServerPhaseNone);
-    assert(ls->idle_handle == NULL);
+    preconnectserver_lstate_t *ls = lineGetState(l, t);
+    assert(ls->l == l && ls->t == t);
+    preconnectserverDetachIdleItem(ls);
 
-    nextinitgateDestroy(&ls->gate, lineGetBufferPool(ls->l));
     lineZeroState(ls, sizeof(*ls));
 }

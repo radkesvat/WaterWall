@@ -2,9 +2,9 @@
 
 #include "wwapi.h"
 
-/* Runs during upstream Init, before resolving the line's destination. Embedded
- * preparation state remains valid through next Init. Consumers must copy any
- * data they need afterward. The resolver frees it when forwarding becomes transparent. */
+/* Select the destination and prepare local state before next Init. Report
+ * refusal with false so the resolver can close the line. Preparation data
+ * remains valid through next Init. Consumers must copy what they need later. */
 typedef bool (*domainresolver_prepare_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate);
 typedef void (*domainresolver_user_lstate_destroy_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line,
                                                       void *user_lstate);
@@ -17,10 +17,10 @@ typedef struct domainresolver_datagram_route_s
     address_context_t destination;
 } domainresolver_datagram_route_t;
 
-/* Called by the consumer's Prepare. Its empty initial_destination belongs to
- * the prepare state and receives the verified result of any initial lookup. */
-WW_EXPORT void                                   domainresolverCaptureDatagramRoutes(tunnel_t *resolver, line_t *line,
-                                                                                     address_context_t *initial_destination);
+/* Prepare owns the selected endpoint through connector Init or cancellation.
+ * A mutable packet selector also needs an independent route for each queued input. */
+WW_EXPORT void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
+                                              bool capture_routes);
 WW_EXPORT const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line);
 
 WW_EXPORT node_t nodeDomainResolverGet(void);

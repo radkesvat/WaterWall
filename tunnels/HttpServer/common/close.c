@@ -33,6 +33,8 @@ static void closeDrainTimeout(wtimer_t *timer)
     /* Dispatch owns this one-shot unless reset revives it. Published line
      * state must not retain its pointer across terminal callbacks. */
     ls->close_drain_timer = NULL;
+    if (! lineCanStartWork(ls->line, ls->tunnel))
+        return;
     if (now < ls->close_drain_deadline_ms)
     {
         /* The loop can round a long timer down; preserve the original deadline. */

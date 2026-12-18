@@ -3,9 +3,10 @@
 void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->line_role == kHttpServerLineService)
+    const bool           service = ls->line_role == kHttpServerLineService;
+    if (service)
     {
-        if (ls->wire_line == NULL)
+        if (ls->wire_line == NULL || ! lineCanStartWork(ls->wire_line, t))
         {
             lineReuseBuffer(l, buf);
             return;
@@ -20,18 +21,8 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
-    bool ok = true;
-    if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw)
-    {
-        httpserverTransportQueueUpgradePayload(t, l, buf, false);
-        if (lineIsAlive(l) && ls->line != NULL && ! ls->receive.draining && ! ls->pending_down_draining)
-            ok = httpserverTransportFinishCustomUpgrade(t, l, ls);
-    }
-    else
-        ok = httpserverTransportWriteResponse(t, l, ls, buf);
-
-    if (! ok && lineIsAlive(l) && ls->line != NULL)
+    /* The service frame queues all wire callbacks. A direct response
+     * holds its own slot until this handler returns. */
+    if (! httpserverTransportWriteResponse(t, l, ls, buf))
         httpserverTransportCloseBothDirections(t, l, ls);
-    lineUnref(l);
 }

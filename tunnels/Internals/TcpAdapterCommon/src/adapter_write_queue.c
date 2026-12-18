@@ -59,14 +59,14 @@ awq_write_result_t awqAfterWrite(adapter_write_queue_t *q, int nwrite, uint32_t 
 {
     assert(q != NULL && q->active.budget != NULL && bytes != 0);
     assert(nwrite < 0 || (uint32_t) nwrite <= bytes);
-    awqRefreshPending(q, pending);
     if (nwrite < 0)
     {
-        /* Close may be asynchronous. Further admitted payload must queue behind
-         * this terminal reservation instead of trying to reserve it again. */
+        /* Terminal WIO disposal can already have reset its pending count.
+         * Preserve the active byte and charge reservation until cleanup. */
         q->blocked = true;
         return kAwqWriteFailed;
     }
+    awqRefreshPending(q, pending);
     if ((uint32_t) nwrite < bytes)
     {
         q->blocked = true;

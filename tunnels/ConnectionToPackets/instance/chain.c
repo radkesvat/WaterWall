@@ -82,7 +82,8 @@ void ctpTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
     if (next_tunnel->chain != NULL)
     {
         // A bridge-like node already built the packet side; merge into it.
-        tunnelchainCombine(next_tunnel->chain, chain);
+        if (next_tunnel->chain != chain)
+            tunnelchainCombine(next_tunnel->chain, chain);
     }
     else
     {

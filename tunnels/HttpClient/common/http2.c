@@ -81,26 +81,12 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
         while (rem > 0)
         {
             uint32_t chunk = min(rem, max_chunk);
-            sbuf_t  *buf   = httpFrameBuffer(pool, chunk);
+            sbuf_t  *buf   = httpDataBuffer(pool, chunk);
 
             sbufSetLength(buf, chunk);
             sbufWriteLarge(buf, ptr, chunk);
 
-            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
-            {
-                return false;
-            }
-
-            /*
-             * The upstream callback can re-enter through downstream Finish.
-             * That path may destroy this state or leave it alive while marking
-             * next finished. Do not resume nghttp2 or send another frame in
-             * either case.
-             */
-            if (UNLIKELY(! httpclientCanSendUpstream(ls)))
-            {
-                return false;
-            }
+            tunnelNextUpStreamPayload(t, l, buf);
 
             ptr += chunk;
             rem -= chunk;
@@ -112,36 +98,41 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
            (! ls->prev_finished || nghttp2_session_want_read(ls->session) || nghttp2_session_want_write(ls->session));
 }
 
-bool httpclientRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
+static void releaseHttp2Source(void *userdata)
 {
-    if (ls->line_role != kHttpClientLineCarrier || ls->prev_finished)
-        return true;
-    size_t pending = h2DataPendingBytes(&ls->h2_data);
-    bool   pause   = ! ls->h2_source_paused && pending > kHttpClientHttp2PauseDataBytes;
-    bool   resume  = ls->h2_source_paused && pending < kHttpClientHttp2ResumeDataBytes;
-    if (! pause && ! resume)
-        return true;
-    ls->h2_source_paused = pause;
-    if (ls->next_paused)
-        return true;
-    line_t *application = ls->application_line;
-    if (pause)
-        discard lineCallWithRef(application, tunnelPrevDownStreamPause, t);
-    else
-        discard lineCallWithRef(application, tunnelPrevDownStreamResume, t);
-    return lineIsAlive(l) && httpclientLinestateIsActive(ls);
+    httpclient_lstate_t *ls = userdata;
+    tunnel_t            *t  = ls->tunnel;
+    if (! lineCanStartWork(ls->line, t) || ls->prev_finished || ! ls->application_line ||
+        ! lineCanStartWork(ls->application_line, t) ||
+        h2DataPendingBytes(&ls->h2_data) >= kHttpClientHttp2ResumeDataBytes)
+        return;
+    ls->h2_source_paused = false;
+    if (! ls->next_paused)
+        tunnelPrevDownStreamResume(t, ls->application_line);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    if (ls->h2_sending)
-        return true;
-    ls->h2_sending = true;
-    bool ok        = sendNghttp2OutboundFrames(t, l, ls);
-    if (! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
+    /* The carrier frame or the separate application owns this send. No
+     * second mem_send2 can invalidate a span during a wire handoff. */
+    if (! sendNghttp2OutboundFrames(t, l, ls))
         return false;
-    ls->h2_sending = false;
-    return ok && httpclientRefreshHttp2SourcePressure(t, l, ls);
+    if (ls->line_role != kHttpClientLineCarrier || ls->prev_finished)
+        return true;
+    const size_t pending = h2DataPendingBytes(&ls->h2_data);
+    if (! ls->h2_source_paused && pending > kHttpClientHttp2PauseDataBytes)
+    {
+        ls->h2_source_paused = true;
+        if (! ls->next_paused)
+            tunnelPrevDownStreamPause(t, ls->application_line);
+    }
+    else if (ls->h2_source_paused && pending < kHttpClientHttp2ResumeDataBytes)
+    {
+        /* WINDOW_UPDATE can queue the writes that create transport
+         * pressure. Keep the provider's hold until those writes settle. */
+        return tunnelAfterLinkedFeedback(l, ls->application_line, &ls->h2_resume, releaseHttp2Source, ls);
+    }
+    return true;
 }
 
 static sbuf_t *httpclientCollectHttp2Startup(line_t *l, httpclient_lstate_t *ls)
@@ -177,11 +168,8 @@ static sbuf_t *httpclientCollectHttp2Startup(line_t *l, httpclient_lstate_t *ls)
 
 static bool httpclientSendHttp2Startup(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *startup)
 {
-    if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, startup))
-    {
-        return false;
-    }
-    return httpclientCanSendUpstream(ls) && sendNghttp2Outbound(t, l, ls);
+    tunnelNextUpStreamPayload(t, l, startup);
+    return sendNghttp2Outbound(t, l, ls);
 }
 
 static h2_data_result_t httpclientSubmitNextHttp2Data(httpclient_lstate_t *ls)
@@ -293,7 +281,7 @@ static int httpclientOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
     while (rem > 0)
     {
         uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpFrameBuffer(pool, chunk);
+        sbuf_t  *buf   = httpDataBuffer(pool, chunk);
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 

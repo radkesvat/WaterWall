@@ -3,7 +3,7 @@
  * define this suite.
  * Cases: caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes,
  * caseBodylessRequestStaysOpenForResponse, caseHeaderLimitExcludesDeliveredBody,
- * caseCustomUpgradeBypassesAfterReentrantTails, caseChunkedSuffixTailroom,
+ * caseCustomUpgradeKeepsIndependentLifetimes, caseChunkedSuffixTailroom,
  * HTTP/1 and HTTP/2 method mismatch diagnostics and complete path matching with and without WebSocket.
  * CTest: waterwall.httpserver_chunked_terminator_unit
  */
@@ -15,6 +15,7 @@
 #include "HttpServer/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "http_managed_fixture.h"
 #include "loggers/network_logger.h"
 
 enum
@@ -44,12 +45,11 @@ typedef struct httpserver_chunked_fixture_s
     tunnel_t        *next;
     line_t          *line;
     line_t          *service;
-    twf_line_pool_t  lines;
     tunnel_chain_t  *chain;
     bool             retired;
 } httpserver_chunked_fixture_t;
 
-static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
+static void fixtureSetupOwnedWire(httpserver_chunked_fixture_t *fixture)
 {
     memoryZero(fixture, sizeof(*fixture));
     twfWorkerEnvSetup(&fixture->env, kTestLargeBufferSize, 0);
@@ -60,9 +60,6 @@ static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
     ((httpserver_tstate_t *) tunnelGetState(fixture->http))->version_mode = kHttpVersionModeHttp1;
 
-    fixture->prev->chain_index = 0;
-    fixture->http->chain_index = 1;
-    fixture->next->chain_index = 2;
     fixture->http->fnInitU     = httpserverTunnelUpStreamInit;
     fixture->http->fnPayloadU  = httpserverTunnelUpStreamPayload;
     fixture->http->fnPayloadD  = httpserverTunnelDownStreamPayload;
@@ -76,10 +73,18 @@ static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
-    fixture->line = twfLineCreate(fixture->http->lstate_size);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
+    fixture->chain   = httpTestChain(fixture->http);
+    fixture->line    = httpTestLine(fixture->prev);
+    fixture->retired = true;
+}
+
+static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
+{
+    fixtureSetupOwnedWire(fixture);
+    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    memoryZero(&fixture->trace, sizeof(fixture->trace));
+    fixture->retired        = false;
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
-    httpserverLinestateInitialize(ls, fixture->http, fixture->line);
     ls->runtime_proto     = kHttpServerRuntimeHttp1;
     ls->h1_headers_parsed = true;
     ls->h1_body_mode      = kHttpServerH1BodyChunked;
@@ -104,30 +109,17 @@ static void fixtureTeardown(httpserver_chunked_fixture_t *fixture)
     else
     {
         twfRequire(ls->tunnel == fixture->http, "HttpServer destroyed its state at HTTP body end");
-        httpserverLinestateDestroy(ls);
+        tunnelCloseFrom(fixture->prev, fixture->line, NULL);
     }
-    twfRequireNoLeakedBuffers();
-
-    if (fixture->lines.master != NULL)
+    if (fixture->service)
     {
-        if (fixture->chain != NULL)
-        {
-            httpserver_tstate_t *ts = tunnelGetState(fixture->http);
-            httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
-            twfRequire(! lineIsAlive(fixture->service), "raw upgrade retained an owned service");
-            twfRequireEqualU32(twfLineRefCount(fixture->service), 1, "raw service leaked a reference");
-            lineUnref(fixture->service);
-            httpserverSplitDestroyWorkers(ts);
-            memoryFree(fixture->chain);
-        }
-        twfRequire(! lineIsAlive(fixture->line), "wire owner did not retire the line");
-        twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "wire leaked a reference");
-        lineUnref(fixture->line);
-        twfRequire(masterpoolGetCheckedOut(fixture->lines.master) == 0, "HttpServer leaked a pooled line");
-        twfLinePoolTeardown(&fixture->lines);
+        httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
+        twfReleaseObservedLine(fixture->service);
+        httpserverSplitDestroyWorkers(tunnelGetState(fixture->http));
     }
-    else
-        twfLineDestroy(fixture->line);
+    twfReleaseObservedLine(fixture->line);
+    twfRequireNoLeakedBuffers();
+    twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);
@@ -204,7 +196,7 @@ static void caseBodylessRequestStaysOpenForResponse(void)
     sbuf_t *response = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(response, 2);
     sbufWrite(response, "ok", 2);
-    httpserverTunnelDownStreamPayload(fixture.http, fixture.line, response);
+    tunnelPrevDownStreamPayload(fixture.next, fixture.line, response);
 
     twfRequire(fixture.trace.prev_payload > 0, "HttpServer did not emit a response for a bodyless request");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "HttpServer closed while emitting the response");
@@ -375,7 +367,7 @@ static void upgradeRequestSink(tunnel_t *next, line_t *line, sbuf_t *buf)
     {
         if (upgrade_stop == 1)
         {
-            tunnelDownStreamFin(next->prev, line);
+            tunnelCloseFrom(next, line, NULL);
             return;
         }
         fixtureFeed(upgrade_fixture, "C");
@@ -393,7 +385,8 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
     if (initial)
     {
         upgrade_injected = true;
-        twfRequire(tunnelIsActiveForLine(prev->next, line), "HttpServer bypassed before the 101 handoff settled");
+        twfRequire(tunnelIsActiveForLine(prev->next, line),
+                   "HttpServer turned transparent before the 101 handoff settled");
         for (unsigned i = 0; i < 2; ++i)
         {
             tunnelUpStreamPause(prev->next, line);
@@ -401,17 +394,15 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
         }
         if (upgrade_stop >= 2)
         {
-            for (size_t charge = 0; charge <= kHttpServerUpgradeQueueChargeLimit;)
-            {
-                sbuf_t *nested = upgradeBuffer(line, "x");
-                charge += sbufGetQueueCharge(nested);
-                if (upgrade_stop == 2)
-                    tunnelUpStreamPayload(prev->next, line, nested);
-                else
-                    tunnelDownStreamPayload(prev->next, upgrade_fixture->service, nested);
-                if (((httpserver_lstate_t *) lineGetState(line, prev->next))->line == NULL)
-                    break;
-            }
+            /* These reverse/cross-line callbacks are queued. Exercise the
+             * per-direction charge ceiling in one retained delivery. */
+            sbuf_t *nested = httpTestChargedBuffer(kHttpServerUpgradeQueueChargeLimit + kSbufAllocationAlignment);
+            sbufSetLength(nested, 1);
+            sbufWrite(nested, "x", 1);
+            if (upgrade_stop == 2)
+                tunnelUpStreamPayload(prev->next, line, nested);
+            else
+                tunnelDownStreamPayload(prev->next, upgrade_fixture->service, nested);
             return;
         }
         fixtureFeed(upgrade_fixture, "B");
@@ -436,26 +427,7 @@ static void upgradeDuringNextInit(tunnel_t *next, line_t *line)
         twfRequire(lineIsAlive(line) && tunnelIsActiveForLine(next->prev, line),
                    "raw transition retired its required service mapping");
     if (upgrade_stop == 1)
-        twfRequire(! lineIsAlive(line), "nested raw service Finish returned with a live owned line");
-}
-
-static void finishOwnedWire(tunnel_t *prev, line_t *line)
-{
-    twfPrevFinish(prev, line);
-    lineDestroy(line);
-}
-
-static void fixtureSetupOwnedWire(httpserver_chunked_fixture_t *fixture)
-{
-    fixtureSetup(fixture);
-    httpserverLinestateDestroy(lineGetState(fixture->line, fixture->http));
-    twfLineDestroy(fixture->line);
-    twfLinePoolSetup(&fixture->lines, fixture->http->lstate_size, 8);
-    fixture->line = twfLinePoolCreateLine(&fixture->lines);
-    lineRef(fixture->line);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
-    fixture->prev->fnFinD = finishOwnedWire;
-    fixture->retired      = true;
+        twfRequire(lineIsAlive(line) && upgrade_up_len == 0, "queued raw input entered the active service Init");
 }
 
 static void drainUpgradeSiblingClose(httpserver_chunked_fixture_t *fixture)
@@ -471,10 +443,6 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
     twfSetCase("HttpServer custom upgrade preserves independent service and wire with nested tails");
     httpserver_chunked_fixture_t fixture;
     fixtureSetupOwnedWire(&fixture);
-    fixture.chain                = memoryAllocateZero(sizeof(*fixture.chain) + sizeof(generic_pool_t *));
-    fixture.chain->workers_count = 1;
-    fixture.chain->line_pools[0] = fixture.lines.pools[0];
-    fixture.http->chain          = fixture.chain;
     httpserverSplitInitWorkers(tunnelGetState(fixture.http));
     upgrade_fixture      = &fixture;
     upgrade_up_len = upgrade_down_len = 0;
@@ -494,7 +462,7 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
     if (stop == 0)
     {
         twfRequire(lineIsAlive(fixture.line) && lineIsAlive(fixture.service), "raw upgrade closed a live association");
-        twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "raw upgrade bypassed its lifetime boundary");
+        twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "raw upgrade stopped mapping independent lines");
         twfRequireEqualText(upgrade_up, "ABCD", "raw upgrade reordered nested request data");
         twfRequireEqualText(upgrade_down,
                             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-test\r\n\r\nQR",
@@ -507,16 +475,31 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
         }
         fixtureFeed(&fixture, "E");
         tunnelDownStreamPayload(fixture.http, fixture.service, upgradeBuffer(fixture.line, "S"));
-        twfRequireEqualText(upgrade_up, "ABCDE", "bypassed request did not reach next");
-        tunnelUpStreamFin(fixture.http, fixture.line);
-        lineDestroy(fixture.line);
+        twfRequireEqualText(upgrade_up, "ABCDE", "upgrade lost request bytes on the service line");
+        for (int step = -1; step <= 0; ++step)
+        {
+            const size_t charge = kHttpServerUpgradeQueueChargeLimit + step * kSbufAllocationAlignment;
+            sbuf_t      *up     = httpTestChargedBuffer(charge);
+            sbuf_t      *down   = httpTestChargedBuffer(charge);
+            sbufSetLength(up, 1);
+            sbufSetLength(down, 1);
+            sbufGetMutablePtr(up)[0]   = (uint8_t) ('G' + step);
+            sbufGetMutablePtr(down)[0] = (uint8_t) ('U' + step);
+            tunnelUpStreamPayload(fixture.http, fixture.line, up);
+            tunnelDownStreamPayload(fixture.http, fixture.service, down);
+        }
+        twfRequireEqualText(upgrade_up, "ABCDEFG", "upgrade rejected a fitting request");
+        twfRequireEqualText(upgrade_down + upgrade_down_len - 3, "STU", "upgrade rejected a fitting reply");
+        tunnelCloseFrom(fixture.prev, fixture.line, NULL);
         drainUpgradeSiblingClose(&fixture);
         twfRequireEqualU32(fixture.trace.next_finish, 1, "raw wire close did not finish its separate service");
     }
     else
     {
         drainUpgradeSiblingClose(&fixture);
-        twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "failed upgrade incorrectly bypassed");
+        twfRequire(! lineCanStartWork(fixture.line, fixture.http) &&
+                       ! tunnelIsTransparentForLine(fixture.http, fixture.line),
+                   "failed upgrade retained a forwarding route");
         twfRequireEqualU32(fixture.trace.prev_finish, 1, "failed upgrade did not finish previous direction");
         twfRequireEqualU32(fixture.trace.next_finish, stop == 1 ? 0 : 1, "failed upgrade violated Finish direction");
     }
@@ -554,7 +537,7 @@ static void caseEmptyResponsePayloadDoesNotTerminate(bool queued)
     }
     twfRequireEqualText((char *) wire, "1\r\nA\r\n1\r\nB\r\n", "empty input ended the response");
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
-    tunnelDownStreamFin(fixture.http, fixture.line);
+    tunnelCloseFrom(fixture.next, fixture.line, NULL);
     fixture.retired = true;
     twfRequireEqualText((char *) wire, "1\r\nA\r\n1\r\nB\r\n0\r\n\r\n", "Finish did not emit one final chunk");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "response Finish was not forwarded");
@@ -581,7 +564,7 @@ static void chunkedPayloadSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
     twfRequire(sbufGetRecalculateChecksum(buf), "HTTP chunk suffix lost the payload checksum request");
     twfPrevPayload(prev, line, buf);
     if (chunked_close_after_payload)
-        tunnelUpStreamFin(prev->next, line);
+        tunnelCloseFrom(prev, line, NULL);
 }
 
 static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separate_prefix, bool close_after_payload)
@@ -639,8 +622,10 @@ static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separa
                        close_after_payload ? 1 : 0,
                        "HTTP chunk callback closure did not finish next exactly once");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "HTTP chunk reflected Finish toward the closed downstream side");
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed its borrowed chunk transport line");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "HTTP chunk callback guard leaked a line reference");
+    twfRequire(lineIsAlive(fixture.line) != close_after_payload, "chunk transport ignored its owner close");
+    twfRequireEqualU32(twfLineRefCount(fixture.line),
+                       close_after_payload ? 1 : 2,
+                       "HTTP chunk callback guard leaked a line reference");
     fixtureTeardown(&fixture);
 }
 
@@ -684,8 +669,10 @@ static void caseWaitingResponseLimit(unsigned mode, bool charge_limit)
     twfRequire(! submitWaitingPayload(&fixture, mode, pendingBuffer(fixture.line, 1, 1, 'B')),
                "waiting response overflow was accepted");
     fixture.retired = true;
-    twfRequireEqualText(fixture.trace.seq, "Ff", "overflow did not close both directions in order");
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed a borrowed line on overflow");
+    /* From a downward callback the upstream notification queues. An
+     * independent encoder call can deliver both inline. */
+    twfRequireEqualText(fixture.trace.seq, mode == 4 ? "Ff" : "fF", "overflow lost an initialized side");
+    twfRequire(! lineIsAlive(fixture.line), "overflow retained a live managed line");
     fixtureTeardown(&fixture);
 }
 
@@ -723,13 +710,71 @@ static void caseDirectResponseReentry(void)
     fixtureTeardown(&fixture);
 }
 
+static struct
+{
+    unsigned inject_on;
+    unsigned writes;
+    uint32_t length;
+} response_order;
+
+static void checkResponseOrder(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    const unsigned write = ++response_order.writes;
+    if (write >= 2 && write <= 4)
+    {
+        const char body[] = "ABC";
+        twfRequire(sbufGetLength(buf) == 6 && sbufGetRawPtr(buf)[3] == body[write - 2],
+                   "waiting response overtook a queued body");
+    }
+    if (write == 5)
+        twfRequire(sbufGetLength(buf) > response_order.length && sbufGetRawPtr(buf)[sbufGetLength(buf) - 3] == 'D',
+                   "last accepted response did not arrive intact");
+    lineReuseBuffer(line, buf);
+    if (write != response_order.inject_on)
+        return;
+    sbuf_t *next = httpTestChargedBuffer(kHttpServerPendingCharge + kSbufAllocationAlignment);
+    sbufSetLength(next, response_order.length);
+    memorySet(sbufGetMutablePtr(next), 'D', response_order.length);
+    tunnelDownStreamPayload(prev->next, line, next);
+    twfRequire(lineCanStartWork(line, prev->next) && response_order.writes == write,
+               "ready response ran or was refused during an earlier handoff");
+}
+
+static void caseQueuedResponse(void)
+{
+    for (unsigned write = 1; write <= 2; ++write)
+    {
+        twfSetCase("HttpServer finishes older responses before a large queued response");
+        httpserver_chunked_fixture_t fixture;
+        fixtureSetup(&fixture);
+        httpserver_lstate_t *ls                                             = lineGetState(fixture.line, fixture.http);
+        ((httpserver_tstate_t *) tunnelGetState(fixture.http))->status_code = 200;
+        fixture.prev->fnPayloadD                                            = checkResponseOrder;
+        ls->h1_headers_parsed                                               = false;
+        response_order.inject_on                                            = write;
+        response_order.writes                                               = 0;
+        response_order.length                                               = kHttpServerPendingBytes + 1U;
+        for (char body = 'A'; body <= 'C'; ++body)
+        {
+            if (body == 'C')
+                ls->h1_headers_parsed = true;
+            tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, 1, 1, body));
+        }
+        twfRequireEqualU32(response_order.writes, 5, "response drain missed a handoff");
+        twfRequire(lineIsAlive(fixture.line) && ! fixture.trace.prev_finish && ! fixture.trace.next_finish,
+                   "ready response was charged against the startup queue");
+        bufferbudgetAssertEmpty(&ls->pending_down_budget);
+        fixtureTeardown(&fixture);
+    }
+}
+
 static unsigned finish_on_write;
 
 static void finishFromPause(tunnel_t *next, line_t *line)
 {
-    tunnelPrevDownStreamFinish(next, line);
-    twfRequire(! lineIsAlive(line), "nested Finish returned before the wire owner destroyed the line");
-    twfRequireLineStateZeroed(line, next->prev, "nested Finish retained the HTTP response");
+    tunnelCloseFrom(next, line, NULL);
+    twfRequire(! lineCanStartWork(line, next) && lineTunnelIsAttached(line, next->prev),
+               "service close entered the opposite direction during Pause");
 }
 
 static void pauseDuringResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
@@ -791,8 +836,7 @@ static void caseFinishDuringResponse(bool queued, bool during_body)
 static void closeDuringUpgrade(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
     twfPrevPayload(prev, line, buf);
-    tunnelNextUpStreamFinish(prev, line);
-    lineDestroy(line);
+    tunnelCloseFrom(prev, line, NULL);
 }
 
 static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
@@ -849,7 +893,7 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
         }
         if (pending_drain_mode == 2)
         {
-            tunnelUpStreamFin(http, line);
+            tunnelCloseFrom(prev, line, NULL);
             return;
         }
         tunnelDownStreamPayload(http, line, pendingBuffer(line, 1, 1, 'C'));
@@ -862,7 +906,7 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
                    "handed-off payload retained its queue charge");
         if (pending_drain_mode == 3)
         {
-            tunnelUpStreamFin(http, line);
+            tunnelCloseFrom(prev, line, NULL);
             return;
         }
         tunnelDownStreamPayload(http, line, pendingBuffer(line, 1, 1, 'D'));
@@ -939,6 +983,7 @@ int main(void)
     caseChunkedSuffixTailroom(1, true, false, true);
     caseChunkedSuffixTailroom(0, false, true, true);
     caseDirectResponseReentry();
+    caseQueuedResponse();
     for (unsigned mode = 0; mode < 4; ++mode)
         casePendingDrainReentry(mode);
     for (unsigned mode = 0; mode < 5; ++mode)

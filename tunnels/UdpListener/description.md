@@ -243,7 +243,10 @@ The UDP destination context carries the local destination IP and logical listene
 
 #### Establishment semantics
 
-A new peer line is created on the first packet. The line becomes established only when a downstream `est` callback reaches `UdpListener` from the next node.
+The first accepted datagram creates a line. If the line remains open
+and reads are enabled, the listener forwards that datagram after Init.
+A downstream Est marks the line established. The first send can precede
+that notification.
 
 #### Pause behavior
 
@@ -265,7 +268,10 @@ Current timeouts:
 - about `30 seconds` after the first packet for a newly created peer line
 - about `300 seconds` for active peers after traffic continues
 
-If the peer line expires, the line is finished upstream and destroyed.
+On expiry the listener removes the peer from the idle table and initiates
+close. A new datagram from the same peer can create a new line. If the
+worker refuses the first idle timer or the next node rejects Init, the
+listener drops the first datagram and leaves no stale peer.
 
 #### Dynamic endpoint provider
 
@@ -293,9 +299,12 @@ port must also match exactly; source port zero pins the first valid sender and a
 later ports must match that pin. Mismatching datagrams are silently dropped and
 never close or message the TCP control association.
 
-On quiesce, new endpoint opens and activations are refused. On each worker, the listener detaches endpoint WIO callbacks
-before drain, removes the endpoint from its worker-local registry, and uses one idempotent close path to finish and
-destroy any provider-owned dynamic line. This inventory is separate from the ordinary socket-manager peer table.
+Closing a dynamic endpoint immediately disables its handle and socket.
+A close requested from a control callback can finish the UDP line on a
+later owner turn. If the next node finishes only the UDP line, an active
+endpoint can accept a new line from its pinned peer. Quiescence stops
+opens and activations. Worker shutdown drains the remaining endpoints
+independently of the static peer table.
 
 #### Whitelist, blacklist, and balance behavior
 
@@ -333,4 +342,6 @@ Pressure before assembly retains the existing drop policy, without a UDP retry q
 
 The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the final expanded/merged chain. No end-to-end zero-copy or measured performance gain is promised.
 
-Static listener retirement closes admission before notifying peer-owner workers. A canceled notification leaves the existing finite idle deadline and shutdown drain responsible; retired traffic cannot refresh or create peers. Dynamic endpoints detach their handle, WIO and owned line together.
+Static listener retirement stops admission before notifying each worker.
+Canceled notifications leave existing peers to expire or drain during
+shutdown. Retired traffic cannot create peers or refresh deadlines.

@@ -6,7 +6,7 @@ void testerserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
     testerserver_lstate_t *ls = lineGetState(l, t);
-    const char            *failure_reason;
+    const char            *failure_reason = NULL;
 
     if (ts->packet_mode)
     {
@@ -24,14 +24,8 @@ void testerserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     {
         failure_reason = "received finish before sending the full response sequence";
     }
-    else
-    {
-        testerserverLinestateDestroy(ls);
-        return;
-    }
-
-    // Finish is terminal for this endpoint. Orderly process shutdown may defer
-    // line reclamation, but this callback must not leave live per-line state.
+    /* Finish already owns retirement, including an incomplete exchange. */
     testerserverLinestateDestroy(ls);
-    testerserverFail(t, l, failure_reason);
+    if (failure_reason != NULL)
+        testerserverReportFailure(l, failure_reason);
 }

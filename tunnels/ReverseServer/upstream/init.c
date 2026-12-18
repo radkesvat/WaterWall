@@ -1,22 +1,30 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *reverse_line)
+void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(reverse_line);
+    address_context_t *destination = lineGetDestinationAddressContext(line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, reverse_line);
+        tunnelCloseFrom(t, line, NULL);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
-    reverseserver_lstate_t *reverse_state = lineGetState(reverse_line, t);
+    // Reverse links, including migrated companions, arrive through this
+    // node's own PipeTunnel. The user Bridge selects this endpoint directly.
+    const bool              user  = ! lineTunnelIsAttached(line, t->prev);
+    reverseserver_lstate_t *state = reverseserverLinestateInitialize(t, line, user);
+    if (! user)
+    {
+        state->migrated = pipeIsCompanion(t, line);
+        tunnelPrevDownStreamEst(t, line);
+        return;
+    }
 
-    reverseserverLinestateInitialize(reverse_state, NULL, reverse_line);
-    reverse_state->migrated = pipeIsCompanion(t, reverse_line);
-
-    tunnelPrevDownStreamEst(t, reverse_line);
+    reverseserver_tstate_t *ts = tunnelGetState(t);
+    reverseserverEnterWaiting(&ts->workers[lineGetWID(line)].users, state);
+    tunnelPrevDownStreamEst(t, line);
+    reverseserverReconcileSource(t, line);
+    reverseserverMatchUser(t, line);
 }

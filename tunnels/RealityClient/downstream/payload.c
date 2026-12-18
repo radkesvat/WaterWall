@@ -23,11 +23,5 @@ void realityclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->handoff_completion_in_progress)
-    {
-        bufferstreamPush(&ls->read_stream, buf);
-        return;
-    }
-
     realityclientProcessDownstream(t, l, buf);
 }

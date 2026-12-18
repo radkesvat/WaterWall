@@ -31,7 +31,6 @@ typedef enum woverlapped_cancel_reason_e
     WOVERLAPPED_NOT_CANCELED,
     WOVERLAPPED_CANCEL_STOP,     // wioReadStop/write stop: socket stays open
     WOVERLAPPED_CANCEL_CLOSE,    // wioClose: socket is closing
-    WOVERLAPPED_CANCEL_SHUTDOWN, // loop destruction
 } woverlapped_cancel_reason_e;
 
 typedef struct woverlapped_s
@@ -88,16 +87,8 @@ void wioIocpRetireCompletedWithoutCallbacks(wio_t *io);
 
 // Record-aware cancellation. Marks matching posted records and issues CancelIoEx.
 // Records are not freed here; their completion packets still arrive and retire
-// them. Only records not already canceled are (re)marked, so the first reason
-// (e.g. CLOSE) wins over a later STOP from wioDel.
+// them. Previously canceled records retain their original reason.
 void wioIocpCancel(wio_t *io, int event_mask, woverlapped_cancel_reason_e reason);
-
-// True once a deferred-finalized wio_t has no remaining kernel references.
-bool wioIocpCanFinalize(wio_t *io);
-
-// Finalize a deferred wio_t if its pending-loop cursor and all operation records
-// have released it. May return io to its pool; callers must not touch io after.
-void wioIocpFinalizeDeferred(wio_t *io);
 
 #if defined(WATERWALL_IOCP_TEST_HOOKS)
 // --- test-only AcceptEx fault injection ----------------------------------------
@@ -110,6 +101,10 @@ uint32_t wioIocpTestPendingAcceptExFailures(void);
 // Test-only direct stream syscall wrapper and a post-settlement callback seam.
 void     wioIocpTestSetDirectStreamSendHook(int (*hook)(wio_t *io, const char *data, int length));
 void     wioIocpTestSetAfterDirectSendHook(void (*hook)(wio_t *io));
+// One-shot errors after a blocked direct send. Exercise registration and
+// the rollback of a published send record without exhausting native resources.
+void wioIocpTestFailNextAssociation(int error);
+void wioIocpTestFailNextSend(int error);
 #endif
 
 #endif

@@ -66,56 +66,16 @@ bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings)
     }
 }
 
-void headerserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
+void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first)
 {
-    lineRef(l);
-
-    headerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kHeaderServerPhaseNone)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    bool close_next = ls->phase == kHeaderServerPhaseEstablished;
-
-    headerserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    lineUnref(l);
-}
-
-void headerserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
-{
-    lineRef(l);
-
-    headerserverLinestateDestroy(lineGetState(l, t));
-    tunnelPrevDownStreamFinish(t, l);
-
-    lineUnref(l);
-}
-
-void headerserverCloseLineFromProtocolError(tunnel_t *t, line_t *l)
-{
-    lineRef(l);
-
-    headerserver_lstate_t *ls         = lineGetState(l, t);
-    bool                   close_next = ls->phase == kHeaderServerPhaseEstablished;
-
-    headerserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    if (lineIsAlive(l))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-    lineUnref(l);
+    headerserver_lstate_t       *ls = lineGetState(l, t);
+    const headerserver_tstate_t *ts = tunnelGetState(t);
+    /* A queued datagram can reinstall a route captured before this Init.
+     * Decide on the incoming offer before a later selector changes it. */
+    const bool rewrite_datagrams =
+        ts->override_mode == kHeaderServerOverrideModeConstant &&
+        (addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) & kAddressContextTransportUdp) != 0;
+    nextinitgateOpen(&ls->gate, t, l, first);
+    if (! rewrite_datagrams)
+        tunnelMakeTransparent(t, l, headerserverLinestateDestroy);
 }

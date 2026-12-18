@@ -191,33 +191,26 @@ The download line exists mainly so the remote side has a dedicated return path f
 
 #### Establishment, ordering and close
 
-Transport Est from either child is forwarded to the main application exactly once,
-using this node's notification latch. A synchronous Est inside the first child's
-Init waits only until both adjacent child Init calls have admitted their identities;
-there is no pairing-handshake gate. Valid payload after that Init can proceed before
-Est. An Est callback can safely submit the first payload or close the pair.
+The client prepares both transport lines before sending either `Init`. The
+first transport `Est` reaches the application once. Valid payload can proceed
+before `Est`. Both introductions for a ready first input are submitted before
+either transport can respond. Later input follows the upload introduction.
 
-The temporary upload FIFO holds input behind Init, intro ordering, or child Pause,
-with inclusive limits of 2 MiB logical bytes and 8 MiB queue charge. First-intro publication precedes callbacks, and input nested during
-the download intro follows the older upload intro with the same pair ID. An admitted
-input can finish through Pause. A later release of Init backlog respects aggregate
-child pressure; one child Resume cannot clear another child's outstanding Pause.
-Application read Pause received before the download child exists is applied after
-its Init, unless a later Resume cancels it. Once that child is initialized, every
-application read Pause/Resume maps directly to it, including repeated notifications.
-Ready payload otherwise forwards directly without a transport queue.
+The temporary upload FIFO holds input during child pressure or replay. It
+allows up to 2 MiB of logical bytes and 8 MiB of queue charge. An admitted
+batch may complete during `Pause`. Replay checks pressure between writes.
+The application resumes only after both children release pressure and older
+input has drained. Every application read `Pause` or `Resume` reaches download
+in order behind its `Init`, including repeats. Ready payload otherwise
+forwards directly. The client stays active to map data, pressure and closure
+between the borrowed main line and its owned children.
 
-The client remains active for the lifetime of the pair: mapping payload, pressure
-and Finish between the borrowed main line and its owned children cannot use permanent
-same-line bypass. Aggregate child pressure and Init-backlog gating are endpoint
-responsibilities, even when this node sits in the middle of the configured chain.
+Once both intros have been submitted, upload `Finish` retires only that
+line. Main and download remain available for the response. Download `Finish`
+closes a live application. Transport loss before upload intro submission
+aborts setup while the application is active.
 
-Once both intros have been submitted, upload Finish retires only the upload line;
-the main and download lines remain available for the response. Download or main
-Finish closes the remaining association. Transport loss before upload intro
-submission aborts setup while the application is active.
-
-When the application finishes after both child Inits, the client detaches the
+When the application finishes after both child Inits have been submitted, the client detaches the
 borrowed main line. If upload data remains, the client publishes any pending
 intros with their shared pair ID and drains admitted bytes in order, observing
 each transport's Pause. It releases the application's download read hold, then

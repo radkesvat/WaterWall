@@ -16,6 +16,7 @@
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "iowatcher.h"
 #include "tricks/firstsni/trick.h"
@@ -192,7 +193,7 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
     discard hostname_length;
     generator_calls++;
 
-    sbuf_t  *hello      = bufferpoolGetSmallBuffer(getWorkerBufferPool(getWID()));
+    sbuf_t  *hello      = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
     uint32_t hello_len  = generated_hello_len;
     uint32_t record_len = hello_len;
     sbufSetLength(hello, hello_len);
@@ -331,26 +332,11 @@ static void receiveReal(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
 }
 
-static line_t makeTestLineForWorker(wid_t wid)
-{
-    line_t line = {0};
-    atomicStoreU32Relaxed(&line.refc, 1);
-    memorySet(line.active_tunnels_mask, 0xFF, sizeof(line.active_tunnels_mask));
-    line.alive = true;
-    line.wid   = wid;
-    return line;
-}
-
-static line_t makeTestLine(void)
-{
-    return makeTestLineForWorker(0);
-}
-
 static sbuf_t *makeTcpPacketForSourcePort(uint16_t src_port, uint32_t seq, uint8_t flags, const uint8_t *payload,
                                           uint16_t payload_len)
 {
     uint16_t packet_len = (uint16_t) (sizeof(struct ip_hdr) + sizeof(struct tcp_hdr) + payload_len);
-    sbuf_t  *buf        = bufferpoolGetSmallBuffer(getWorkerBufferPool(getWID()));
+    sbuf_t  *buf        = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
     sbufSetLength(buf, packet_len);
 
     uint8_t *packet = sbufGetMutablePtr(buf);
@@ -477,12 +463,15 @@ static tunnel_t *createTestTunnel(tunnel_t *normal, tunnel_t *real)
     static char   real_name[] = "real-branch";
     static node_t real_node   = {.name = real_name};
 
-    tunnel_t *t = memoryAllocateAlignedZero(sizeof(tunnel_t) + sizeof(ipmanipulator_tstate_t), kCpuLineCacheSize);
+    tunnel_t *t = tunnelCreate(NULL, sizeof(ipmanipulator_tstate_t), 0);
     require(t != NULL, "failed to allocate test tunnel");
 
-    t->tstate_size                = sizeof(ipmanipulator_tstate_t);
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
-    t->next                       = normal;
+    normal->onIndex = real->onIndex = tunnelDefaultOnIndex;
+    tunnelBind(t, normal);
+    tunnelBindDown(t, real);
+    tunnel_t *path[] = {t, normal, real};
+    discard   twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
     normal->fnPayloadU            = receiveNormal;
     real->fnPayloadU              = receiveReal;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -514,7 +503,8 @@ static void destroyTestTunnel(tunnel_t *t)
     firstsnitrickDestroyState(t);
     smugglesnitrickDestroyState(t);
     overlapsnitrickDestroyState(t);
-    memoryFreeAligned(t);
+    twfChainDestroy(t->chain);
+    tunnelDestroy(t);
 }
 
 static void resetCounters(void)
@@ -656,7 +646,7 @@ static void testFirstSniNonTlsBurstFallsThroughImmediately(void)
     tunnel_t  normal = {0};
     tunnel_t  real   = {0};
     tunnel_t *t      = createTestTunnel(&normal, &real);
-    line_t    line   = makeTestLine();
+    line_t   *line   = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   payload[128];
 
     memorySet(payload, 0x91, sizeof(payload));
@@ -668,10 +658,10 @@ static void testFirstSniNonTlsBurstFallsThroughImmediately(void)
         ipmanipulator_tls_capture_slot_t capture = {0};
         sbuf_t *packet = makeTcpPacketWithSeq(seq, TCP_ACK | TCP_PSH, payload, sizeof(payload));
 
-        require(ipmanipulatorCaptureTlsClientHello(t, &line, packet, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
+        require(ipmanipulatorCaptureTlsClientHello(t, line, packet, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
                     kIpManipulatorTlsCaptureStatusMiss,
                 "first-sni delayed a non-TLS packet");
-        tunnelNextUpStreamPayload(t, &line, packet);
+        tunnelNextUpStreamPayload(t, line, packet);
         seq += sizeof(payload);
     }
 
@@ -697,7 +687,7 @@ static void testFirstSniFragmentedClientHelloCapture(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t                          *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1705] = {0};
     uint16_t  hello_len       = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "first.example");
     uint16_t  first_len       = 900;
@@ -708,12 +698,12 @@ static void testFirstSniFragmentedClientHelloCapture(void)
     resetCounters();
 
     sbuf_t *first = makeTcpPacketWithSeq(first_seq, TCP_ACK | TCP_PSH, hello_buf, first_len);
-    require(ipmanipulatorCaptureTlsClientHello(t, &line, first, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
+    require(ipmanipulatorCaptureTlsClientHello(t, line, first, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
                 kIpManipulatorTlsCaptureStatusPending,
             "first-sni did not start capture from a recognizable fragmented ClientHello");
 
     sbuf_t *second = makeTcpPacketWithSeq(first_seq + first_len, TCP_ACK | TCP_PSH, hello_buf + first_len, second_len);
-    require(ipmanipulatorCaptureTlsClientHello(t, &line, second, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
+    require(ipmanipulatorCaptureTlsClientHello(t, line, second, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
                 kIpManipulatorTlsCaptureStatusReady,
             "first-sni did not complete an in-order fragmented ClientHello");
     require(capture.captured_packets_count == 2, "first-sni captured the wrong segment count");
@@ -733,7 +723,7 @@ static void testFirstSniRejectsIpv4Fragments(void)
     tunnel_t  normal            = {0};
     tunnel_t  real              = {0};
     tunnel_t *t                 = createTestTunnel(&normal, &real);
-    line_t    line              = makeTestLine();
+    line_t   *line              = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[256]    = {0};
     uint16_t  hello_len         = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "fragment.example");
     uint16_t  fragment_fields[] = {IP_MF, 1U};
@@ -747,11 +737,11 @@ static void testFirstSniRejectsIpv4Fragments(void)
         struct ip_hdr *ip     = (struct ip_hdr *) sbufGetMutablePtr(packet);
         IPH_OFFSET_SET(ip, lwip_htons(fragment_fields[i]));
 
-        require(ipmanipulatorCaptureTlsClientHello(t, &line, packet, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
+        require(ipmanipulatorCaptureTlsClientHello(t, line, packet, kIpManipulatorTlsCaptureKindFirstSni, &capture) ==
                     kIpManipulatorTlsCaptureStatusMiss,
                 i == 0 ? "first-sni entered TLS capture for an MF first fragment"
                        : "first-sni entered TLS capture for a nonzero-offset fragment");
-        tunnelNextUpStreamPayload(t, &line, packet);
+        tunnelNextUpStreamPayload(t, line, packet);
     }
 
     require(normal_packets_count == 2, "first-sni did not fail IPv4 fragments open in arrival order");
@@ -769,7 +759,7 @@ static void testFirstSniCompleteTranscriptOrdering(void)
     tunnel_t  normal         = {0};
     tunnel_t  real           = {0};
     tunnel_t *t              = createTestTunnel(&normal, &real);
-    line_t    line           = makeTestLine();
+    line_t   *line           = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[256] = {0};
     uint8_t   tail_payload   = 0x7E;
     uint16_t  hello_len      = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "real.example");
@@ -786,17 +776,17 @@ static void testFirstSniCompleteTranscriptOrdering(void)
     resetCounters();
 
     sbuf_t *syn = makeTcpPacketWithSeq(start_seq, TCP_SYN, NULL, 0);
-    require(! firstsnitrickUpStreamPayload(t, &line, syn), "first-sni consumed the opening SYN");
-    lineReuseBuffer(&line, syn);
+    require(! firstsnitrickUpStreamPayload(t, line, syn), "first-sni consumed the opening SYN");
+    lineReuseBuffer(line, syn);
 
     uint32_t hello_seq = start_seq + 1U;
-    require(firstsnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(hello_seq, TCP_ACK | TCP_PSH, hello_buf, hello_len)),
-            "first-sni did not consume the ClientHello transcript");
+    require(
+        firstsnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq, TCP_ACK | TCP_PSH, hello_buf, hello_len)),
+        "first-sni did not consume the ClientHello transcript");
     require(normal_packets_count == 1, "first-sni did not emit exactly the immediate first replay");
 
     require(
-        firstsnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(hello_seq + hello_len, TCP_ACK, &tail_payload, 1)),
+        firstsnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq + hello_len, TCP_ACK, &tail_payload, 1)),
         "first-sni did not retain the post-ClientHello tail");
     require(normal_packets_count == 1, "first-sni released the tail before transcript completion");
 
@@ -826,14 +816,14 @@ static void testNonTlsCaptureFallsThrough(void)
     tunnel_t             normal = {0};
     tunnel_t             real   = {0};
     tunnel_t            *t      = createTestTunnel(&normal, &real);
-    line_t               line   = makeTestLine();
+    line_t              *line   = tunnelchainGetWorkerPacketLine(t->chain, 0);
     static const uint8_t http[] = "POST / HTTP/1.1\r\n";
 
     resetCounters();
-    warmFlow(t, &line, 1000);
+    warmFlow(t, line, 1000);
     sbuf_t *packet = makeTcpPacketWithSeq(1001, TCP_ACK, http, (uint16_t) (sizeof(http) - 1));
-    require(! smugglesnitrickUpStreamPayload(t, &line, packet), "non-TLS capture packet was consumed");
-    lineReuseBuffer(&line, packet);
+    require(! smugglesnitrickUpStreamPayload(t, line, packet), "non-TLS capture packet was consumed");
+    lineReuseBuffer(line, packet);
 
     ipmanipulator_tstate_t      *state = tunnelGetState(t);
     ipmanipulator_smuggle_flow_t flow  = {0};
@@ -851,17 +841,17 @@ static void testSingleSegmentExactLengthSuccess(void)
     tunnel_t  normal         = {0};
     tunnel_t  real           = {0};
     tunnel_t *t              = createTestTunnel(&normal, &real);
-    line_t    line           = makeTestLine();
+    line_t   *line           = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[100] = {0};
     uint16_t  hello_len      = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "real.example");
     uint32_t  start_seq      = 5000;
 
     resetCounters();
     generated_hello_len = hello_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t hello_seq = start_seq + 1;
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, hello_buf, hello_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, hello_buf, hello_len)),
             "single segment ClientHello was not consumed");
 
     require(generator_calls == 1, "generator was not called once");
@@ -881,7 +871,7 @@ static void testTwoSegmentChromeSizedClientHello(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1705] = {0};
     uint16_t  total_hello_len = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "chrome.real.example");
     uint16_t  seg0_len        = 1300;
@@ -890,18 +880,18 @@ static void testTwoSegmentChromeSizedClientHello(void)
 
     resetCounters();
     generated_hello_len = total_hello_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
     uint32_t seg1_seq = seg0_seq + seg0_len;
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "segment 0 was not consumed as pending");
     require(real_packets_count == 0, "segment 0 emitted real packet prematurely");
     require(normal_packets_count == 0, "segment 0 emitted fake packet prematurely");
 
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
+                t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
             "segment 1 was not consumed on completion");
 
     require(generator_calls == 1, "generator was not called exactly once");
@@ -919,7 +909,7 @@ static void testTwoSegmentChromeSizedClientHello(void)
     memoryCopy(concat_payloads + seg0_len, normal_packets[1].payload, seg1_len);
 
     uint8_t expected_gen_buf[2000] = {0};
-    sbuf_t *expected_hello_sbuf    = smugglesnitrickGenerateTlsClientHello(t, &line);
+    sbuf_t *expected_hello_sbuf    = smugglesnitrickGenerateTlsClientHello(t, line);
     require(expected_hello_sbuf != NULL, "failed to generate expected TLS ClientHello");
     memoryCopy(expected_gen_buf, sbufGetRawPtr(expected_hello_sbuf), sbufGetLength(expected_hello_sbuf));
     reuseBuffer(expected_hello_sbuf);
@@ -935,8 +925,8 @@ static void testCrossWorkerCaptureFailsOpenOnOwnerWorkers(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    owner_line      = makeTestLineForWorker(0);
-    line_t    foreign_line    = makeTestLineForWorker(1);
+    line_t   *owner_line      = tunnelchainGetWorkerPacketLine(t->chain, 0);
+    line_t   *foreign_line    = tunnelchainGetWorkerPacketLine(t->chain, 1);
     uint8_t   hello_buf[1705] = {0};
     uint16_t  total_hello_len = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "worker.real.example");
     uint16_t  first_len       = 900;
@@ -949,15 +939,15 @@ static void testCrossWorkerCaptureFailsOpenOnOwnerWorkers(void)
     generated_hello_len = total_hello_len;
 
     testWorkerBindWID(0);
-    warmFlow(t, &owner_line, start_seq);
+    warmFlow(t, owner_line, start_seq);
     require(
-        smugglesnitrickUpStreamPayload(t, &owner_line, makeTcpPacketWithSeq(first_seq, TCP_ACK, hello_buf, first_len)),
+        smugglesnitrickUpStreamPayload(t, owner_line, makeTcpPacketWithSeq(first_seq, TCP_ACK, hello_buf, first_len)),
         "owner-worker ClientHello segment was not retained");
     require(normal_packets_count == 0, "owner-worker ClientHello segment was emitted before mismatch");
 
     testWorkerBindWID(1);
     require(smugglesnitrickUpStreamPayload(
-                t, &foreign_line, makeTcpPacketWithSeq(second_seq, TCP_ACK, hello_buf + first_len, second_len)),
+                t, foreign_line, makeTcpPacketWithSeq(second_seq, TCP_ACK, hello_buf + first_len, second_len)),
             "foreign-worker ClientHello segment did not fail open");
     require(normal_packets_count == 1 && normal_packets[0].wid == 1 && normal_packets[0].seq == second_seq,
             "foreign-worker ClientHello segment was not forwarded on its owner worker");
@@ -981,7 +971,7 @@ static void testCrossWorkerCaptureFailsOpenOnOwnerWorkers(void)
     require(flow.phase == kIpManipulatorSmuggleFlowPhasePassthrough,
             "cross-worker smuggle flow did not enter passthrough");
     requireNoActiveTlsSlots(tunnelGetState(t));
-    require(atomicLoadU32Relaxed(&owner_line.refc) == 1 && atomicLoadU32Relaxed(&foreign_line.refc) == 1,
+    require(atomicLoadU32Relaxed(&owner_line->refc) == 1 && atomicLoadU32Relaxed(&foreign_line->refc) == 1,
             "cross-worker capture leaked a line reference");
 
     destroyTestTunnel(t);
@@ -994,7 +984,7 @@ static void testNonZeroDelayBatchOrdering(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1705] = {0};
     uint16_t  total_hello_len = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "delay.example");
     uint16_t  seg0_len        = 1000;
@@ -1007,15 +997,15 @@ static void testNonZeroDelayBatchOrdering(void)
 
     resetCounters();
     generated_hello_len = total_hello_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
     uint32_t seg1_seq = seg0_seq + seg0_len;
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "seg0 failed");
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
+                t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
             "seg1 failed");
 
     /* Prior to processing the timer event, real packets were sent but fake batch segments are delayed in queue */
@@ -1024,7 +1014,7 @@ static void testNonZeroDelayBatchOrdering(void)
     require(normal_packets_count == 0, "fake batch segments emitted before timer expiry");
 
     require(
-        smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg1_seq + seg1_len, TCP_ACK, &tail_payload, 1)),
+        smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg1_seq + seg1_len, TCP_ACK, &tail_payload, 1)),
         "smuggle-sni did not retain the post-ClientHello tail");
     require(normal_packets_count == 0, "smuggle-sni released the tail before the fake transcript");
 
@@ -1058,7 +1048,7 @@ static void testOverlapSniCompleteTranscriptOrdering(void)
     tunnel_t  normal               = {0};
     tunnel_t  real                 = {0};
     tunnel_t *t                    = createTestTunnel(&normal, &real);
-    line_t    line                 = makeTestLine();
+    line_t   *line                 = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[kHelloLen] = {0};
     uint8_t   tail_payload         = 0x4B;
     uint32_t  start_seq            = 27000;
@@ -1079,9 +1069,9 @@ static void testOverlapSniCompleteTranscriptOrdering(void)
     resetCounters();
     generated_hello_len = kGeneratedHelloLen;
 
-    require(overlapsnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(start_seq, TCP_SYN, NULL, 0)),
+    require(overlapsnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(start_seq, TCP_SYN, NULL, 0)),
             "overlap-sni did not process the opening SYN");
-    require(overlapsnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, NULL, 0)),
+    require(overlapsnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, NULL, 0)),
             "overlap-sni did not process the warmup ACK");
     require(normal_packets_count == 2, "overlap-sni warmup output count mismatch");
 
@@ -1089,13 +1079,13 @@ static void testOverlapSniCompleteTranscriptOrdering(void)
     generated_hello_len = kGeneratedHelloLen;
 
     require(overlapsnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(hello_seq, TCP_ACK | TCP_PSH, hello_buf, kHeldLen)),
+                t, line, makeTcpPacketWithSeq(hello_seq, TCP_ACK | TCP_PSH, hello_buf, kHeldLen)),
             "overlap-sni did not retain the third packet");
     require(normal_packets_count == 0, "overlap-sni emitted the held packet prematurely");
 
     require(
         overlapsnitrickUpStreamPayload(
-            t, &line, makeTcpPacketWithSeq(hello_seq + kHeldLen, TCP_ACK | TCP_PSH, hello_buf + kHeldLen, current_len)),
+            t, line, makeTcpPacketWithSeq(hello_seq + kHeldLen, TCP_ACK | TCP_PSH, hello_buf + kHeldLen, current_len)),
         "overlap-sni did not construct its transcript from the held pair");
     require(generator_calls == 1, "overlap-sni did not generate one fake ClientHello");
     require(normal_packets_count == 2, "overlap-sni did not emit exactly its two immediate transcript packets");
@@ -1105,9 +1095,9 @@ static void testOverlapSniCompleteTranscriptOrdering(void)
                 normal_packets[1].tcp_flags == TCP_SYN,
             "overlap-sni fake SYN was not second");
 
-    require(overlapsnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(hello_seq + kHelloLen, TCP_ACK, &tail_payload, 1)),
-            "overlap-sni did not retain the post-transcript tail");
+    require(
+        overlapsnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq + kHelloLen, TCP_ACK, &tail_payload, 1)),
+        "overlap-sni did not retain the post-transcript tail");
     require(normal_packets_count == 2, "overlap-sni released the tail before delayed transcript entries");
 
     forceDelayBarrierDue(t, 12345, kIpManipulatorDelayBarrierOverlapSni);
@@ -1142,7 +1132,7 @@ static void testCompletedCaptureReleasesPrestartRemainderInOrder(void)
     tunnel_t  normal                           = {0};
     tunnel_t  real                             = {0};
     tunnel_t *t                                = createTestTunnel(&normal, &real);
-    line_t    line                             = makeTestLine();
+    line_t   *line                             = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[kClientHelloLen]       = {0};
     uint8_t   remainder_payload[kRemainderLen] = {0};
     uint32_t  start_seq                        = 999;
@@ -1154,13 +1144,13 @@ static void testCompletedCaptureReleasesPrestartRemainderInOrder(void)
     memorySet(remainder_payload, 0xE5, sizeof(remainder_payload));
     resetCounters();
     generated_hello_len = kClientHelloLen;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(remainder_seq, TCP_ACK, remainder_payload, sizeof(remainder_payload))),
+                t, line, makeTcpPacketWithSeq(remainder_seq, TCP_ACK, remainder_payload, sizeof(remainder_payload))),
             "prestart remainder packet was not consumed");
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(segment2_seq, TCP_ACK, hello_buf + kSegment1Len, kSegment2Len)),
+                t, line, makeTcpPacketWithSeq(segment2_seq, TCP_ACK, hello_buf + kSegment1Len, kSegment2Len)),
             "second ClientHello segment was not retained in prestart");
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -1172,7 +1162,7 @@ static void testCompletedCaptureReleasesPrestartRemainderInOrder(void)
     observed_prestart_seq   = remainder_seq;
 
     require(
-        smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(segment1_seq, TCP_ACK, hello_buf, kSegment1Len)),
+        smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(segment1_seq, TCP_ACK, hello_buf, kSegment1Len)),
         "first ClientHello segment did not complete capture from prestart");
 
     observed_prestart_state = NULL;
@@ -1201,7 +1191,7 @@ static void testFinFlushesPendingPrestartBeforeClose(void)
     tunnel_t  normal       = {0};
     tunnel_t  real         = {0};
     tunnel_t *t            = createTestTunnel(&normal, &real);
-    line_t    line         = makeTestLine();
+    line_t   *line         = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   payload[128] = {0};
     uint32_t  start_seq    = 50000;
     uint32_t  payload_seq  = start_seq + 1;
@@ -1209,10 +1199,10 @@ static void testFinFlushesPendingPrestartBeforeClose(void)
 
     memorySet(payload, 0xF6, sizeof(payload));
     resetCounters();
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     require(
-        smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(payload_seq, TCP_ACK, payload, sizeof(payload))),
+        smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(payload_seq, TCP_ACK, payload, sizeof(payload))),
         "prestart data packet was not consumed");
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -1221,8 +1211,8 @@ static void testFinFlushesPendingPrestartBeforeClose(void)
             "FIN test prestart slot did not retain one packet");
 
     sbuf_t *fin = makeTcpPacketWithSeq(fin_seq, TCP_FIN | TCP_ACK, NULL, 0);
-    require(! smugglesnitrickUpStreamPayload(t, &line, fin), "FIN packet was consumed");
-    tunnelNextUpStreamPayload(t, &line, fin);
+    require(! smugglesnitrickUpStreamPayload(t, line, fin), "FIN packet was consumed");
+    tunnelNextUpStreamPayload(t, line, fin);
 
     require(normal_packets_count == 2, "prestart data and FIN were not both forwarded");
     require(normal_packets[0].seq == payload_seq && normal_packets[0].payload_len == sizeof(payload),
@@ -1243,17 +1233,17 @@ static void testPendingPrestartTimeoutEntersPassthrough(void)
     tunnel_t  normal       = {0};
     tunnel_t  real         = {0};
     tunnel_t *t            = createTestTunnel(&normal, &real);
-    line_t    line         = makeTestLine();
+    line_t   *line         = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   payload[128] = {0};
     uint32_t  start_seq    = 25000;
     uint32_t  payload_seq  = start_seq + 1;
 
     memorySet(payload, 0xC3, sizeof(payload));
     resetCounters();
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     require(
-        smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(payload_seq, TCP_ACK, payload, sizeof(payload))),
+        smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(payload_seq, TCP_ACK, payload, sizeof(payload))),
         "prestart packet was not consumed as pending");
     require(normal_packets_count == 0, "pending prestart packet was emitted before timeout");
 
@@ -1276,7 +1266,7 @@ static void testPendingPrestartTimeoutEntersPassthrough(void)
     requireNoActiveTlsSlots(state);
 
     ipmanipulatorUpStreamPayload(
-        t, &line, makeTcpPacketWithSeq(payload_seq + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
+        t, line, makeTcpPacketWithSeq(payload_seq + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
     require(normal_packets_count == 2, "post-timeout packet was not forwarded immediately");
     requireNoActiveTlsSlots(state);
     require(generator_calls == 0, "generator was invoked after prestart timeout");
@@ -1289,7 +1279,7 @@ static void testPendingPrestartEvictionEntersPassthrough(void)
     tunnel_t  normal       = {0};
     tunnel_t  real         = {0};
     tunnel_t *t            = createTestTunnel(&normal, &real);
-    line_t    line         = makeTestLine();
+    line_t   *line         = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   payload[128] = {0};
     uint16_t  src_ports[]  = {12000, 12001, 12002};
     uint32_t  start_seqs[] = {31000, 32000, 33000};
@@ -1302,20 +1292,20 @@ static void testPendingPrestartEvictionEntersPassthrough(void)
 
     for (uint32_t i = 0; i < 2; ++i)
     {
-        warmFlowForSourcePort(t, &line, src_ports[i], start_seqs[i]);
+        warmFlowForSourcePort(t, line, src_ports[i], start_seqs[i]);
         require(smugglesnitrickUpStreamPayload(
                     t,
-                    &line,
+                    line,
                     makeTcpPacketForSourcePort(src_ports[i], start_seqs[i] + 1, TCP_ACK, payload, sizeof(payload))),
                 "prestart slot fill packet was not consumed");
     }
 
     require(normal_packets_count == 0, "prestart slot fill emitted a packet");
 
-    warmFlowForSourcePort(t, &line, src_ports[2], start_seqs[2]);
+    warmFlowForSourcePort(t, line, src_ports[2], start_seqs[2]);
     require(
         smugglesnitrickUpStreamPayload(
-            t, &line, makeTcpPacketForSourcePort(src_ports[2], start_seqs[2] + 1, TCP_ACK, payload, sizeof(payload))),
+            t, line, makeTcpPacketForSourcePort(src_ports[2], start_seqs[2] + 1, TCP_ACK, payload, sizeof(payload))),
         "replacement prestart packet was not consumed");
 
     require(normal_packets_count == 1, "prestart eviction did not emit the evicted packet exactly once");
@@ -1342,7 +1332,7 @@ static void testPendingPrestartEvictionEntersPassthrough(void)
 
     ipmanipulatorUpStreamPayload(
         t,
-        &line,
+        line,
         makeTcpPacketForSourcePort(
             src_ports[0], start_seqs[0] + 1 + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
     require(normal_packets_count == 2, "post-eviction packet was not forwarded immediately");
@@ -1356,7 +1346,7 @@ static void testPendingCaptureTimeout(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1500] = {0};
     uint16_t  total_len       = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "timeout.example");
     uint16_t  seg0_len        = 500;
@@ -1365,12 +1355,12 @@ static void testPendingCaptureTimeout(void)
 
     resetCounters();
     generated_hello_len = total_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
     uint32_t seg1_seq = seg0_seq + seg0_len;
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "seg0 failed");
     require(normal_packets_count == 0, "pending seg0 emitted prematurely");
 
@@ -1397,10 +1387,10 @@ static void testPendingCaptureTimeout(void)
     require(flow.delay_window_until_ms == 0, "capture timeout retained a delay window");
     requireNoActiveTlsSlots(state);
 
-    ipmanipulatorUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len));
+    ipmanipulatorUpStreamPayload(t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len));
     require(normal_packets_count == 2, "continuation after timeout did not pass through to normal branch");
 
-    ipmanipulatorUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len));
+    ipmanipulatorUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len));
     require(normal_packets_count == 3, "retransmission after timeout did not pass through to normal branch");
     requireNoActiveTlsSlots(state);
     require(generator_calls == 0, "generator was invoked after capture timeout");
@@ -1413,7 +1403,7 @@ static void testFinRstFlushesPendingCapture(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1500] = {0};
     uint16_t  total_len       = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "fin.example");
     uint16_t  seg0_len        = 500;
@@ -1421,19 +1411,19 @@ static void testFinRstFlushesPendingCapture(void)
 
     resetCounters();
     generated_hello_len = total_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "seg0 failed");
     require(normal_packets_count == 0, "pending seg0 emitted prematurely");
 
     /* Send upstream FIN on the flow while pending */
     uint32_t fin_seq = seg0_seq + seg0_len;
     sbuf_t  *fin     = makeTcpPacketWithSeq(fin_seq, TCP_FIN | TCP_ACK, NULL, 0);
-    require(! smugglesnitrickUpStreamPayload(t, &line, fin), "FIN packet was consumed");
-    lineReuseBuffer(&line, fin);
+    require(! smugglesnitrickUpStreamPayload(t, line, fin), "FIN packet was consumed");
+    lineReuseBuffer(line, fin);
 
     require(normal_packets_count == 1, "FIN did not flush pending capture packet to normal branch before close");
     require(normal_packets[0].seq == seg0_seq && normal_packets[0].payload_len == seg0_len,
@@ -1447,7 +1437,7 @@ static void testThreeSegmentSequenceWrapping(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1500] = {0};
     uint16_t  total_len       = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "wrap.example");
     uint16_t  seg0_len        = 500;
@@ -1457,19 +1447,19 @@ static void testThreeSegmentSequenceWrapping(void)
 
     resetCounters();
     generated_hello_len = total_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
     uint32_t seg1_seq = seg0_seq + seg0_len;
     uint32_t seg2_seq = seg1_seq + seg1_len;
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "seg0 failed");
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
+                t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len)),
             "seg1 failed");
     require(smugglesnitrickUpStreamPayload(
-                t, &line, makeTcpPacketWithSeq(seg2_seq, TCP_ACK, hello_buf + seg0_len + seg1_len, seg2_len)),
+                t, line, makeTcpPacketWithSeq(seg2_seq, TCP_ACK, hello_buf + seg0_len + seg1_len, seg2_len)),
             "seg2 failed");
 
     require(generator_calls == 1, "generator count != 1");
@@ -1491,15 +1481,15 @@ static void testLongerGeneratedRecordFallsThrough(void)
     tunnel_t  normal         = {0};
     tunnel_t  real           = {0};
     tunnel_t *t              = createTestTunnel(&normal, &real);
-    line_t    line           = makeTestLine();
+    line_t   *line           = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[120] = {0};
     uint16_t  hello_len      = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "small.example");
 
     resetCounters();
     generated_hello_len = hello_len + 50; /* longer generated record */
-    warmFlow(t, &line, 1000);
+    warmFlow(t, line, 1000);
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(1001, TCP_ACK, hello_buf, hello_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(1001, TCP_ACK, hello_buf, hello_len)),
             "oversize fake ClientHello capture was not handled");
 
     require(generator_calls == 1, "generator retried");
@@ -1515,15 +1505,15 @@ static void testShorterGeneratedRecordFallsThrough(void)
     tunnel_t  normal         = {0};
     tunnel_t  real           = {0};
     tunnel_t *t              = createTestTunnel(&normal, &real);
-    line_t    line           = makeTestLine();
+    line_t   *line           = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[120] = {0};
     uint16_t  hello_len      = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "small.example");
 
     resetCounters();
     generated_hello_len = hello_len - 20; /* shorter generated record */
-    warmFlow(t, &line, 1000);
+    warmFlow(t, line, 1000);
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(1001, TCP_ACK, hello_buf, hello_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(1001, TCP_ACK, hello_buf, hello_len)),
             "shorter fake ClientHello capture was not handled");
 
     require(generator_calls == 1, "generator retried");
@@ -1539,7 +1529,7 @@ static void testGeneratedRecordWithTrailingBytesFailsOpen(void)
     tunnel_t  normal         = {0};
     tunnel_t  real           = {0};
     tunnel_t *t              = createTestTunnel(&normal, &real);
-    line_t    line           = makeTestLine();
+    line_t   *line           = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[140] = {0};
     uint16_t  hello_len      = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "trailing-fake.example");
     uint32_t  hello_seq      = 7001;
@@ -1548,9 +1538,9 @@ static void testGeneratedRecordWithTrailingBytesFailsOpen(void)
     generated_hello_len  = hello_len;
     generated_record_len = hello_len - 20;
     generator_mode       = kTestTlsGeneratorModeTrailingBytes;
-    warmFlow(t, &line, hello_seq - 1);
+    warmFlow(t, line, hello_seq - 1);
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, hello_buf, hello_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(hello_seq, TCP_ACK, hello_buf, hello_len)),
             "generated trailing-bytes failure did not consume the captured packet");
 
     require(generator_calls == 1, "trailing-bytes generator was not called exactly once");
@@ -1575,7 +1565,7 @@ static void testTrailingPayloadAfterClientHello(void)
     tunnel_t  normal             = {0};
     tunnel_t  real               = {0};
     tunnel_t *t                  = createTestTunnel(&normal, &real);
-    line_t    line               = makeTestLine();
+    line_t   *line               = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[200]     = {0};
     uint16_t  record_len         = buildTlsClientHelloPayload(hello_buf, 100, "trail.example");
     uint16_t  extra_trailing_len = 50;
@@ -1585,9 +1575,9 @@ static void testTrailingPayloadAfterClientHello(void)
 
     resetCounters();
     generated_hello_len = record_len;
-    warmFlow(t, &line, 2000);
+    warmFlow(t, line, 2000);
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(2001, TCP_ACK, hello_buf, total_segment_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(2001, TCP_ACK, hello_buf, total_segment_len)),
             "trailing payload ClientHello was not consumed");
 
     require(generator_calls == 1, "generator count != 1");
@@ -1609,7 +1599,7 @@ static void testFragmentDiscontinuityFailsOpen(void)
     tunnel_t  normal          = {0};
     tunnel_t  real            = {0};
     tunnel_t *t               = createTestTunnel(&normal, &real);
-    line_t    line            = makeTestLine();
+    line_t   *line            = tunnelchainGetWorkerPacketLine(t->chain, 0);
     uint8_t   hello_buf[1500] = {0};
     uint16_t  total_len       = buildTlsClientHelloPayload(hello_buf, sizeof(hello_buf), "discont.example");
     uint16_t  seg0_len        = 500;
@@ -1617,15 +1607,15 @@ static void testFragmentDiscontinuityFailsOpen(void)
 
     resetCounters();
     generated_hello_len = total_len;
-    warmFlow(t, &line, start_seq);
+    warmFlow(t, line, start_seq);
 
     uint32_t seg0_seq = start_seq + 1;
     uint32_t bad_seq  = seg0_seq + seg0_len + 100; /* sequence discontinuity */
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len)),
             "seg0 failed");
 
-    require(smugglesnitrickUpStreamPayload(t, &line, makeTcpPacketWithSeq(bad_seq, TCP_ACK, hello_buf + seg0_len, 500)),
+    require(smugglesnitrickUpStreamPayload(t, line, makeTcpPacketWithSeq(bad_seq, TCP_ACK, hello_buf + seg0_len, 500)),
             "discontinuous seg1 was not consumed via bypass");
 
     require(real_packets_count == 0, "discontinuity emitted real packet");

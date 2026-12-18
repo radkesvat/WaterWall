@@ -40,10 +40,11 @@ struct enet_association_s
 {
     tunnel_t           *tunnel;
     line_t             *application; /* client: borrowed. server: owned, NULL until ENet admits the peer */
-    line_t             *carrier;     /* client: owned. server: borrowed, held by one physical reference */
-    enet_session_t     *session;     /* NULL once the terminal callback has started */
+    line_t             *carrier;     /* client: owned. server: borrowed */
+    enet_session_t     *session;     /* stable through the last slot cleanup */
     enet_association_t *prev;
     enet_association_t *next;
+    tunnel_feedback_t   resume_feedback;
     wid_t               wid;
     bool                carrier_established;
     bool                application_established;
@@ -52,18 +53,32 @@ struct enet_association_s
     bool                application_paused; /* stream consumer asks the carrier to stop reads */
 };
 
-static void endpointLinestateDestroy(enet_endpoint_lstate_t *ls)
+/* A native session can terminate before an already queued companion event. Each attached slot keeps
+ * the dead session and its association valid through its own ordered cleanup. The dispatcher owns line
+ * lifetime, including Init cancellation and the race between a local close and a received Finish. */
+static void endpointAttach(enet_association_t *a, line_t *line, enet_line_role_t role)
 {
-    lineZeroState(ls, sizeof(*ls));
+    enet_endpoint_lstate_t *ls = lineGetState(line, a->tunnel);
+    enetSessionRetain(a->session);
+    *ls = (enet_endpoint_lstate_t) {.association = a, .role = role};
 }
 
-/* Calls one flow routine on a line that can die during the call. The caller touches no state afterwards unless it
- * checks the line or the association again. */
-static void endpointSignal(tunnel_t *t, line_t *line, TunnelFlowRoutineEst signal)
+/* Transfer the attached slot's reference through any final native call. */
+static enet_session_t *endpointTake(tunnel_t *t, line_t *line)
 {
-    lineRef(line);
-    signal(t, line);
-    lineUnref(line);
+    enet_endpoint_lstate_t *ls   = lineGetState(line, t);
+    enet_association_t     *a    = ls->association;
+    line_t                **link = ls->role == kEnetApplicationLine ? &a->application : &a->carrier;
+    assert(*link == line);
+    tunnelCancelFeedback(&a->resume_feedback);
+    *link = NULL;
+    lineZeroState(ls, sizeof(*ls));
+    return a->session;
+}
+
+static void endpointDetach(tunnel_t *t, line_t *line)
+{
+    enetSessionRelease(endpointTake(t, line));
 }
 
 static bool endpointAdmissionOpen(const enet_endpoint_tstate_t *ts, wid_t wid)
@@ -79,9 +94,7 @@ static void associationEmit(void *user, sbuf_t *packet)
     line_t             *carrier = a->carrier;
     assert(carrier != NULL); /* A finishing carrier drains only decoded input. */
     const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    lineRef(carrier);
     ts->output->carrier_payload(a->tunnel, carrier, packet);
-    lineUnref(carrier);
 }
 
 static void associationPayload(void *user, sbuf_t *payload)
@@ -90,25 +103,37 @@ static void associationPayload(void *user, sbuf_t *payload)
     line_t             *application = a->application;
     assert(application != NULL); /* The session delivers after promotion and drops data after application Finish. */
     const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    lineRef(application);
     ts->output->application_payload(a->tunnel, application, payload);
-    lineUnref(application);
+}
+
+static void resumeProducer(void *user)
+{
+    enet_association_t           *a  = user;
+    const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
+    if (! endpointAdmissionOpen(ts, a->wid) || a->carrier_paused || enetSessionIsPressured(a->session))
+        return;
+    a->producer_paused = false;
+    ts->output->application_resume(a->tunnel, a->application);
 }
 
 static void associationPressure(void *user, bool send_hold)
 {
-    enet_association_t *a = user;
-    assert(a->application != NULL);
-    /* A carrier can pause before the server has a service to notify. Publish the combined state
-     * before calling out, even when the first notification happens inside service Init. */
+    enet_association_t *a      = user;
     const bool paused = send_hold || a->carrier_paused;
-    if (a->producer_paused == paused)
+    if (a->application == NULL || a->producer_paused == paused)
+        return;
+    if (! paused)
     {
+        /* A carrier write or an older application callback can still
+         * impose pressure. Both slots cancel this decision on detach. */
+        const bool waiting =
+            tunnelAfterLinkedFeedback(a->carrier, a->application, &a->resume_feedback, resumeProducer, a);
+        discard waiting;
         return;
     }
-    a->producer_paused               = paused;
+    a->producer_paused               = true;
     const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    endpointSignal(a->tunnel, a->application, paused ? ts->output->application_pause : ts->output->application_resume);
+    ts->output->application_pause(a->tunnel, a->application);
 }
 
 /* ENet admitted the peer. Let the node prepare its owned service line, then publish and initialize it. */
@@ -122,29 +147,12 @@ static void serverPromote(enet_association_t *a)
         return;
     }
     line_t                 *service    = ts->output->create_application(t, a->carrier);
-    enet_endpoint_lstate_t *service_ls = lineGetState(service, t);
-    *service_ls                        = (enet_endpoint_lstate_t) {.association = a, .role = kEnetApplicationLine};
     a->application                     = service;
-
-    /* Detaching this owned service destroys it before either callback returns. */
-    enet_session_t *session = a->session;
-    enetSessionRetain(session);
-    lineRef(service);
-    const bool pending_est = a->carrier_established;
-    ts->output->init_owned(t, service);
-    bool service_alive = lineIsAlive(service);
-    if (service_alive && a->carrier_paused)
-    {
-        associationPressure(a, enetSessionIsPressured(session));
-        service_alive = lineIsAlive(service);
-    }
-    /* An Est first received during Init or Pause already reached this service. */
-    if (service_alive && pending_est)
-    {
-        ts->output->application_est(t, service);
-    }
-    lineUnref(service);
-    enetSessionRelease(session);
+    endpointAttach(a, service, kEnetApplicationLine);
+    /* The carrier handler or native owner callback encloses promotion.
+     * Service feedback waits. Init precedes pressure and stream bytes. */
+    tunnelNextUpStreamInit(t, service);
+    associationPressure(a, enetSessionIsPressured(a->session));
 }
 
 static void associationConnected(void *user)
@@ -157,38 +165,11 @@ static void associationConnected(void *user)
     }
 }
 
-static void associationFinishCarrier(enet_association_t *a, bool notify_neighbor)
-{
-    line_t *carrier = a->carrier;
-    if (carrier == NULL)
-    {
-        return;
-    }
-    tunnel_t                     *t     = a->tunnel;
-    const enet_endpoint_tstate_t *ts    = tunnelGetState(t);
-    const bool                    owned = ts->role == kEnetClientEndpoint;
-    a->carrier                          = NULL;
-    endpointLinestateDestroy(lineGetState(carrier, t));
-    if (notify_neighbor)
-    {
-        ts->output->carrier_finish(t, carrier);
-    }
-    if (owned)
-    {
-        lineDestroy(carrier);
-    }
-    else
-    {
-        lineUnref(carrier); /* the physical reference taken at Init */
-    }
-}
-
 static void associationTerminal(void *user, enet_session_result_t result)
 {
     enet_association_t     *a           = user;
     tunnel_t               *t           = a->tunnel;
     enet_endpoint_tstate_t *ts          = tunnelGetState(t);
-    const enet_output_t    *output      = ts->output;
     const bool              client      = ts->role == kEnetClientEndpoint;
     line_t                 *application = a->application;
     enet_session_t         *session     = a->session;
@@ -198,8 +179,8 @@ static void associationTerminal(void *user, enet_session_result_t result)
         LOGD("Enet%s: session ended (result %d)", client ? "Client" : "Server", (int) result);
     }
 
-    /* Retire the inventory entry and the application link before any callout. The carrier keeps resolving this
-     * terminal context, where session is NULL, until its own cleanup below. */
+    /* The session has stopped all native work. Unlink it before either close can run another callback. */
+    tunnelCancelFeedback(&a->resume_feedback);
     if (a->prev != NULL)
     {
         a->prev->next = a->next;
@@ -213,29 +194,18 @@ static void associationTerminal(void *user, enet_session_result_t result)
         a->next->prev = a->prev;
     }
     a->prev = a->next = NULL;
-    a->session        = NULL;
-    a->application    = NULL;
-
     if (application != NULL)
-    {
-        lineRef(application);
-        endpointLinestateDestroy(lineGetState(application, t));
-        /* An owned service enters Init before any callout after publication. */
-        output->application_finish(t, application);
-        if (! client)
-        {
-            lineDestroy(application);
-        }
-        lineUnref(application);
-    }
-
-    associationFinishCarrier(a, true);
-    enetSessionRelease(session);
+        tunnelCloseFrom(t, application, endpointDetach);
+    if (a->carrier != NULL)
+        tunnelCloseFrom(t, a->carrier, endpointDetach);
+    enetSessionRelease(session); /* worker inventory */
 }
 
 static void associationDestroyUser(void *user)
 {
-    memoryFree(user);
+    enet_association_t *a = user;
+    assert(a->application == NULL && a->carrier == NULL);
+    memoryFree(a);
 }
 
 /* Creates the association with its session and publishes it in the worker's inventory. */
@@ -274,6 +244,9 @@ static enet_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *app
         a->next->prev = a;
     }
     worker->associations = a;
+    if (application != NULL)
+        endpointAttach(a, application, kEnetApplicationLine);
+    endpointAttach(a, carrier, kEnetCarrierLine);
     return a;
 }
 
@@ -282,7 +255,6 @@ bool enetEndpointPrepareInit(tunnel_t *t, line_t *line)
     enet_endpoint_tstate_t *ts  = tunnelGetState(t);
     const wid_t             wid = lineGetWID(line);
     assert(lineIsOnCurrentWorker(line) && wid < ts->workers_count);
-    endpointLinestateDestroy(lineGetState(line, t));
     address_context_t *destination = lineGetDestinationAddressContext(line);
     const uint8_t      transport =
         ts->role == kEnetClientEndpoint ? kAddressContextTransportTcp : kAddressContextTransportUdp;
@@ -299,31 +271,16 @@ bool enetEndpointPrepareInit(tunnel_t *t, line_t *line)
 
 bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
 {
-    enet_endpoint_tstate_t *ts  = tunnelGetState(t);
-    const wid_t             wid = lineGetWID(application);
-    assert(ts->role == kEnetClientEndpoint && lineGetWID(carrier) == wid);
+    const wid_t wid = lineGetWID(application);
+    assert(((enet_endpoint_tstate_t *) tunnelGetState(t))->role == kEnetClientEndpoint && lineGetWID(carrier) == wid);
     enet_association_t *a = associationCreate(t, wid, application, carrier);
     if (a == NULL)
     {
         return false;
     }
-    enet_endpoint_lstate_t *application_ls = lineGetState(application, t);
-    *application_ls                        = (enet_endpoint_lstate_t) {.association = a, .role = kEnetApplicationLine};
-    enet_endpoint_lstate_t *carrier_ls     = lineGetState(carrier, t);
-    *carrier_ls                            = (enet_endpoint_lstate_t) {.association = a, .role = kEnetCarrierLine};
-
-    enet_session_t *session = a->session;
-    enetSessionRetain(session);
-    lineRef(carrier);
-    ts->output->init_owned(t, carrier);
-    /* The terminal callback destroys this owned carrier before returning. */
-    if (lineIsAlive(carrier))
-    {
-        enetSessionStart(session);
-    }
-    lineUnref(carrier);
-    enetSessionRelease(session);
-    /* Published. Reentry may already have closed the borrowed application. */
+    /* The fresh carrier's Init and first datagrams queue behind application Init. */
+    tunnelNextUpStreamInit(t, carrier);
+    enetSessionStart(a->session);
     return true;
 }
 
@@ -331,15 +288,7 @@ bool enetEndpointAttachServer(tunnel_t *t, line_t *carrier)
 {
     /* The incoming normal line belongs to the UDP source. The service line waits for ENet's connect event. */
     assert(((enet_endpoint_tstate_t *) tunnelGetState(t))->role == kEnetServerEndpoint);
-    enet_association_t *a = associationCreate(t, lineGetWID(carrier), NULL, carrier);
-    if (a == NULL)
-    {
-        return false;
-    }
-    lineRef(carrier); /* physical reference only; the UDP owner destroys the line */
-    enet_endpoint_lstate_t *ls = lineGetState(carrier, t);
-    *ls                        = (enet_endpoint_lstate_t) {.association = a, .role = kEnetCarrierLine};
-    return true;
+    return associationCreate(t, lineGetWID(carrier), NULL, carrier) != NULL;
 }
 
 void enetEndpointStartServer(tunnel_t *t, line_t *carrier)
@@ -361,12 +310,6 @@ void enetEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
-    if (ls->association->session == NULL)
-    {
-        /* The application Finish callback may reach the still-linked carrier during terminal cleanup. */
-        lineReuseBuffer(line, buf);
-        return;
-    }
     enetSessionInput(ls->association->session, buf);
 }
 
@@ -377,10 +320,10 @@ void enetEndpointApplicationEst(tunnel_t *t, line_t *line)
     enet_association_t           *a  = ls->association;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(ts->role == kEnetServerEndpoint && ts->output->carrier_est != NULL);
-    if (a->carrier != NULL && ! a->application_established)
+    if (enetSessionIsAlive(a->session) && a->carrier != NULL && ! a->application_established)
     {
         a->application_established = true;
-        endpointSignal(t, a->carrier, ts->output->carrier_est);
+        ts->output->carrier_est(t, a->carrier);
     }
 }
 
@@ -390,15 +333,13 @@ void enetEndpointCarrierEst(tunnel_t *t, line_t *line)
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
     enet_association_t           *a  = ls->association;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    /* Transport readiness, not protocol readiness. A server remembers it for a service that does not exist yet. */
-    if (a->carrier_established)
-    {
+    assert(ts->role == kEnetClientEndpoint && ts->output->application_est != NULL);
+    if (! enetSessionIsAlive(a->session) || a->carrier_established)
         return;
-    }
     a->carrier_established = true;
     if (a->application != NULL)
     {
-        endpointSignal(t, a->application, ts->output->application_est);
+        ts->output->application_est(t, a->application);
     }
 }
 
@@ -409,10 +350,10 @@ void enetEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused)
     enet_association_t           *a  = ls->association;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
     /* The stream's consumer is full or ready again: stop or restart datagram ingress at the UDP adapter. */
-    if (a->carrier != NULL)
+    if (enetSessionIsAlive(a->session) && a->carrier != NULL)
     {
         a->application_paused = paused;
-        endpointSignal(t, a->carrier, paused ? ts->output->carrier_pause : ts->output->carrier_resume);
+        (paused ? ts->output->carrier_pause : ts->output->carrier_resume)(t, a->carrier);
     }
 }
 
@@ -421,11 +362,10 @@ void enetEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused)
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
     enet_association_t *a = ls->association;
+    if (! enetSessionIsAlive(a->session))
+        return;
     a->carrier_paused = paused;
-    if (a->application != NULL)
-    {
-        associationPressure(a, enetSessionIsPressured(a->session));
-    }
+    associationPressure(a, enetSessionIsPressured(a->session));
 }
 
 void enetEndpointApplicationFinish(tunnel_t *t, line_t *line)
@@ -433,30 +373,21 @@ void enetEndpointApplicationFinish(tunnel_t *t, line_t *line)
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetApplicationLine && ls->association != NULL);
     enet_association_t     *a       = ls->association;
-    enet_endpoint_tstate_t *ts      = tunnelGetState(t);
-    enet_session_t         *session = a->session;
-    enetSessionRetain(session);
-    /* Clear both directions first. No later payload or pressure notice targets this application. */
+    enet_endpoint_tstate_t *ts                = tunnelGetState(t);
     const bool release_read_hold = a->application_paused;
-    a->application               = NULL;
     a->application_paused        = false;
-    endpointLinestateDestroy(ls);
-    if (ts->role == kEnetServerEndpoint)
+    enet_session_t *session                   = endpointTake(t, line);
+    if (enetSessionIsAlive(session))
     {
-        /* This node created the service line. It is dead before this handler returns. */
-        lineDestroy(line);
-    }
-    if (a->carrier == NULL || ! endpointAdmissionOpen(ts, a->wid))
-    {
-        enetSessionAbort(session, kEnetSessionAborted);
-    }
-    else
-    {
-        enetSessionAppFinish(session);
-        /* A detached application cannot release its read hold. Admit ACKs for the remaining drain. */
-        if (release_read_hold && a->carrier != NULL && endpointAdmissionOpen(ts, a->wid))
+        if (a->carrier == NULL || ! endpointAdmissionOpen(ts, a->wid))
+            enetSessionAbort(session, kEnetSessionAborted);
+        else
         {
-            endpointSignal(t, a->carrier, ts->output->carrier_resume);
+            enetSessionAppFinish(session);
+            /* A detached application cannot release its hold. Admit ACKs for the remaining drain. */
+            if (release_read_hold && enetSessionIsAlive(session) && a->carrier != NULL &&
+                endpointAdmissionOpen(ts, a->wid))
+                ts->output->carrier_resume(t, a->carrier);
         }
     }
     enetSessionRelease(session);
@@ -466,21 +397,17 @@ void enetEndpointCarrierFinish(tunnel_t *t, line_t *line)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
-    enet_association_t           *a  = ls->association;
+    enet_association_t           *a       = ls->association;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    /* Retire the exact carrier before handing any decoded data to its independent application. */
-    associationFinishCarrier(a, false);
-    if (a->session != NULL)
+    enet_session_t               *session = endpointTake(t, line);
+    if (enetSessionIsAlive(session))
     {
         if (endpointAdmissionOpen(ts, a->wid))
-        {
-            enetSessionCarrierFinish(a->session);
-        }
+            enetSessionCarrierFinish(session);
         else
-        {
-            enetSessionAbort(a->session, kEnetSessionAborted);
-        }
+            enetSessionAbort(session, kEnetSessionAborted);
     }
+    enetSessionRelease(session);
 }
 
 static void endpointOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
@@ -498,6 +425,7 @@ static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     ts->workers[wid].quiescing = true;
     for (enet_association_t *a = ts->workers[wid].associations; a != NULL; a = a->next)
     {
+        tunnelCancelFeedback(&a->resume_feedback);
         enetSessionQuiesce(a->session);
     }
 }
@@ -506,7 +434,7 @@ static void endpointOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
 {
     endpointOnWorkerQuiesce(t, wid, context);
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and destroys the owned line. */
+    /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and closes both attached slots. */
     while (ts->workers[wid].associations != NULL)
     {
         enetSessionAbort(ts->workers[wid].associations->session, kEnetSessionAborted);

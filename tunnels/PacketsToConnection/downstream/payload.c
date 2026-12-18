@@ -136,7 +136,7 @@ static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls,
     return kPtcWriteReuse;
 }
 
-/* Requires the current owner engine. UDP retains nothing, so it needs no admission. */
+/* Requires the current owner engine. A UDP send retains no pending writes. */
 static ptc_write_outcome_t ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
 {
     if (ls->udp_pcb == NULL)
@@ -256,9 +256,10 @@ void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (outcome == kPtcWritePause || outcome == kPtcWriteReuseAndPause)
     {
-        if (ptcNextGateEnter(t))
+        if (! ls->write_pause_sent && ptcNextGateEnter(t))
         {
-            discard lineCallWithRef(l, tunnelNextUpStreamPause, t);
+            ls->write_pause_sent = true;
+            tunnelNextUpStreamPause(t, l);
             ptcNextGateLeave(t);
         }
     }

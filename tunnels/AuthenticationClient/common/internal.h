@@ -64,11 +64,14 @@ bool                           authenticationclientSendUsersPage(tunnel_t *t);
 bool authenticationclientApplyPolicy(tunnel_t *t, const uint8_t *data, uint32_t length, uint64_t received_at_ms);
 void authenticationclientNotifyPolicy(authenticationclient_tstate_t *ts, uint64_t id);
 
-void authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t response_type, uint32_t correlation_id,
-                                             const uint8_t *data, uint32_t data_len, uint64_t config_revision,
-                                             uint64_t stats_revision, uint64_t received_at_ms);
+/* False means local recovery or close owns this generation. Release
+ * the extracted message and stop parsing even when more frames follow. */
+WW_MUST_USE bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t response_type,
+                                                         uint32_t correlation_id, const uint8_t *data,
+                                                         uint32_t data_len, uint64_t config_revision,
+                                                         uint64_t stats_revision, uint64_t received_at_ms);
 
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate_finish);
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local);
 
 uint64_t authenticationclientRetryNotBeforeLocked(const authenticationclient_tstate_t *ts);
 void     authenticationclientResetSyncRetryLocked(authenticationclient_tstate_t *ts);

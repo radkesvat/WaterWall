@@ -26,10 +26,12 @@ if(LINUX)
         waterwall_line_failure_test_use_tunnel(${fisher_target} ConnectionFisher${fisher_side})
         target_link_libraries(${fisher_target} PRIVATE ww)
         target_link_options(${fisher_target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-          "-Wl,--wrap=read" "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=sbufAppendMerge"
+          "-Wl,--wrap=read" "-Wl,--wrap=sbufAppendMerge"
           "-Wl,--wrap=sbufDuplicate")
         if(fisher_side STREQUAL "Server")
           target_compile_definitions(${fisher_target} PRIVATE TEST_FISHER_SERVER=1)
+        else()
+          target_link_options(${fisher_target} PRIVATE "-Wl,--wrap=bufferqueueTryPushBack")
         endif()
         if(mode STREQUAL "no_splice")
           target_compile_definitions(${fisher_target} PRIVATE WW_HAVE_SPLICE=0)

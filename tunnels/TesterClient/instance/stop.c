@@ -60,14 +60,5 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     assert(currentThreadOwnsWorker(wid));
     assert(lineGetWID(l) == wid);
 
-    lineRef(l);
-    slot->line            = NULL;
-    slot->close_scheduled = true;
-    slot->closed          = true;
-
-    testerclient_lstate_t *ls = lineGetState(l, t);
-    testerclientLinestateDestroy(ls);
-    tunnelNextUpStreamFinish(t, l);
-    lineDestroy(l);
-    lineUnref(l);
+    tunnelCloseFrom(t, l, testerclientReleaseStream);
 }

@@ -3,6 +3,7 @@
  * CTest: waterwall.connectionfisher{client,server}_{splice,no_splice}_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 
 #ifdef TEST_FISHER_SERVER
@@ -26,17 +27,23 @@
 #include <unistd.h>
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
+static tunnel_chain_t  *chain;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static line_t          *main_line;
 #ifndef TEST_FISHER_SERVER
 static line_t *children[3];
+static unsigned probes;
 #endif
 static uint8_t  output[2][3 * 1024 * 1024];
 static size_t   lengths[2], reads;
 static unsigned calls[2], pipe_calls[2], finishes[2], inits;
-static bool     measuring, nested, close_output, overflow_init, fail_queue;
+static bool     measuring, nested, close_output;
+#ifdef TEST_FISHER_SERVER
+static bool queue_during_init;
+#else
+static bool fail_queue;
+#endif
 static sbuf_t  *expected_identity;
 
 ssize_t __real_read(int fd, void *destination, size_t bytes);
@@ -49,12 +56,15 @@ ssize_t __wrap_read(int fd, void *destination, size_t bytes)
     return result;
 }
 
+#ifndef TEST_FISHER_SERVER
 bool __real_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
 bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
 bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf)
 {
     return ! fail_queue && __real_bufferqueueTryPushBack(queue, buf);
 }
+
+#endif
 
 sbuf_t *__real_sbufDuplicate(const sbuf_t *buf);
 sbuf_t *__wrap_sbufDuplicate(const sbuf_t *buf);
@@ -139,8 +149,7 @@ static void handshake(sbuf_t *buf)
 static void finish(tunnel_t *t, line_t *l)
 {
     ++finishes[t == prev ? 1 : 0];
-    if (t == prev)
-        lineDestroy(l);
+    twfRequire(lineIsAlive(l), "retired peer received Finish");
 }
 
 static void noop(tunnel_t *t, line_t *l)
@@ -155,6 +164,14 @@ static void capture(tunnel_t *t, line_t *l, sbuf_t *buf)
     const uint32_t length        = sbufGetLength(buf);
     line_t        *expected_line = main_line;
 #ifndef TEST_FISHER_SERVER
+    if (! side && probes < ARRAY_SIZE(children))
+    {
+        twfRequire(l == children[probes] && length == 5 && memoryCompare(sbufGetRawPtr(buf), "FISH?", 5) == 0,
+                   "misdirected or malformed candidate probe");
+        ++probes;
+        lineReuseBuffer(l, buf);
+        return;
+    }
     if (! side)
         expected_line = children[0];
 #endif
@@ -191,37 +208,42 @@ static void capture(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 #endif
     if (close_output)
-    {
-        if (side)
-        {
-            tunnelUpStreamFin(node, l);
-            lineDestroy(l);
-        }
-        else
-            tunnelDownStreamFin(node, l);
-    }
+        tunnelCloseFrom(t, l, NULL);
 }
+
+#ifdef TEST_FISHER_SERVER
+static sbuf_t *chargedInput(size_t charge)
+{
+    const uint16_t padding = 64 + (charge % 64);
+    sbuf_t        *buf     = twfTrackAcquired(sbufCreateWithPadding(charge - 64 - padding, padding));
+    sbufSetLength(buf, 1);
+    sbufWrite(buf, "N", 1);
+    twfRequire(sbufGetQueueCharge(buf) == charge, "charge fixture geometry changed");
+    return buf;
+}
+#endif
 
 static void init(tunnel_t *t, line_t *l)
 {
-    discard t;
-    ++inits;
-    tunnelDownStreamEst(node, l);
-    if (overflow_init)
-    {
-#ifdef TEST_FISHER_SERVER
-        connectionfisherserver_lstate_t *ls = lineGetState(l, node);
-        const size_t remaining = MAX_CHARGE - ls->init_payload_charge - bufferqueueGetCharge(&ls->pending_up) -
-                                 bufferstreamGetCharge(&ls->in_stream);
-        sbuf_t *retained_input = twfTrackAcquired(sbufCreateWithPadding(remaining - 128, 64));
-        sbufSetLength(retained_input, 1);
-        sbufWrite(retained_input, "N", 1);
-        twfRequire(sbufGetQueueCharge(retained_input) == remaining, "charge fixture geometry changed");
-        upstream(retained_input);
+#ifndef TEST_FISHER_SERVER
+    twfRequire(inits < ARRAY_SIZE(children) && l != main_line, "unexpected child Init");
+    children[inits] = l;
+    lineRef(l);
 #endif
-        twfRequire(lineIsAlive(l), "exact charge allowance rejected");
-        upstream(input("X", 1, false));
+    ++inits;
+    tunnelPrevDownStreamEst(t, l);
+#ifdef TEST_FISHER_SERVER
+    if (queue_during_init)
+    {
+        sbuf_t *buf = bufferpoolGetBestFit(env.pool, MAX_PENDING + 1, 128);
+        sbufSetLength(buf, MAX_PENDING + 1);
+        memorySet(sbufGetMutablePtr(buf), 'B', MAX_PENDING + 1);
+        upstream(buf);
+        upstream(chargedInput(2U * MAX_CHARGE + 64));
+        upstream(input("X", 1, WW_HAVE_SPLICE));
+        twfRequire(lineCanStartWork(l, node) && ! calls[0], "queued input interrupted startup");
     }
+#endif
 }
 
 static void setup(void)
@@ -230,7 +252,12 @@ static void setup(void)
     memoryZero(calls, sizeof(calls));
     memoryZero(pipe_calls, sizeof(pipe_calls));
     memoryZero(finishes, sizeof(finishes));
-    measuring = nested = close_output = overflow_init = fail_queue = false;
+    measuring = nested = close_output = false;
+#ifdef TEST_FISHER_SERVER
+    queue_during_init = false;
+#else
+    fail_queue = false;
+#endif
     expected_identity                                              = NULL;
     reads = inits = 0;
     twfWorkerEnvSetup(&env, 8192, 128);
@@ -243,57 +270,41 @@ static void setup(void)
     twfRequire(node != NULL && prev != NULL && next != NULL, "construct Fisher fixture");
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    prev->chain_index = 0;
-    node->chain_index = 1;
-    next->chain_index = 2;
     prev->fnFinD = next->fnFinU = finish;
     prev->fnEstD = prev->fnPauseD = prev->fnResumeD = next->fnPauseU = next->fnResumeU = noop;
     prev->fnPayloadD = next->fnPayloadU = capture;
     next->fnInitU                       = init;
-    twfLinePoolSetup(&lines, node->lstate_size, 8);
-    main_line = twfLinePoolCreateLine(&lines);
-    lineRef(main_line);
-#ifdef TEST_FISHER_SERVER
+    tunnel_t *path[]                    = {prev, node, next};
+    chain                               = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice              = WW_HAVE_SPLICE;
+    main_line                           = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main_line), IP_PROTO_TCP);
-    tunnelUpStreamInit(node, main_line);
-#else
-    connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, node);
-    twfRequire(connectionfisherclientLinestateInitializeMain(main_ls, 3), "initialize main line");
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        children[i] = twfLinePoolCreateLine(&lines);
-        lineRef(children[i]);
-        connectionfisherclient_lstate_t *child = lineGetState(children[i], node);
-        connectionfisherclientLinestateInitializeChild(child, children[i], main_line, i);
-        child->ping_sent        = true;
-        main_ls->child_lines[i] = children[i];
-        ++main_ls->open_child_count;
-    }
-    lineMarkEstablished(children[0]);
+#ifndef TEST_FISHER_SERVER
+    probes                              = 0;
+    connectionfisherclient_tstate_t *ts = tunnelGetState(node);
+    ts->simultaneous_tries_perline      = ARRAY_SIZE(children);
+#endif
+    tunnelNextUpStreamInit(prev, main_line);
+#ifndef TEST_FISHER_SERVER
+    twfRequire(probes == ARRAY_SIZE(children) && inits == ARRAY_SIZE(children),
+               "startup did not submit every candidate and probe");
 #endif
 }
 
 static void teardown(void)
 {
-    fail_queue = false;
-    if (lineIsAlive(main_line))
-    {
-        tunnelUpStreamFin(node, main_line);
-        lineDestroy(main_line);
-    }
-    twfRequireLineStateZeroed(main_line, node, "Fisher retained main state");
-    twfRequire(twfLineRefCount(main_line) == 1, "Fisher leaked main reference");
-    lineUnref(main_line);
 #ifndef TEST_FISHER_SERVER
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        twfRequire(! lineIsAlive(children[i]) && twfLineRefCount(children[i]) == 1, "Fisher leaked child line");
-        twfRequireLineStateZeroed(children[i], node, "Fisher retained child state");
-        lineUnref(children[i]);
-    }
+    fail_queue = false;
 #endif
+    if (lineIsAlive(main_line))
+        tunnelCloseFrom(prev, main_line, NULL);
+#ifndef TEST_FISHER_SERVER
+    for (unsigned i = 0; i < ARRAY_SIZE(children); ++i)
+        twfReleaseObservedLine(children[i]);
+#endif
+    twfReleaseObservedLine(main_line);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&lines);
+    twfChainDestroy(chain);
     tunnelDestroy(node);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -304,8 +315,8 @@ static void teardown(void)
 static void checkRetired(void)
 {
 #ifdef TEST_FISHER_SERVER
-    twfRequire(! tunnelIsActiveForLine(node, main_line), "server did not bypass after startup replay");
-    twfRequireLineStateZeroed(main_line, node, "server retained state after bypass");
+    twfRequire(tunnelIsTransparentForLine(node, main_line), "server stayed active after startup replay");
+    twfRequireLineStateZeroed(main_line, node, "server retained state after handoff");
 #else
     connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, node);
     connectionfisherclient_lstate_t *child   = lineGetState(children[0], node);
@@ -329,6 +340,9 @@ static void testStartupAndRelay(bool pipe)
     handshake(input(data, 2, pipe));
     nested = true;
     handshake(input(data + 2, sizeof(data) - 2, pipe));
+#ifndef TEST_FISHER_SERVER
+    discard wloopProcessEvents(env.loop, 0);
+#endif
     const unsigned side =
 #ifdef TEST_FISHER_SERVER
         0;
@@ -372,7 +386,7 @@ static void testStartupAndRelay(bool pipe)
 
 static void testLimitsAndClose(void)
 {
-    for (unsigned extra = 0; extra < 2; ++extra)
+    for (int extra = -1; extra < 2; ++extra)
     {
         twfSetCase("coalesced application body has an inclusive 2 MiB allowance separate from marker");
         setup();
@@ -382,8 +396,8 @@ static void testLimitsAndClose(void)
         memset(data + 5, 'A', length - 5);
         handshake(input(data, 4, false));
         handshake(input(data + 4, length - 4, false));
-        twfRequire(lineIsAlive(main_line) == ! extra, "coalesced body boundary changed");
-        if (! extra)
+        twfRequire(lineIsAlive(main_line) == (extra <= 0), "coalesced body boundary changed");
+        if (extra <= 0)
             checkRetired();
         memoryFree(data);
         teardown();
@@ -394,31 +408,40 @@ static void testLimitsAndClose(void)
     handshake(input("XXX", 3, WW_HAVE_SPLICE));
     twfRequire(! lineIsAlive(main_line), "invalid probe survived");
     teardown();
+#ifdef TEST_FISHER_SERVER
+    twfSetCase("queued input crosses transparent handoff without entering the handshake buffer");
+    setup();
+    queue_during_init = true;
+    handshake(input("FISH?A", 6, WW_HAVE_SPLICE));
+    twfRequire(calls[0] == 4 && lengths[0] == MAX_PENDING + 4 && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE &&
+                   output[0][0] == 'A' && output[0][1] == 'B' && output[0][MAX_PENDING + 1] == 'B' &&
+                   output[0][MAX_PENDING + 2] == 'N' && output[0][MAX_PENDING + 3] == 'X',
+               "queued replay lost the original body, order or private pipe");
+    checkRetired();
+    teardown();
+    twfSetCase("server bounds storage it retains while awaiting the probe");
+    setup();
+    handshake(chargedInput(MAX_CHARGE + 64));
+    twfRequire(! lineIsAlive(main_line) && ! inits && finishes[1] == 1, "oversized probe storage was retained");
+    teardown();
+#else
     twfSetCase("queue refusal settles submitted private buffer");
     setup();
     fail_queue = true;
-#ifdef TEST_FISHER_SERVER
-    handshake(input(MARKER, 5, WW_HAVE_SPLICE));
-#else
     upstream(input("Q", 1, WW_HAVE_SPLICE));
-#endif
     twfRequire(! lineIsAlive(main_line), "queue refusal retained live line");
     teardown();
     twfSetCase("pending charge limit includes the body retained across Init");
     setup();
-#ifdef TEST_FISHER_SERVER
-    overflow_init = true;
-    handshake(input("FISH?A", 6, false));
-#else
     sbuf_t *pending = twfTrackAcquired(sbufCreateWithPadding(MAX_CHARGE - 128, 64));
     sbufSetLength(pending, 1);
     sbufWrite(pending, "Q", 1);
     upstream(pending);
     twfRequire(lineIsAlive(main_line), "exact pending charge allowance rejected");
     upstream(input("X", 1, false));
-#endif
     twfRequire(! lineIsAlive(main_line), "pending charge overflow survived");
     teardown();
+#endif
     for (unsigned direction = 0; direction < 2; ++direction)
     {
         twfSetCase("Finish during retired relay closes exact main and child roles");
@@ -444,13 +467,14 @@ static void testPausedBacklog(void)
     twfSetCase("selected child Pause retains private backlog until Resume and then retires its queue");
     setup();
     connectionfisherclient_lstate_t *child = lineGetState(children[0], node);
-    child->next_paused                     = true;
+    tunnelPrevDownStreamPause(next, children[0]);
     upstream(input("Q", 1, WW_HAVE_SPLICE));
     handshake(input(MARKER, 5, WW_HAVE_SPLICE));
     connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, node);
     twfRequire(calls[0] == 0 && bufferqueueGetEntryCount(&main_ls->pending_up) == 1 && child->read_stream.pool == NULL,
                "selection drained through Pause or retained the parser");
-    tunnelDownStreamResume(node, children[0]);
+    tunnelPrevDownStreamResume(next, children[0]);
+    discard wloopProcessEvents(env.loop, 0);
     twfRequire(lengths[0] == 1 && output[0][0] == 'Q' && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE,
                "Resume lost or materialized the queued private body");
     checkRetired();

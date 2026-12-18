@@ -29,8 +29,13 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  * hold parks return traffic and notifies the initialized target before upstream
  * replay. Each receiving worker retains paused payload in FIFO order until Resume.
  *
- * @param t Pointer to the tunnel.
- * @param l Pointer to the line.
+ * Both wrapper and child have already joined this transport. On success
+ * transfer setup bytes through pipeReplayUpStreamPayload() and detach any
+ * local protocol duties. The original child remains a participant until it
+ * receives upstream Finish. A refusal leaves the original attachment intact.
+ *
+ * @param t Wrapped child, on the transport worker.
+ * @param l Managed, borrowed transport.
  * @param wid_to WID to pipe to.
  */
 bool pipeTo(tunnel_t *t, line_t *l, wid_t wid_to);
@@ -42,6 +47,8 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line);
 /**
  * Replay one saved upstream payload on the borrowed line's worker immediately
  * after a successful pipeTo() or a true return from the preceding replay.
+ * Post this prefix to the destination inbox before later source deliveries
+ * can enter the wrapper. A refused post closes through the wrapper's owner.
  * Ownership of the payload transfers on every call. A true return allows the
  * caller to submit the next piece immediately without an intervening callback.
  * On false, release the remaining locally owned pieces.

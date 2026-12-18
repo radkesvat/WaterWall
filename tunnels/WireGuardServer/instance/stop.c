@@ -11,8 +11,12 @@ void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 {
     discard   context;
     server_t *state = tunnelGetState(t);
+    if (state->ingress_heads != NULL)
+        for (ingress_t *ingress = state->ingress_heads[wid]; ingress != NULL; ingress = ingress->next)
+            wireguardserverDiscardOutput(&ingress->output);
     if (wid != 0)
         return;
+    wireguardserverDiscardOutput(&state->packet_output);
     if (state->timer != NULL)
     {
         wtimerDelete(state->timer);
@@ -30,10 +34,6 @@ void wireguardserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     server_t *state = tunnelGetState(t);
     while (state->ingress_heads != NULL && state->ingress_heads[wid] != NULL)
     {
-        line_t *line = state->ingress_heads[wid]->line;
-        lineRef(line);
-        wireguardserverDetachIngress(t, line);
-        tunnelPrevDownStreamFinish(t, line);
-        lineUnref(line);
+        tunnelCloseFrom(t, state->ingress_heads[wid]->line, wireguardserverDetachIngress);
     }
 }

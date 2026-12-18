@@ -1,6 +1,7 @@
 #include "async_dns.h"
 
 #include "wevent.h"
+#include "wloop_internal.h"
 #include "wsocket.h"
 
 typedef struct asyncdns_request_s
@@ -158,8 +159,8 @@ static void asyncdnsSockStateCallback(void *data, ares_socket_t fd, int readable
         {
             return;
         }
-        wio_t *io = wioGet(r->loop, (int) fd);
-        if (UNLIKELY(io == NULL || wioIsClosed(io)))
+        wio_t *io = wioGetBorrowed(r->loop, (int) fd);
+        if (UNLIKELY(io == NULL))
         {
             // nothing to watch; c-ares observes the failure on its own
             // socket operations and times the query out
@@ -787,6 +788,8 @@ int asyncdnsInitCustom(dns_resolver_t *r, wloop_t *loop, const asyncdns_options_
 
 void asyncdnsCleanup(dns_resolver_t *r)
 {
+    wloop_t *loop = r->loop;
+    wloopEnterOperation();
     r->shutting_down = 1;
 
     if (r->timer != NULL)
@@ -814,6 +817,7 @@ void asyncdnsCleanup(dns_resolver_t *r)
 #endif
 
     memoryZero(r, sizeof(*r));
+    wloopLeaveOperation(loop);
 }
 
 int asyncdnsResolveFamily(dns_resolver_t *r, const char *host, const char *service, int socktype, int family,
@@ -855,8 +859,13 @@ int asyncdnsResolveFamily(dns_resolver_t *r, const char *host, const char *servi
     if (r->transport_process != NULL)
         hints.ai_flags |= ARES_AI_NOSORT;
 
+    // A cached result or a virtual socket can call the owner synchronously.
+    // Finish c-ares bookkeeping before servicing any resulting close or reply.
+    wloop_t *loop = r->loop;
+    wloopEnterOperation();
     ares_getaddrinfo(r->channel, req->host, req->service, &hints, asyncdnsAddrInfoCallback, req);
     asyncdnsRefreshTimer(r);
+    wloopLeaveOperation(loop);
 
     return ARES_SUCCESS;
 }

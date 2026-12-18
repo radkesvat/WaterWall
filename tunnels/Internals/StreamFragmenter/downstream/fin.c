@@ -2,6 +2,6 @@
 
 void streamfragmenterTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    streamfragmenterLinestateDestroy(lineGetState(l, t));
+    streamfragmenterLinestateDestroy(t, l);
     tunnelPrevDownStreamFinish(t, l);
 }

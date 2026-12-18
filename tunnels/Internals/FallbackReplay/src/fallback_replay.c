@@ -1,6 +1,7 @@
 #include "FallbackReplay/fallback_replay.h"
 
 #include "splice_buffer.h"
+#include "tunnel_admission.h"
 #include "wfrand.h"
 
 static bool fallbackReplayBatchFits(fallback_replay_t *replay, buffer_pool_t *pool, size_t additional_bytes)
@@ -123,7 +124,8 @@ static void fallbackReplayDeferred(void *userdata)
 {
     fallback_replay_t *replay = userdata;
     /* Destroy cancels this embedded wake before the borrowed line state is cleared. */
-    discard lineCallWithRef(replay->deferred_line, replay->deferred_task, replay->deferred_owner);
+    if (lineCanStartWork(replay->deferred_line, replay->deferred_owner))
+        discard lineCallWithRef(replay->deferred_line, replay->deferred_task, replay->deferred_owner);
 }
 
 static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
@@ -164,9 +166,10 @@ static fallback_replay_result_e fallbackReplayDispatch(fallback_replay_t *replay
 {
     const bool was_dispatching = replay->dispatching;
     replay->dispatching        = true;
-    if (! lineCallWithRefWithBuf(line, tunnelUpStreamPayload, replay->branch, payload))
-        return kFallbackReplayGone;
-    if (replay->branch == NULL)
+    /* The flow frame or task holds the line. An independent drain can
+     * lose its slot even when other participants keep the line alive. */
+    tunnelUpStreamPayload(replay->branch, line, payload);
+    if (! lineCanStartWork(line, owner) || replay->branch == NULL)
         return kFallbackReplayGone;
     replay->dispatching = was_dispatching;
     return fallbackReplaySchedule(replay, owner, line, task);
@@ -179,8 +182,7 @@ fallback_replay_result_e fallbackReplayBegin(fallback_replay_t *replay, line_t *
     assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
     assert(replay->branch == NULL && replay->config == NULL);
     assert(branch != NULL && config != NULL && budget != NULL && transcript != &replay->pending);
-    assert(config->zero_delay_mode >= kFallbackReplayDeferred &&
-           config->zero_delay_mode <= kFallbackReplayInlineNested);
+    assert(config->zero_delay_mode >= kFallbackReplayDeferred && config->zero_delay_mode <= kFallbackReplayImmediate);
 
     replay->pending = *transcript;
     bufferqueueInitEmpty(transcript);
@@ -240,7 +242,7 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
                                               LineTaskFnNoBuf task)
 {
     assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
-    assert(owner != NULL && payload != NULL && task != NULL);
+    assert(owner != NULL && task != NULL);
     if (replay->branch == NULL || replay->closing)
     {
         lineReuseBuffer(line, payload);
@@ -248,7 +250,8 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
     }
 
     if (replay->config->delay_ms == 0 && ! replay->startup &&
-        (! replay->dispatching || replay->config->zero_delay_mode == kFallbackReplayInlineNested) &&
+        (! replay->dispatching || replay->config->zero_delay_mode == kFallbackReplayImmediate) &&
+        (replay->config->zero_delay_mode != kFallbackReplayDeferred || ! tunnelPayloadIsReplay(owner, line)) &&
         ! replay->scheduled && bufferqueueGetEntryCount(&replay->pending) == 0)
         return fallbackReplayDispatch(replay, owner, line, payload, task);
 
@@ -300,39 +303,17 @@ fallback_replay_result_e fallbackReplayDrainOne(fallback_replay_t *replay, tunne
     return fallbackReplayDispatch(replay, owner, line, payload, task);
 }
 
-fallback_replay_result_e fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line, bool *send_finish)
+void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line)
 {
     assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
-    assert(send_finish != NULL);
     assert(replay->branch != NULL && ! replay->closing);
-    *send_finish = false;
-
-    replay->closing      = true;
-    buffer_pool_t *pool  = lineGetBufferPool(line);
-    sbuf_t        *batch = NULL;
-    if (replay->initializing)
-        fallbackReplayDiscardPending(replay, pool);
-    else
-        batch = fallbackReplayTakeBatch(replay, pool);
-
-    if (batch != NULL)
+    replay->closing = true;
+    if (! replay->initializing)
     {
-        if (! lineCallWithRefWithBuf(line, tunnelUpStreamPayload, replay->branch, batch))
-            return kFallbackReplayGone;
-        if (replay->branch == NULL)
-            return kFallbackReplayGone;
+        sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line));
+        if (batch != NULL)
+            tunnelUpStreamPayload(replay->branch, line, batch);
     }
-    *send_finish = ! replay->branch_finished;
-    return kFallbackReplayOk;
-}
-
-bool fallbackReplayAbsorbBranchFinish(fallback_replay_t *replay)
-{
-    if (! replay->closing)
-        return false;
-    assert(replay->branch != NULL && ! replay->branch_finished);
-    replay->branch_finished = true;
-    return true;
 }
 
 void fallbackReplayDestroy(fallback_replay_t *replay, buffer_pool_t *pool)

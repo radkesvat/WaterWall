@@ -37,74 +37,32 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
     buffer_pool_t *pool = lineGetBufferPool(l);
     while (true)
     {
-        if (ls->upstream_finished)
-        {
-            return true;
-        }
-
-        /* During a wire handoff we still have to process control records,
-         * especially close_notify. Leave any later plaintext in OpenSSL for
-         * the outer reader so it cannot overtake the current delivery. */
-        const bool nested = ls->plaintext_awaiting_delivery;
-        sbuf_t    *data_buf =
-            nested ? NULL : bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
-        uint8_t peek;
-        int     n = nested ? SSL_peek(ls->ssl, &peek, 1)
-                           : SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), (int) sbufGetWritableCapacity(data_buf));
-
+        sbuf_t *data_buf = bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
+        const int n      = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), (int) sbufGetWritableCapacity(data_buf));
         if (n > 0)
         {
-            if (nested)
-                return true;
             sbufSetLength(data_buf, n);
             if (ls->verbose)
             {
                 LOGD("TlsServer: worker %u decrypted %d TLS application bytes", (unsigned int) lineGetWID(l), n);
             }
 
-            ls->plaintext_awaiting_delivery = true;
-            if (! tlsserverFlushSslOutput(t, l, ls))
+            if (! tlsserverFlushSslOutput(t, l, ls, false))
             {
                 bufferpoolReuseBuffer(pool, data_buf);
                 return false;
             }
-            ls->plaintext_awaiting_delivery = false;
-            if (ls->upstream_finished)
-            {
-                lineReuseBuffer(l, data_buf);
-                return true;
-            }
-
-            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, data_buf))
-            {
-                LOGW("TlsServer: line closed while forwarding decrypted application bytes upstream");
-                return false;
-            }
-            ls = lineGetState(l, t);
-            if (ls->tunnel != t || ls->resources_released)
-            {
-                return false;
-            }
+            tunnelNextUpStreamPayload(t, l, data_buf);
             continue;
         }
 
-        /*
-         * SSL_get_error must immediately follow its SSL_read. The output
-         * flush below touches OpenSSL and may also re-enter this TLS state.
-         */
-        int ssl_error = SSL_get_error(ls->ssl, n);
-        if (data_buf != NULL)
-            bufferpoolReuseBuffer(pool, data_buf);
+        /* Classify the read before the output flush touches OpenSSL. */
+        const int ssl_error = SSL_get_error(ls->ssl, n);
+        bufferpoolReuseBuffer(pool, data_buf);
 
-        if (! tlsserverFlushSslOutput(t, l, ls))
+        if (! tlsserverFlushSslOutput(t, l, ls, false))
         {
             return false;
-        }
-
-        /* A successful flush preserves the TLS association. Reentry can still begin closure. */
-        if (ls->upstream_finished)
-        {
-            return true;
         }
 
         switch (ssl_error)
@@ -117,18 +75,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             {
                 LOGD("TlsServer: worker %u received TLS close_notify from peer", (unsigned int) lineGetWID(l));
             }
-            /* A TLS alert arrives as Payload, not the frontend's Finish. The
-             * branch retired here cannot later finish the frontend for us. */
-            ls->upstream_finished = true;
-            if (ls->protected_init_sent && ! lineCallWithRef(l, tunnelNextUpStreamFinish, t))
-            {
-                return true;
-            }
-            ls = lineGetState(l, t);
-            if (ls->tunnel == t && ! ls->resources_released)
-            {
-                tlsserverFinishTlsOutput(t, l);
-            }
+            tlsserverFinishTlsOutput(t, l, true);
             return true;
         default:
             LOGW("TlsServer: SSL_read failed while decrypting upstream TLS bytes (ssl_error=%d)", ssl_error);
@@ -155,7 +102,6 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
 
     if (ls->verbose)
     {
@@ -168,10 +114,9 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         if (probe_result == kTlsServerProbePlaintext)
         {
-            /* Include the triggering input before Init can re-enter with later bytes. */
+            /* Include the triggering input before Init can submit later bytes. */
             bufferstreamPush(&ls->fallback_probe, buf);
             discard tlsserverStartFallback(t, l, ls);
-            lineUnref(l);
             return;
         }
 
@@ -195,7 +140,6 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                      (unsigned) kTlsServerMaxFallbackPendingBytes);
                 lineReuseBuffer(l, buf);
                 tlsserverCloseLineFatal(t, l);
-                lineUnref(l);
                 return;
             }
             /* Keep wire bytes, not the receive allocation or its lifetime attachment. Small
@@ -212,7 +156,6 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(sbufGetLength(buf) == 0))
     {
         lineReuseBuffer(l, buf);
-        lineUnref(l);
         return;
     }
 
@@ -231,7 +174,6 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (handshake_result == kTlsServerHandshakeFallback)
         {
             discard tlsserverStartFallback(t, l, ls);
-            lineUnref(l);
             return;
         }
 
@@ -244,18 +186,9 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (LIKELY(ls->handshake_completed) && UNLIKELY(! tlsserverReadDecryptedData(t, l, ls)))
         goto failed;
-    lineUnref(l);
     return;
 
 failed:
-    if (lineIsAlive(l))
-    {
-        ls = lineGetState(l, t);
-        if (ls->tunnel == t && ! ls->resources_released)
-        {
-            tlsserverPrintSSLState(ls->ssl);
-            tlsserverCloseLineFatal(t, l);
-        }
-    }
-    lineUnref(l);
+    tlsserverPrintSSLState(ls->ssl);
+    tlsserverCloseLineFatal(t, l);
 }

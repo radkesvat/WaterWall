@@ -1,7 +1,9 @@
 #include "line.h"
 #include "line_task_internal.h"
+#include "routed_payload.h"
 
 #include "loggers/internal_logger.h"
+#include "wloop_internal.h"
 #include "worker_messages_internal.h"
 
 static void lineFreeCredentialString(char **value, bool secret)
@@ -145,7 +147,10 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src)
 
     routing_context_t       *destination = &dest->routing_context;
     const routing_context_t *source      = &src->routing_context;
-    addresscontextCopy(&destination->src_ctx, &source->src_ctx);
+    /* A companion can outlive both a borrowed callback name and an
+     * observed name on a numeric source. Preserve its resolution state. */
+    addresscontextReset(&destination->src_ctx);
+    destination->src_ctx             = addresscontextSnapshot(&source->src_ctx);
     destination->local_listener_port = source->local_listener_port;
     destination->peer_source_port    = source->peer_source_port;
     lineCopyUsers(dest, src);
@@ -155,7 +160,15 @@ void lineCopyContext(line_t *const dest, const line_t *const src)
 {
     assert(dest != NULL && lineIsOnCurrentWorker(dest));
     lineCopyIngressContext(dest, src);
-    addresscontextCopy(&dest->routing_context.dest_ctx, &src->routing_context.dest_ctx);
+    const address_context_t *source      = &src->routing_context.dest_ctx;
+    address_context_t       *destination = &dest->routing_context.dest_ctx;
+    if (! source->type_ip && source->domain_constant)
+    {
+        addresscontextReset(destination);
+        *destination = addresscontextSnapshot(source);
+    }
+    else
+        addresscontextCopy(destination, source);
 }
 
 bool lineMarkParseHex(const char *hex, line_mark_t *out)
@@ -210,6 +223,9 @@ void lineUnref(line_t *l)
         abortProgramNow(1);
     }
     assert(l->dispatch_depth == 0 && linePendingDispatchCount(l) == 0 && l->dispatch_abort_next == NULL);
+
+    assert((l->feedback.next == NULL || list_empty(&l->feedback)) &&
+           (l->decisions.next == NULL || list_empty(&l->decisions)));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's
@@ -422,11 +438,72 @@ static void lineSettleCancelledTask(line_task_msg_t *msg, line_task_cancel_reaso
     lineUnref(line);
 }
 
+routing_context_t *lineCapturePayloadRoute(const line_t *line)
+{
+    if (UNLIKELY(! lineIsOnCurrentWorker(line)))
+    {
+        LOGF("Only the line owner may capture its current route");
+        abortProgramNow(1);
+    }
+    const routing_context_t *live = &line->routing_context;
+    if (! line->is_packet_line && (addresscontextGetTransportOffer(&live->dest_ctx) & kAddressContextTransportUdp) == 0)
+        return NULL;
+    routing_context_t *route = memoryAllocate(sizeof(*route));
+    *route                   = routingcontextSnapshot(live);
+    return route;
+}
+
+void lineDiscardPayloadRoute(routing_context_t *route)
+{
+    if (route != NULL)
+    {
+        routingcontextReset(route);
+        memoryFree(route);
+    }
+}
+
+void lineDeliverRoutedPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf, routing_context_t *route)
+{
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
+    if (route == NULL)
+    {
+        wloop_t *loop = getCurrentWorker()->loop;
+        wloopEnterOperation();
+        fn(t, line, buf);
+        wloopLeaveOperation(loop);
+        return;
+    }
+
+    lineDeliverPayloadSnapshot(line, fn, t, buf, route);
+    memoryFree(route);
+}
+
+void lineDeliverPayloadSnapshot(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf,
+                                routing_context_t *snapshot)
+{
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
+    assert(snapshot != NULL || line->is_packet_line);
+    /* A direct handoff can queue a decision or close as well as a reply.
+     * Restore the live route before any of them observes this line. */
+    wloop_t *loop = getCurrentWorker()->loop;
+    wloopEnterOperation();
+    routing_context_t saved = line->routing_context;
+    line->routing_context   = snapshot == NULL ? (routing_context_t) {0} : *snapshot;
+    if (snapshot != NULL)
+        *snapshot = (routing_context_t) {0};
+    fn(t, line, buf);
+    /* The callback may retire the last participant. The task or dispatch
+     * still holds the allocation and owns restoration before final release. */
+    routingcontextReset(&line->routing_context);
+    line->routing_context = saved;
+    wloopLeaveOperation(loop);
+}
+
 static void lineCleanupScheduledTask(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
-    discard arg2;
     discard arg3;
 
+    lineDiscardPayloadRoute(arg2);
     lineSettleCancelledTask((line_task_msg_t *) arg1, lineMapWorkerTaskCancelReason(reason));
 }
 
@@ -493,12 +570,11 @@ static void lineRunScheduledTaskNoBuf(worker_t *worker, void *arg1, void *arg2, 
  *
  * @param worker Worker context.
  * @param arg1 Packed task message.
- * @param arg2 Unused.
+ * @param arg2 Optional captured route owned by the task.
  * @param arg3 Unused.
  */
 static void lineRunScheduledTaskWithBuf(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
-    discard arg2;
     discard arg3;
 
     line_task_msg_t  *msg  = (line_task_msg_t *) arg1;
@@ -511,12 +587,13 @@ static void lineRunScheduledTaskWithBuf(worker_t *worker, void *arg1, void *arg2
 
     if (! lineCanStartWork(line, t))
     {
+        lineDiscardPayloadRoute(arg2);
         lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
         return;
     }
 
     lineTaskMessageRelease(msg);
-    task(t, line, buf);
+    lineDeliverRoutedPayload(line, task, t, buf, arg2);
     lineUnref(line);
 }
 
@@ -551,21 +628,6 @@ line_task_submit_result_e lineScheduleTask(line_t *const line, LineTaskFnNoBuf t
     return lineMapQueuedTaskSubmitResult(result);
 }
 
-line_task_submit_result_e lineScheduleTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, tunnel_t *t, sbuf_t *buf,
-                                                  LineTaskCancelFn on_cancel)
-{
-    const wid_t target_wid = lineGetWID(line);
-    lineRef(line);
-
-    line_task_msg_t *msg   = lineTaskMessageCreate(line, t, on_cancel);
-    msg->callback.with_buf = task;
-    msg->buf               = buf;
-
-    const worker_message_submit_result_e result = sendWorkerMessageForceQueueWithCleanup(
-        target_wid, (WorkerMessageCallback) lineRunScheduledTaskWithBuf, lineCleanupScheduledTask, msg, NULL, NULL);
-    return lineMapQueuedTaskSubmitResult(result);
-}
-
 line_task_submit_result_e lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                   tunnel_t *t, LineTaskCancelFn on_cancel)
 {
@@ -592,8 +654,9 @@ line_task_submit_result_e lineScheduleDelayedTask(line_t *const line, LineTaskFn
     return mapped;
 }
 
-line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, uint32_t delay_ms,
-                                                         tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
+static line_task_submit_result_e lineScheduleBufferedTask(line_t *line, LineTaskFnWithBuf task, uint32_t delay_ms,
+                                                          tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel,
+                                                          routing_context_t *route)
 {
     const wid_t target_wid      = lineGetWID(line);
     const bool  timer_is_direct = delay_ms > 0 && currentThreadOwnsWorker(target_wid);
@@ -603,13 +666,24 @@ line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *const line, Lin
     msg->callback.with_buf = task;
     msg->buf               = buf;
 
+    if (delay_ms == 0)
+    {
+        const worker_message_submit_result_e queued =
+            sendWorkerMessageForceQueueWithCleanup(target_wid,
+                                                   (WorkerMessageCallback) lineRunScheduledTaskWithBuf,
+                                                   lineCleanupScheduledTask,
+                                                   msg,
+                                                   route,
+                                                   NULL);
+        return lineMapQueuedTaskSubmitResult(queued);
+    }
     const worker_message_submit_result_e result =
         sendWorkerMessageTimedWithCleanup(target_wid,
                                           (WorkerMessageCallback) lineRunScheduledTaskWithBuf,
                                           lineCleanupScheduledTask,
                                           delay_ms,
                                           (void *) msg,
-                                          NULL,
+                                          route,
                                           NULL);
     const line_task_submit_result_e mapped = lineMapQueuedTaskSubmitResult(result);
     if (mapped == kLineTaskSubmitAcceptedAsync && timer_is_direct)
@@ -617,6 +691,24 @@ line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *const line, Lin
         return kLineTaskSubmitTimerArmed;
     }
     return mapped;
+}
+
+line_task_submit_result_e lineScheduleTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, tunnel_t *t, sbuf_t *buf,
+                                                  LineTaskCancelFn on_cancel)
+{
+    return lineScheduleBufferedTask(line, task, 0, t, buf, on_cancel, NULL);
+}
+
+line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, uint32_t delay_ms,
+                                                         tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
+{
+    return lineScheduleBufferedTask(line, task, delay_ms, t, buf, on_cancel, NULL);
+}
+
+line_task_submit_result_e lineScheduleRoutedTaskWithBuf(line_t *line, LineTaskFnWithBuf task, uint32_t delay_ms,
+                                                        tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
+{
+    return lineScheduleBufferedTask(line, task, delay_ms, t, buf, on_cancel, lineCapturePayloadRoute(line));
 }
 
 int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *resolver, const char *domain,

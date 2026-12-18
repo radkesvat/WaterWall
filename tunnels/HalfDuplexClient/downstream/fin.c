@@ -3,28 +3,37 @@
 void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
 {
     halfduplexclient_pair_t *pair   = halfduplexclientGetPair(t, child);
-    const bool               upload = pair->upload == child;
-    halfduplexclientCloseChild(pair, upload ? &pair->upload : &pair->download, false);
-    if (pair->ending)
+    const bool               upload = child == pair->upload;
+    if (! upload && child != pair->download)
+    {
+        // A received Finish beat an already requested local retirement.
+        halfduplexclientCleanup(t, child);
         return;
+    }
     if (upload)
     {
+        pair->upload = NULL;
         halfduplexclientDiscardUpload(pair);
         pair->upload_paused = false;
     }
+    else
+        pair->download = NULL;
+    halfduplexclientCleanup(t, child);
+
     if (pair->main == NULL)
     {
         if ((pair->upload == NULL && pair->download == NULL) || pair->intro == kHalfDuplexIntroPending)
             halfduplexclientEndPair(pair, NULL);
         else
-            halfduplexclientPump(pair, NULL);
+            halfduplexclientSchedulePump(pair);
         return;
     }
     if (upload && pair->intro == kHalfDuplexUploadIntroSent)
     {
-        // Keep the independent download open for the response tail. Reconcile
-        // the surviving receiver's hold before a Resume can close the source.
-        halfduplexclientSetNextPaused(t, pair->download, pair->download_paused);
+        // Retiring upload releases only its own hold. Keep the download
+        // attached for the response tail and repeated read notifications.
+        if (pair->source_pause_sent && ! pair->download_paused)
+            halfduplexclientSchedulePump(pair);
         return;
     }
     halfduplexclientEndPair(pair, NULL);

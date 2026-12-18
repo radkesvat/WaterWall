@@ -188,7 +188,7 @@ endif()
 # so the native IOCP backend registers its own test executable here, and only
 # when that backend is actually selected (windows-iocp preset).
 if(BUILD_TESTING AND WW_BUILD_UNIT_TESTS AND WIN32 AND WITH_NATIVE_IOCP)
-  # Narrow AcceptEx fault-injection seam. PUBLIC so the ww static library and the
+  # Native submission and registration faults. PUBLIC so the ww static library and the
   # test executable agree on the declaration; it stays out of production builds
   # because this block only runs for a testing-enabled native IOCP configuration.
   target_compile_definitions(ww PUBLIC WATERWALL_IOCP_TEST_HOOKS=1)
@@ -202,6 +202,10 @@ if(BUILD_TESTING AND WW_BUILD_UNIT_TESTS AND WIN32 AND WITH_NATIVE_IOCP)
     INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL OFF
   )
   target_link_libraries(iocp_native_test PRIVATE ww ws2_32 mswsock)
+  if(TARGET TcpAdapterCommon)
+    target_link_libraries(iocp_native_test PRIVATE TcpAdapterCommon)
+    target_compile_definitions(iocp_native_test PRIVATE WW_IOCP_TEST_TCP_ADAPTER=1)
+  endif()
   waterwall_register_native_test(waterwall.iocp_native iocp_native_test "unit;net;iocp;windows;native" TIMEOUT 120)
   waterwall_register_platform_native_unit(
     waterwall.iocp_native iocp_native_test "unit;net;iocp;windows;native")

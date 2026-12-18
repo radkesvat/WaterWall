@@ -19,6 +19,27 @@ bool vmessserverSendFallbackPayload(tunnel_t *t, line_t *l, vmessserver_lstate_t
     return vmessserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, vmessserverFallbackTask));
 }
 
+static bool finishFallbackInit(vmessserver_lstate_t *ls)
+{
+    tunnel_t *t = ls->tunnel;
+    line_t   *l = ls->line;
+    if (ls->response_paused)
+    {
+        ls->response_paused = false;
+        tunnelNextUpStreamPause(t, l);
+        if (! lineCanStartWork(l, t))
+            return false;
+    }
+    return vmessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vmessserverFallbackTask));
+}
+
+static void fallbackReady(void *userdata)
+{
+    vmessserver_lstate_t *ls = userdata;
+    if (lineCanStartWork(ls->line, ls->tunnel))
+        discard finishFallbackInit(ls);
+}
+
 bool vmessserverStartFallback(tunnel_t *t, line_t *l)
 {
     vmessserver_tstate_t *ts = tunnelGetState(t);
@@ -50,37 +71,30 @@ bool vmessserverStartFallback(tunnel_t *t, line_t *l)
     ls->header_filled = 0;
     ls->phase         = kVmessServerPhaseFallback;
     lineMarkFallback(l);
-    if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
+    /* The authentication continuation holds the wire across this call.
+     * A private branch predecessor must be the same target for all events. */
+    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    if (! lineCanStartWork(l, t))
         return false;
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-        return false;
-    /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->response_paused)
+    /* A signal from Est can supersede the pre-Init Pause. The transcript
+     * remains ordered in the replay owner until that signal is known. */
+    if (ls->response_paused && tunnelDispatchHasFeedback(l))
     {
-        ls->response_paused = false;
-        if (! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
-            return false;
+        if (! tunnelAfterFeedback(l, &ls->branch_feedback, fallbackReady, ls))
+            goto failed;
+        return true;
     }
-    return vmessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vmessserverFallbackTask));
+    return finishFallbackInit(ls);
 failed:
     vmessserverCloseLineBidirectional(t, l);
     return false;
 }
 
-void vmessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, tunnel_t *fallback)
+void vmessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
 {
-    discard t;
-    lineRef(l);
-    /* Close the node's returning callback direction before final reentrant replay. */
     ls->phase = kVmessServerPhaseClosing;
-    bool send_finish;
-    if (fallbackReplayCloseFromPrev(&ls->fallback, l, &send_finish) != kFallbackReplayGone)
-    {
-        vmessserverLinestateDestroy(ls);
-        if (send_finish)
-            tunnelUpStreamFin(fallback, l);
-    }
-    lineUnref(l);
+    fallbackReplayCloseFromPrev(&ls->fallback, l);
+    vmessserverLinestateDestroy(ls);
+    tunnelNextUpStreamFinish(t, l);
 }

@@ -31,7 +31,7 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, tcplistener_tstate_t *ts
         LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
         abortProgramNow(1);
     }
-    weventSetUserData(ls->io, NULL);
+    tcpAdapterDetach(ls->io);
     wioClose(ls->io);
     tcplistenerInitiateClose(t, l);
 }
@@ -40,6 +40,13 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tcplistener_tstate_t *ts = tunnelGetState(t);
     tcplistener_lstate_t *ls = lineGetState(l, t);
+
+    // Earlier work in this batch may already have made the socket terminal.
+    if (UNLIKELY(wioIsClosed(ls->io)))
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
 
     tcplistenerApplyReadPreference(ls);
     awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(ls->io));
@@ -62,10 +69,7 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     const uint32_t bytes = sbufGetLength(buf);
-    /* Dispatch keeps the line alive. WIO can still detach this socket. */
     const int nwrite = wioWrite(ls->io, buf);
-    if (UNLIKELY(! lineCanStartWork(l, t)))
-        return;
     const awq_write_result_t result = awqAfterWrite(&ls->write_queue, nwrite, bytes, wioGetWriteBufSize(ls->io));
     if (LIKELY(result != kAwqWriteFailed))
     {

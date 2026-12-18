@@ -7,7 +7,8 @@
  * testClientDrainStopsAfterReentrantLineDeath, testClientReadyDrainContinuesThroughReentrantPause
  * CTest: waterwall.tls13_record_delay_lifecycle_unit
  */
-#include "TlsClient/structure.h"
+#include "net/tunnel_dispatch.h"
+#include "tlsclient_managed_fixture.h"
 
 #include "test_assert.h"
 
@@ -35,6 +36,7 @@ typedef struct client_delay_context_s
     bool      reenter_finished_client;
     bool      pause_on_next_payload;
     bool      destroy_during_drain;
+    bool      queue_pause;
     bool      write_direct_on_prev_resume;
     bool      direct_flush_ok;
 } client_delay_context_t;
@@ -118,7 +120,7 @@ static void clientPrevResume(tunnel_t *t, line_t *l)
         tlsclient_lstate_t *ls               = lineGetState(l, context->tls);
         context->direct_flush_ok =
             BIO_write(ls->wbio, direct_bytes, (int) sizeof(direct_bytes)) == (int) sizeof(direct_bytes) &&
-            tlsclientFlushSslOutput(context->tls, l, ls);
+            tlsclientFlushSslOutput(context->tls, l, ls, true);
     }
 }
 
@@ -144,23 +146,29 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (context->reenter_finished_client)
     {
         context->reenter_finished_client = false;
-        tlsclientTunnelDownStreamPayload(context->tls, l, clientMakeBytes(l, incoming, sizeof(incoming)));
-        tlsclientTunnelDownStreamEst(context->tls, l);
-        tlsclientTunnelDownStreamPause(context->tls, l);
-        tlsclientTunnelDownStreamResume(context->tls, l);
+        tunnelDownStreamPayload(context->tls, l, clientMakeBytes(l, incoming, sizeof(incoming)));
+        tunnelDownStreamEst(context->tls, l);
+        tunnelDownStreamPause(context->tls, l);
+        tunnelDownStreamResume(context->tls, l);
     }
 
     if (context->pause_on_next_payload)
     {
         context->pause_on_next_payload = false;
-        tlsclientTunnelDownStreamPause(context->tls, l);
+        tunnelDownStreamPause(context->tls, l);
     }
 
+    if (context->queue_pause)
+    {
+        context->queue_pause = false;
+        for (unsigned i = 0; i < kTunnelDispatchQuantum + 1U; ++i)
+            tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownStreamPause(t, l);
+    }
     if (context->destroy_during_drain)
     {
         context->destroy_during_drain = false;
-        tlsclientLinestateDestroy(lineGetState(l, context->tls));
-        l->alive = false;
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 
@@ -196,6 +204,7 @@ static void clientFixtureSetup(client_delay_fixture_t *fixture)
     fixture->saved_loops         = GSTATE.shortcut_loops;
     GSTATE.workers_count         = 1;
     testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerBindWID(0);
 
     fixture->large_master  = masterpoolCreateWithCapacity(64);
     fixture->small_master  = masterpoolCreateWithCapacity(8);
@@ -245,18 +254,10 @@ static void clientFixtureSetup(client_delay_fixture_t *fixture)
     fixture->ssl_ctx = SSL_CTX_new(TLS_client_method());
     requireClient(fixture->ssl_ctx != NULL, "failed to create client lifecycle SSL_CTX");
 
-    fixture->line = memoryAllocateCacheAlignedZero(sizeof(line_t) + fixture->tls->lstate_size);
-    requireClient(fixture->line != NULL, "failed to allocate client lifecycle line");
-    atomic_init(&fixture->line->refc, 1);
-    memorySet(fixture->line->active_tunnels_mask, 0xFF, sizeof(fixture->line->active_tunnels_mask));
-    fixture->line->alive = true;
-    fixture->line->wid   = 0;
-
+    GSTATE.workers[0].loop        = fixture->loops[0];
+    GSTATE.workers[0].buffer_pool = fixture->pool;
+    fixture->line                 = tlsFixtureOpen(fixture->prev, fixture->tls, fixture->next, &fixture->ssl_ctx);
     tlsclient_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
-    requireClient(tlsclientLinestateInitializeWithShaping(ls, fixture->ssl_ctx, fixture->pool, NULL, 0, &config, false),
-                  "failed to initialize client lifecycle state");
-    ls->tunnel              = fixture->tls;
-    ls->line                = fixture->line;
     ls->handshake_completed = true;
 }
 
@@ -275,15 +276,11 @@ static bool clientStateIsZero(const client_delay_fixture_t *fixture)
 
 static void clientFixtureTeardown(client_delay_fixture_t *fixture)
 {
-    tlsclient_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
-    if (ls->tunnel == fixture->tls)
-    {
-        tlsclientLinestateDestroy(ls);
-    }
+    if (lineIsAlive(fixture->line))
+        tunnelCloseFrom(fixture->next, fixture->line, NULL);
     requireClient(clientStateIsZero(fixture), "client lifecycle state was not zeroed");
-    requireClient(atomicLoadU32(&fixture->line->refc) == 1, "client lifecycle line reference leaked");
-
-    memoryFreeAligned(fixture->line);
+    twfReleaseObservedLine(fixture->line);
+    twfChainDestroy(fixture->tls->chain);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->tls);
     tunnelDestroy(fixture->next);
@@ -300,6 +297,7 @@ static void clientFixtureTeardown(client_delay_fixture_t *fixture)
     masterpoolDestroy(fixture->splice_master);
 
     GSTATE.workers_count = fixture->saved_workers_count;
+    testWorkerUnbindWID();
     testWorkerRegistryRestore(&g_test_worker_registry);
     GSTATE.shortcut_buffer_pools = fixture->saved_buffer_pools;
     GSTATE.shortcut_loops        = fixture->saved_loops;
@@ -374,7 +372,7 @@ static void testClientDelayedOutputAtLimit(void)
     for (size_t i = 0; i < kTlsRecordShapingQueueHardLimit / record_size; ++i)
         clientQueueRecord(&fixture, record_size - kTlsRecordShapingRecordHeaderSize);
 
-    requireClient(tlsclientFlushSslOutput(fixture.tls, fixture.line, ls) &&
+    requireClient(tlsclientFlushSslOutput(fixture.tls, fixture.line, ls, true) &&
                       tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
                       fixture.context.next_payload == 0 && ls->shaping_output_timer != NULL &&
                       ls->shaping_producer_paused,
@@ -398,7 +396,7 @@ static void testClientImmediateRetirementAndDirectOutput(void)
     clientWriteRecordToBio(&fixture, 0x31);
 
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireClient(tlsclientFlushSslOutput(fixture.tls, fixture.line, ls),
+    requireClient(tlsclientFlushSslOutput(fixture.tls, fixture.line, ls, true),
                   "client could not flush its final shaped record");
     ls = lineGetState(fixture.line, fixture.tls);
     requireClient(ls->shaping_retired && ! ls->shaping_output.initialized && ls->shaping_output_timer == NULL &&
@@ -407,7 +405,7 @@ static void testClientImmediateRetirementAndDirectOutput(void)
 
     static const uint8_t direct_bytes[] = {0x42, 0x43, 0x44};
     requireClient(BIO_write(ls->wbio, direct_bytes, (int) sizeof(direct_bytes)) == (int) sizeof(direct_bytes) &&
-                      tlsclientFlushSslOutput(fixture.tls, fixture.line, ls),
+                      tlsclientFlushSslOutput(fixture.tls, fixture.line, ls, true),
                   "client post-retirement direct BIO flush failed");
     requireClient(fixture.context.next_payload == 2 && fixture.context.next_payload_markers[1] == direct_bytes[0] &&
                       ls->shaping_state.application_records_seen == 1 && ! ls->shaping_output.initialized,
@@ -418,7 +416,6 @@ static void testClientImmediateRetirementAndDirectOutput(void)
                       ! ls->shaping_metadata_error && ! ls->shaping_output.initialized,
                   "client padding callback touched its retired queue");
 
-    tlsclientLinestateDestroy(ls);
     clientFixtureTeardown(&fixture);
 }
 
@@ -431,14 +428,15 @@ static void testClientDrainBarrierHoldsUntilRetirement(void)
     clientQueueRecordWithDelayAndFill(&fixture, 32, 1000, 0x22);
 
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false) && ls->shaping_producer_paused &&
-                      fixture.context.next_payload == 1 && fixture.context.prev_pause == 1 &&
-                      fixture.context.prev_resume == 0,
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) &&
+                      ls->shaping_producer_paused && fixture.context.next_payload == 1 &&
+                      fixture.context.prev_pause == 1 && fixture.context.prev_resume == 0,
                   "client draining scope did not establish its below-watermark barrier");
-    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) && ls->shaping_output_timer != NULL,
+    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+                      ls->shaping_output_timer != NULL,
                   "client draining scope did not retain its final release timer");
 
-    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true),
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true, true),
                   "client draining scope could not release its final record");
     ls = lineGetState(fixture.line, fixture.tls);
     requireClient(ls->shaping_retired && ! ls->shaping_output.initialized && ls->shaping_output_timer == NULL &&
@@ -448,7 +446,6 @@ static void testClientDrainBarrierHoldsUntilRetirement(void)
                       fixture.context.prev_resume == 1,
                   "client drain barrier resumed early or retired out of FIFO order");
 
-    tlsclientLinestateDestroy(ls);
     clientFixtureTeardown(&fixture);
 }
 
@@ -459,19 +456,18 @@ static void testClientRetiresBeforeReentrantProducerResume(void)
     clientUseSingleRecordScope(&fixture);
     clientQueueRecordWithDelayAndFill(&fixture, 32, 1000, 0x61);
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false) && ls->shaping_producer_paused,
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ls->shaping_producer_paused,
                   "client delayed final record did not establish its local barrier");
-    tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
+    tunnelDownStreamPause(fixture.tls, fixture.line);
     fixture.context.write_direct_on_prev_resume = true;
-    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true), "client final drain failed");
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true, true), "client final drain failed");
     requireClient(ls->shaping_retired && fixture.context.prev_resume == 0 && ! fixture.context.direct_flush_ok,
                   "client retirement released source while wire pressure remained");
-    tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
+    tunnelDownStreamResume(fixture.tls, fixture.line);
     requireClient(ls->shaping_retired && fixture.context.direct_flush_ok && fixture.context.prev_resume == 1 &&
                       fixture.context.next_payload == 2 && fixture.context.next_payload_markers[0] == 0x61 &&
                       fixture.context.next_payload_markers[1] == 0x7d && ! ls->shaping_output.initialized,
                   "client local Resume ran before retirement became direct");
-    tlsclientLinestateDestroy(ls);
     clientFixtureTeardown(&fixture);
 }
 
@@ -482,17 +478,16 @@ static void testClientRetirementSurvivesReentrantFinalPause(void)
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     clientUseSingleRecordScope(&fixture);
     clientQueueRecordWithDelayAndFill(&fixture, 32, 0, 0x71);
-    tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
+    tunnelDownStreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_next_payload = true;
-    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false), "client ready drain failed");
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true), "client ready drain failed");
     requireClient(ls->shaping_retired && ! ls->shaping_output.initialized && fixture.context.next_payload == 1 &&
                       fixture.context.prev_pause == 2,
                   "client did not retire through a reentrant advisory Pause");
-    tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
-    tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
+    tunnelDownStreamResume(fixture.tls, fixture.line);
+    tunnelDownStreamResume(fixture.tls, fixture.line);
     requireClient(fixture.context.prev_resume == 2 && fixture.context.next_payload == 1,
                   "client repeated Resume did not relay transparently after retirement");
-    tlsclientLinestateDestroy(ls);
     clientFixtureTeardown(&fixture);
 }
 
@@ -503,11 +498,12 @@ static void testClientFinalDrainSuppressesReentrantCallbacks(void)
     clientQueueRecord(&fixture, 32);
 
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) && ls->shaping_output_timer != NULL,
+    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+                      ls->shaping_output_timer != NULL,
                   "client final-drain fixture did not arm its timer");
     fixture.context.reenter_finished_client = true;
 
-    tlsclientTunnelUpStreamFinish(fixture.tls, fixture.line);
+    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
 
     requireClient(fixture.context.next_payload == 1 && fixture.context.next_finish == 1,
                   "client final drain did not send one record followed by Finish");
@@ -530,33 +526,34 @@ static void testClientCombinesWireAndShapingPressure(void)
         {
             clientQueueRecord(&fixture, 18000);
         }
-        requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false) && ls->source_paused &&
+        requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ls->source_paused &&
                           ls->shaping_producer_paused && fixture.context.prev_pause == 1,
                       "client local high-water pressure did not pause the source");
-        requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) && ls->shaping_output_timer != NULL,
+        requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+                          ls->shaping_output_timer != NULL,
                       "client pressure blocked the ciphertext delay timer");
         wtimer_t *timer = ls->shaping_output_timer;
-        tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
-        tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
+        tunnelDownStreamPause(fixture.tls, fixture.line);
+        tunnelDownStreamPause(fixture.tls, fixture.line);
         requireClient(ls->next_paused && ls->shaping_output_timer == timer, "client Pause canceled the delay timer");
         if (! local_first)
         {
-            tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
-            tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
+            tunnelDownStreamResume(fixture.tls, fixture.line);
+            tunnelDownStreamResume(fixture.tls, fixture.line);
             requireClient(ls->source_paused && ls->shaping_producer_paused && ! ls->next_paused &&
                               fixture.context.prev_resume == 0,
                           "client wire Resume released local shaping pressure");
         }
         tlsclientCancelShapedOutputTimer(ls);
-        requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true) &&
+        requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true, true) &&
                           tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && ! ls->shaping_producer_paused,
                       "client pressure prevented the ciphertext drain");
         if (local_first)
         {
             requireClient(ls->source_paused && ls->next_paused && fixture.context.prev_resume == 0,
                           "client local release cleared wire pressure");
-            tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
-            tlsclientTunnelDownStreamResume(fixture.tls, fixture.line);
+            tunnelDownStreamResume(fixture.tls, fixture.line);
+            tunnelDownStreamResume(fixture.tls, fixture.line);
             requireClient(fixture.context.prev_resume == 2, "client unheld duplicate Resume was suppressed");
         }
         else
@@ -564,7 +561,6 @@ static void testClientCombinesWireAndShapingPressure(void)
             requireClient(fixture.context.prev_resume == 1, "client final local release did not resume the source");
         }
         requireClient(! ls->source_paused && ! ls->next_paused, "client aggregate pressure did not clear");
-        tlsclientLinestateDestroy(ls);
         clientFixtureTeardown(&fixture);
     }
 }
@@ -576,7 +572,7 @@ static void testClientDrainStopsAfterReentrantLineDeath(void)
     clientQueueRecord(&fixture, 32);
     fixture.context.destroy_during_drain = true;
 
-    tlsclientTunnelUpStreamFinish(fixture.tls, fixture.line);
+    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
 
     requireClient(! lineIsAlive(fixture.line) && fixture.context.next_payload == 1 &&
                       fixture.context.next_finish == 0 && clientStateIsZero(&fixture),
@@ -591,24 +587,48 @@ static void testClientReadyDrainContinuesThroughReentrantPause(void)
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     clientQueueRecordWithDelay(&fixture, 32, 0);
     clientQueueRecordWithDelay(&fixture, 32, 0);
-    tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
+    tunnelDownStreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_next_payload = true;
-    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) &&
+    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
                       tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.next_payload == 2 &&
                       fixture.context.prev_pause == 2 && fixture.context.prev_resume == 0,
                   "client ready ciphertext waited for Resume after reentrant Pause");
 
     clientQueueRecordWithDelay(&fixture, 32, 0);
     clientQueueRecordWithDelay(&fixture, 32, 1000);
-    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) && fixture.context.next_payload == 3 &&
-                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 && ls->shaping_output_timer != NULL,
+    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+                      fixture.context.next_payload == 3 && tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 &&
+                      ls->shaping_output_timer != NULL,
                   "ready prefix left its delayed suffix without a timer");
-    tlsclientLinestateDestroy(ls);
+    clientFixtureTeardown(&fixture);
+}
+
+static void testClientLastWriteFeedback(void)
+{
+    client_delay_fixture_t fixture;
+    clientFixtureSetup(&fixture);
+    clientUseSingleRecordScope(&fixture);
+    clientQueueRecordWithDelayAndFill(&fixture, 32, 1000, 0x62);
+    tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ls->shaping_producer_paused,
+                  "client pressure before final write");
+    fixture.context.queue_pause = true;
+    requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, true, true) && ls->shaping_retired &&
+                      wloopDeferPending(&ls->output_wake) && fixture.context.prev_resume == 0,
+                  "client resumed before pending wire Pause");
+    for (unsigned i = 0; i < 5 && wloopDeferPending(&ls->output_wake); ++i)
+        requireClient(wloopProcessEvents(fixture.loops[0], 0) >= 0, "client feedback turn");
+    requireClient(! wloopDeferPending(&ls->output_wake) && ls->next_paused && ls->source_paused &&
+                      fixture.context.prev_resume == 0 && fixture.context.next_payload == 1,
+                  "client lost late Pause");
+    tunnelPrevDownStreamResume(fixture.next, fixture.line);
+    requireClient(fixture.context.prev_resume == 1 && ! ls->source_paused, "client missed final wire release");
     clientFixtureTeardown(&fixture);
 }
 
 void tls13RecordDelayClientCases(void)
 {
+    testClientLastWriteFeedback();
     testClientDelayedOutputAtLimit();
     testClientImmediateRetirementAndDirectOutput();
     testClientDrainBarrierHoldsUntilRetirement();

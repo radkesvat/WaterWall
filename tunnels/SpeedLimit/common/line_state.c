@@ -5,6 +5,7 @@ void speedlimitInitShaper(speedlimit_direction_t *direction)
     speedlimit_lstate_t *state = direction->state;
     trafficshaperInit(direction->upstream ? &state->up : &state->down,
                       state->line,
+                      state->tunnel,
                       direction->upstream ? &state->up_budget : &state->down_budget,
                       &speedlimitShaperOps,
                       direction,
@@ -18,7 +19,6 @@ void speedlimitLinestateInitialize(speedlimit_lstate_t *state, tunnel_t *tunnel,
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     *state                        = (speedlimit_lstate_t) {
                                .tunnel = tunnel, .line = line, .line_bucket = {.tokens_units = settings->bucket_capacity_units}};
-    state->close_phase                = kSpeedLimitOpen;
     state->up_context                 = (speedlimit_direction_t) {state, true};
     state->down_context               = (speedlimit_direction_t) {state, false};
     const buffer_budget_cost_t limits = {kSpeedLimitMaxQueueBytes, kSpeedLimitMaxQueueCharge};
@@ -34,9 +34,10 @@ void speedlimitLinestateInitialize(speedlimit_lstate_t *state, tunnel_t *tunnel,
     *head = state;
 }
 
-void speedlimitLinestateDestroy(speedlimit_lstate_t *state)
+void speedlimitLinestateDestroy(tunnel_t *tunnel, line_t *line)
 {
-    speedlimit_tstate_t *settings = tunnelGetState(state->tunnel);
+    speedlimit_lstate_t *state    = lineGetState(line, tunnel);
+    speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     if (state->active_prev != NULL)
         state->active_prev->active_next = state->active_next;
     else
@@ -54,30 +55,25 @@ void speedlimitLinestateDestroy(speedlimit_lstate_t *state)
 void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
 {
     speedlimit_lstate_t *state = lineGetState(line, tunnel);
-    if (state->close_phase == kSpeedLimitFlushing)
-    {
-        /* The receiver closed inside a final Payload callback. */
-        speedlimitLinestateDestroy(state);
-        return;
-    }
-    assert(state->close_phase == kSpeedLimitOpen);
+    assert(state->line == line);
     traffic_shaper_t *output = upstream ? &state->up : &state->down;
     if (! state->packet_line && ! output->stopped && trafficshaperPending(output) != 0)
     {
-        state->close_phase = kSpeedLimitFlushing;
         trafficshaperQuiesce(&state->up);
         trafficshaperQuiesce(&state->down);
         trafficshaperDiscardPending(upstream ? &state->down : &state->up);
         sbuf_t *buffer;
         while ((buffer = trafficshaperPopForFinish(output, SIZE_MAX)) != NULL)
         {
-            if (! lineCallWithRefWithBuf(
-                    line, upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload, tunnel, buffer) ||
-                state->close_phase != kSpeedLimitFlushing)
-                return;
+            /* The Finish frame owns this drain. Dispatch preserves the
+             * final payload order and discards writes to a retired receiver. */
+            if (upstream)
+                tunnelNextUpStreamPayload(tunnel, line, buffer);
+            else
+                tunnelPrevDownStreamPayload(tunnel, line, buffer);
         }
     }
-    speedlimitLinestateDestroy(state);
+    speedlimitLinestateDestroy(tunnel, line);
     if (upstream)
         tunnelNextUpStreamFinish(tunnel, line);
     else
@@ -86,7 +82,8 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
 
 void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    discard              context;
+    discard context;
+    assert(currentThreadOwnsWorker(wid));
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     for (speedlimit_lstate_t *state = settings->worker_buckets[wid].active_lines; state != NULL;
          state                      = state->active_next)
@@ -98,7 +95,8 @@ void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecyc
 
 void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    discard              context;
+    discard context;
+    assert(currentThreadOwnsWorker(wid));
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     /* Normal lines are drained by their owners. A worker packet line lives
      * until chain destruction and only its local queues need to be released. */
@@ -107,7 +105,7 @@ void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_
     {
         if (tunnelchainIsWorkerPacketLine(tunnel->chain, state->line))
         {
-            speedlimitLinestateDestroy(state);
+            speedlimitLinestateDestroy(tunnel, state->line);
             return;
         }
     }

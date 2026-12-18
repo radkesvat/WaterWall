@@ -11,7 +11,10 @@ quic_context_t *quicGetContext(tunnel_t *t, line_t *l)
 
 static void quicFree(quic_context_t *context)
 {
-    assert(! context->attached && ! context->driving);
+    assert(! context->attached && ! context->driving && context->slot_refs == 0);
+    quic_tstate_t *state = tunnelGetState(context->tunnel);
+    assert(state->workers[context->wid].contexts != 0);
+    --state->workers[context->wid].contexts;
     assert(context->application_line == NULL && context->carrier_line == NULL);
     ww_quic_engine_destroy(context->engine);
     memoryFree(context);
@@ -30,7 +33,7 @@ void quicLeave(quic_context_t *context)
 {
     assert(context->driving);
     context->driving = false;
-    if (! context->attached)
+    if (! context->attached && context->slot_refs == 0)
         quicFree(context);
 }
 
@@ -40,29 +43,35 @@ typedef enum quic_finish_action
     kQuicSendFinish
 } quic_finish_action_t;
 
-/* Null the association before calling out. A sibling callback can finish the
- * other line; the entered driver keeps only the independent context alive. */
+/* Each slot retains its context until cleanup, including work submitted
+ * before a deferred close. A received Finish can take that cleanup first. */
+static void quicSlotDestroy(tunnel_t *t, line_t *line)
+{
+    quic_lstate_t  *state   = lineGetState(line, t);
+    quic_context_t *context = state->context;
+    if (context->application_line == line)
+        context->application_line = NULL;
+    if (context->carrier_line == line)
+        context->carrier_line = NULL;
+    lineZeroState(state, sizeof(*state));
+    assert(context->slot_refs != 0);
+    --context->slot_refs;
+    if (! context->attached && ! context->driving && context->slot_refs == 0)
+        quicFree(context);
+}
+
 static void quicDetachSide(quic_context_t *context, quic_side_t side, quic_finish_action_t action)
 {
     line_t **slot = side == kQuicApplication ? &context->application_line : &context->carrier_line;
     line_t  *line = *slot;
     if (line == NULL)
         return;
-    const bool owned = line == quicNextLine(context);
-    tunnel_t  *t     = context->tunnel;
-    *slot            = NULL;
-    lineRef(line);
-    lineZeroState(lineGetState(line, t), sizeof(quic_lstate_t));
+    tunnelCancelFeedback(&context->release_pressure);
+    *slot = NULL;
     if (action == kQuicSendFinish)
-    {
-        if (owned)
-            tunnelNextUpStreamFinish(t, line);
-        else
-            tunnelPrevDownStreamFinish(t, line);
-    }
-    if (owned)
-        lineDestroy(line);
-    lineUnref(line);
+        tunnelCloseFrom(context->tunnel, line, quicSlotDestroy);
+    else
+        quicSlotDestroy(context->tunnel, line);
 }
 
 void quicRetire(quic_context_t *context)
@@ -74,7 +83,7 @@ void quicRetire(quic_context_t *context)
     if (context->previous != NULL)
         context->previous->next = context->next;
     else
-        state->workers[context->wid] = context->next;
+        state->workers[context->wid].sessions = context->next;
     if (context->next != NULL)
         context->next->previous = context->previous;
     context->previous = context->next = NULL;
@@ -83,7 +92,7 @@ void quicRetire(quic_context_t *context)
     bufferqueueDestroy(&context->input);
     bufferbudgetAssertEmpty(&context->application_budget);
     bufferbudgetAssertEmpty(&context->input_budget);
-    /* Next before prev. Nested Finish of the other side is allowed, but the
+    /* Next before prev. Earlier work can reach a pending slot, but the
      * detached context cannot admit input, timers or further protocol work. */
     const quic_side_t next = state->client ? kQuicCarrier : kQuicApplication;
     const quic_side_t prev = state->client ? kQuicApplication : kQuicCarrier;
@@ -157,7 +166,8 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_lstate_t *line_state = lineGetState(l, t);
     lineZeroState(line_state, sizeof(*line_state));
     quic_tstate_t *state = tunnelGetState(t);
-    if (atomicLoadRelaxed(&state->stopping))
+    quic_worker_t *worker = &state->workers[lineGetWID(l)];
+    if (worker->quiescing || atomicLoadRelaxed(&state->stopping))
         return NULL;
     address_context_t *destination = lineGetDestinationAddressContext(l);
     const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
@@ -187,10 +197,12 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     bufferqueueInitEmpty(&context->input);
     bufferqueueAttachBudget(&context->application, &context->application_budget);
     bufferqueueAttachBudget(&context->input, &context->input_budget);
-    context->next = state->workers[context->wid];
+    context->slot_refs = 2;
+    ++worker->contexts;
+    context->next = worker->sessions;
     if (context->next != NULL)
         context->next->previous = context;
-    state->workers[context->wid] = context;
+    worker->sessions = context;
     if (state->verbose)
         LOGD("%s: initializing split association on worker %u with datagram carrier",
              state->client ? "QuicClient" : "QuicServer",
@@ -198,7 +210,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     bool entered = quicEnter(context);
     assert(entered);
     discard entered;
-    /* Next Init is the first callout after publication and can finish either line. */
+    /* Submit Init only after publication. Both startup and input can queue behind it. */
     return context;
 }
 
@@ -210,13 +222,12 @@ line_t *quicNextLine(quic_context_t *context)
 
 void quicCompleteLineInit(quic_context_t *context)
 {
-    assert(context->driving);
-    if (context->attached)
-        quicPump(context);
+    /* The companion's Init cannot run until the original Init returns. */
+    quicPump(context);
     quicLeave(context);
 }
 
-static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
+static void quicForwardCarrierFlow(quic_context_t *context, bool paused)
 {
     line_t *carrier = context->carrier_line;
     assert(context->attached && carrier != NULL && lineIsAlive(carrier));
@@ -224,38 +235,30 @@ static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
     const quic_tstate_t *state  = tunnelGetState(t);
     LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)
                                                 : (paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume);
-    return lineCallWithRef(carrier, signal, t) && context->attached;
-}
-
-static bool quicRetireIfDispatchClosed(quic_context_t *context)
-{
-    const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (atomicLoadRelaxed(&state->stopping))
-    {
-        quicRetire(context);
-        return true;
-    }
-    return false;
+    signal(t, carrier);
 }
 
 static bool quicDrainApplication(quic_context_t *context, quic_finish_action_t action)
 {
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (context->drain_deadline_us == 0)
     {
-        const quic_tstate_t *state = tunnelGetState(context->tunnel);
         context->drain_deadline_us = ww_quic_now_us() + (uint64_t) state->close_drain_timeout_ms * 1000;
     }
     context->draining = true;
     quicDetachSide(context, kQuicApplication, action);
-    if (! context->attached || quicRetireIfDispatchClosed(context))
+    if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
+    {
+        quicRetire(context);
         return false;
+    }
 
     const bool held                     = context->application_paused_carrier;
     context->application_paused_carrier = false;
-    /* Let ACKs and reciprocal FIN reach the draining association. The application
-     * is already detached if Resume synchronously delivers input or Finish. */
+    /* Let ACKs and reciprocal FIN reach the drain. Resume feedback runs
+     * after the current flow or owner-loop pump returns. */
     if (held && ! ww_quic_engine_closed(context->engine) && ! ww_quic_engine_closing(context->engine))
-        return quicForwardCarrierFlow(context, false) && ! quicRetireIfDispatchClosed(context);
+        quicForwardCarrierFlow(context, false);
     return true;
 }
 
@@ -268,7 +271,12 @@ void quicPeerFinish(quic_context_t *context)
 void quicFinishApplication(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL && context->application_line == l);
+    assert(context != NULL);
+    if (! context->attached || context->application_line != l)
+    {
+        quicSlotDestroy(t, l);
+        return;
+    }
     bool entered = quicEnter(context);
     if (quicDrainApplication(context, kQuicFinishReceived) && entered)
         quicPump(context);
@@ -279,11 +287,15 @@ void quicFinishApplication(tunnel_t *t, line_t *l)
 void quicFinishCarrier(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL && context->carrier_line == l);
+    assert(context != NULL);
+    if (! context->attached || context->carrier_line != l)
+    {
+        quicSlotDestroy(t, l);
+        return;
+    }
     bool entered = quicEnter(context);
     quicDetachSide(context, kQuicCarrier, kQuicFinishReceived);
-    if (context->attached)
-        quicRetire(context);
+    quicRetire(context);
     if (entered)
         quicLeave(context);
 }
@@ -291,38 +303,23 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
 void quicRelayEst(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicGetContext(t, l);
-    /* Retirement clears the next-side association before its first callout. */
-    assert(context != NULL && context->attached && quicNextLine(context) == l);
+    assert(context != NULL);
+    if (! context->attached || quicNextLine(context) != l)
+        return;
     const quic_tstate_t *state  = tunnelGetState(t);
     line_t              *target = state->client ? context->application_line : context->carrier_line;
-    if (target == NULL)
-        return;
-    bool    entered = quicEnter(context);
-    discard lineCallWithRef(target, tunnelPrevDownStreamEst, t);
-    if (entered)
-    {
-        /* The application may detach during Est while its carrier still drains. */
-        if (context->attached)
-            quicPump(context);
-        quicLeave(context);
-    }
+    if (target != NULL)
+        tunnelPrevDownStreamEst(t, target);
 }
 
 void quicSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
 {
     quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL && context->application_line == l);
-    if (! context->attached)
+    assert(context != NULL);
+    if (! context->attached || context->application_line != l)
         return;
     context->application_paused_carrier = paused;
-    bool entered                        = quicEnter(context);
-    bool alive                          = quicForwardCarrierFlow(context, paused);
-    if (entered)
-    {
-        if (alive)
-            quicPump(context);
-        quicLeave(context);
-    }
+    quicForwardCarrierFlow(context, paused);
 }
 
 /* The carrier's flow signals reach the application only while QUIC's own backlog does not hold it. A
@@ -336,19 +333,8 @@ void quicSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     }
     context->carrier_paused = paused;
-    bool entered            = quicEnter(context);
     if (! context->pressure)
-    {
         quicForwardApplicationFlow(context, paused);
-    }
-    if (entered)
-    {
-        if (context->attached)
-        {
-            quicPump(context);
-        }
-        quicLeave(context);
-    }
 }
 
 void quicCloseAdmission(tunnel_t *t)
@@ -360,7 +346,8 @@ void quicQuiesceWorker(tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
     quic_tstate_t *state = tunnelGetState(t);
-    for (quic_context_t *session = state->workers[wid]; session != NULL; session = session->next)
+    state->workers[wid].quiescing = true;
+    for (quic_context_t *session = state->workers[wid].sessions; session != NULL; session = session->next)
     {
         assert(! session->driving);
         quicCancelWakeups(session);
@@ -370,9 +357,10 @@ void quicStopWorker(tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
     quic_tstate_t *state = tunnelGetState(t);
-    while (state->workers[wid] != NULL)
+    state->workers[wid].quiescing = true;
+    while (state->workers[wid].sessions != NULL)
     {
-        quic_context_t *context = state->workers[wid];
+        quic_context_t *context = state->workers[wid].sessions;
         bool            entered = quicEnter(context);
         assert(entered);
         discard entered;
@@ -385,7 +373,7 @@ void quicDestroyState(tunnel_t *t)
     quic_tstate_t *state = tunnelGetState(t);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        if (state->workers[wid] != NULL)
+        if (state->workers[wid].sessions != NULL || state->workers[wid].contexts != 0)
         {
             LOGF("QUIC: destroying tunnel with sessions still attached");
             abortProgramNow(1);

@@ -33,10 +33,10 @@ Place `Bridge` immediately before `ReverseClient`: `Bridge -> ReverseClient`.
 Do not put any node between them. On the server side, place `Bridge` immediately
 after `ReverseServer`: `ReverseServer -> Bridge`, also with no intervening nodes.
 
-These are chain-design rules that users must follow. The code does not
-automatically enforce either adjacency requirement. Transport or processing nodes
-must be placed outside these two gaps; the outbound path after `ReverseClient`
-may still contain the transport nodes shown in its placement diagram.
+Each reverse node checks its adjacent Bridge and the usable branch on
+the paired Bridge at startup. Put transport or processing nodes outside
+these two gaps. The outbound path after `ReverseClient` can still contain
+the transport nodes shown in its placement diagram.
 
 
 ## Minimal practical example
@@ -120,10 +120,10 @@ front of them must use the same `reverse-secret-length` and `reverse-secret`.
 - Tracks connecting and unused links against each worker's target.
 - Sends an internal handshake on each spare connection.
 - Waits for `ReverseServer` to assign a link with an activation prefix.
-- Once assigned, opens a line toward the previous node and forwards payload in both directions.
+- Once assigned, opens a line at the paired service Bridge and forwards payload in both directions.
 - Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
-This node is neither a pure chain head nor a pure chain end. It behaves like a local inbound source for the previous node, while it also consumes an outbound path through the next node.
+The client owns both lines. Each starts upstream and returns data and pressure downstream. The client relays those events upstream on the other line.
 
 ### Detailed Behavior
 
@@ -147,7 +147,7 @@ refill. Est alone does not reset the delay.
 For each spare reverse connection, `ReverseClient` creates two internal lines:
 
 - one line that goes to the next node and carries the real transport
-- one paired local-facing line that will later be exposed to the previous node if the reverse connection becomes active
+- one destination line that starts at the paired service Bridge on activation
 
 After the outbound Init returns with the transport line alive, the client
 sends the handshake once, without waiting for Est. If Init returns with a
@@ -173,35 +173,40 @@ initializes the local destination through Bridge. The destination can send
 a greeting before the user writes anything. Only application bytes reach
 the destination, including bytes received alongside the prefix.
 
-During destination Init and the initial handoff, nested input waits behind
-older bytes. The initial body and waiting input share limits of 2 MiB of
-logical payload and 8 MiB of queue charge. One initial dispatch also limits
-cumulative nested input to 2 MiB and 1,024 deliveries. Empty input consumes
-no entries. Overflow closes the pair. Once replay ends, application data
-flows directly without further activation headers or these backlog limits.
+During destination Init and initial replay, `ReverseClient` queues new input
+behind the initial body. Together these buffers can retain 2 MiB of payload
+and 8 MiB of queue charge. Across all turns of that replay, `ReverseClient`
+also accepts at most 2 MiB and 1,024 deliveries of additional input, even
+as earlier buffers leave its queue. Empty input consumes no entries.
+Overflow closes the pair. Once replay ends, application data flows directly
+without further activation headers or these backlog limits.
 
 #### Data flow direction
 
 After pairing:
 
-- Local side to remote side: previous node -> `ReverseClient` -> next node
-- Remote side to local side: next node -> `ReverseClient` -> previous node
+- Local side to remote side: service Bridge → `ReverseClient` → peer transport
+- Remote side to local side: peer transport → `ReverseClient` → service Bridge
 
-Pause and Resume are forwarded across the paired lines, including repeats.
 Before destination Init, the client remembers a transport Pause until Resume.
-It relays any outstanding Pause after Init returns, before the initial body.
-Already admitted application bytes still drain in FIFO order through Pause.
-The node remains active because every delivery maps between two different lines.
+It relays any outstanding Pause to the destination before the initial body.
+A destination Pause suspends replay until Resume. Additional queued input
+holds the transport until the backlog empties and destination pressure clears.
+The client continues to map both directions for the life of the pair.
 
 #### Connection lifecycle and replenishment
 
-When either side closes, `ReverseClient` removes the pair from its
-worker's inventory, updates the counters and clears any spare deadline.
-It finishes the other side if that side has started, then destroys both
-owned lines. Activation already requested a replacement, so closing an
-active pair does not by itself create another spare. At shutdown the worker
-cancels retries, settles queued opens and closes its connecting, unused
-and active links.
+When either side closes, the client finishes the other started line.
+If the transport ends normally while activation bytes for the destination
+remain queued, the destination can receive those application bytes in
+order for up to 30 seconds before Finish. The worker keeps the pair
+registered through this drain. Destination loss, timeout, failure to arm
+the timer or shutdown cancels the remainder.
+
+Retiring the pair updates counters and clears any spare deadline.
+Activation already requested a replacement, so closing an active pair
+does not by itself create another spare. At shutdown each worker cancels
+retries, settles queued opens and closes its remaining pairs.
 
 #### Spare lifetime
 

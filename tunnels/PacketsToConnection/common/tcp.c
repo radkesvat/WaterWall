@@ -43,18 +43,7 @@ void lwipThreadPtcTcpConnectionErrorCallback(void *arg, err_t err)
     ls->tcp_pcb   = NULL;
     ls->route_ctx = NULL;
 
-    if (lineIsAlive(ls->line))
-    {
-        const line_task_submit_result_e result = lineScheduleTask(ls->line, ptcCloseLineTask, ls->tunnel, NULL);
-        if (result == kLineTaskSubmitRejectedSettled)
-        {
-            discard ptcRequiredControlRefusedLocked(ls, "TCP error close");
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitAcceptedAsync);
-        }
-    }
+    discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "TCP error close");
 }
 
 err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
@@ -86,44 +75,16 @@ err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf 
             tcp_abort(tpcb);
         }
 
-        if (lineIsAlive(ls->line))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(ls->line, ptcCloseLineTask, ls->tunnel, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                discard ptcRequiredControlRefusedLocked(ls, "TCP receive-error close");
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
+        discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "TCP receive-error close");
         return ERR_ABRT;
     }
 
     if (p == NULL)
-    {
-        if (lineIsAlive(ls->line))
-        {
-            const line_task_submit_result_e result = lineScheduleTask(ls->line, ptcCloseLineTask, ls->tunnel, NULL);
-            if (result == kLineTaskSubmitRejectedSettled)
-            {
-                if (ptcRequiredControlRefusedLocked(ls, "TCP peer-FIN close"))
-                {
-                    return ERR_ABRT;
-                }
-            }
-            else
-            {
-                assert(result == kLineTaskSubmitAcceptedAsync);
-            }
-        }
-        return ERR_OK;
-    }
+        return ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "TCP peer-FIN close") ? ERR_ABRT : ERR_OK;
 
     wid_t owner_wid = lineGetWID(ls->line);
 
-    if (! lineIsAlive(ls->line))
+    if (! lineCanStartWork(ls->line, ls->tunnel))
     {
         return ERR_MEM;
     }

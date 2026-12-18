@@ -1,4 +1,5 @@
 #include "HttpCommon/chunk_decoder.h"
+#include "HttpCommon/buffers.h"
 
 static int httpChunkHexDigit(uint8_t byte)
 {
@@ -146,7 +147,16 @@ http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, buffer_s
             decoder->remaining -= count;
             if (decoder->remaining == 0)
                 decoder->phase = kHttpChunkTail;
-            *out = bufferstreamReadExact(stream, count);
+            /* Keep an already complete head. When stripping framing or
+             * joining fragments requires a copy, size it for the DATA
+             * transfer. A whole batch can wait on a different line. */
+            if (count != bufferstreamGetHeadLength(stream))
+            {
+                *out = httpDataBuffer(stream->pool, count);
+                bufferstreamMoveExactBytesTo(stream, *out, count);
+            }
+            else
+                *out = bufferstreamReadExact(stream, count);
             return kHttpChunkData;
         }
         httpChunkConsumeMetadata(decoder, stream);

@@ -141,11 +141,11 @@ typedef struct httpclient_lstate_s
     nghttp2_session *session;
 
     buffer_stream_t in_stream;
-    sbuf_t         *h1_active_upload; // Current HTTP/1 body or its unsent suffix, ahead of pending_up.
     buffer_queue_t  pending_up;
     buffer_budget_t pending_up_budget;
     context_queue_t events_down;
     h2_data_queue_t h2_data;
+    tunnel_feedback_t h2_resume;
 
     httpclient_runtime_proto_t runtime_proto;
 
@@ -153,7 +153,6 @@ typedef struct httpclient_lstate_s
 
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
-    http_receive_t           receive;
     int64_t                  h1_body_remaining;
 
     httpclient_h1_body_mode_t h1_body_mode;
@@ -167,14 +166,13 @@ typedef struct httpclient_lstate_s
     line_t                 *split_upload_line;
     line_t                 *split_download_line;
     struct list_node        split_close_node;
+    struct httpclient_split_start_s *split_start;
     char                    split_id[48];
 
     bool split_retiring : 1;
     bool split_send_final_chunk : 1;
     bool split_upload_started : 1;
-    bool startup_in_progress : 1;
-    bool h2_sending : 1;
-    bool close_driving : 1;
+    bool split_source_held : 1;
     bool h2_end_stream_emitted : 1;
     bool h2_stream_failed : 1;
     bool h2_completed_response_reset : 1;
@@ -197,7 +195,6 @@ typedef struct httpclient_lstate_s
     bool websocket_h2_protocol_seen : 1;
     bool websocket_h2_protocol_matches : 1;
     bool websocket_h2_extensions_seen : 1;
-    bool h1_write_in_progress : 1;
     bool h2_request_headers_sent : 1;
     bool pending_up_draining : 1;
 } httpclient_lstate_t;
@@ -214,7 +211,6 @@ enum
     kHttpClientHttp2ResumeDataBytes = 256 * 1024,
     kHttpClientHttp1ChunkBodyBytes  = 16 * 1024 - 12,
 
-    kHttpClientHttp1NestedMaxBytes   = 1024 * 1024,
     kHttpClientHttp1NestedMaxCharge  = 2 * 1024 * 1024,
     kHttpClientHttp2DataBytes        = 16 * 1024 - 9,
     kHttpClientHttp2SettingsMaxCount = 5,
@@ -246,11 +242,13 @@ void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void httpclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t *l);
+void httpclientCleanupLine(tunnel_t *t, line_t *l);
 void httpclientLinestateDestroy(httpclient_lstate_t *ls);
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts);
 void httpclientCarrierStart(tunnel_t *t, line_t *application);
 void httpclientStartTransport(tunnel_t *t, line_t *l);
 void httpclientCarrierClose(tunnel_t *t, line_t *carrier);
+void httpclientCarrierFinish(tunnel_t *t, line_t *carrier);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
 void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
@@ -259,7 +257,6 @@ bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
 bool httpclientBeginCloseDrain(httpclient_lstate_t *ls);
 void httpclientCancelCloseDrain(httpclient_lstate_t *ls);
 void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
-bool httpclientRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 /* Consumes buf on every result; false asks the caller to close its exact line/association. */
 bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 
@@ -267,6 +264,7 @@ size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
                                     nghttp2_settings_entry     settings[kHttpClientHttp2SettingsMaxCount]);
 
 bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l);
+http1_header_t httpclientBuildHttp1RequestHeaders(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
 bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
@@ -288,25 +286,22 @@ bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_ls
                                            bool end_stream);
 
 bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
-bool httpclientTransportFinishCustomUpgrade(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
-bool httpclientTransportQueueRawInput(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainHttp1ChunkedBody(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainHttp1Body(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
-void httpclientTransportCloseNextDirection(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 
 bool httpclientSplitIsEnabled(tunnel_t *t);
 bool httpclientSplitGenerateId(char *out, size_t out_capacity);
 void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l);
 void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l);
-void httpclientSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpclientSplitCancelStartup(httpclient_lstate_t *ls);
 void httpclientSplitDownStreamFinish(tunnel_t *t, line_t *l);
 
 /* Internal receive dispatch; public split input uses the serialized Payload entry. */
-void httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpclientSplitRejectInput(tunnel_t *t, line_t *l);
 void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful);

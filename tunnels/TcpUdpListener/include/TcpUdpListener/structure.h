@@ -26,12 +26,11 @@ WW_EXPORT api_result_t tcpudplistenerTunnelApi(tunnel_t *instance, sbuf_t *messa
 
 void tcpudplistenerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void tcpudplistenerTunnelDownStreamInit(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tcpudplistenerTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
-tunnel_t *tcpudplistenerSelectDownStreamTunnel(tunnel_t *t, line_t *l);
+void      tcpudplistenerValidateSource(line_t *l);
 void      tcpudplistenerTunnelstateDestroy(tcpudplistener_tstate_t *ts);

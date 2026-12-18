@@ -162,9 +162,9 @@ static void twfPrevResume(tunnel_t *t, line_t *l)
 /**
  * Wire a fake previous tunnel: it only ever receives downstream callbacks.
  */
-static tunnel_t *twfCreatePrevTunnel(twf_trace_t *trace)
+static tunnel_t *twfCreatePrevTunnelWithState(twf_trace_t *trace, size_t line_state_size)
 {
-    tunnel_t *t = tunnelCreate(NULL, sizeof(twf_trace_t *), 0);
+    tunnel_t *t = tunnelCreate(NULL, sizeof(twf_trace_t *), line_state_size);
     twfRequire(t != NULL, "failed to create the fake previous tunnel");
     *(twf_trace_t **) tunnelGetState(t) = trace;
 
@@ -175,6 +175,11 @@ static tunnel_t *twfCreatePrevTunnel(twf_trace_t *trace)
     t->fnPauseD   = twfPrevPause;
     t->fnResumeD  = twfPrevResume;
     return t;
+}
+
+static tunnel_t *twfCreatePrevTunnel(twf_trace_t *trace)
+{
+    return twfCreatePrevTunnelWithState(trace, 0);
 }
 
 /**

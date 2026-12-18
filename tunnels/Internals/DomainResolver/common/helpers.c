@@ -2,6 +2,7 @@
 
 #include "loggers/dns_logger.h"
 #include "loggers/network_logger.h"
+#include "tunnel_admission.h"
 
 static const char *domainresolverCopyDomainForLog(const address_context_t *dest_ctx, char domain[256])
 {
@@ -14,14 +15,14 @@ static const char *domainresolverCopyDomainForLog(const address_context_t *dest_
     return domain;
 }
 
-bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
+void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls     = lineGetState(l, t);
     if (ls->phase == kDomainResolverPhaseClosing)
-        return true;
+        return;
     const bool               paused = ls->pending_source_hold || ls->next_paused;
     if (ls->source_paused == paused)
-        return true;
+        return;
     // Ownership, received permission and emitted state are all authoritative
     // before a source callback can admit nested input or finish the line.
     ls->source_paused = paused;
@@ -29,13 +30,14 @@ bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
         tunnelPrevDownStreamPause(t, l);
     else
         tunnelPrevDownStreamResume(t, l);
-    return lineCanStartWork(l, t);
 }
 
-void domainresolverCaptureDatagramRoutes(tunnel_t *resolver, line_t *line, address_context_t *initial_destination)
+void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
+                                    bool capture_routes)
 {
     domainresolver_lstate_t *ls      = lineGetState(line, resolver);
     ls->initial_datagram_destination = initial_destination;
+    ls->capture_datagram_routes      = capture_routes;
 }
 
 const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line)
@@ -74,23 +76,28 @@ void domainresolverDestroyPendingRoutes(domainresolver_lstate_t *ls)
     domainresolver_route_queue_t_drop(&ls->routes);
 }
 
-static void deliverPending(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
+/* Each pending write starts an independent traversal. Same-direction
+ * input can still overflow the resolver while the connector borrows
+ * this detached route. A direct DNS completion can also run Finish. */
+static bool deliverPending(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
 {
     sbuf_t *buf = bufferqueuePopFront(&ls->pending);
-    if (ls->initial_datagram_destination == NULL)
+    const bool                      routed = ls->capture_datagram_routes;
+    domainresolver_datagram_route_t route;
+    if (routed)
     {
-        tunnelNextUpStreamPayload(t, l, buf);
-        return;
+        route             = popDatagramRoute(ls);
+        ls->current_route = &route;
     }
-
-    /* Detach the snapshot before calling out. A nested input queues its own
-     * live context, and a nested Finish can discard the rest of the FIFO. */
-    domainresolver_datagram_route_t route = popDatagramRoute(ls);
-    ls->current_route                     = &route;
     tunnelNextUpStreamPayload(t, l, buf);
-    if (lineCanStartWork(l, t) && ls->phase == kDomainResolverPhaseOpen)
-        ls->current_route = NULL;
-    destroyDatagramRoute(&route);
+    const bool open = lineCanStartWork(l, t) && ls->phase == kDomainResolverPhaseOpen;
+    if (routed)
+    {
+        if (open)
+            ls->current_route = NULL;
+        destroyDatagramRoute(&route);
+    }
+    return open;
 }
 
 static void openResolvedPath(tunnel_t *t, line_t *l);
@@ -109,8 +116,8 @@ static void replayPending(void *userdata)
     /* A Pause can arrive here even after the last buffer was handed off. */
     if (lineCanStartWork(l, t))
     {
-        /* Unlike the flow and DNS callbacks, this loop wake owns no line
-         * reference. The first write may run Finish before it returns. */
+        /* A loop wake owns no line reference. A same-direction admission
+         * failure can retire this slot during an independent replay. */
         lineRef(l);
         if (action == kDomainResolverSubmitLookup)
         {
@@ -120,12 +127,12 @@ static void replayPending(void *userdata)
         else if (action == kDomainResolverOpenResolved)
             openResolvedPath(t, l);
         else
-            discard domainresolverDrainPending(t, l);
+            domainresolverDrainPending(t, l, true);
         lineUnref(l);
     }
 }
 
-static void scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, domainresolver_replay_action_t action)
+static bool scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, domainresolver_replay_action_t action)
 {
     assert(ls->replay == NULL);
     domainresolver_replay_t *replay = memoryAllocateZero(sizeof(*replay));
@@ -133,8 +140,10 @@ static void scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->line                    = l;
     replay->action                  = action;
     ls->replay                      = replay;
-    if (! wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
-        domainresolverCloseLine(t, l);
+    if (wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
+        return true;
+    domainresolverCloseLine(t, l);
+    return false;
 }
 
 /* A DNS completion can arrive before an earlier worker turn drains. If
@@ -144,19 +153,22 @@ static void openResolvedPath(tunnel_t *t, line_t *l)
 {
     if (! tunnelDispatchCanStartBatch(l))
     {
-        scheduleReplay(t, l, lineGetState(l, t), kDomainResolverOpenResolved);
+        discard scheduleReplay(t, l, lineGetState(l, t), kDomainResolverOpenResolved);
         return;
     }
-    domainresolverOpenPath(t, l);
+    domainresolverOpenPath(t, l, true);
 }
 
-bool domainresolverDrainPending(tunnel_t *t, line_t *l)
+void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kDomainResolverPhaseOpen || ls->init_dispatching || ls->draining || ls->replay != NULL)
-        return true;
+    {
+        domainresolverUpdateSourcePressure(t, l);
+        return;
+    }
     ls->draining = true;
-    while (lineCanStartWork(l, t) && ls->phase == kDomainResolverPhaseOpen && ls->pending_source_hold)
+    while (ls->pending_source_hold)
     {
         const bool empty = bufferqueueGetEntryCount(&ls->pending) == 0;
         if (! empty && ls->next_paused)
@@ -166,7 +178,8 @@ bool domainresolverDrainPending(tunnel_t *t, line_t *l)
          * for feedback before both the next write and the final release. */
         if (! tunnelDispatchCanStartBatch(l))
         {
-            scheduleReplay(t, l, ls, kDomainResolverReplayWrites);
+            if (! scheduleReplay(t, l, ls, kDomainResolverReplayWrites))
+                return;
             break;
         }
         if (empty)
@@ -174,47 +187,52 @@ bool domainresolverDrainPending(tunnel_t *t, line_t *l)
             ls->pending_source_hold = false;
             break;
         }
-        deliverPending(t, l, ls);
+        if (! deliverPending(t, l, ls))
+            return;
     }
-    bool alive = lineCanStartWork(l, t);
-    if (alive && ls->phase == kDomainResolverPhaseOpen)
+    ls->draining = false;
+    domainresolverUpdateSourcePressure(t, l);
+    /* At an independent root, Resume can close the line or trigger a
+     * second drain that already made the resolver transparent. */
+    if (independent && ! lineCanStartWork(l, t))
+        return;
+    if (ls->phase == kDomainResolverPhaseOpen && ! ls->init_dispatching && ! ls->draining &&
+        ! ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 0 &&
+        ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
     {
-        ls->draining = false;
-        alive        = domainresolverUpdateSourcePressure(t, l);
-        if (alive && ls->phase == kDomainResolverPhaseOpen && ! ls->init_dispatching && ! ls->draining &&
-            ! ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 0 &&
-            ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
-        {
-            /* Next consumed its prepare state during Init. Only matched
-             * neighbour permissions remain; later callbacks can pass directly. */
-            assert(ls->source_paused == ls->next_paused && ls->read_pause_sent == ls->prev_paused);
-            tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
-            return false;
-        }
+        /* Next consumed its prepare state during Init. Only matched
+         * neighbour permissions remain. Later callbacks can pass directly. */
+        assert(ls->source_paused == ls->next_paused && ls->read_pause_sent == ls->prev_paused);
+        tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
     }
-    return alive;
 }
 
-void domainresolverOpenPath(tunnel_t *t, line_t *l)
+void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
-    /* Init, the DNS completion or the replay wake holds the line. */
+    /* Init owns its flow frame. A DNS completion or replay wake holds
+     * the allocation but can lose the resolver slot on each handoff. */
     ls->phase            = kDomainResolverPhaseOpen;
     ls->init_dispatching = true;
+    if (ls->capture_datagram_routes)
+        tunnelSnapshotPayloadRoute(t, l, NULL);
     tunnelNextUpStreamInit(t, l);
-    bool alive = lineCanStartWork(l, t);
-    if (alive && ls->phase == kDomainResolverPhaseOpen)
+    if ((independent && ! lineCanStartWork(l, t)) || ls->phase != kDomainResolverPhaseOpen)
+        return;
+
+    ls->init_dispatching = false;
+    /* Input queued during Init must join the resolver backlog before
+     * it releases the producer or becomes transparent. */
+    if (tunnelPayloadWaiting(t, l))
+        ls->pending_source_hold = true;
+    if (ls->prev_paused && ! ls->read_pause_sent)
     {
-        ls->init_dispatching = false;
-        if (ls->prev_paused && ! ls->read_pause_sent)
-        {
-            ls->read_pause_sent = true;
-            tunnelNextUpStreamPause(t, l);
-            alive = lineCanStartWork(l, t);
-        }
-        if (alive)
-            discard domainresolverDrainPending(t, l);
+        ls->read_pause_sent = true;
+        tunnelNextUpStreamPause(t, l);
+        if (independent && ! lineCanStartWork(l, t))
+            return;
     }
+    domainresolverDrainPending(t, l, independent);
 }
 
 static void domainresolverLogResolved(const char *domain, const address_context_t *dest_ctx)
@@ -242,7 +260,7 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     discard userdata;
 
     domainresolver_lstate_t *ls = lineGetState(l, t);
-    if (! lineCanStartWork(l, t) || ls->phase != kDomainResolverPhaseResolving)
+    if (ls->phase != kDomainResolverPhaseResolving)
     {
         return;
     }
@@ -285,6 +303,9 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
         if (addresscontextIsDomain(live_destination) && ! live_destination->domain_resolved &&
             live_destination->port == dest_ctx->port &&
             live_destination->domain_strategy == dest_ctx->domain_strategy &&
+            addresscontextGetTransportOffer(live_destination) == addresscontextGetTransportOffer(dest_ctx) &&
+            addresscontextDestinationIsPinned(live_destination) == addresscontextDestinationIsPinned(dest_ctx) &&
+            addresscontextIsResolverDns(live_destination) == addresscontextIsResolverDns(dest_ctx) &&
             stringAsciiCaseEquals(live_destination->domain, dest_ctx->domain))
             discard dnsstrategyApplyResolvedAddress(live_destination, selected);
     }
@@ -320,10 +341,7 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
 
     addresscontextSetDomainStrategy(dest_ctx, domainresolverStrategyForLine(ts, dest_ctx));
     if (ls->initial_datagram_destination != NULL)
-    {
-        addresscontextReset(ls->initial_datagram_destination);
-        *ls->initial_datagram_destination = addresscontextSnapshot(dest_ctx);
-    }
+        addresscontextSetDomainStrategy(ls->initial_datagram_destination, dest_ctx->domain_strategy);
 
     ls->phase                               = kDomainResolverPhaseResolving;
     *started_out                            = true;
@@ -332,7 +350,7 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
     {
         /* c-ares can open and close a DNS line during submission. Give its
          * creator an independent worker turn, including on a private head. */
-        scheduleReplay(t, l, ls, kDomainResolverSubmitLookup);
+        discard scheduleReplay(t, l, ls, kDomainResolverSubmitLookup);
         return true;
     }
     return submitLookup(t, l, ls);
@@ -354,7 +372,15 @@ static bool submitLookup(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
         loggerPrint(getDnsLogger(), LOG_LEVEL_DEBUG, "DomainResolver: resolving %s", domain);
     }
 
-    int rc = domainresolverTunnelResolve(t, l, domain, NULL, socktype, domainresolverOnDnsResolved, t, NULL);
+    int rc = domainresolverResolveWithStrategy(t,
+                                               l,
+                                               domain,
+                                               NULL,
+                                               socktype,
+                                               domainresolverStrategyForLine(ts, dest_ctx),
+                                               domainresolverOnDnsResolved,
+                                               t,
+                                               NULL);
     if (UNLIKELY(rc != ARES_SUCCESS))
     {
         ls->phase = kDomainResolverPhaseIdle;
@@ -434,18 +460,17 @@ static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolv
                 (unsigned long long) (report.events - 1));
 }
 
-bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf)
+void domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf)
 {
     const address_context_t   *source      = lineGetSourceAddressContext(l);
     const address_context_t   *destination = lineGetDestinationAddressContext(l);
     const buffer_budget_cost_t route_cost  = {
-         .charge = ls->initial_datagram_destination != NULL ? datagramRouteCharge(source, destination) : 0,
+         .charge = ls->capture_datagram_routes ? datagramRouteCharge(source, destination) : 0,
     };
-    bool route_admitted =
-        ls->initial_datagram_destination == NULL || bufferbudgetTryAcquire(&ls->pending_budget, route_cost);
+    bool route_admitted = ! ls->capture_datagram_routes || bufferbudgetTryAcquire(&ls->pending_budget, route_cost);
     if (route_admitted && bufferqueueTryPushBack(&ls->pending, &buf))
     {
-        if (ls->initial_datagram_destination != NULL)
+        if (ls->capture_datagram_routes)
         {
             domainresolver_datagram_route_t route = {
                 .source      = addresscontextSnapshot(source),
@@ -454,14 +479,14 @@ bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t 
             domainresolver_route_queue_t_push_back(&ls->routes, route);
         }
         ls->pending_source_hold = true;
-        return domainresolverUpdateSourcePressure(t, l);
+        domainresolverDrainPending(t, l, false);
+        return;
     }
-    if (route_admitted && ls->initial_datagram_destination != NULL)
+    if (route_admitted && ls->capture_datagram_routes)
         bufferbudgetRelease(&ls->pending_budget, route_cost);
     domainresolverLogPendingRefusal(t, l, ls, buf, route_cost.charge);
     lineReuseBuffer(l, buf);
     domainresolverCloseLine(t, l);
-    return false;
 }
 
 /* The dispatcher only visits neighbors whose Init was delivered. */

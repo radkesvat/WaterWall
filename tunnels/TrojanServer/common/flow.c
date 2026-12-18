@@ -1,13 +1,4 @@
 #include "internal.h"
-#include "loggers/network_logger.h"
-
-/* Step results select the pump's next action, independently of success or failure. */
-typedef enum pump_step_result_e
-{
-    kPumpStepFallThrough, // No callback ran; the next step may inspect state.
-    kPumpStepRecheck,     // Restart liveness and permission checks before another step.
-    kPumpStepStop         // Replay retired state; release the pump reference and return.
-} pump_step_result_t;
 
 bool trojanserverIsUdp(const trojanserver_lstate_t *ls)
 {
@@ -15,145 +6,120 @@ bool trojanserverIsUdp(const trojanserver_lstate_t *ls)
            (ls->phase == kTrojanServerPhaseUdpWaitPacket || ls->phase == kTrojanServerPhaseUdpEstablished);
 }
 
-/* Steps share the pump's retained client line and reentrancy guard. Callbacks,
- * parser progress and close require Recheck; incomplete parsing and successful
- * fallback scheduling can FallThrough. */
-static pump_step_result_t notifyPausedProducers(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
-{
-    if (ls->paused_remotes != 0 && ! ls->prev_pause_sent)
-    {
-        ls->prev_pause_sent = true;
-        tunnelPrevDownStreamPause(t, l);
-        return kPumpStepRecheck;
-    }
-    return ls->prev_paused && trojanserverNotifyRemotePermission(t, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
-}
+static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool independent);
 
-/* Parser/reentry input and ready fallback output preserve FIFO without a Pause gate. */
-static pump_step_result_t processPendingInput(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool udp)
+/* Allow one worker quantum of datagrams per turn. Keep any suffix in the
+ * bounded reader until older handoffs settle. */
+static void continueInput(void *userdata)
 {
-    if (udp)
+    trojanserver_lstate_t *ls = userdata;
+    tunnel_t              *t  = ls->tunnel;
+    line_t                *l  = ls->line;
+    if (! lineCanStartWork(l, t))
+        return;
+    if (ls->pending_udp != 0 || ! tunnelDispatchCanStartBatch(l))
     {
-        /* Decode may return false after closing; do not fall through to other steps. */
-        if (trojanserverDecodeUdp(t, l, ls) || ! lineIsAlive(l) || ls->line != l)
-            return kPumpStepRecheck;
-        return kPumpStepFallThrough;
-    }
-    if (ls->branch == kTrojanServerBranchTrojan && bufferqueueGetEntryCount(&ls->pending_up) != 0)
-    {
-        tunnelNextUpStreamPayload(t, l, bufferqueuePopFront(&ls->pending_up));
-        return kPumpStepRecheck;
-    }
-    if (ls->branch == kTrojanServerBranchFallback)
-    {
-        bool                           dispatched;
-        const fallback_replay_result_e result = trojanserverDrainFallbackPayload(t, l, ls, &dispatched);
-        if (result == kFallbackReplayRefused)
+        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             trojanserverCloseLineBidirectional(t, l);
-        if (result != kFallbackReplayOk)
-            return kPumpStepStop;
-        if (dispatched)
-            return kPumpStepRecheck;
+        return;
     }
-    /* A scheduled fallback task runs later; this dispatch has no more ready input. */
-    return kPumpStepFallThrough;
+    discard drainDatagrams(t, l, ls, true);
 }
 
-static pump_step_result_t notifyResumedProducers(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool independent)
 {
-    if (ls->paused_remotes == 0 && ls->prev_pause_sent)
+    unsigned remaining = kTrojanUdpBurst;
+    while (bufferreaderLength(&ls->reader) != 0)
     {
-        ls->prev_pause_sent = false;
-        tunnelPrevDownStreamResume(t, l);
-        return kPumpStepRecheck;
+        if (ls->pending_udp >= kTrojanUdpBurst || remaining-- == 0)
+        {
+            if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge) &&
+                wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+                return true;
+            trojanserverCloseLineBidirectional(t, l);
+            return false;
+        }
+        line_t *remote;
+        if (! trojanserverDecodeUdp(t, l, ls, &remote))
+            return false;
+        if (remote == NULL)
+            break;
+        /* A failed delivery can request client retirement immediately,
+         * or queue backend Finish during Init. Do not select another
+         * destination while either outcome is outstanding. */
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(remote)))
+        {
+            if (! lineCanStartWork(l, t))
+                return false;
+            remaining = 0;
+        }
     }
-    return ! ls->prev_paused && trojanserverNotifyRemotePermission(t, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
+    return true;
 }
 
-/* Relay UDP pressure before decoding, finish admitted input in FIFO order,
- * then release producers. Only TCP can bypass once all setup work is settled. */
-void trojanserverPump(tunnel_t *t, line_t *l)
+bool trojanserverPump(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanServerPhaseClosing || ls->pumping || ls->branch_initializing)
-        return;
-    lineRef(l);
+    if (ls->pumping || wloopDeferPending(&ls->input_wake))
+        return true;
     ls->pumping = true;
-    /* A source Finish can retire this borrowed state before its owner destroys
-     * the line. Recheck both lifetimes after every pump callback. */
-    while (lineIsAlive(l) && ls->line == l)
+    if (ls->phase == kTrojanServerPhaseWaitInitial)
     {
-        bool udp = trojanserverIsUdp(ls);
-        if (udp && notifyPausedProducers(t, l, ls) == kPumpStepRecheck)
-            continue;
-
-        /* Initial parsing chooses TCP, UDP or fallback before any queued input is delivered. */
-        if (ls->phase == kTrojanServerPhaseWaitInitial)
-        {
-            if (! ls->first_payload_seen)
-                break;
-            trojanserverParseInitial(t, l, ls);
-            if (! lineIsAlive(l) || ls->line != l)
-                break;
-            if (ls->phase == kTrojanServerPhaseWaitInitial)
-                break;
-            continue;
-        }
-        const pump_step_result_t input_result = processPendingInput(t, l, ls, udp);
-        if (input_result == kPumpStepStop)
-        {
-            lineUnref(l);
-            return;
-        }
-        if (input_result == kPumpStepRecheck)
-            continue;
-        /* Drain ready work before Resume, but let incomplete UDP frames receive more input. */
-        if (udp && notifyResumedProducers(t, l, ls) == kPumpStepRecheck)
-            continue;
-        break;
+        assert(ls->first_payload_seen);
+        if (! trojanserverParseInitial(t, l, ls))
+            return false;
     }
-    if (lineIsAlive(l) && ls->line == l)
+    if (trojanserverIsUdp(ls))
     {
-        ls->pumping = false;
-        if (ls->line_kind == kTrojanServerLineKindClient && ls->branch == kTrojanServerBranchTrojan &&
-            (ls->phase == kTrojanServerPhaseTcpConnecting || ls->phase == kTrojanServerPhaseTcpEstablished))
-        {
-            /* Setup input and deferred startup notifications are settled. */
-            assert(ls->next_initialized && ! ls->branch_initializing);
-            assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0);
-            assert(bufferqueueGetEntryCount(&ls->pending_up) == 0);
-            assert(ls->prev_paused == ls->next_pause_sent);
-            trojanserverLinestateDestroy(ls);
-            tunnelBypassLine(t, l);
-        }
+        if (! drainDatagrams(t, l, ls, false))
+            return false;
     }
-    lineUnref(l);
+    else if (ls->branch == kTrojanServerBranchFallback)
+    {
+        bool dispatched;
+        do
+        {
+            fallback_replay_result_e result = trojanserverDrainFallbackPayload(t, l, ls, &dispatched);
+            if (result == kFallbackReplayRefused)
+                trojanserverCloseLineBidirectional(t, l);
+            if (result != kFallbackReplayOk)
+                return false;
+        } while (dispatched);
+    }
+    else if (ls->branch == kTrojanServerBranchTrojan)
+    {
+        /* CONNECT runs only in the initial input frame. Forward its
+         * retained tail before later FIFO input. */
+        sbuf_t *out;
+        while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
+            tunnelNextUpStreamPayload(t, l, out);
+        assert(ls->next_initialized && ls->prev_paused == ls->next_pause_sent);
+        assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0);
+        tunnelMakeTransparent(t, l, trojanserverCleanup);
+        return false;
+    }
+    ls->pumping = false;
+    return true;
 }
 
 void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)
     {
-        if (ls->next_established)
+        line_t *client_l = ls->client_line;
+        if (! lineCanStartWork(client_l, t))
             return;
-        ls->next_established            = true;
-        ls->phase                       = kTrojanServerPhaseUdpEstablished;
-        line_t                *client_l = ls->client_line;
-        trojanserver_lstate_t *client   = lineGetState(client_l, t);
-        if (client->phase == kTrojanServerPhaseClosing || client->prev_est_sent)
-            return;
-        client->prev_est_sent = true;
-        /* The backend's association reference can disappear in the callback. */
-        lineRef(l);
-        lineRef(client_l);
-        tunnelPrevDownStreamEst(t, client_l);
-        lineUnref(client_l);
-        lineUnref(l);
+        ls->phase                     = kTrojanServerPhaseUdpEstablished;
+        trojanserver_lstate_t *client = lineGetState(client_l, t);
+        if (! client->prev_est_sent)
+        {
+            client->prev_est_sent = true;
+            tunnelPrevDownStreamEst(t, client_l);
+        }
         return;
     }
     if (ls->phase == kTrojanServerPhaseTcpConnecting)
         ls->phase = kTrojanServerPhaseTcpEstablished;
-    /* Publish before forwarding, including synchronous Est from branch Init. */
     tunnelPrevDownStreamEst(t, l);
 }
 
@@ -166,11 +132,22 @@ void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
 
     if (trojanserverIsUdp(ls))
     {
-        if (ls->prev_paused != paused)
+        if (ls->prev_paused == paused)
+            return;
+        ls->prev_paused = paused;
+        /* Every backend is another line. No notification can mutate
+         * this worker-local map before the pass has returned. */
+        c_foreach(i, trojanserver_remote_map_t, ls->udp_remote_lines)
         {
-            ls->prev_paused              = paused;
-            ls->remote_permissions_dirty = true;
-            trojanserverPump(t, l);
+            line_t                *backend = i.ref->second;
+            trojanserver_lstate_t *remote  = lineGetState(backend, t);
+            if (remote->next_pause_sent == paused || ! lineCanStartWork(backend, t))
+                continue;
+            remote->next_pause_sent = paused;
+            if (paused)
+                tunnelNextUpStreamPause(t, backend);
+            else
+                tunnelNextUpStreamResume(t, backend);
         }
         return;
     }
@@ -180,18 +157,22 @@ void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
     if (! ls->next_initialized)
         return;
     ls->next_pause_sent = paused;
-    if (ls->branch == kTrojanServerBranchFallback)
-    {
-        tunnel_t *fallback = trojanserverSelectedUpstream(t, ls);
-        if (paused)
-            tunnelUpStreamPause(fallback, l);
-        else
-            tunnelUpStreamResume(fallback, l);
-    }
-    else if (paused)
+    if (paused)
         tunnelNextUpStreamPause(t, l);
     else
         tunnelNextUpStreamResume(t, l);
+}
+
+void trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client)
+{
+    const bool paused = client->paused_remotes != 0;
+    if (client->prev_pause_sent == paused)
+        return;
+    client->prev_pause_sent = paused;
+    if (paused)
+        tunnelPrevDownStreamPause(t, client->line);
+    else if (! wloopIsQuiescing(getCurrentWorkerLoop()))
+        tunnelPrevDownStreamResume(t, client->line);
 }
 
 void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
@@ -201,6 +182,8 @@ void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)
     {
+        if (! lineCanStartWork(ls->client_line, t))
+            return;
         trojanserver_lstate_t *client = lineGetState(ls->client_line, t);
         if (ls->next_paused != paused)
         {
@@ -213,35 +196,11 @@ void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
                 --client->paused_remotes;
             }
         }
-        trojanserverPump(t, ls->client_line);
+        trojanserverReconcileSource(t, client);
         return;
     }
     if (paused)
         tunnelPrevDownStreamPause(t, l);
     else
         tunnelPrevDownStreamResume(t, l);
-}
-
-bool trojanserverQueuePayload(buffer_queue_t *queue, sbuf_t **buf)
-{
-    assert(queue->budget != NULL);
-    if (bufferqueueTryPushBack(queue, buf))
-        return true;
-    const buffer_budget_cost_t usage           = bufferbudgetGetUsage(queue->budget);
-    const buffer_budget_cost_t limits          = bufferbudgetGetLimits(queue->budget);
-    const size_t               incoming_bytes  = sbufGetLength(*buf);
-    const size_t               incoming_charge = sbufGetQueueCharge(*buf);
-    LOGW("TrojanServer: refusing ordered payload: %s "
-         "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-         "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-         incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-         : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                          : "queue admission failed",
-         usage.bytes,
-         incoming_bytes,
-         limits.bytes,
-         usage.charge,
-         incoming_charge,
-         limits.charge);
-    return false;
 }

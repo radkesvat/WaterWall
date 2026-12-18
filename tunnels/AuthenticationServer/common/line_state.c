@@ -16,6 +16,8 @@ void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, 
 
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls)
 {
+    if (wloopDeferPending(&ls->response_wake))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->response_line)), &ls->response_wake);
     authenticationserverSessionDetach(ls);
     if (ls->reserved_charge)
         discard atomicSubU64(&ls->response_owner->response_charge, ls->reserved_charge);

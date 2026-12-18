@@ -116,8 +116,10 @@ void synreplyTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
         return;
     }
 
-    /* The scalar view survives the handoff. A reentrant Finish bypasses SynReply on the live packet line. */
-    if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, payload) || ! tunnelIsActiveForLine(t, line))
+    /* The scalar view survives the handoff. The flow frame protects the packet
+     * line, but a nested upstream Finish can already have bypassed this relay. */
+    tunnelNextUpStreamPayload(t, line, payload);
+    if (! tunnelIsActiveForLine(t, line))
     {
         return;
     }

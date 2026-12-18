@@ -1,0 +1,44 @@
+{
+  "name": "fake-tcp-header-encrypted-packet-roundtrip",
+  "nodes": [
+    {
+      "name": "sender",
+      "type": "TesterClient",
+      "settings": {
+        "packet-mode": true,
+        "max-payload-size": 1439,
+        "packet-ipv4": {
+          "source-ip": "192.0.2.1",
+          "dest-ip": "198.51.100.1",
+          "transport": "udp"
+        }
+      },
+      "next": "encode"
+    },
+    {
+      "name": "encode",
+      "type": "FakeTcpHeaderClient",
+      "settings": {"password": "local-roundtrip-fixture"},
+      "next": "decode"
+    },
+    {
+      "name": "decode",
+      "type": "FakeTcpHeaderServer",
+      "settings": {"password": "local-roundtrip-fixture"},
+      "next": "receiver"
+    },
+    {
+      "name": "receiver",
+      "type": "TesterServer",
+      "settings": {
+        "packet-mode": true,
+        "max-payload-size": 1439,
+        "packet-ipv4": {
+          "source-ip": "192.0.2.1",
+          "dest-ip": "198.51.100.1",
+          "transport": "udp"
+        }
+      }
+    }
+  ]
+}

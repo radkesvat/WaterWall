@@ -33,6 +33,34 @@ void authenticationclientResetFirstUsagePushRuntime(tunnel_t *t)
     rwlockReadUnlock(&ts->users_lock);
 }
 
+static void settleControlWrites(void *userdata)
+{
+    tunnel_t                      *t  = userdata;
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    mutexLock(&ts->control_mutex);
+    const bool starting = ! ts->write_admitted;
+    const bool admitted = ts->control_line != NULL && ! ts->stopping && ! ts->continuity_error;
+    ts->write_admitted  = admitted;
+    const bool writable = admitted && ! ts->write_paused;
+    mutexUnlock(&ts->control_mutex);
+
+    if (! writable)
+        return;
+    if (starting)
+        discard authenticationclientSendAuthenticate(t);
+    else
+        authenticationclientResumeSync(t);
+}
+
+void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line)
+{
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    /* One decision belongs to the published generation. A Pause, Resume
+     * or rejection from Init can still be behind a yielded suffix. */
+    const bool admitted = tunnelAfterFeedback(line, &ts->control_writes, settleControlWrites, t);
+    discard    admitted; // Stop owns a control line still starting at quiescence.
+}
+
 void authenticationclientOpenControlLine(tunnel_t *t)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
@@ -88,29 +116,16 @@ void authenticationclientOpenControlLine(tunnel_t *t)
     ts->control_line = line;
     mutexUnlock(&ts->control_mutex);
 
-    if (UNLIKELY(! lineCallWithRef(line, tunnelNextUpStreamInit, t)))
-    {
-        if (ts->verbose)
-        {
-            LOGD("AuthenticationClient: control line closed during upstream Init");
-        }
-        return;
-    }
-
-    /* Init can deliver Est or Resume synchronously. Start requests only after
-     * it returns on the live control line and the next node can accept writes. */
-    mutexLock(&ts->control_mutex);
-    assert(ts->control_line == line);
-    ts->write_admitted = true;
-    mutexUnlock(&ts->control_mutex);
-    discard authenticationclientSendAuthenticate(t);
+    if (lineCallWithRef(line, tunnelNextUpStreamInit, t) && ts->control_line == line)
+        authenticationclientAwaitControlWrites(t, line);
 }
 
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate_finish)
+static void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l)
 {
     assert(currentThreadOwnsWorker(0));
     authenticationclient_tstate_t *ts      = tunnelGetState(t);
     const bool                     verbose = ts->verbose;
+    tunnelCancelFeedback(&ts->control_writes);
 
     mutexLock(&ts->control_mutex);
     assert(ts->control_line == l);
@@ -130,17 +145,33 @@ void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate
 
     if (verbose)
     {
-        LOGD("AuthenticationClient: closing control line propagate-finish=%s", boolToTrueFalse(propagate_finish));
+        LOGD("AuthenticationClient: detached control line");
     }
 
     authenticationclient_lstate_t *ls = lineGetState(l, t);
     authenticationclientLinestateDestroy(ls);
+}
 
-    // This tunnel owns the control line; upstream Finish is non-reentrant, then we destroy it locally.
-    if (propagate_finish)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
+static void authenticationclientReleaseForReconnect(tunnel_t *t, line_t *l)
+{
+    authenticationclientReleaseControlLine(t, l);
+    /* Reconnect only after detaching this generation. A cross-line close
+     * can still be waiting behind its earlier submissions. */
+    authenticationclientScheduleReconnect(t);
+}
 
-    lineDestroy(l);
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local)
+{
+    if (local)
+        tunnelCloseFrom(t, l, authenticationclientReleaseControlLine);
+    else
+        authenticationclientReleaseControlLine(t, l);
+}
+
+void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool local)
+{
+    if (local)
+        tunnelCloseFrom(t, l, authenticationclientReleaseForReconnect);
+    else
+        authenticationclientReleaseForReconnect(t, l);
 }

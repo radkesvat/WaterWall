@@ -9,5 +9,5 @@ void packetstostreamTunnelDownStreamEst(tunnel_t *t, line_t *l)
     assert(ls->line == l);
     discard ls;
 
-    discard lineCallWithRef(packet_line, tunnelPrevDownStreamEst, t);
+    tunnelPrevDownStreamEst(t, packet_line);
 }

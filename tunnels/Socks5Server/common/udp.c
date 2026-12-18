@@ -33,46 +33,29 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lst
     if (! socks5server_remote_map_t_insert(&client_ls->udp_remote_lines, remote_key, remote_l).inserted)
         goto unpublished;
 
-    if (! lineCallWithRef(remote_l, tunnelNextUpStreamInit, t))
-    {
-        return NULL;
-    }
-
+    /* Both the remote Init and its first datagram use the same receiver.
+     * Its preparation and key stay alive across deferred dispatch. */
+    tunnelNextUpStreamInit(t, remote_l);
     return remote_l;
 
 unpublished:
     /* No next Init occurred. Settle this creator's ownership without a callback. */
-    socks5serverDetachRemoteFromClient(remote_ls);
-    socks5serverLinestateDestroy(remote_ls);
-    lineDestroy(remote_l);
+    socks5serverCloseUdpRemoteLine(t, remote_l);
     return NULL;
 }
 
-bool socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf)
+void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf)
 {
     socks5serverRequireCurrentLineWorker(l, "UDP client payload");
 
-    /* A remote Init/Payload can close the provider endpoint and therefore this
-     * different line.  Keep the allocation and pool identity independent of
-     * that callback before touching any remote-line helper. */
     buffer_pool_t *const client_pool = lineGetBufferPool(l);
-    lineRef(l);
-
-    const bool first_payload     = ! ls->udp_first_payload_validated;
-    const bool association_valid = socks5serverValidateUdpClientAssociation(t, l, ls, first_payload);
-    if (! lineIsAlive(l))
-    {
-        bufferpoolReuseBuffer(client_pool, buf);
-        lineUnref(l);
-        return false;
-    }
-
+    const bool           association_valid =
+        socks5serverValidateUdpClientAssociation(t, l, ls, ! ls->udp_first_payload_validated);
     if (! association_valid)
     {
         bufferpoolReuseBuffer(client_pool, buf);
         socks5serverRejectUdpClientLine(t, l);
-        lineUnref(l);
-        return false;
+        return;
     }
     ls->udp_first_payload_validated = true;
 
@@ -81,31 +64,25 @@ bool socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     socks5server_remote_key_t      lookup;
     socks5_datagram_result_t       result = socks5DecodeDatagram(raw, sbufGetLength(buf), &lookup.address);
     /* The byte-counted remote key must name the same destination as the routing and DNS string. */
-    if (result == kSocks5DatagramValid && lookup.address.kind == kSocksAddressDomain &&
-        memchr(lookup.address.bytes, 0, lookup.address.length) != NULL)
+    if (result == kSocks5DatagramValid && ! socks5AddressCanRoute(&lookup.address))
         result = kSocks5DatagramDrop;
     if (result != kSocks5DatagramValid)
     {
         bufferpoolReuseBuffer(client_pool, buf);
         if (result == kSocks5DatagramReject)
             socks5serverCloseUdpClientLine(t, l);
-        lineUnref(l);
-        return result == kSocks5DatagramDrop;
+        return;
     }
 
     /* Hash exactly the validated address and port, excluding payload. */
     lookup.hash      = calcHashBytes(raw + 3, lookup.address.consumed);
     line_t *remote_l = getOrCreateRemote(t, l, ls, &lookup);
-    if (! lineIsAlive(l) || remote_l == NULL)
+    if (remote_l == NULL)
     {
         bufferpoolReuseBuffer(client_pool, buf);
-        lineUnref(l);
-        return false;
+        return;
     }
 
     sbufShiftRight(buf, (3 + lookup.address.consumed));
-    const bool remote_alive = lineCallWithRefWithBuf(remote_l, tunnelNextUpStreamPayload, t, buf);
-
-    lineUnref(l);
-    return remote_alive;
+    tunnelNextUpStreamPayload(t, remote_l, buf);
 }

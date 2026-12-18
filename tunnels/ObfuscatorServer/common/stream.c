@@ -1,28 +1,6 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-static void closeStream(tunnel_t *t, line_t *l)
-{
-    obfuscatorserver_lstate_t *ls              = lineGetState(l, t);
-    const bool                 from_downstream = ls->initialized_from_downstream;
-    lineRef(l);
-    obfuscatorserverLinestateDestroy(ls);
-    /* Finish the borrowed side before notifying the source that owns this line. */
-    if (from_downstream)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-        if (lineIsAlive(l))
-            tunnelNextUpStreamFinish(t, l);
-    }
-    else
-    {
-        tunnelNextUpStreamFinish(t, l);
-        if (lineIsAlive(l))
-            tunnelPrevDownStreamFinish(t, l);
-    }
-    lineUnref(l);
-}
-
 void obfuscatorserverEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     obfuscatorserver_tstate_t *ts             = tunnelGetState(t);
@@ -32,7 +10,7 @@ void obfuscatorserverEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         LOGW("ObfuscatorServer: closing connection: encoded aggregate allocation geometry refused (input_bytes=%zu)",
              incoming_bytes);
-        closeStream(t, l);
+        tunnelCloseFrom(t, l, obfuscatorserverLinestateDestroy);
         return;
     }
     tunnelPrevDownStreamPayload(t, l, out);
@@ -54,11 +32,11 @@ void obfuscatorserverDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     case kObfuscatorDecodeInvalid:
         LOGW("ObfuscatorServer: closing connection: invalid TLS-like record type or version");
-        closeStream(t, l);
+        tunnelCloseFrom(t, l, obfuscatorserverLinestateDestroy);
         return;
     case kObfuscatorDecodeStorageRefused:
         LOGW("ObfuscatorServer: closing connection: incomplete record allocation geometry refused");
-        closeStream(t, l);
+        tunnelCloseFrom(t, l, obfuscatorserverLinestateDestroy);
         return;
     case kObfuscatorDecodeOverflow:
         LOGW("ObfuscatorServer: closing connection: receive retention limit exceeded "
@@ -66,7 +44,7 @@ void obfuscatorserverDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
              retained_bytes,
              incoming_bytes,
              (unsigned) kObfuscatorMaxBufferedStreamBytes);
-        closeStream(t, l);
+        tunnelCloseFrom(t, l, obfuscatorserverLinestateDestroy);
         return;
     }
 }

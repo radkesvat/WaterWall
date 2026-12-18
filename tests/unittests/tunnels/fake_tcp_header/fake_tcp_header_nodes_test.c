@@ -21,6 +21,7 @@
 #include "test_assert.h"
 
 #if FAKE_TCP_HEADER_CALLBACK_FIXTURE
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_lines.h"
 #endif
 #if FAKE_TCP_HEADER_IPOVERRIDER_FIXTURE
@@ -40,8 +41,6 @@ typedef struct node_case_s
 {
     const char *type_name;
     node_t (*get)(void);
-    TunnelFlowRoutinePayload upstream_payload;
-    TunnelFlowRoutinePayload downstream_payload;
     const faketcpheader_wire_config_t *(*wire)(tunnel_t *t);
     atomic_u32_t *(*values)(tunnel_t *t);
     size_t state_size;
@@ -120,21 +119,30 @@ static void requireFieldStorage(const node_case_t *c, tunnel_t *t)
 
 static tunnel_t *createWithSettings(const node_case_t *c, const char *json)
 {
-    node_t node             = c->get();
-    cJSON *settings         = json != NULL ? cJSON_Parse(json) : NULL;
-    node.node_settings_json = settings;
+    node_t *node             = memoryAllocate(sizeof(*node));
+    *node                    = c->get();
+    cJSON *settings          = json != NULL ? cJSON_Parse(json) : NULL;
+    node->node_settings_json = settings;
     require(json == NULL || settings != NULL, "settings fixture JSON failed to parse");
 
     resetLogCapture();
-    tunnel_t *t = node.createHandle(&node);
+    tunnel_t *t = node->createHandle(node);
     cJSON_Delete(settings);
-    memoryFree(node.type);
+    node->node_settings_json = NULL;
+    if (t == NULL)
+    {
+        memoryFree(node->type);
+        memoryFree(node);
+    }
     return t;
 }
 
 static void destroyTunnel(tunnel_t *t)
 {
+    node_t *node = t->node;
     t->onDestroy(t, wwLifecycleStartupRollback());
+    memoryFree(node->type);
+    memoryFree(node);
 }
 
 static void testMetadata(const node_case_t *c)
@@ -177,8 +185,6 @@ static void testDefaults(const node_case_t *c)
         tunnel_t *t = createWithSettings(c, fixtures[i]);
         require(t != NULL, "constructor refused default settings");
         require(log_capture_len == 0, "constructor logged while accepting default settings");
-        require(t->fnPayloadU == c->upstream_payload, "constructor did not install the node's upstream payload");
-        require(t->fnPayloadD == c->downstream_payload, "constructor did not install the node's downstream payload");
         require(t->onDestroy == tunnelDefaultOnDestroy, "constructor replaced the default destroy");
         require(t->lstate_size == 0, "packet transform must not reserve line state");
         requireDefaults(c->wire(t));
@@ -732,7 +738,7 @@ static void testEncryptionHelper(const node_case_t *c)
                         "private helper or configured neighbor lost its upstream or downstream link");
         }
         require(tunnelGetBranchEntry(previous, t) == ordered[1], "encryption helper changed the callable branch entry");
-        destroyTunnel(t);
+        t->onDestroy(t, wwLifecycleStartupRollback());
         require(encryption_live == 0 && encryption_owned_settings == NULL,
                 "parent destruction leaked its child or settings");
         tunnelDestroy(previous);
@@ -834,9 +840,6 @@ static void testMtuDiagnostics(const node_case_t *c)
     encryption_module_available = true;
     twf_worker_env_t env;
     twfWorkerEnvSetupWithSmallBuffers(&env, 8192, 2048, 85);
-    line_t        *line    = twfLineCreate(0);
-    line_t        *lines[] = {line};
-    tunnel_chain_t chain = {.workers_count = 1, .contains_packet_node = true, .finalized = true, .packet_lines = lines};
     const struct
     {
         const char *settings;
@@ -869,21 +872,30 @@ static void testMtuDiagnostics(const node_case_t *c)
             /* A fresh node gives each direction the first drop in its logging interval. */
             tunnel_t *t = createWithSettings(c, cases[i].settings);
             require(t != NULL, "MTU diagnostic fixture constructor");
-            t->chain                = &chain;
+            // Exercise the parent's oversize refusal at its own entry. The private
+            // helper's insertion and lifetime are covered by testEncryptionHelper.
+            tunnel_t *prev = recordingTunnel(), *next = recordingTunnel();
+            tunnelBind(prev, t);
+            tunnelBind(t, next);
+            tunnel_t       *path[]   = {prev, t, next};
+            tunnel_chain_t *chain    = twfChainCreate(path, ARRAY_SIZE(path), true);
+            line_t         *line     = tunnelchainGetWorkerPacketLine(chain, 0);
             sbuf_t        *buf      = pooledPacket(line, packet, length);
             const uint32_t recycled = twfRecycleCount();
             resetLogCapture();
             if (client == encode)
-                t->fnPayloadU(t, line, buf);
+                tunnelNextUpStreamPayload(prev, line, buf);
             else
-                t->fnPayloadD(t, line, buf);
+                tunnelPrevDownStreamPayload(next, line, buf);
             const char *expected = encode ? cases[i].outgoing_log : "packet-bytes=1501, max-carrier-bytes=1500";
             require(strstr(log_capture, expected) != NULL, "MTU drop diagnostic uses inconsistent wire sizes");
             require(twfRecycleCount() == recycled + 1, "oversized packet was not recycled");
+            twfChainDestroy(chain);
+            tunnelDestroy(prev);
+            tunnelDestroy(next);
             destroyTunnel(t);
         }
     }
-    twfLineDestroy(line);
     twfWorkerEnvTeardown(&env);
     encryption_module_available = false;
     encryption_expected_type    = NULL;
@@ -924,9 +936,6 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
 {
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 61);
-    line_t        *line    = twfLineCreate(0);
-    line_t        *lines[] = {line};
-    tunnel_chain_t chain = {.workers_count = 1, .contains_packet_node = true, .finalized = true, .packet_lines = lines};
     tunnel_t      *prev = recordingTunnel(), *next = recordingTunnel();
     uint8_t        packet[80];
     tunnel_t      *t = createWithSettings(c, settings);
@@ -962,14 +971,15 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
                                       ? atomicLoadU32Relaxed(&c->values(idle)[idle_ack_offset + i])
                                       : idle_wire->acknowledgment;
     }
+    tunnelBind(prev, t);
+    tunnelBind(t, next);
+    tunnel_t       *path[]      = {prev, t, next};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *line        = tunnelchainGetWorkerPacketLine(chain, 0);
     const uint8_t  protocols[] = {6, 17, 1, 253, 17, 6, 253, 1};
     for (size_t p = 0; p < ARRAY_SIZE(protocols); ++p)
     {
         const uint8_t protocol = protocols[p];
-        require(t != NULL, "callback fixture constructor");
-        t->chain = &chain;
-        tunnelBind(prev, t);
-        tunnelBind(t, next);
         makeNative(packet, protocol);
         for (unsigned direction = 0; direction < 2; ++direction)
         {
@@ -989,9 +999,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
             const uint32_t recycled = twfRecycleCount();
             resetForwarding();
             if (upstream)
-                t->fnPayloadU(t, line, buf);
+                tunnelNextUpStreamPayload(prev, line, buf);
             else
-                t->fnPayloadD(t, line, buf);
+                tunnelPrevDownStreamPayload(next, line, buf);
             requireForwarded(upstream, line, buf);
             require(twfRecycleCount() == recycled, "successful forwarding recycled a transferred buffer");
             if (encoding)
@@ -1026,9 +1036,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
             const uint32_t refused_recycles = twfRecycleCount();
             resetForwarding();
             if (upstream)
-                t->fnPayloadU(t, line, buf);
+                tunnelNextUpStreamPayload(prev, line, buf);
             else
-                t->fnPayloadD(t, line, buf);
+                tunnelPrevDownStreamPayload(next, line, buf);
             require(forwarded_up == 0 && forwarded_down == 0 && unexpected_callbacks == 0,
                     "refused payload emitted callbacks");
             require(twfRecycleCount() == refused_recycles + 1, "refused payload was not recycled exactly once");
@@ -1054,9 +1064,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
                     const uint32_t fragment_recycles = twfRecycleCount();
                     resetForwarding();
                     if (upstream)
-                        t->fnPayloadU(t, line, buf);
+                        tunnelNextUpStreamPayload(prev, line, buf);
                     else
-                        t->fnPayloadD(t, line, buf);
+                        tunnelPrevDownStreamPayload(next, line, buf);
                     require(forwarded_up == 0 && forwarded_down == 0 && unexpected_callbacks == 0,
                             "fragment emitted a neighbor callback");
                     require(twfRecycleCount() == fragment_recycles + 1, "fragment was not recycled exactly once");
@@ -1070,9 +1080,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
     requireValuesUnchanged(c, idle, idle_sequences, idle_acknowledgments, idle_positions);
     require(idle_wire->sequence == idle_seed && idle_wire->acknowledgment == idle_ack,
             "another node changed a fixed field seed");
+    twfChainDestroy(chain);
     destroyTunnel(idle);
     destroyTunnel(t);
-    twfLineDestroy(line); /* Bare fixture allocation; production chain owns packet-line teardown. */
     tunnelDestroy(prev);
     tunnelDestroy(next);
     twfWorkerEnvTeardown(&env);
@@ -1093,9 +1103,12 @@ static tunnel_t *createOverride(const char *up_source, const char *up_dest, cons
              down_dest);
     cJSON *settings = cJSON_Parse(json);
     require(settings != NULL, "IpOverrider settings fixture");
-    node_t    node = {.node_settings_json = settings};
-    tunnel_t *t    = ipoverriderCreate(&node);
+    node_t *node             = memoryAllocateZero(sizeof(*node));
+    node->type               = stringDuplicate("IpOverrider");
+    node->node_settings_json = settings;
+    tunnel_t *t              = ipoverriderCreate(node);
     cJSON_Delete(settings);
+    node->node_settings_json = NULL;
     require(t != NULL, "IpOverrider constructor");
     return t;
 }
@@ -1103,26 +1116,21 @@ static void testIpOverriderComposition(const node_case_t *client, const node_cas
 {
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 122);
-    line_t        *line    = twfLineCreate(0);
-    line_t        *lines[] = {line};
-    tunnel_chain_t chain = {.workers_count = 1, .contains_packet_node = true, .finalized = true, .packet_lines = lines};
     tunnel_t      *prev = recordingTunnel(), *next = recordingTunnel();
     tunnel_t      *before  = createOverride("192.0.2.1", "192.0.2.2", "192.0.2.2", "192.0.2.1");
     tunnel_t      *between = createOverride("198.51.100.1", "198.51.100.2", "198.51.100.2", "198.51.100.1");
     tunnel_t      *after   = createOverride("203.0.113.1", "203.0.113.2", "203.0.113.2", "203.0.113.1");
     tunnel_t      *c = createWithSettings(client, NULL), *s = createWithSettings(server, "{}");
+    require(c != NULL && s != NULL, "composition constructors");
+    tunnel_t *path[] = {prev, before, c, between, s, after, next};
+    for (size_t i = 1; i < ARRAY_SIZE(path); ++i)
+        tunnelBind(path[i - 1], path[i]);
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *line        = tunnelchainGetWorkerPacketLine(chain, 0);
     const uint8_t  protocols[] = {6, 17, 1, 253};
     for (size_t p = 0; p < ARRAY_SIZE(protocols); ++p)
     {
         const uint8_t protocol = protocols[p];
-        require(c != NULL && s != NULL, "composition constructors");
-        c->chain = s->chain = &chain;
-        tunnelBind(prev, before);
-        tunnelBind(before, c);
-        tunnelBind(c, between);
-        tunnelBind(between, s);
-        tunnelBind(s, after);
-        tunnelBind(after, next);
         for (unsigned direction = 0; direction < 2; ++direction)
         {
             uint8_t packet[80], expected[80];
@@ -1135,9 +1143,9 @@ static void testIpOverriderComposition(const node_case_t *client, const node_cas
             const uint32_t recycled = twfRecycleCount();
             resetForwarding();
             if (direction == 0)
-                before->fnPayloadU(before, line, buf);
+                tunnelNextUpStreamPayload(prev, line, buf);
             else
-                after->fnPayloadD(after, line, buf);
+                tunnelPrevDownStreamPayload(next, line, buf);
             requireForwarded(direction == 0, line, buf);
             require(twfRecycleCount() == recycled, "composition recycled a successful buffer");
             require(sbufGetLength(buf) == sizeof(expected) &&
@@ -1147,12 +1155,12 @@ static void testIpOverriderComposition(const node_case_t *client, const node_cas
             lineReuseBuffer(line, buf);
         }
     }
+    twfChainDestroy(chain);
     destroyTunnel(c);
     destroyTunnel(s);
-    before->onDestroy(before, wwLifecycleStartupRollback());
-    between->onDestroy(between, wwLifecycleStartupRollback());
-    after->onDestroy(after, wwLifecycleStartupRollback());
-    twfLineDestroy(line);
+    destroyTunnel(before);
+    destroyTunnel(between);
+    destroyTunnel(after);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     twfWorkerEnvTeardown(&env);
@@ -1177,15 +1185,11 @@ int main(void)
     const node_case_t cases[] = {
         {"FakeTcpHeaderClient",
          nodeFakeTcpHeaderClientGet,
-         faketcpheaderclientUpStreamPayload,
-         faketcpheaderclientDownStreamPayload,
          clientWire,
          clientValues,
          sizeof(faketcpheaderclient_tstate_t)},
         {"FakeTcpHeaderServer",
          nodeFakeTcpHeaderServerGet,
-         faketcpheaderserverUpStreamPayload,
-         faketcpheaderserverDownStreamPayload,
          serverWire,
          serverValues,
          sizeof(faketcpheaderserver_tstate_t)},
@@ -1201,6 +1205,8 @@ int main(void)
         testEncryptionHelper(&cases[i]);
         testMtuDiagnostics(&cases[i]);
         testPayloadCallbacks(&cases[i], NULL);
+        testPayloadCallbacks(&cases[i], "{}");
+        testPayloadCallbacks(&cases[i], "{\"window\":65535}");
         testPayloadCallbacks(&cases[i], "{\"increment-sequence\":true,\"sequence\":4294967270,\"acknowledgment\":321}");
         testPayloadCallbacks(&cases[i], "{\"increment-sequence\":false,\"sequence\":123,\"acknowledgment\":321}");
         testPayloadCallbacks(&cases[i], "{\"sequence\":\"random_node\"}");

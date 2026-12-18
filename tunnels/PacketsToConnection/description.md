@@ -473,9 +473,10 @@ Important internal rules:
 - the packet line is not closed during runtime
 - packet-line `Init` is a startup/bootstrap event, not a per-flow open
 - generated TCP/UDP Waterwall lines are owned by the packet worker that accepted the flow
-- lwIP callbacks hand work back to the owning line worker through the typed-result `lineScheduleTask()` and
-  `lineScheduleTaskWithBuf()` contract. Required control refusal makes the producer terminal on the owner engine; optional cancellation is deliberately null and cleanup stays on the owner.
-  Buffered delivery transfers its copied buffer on every result
+- lwIP callbacks return work to the owning line worker with `lineScheduleTask()`.
+  UDP delivery uses `lineScheduleRoutedTaskWithBuf()` to preserve both endpoints.
+  Every submission result transfers the buffer. A required control refusal makes
+  the producer terminal in its owner engine. Cleanup runs on that owner
 - UDP idle close uses one cancellable owner-worker timer. The timer owns exactly one line reference while armed,
   activity resets the same timer, and close cancels it and drops the reference before line state is zeroed
 - packets emitted back to the packet side use the worker packet line for that packet worker
@@ -488,12 +489,10 @@ Important internal rules:
   the IPv4 header, allocates the shared identification value, and applies fragmentation with stack-owned offsets, MF
   flags, per-fragment lengths, and checksums. That publication happens inside the owner engine, which is legal
   because netif output only calls a certified enqueue-only TUN sink inline; arbitrary neighbours stay deferred
-- packet emission is protected by an admission gate held through the previous-neighbour callback, and normal-line
-  `Init`/`Payload`/`Resume`/`Finish` work uses a second gate held through the next-neighbour callback. Global shutdown
-  closes both gates in `onQuiesceRequest()` and waits for admitted callbacks in `onQuiesceWait()` before any component
-  stops, so an already-admitted callback finishes before its neighbour can stop and queued work that runs later is cancelled. A
-  refused next-side ordinary work recycles anything it owns and leaves teardown to the owner path; an initialized line
-  still receives its one explicit teardown `Finish` during the owner-worker drain
+- separate gates cover packet and normal-line submissions. `onQuiesceRequest()` closes
+  both, and `onQuiesceWait()` waits for admitted calls. The dispatcher settles
+  queued events before owner-worker drain. Refusal recycles locally held data
+  and leaves pending teardown with the owner
 - netif output copies each pbuf packet directly into one best-fit, padded sbuf. A reciprocal immediate TunDevice
   that certifies enqueue-only packet delivery receives that same buffer inline on the owner packet worker;
   other neighbours receive it through deferred delivery. No arbitrary callback can reenter stack input.
@@ -507,11 +506,11 @@ Important internal rules:
 - upstream packet input rejects IPv4 fragments before fake DNS, route/listener creation,
   or lwIP input. Reassembled packets follow ordinary buffer ownership; no per-buffer
   fragment settlement claim is needed
-- every generated TCP/UDP line is registered in a per-worker owner list until its one close path unlinks it.
-  `onWorkerStop` drains that worker's lines and detaches PCB, route-map, callback and UDP-idle producers in its engine; it
-  preserves whether next-side `Init` completed, destroys PTC line state, sends exactly one next-side teardown `Finish`
-  when required, and calls `lineDestroy()`. Configuration Stop waits for all worker drains; terminal worker
-  shutdown performs the same drain locally without relying on new message admission
+- every generated TCP/UDP line stays on its worker's owner list until cleanup unlinks it.
+  `onWorkerStop` initiates managed close. Cleanup detaches PCB, route-map, callback,
+  feedback and UDP-idle producers. The dispatcher sends teardown `Finish` only to a
+  participating next side and releases the creator reference after the last participant.
+  Configuration Stop waits for all worker drains, including local drain at worker shutdown
 - Stop explicitly detaches every owned per-flow UDP PCB, wildcard UDP PCB, and TCP listener before removing its netif.
   WaterWall's lwIP patch treats that as a raw-owner precondition and rejects `netif_remove()` if either raw owner is
   still present; it never silently frees a pointer the tunnel could still retain. A failed conversion from a full TCP
@@ -528,17 +527,12 @@ When the network side closes a flow:
 - a connected TCP PCB moves to an instance-owned closer, even when the application queue is empty
 - the closer copies only the suffix `tcp_write()` has not accepted; bytes already copied into lwIP are never duplicated
 - receive credit is returned, peer data is consumed, and a TX-only `tcp_shutdown()` sends FIN after every accepted byte
-- this tunnel destroys its own line state
-- if upstream `Init` was already sent, upstream `Finish` is propagated
-- the internally created line is then destroyed by `PacketsToConnection`
+- this tunnel uses `tunnelCloseFrom()` to retire its own state. The dispatcher
+  sends `Finish` toward participating upstream nodes
 
-When the next tunnel sends downstream `Finish`:
-
-- `PacketsToConnection` transfers a connected TCP PCB to the same graceful closer
-- destroys its own line state
-- destroys the internally created line
-
-It does not reflect that downstream `Finish` back toward upstream.
+A downstream `Finish` from the next tunnel transfers a connected TCP PCB to
+the same graceful closer and retires the local state. No event goes back to
+the sender. In both paths, the dispatcher releases the creator reference.
 
 The closer has monotonic delivering, FIN-pending, and closing phases. Delivery and peer-close deadlines are bounded at
 30 and 60 seconds, and one instance may retain at most 4096 closers and 16 MiB of copied suffixes. Allocation, capacity,
@@ -557,15 +551,16 @@ TCP backpressure is integrated with Waterwall:
 - if lwIP cannot accept all downstream bytes, remaining data is queued
 - upstream is paused with `tunnelNextUpStreamPause()`
 - lwIP sent callbacks flush the queue, and `tcp_poll` supplies bounded progress when the first write accepted nothing
-- upstream is resumed with `tunnelNextUpStreamResume()` when writable again
+- upstream receives one `Resume` when the send window and queue have room after feedback
 - acknowledgement records keep their totals and remaining-byte arithmetic at 32 bits, so one stream buffer may exceed
   65535 bytes even though each individual lwIP sent callback reports a 16-bit count. Empty TCP buffers are consumed
   without entering the write or acknowledgement queues
 
 For receive-side backpressure:
 
-- downstream `Pause` stops immediate `tcp_recved()`
-- downstream `Resume` releases the deferred receive credit
+- the bridge waits for queued feedback before returning credit. Downstream
+  `Pause` withholds that credit even when it arrives in another dispatch turn
+- downstream `Resume` releases the deferred credit once pressure has settled
 
 #### UDP
 
@@ -574,12 +569,12 @@ UDP has no true stream backpressure model.
 Current behavior:
 
 - downstream `Pause` marks the flow paused
-- inbound UDP datagrams received while paused are dropped
+- `Pause` drops incoming datagrams and any held while waiting for Init or delivery feedback
 - downstream `Resume` clears the paused state
 - downstream application payloads are limited to the IPv4 UDP maximum of `65507` bytes; larger buffers are dropped
   without narrowing through lwIP's 16-bit APIs, while an empty UDP payload remains a valid header-only datagram
 
-This is intentional and should be treated as a current limitation of the UDP path.
+A later Resume admits only fresh input.
 
 ### Node Metadata
 
@@ -619,6 +614,6 @@ Worker-local detached drain lists retain each node's aggregate 4,096-object and
 16 MiB allowance. Pool/quota locks never cover stack traversal or output.
 
 Worker quiescence detaches engine timers before normal-loop admission closes. Nodes
-remove their local stack roots during owner drain; runtime teardown then releases
+remove their local stack roots during owner drain. Runtime teardown then releases
 engines after detached messages settle and before loops and pools disappear. Shared
 pools, occupancy accounts and the process ISN secret finalize after all workers exit.

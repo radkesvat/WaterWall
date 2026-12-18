@@ -4,29 +4,8 @@
 /* A successful admission transfers buf to the reader. Refusal leaves it with the caller. */
 static bool admitInput(vlessclient_lstate_t *ls, sbuf_t *buf)
 {
-    size_t limit = kVlessClientMaxUdpBufferedBytes;
-    if (ls->kind == kVlessClientLineKindDirect)
-    {
-        limit = ls->response_complete ? kVlessClientMaxOrderBytes : kVlessClientMaxTcpWireBytes;
-        /* Only reentrant TCP body input waits in the ordering queue. */
-        if (ls->response_complete)
-        {
-            const size_t charge = bufferreaderCharge(&ls->reader);
-            if (UNLIKELY(charge > kVlessClientMaxOrderCharge ||
-                         sbufGetQueueCharge(buf) > kVlessClientMaxOrderCharge - charge))
-            {
-                LOGW("VlessClient: closing connection: receive input admission refused: storage charge limit exceeded "
-                     "(retained_charge_bytes=%zu, incoming_charge_bytes=%zu, charge_limit_bytes=%u, "
-                     "retained_bytes=%zu, incoming_bytes=%zu)",
-                     charge,
-                     sbufGetQueueCharge(buf),
-                     (unsigned) kVlessClientMaxOrderCharge,
-                     bufferreaderLength(&ls->reader),
-                     sbufGetLength(buf));
-                return false;
-            }
-        }
-    }
+    const size_t limit =
+        ls->kind == kVlessClientLineKindDirect ? kVlessClientMaxTcpWireBytes : kVlessClientMaxUdpBufferedBytes;
     if (bufferreaderTryPush(&ls->reader, &buf, limit))
         return true;
 
@@ -45,8 +24,7 @@ static bool admitInput(vlessclient_lstate_t *ls, sbuf_t *buf)
     return false;
 }
 
-/* Nested input must settle before returning to the outer parser. Otherwise
- * complete frames drain first and only the incomplete suffix needs settlement. */
+/* A yielded suffix and a partial datagram share the same charge limit. */
 static bool settleInput(vlessclient_lstate_t *ls)
 {
     if (ls->kind == kVlessClientLineKindDirect || bufferreaderSettle(&ls->reader, kVlessClientMaxInputCharge))
@@ -60,7 +38,30 @@ static bool settleInput(vlessclient_lstate_t *ls)
     return false;
 }
 
-static void drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_lstate_t *ls)
+/* Keep a coalesced wire suffix in the bounded reader. Its complete
+ * datagrams remain admitted through Pause. A later turn waits for older
+ * application deliveries. Only that wake needs to recheck both slots.
+ * A downstream application handoff cannot reenter the carrier or deliver
+ * reverse Finish until the enclosing callback returns. */
+static void runInput(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
+
+static void continueInput(void *userdata)
+{
+    vlessclient_lstate_t *ls = userdata;
+    line_t               *l  = ls->line;
+    tunnel_t             *t  = ls->tunnel;
+    if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
+        return;
+    if (! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(ls->application_line))
+    {
+        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+        return;
+    }
+    runInput(t, l, ls);
+}
+
+static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_lstate_t *ls)
 {
     if (! ls->response_complete)
     {
@@ -68,30 +69,53 @@ static void drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
         if (UNLIKELY(response == kVlessHeaderInvalid))
         {
             vlessclientCloseLine(t, l, kVlessClientCloseInternal);
-            return;
+            return false;
         }
         if (response == kVlessHeaderIncomplete)
-            return;
+            return true;
     }
 
-    /* Commit each body before calling out. Nested input follows older bytes
-     * in this same FIFO and all complete frames drain through Pause. */
-    while (vlessclientAssociationAlive(t, l, application))
+    /* Complete UDP frames drain through Pause, including after a worker yield. */
+    const bool independent = application != l && tunnelDispatchCanStartBatch(l);
+    unsigned remaining = kVlessUdpBurst;
+    for (;;)
     {
+        if (application != l && bufferreaderLength(&ls->reader) != 0 &&
+            (remaining-- == 0 || linePendingDispatchCount(application) >= kVlessUdpBurst))
+        {
+            if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+                return true;
+            vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+            return false;
+        }
         sbuf_t *body = ls->kind == kVlessClientLineKindDirect ? bufferreaderTakeChunk(&ls->reader)
                                                               : vlessTakeUdpPacket(&ls->reader);
         if (body == NULL)
-            return;
+            break;
         tunnelPrevDownStreamPayload(t, application, body);
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+            remaining = 0;
     }
+    return true;
+}
+
+static void runInput(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
+{
+    line_t *application = ls->kind == kVlessClientLineKindUdpCarrier ? ls->application_line : l;
+    if (drainInput(t, l, application, ls) && settleInput(ls))
+        vlessclientTryCompleteTcp(t, l, ls);
 }
 
 void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kVlessClientPhaseClosed);
+    if (ls->phase == kVlessClientPhaseClosed)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     assert(ls->kind != kVlessClientLineKindUdpApplication);
-    if (ls->kind == kVlessClientLineKindDirect && ls->response_complete && ! ls->receiving)
+    if (ls->kind == kVlessClientLineKindDirect && ls->response_complete)
     {
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
@@ -107,24 +131,11 @@ void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         vlessclientCloseLine(t, l, kVlessClientCloseInternal);
         return;
     }
-    if (ls->receiving)
+    if (wloopDeferPending(&ls->input_wake))
     {
         discard settleInput(ls);
         return;
     }
 
-    line_t *application = ls->kind == kVlessClientLineKindUdpCarrier ? ls->application_line : l;
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
-    ls->receiving = true;
-    drainInput(t, l, application, ls);
-    if (vlessclientAssociationAlive(t, l, application) && settleInput(ls))
-    {
-        ls->receiving = false;
-        vlessclientTryBypass(t, l, ls);
-    }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
+    runInput(t, l, ls);
 }

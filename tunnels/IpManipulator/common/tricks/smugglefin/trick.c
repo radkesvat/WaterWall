@@ -39,6 +39,7 @@ typedef struct smugglefintrick_release_context_s
 
 typedef struct smugglefintrick_handoff_message_s
 {
+    routing_context_t *route;
     uint32_t src_addr;
     uint32_t dst_addr;
     uint32_t pause_generation;
@@ -162,6 +163,7 @@ static void smugglefintrickDestroyFlow(ipmanipulator_smuggle_fin_flow_t *flow)
 {
     for (uint32_t i = 0; i < flow->queued_packets_count; ++i)
     {
+        lineDiscardPayloadRoute(flow->queued_packets[i].route);
         if (flow->queued_packets[i].buf != NULL)
         {
             sbufDestroy(flow->queued_packets[i].buf);
@@ -301,7 +303,8 @@ static bool smugglefintrickWorkerOwnsOtherPause(ipmanipulator_tstate_t         *
 }
 
 static bool smugglefintrickQueuePacketLocked(ipmanipulator_smuggle_fin_flow_t *flow, sbuf_t *buf,
-                                             ipmanipulator_smuggle_fin_queue_direction_e direction)
+                                             ipmanipulator_smuggle_fin_queue_direction_e direction,
+                                             routing_context_t                          *handoff_route)
 {
     if (flow->queued_packets_count >= kSmuggleFinMaxQueueCapacity)
     {
@@ -322,6 +325,7 @@ static bool smugglefintrickQueuePacketLocked(ipmanipulator_smuggle_fin_flow_t *f
 
     flow->queued_packets[flow->queued_packets_count++] = (ipmanipulator_smuggle_fin_queued_packet_t) {
         .buf       = buf,
+        .route     = handoff_route != NULL ? handoff_route : lineCapturePayloadRoute(flow->line),
         .direction = direction,
     };
     return true;
@@ -408,14 +412,21 @@ static void smugglefintrickFlushQueuedPackets(tunnel_t *t, line_t *l,
     {
         ipmanipulator_smuggle_fin_queued_packet_t *entry = &queued_packets[i];
 
-        if (entry->direction == kIpManipulatorSmuggleFinQueueDirectionUpstream)
+        if (! lineCanStartWork(l, t))
         {
-            ipmanipulatorUpStreamPayload(t, l, entry->buf);
+            lineDiscardPayloadRoute(entry->route);
+            lineReuseBuffer(l, entry->buf);
+            continue;
         }
-        else
-        {
-            ipmanipulatorDownStreamPayloadAfterSmuggleFin(t, l, entry->buf);
-        }
+        // Both directions already reached this flow's owner. Re-admission to
+        // the affinity FIFO would let the next reverse packet overtake it.
+        lineDeliverRoutedPayload(l,
+                                 entry->direction == kIpManipulatorSmuggleFinQueueDirectionUpstream
+                                     ? ipmanipulatorUpStreamPayloadAfterAffinity
+                                     : ipmanipulatorDownStreamPayloadAfterSmuggleFin,
+                                 t,
+                                 entry->buf,
+                                 entry->route);
 
         if (! lineIsAlive(l))
         {
@@ -526,43 +537,37 @@ static void smugglefintrickCleanupDelayedRelease(void *arg1, void *arg2, void *a
     lineUnref(l);
 }
 
-static bool smugglefintrickScheduleQueuedRelease(tunnel_t *t, line_t *l, uint32_t delay_ms,
+static void smugglefintrickScheduleQueuedRelease(tunnel_t *t, line_t *l, uint32_t delay_ms,
                                                  smugglefintrick_release_context_t *context)
 {
     if (delay_ms == 0 && lineIsOnCurrentWorker(l))
     {
         smugglefintrickReleaseQueuedPacketsNow(t, l, context);
         memoryFree(context);
-        return true;
+        return;
     }
 
-    smugglefintrick_release_context_t recovery_context = *context;
-    recovery_context.force                             = true;
-    const bool recover_on_caller                       = lineIsOnCurrentWorker(l) && lineIsAlive(l);
-
+    // Refusal invokes the same cleanup synchronously, including any owner release.
     lineRef(l);
 #ifdef IPMANIPULATOR_SMUGGLEFIN_TEST_HOOKS
-    bool scheduled = ipmanipulatorSmuggleFinTestScheduleTimed(lineGetWID(l),
-                                                              (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
-                                                              smugglefintrickCleanupDelayedRelease,
-                                                              delay_ms,
-                                                              t,
-                                                              l,
-                                                              context);
+    discard ipmanipulatorSmuggleFinTestScheduleTimed(lineGetWID(l),
+                                                     (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
+                                                     smugglefintrickCleanupDelayedRelease,
+                                                     delay_ms,
+                                                     t,
+                                                     l,
+                                                     context);
 #else
-    bool scheduled = sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                                       (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
-                                                       smugglefintrickCleanupDelayedRelease,
-                                                       delay_ms,
-                                                       t,
-                                                       l,
-                                                       context) == kWorkerMessageSubmitAccepted;
+    const worker_message_submit_result_e result =
+        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
+                                          (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
+                                          smugglefintrickCleanupDelayedRelease,
+                                          delay_ms,
+                                          t,
+                                          l,
+                                          context);
+    discard result;
 #endif
-    if (! scheduled && recover_on_caller)
-    {
-        smugglefintrickReleaseQueuedPacketsNow(t, l, &recovery_context);
-    }
-    return scheduled;
 }
 
 static void smugglefintrickForceReleaseAfterQueueLimit(tunnel_t *t, line_t *l,
@@ -611,7 +616,9 @@ static void smugglefintrickCleanupHandoffMessage(void *arg1, void *arg2, void *a
     discard reason;
     discard arg1;
 
-    memoryFree(arg3);
+    smugglefintrick_handoff_message_t *message = arg3;
+    lineDiscardPayloadRoute(message->route);
+    memoryFree(message);
     lineUnref((line_t *) arg2);
 }
 
@@ -631,12 +638,21 @@ static void smugglefintrickRunHandoffMessage(worker_t *worker, void *arg1, void 
 
     if (! lineIsAlive(owner_line))
     {
+        lineDiscardPayloadRoute(message->route);
         memoryFree(message);
         lineUnref(owner_line);
         LOGF("IpManipulator: worker packet line died before a smuggle-fin handoff ran");
         abortProgramNow(1);
     }
 
+    if (! lineCanStartWork(owner_line, t))
+    {
+        lineDiscardPayloadRoute(message->route);
+        memoryFree(message);
+        lineUnref(owner_line);
+        return;
+    }
+    routing_context_t                *route                = message->route;
     uint32_t                          src_addr             = message->src_addr;
     uint32_t                          dst_addr             = message->dst_addr;
     uint32_t                          pause_generation     = message->pause_generation;
@@ -670,7 +686,7 @@ static void smugglefintrickRunHandoffMessage(worker_t *worker, void *arg1, void 
     {
         smugglefintrickTouchLocked(shard, entry, getTickMS());
 
-        if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionDownstream))
+        if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionDownstream, route))
         {
             ipmanipulatorFlowShardUnlock(shard);
             lineUnref(owner_line);
@@ -682,14 +698,20 @@ static void smugglefintrickRunHandoffMessage(worker_t *worker, void *arg1, void 
         ipmanipulatorFlowShardUnlock(shard);
 
         smugglefintrickForceReleaseAfterQueueLimit(t, owner_line, queued_packets, queued_packets_count);
+        if (! lineCanStartWork(owner_line, t))
+        {
+            lineDiscardPayloadRoute(route);
+            lineReuseBuffer(owner_line, buf);
+            lineUnref(owner_line);
+            return;
+        }
     }
     else
     {
         ipmanipulatorFlowShardUnlock(shard);
     }
 
-    ipmanipulatorDownStreamPayloadAfterSmuggleFin(t, owner_line, buf);
-
+    lineDeliverRoutedPayload(owner_line, ipmanipulatorDownStreamPayloadAfterSmuggleFin, t, buf, route);
     if (! lineIsAlive(owner_line))
     {
         lineUnref(owner_line);
@@ -772,7 +794,7 @@ bool smugglefintrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         if (flow->paused)
         {
-            if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionUpstream))
+            if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionUpstream, NULL))
             {
                 ipmanipulatorFlowShardUnlock(shard);
                 return true;
@@ -850,7 +872,7 @@ bool smugglefintrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     ipmanipulatorFlowShardTouch(shard, entry, smugglefintrickDeadline(flow, now_ms));
 
-    if (! smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionUpstream))
+    if (! smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionUpstream, NULL))
     {
         smugglefintrickDetachQueuedPacketsLocked(
             state, shard, entry, true, now_ms, &queued_packets, &queued_packets_count);
@@ -1004,6 +1026,7 @@ bool smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                       .src_port             = src_port,
                                                       .dst_port             = dst_port,
                                                       .recalculate_checksum = sbufGetRecalculateChecksum(buf),
+                                                      .route                = lineCapturePayloadRoute(l),
                 };
                 memoryCopyLarge(message->packet, sbufGetRawPtr(buf), packet_length);
 
@@ -1034,7 +1057,7 @@ bool smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
             smugglefintrickTouchLocked(shard, entry, now_ms);
 
-            if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionDownstream))
+            if (smugglefintrickQueuePacketLocked(flow, buf, kIpManipulatorSmuggleFinQueueDirectionDownstream, NULL))
             {
                 ipmanipulatorFlowShardUnlock(shard);
                 return true;

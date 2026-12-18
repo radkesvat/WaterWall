@@ -22,35 +22,28 @@ static line_t *createInternalLine(tunnel_t *t, line_t *application_l, socks5clie
 bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, socks5client_lstate_t *application_ls,
                                           sbuf_t *buf)
 {
-    if (application_ls->udp_line == NULL || ! lineIsAlive(application_ls->udp_line))
-    {
-        lineReuseBuffer(application_l, buf);
-        return false;
-    }
-
-    if (! socks5WrapUdpPayload(application_l, &buf, &application_ls->target_addr))
+    if (! socks5WrapUdpPayload(t, application_l, &buf, &application_ls->target_addr))
     {
         lineReuseBuffer(application_l, buf);
         socks5clientCloseLineBidirectional(t, application_l);
         return false;
     }
 
-    return lineCallWithRefWithBuf(application_ls->udp_line, tunnelNextUpStreamPayload, t, buf);
+    tunnelNextUpStreamPayload(t, application_ls->udp_line, buf);
+    return true;
 }
 
 bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_lstate_t *control_ls,
                                    const socks_address_t *relay_addr)
 {
     line_t *application_l = control_ls->application_line;
-    if (application_l == NULL || ! lineIsAlive(application_l))
+    if (application_l == NULL || ! lineCanStartWork(application_l, t))
     {
         socks5clientCloseLineBidirectional(t, control_l);
         return false;
     }
 
-    // Relay callbacks and the first datagram can synchronously close all three lines.
-    lineRef(control_l);
-    lineRef(application_l);
+    /* Publish the carrier, pin and both links before its queued Init. */
     socks5client_lstate_t *application_ls = lineGetState(application_l, t);
     line_t                *udp_l          = createInternalLine(t, application_l, kSocks5ClientLineKindUdpRelay);
     socks5AddressToContext(relay_addr, lineGetDestinationAddressContext(udp_l));
@@ -58,62 +51,48 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
     addresscontextSetDestinationPinned(lineGetDestinationAddressContext(udp_l), true);
     application_ls->udp_line = udp_l;
 
-    bool ready = lineCallWithRef(udp_l, tunnelNextUpStreamInit, t);
-    if (ready && lineIsAlive(application_l) && socks5clientHasLineState(t, application_l) &&
-        application_ls->prev_paused)
-        ready = lineCallWithRef(udp_l, tunnelNextUpStreamPause, t);
-
-    if (ready && lineIsAlive(control_l) && lineIsAlive(application_l) && socks5clientHasLineState(t, application_l))
-    {
-        // A payload-dependent router needs the first datagram to produce relay Est.
-        application_ls->phase           = kSocks5ClientPhaseEstablished;
-        const socks5client_tstate_t *ts = tunnelGetState(t);
-        if (ts->verbose)
-            LOGD("Socks5Client: SOCKS5 UDP association completed");
-        discard socks5clientDrainPending(t, application_l);
-    }
-    else if (lineIsAlive(control_l))
-        socks5clientCloseLineBidirectional(t, control_l);
-
-    const bool control_alive = lineIsAlive(control_l) && socks5clientHasLineState(t, control_l);
-    lineUnref(application_l);
-    lineUnref(control_l);
-    return control_alive;
+    application_ls->phase = kSocks5ClientPhaseEstablished;
+    tunnelNextUpStreamInit(t, udp_l);
+    if (application_ls->prev_paused)
+        tunnelNextUpStreamPause(t, udp_l);
+    const socks5client_tstate_t *ts = tunnelGetState(t);
+    if (ts->verbose)
+        LOGD("Socks5Client: SOCKS5 UDP association completed");
+    /* Wait for queued Init and pressure, never for relay Est. */
+    socks5clientDrainPending(t, application_l);
+    return true;
 }
 
 void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
 {
-    lineRef(l);
-
     line_t                *control_l  = createInternalLine(t, l, kSocks5ClientLineKindUdpControl);
     socks5client_lstate_t *control_ls = lineGetState(control_l, t);
-
     setLineProtocol(control_l, IP_PROTO_TCP);
-
     ls->control_line = control_l;
-
-    if (lineCallWithRef(control_l, tunnelNextUpStreamInit, t) && lineIsAlive(l) && socks5clientHasLineState(t, l))
-    {
-        control_ls->greeting_due = true;
-        discard socks5clientMaybeSendGreeting(t, control_l);
-    }
-    lineUnref(l);
+    tunnelNextUpStreamInit(t, control_l);
+    socks5clientSendGreeting(t, control_l, control_ls);
 }
 
-bool socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
+void socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
 {
-    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->next_paused && ! ls->draining_up &&
+    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->next_paused && ! wloopDeferPending(&ls->wake) &&
         bufferqueueGetEntryCount(&ls->pending_up) == 0)
-        return socks5clientForwardUdpPayloadToRelay(t, l, ls, buf);
+    {
+        if (ls->udp_line != NULL && lineCanStartWork(ls->udp_line, t))
+            discard socks5clientForwardUdpPayloadToRelay(t, l, ls, buf);
+        else
+            lineReuseBuffer(l, buf);
+        return;
+    }
 
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    return socks5clientQueuePayload(t, l, buf) && socks5clientDrainPending(t, l);
+    socks5clientQueuePayload(t, l, buf);
 }
 
 bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
 {
     line_t *application_l = ls->application_line;
-    if (application_l == NULL || ! lineIsAlive(application_l))
+    if (application_l == NULL || ! lineCanStartWork(application_l, t))
     {
         lineReuseBuffer(l, buf);
         return false;
@@ -132,5 +111,6 @@ bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lsta
     }
 
     sbufShiftRight(buf, 3 + source.consumed);
-    return lineCallWithRefWithBuf(application_l, tunnelPrevDownStreamPayload, t, buf);
+    tunnelPrevDownStreamPayload(t, application_l, buf);
+    return true;
 }

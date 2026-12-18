@@ -1,4 +1,4 @@
-#include "structure.h"
+#include "MuxClient/parent.h"
 
 #include "MuxCommon/reactive/retention.h"
 #include "loggers/network_logger.h"
@@ -38,7 +38,7 @@ static bool muxclientCloseChildForQueueLimit(tunnel_t *t, line_t *parent_l, muxc
      * can cross high water and re-enter any producer during notification. */
     lineRef(parent_l);
     muxclientCloseChildKeepParent(t, ts, parent_l, parent_ls, child_ls, true);
-    const bool parent_alive = lineIsAlive(parent_l) && ! parent_ls->parent_finishing;
+    const bool parent_alive = muxclientOutputParent(t, parent_l) != NULL;
     lineUnref(parent_l);
     return parent_alive;
 }
@@ -162,6 +162,15 @@ bool muxclientQueueChildPayload(tunnel_t *t, line_t *parent_l, muxclient_tstate_
     if (child_ls->pressure)
         muxPressureQueue(&parent_ls->parent_state->pressure, &child_ls->pressure->child, &child_ls->pending_child_data);
 
+    discard muxclientWaitForChildFeedback(t, child_ls);
+    /* A delayed Init or a bounded burst can park a writable child
+     * across worker turns. Throttle only this CID while that FIFO grows. */
+    if (! child_ls->paused && ! child_ls->flow_paused_sent &&
+        bufferqueueGetLength(&child_ls->pending_child_data) >= ts->child_buffer_resume_threshold)
+    {
+        if (! muxclientReactiveSendPause(t, parent_l, parent_ls, child_ls->l, child_ls))
+            return muxclientParentActive(t, parent_l);
+    }
     return muxclientEnforceParentReceiveLimit(t, parent_l);
 }
 
@@ -174,7 +183,11 @@ static bool muxclientHandleChildBufferAfterDrain(tunnel_t *t, line_t *parent_l, 
     if (child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused && child_ls->flow_paused_sent &&
         pending_bytes < ts->child_buffer_resume_threshold)
     {
-        return muxclientSendControlFrame(t, parent_l, parent_ls, child_l, child_ls->connection_id, kMuxFlagFlowResume);
+        if (! muxclientSendControlFrame(t, parent_l, parent_ls, child_l, child_ls->connection_id, kMuxFlagFlowResume))
+            return false;
+        /* The carrier callback can yield with a new child Pause still queued.
+         * Keep the next byte charged until that feedback has settled. */
+        discard muxclientWaitForChildFeedback(t, child_ls);
     }
 
     return true;
@@ -190,59 +203,26 @@ muxclient_child_drain_result_t muxclientDrainAttachedChild(tunnel_t *t, line_t *
 
     if (child_ls->close_state == kMuxClientChildCloseOpen && muxclientDeferOpenChildInput(t, child_ls))
         return kMuxClientChildDrainBlocked;
-    lineRef(parent_l);
-    while (! child_ls->paused && bufferqueueGetEntryCount(&child_ls->pending_child_data) > 0)
+    if (child_ls->paused || muxclientWaitForChildFeedback(t, child_ls))
+        return kMuxClientChildDrainBlocked;
+    /* Only the deferred owner callback can pop retained data. Finish and
+     * Pause from that receiver wait for its return. Reconcile FlowResume
+     * once even if we entered with an empty queue after the last write. */
+    do
     {
-        sbuf_t *buf = bufferqueuePopFront(&child_ls->pending_child_data);
-
-        if (! lineCallWithRefWithBuf(child_l, tunnelPrevDownStreamPayload, t, buf))
+        if (bufferqueueGetEntryCount(&child_ls->pending_child_data) != 0)
         {
-            lineUnref(parent_l);
-            return kMuxClientChildDrainChildGone;
+            sbuf_t *buf = bufferqueuePopFront(&child_ls->pending_child_data);
+            tunnelPrevDownStreamPayload(t, child_l, buf);
+            if (muxclientWaitForChildFeedback(t, child_ls))
+                return kMuxClientChildDrainBlocked;
         }
-
-        if (! lineIsAlive(parent_l))
-        {
-            lineUnref(parent_l);
-            return kMuxClientChildDrainParentGone;
-        }
-
-        child_ls = lineGetState(child_l, t);
-        if (child_ls->parent != parent_ls || child_ls->deferred_close.line != NULL)
-        {
-            lineUnref(parent_l);
-            return kMuxClientChildDrainParentGone;
-        }
-
-        if (child_ls->paused)
-        {
-            break;
-        }
-
         if (! muxclientHandleChildBufferAfterDrain(t, parent_l, ts, parent_ls, child_l, child_ls))
-        {
-            lineUnref(parent_l);
             return kMuxClientChildDrainParentGone;
-        }
         if (child_ls->deferred_close.line != NULL)
-        {
-            lineUnref(parent_l);
             return kMuxClientChildDrainBlocked;
-        }
-    }
-
-    if (! child_ls->paused && ! muxclientHandleChildBufferAfterDrain(t, parent_l, ts, parent_ls, child_l, child_ls))
-    {
-        lineUnref(parent_l);
-        return kMuxClientChildDrainParentGone;
-    }
-
-    const muxclient_child_drain_result_t result = ! child_ls->paused && child_ls->deferred_close.line == NULL &&
-                                                          bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0
-                                                      ? kMuxClientChildDrainReadyToFinish
-                                                      : kMuxClientChildDrainBlocked;
-    lineUnref(parent_l);
-    return result;
+    } while (bufferqueueGetEntryCount(&child_ls->pending_child_data) != 0);
+    return kMuxClientChildDrainReadyToFinish;
 }
 
 void muxclientReactiveResumeInput(tunnel_t *t, muxclient_lstate_t *child_ls)

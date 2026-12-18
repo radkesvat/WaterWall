@@ -199,9 +199,10 @@ A new UDP endpoint uses one unauthenticated ingress slot until it proves a peer.
 Several peers can share an authenticated endpoint. After its last peer retires
 or moves, that endpoint may wait for a new proof. When slots run out, the
 server can close one of these unused endpoints to admit a new arrival.
-Endpoints still serving a peer keep their association. Cross-worker packet work
-is bounded to 512 messages and 8 MiB of retained allocation per node, with
-excess input or output dropped. See
+Endpoints still serving a peer keep their association. Worker handoffs and output
+waiting for earlier events share a limit of 512 messages and 8 MiB of retained
+allocation per node. The server drops excess input or output and discards a
+queued peer reply if the peer has moved to another ingress. See
 [packet ownership](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#server-ingress)
 and [worker ownership and retirement](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#wireguard-worker-ownership-and-retirement)
 for implementation details.

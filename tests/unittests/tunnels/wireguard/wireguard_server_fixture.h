@@ -16,6 +16,7 @@
 #include "loggers/network_logger.h"
 #include "lwip/engine_runtime.h"
 #include "managers/node_manager.c" /* Actual central lifecycle traversal. */
+#include "tunnel_dispatch.h"
 
 enum
 {
@@ -203,7 +204,6 @@ static void wgAdapterFinish(tunnel_t *t, line_t *line)
     twfRequire(f->ingress[wid] == line, "ingress ownership inventory changed");
     f->ingress[wid] = NULL;
     ++f->ingress_finished;
-    lineDestroy(line); /* The actual ingress creator owns this normal line. */
 }
 static void wgAdapterEst(tunnel_t *t, line_t *line)
 {
@@ -366,14 +366,15 @@ static void wgServerFixturePump(wg_server_fixture_t *f)
 static line_t *wgServerFixtureIngress(wg_server_fixture_t *f, wid_t wid)
 {
     const wid_t previous = tosSetCurrentWorker(wid);
-    line_t     *line     = lineCreateForWorker(0, f->chain->line_pools, wid);
+    line_t     *line     = lineCreateForTunnel(f->adapter, wid);
     twfRequire(line != NULL, "ingress creation failed");
     f->ingress[wid] = line;
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), "192.0.2.1", 51820, 17);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
     line->routing_context.peer_source_port = 42000;
-    tunnelNextUpStreamInit(f->adapter, line);
-    twfRequire(lineIsAlive(line), "ingress Init unexpectedly refused");
+    twfRequire(lineCallWithRef(line, tunnelNextUpStreamInit, f->adapter) && f->ingress[wid] == line &&
+                   lineCanStartWork(line, f->adapter),
+               "ingress Init unexpectedly refused");
     discard tosSetCurrentWorker(previous);
     return line;
 }
@@ -469,6 +470,7 @@ static void wgServerFixtureQuiesce(wg_server_fixture_t *f, const ww_lifecycle_co
         discard wloopCloseNormalAdmission(f->env.loops[wid]);
         workerMessagesCloseAdmission(&f->env.workers[wid]);
         wloopBeginQuiesce(f->env.loops[wid]);
+        tunnelDispatchQuiesce(&f->env.workers[wid]);
         wwLwipRuntimeQuiesceWorker(wid);
         nodemanagerQuiesceWorker(wid, context);
         workerMessagesCleanupPending(&f->env.workers[wid]);
@@ -487,6 +489,7 @@ static void wgServerFixtureClose(wg_server_fixture_t *f, const ww_lifecycle_cont
         for (wid_t wid = 0; wid < f->env.count; ++wid)
         {
             discard tosSetCurrentWorker(wid);
+            tunnelDispatchDrain(&f->env.workers[wid]);
             nodemanagerStopWorkerResources(wid, context);
             twfRequire(lineIsAlive(tunnelchainGetWorkerPacketLine(f->chain, wid)),
                        "worker Stop destroyed a chain packet line");

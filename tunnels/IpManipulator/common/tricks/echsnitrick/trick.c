@@ -92,22 +92,6 @@ void ipmanipulatorEchSniTestBeforeFakeSend(tunnel_t *t);
 
 /* ---------------------------------------------------------------- packets -- */
 
-static void echsnitrickDestroyCapturedPacket(ipmanipulator_captured_packet_t *packet)
-{
-    if (packet == NULL)
-    {
-        return;
-    }
-
-    if (packet->buf != NULL)
-    {
-        sbufDestroy(packet->buf);
-    }
-
-    packet->line = NULL;
-    packet->buf  = NULL;
-}
-
 static void echsnitrickDestroyStandalonePacket(sbuf_t **packet)
 {
     if (packet == NULL || *packet == NULL)
@@ -169,7 +153,7 @@ static void echsnitrickReleasePendingOriginalsLocked(ipmanipulator_echsni_flow_t
 
     for (uint8_t i = 0; i < flow->pending_original_count; ++i)
     {
-        echsnitrickDestroyCapturedPacket(&flow->pending_original_packets[i]);
+        ipmanipulatorDiscardPacket(&flow->pending_original_packets[i]);
     }
 
     flow->pending_original_count = 0;
@@ -202,7 +186,7 @@ static uint8_t echsnitrickTakePendingOriginalsLocked(ipmanipulator_echsni_flow_t
     /* Keep release builds leak-free if a future caller supplies a short array. */
     for (uint8_t i = (uint8_t) (flow->next_release_index + count); i < flow->pending_original_count; ++i)
     {
-        echsnitrickDestroyCapturedPacket(&flow->pending_original_packets[i]);
+        ipmanipulatorDiscardPacket(&flow->pending_original_packets[i]);
     }
 
     flow->pending_original_count = 0;
@@ -346,25 +330,10 @@ static ipmanipulator_flow_entry_t *echsnitrickFindByIdentityLocked(ipmanipulator
 
 /* ------------------------------------------------------------- forwarding -- */
 
-static bool echsnitrickSendUpstreamDirect(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    if (t == NULL || l == NULL || buf == NULL)
-    {
-        return l != NULL ? lineIsAlive(l) : false;
-    }
-
-    if (! lineIsAlive(l))
-    {
-        lineReuseBuffer(l, buf);
-        return false;
-    }
-
-    return ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
-}
-
 static void echsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard echsnitrickSendUpstreamDirect(t, l, buf);
+    if (t != NULL && l != NULL && buf != NULL)
+        discard ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 /* --------------------------------------------------- ClientHello parsing -- */
@@ -893,37 +862,14 @@ static void echsnitrickDrainPendingOriginals(tunnel_t *t, const echsnitrick_flow
 
         emitted_any = true;
 
-        if (foreign_owner || ! lineIsOnCurrentWorker(packet.line))
-        {
-            if (packet.line != NULL && packet.buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, packet.line, packet.buf);
-                packet.buf = NULL;
-            }
-            else
-            {
-                echsnitrickDestroyCapturedPacket(&packet);
-            }
-            packet.line = NULL;
-            continue;
-        }
-
-        if (alive)
-        {
-            alive = echsnitrickSendUpstreamDirect(t, packet.line, packet.buf);
-        }
-        else
-        {
-            lineReuseBuffer(packet.line, packet.buf);
-        }
-
-        packet.line = NULL;
-        packet.buf  = NULL;
+        alive &= ipmanipulatorReplayPacket(t, &packet, foreign_owner ? NULL : echsnitrickSendNormalNow);
     }
 
-    if (emitted_any && alive && schedule_next)
+    if (emitted_any && schedule_next)
     {
-        if (! echsnitrickScheduleOriginalRelease(t, identity, kEchSniReleasePhaseRest, next_delay_ms, 0))
+        // If this worker was bypassed, detach and discard the remaining
+        // originals now. Their timer no longer has permission to publish.
+        if (! alive || ! echsnitrickScheduleOriginalRelease(t, identity, kEchSniReleasePhaseRest, next_delay_ms, 0))
         {
             echsnitrickDrainPendingOriginals(t, identity, kEchSniReleasePhaseRest, 0);
         }
@@ -1356,7 +1302,7 @@ static void echsnitrickProcessCompletedCapture(tunnel_t *t, const echsnitrick_fl
         return;
     }
 
-    discard echsnitrickSendUpstreamDirect(t, line, inner_packet);
+    echsnitrickSendNormalNow(t, line, inner_packet);
 
     /* Emission may re-enter the chain, so revalidate before arming the timer. */
     if (! echsnitrickScheduleOriginalRelease(t,
@@ -1647,53 +1593,16 @@ bool echsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             echsnitrickReleaseCaptureNormally(t, &identity);
         }
 
-        bool alive = true;
         for (uint8_t i = 0; i < pending_count; ++i)
         {
             ipmanipulator_captured_packet_t *packet = &pending[i];
-
-            if (packet->line == NULL)
-            {
-                if (packet->buf != NULL)
-                {
-                    sbufDestroy(packet->buf);
-                }
-            }
-            else if (packet->buf != NULL)
-            {
-                if (alive)
-                {
-                    if (lineIsOnCurrentWorker(packet->line))
-                    {
-                        alive = echsnitrickSendUpstreamDirect(t, packet->line, packet->buf);
-                    }
-                    else
-                    {
-                        ipmanipulatorLogCrossWorkerFlowFailure(t,
-                                                               "ech-sni-trick",
-                                                               "pending graceful-close packet state",
-                                                               getCurrentWorkerWID(),
-                                                               lineGetWID(packet->line));
-                        ipmanipulatorForwardCapturedPacketNormal(t, packet->line, packet->buf);
-                        packet->buf = NULL;
-                    }
-                }
-                else
-                {
-                    if (lineIsOnCurrentWorker(packet->line))
-                    {
-                        lineReuseBuffer(packet->line, packet->buf);
-                    }
-                    else
-                    {
-                        ipmanipulatorForwardCapturedPacketNormal(t, packet->line, packet->buf);
-                        packet->buf = NULL;
-                    }
-                }
-            }
-
-            packet->line = NULL;
-            packet->buf  = NULL;
+            if (packet->line != NULL && ! lineIsOnCurrentWorker(packet->line))
+                ipmanipulatorLogCrossWorkerFlowFailure(t,
+                                                       "ech-sni-trick",
+                                                       "pending graceful-close packet state",
+                                                       getCurrentWorkerWID(),
+                                                       lineGetWID(packet->line));
+            discard ipmanipulatorReplayPacket(t, packet, echsnitrickSendNormalNow);
         }
 
         return false;

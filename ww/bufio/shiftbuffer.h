@@ -886,6 +886,13 @@ static inline void sbufWriteUI16(sbuf_t *const b, const uint16_t data)
 static sbuf_t *debugBufferWontBeReused(sbuf_t *b)
 {
     sbuf_t *nbuf = sbufDuplicate(b);
+    if ((b->flags & kSbufFlagDatagramPeer) != 0)
+    {
+        /* Queue ownership changes preserve the same datagram. The duplicate
+         * has identical headroom, including the owner's sender snapshot. */
+        memoryCopyLarge(nbuf->head, b->head, sbufGetHeadroom(b));
+        nbuf->flags |= kSbufFlagDatagramPeer;
+    }
     sbufDestroy(b);
     return nbuf;
 }

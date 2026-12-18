@@ -59,9 +59,10 @@ static void dnsComplete(int status, const dns_resolved_addr_t *answers, size_t c
     dns_callback              = NULL;
     /* Mirror the framework gate: completion on a dead line only releases its
      * reference. Shared line DNS cancellation tests cover the actual service. */
-    if (lineIsAlive(line))
+    if (lineCanStartWork(line, dns_tunnel))
         callback(dns_tunnel, line, dns_userdata, status, "fixture", answers, count);
     lineUnref(line);
+    settleClient();
 }
 static dns_resolved_addr_t answer(const char *ip)
 {
@@ -326,7 +327,8 @@ static void dnsTests(void)
         init_pause   = event == 2;
         close_signal = event;
         dnsComplete(ARES_SUCCESS, both, 2);
-        require(! lineIsAlive(line) && finishes == 1 && ! writes, "resolver reentrant close continued Init");
+        require(! lineIsAlive(line) && finishes == 1 && writes == 1,
+                "feedback after resolved Init changed the admitted header");
         closeLine();
     }
     puts("http_proxy_client_dns: passed");

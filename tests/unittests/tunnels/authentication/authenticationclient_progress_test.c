@@ -4,7 +4,9 @@
 #include "application_shutdown.h"
 #define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #undef TWF_CUSTOM_PROCESS_API_WRAPS
+#include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include <pthread.h>
@@ -52,7 +54,6 @@ unsigned long long   __wrap_getHRTimeUs(void)
     return atomicLoadU64(&clock_us);
 }
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
 static master_pool_t   *messages;
 static tunnel_t        *client, *transport;
 static tunnel_chain_t  *chain;
@@ -126,7 +127,7 @@ static void init(tunnel_t *t, line_t *l)
     ++depth;
     maximum_depth = max(maximum_depth, depth);
     if (fail_init)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
     else if (establish)
         tunnelPrevDownStreamEst(t, l);
     else if (pause_init)
@@ -166,7 +167,7 @@ static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     lineReuseBuffer(l, b);
     if (finish_payload)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
 }
 static void other(void *worker, void *a, void *b, void *c)
 {
@@ -210,10 +211,7 @@ static authenticationclient_tstate_t *setup(void)
     transport->fnFinU     = finish;
     transport->fnPayloadU = payload;
     tunnelBind(client, transport);
-    twfLinePoolSetup(&lines, client->lstate_size, 4);
-    chain                             = memoryCalloc(1, sizeof(*chain) + sizeof(generic_pool_t *));
-    chain->line_pools[0]              = lines.pools[0];
-    client->chain                     = chain;
+    chain                             = twfChainCreate((tunnel_t *[]) {client, transport}, 2, false);
     authenticationclient_tstate_t *ts = tunnelGetState(client);
     mutexInit(&ts->control_mutex);
     rwlockinit(&ts->users_lock);
@@ -274,10 +272,9 @@ static void teardown(void)
     memoryFree(ts->secret);
     mutexDestroy(&ts->control_mutex);
     rwlockDestroy(&ts->users_lock);
+    twfChainDestroy(chain);
     tunnelDestroy(transport);
     tunnelDestroy(client);
-    memoryFree(chain);
-    twfLinePoolTeardown(&lines);
     workerMessagesDestroy(&env.worker);
     mutexDestroy(&env.worker.control_mutex);
     GSTATE.masterpool_messages = NULL;
@@ -348,6 +345,52 @@ static void testForeignReconnectRefusal(void)
         GSTATE.application_shutdown = NULL;
         contvarDestroy(&env.worker.control_condition);
         condmutexDestroy(&env.worker.control_condition_mutex);
+        teardown();
+    }
+}
+
+static void openFromWake(wevent_t *event)
+{
+    discard event;
+    authenticationclientOpenControlLine(client);
+    authenticationclient_tstate_t *ts = tunnelGetState(client);
+    twfRequire(inits == 1 && ts->control_line && ! ts->write_admitted && ! ts->pending_count && ! ts->request_timer &&
+                   ! sends,
+               "Authenticate or its deadline overtook queued control-line startup");
+}
+
+static void testControlLineWake(void)
+{
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        authenticationclient_tstate_t *ts = setup();
+        twf_adapter_yield_t            pending;
+        twfAdapterYieldStart(&pending, kTunnelDispatchQuantum);
+        fail_init   = mode == 0;
+        pause_init  = mode == 1;
+        establish   = mode == 2;
+        wevent_t ev = {.cb = openFromWake};
+        twfRequire(wloopPostEvent(env.loop, &ev) && wloopProcessEvents(env.loop, 0) >= 0,
+                   "control-line wake did not run");
+        twfAdapterYieldFinish(&pending);
+        twfRequire(! sends && ! ts->request_timer && ! ts->pending_count,
+                   "worker yield started a request before Init feedback");
+        pump(0);
+        if (fail_init)
+            twfRequire(! ts->control_line && ts->reconnect_timer && ! sends && ! ts->request_timer,
+                       "a rejected control line published a request or lost its retry");
+        else
+        {
+            if (pause_init)
+            {
+                twfRequire(ts->write_paused && ! sends && ! ts->request_timer,
+                           "a paused control line started Authenticate");
+                tunnelPrevDownStreamResume(transport, ts->control_line);
+            }
+            twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
+                           last_type == kAuthenticationClientRequestTypeAuthenticate,
+                       "control line missed or duplicated its first request");
+        }
         teardown();
     }
 }
@@ -966,6 +1009,7 @@ int main(void)
     testMultipartLiveWindow();
     testAdmissionClosesBeforeNodeQuiesce();
     testForeignReconnectRefusal();
+    testControlLineWake();
     testRetryProgress();
     testDeadlinesAndMalformed();
     testPausedProgress();

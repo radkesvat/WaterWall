@@ -28,8 +28,7 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
         goto failed;
     if (ts->fallback_replay_config.delay_ms != 0)
     {
-        /* Fallback selection precedes TCP budget attachment. The independent
-         * response budget and authenticated TCP retention keep their policy. */
+        /* Fallback selection precedes TCP budget attachment. */
         bufferbudgetAssertEmpty(&ls->upstream_budget);
         bufferbudgetInit(&ls->upstream_budget,
                          (buffer_budget_cost_t) {kVlessServerMaxPendingBytes, kVlessServerMaxFallbackCharge});
@@ -44,33 +43,28 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     ls->phase                  = kVlessServerPhaseFallback;
     ls->pending_receiver_pause = ls->response_paused;
     lineMarkFallback(l);
-    if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
-        return false;
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t)
+    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    if (! lineCanStartWork(l, t))
         return false;
     /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (! vlessserverReplayReceiverPause(t, l, ls))
-        return false;
+    if (ls->pending_receiver_pause)
+    {
+        ls->pending_receiver_pause = false;
+        tunnelNextUpStreamPause(t, l);
+        if (! lineCanStartWork(l, t))
+            return false;
+    }
     return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
 failed:
     vlessserverCloseLineBidirectional(t, l);
     return false;
 }
 
-void vlessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, tunnel_t *fallback)
+void vlessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
-    discard t;
-    lineRef(l);
-    /* Close the node's returning callback direction before final reentrant replay. */
     ls->phase = kVlessServerPhaseClosing;
-    bool send_finish;
-    if (fallbackReplayCloseFromPrev(&ls->fallback, l, &send_finish) != kFallbackReplayGone)
-    {
-        vlessserverLinestateDestroy(ls);
-        if (send_finish)
-            tunnelUpStreamFin(fallback, l);
-    }
-    lineUnref(l);
+    fallbackReplayCloseFromPrev(&ls->fallback, l);
+    vlessserverLinestateDestroy(ls);
+    tunnelNextUpStreamFinish(t, l);
 }

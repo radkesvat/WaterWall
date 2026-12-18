@@ -34,7 +34,9 @@ the association. Its separate application line offers TCP.
 - Every carrier line holds at most one GNS connection. The stream line toward
   `next` is created when GNS has accepted the connection, not when the first
   datagram arrives. It carries the carrier's source and destination addresses
-  and is marked as a stream.
+  and is marked as a stream. The first service `Est` reports readiness
+  downstream on the carrier. A writable service can receive stream bytes
+  after Init and before Est.
 - The remote side is `GnsClient`, or any GameNetworkingSockets application that
   connects with `ConnectByIPAddress`, uses the library's defaults and exchanges
   reliable messages.
@@ -233,8 +235,8 @@ when efficient batching matters more than isolated write latency.
 
 ## Close and timeouts
 
-- On a full Finish from the next node, `GnsServer` immediately destroys its
-  service line and releases that line's hold on carrier reads. The separate
+- On a full Finish from the next node, `GnsServer` detaches its service
+  line and releases that line's hold on carrier reads. The separate
   carrier can then receive acknowledgements for bytes already accepted by
   GNS. The previous node receives Finish on the carrier up to one second after
   native close, within the original close-drain deadline. This gives the close

@@ -6,15 +6,24 @@ void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
 {
     preconnectclient_lstate_t *ls    = lineGetState(l, t);
     preconnectclient_spare_t  *spare = ls->spare;
+    if (spare == NULL)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
 
-    if (spare->phase == kPreConnectClientSpareActive && ! spare->handing_off)
+    if (spare->phase == kPreConnectClientSpareActive)
     {
         tunnelPrevDownStreamPayload(t, spare->application, buf);
         return;
     }
 
-    /* Bytes from next before any line took this spare (a server that speaks
-     * first), or reentrant bytes during the handoff: keep them in order. */
+    /* A server can speak before any application takes this spare. */
+    if (sbufGetLength(buf) == 0)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     if (! bufferqueueTryPushBack(&spare->pending_payloads, &buf))
     {
         LOGW("PreConnectClient: closing a spare line: downstream backlog admission refused "

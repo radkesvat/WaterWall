@@ -48,15 +48,26 @@ sbuf_t *httpReceiveNext(http_receive_t *receive, buffer_pool_t *pool)
         return NULL;
     }
 
-    sbuf_t *buf = receive->active;
+    sbuf_t *slice = httpReceiveTakeSlice(&receive->active, pool);
+    if (receive->active == NULL)
+        bufferbudgetReservationRelease(&receive->reservation);
+    return slice;
+}
+
+sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool)
+{
+    sbuf_t *buf = *active;
     if (sbufGetLength(buf) <= kHttpReceiveSliceBytes)
     {
-        receive->active = NULL;
-        bufferbudgetReservationRelease(&receive->reservation);
+        *active = NULL;
         return buf;
     }
 
-    sbuf_t *slice = bufferpoolGetBestFit(pool, kHttpReceiveSliceBytes, bufferpoolGetLargeBufferPadding(pool));
+    /* Split and HTTP/2 decoders can transfer every slice to a different
+     * line in one turn. Allocate each 16 KiB slice separately to avoid
+     * retaining a whole 32 or 64 KiB medium buffer for it. */
+    sbuf_t *slice = sbufCreateWithPadding(kHttpReceiveSliceBytes, bufferpoolGetLargeBufferPadding(pool));
+    sbufSetRecalculateChecksum(slice, sbufGetRecalculateChecksum(buf));
     sbufWriteLarge(slice, sbufGetRawPtr(buf), kHttpReceiveSliceBytes);
     sbufSetLength(slice, kHttpReceiveSliceBytes);
     sbufShiftRight(buf, kHttpReceiveSliceBytes);

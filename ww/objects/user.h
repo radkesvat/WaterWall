@@ -597,6 +597,19 @@ user_bandwidth_result_t  userBandwidthPreview(User *user, user_bandwidth_directi
                                               uint64_t bytes, bool datagram);
 user_delivery_decision_t userCommitDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
                                             uint64_t bytes, bool datagram, bool more, uint32_t multiplier);
+/* A normal-line grant reserves directional rate credit only. The caller
+ * moves this value to the dispatcher and settles it exactly once. */
+typedef struct user_delivery_grant_s
+{
+    uint64_t                   bytes;
+    user_bandwidth_direction_t direction;
+    bool                       limited;
+} user_delivery_grant_t;
+
+user_delivery_decision_t userReserveDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
+                                             uint64_t bytes, bool datagram, bool more, user_delivery_grant_t *grant);
+user_delivery_decision_t userSettleDelivery(User *user, const user_delivery_grant_t *grant, bool deliver,
+                                            uint32_t multiplier);
 /* Recheck eligibility and charge a queued stream chunk at orderly Finish. */
 user_delivery_decision_t userCommitFinalDelivery(User *user, user_bandwidth_direction_t direction, uint64_t bytes,
                                                  uint32_t multiplier);

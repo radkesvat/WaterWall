@@ -18,6 +18,7 @@
 #include "Router/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 #include <stdarg.h>
 
@@ -176,6 +177,7 @@ enum
 typedef struct router_fixture_s
 {
     twf_worker_env_t env;
+    tunnel_chain_t  *chain;
     twf_trace_t      trace;
     tunnel_t        *prev;
     tunnel_t        *router;
@@ -209,6 +211,9 @@ static void fixtureSetup(router_fixture_t *fixture)
 
     tunnelBind(fixture->prev, fixture->router);
     tunnelBind(fixture->router, fixture->next);
+    tunnelBindDown(fixture->router, fixture->rule_target);
+    tunnel_t *nodes[] = {fixture->prev, fixture->router, fixture->next, fixture->rule_target};
+    fixture->chain    = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
 
     fixture->router->fnInitU    = &routerTunnelUpStreamInit;
     fixture->router->fnPayloadU = &routerTunnelUpStreamPayload;
@@ -260,6 +265,7 @@ static void fixtureTeardown(router_fixture_t *fixture)
     routerRuleDestroyConditions(&fixture->rules[0]);
     routerRuleDestroyConditions(&fixture->rules[1]);
     twfRequireNoLeakedBuffers();
+    twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->router);
     tunnelDestroy(fixture->next);
@@ -269,7 +275,7 @@ static void fixtureTeardown(router_fixture_t *fixture)
 
 static line_t *makeIpv4Line(router_fixture_t *fixture)
 {
-    line_t *l = twfLineCreate(fixture->router->lstate_size);
+    line_t *l = twfObservedLine(fixture->prev);
 
     address_context_t *dest = &l->routing_context.dest_ctx;
     dest->type_ip           = true;
@@ -283,10 +289,17 @@ static line_t *makeIpv4Line(router_fixture_t *fixture)
 
 static line_t *makeDomainLine(router_fixture_t *fixture, const char *domain)
 {
-    line_t *l = twfLineCreate(fixture->router->lstate_size);
+    line_t *l = twfObservedLine(fixture->prev);
     addresscontextDomainSetByString(&l->routing_context.dest_ctx, domain);
     l->routing_context.dest_ctx.proto_tcp = true;
     return l;
+}
+
+static void releaseTestLine(router_fixture_t *fixture, line_t *line)
+{
+    if (lineIsAlive(line))
+        tunnelCloseFrom(fixture->prev, line, NULL);
+    twfReleaseObservedLine(line);
 }
 
 static router_match_t classify(router_fixture_t *fixture, line_t *l)
@@ -354,7 +367,7 @@ static void caseClassificationStopsAtEvaluationError(router_injection_t injectio
     twfRequire(match.result == kRouterClassifyError && match.target == NULL, "an evaluation error selected default");
 
     routerLinestateDestroy(l, lineGetState(l, fixture.router));
-    twfLineDestroy(l);
+    releaseTestLine(&fixture, l);
     fixtureTeardown(&fixture);
 }
 
@@ -376,7 +389,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     const uint32_t refc_at_start  = twfLineRefCount(l);
     const uint32_t recycled_start = twfRecycleCount();
 
-    routerTunnelUpStreamInit(fixture.router, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     twfRequireEqualU32(fixture.trace.next_init, 0, "Router opened a branch before it decided on a route");
 
     sbuf_t *payload = bufferpoolGetLargeBuffer(fixture.env.pool);
@@ -384,7 +397,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     memorySet(sbufGetMutablePtr(payload), 0x41, 4);
 
     g_injection = kInjectLookupError;
-    routerTunnelUpStreamPayload(fixture.router, l, payload);
+    tunnelNextUpStreamPayload(fixture.prev, l, payload);
     g_injection = kInjectNothing;
 
     twfRequireEqualText(fixture.trace.seq, "f", "the undecided line did not close exactly the previous side");
@@ -394,27 +407,27 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "the previous side was not finished exactly once");
     twfRequireEqualU32(twfRecycleCount() - recycled_start, 1, "the pending payload was not recycled exactly once");
     twfRequireLineStateZeroed(l, fixture.router, "the undecided Router line state was not zeroed");
-    twfRequireEqualU32(twfLineRefCount(l), refc_at_start, "the line reference count did not return to its start");
+    twfRequireEqualU32(twfLineRefCount(l), refc_at_start - 1, "the owner reference survived failure");
 
-    twfLineDestroy(l);
+    releaseTestLine(&fixture, l);
 
     // A second line must still be routed once the database behaves again.
     memoryZero(&fixture.trace, sizeof(fixture.trace));
     line_t *sibling = makeIpv4Line(&fixture);
-    routerTunnelUpStreamInit(fixture.router, sibling);
+    tunnelNextUpStreamInit(fixture.prev, sibling);
 
     sbuf_t *sibling_payload = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(sibling_payload, 4);
     memorySet(sbufGetMutablePtr(sibling_payload), 0x42, 4);
-    routerTunnelUpStreamPayload(fixture.router, sibling, sibling_payload);
+    tunnelNextUpStreamPayload(fixture.prev, sibling, sibling_payload);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though nothing failed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open a branch");
     twfRequireEqualU32(fixture.trace.next_payload, 1, "the sibling line did not replay its buffered payload");
 
-    routerTunnelUpStreamFinish(fixture.router, sibling);
+    tunnelCloseFrom(fixture.prev, sibling, NULL);
     twfRequireLineStateZeroed(sibling, fixture.router, "the sibling Router line state was not zeroed");
-    twfLineDestroy(sibling);
+    releaseTestLine(&fixture, sibling);
 
     fixtureTeardown(&fixture);
 }
@@ -438,7 +451,7 @@ static void caseHealthyGeoipStillRoutes(void)
     twfRequire(match.target == fixture.rule_target, "a healthy geoip lookup selected the wrong target");
 
     routerLinestateDestroy(l, lineGetState(l, fixture.router));
-    twfLineDestroy(l);
+    releaseTestLine(&fixture, l);
     fixtureTeardown(&fixture);
 }
 
@@ -455,14 +468,14 @@ static void caseInitMetadataErrorBeforeProtocol(bool negated)
     line_t        *line               = makeIpv4Line(&fixture);
     const uint32_t initial_references = twfLineRefCount(line);
     g_injection                       = kInjectLookupError;
-    routerTunnelUpStreamInit(fixture.router, line);
+    tunnelNextUpStreamInit(fixture.prev, line);
     g_injection = kInjectNothing;
     twfRequireEqualText(fixture.trace.seq, "f", "Init metadata failure did not finish only the previous side");
     twfRequireEqualU32(fixture.trace.next_init, 0, "Init metadata failure opened an outgoing branch");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "Init metadata failure finished an unopened branch");
     twfRequireLineStateZeroed(line, fixture.router, "Init metadata failure left Router state alive");
-    twfRequireEqualU32(twfLineRefCount(line), initial_references, "Init metadata failure leaked a line reference");
-    twfLineDestroy(line);
+    twfRequireEqualU32(twfLineRefCount(line), initial_references - 1, "Init metadata failure leaked a line reference");
+    releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
 
@@ -498,7 +511,7 @@ static void caseGeoipLookupOutcome(router_injection_t injection, bool negated, b
     twfRequireEqualU32(g_lookup_calls, 2, "a field performed more than one country lookup per evaluation");
     twfRequireEqualU32(g_value_calls, value_reads * 2, "country lookup did not preserve fallback order");
     routerLinestateDestroy(line, lineGetState(line, fixture.router));
-    twfLineDestroy(line);
+    releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
 
@@ -577,7 +590,7 @@ static void caseGeoipLookupCache(void)
     twfRequireEqualU32(g_value_calls, 2, "missing country record triggered an ISO code lookup");
 
     routerLinestateDestroy(line, lineGetState(line, fixture.router));
-    twfLineDestroy(line);
+    releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
 
@@ -607,7 +620,7 @@ static void caseNumericShortCircuit(void)
                "numeric miss did not propagate the negative GeoIP evaluation error");
     twfRequireEqualU32(g_lookup_calls, 1, "numeric miss did not perform exactly one GeoIP lookup");
     routerLinestateDestroy(line, lineGetState(line, fixture.router));
-    twfLineDestroy(line);
+    releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
 
@@ -654,7 +667,7 @@ static void caseTokenOrAndRuleOrdering(void)
     match                               = classify(&fixture, line);
     twfRequire(match.target == fixture.rule_target, "matching GeoIP and port fields failed conjunction");
     routerLinestateDestroy(line, lineGetState(line, fixture.router));
-    twfLineDestroy(line);
+    releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
 
@@ -749,7 +762,7 @@ static void caseGeoipRecordStructure(void)
                 g_record      = NULL;
                 g_record_size = 0;
                 routerLinestateDestroy(line, lineGetState(line, fixture.router));
-                twfLineDestroy(line);
+                releaseTestLine(&fixture, line);
                 fixtureTeardown(&fixture);
             }
         }

@@ -1,5 +1,7 @@
 #include "structure.h"
 
+#include "routed_payload.h"
+
 #include "loggers/network_logger.h"
 
 void ptcUdpAccept(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
@@ -71,7 +73,12 @@ void ptcUdpReceived(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
     if (flow_it.ref != ptc_udp_flow_map_t_end(&route_ctx->udp_flows).ref)
     {
         line = flow_it.ref->second;
-        assert(lineIsAlive(line));
+        if (! lineCanStartWork(line, t))
+        {
+            // An earlier close has not unlinked this exact tuple yet.
+            pbuf_free(p);
+            return;
+        }
     }
 
     if (line == NULL)
@@ -149,6 +156,7 @@ void ptcUdpReceived(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
 
     /* Init and Payload are queued, so no neighbour can close this line here.
      * UDP is intentionally lossy when the worker queue refuses admission. */
-    const line_task_submit_result_e result = lineScheduleTaskWithBuf(line, ptcDeliverPayloadTask, t, buf, NULL);
+    const line_task_submit_result_e result =
+        lineScheduleRoutedTaskWithBuf(line, ptcDeliverPayloadTask, 0, t, buf, NULL);
     discard                         result;
 }

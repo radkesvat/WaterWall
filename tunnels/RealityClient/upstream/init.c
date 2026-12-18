@@ -6,13 +6,15 @@ void realityclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     realityclient_lstate_t *ls = lineGetState(l, t);
     realityclientLinestateInitialize(ls, lineGetBufferPool(l));
+    ls->owner = t;
+    ls->line  = l;
 
     tunnelNextUpStreamInit(t, l);
 }

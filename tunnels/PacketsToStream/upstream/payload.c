@@ -4,7 +4,7 @@
 
 void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    /* Capture this packet's request before stream creation can reenter the chain. */
+    /* Consume this packet's request before stream creation or any drop. */
     const bool                recalculate_checksum = packettunnelTakeChecksumRequest(buf);
     packetstostream_lstate_t *ls = lineGetState(l, t);
     line_t                   *stream_line;
@@ -15,11 +15,7 @@ void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (stream_line == NULL || ls->paused || sbufGetLength(buf) > kMaxAllowedPacketLength)
     {
         lineReuseBuffer(l, buf);
-        if (created)
-        {
-            packetstostreamResumePacketSource(t, l, ls, stream_line);
-        }
-        return;
+        goto settled;
     }
 
     if (recalculate_checksum)
@@ -33,22 +29,13 @@ void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(! packetstostreamIsForwardableIpv4Packet(buf)))
     {
         lineReuseBuffer(l, buf);
-        if (created)
-        {
-            packetstostreamResumePacketSource(t, l, ls, stream_line);
-        }
-        return;
+        goto settled;
     }
 
-    if (! created)
-    {
-        tunnelNextUpStreamPayload(t, stream_line, buf);
-        return;
-    }
-
-    // Resume can synchronously release newer packets; hand off this one first.
-    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf))
-    {
-        packetstostreamResumePacketSource(t, l, ls, stream_line);
-    }
+    // The carrier belongs to another line, so this handoff waits behind
+    // its Init. Queue the original packet before releasing the producer.
+    tunnelNextUpStreamPayload(t, stream_line, buf);
+settled:
+    if (created && ! ls->paused)
+        packetstostreamResumePacketSource(t, l, ls);
 }

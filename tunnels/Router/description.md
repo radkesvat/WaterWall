@@ -706,28 +706,32 @@ Init -> no root sniffing -> ordered metadata prefix -> first match -> branch Ini
 first payload -> buffer/sniff -> ordered rules -> branch Init -> replay
 ```
 
-Input submitted reentrantly during the selected `Init` or initial replay waits
-behind the accepted first delivery. For stream input, the temporary nested-input
-backlog is one ordinary buffer with a 2 MiB logical-byte limit. This limit does
-not shrink the existing accepted first sniffing delivery. When the incoming
+Input submitted during branch Init or replay follows the first accepted
+delivery. The worker holds later input in order until its turn.
+The first complete delivery can exceed the sniff window.
+
+When the incoming
 offer allows UDP, Router keeps each delivery, including empty ones, in a FIFO
 and inspects the first entry directly. Only a decision spanning multiple
 deliveries needs a separate inspection copy. The FIFO admits at most 2 MiB of
-payload, 4 MiB of buffer capacity charge, and 1,024 deliveries, including startup
-reentry. Overflow closes the line through its initialized directions. Replay
+payload, 4 MiB of retained charge including route snapshots, and 1,024 deliveries
+during classification. Each queued datagram retains its own source,
+destination, peer port and listener port. Overflow closes the line through
+its initialized directions. Replay
 drains the original deliveries in order even when the selected branch uses TCP
 or changes its destination in `Init`. Finish stops replay immediately.
 
-After selected Init and all initial replay settle, Router destroys its line
-state and permanently bypasses itself when the route is its actual `next` link.
-This includes the default route and a rule whose resolved entry is that same
-link. Other targets keep their routing state so later callbacks reach the chosen
-branch. Destination metadata published by sniffing remains on the line.
+After submitting branch Init and the initial replay, Router clears its
+protocol state if the callable entry is its ordinary `next`. This includes
+a rule that selects that entry. Router stays in the chain, forwarding all
+subsequent traffic and Finish transparently. A different target keeps the
+routing decision active until close. Unselected branches receive no Finish.
+Destination metadata published by sniffing remains on the line.
 
 Before selection, Router remembers an upstream `Pause` until `Resume` clears it.
 It delivers any outstanding `Pause` after branch `Init` and before replay.
-After selection, every signal passes through immediately, including repeats.
-A new signal during `Init` supersedes the pending signal. Replay proceeds
+A signal submitted during `Init` follows the original payloads. Relay
+every signal in order, including repeats. Replay proceeds
 without waiting for `Resume`. Downstream signals continue toward the previous node.
 
 With DNS resolution enabled, an internal `DomainResolver` runs before step 1
@@ -977,11 +981,11 @@ Router stops immediately and closes the line without trying another rule.
 
 While the route is undecided, Router materializes each complete splice payload
 into ordinary memory before buffering and sniffing. The selected branch receives
-the buffered bytes intact. Reentrant upstream input during selected Init or
-initial replay is also materialized into the temporary ordinary backlog. Once
-startup settles, payloads pass through unchanged in both directions;
-metadata-only routing normally commits during Init and preserves splice buffers
-from the first subsequent delivery. The internal DomainResolver retains its
+the buffered bytes intact. During selected Init and initial replay,
+the worker accepts additional upstream input as ordinary buffers and delivers
+each one separately in submission order. After startup, payloads pass through
+unchanged in both directions. Metadata-only routing normally commits during
+Init and preserves splice buffers from the first subsequent delivery. The internal DomainResolver retains its
 splice capability when `dns-behaviour.resolve` is enabled.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.

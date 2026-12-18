@@ -5,27 +5,8 @@
 static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 {
     const kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
-    return carrier->active && lineIsAlive(carrier->line) && ! atomicLoadRelaxed(&ts->stopping) &&
+    return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel) && ! atomicLoadRelaxed(&ts->stopping) &&
            ! ts->workers[carrier->wid].quiescing;
-}
-
-static void retireService(kcpserver_session_t *session, bool notify_service)
-{
-    line_t *service = session->service;
-    if (service == NULL)
-    {
-        return;
-    }
-    tunnel_t *t      = session->carrier->tunnel;
-    session->service = NULL;
-    lineRef(service);
-    kcpserverLinestateDestroy(lineGetState(service, t));
-    if (notify_service && session->init_entered)
-    {
-        tunnelNextUpStreamFinish(t, service);
-    }
-    lineDestroy(service);
-    lineUnref(service);
 }
 
 static void releaseServiceReadHold(kcpserver_session_t *session, bool resume)
@@ -53,20 +34,25 @@ static void resumeCarrierForDrain(void *user)
     }
 }
 
-void kcpserverFinishService(kcpserver_session_t *session)
+void kcpserverFinishService(tunnel_t *t, line_t *l)
 {
+    kcpserver_lstate_t *ls = lineGetState(l, t);
+    assert(ls->kind == kKcpServerService && ls->session != NULL);
+    kcpserver_session_t *session = ls->session;
+    if (session->service == NULL)
+    {
+        kcpserverServiceCleanup(t, l);
+        return;
+    }
     kcp_session_t *engine = session->engine;
-    kcpSessionRetain(engine);
-    /* Destroy the owned service before any carrier callback resumes protocol work. */
-    retireService(session, false);
+    tunnelCancelFeedback(&session->resume_feedback);
+    session->service = NULL;
+    /* Carry the service slot's engine reference into the independent drain. */
+    lineZeroState(ls, sizeof(*ls));
     if (carrierCanDrain(session->carrier))
-    {
         kcpSessionAppFinish(engine, resumeCarrierForDrain);
-    }
     else
-    {
         kcpSessionAbort(engine, kKcpAborted);
-    }
     kcpSessionRelease(engine);
 }
 
@@ -81,6 +67,7 @@ static void sessionDestroyed(void *user)
 static void sessionTerminal(void *user, kcp_result_t result)
 {
     kcpserver_session_t *session = user;
+    tunnelCancelFeedback(&session->resume_feedback);
     kcpserver_carrier_t *carrier = session->carrier;
     if (session->prev != NULL)
     {
@@ -98,7 +85,10 @@ static void sessionTerminal(void *user, kcp_result_t result)
     session->prev = session->next = NULL;
     assert(carrier->session_count > 0);
     --carrier->session_count;
-    retireService(session, true);
+    line_t *service  = session->service;
+    session->service = NULL;
+    if (service != NULL)
+        lineRef(service);
     releaseServiceReadHold(session, carrier->sessions != NULL || carrier->pending);
     if (result != kKcpConfirmed && result != kKcpPeerDrained && result != kKcpAborted)
     {
@@ -107,6 +97,12 @@ static void sessionTerminal(void *user, kcp_result_t result)
     if (carrier->active && carrier->sessions == NULL && ! carrier->pending)
     {
         kcpserverCarrierClose(carrier, true);
+    }
+    if (service != NULL)
+    {
+        if (lineIsAlive(service))
+            tunnelCloseFrom(carrier->tunnel, service, kcpserverServiceCleanup);
+        lineUnref(service);
     }
     kcpSessionRelease(session->engine); // Carrier session-map ownership.
 }
@@ -120,10 +116,7 @@ static void sessionEmit(void *user, sbuf_t *packet)
         bufferpoolReuseBuffer(carrier->pool, packet);
         return;
     }
-    line_t *line = carrier->line;
-    lineRef(line);
-    tunnelPrevDownStreamPayload(carrier->tunnel, line, packet);
-    lineUnref(line);
+    tunnelPrevDownStreamPayload(carrier->tunnel, carrier->line, packet);
 }
 
 static void sessionPayload(void *user, sbuf_t *payload)
@@ -135,16 +128,19 @@ static void sessionPayload(void *user, sbuf_t *payload)
         bufferpoolReuseBuffer(session->carrier->pool, payload);
         return;
     }
-    assert(session->init_entered);
-    lineRef(service);
     tunnelNextUpStreamPayload(session->carrier->tunnel, service, payload);
-    lineUnref(service);
 }
 
 static void sessionPeerClose(void *user)
 {
     kcpserver_session_t *session = user;
-    retireService(session, true);
+    line_t              *service = session->service;
+    if (service != NULL)
+    {
+        tunnelCancelFeedback(&session->resume_feedback);
+        session->service = NULL;
+        tunnelCloseFrom(session->carrier->tunnel, service, kcpserverServiceCleanup);
+    }
     resumeCarrierForDrain(session);
 }
 
@@ -204,6 +200,9 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     session->service = service;
     copyServiceContext(service, carrier->line);
     kcpserver_lstate_t *service_ls = lineGetState(service, carrier->tunnel);
+    /* A queued close can outlive map membership. The service slot holds
+     * the engine until cleanup, including when a received Finish wins. */
+    kcpSessionRetain(session->engine);
     *service_ls   = (kcpserver_lstate_t) {.kind = kKcpServerService, .carrier = carrier, .session = session};
     session->next = carrier->sessions;
     if (session->next != NULL)
@@ -214,14 +213,15 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     ++carrier->session_count;
     carrier->pending = false;
     wtimerDeleteAndClear(&carrier->pending_timer);
-    /* READY can immediately return KCP data or close the carrier. The service exists, but its next side is unopened. */
+    /* READY reverses on the active carrier. Only local packet creation
+     * failure can withdraw these memberships before service submission. */
     kcp_session_t *engine = session->engine;
-    kcpSessionRetain(engine);
-    kcpserverCarrierControl(
-        carrier, kKcpReady, kcpSessionClientNonce(engine), kcpSessionServerNonce(engine), kcpSessionSettings(engine));
-    if (kcpSessionIsAlive(engine) && session->service != NULL)
+    if (kcpserverCarrierControl(carrier,
+                                kKcpReady,
+                                kcpSessionClientNonce(engine),
+                                kcpSessionServerNonce(engine),
+                                kcpSessionSettings(engine)))
     {
         kcpserverStartService(session);
     }
-    kcpSessionRelease(engine);
 }

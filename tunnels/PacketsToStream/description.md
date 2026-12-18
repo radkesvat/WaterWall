@@ -237,10 +237,8 @@ While paused, if the previous node ignores backpressure:
 
 - incoming packet payload is dropped instead of buffered
 
-When resume arrives:
-
-- resume is propagated back to the previous packet-side node
-- packet forwarding continues normally
+A Resume releases packet forwarding once feedback on the stream and packet
+lines settles. An intervening Pause keeps the producer held.
 
 After creating a live, unpaused stream line, the node sends Resume to the packet source. This releases pressure left
 by an earlier stream, without waiting for another packet or Est. A Pause during the new line's Init keeps the source
@@ -253,10 +251,9 @@ packet forwarding.
 
 If the stream-facing line toward the next node finishes:
 
-- the old line is discarded
-- the read buffer is cleared
-- a fresh stream-facing line is created
-- the next node is initialized again on that new line
+- the old carrier is detached and its read buffer is cleared
+- the worker queues replacement while normal admission remains open
+- the next node receives Init on that new line
 
 This keeps the packet-facing role stable while allowing automatic recreation of the stream-side line.
 
@@ -285,10 +282,12 @@ fewer than 1,500 logical bytes when it needs more input. Oversized backing stora
 for that suffix is compacted; its allocation allowance is the larger of 128 KiB
 and one best-fit allocation for the suffix with the required padding.
 
-Input received during a packet callback waits behind the current delivery in a
-FIFO limited to 128 KiB of logical bytes, 2 MiB of accounted storage and 1,024
-entries, including the active nested delivery. Empty input retains nothing.
-Exceeding nested admission closes the stream carrier and schedules its recreation.
+Large batches pause the stream reader while decoding continues on its own
+worker. A deferred batch may hold up to 16 MiB of logical bytes and 16 MiB
+of storage, including one extracted packet and its routing data. Additional
+reads wait in order. Those reads share 128 KiB of logical bytes and 2 MiB
+of storage, including the active nested read. Empty input retains nothing.
+Exceeding either limit closes the current carrier and schedules its replacement.
 
 ### Node Metadata
 

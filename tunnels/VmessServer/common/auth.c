@@ -572,13 +572,14 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
     {
         vmessserver_auth_job_t *job = worker->head;
         authRotateJob(worker, job);
+        if (! lineCanStartWork(job->state->line, job->state->tunnel))
+            continue;
         if (job->waiting_cache && job->cache_event != cache_event)
             job->waiting_cache = false;
         if (getHRTimeUs() / 1000U >= job->deadline_ms)
         {
             tunnel_t *t    = job->state->tunnel;
             line_t   *line = job->state->line;
-            lineRef(line);
             const vmessserver_tstate_t *ts = tunnelGetState(t);
             LOGW("VmessServer: closing connection: authentication handshake deadline expired "
                  "(handshake_timeout_ms=%u, waiting_for_credential_cache=%s)",
@@ -587,7 +588,6 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
             vmessserverReason(job->state,
                               job->waiting_cache ? kVmessServerReasonAuthUnavailable : kVmessServerReasonTimeout);
             vmessserverCloseLineBidirectional(t, line);
-            lineUnref(line);
             continue;
         }
         if (! job->ready || job->waiting_cache)
@@ -644,6 +644,8 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
     bool           runnable = false;
     for (vmessserver_auth_job_t *job = worker->head; job != NULL; job = job->next)
     {
+        if (! lineCanStartWork(job->state->line, job->state->tunnel))
+            continue;
         due = min(due, job->deadline_ms);
         runnable |=
             job->deadline_ms <= now || (job->ready && (! job->waiting_cache || job->cache_event != cache_event));
@@ -859,12 +861,7 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
         vmessserverCloseLineBidirectional(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
-    {
-        line_t *line = worker->head->state->line;
-        lineRef(line);
-        vmessserverCloseLineBidirectional(t, line);
-        lineUnref(line);
-    }
+        vmessserverCloseLineBidirectional(t, worker->head->state->line);
     if (wid == 0)
         authDiscardBuild(ts->auth);
 }

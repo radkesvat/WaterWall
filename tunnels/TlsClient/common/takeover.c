@@ -92,7 +92,7 @@ static bool tlsclientFlushPostHandshakeProtocolOutput(tunnel_t *t, line_t *l, tl
         }
     }
 
-    return tlsclientFlushSslOutput(t, l, ls);
+    return tlsclientFlushSslOutput(t, l, ls, true);
 }
 
 bool tlsclientTunnelEnableHandshakeTakeover(tunnel_t *t, tunnel_t *owner, tlsclient_handshake_ready_fn handshake_ready)
@@ -223,10 +223,11 @@ bool tlsclientTunnelBeginTakeoverDrain(tunnel_t *t, line_t *l, sbuf_t **pending_
     return true;
 }
 
-static tlsclient_post_handshake_result_t tlsclientPostHandshakeClose(tunnel_t *t, line_t *l, bool fatal)
+void tlsclientTunnelRejectTakeover(tunnel_t *t, line_t *l)
 {
-    tlsclientCloseLineBidirectional(t, l);
-    return fatal ? kTlsClientPostHandshakeFatal : kTlsClientPostHandshakeClose;
+    tlsclient_lstate_t *ls = lineGetState(l, t);
+    assert(ls->handshake_completed && ls->handshake_ready_sent);
+    ls->takeover_phase = kTlsClientTakeoverRejected;
 }
 
 static bool tlsclientPostHandshakeConsumeStateIsLive(const tlsclient_lstate_t *ls)
@@ -240,129 +241,63 @@ tlsclient_post_handshake_result_t tlsclientTunnelConsumePostHandshakeRecord(tunn
 {
     assert(t != NULL && l != NULL && record != NULL);
 
-    if (! lineIsAlive(l))
+    buffer_pool_t *pool = lineGetBufferPool(l);
+    if (! lineCanStartWork(l, t))
     {
-        reuseBuffer(record);
+        bufferpoolReuseBuffer(pool, record);
         return kTlsClientPostHandshakeFatal;
     }
-
-    lineRef(l);
     tlsclient_tstate_t *ts = tunnelGetState(t);
     tlsclient_lstate_t *ls = lineGetState(l, t);
-
     if (! ts->handshake_takeover_enabled || ! ls->handshake_completed || ls->resources_released ||
         ls->post_handshake_consume_in_progress || ls->takeover_phase != kTlsClientTakeoverDrain || ls->ssl == NULL ||
         SSL_version(ls->ssl) != TLS1_3_VERSION || ! tlsclientSslReadBoundaryIsClean(ls) ||
         ! tlsclientRawRecordIsComplete(record))
     {
-        lineReuseBuffer(l, record);
-        lineUnref(l);
-        return tlsclientPostHandshakeClose(t, l, true);
+        bufferpoolReuseBuffer(pool, record);
+        return kTlsClientPostHandshakeFatal;
     }
 
-    ls->post_handshake_consume_in_progress = true;
+    if (! tlsclientFeedCiphertext(ls, record))
+        return kTlsClientPostHandshakeFatal;
 
-    if (UNLIKELY(! tlsclientFeedCiphertext(ls, record)))
+    /* The takeover owner can drive this outside the TLS callback. The
+     * engine can detach even if an observer keeps the line allocated. */
+    lineRef(l);
+    ls->post_handshake_consume_in_progress    = true;
+    sbuf_t                           *scratch = bufferpoolGetLargeBuffer(pool);
+    const int                         avail   = (int) sbufGetWritableCapacity(scratch);
+    tlsclient_post_handshake_result_t result  = kTlsClientPostHandshakeFatal;
+    for (;;)
     {
-        ls->post_handshake_consume_in_progress = false;
-        lineUnref(l);
-        return tlsclientPostHandshakeClose(t, l, true);
-    }
-
-    sbuf_t *discard_buf = bufferpoolGetLargeBuffer(lineGetBufferPool(l));
-    int     avail       = (int) sbufGetWritableCapacity(discard_buf);
-
-    while (true)
-    {
-        int n = SSL_read(ls->ssl, sbufGetMutablePtr(discard_buf), avail);
-        if (n > 0)
+        int n     = SSL_read(ls->ssl, sbufGetMutablePtr(scratch), avail);
+        int error = n > 0 ? SSL_ERROR_NONE : SSL_get_error(ls->ssl, n);
+        if (error != SSL_ERROR_NONE && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
         {
-            if (! tlsclientFlushSslOutput(t, l, ls))
-            {
-                reuseBuffer(discard_buf);
-                if (! lineIsAlive(l))
-                {
-                    lineUnref(l);
-                    return kTlsClientPostHandshakeFatal;
-                }
-
-                ls = lineGetState(l, t);
-                if (! tlsclientPostHandshakeConsumeStateIsLive(ls))
-                {
-                    lineUnref(l);
-                    return kTlsClientPostHandshakeFatal;
-                }
-                ls->post_handshake_consume_in_progress = false;
-                lineUnref(l);
-                return tlsclientPostHandshakeClose(t, l, true);
-            }
-
-            ls = lineGetState(l, t);
-            if (! tlsclientPostHandshakeConsumeStateIsLive(ls))
-            {
-                reuseBuffer(discard_buf);
-                lineUnref(l);
-                return kTlsClientPostHandshakeFatal;
-            }
-            continue;
+            if (error == SSL_ERROR_ZERO_RETURN)
+                result = kTlsClientPostHandshakeClose;
+            else
+                tlsclientLogReadFailure(error);
+            break;
         }
-
-        int ssl_error = SSL_get_error(ls->ssl, n);
-        if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE)
+        bool flushed =
+            n > 0 ? tlsclientFlushSslOutput(t, l, ls, true) : tlsclientFlushPostHandshakeProtocolOutput(t, l, ls);
+        if (! lineCanStartWork(l, t) || ! tlsclientPostHandshakeConsumeStateIsLive(ls))
+            goto done;
+        if (! flushed)
+            break;
+        if (error == SSL_ERROR_WANT_READ)
         {
-            if (! tlsclientFlushPostHandshakeProtocolOutput(t, l, ls))
-            {
-                reuseBuffer(discard_buf);
-                if (! lineIsAlive(l))
-                {
-                    lineUnref(l);
-                    return kTlsClientPostHandshakeFatal;
-                }
-
-                ls = lineGetState(l, t);
-                if (! tlsclientPostHandshakeConsumeStateIsLive(ls))
-                {
-                    lineUnref(l);
-                    return kTlsClientPostHandshakeFatal;
-                }
-                ls->post_handshake_consume_in_progress = false;
-                lineUnref(l);
-                return tlsclientPostHandshakeClose(t, l, true);
-            }
-
-            ls = lineGetState(l, t);
-            if (! tlsclientPostHandshakeConsumeStateIsLive(ls))
-            {
-                reuseBuffer(discard_buf);
-                lineUnref(l);
-                return kTlsClientPostHandshakeFatal;
-            }
-
-            if (ssl_error == SSL_ERROR_WANT_WRITE)
-            {
-                continue;
-            }
-
-            bool clean = tlsclientSslReadBoundaryIsClean(ls);
-            reuseBuffer(discard_buf);
-            ls->post_handshake_consume_in_progress = false;
-            if (! clean)
-            {
-                lineUnref(l);
-                return tlsclientPostHandshakeClose(t, l, true);
-            }
-            lineUnref(l);
-            return kTlsClientPostHandshakeNeedMore;
+            if (tlsclientSslReadBoundaryIsClean(ls))
+                result = kTlsClientPostHandshakeNeedMore;
+            break;
         }
-
-        const bool clean_close = ssl_error == SSL_ERROR_ZERO_RETURN;
-        if (! clean_close)
-            tlsclientLogReadFailure(ssl_error);
-        reuseBuffer(discard_buf);
-        ls->post_handshake_consume_in_progress = false;
-        lineUnref(l);
-        return tlsclientPostHandshakeClose(t, l, ! clean_close);
     }
+    ls->post_handshake_consume_in_progress = false;
+done:
+    bufferpoolReuseBuffer(pool, scratch);
+    lineUnref(l);
+    return result;
 }
 
 bool tlsclientTunnelCompleteTakeover(tunnel_t *t, line_t *l)

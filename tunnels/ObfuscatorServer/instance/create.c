@@ -20,8 +20,9 @@ tunnel_t *obfuscatorserverTunnelCreate(node_t *node)
 
     if (stream_records)
     {
+        assert(node->required_padding_left >= kObfuscatorTlsRecordHeaderSize);
         t->fnInitU = obfuscatorserverTunnelUpStreamInit;
-        t->fnInitD = obfuscatorserverTunnelDownStreamInit;
+        t->fnInitD = tunnelPrevDownStreamInit;
         t->fnEstU  = tunnelNextUpStreamEst;
         t->fnFinU  = obfuscatorserverTunnelUpStreamFinish;
         t->fnFinD  = obfuscatorserverTunnelDownStreamFinish;

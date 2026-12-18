@@ -27,20 +27,23 @@ typedef struct wireguardclient_tstate_s
     uint64_t             carrier_id;
     address_context_t    endpoint;
     wtimer_t            *timer;
+    tunnel_feedback_t    feedback;
     uint32_t             last_attempt;
     bool                 attempted;
     bool                 paused;
-    bool                 flushing;
     sbuf_t              *pending[kClientPendingMaxPackets];
     unsigned             pending_head, pending_count;
     size_t               pending_charge;
     uint32_t             pending_demand_millis;
-    sbuf_t             **key_refused_packet;
+    sbuf_t              *key_refused_packet;
 } wireguardclient_tstate_t;
 
 extern const wireguard_callbacks_t wireguardclientEngineCallbacks;
 
+void    wireguardclientRetireCarrier(tunnel_t *t, line_t *line);
+void    wireguardclientWaitForCarrier(wireguardclient_tstate_t *state);
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state);
+bool    wireguardclientReadyForData(wireguardclient_tstate_t *state);
 bool    wireguardclientCarrierWritable(wireguardclient_tstate_t *state);
 void    wireguardclientStartPendingHandshake(wireguardclient_tstate_t *state);
 void    wireguardclientFlushPending(wireguardclient_tstate_t *state);

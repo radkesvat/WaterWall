@@ -10,7 +10,5 @@ void domainresolverTunnelDownStreamResume(tunnel_t *t, line_t *l)
     }
     ls->next_paused = false;
     // The local hold also covers feedback from the last replayed write.
-    if (! domainresolverDrainPending(t, l))
-        return;
-    discard domainresolverUpdateSourcePressure(t, l);
+    domainresolverDrainPending(t, l, false);
 }

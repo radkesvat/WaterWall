@@ -76,12 +76,17 @@ def main() -> None:
 
         received = [0, 0]
         for _ in range(sum(map(len, payloads))):
-            actual, peer = service.recvfrom(65535)
+            try:
+                actual, peer = service.recvfrom(65535)
+            except socket.timeout as error:
+                raise AssertionError(f"service timeout after {received} datagrams per child") from error
             assert peer in peers, "MUX changed the child-to-service association"
             index = peers[peer]
             position = received[index]
             assert position < len(payloads[index]), "extra datagram on a child"
-            assert actual == payloads[index][position], "request boundary, child, order, or bytes changed"
+            assert actual == payloads[index][position], (
+                f"child {index} request {position} changed, got {len(actual)} bytes"
+            )
             received[index] += 1
             service.sendto(response(actual), peer)
 

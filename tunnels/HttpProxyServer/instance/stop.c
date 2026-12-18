@@ -17,10 +17,9 @@ void httpproxyserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     hps_tstate_t *ts = tunnelGetState(t);
     while (ts->workers[wid].children)
     {
-        hps_session_t *s = ts->workers[wid].children->session;
-        hpsRetain(s);
-        hpsCloseChild(s, false);
-        /* The borrowed client's owner will close it; its slot remains valid until then. */
-        hpsRelease(s);
+        hps_lstate_t *ls = ts->workers[wid].children;
+        /* Settle this exact slot, even if a newer request replaced it.
+         * The borrowed client remains available for its owner's Finish. */
+        tunnelCloseFrom(t, ls->line, hpsCleanupChild);
     }
 }

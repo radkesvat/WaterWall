@@ -87,24 +87,23 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
         }
 
         LOGW("TlsServer: OpenSSL rejected TLS-looking bytes before ServerHello; closing connection");
-        discard tlsserverFlushSslOutput(t, l, ls);
+        discard tlsserverFlushSslOutput(t, l, ls, false);
         return kTlsServerHandshakeFatal;
     }
 
-    if (! tlsserverFlushSslOutput(t, l, ls))
+    if (! tlsserverFlushSslOutput(t, l, ls, false))
     {
         LOGW("TlsServer: TLS handshake failed while flushing handshake output");
         return kTlsServerHandshakeFatal;
     }
 
-    /* A synchronous peer may already have completed the handshake in the output callback. */
-    if (! ls->handshake_completed && SSL_is_init_finished(ls->ssl))
+    if (SSL_is_init_finished(ls->ssl))
     {
         ls->handshake_completed = true;
         tlsserverDisarmHandshakeDeadline(ls);
         tlsserverLogHandshakeComplete(l, ls);
 
-        if (! tlsserverFlushPendingDownQueue(t, l, ls))
+        if (! tlsserverFlushPendingDownQueue(t, l, ls, false))
         {
             return kTlsServerHandshakeFatal;
         }

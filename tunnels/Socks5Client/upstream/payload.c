@@ -15,12 +15,11 @@ void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->kind == kSocks5ClientLineKindUdpApplication)
     {
-        discard socks5clientForwardUdpApplicationPayload(t, l, ls, buf);
+        socks5clientForwardUdpApplicationPayload(t, l, ls, buf);
         return;
     }
 
-    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->draining_up &&
-        bufferqueueGetEntryCount(&ls->pending_up) == 0)
+    if (ls->phase == kSocks5ClientPhaseEstablished && bufferqueueGetEntryCount(&ls->pending_up) == 0)
     {
         tunnelNextUpStreamPayload(t, l, buf);
         return;
@@ -31,6 +30,5 @@ void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return;
     }
-    if (LIKELY(socks5clientQueuePayload(t, l, buf)))
-        discard socks5clientDrainPending(t, l);
+    socks5clientQueuePayload(t, l, buf);
 }

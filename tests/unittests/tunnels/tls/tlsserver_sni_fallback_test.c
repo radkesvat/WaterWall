@@ -4,14 +4,13 @@
  * malformedCase, retryCase, transcriptLimitCase
  * CTest: waterwall.tlsserver_sni_fallback_unit
  */
-#include "TlsServer/structure.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
+#include "tlsserver_managed_fixture.h"
 
 /* Real SSL_accept and original wire replay; the test owns the normal line. */
 typedef struct fixture_s
 {
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
     twf_trace_t      wire, protected, fallback;
     tunnel_t        *prev, *tls, *next, *cover;
     line_t          *line;
@@ -23,12 +22,6 @@ typedef struct fixture_s
 static int  init_action;
 static char expected_sni[] = "protected.integration.test";
 
-static void ownerFinish(tunnel_t *t, line_t *l)
-{
-    twfPrevFinish(t, l);
-    lineDestroy(l);
-}
-
 static void coverInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
@@ -39,33 +32,32 @@ static void coverInit(tunnel_t *t, line_t *l)
         sbuf_t *buf = bufferpoolGetLargeBuffer(lineGetBufferPool(l));
         sbufSetLength(buf, 5);
         sbufWrite(buf, "LATER", 5);
-        tlsserverTunnelUpStreamPayload(t->prev, l, buf);
+        tunnelUpStreamPayload(t->prev, l, buf);
         twfRequire(twfTrace(t)->capture_len == 0, "payload drained before fallback Init returned");
         twfRequire(! g_fallback_finish_task.pending, "drain scheduled before fallback Init returned");
         if (init_action == 4)
         {
-            tlsserverTunnelDownStreamPause(t->prev, l);
-            tlsserverTunnelDownStreamResume(t->prev, l);
+            tunnelDownStreamPause(t->prev, l);
+            tunnelDownStreamResume(t->prev, l);
             twfRequire(! g_fallback_finish_task.pending, "re-entrant Resume scheduled an Init-time drain");
-            tlsserverTunnelDownStreamPause(t->prev, l);
+            tunnelDownStreamPause(t->prev, l);
         }
         else if (init_action == 5)
         {
-            tlsserverTunnelDownStreamFinish(t->prev, l);
+            tunnelCloseFrom(t, l, NULL);
         }
         else if (init_action == 6)
         {
-            tlsserverTunnelUpStreamFinish(t->prev, l);
-            lineDestroy(l);
+            tunnelPrevDownStreamEst(t, l);
         }
     }
     if (init_action == 1)
     {
-        tlsserverTunnelDownStreamPause(t->prev, l);
+        tunnelDownStreamPause(t->prev, l);
     }
     else if (init_action == 2)
     {
-        tlsserverTunnelDownStreamFinish(t->prev, l);
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 
@@ -81,7 +73,7 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
                    SSL_CTX_use_PrivateKey_file(f->ctx, TLSSERVER_TEST_KEY_FILE, SSL_FILETYPE_PEM) == 1,
                "server certificate");
     f->prev         = twfCreatePrevTunnel(&f->wire);
-    f->prev->fnFinD = ownerFinish;
+    f->prev->fnEstD = fallbackFinishOwnerClosesOnEst;
     f->tls          = tunnelCreate(NULL, sizeof(tlsserver_tstate_t), sizeof(tlsserver_lstate_t));
     twfRequire(f->tls != NULL, "TLS tunnel");
     f->next           = twfCreateNextTunnel(&f->protected);
@@ -89,7 +81,7 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     f->cover->fnInitU = coverInit;
     tunnelBind(f->prev, f->tls);
     tunnelBind(f->tls, f->next);
-    f->cover->prev               = f->tls;
+    tunnelBindDown(f->tls, f->cover);
     f->fallback.capture          = f->captured;
     f->fallback.capture_capacity = sizeof(f->captured);
     tlsserver_tstate_t *ts       = tunnelGetState(f->tls);
@@ -97,7 +89,7 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     ts->fallback_tunnel          = fallback ? f->cover : NULL;
     ts->fallback_replay_config   = (fallback_replay_config_t) {
           .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
-          .zero_delay_mode  = kFallbackReplayInlineNested,
+          .zero_delay_mode  = kFallbackReplayImmediate,
           .compact_ordinary = true,
     };
     SSL_CTX_set_tlsext_servername_callback(f->ctx, tlsserverOnServername);
@@ -106,14 +98,7 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     {
         SSL_CTX_set_client_hello_cb(f->ctx, tlsserverOnClientHello, ts);
     }
-    twfLinePoolSetup(&f->lines, f->tls->lstate_size, 4);
-    f->line = twfLinePoolCreateLine(&f->lines);
-    lineRef(f->line); /* Observe state even when a callback destroys the owner line. */
-    tlsserver_lstate_t       *ls      = lineGetState(f->line, f->tls);
-    tlsrecordshaping_config_t shaping = {0};
-    twfRequire(tlsserverLinestateInitialize(ls, f->ctx, f->env.pool, &shaping, false), "line TLS state");
-    ls->tunnel = f->tls;
-    ls->line   = f->line;
+    f->line    = tlsServerFixtureOpen(f->prev, f->tls, f->next, f->cover, &f->ctx);
     f->client  = SSL_new(f->client_ctx);
     twfRequire(f->client != NULL, "SSL client");
     SSL_set_bio(f->client, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
@@ -130,17 +115,16 @@ static void teardown(fixture_t *f)
 {
     if (lineIsAlive(f->line))
     {
-        tlsserverTunnelUpStreamFinish(f->tls, f->line);
-        lineDestroy(f->line);
+        tunnelCloseFrom(f->prev, f->line, NULL);
     }
     if (g_fallback_finish_task.pending)
     {
         fallbackFinishDriveDelayedTask();
     }
     twfRequireLineStateZeroed(f->line, f->tls, "state after close");
-    lineUnref(f->line);
+    twfReleaseObservedLine(f->line);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&f->lines);
+    twfChainDestroy(f->tls->chain);
     SSL_free(f->client);
     SSL_CTX_free(f->ctx);
     SSL_CTX_free(f->client_ctx);
@@ -179,7 +163,7 @@ static void sendBytes(fixture_t *f, const uint8_t *bytes, size_t length)
     buf         = sbufReserveSpace(buf, (uint32_t) length);
     sbufSetLength(buf, (uint32_t) length);
     sbufWrite(buf, bytes, (uint32_t) length);
-    tlsserverTunnelUpStreamPayload(f->tls, f->line, buf);
+    tunnelUpStreamPayload(f->tls, f->line, buf);
 }
 
 enum receiver_pressure_action
@@ -197,19 +181,18 @@ static void receiverPressureInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
     if (receiver_action == kReceiverResume || receiver_action == kReceiverResumePause)
-        tlsserverTunnelUpStreamResume(t->prev, l);
+        tunnelUpStreamResume(t->prev, l);
     if (receiver_action == kReceiverPause || receiver_action == kReceiverPauseResume ||
         receiver_action == kReceiverResumePause)
-        tlsserverTunnelUpStreamPause(t->prev, l);
+        tunnelUpStreamPause(t->prev, l);
     if (receiver_action == kReceiverPauseResume)
-        tlsserverTunnelUpStreamResume(t->prev, l);
+        tunnelUpStreamResume(t->prev, l);
 }
 
 static void receiverPauseClosesOwner(tunnel_t *t, line_t *l)
 {
     twfNextPause(t, l);
-    tlsserverTunnelUpStreamFinish(t->prev, l);
-    lineDestroy(l);
+    tunnelPrevDownStreamEst(t, l);
 }
 
 static void receiverPressureCase(bool fallback, bool paused, enum receiver_pressure_action action, bool close,
@@ -226,7 +209,7 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     if (close)
         branch->fnPauseU = receiverPauseClosesOwner;
     if (paused)
-        tlsserverTunnelUpStreamPause(f.tls, f.line);
+        tunnelUpStreamPause(f.tls, f.line);
     twfRequire(trace->len == 0, "receiver pressure escaped before branch Init");
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
@@ -261,7 +244,7 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
         twfRequire(actual == expected, "selected branch received stale or missing receiver pressure");
         if (expected)
         {
-            tlsserverTunnelUpStreamResume(f.tls, f.line);
+            tunnelUpStreamResume(f.tls, f.line);
             twfRequire(trace->seq[trace->len - 1] == 'R', "selected branch did not receive receiver Resume");
         }
     }
@@ -330,7 +313,15 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
         sendBytes(&f, bytes, 1);
     }
     sendBytes(&f, bytes + (plaintext ? 0 : 1), n - (plaintext ? 0 : 1));
-    if (action >= 5)
+    if (action == 6)
+    {
+        /* Source Finish follows the queued Est. The selected branch has
+         * completed Init and receives the transcript before that Finish. */
+        twfRequire(! lineIsAlive(f.line) && f.fallback.next_finish == 1 && f.fallback.capture_len == n + 5 &&
+                       memcmp(f.captured, bytes, n) == 0 && memcmp(f.captured + n, "LATER", 5) == 0,
+                   "queued owner Finish lost the initialized fallback transcript");
+    }
+    else if (action == 5)
     {
         twfRequire(! lineIsAlive(f.line) && f.fallback.capture_len == 0, "Init close leaked queued payload");
     }

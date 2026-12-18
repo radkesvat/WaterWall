@@ -7,7 +7,7 @@ void templateLinestateInitialize(template_lstate_t *ls)
     discard ls;
 }
 
-void templateLinestateDestroy(template_lstate_t *ls)
+void templateLinestateDestroy(tunnel_t *t, line_t *l)
 {
-    lineZeroState(ls, sizeof(*ls));
+    lineZeroState(lineGetState(l, t), sizeof(template_lstate_t));
 }

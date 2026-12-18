@@ -144,8 +144,8 @@ static void twfWorkerEnvTeardown(twf_worker_env_t *env)
 // ---------------------------------------------------------------------------
 
 /**
- * Allocate a bare line big enough for one tunnel's line state. The tests drive callbacks directly, so no chain
- * indexing runs and the tunnel under test keeps line-state offset zero.
+ * Allocate bare storage for isolated state helpers. Use a managed
+ * chain and a registered creator for flow events.
  */
 static line_t *twfLineCreate(uint32_t lstate_size)
 {
@@ -188,10 +188,8 @@ static void twfRequireLineStateZeroed(const line_t *l, const tunnel_t *t, const 
 // pool-backed lines
 // ---------------------------------------------------------------------------
 //
-// twfLineCreate() hands out a bare allocation, which is enough for a test that
-// only drives callbacks. A test of the owner Finish postcondition cannot use it:
-// lineDestroy() returns the line to line->pools[wid], so the line has to come
-// from a real generic pool the same way the runtime's does.
+// A standalone pool exercises raw allocation or explicit registration.
+// Managed flow fixtures should prefer the indexed chain in managed_lines.h.
 
 typedef struct twf_line_pool_s
 {
@@ -202,8 +200,7 @@ typedef struct twf_line_pool_s
 /**
  * Publish a single-worker line pool sized for one tunnel's line state.
  *
- * @param lstate_size the tunnel's lstate_size; the tests drive callbacks directly, so no chain indexing runs and
- *                    the tunnel under test keeps line-state offset zero.
+ * @param lstate_size the combined aligned reservation of the test participants.
  */
 static void twfLinePoolSetup(twf_line_pool_t *lp, uint32_t lstate_size, uint32_t capacity)
 {
@@ -225,8 +222,7 @@ static line_t *twfLinePoolCreateLine(twf_line_pool_t *lp)
 }
 
 /**
- * Release the pool. Every line taken from it must already have been reclaimed, which for a line the test still
- * holds means lineDestroy() plus the matching lineUnref().
+ * Release the pool after every creator and observer reference is settled.
  */
 static void twfLinePoolTeardown(twf_line_pool_t *lp)
 {
@@ -238,38 +234,8 @@ static void twfLinePoolTeardown(twf_line_pool_t *lp)
 // the owner Finish postcondition
 // ---------------------------------------------------------------------------
 
-typedef void (*TwfOwnerFinishFn)(tunnel_t *t, line_t *l);
-
 /**
- * Run an owner's Finish handler the way a re-entrant caller does, and require the postcondition:
- *
- *     lineRef(line); owner_finish(owner, line); assert(! lineIsAlive(line)); lineUnref(line);
- *
- * The outer reference is what makes the assertion legal at all - it keeps the allocation present past the owner's
- * lineDestroy(), which is exactly the frame the contract exists to protect. The caller still owns that reference
- * afterwards and releases it with twfRequireOwnedLineReclaimed().
- *
- * @param t the owner tunnel, used to check that its line state was destroyed too.
- */
-static void twfRunOwnerFinish(tunnel_t *t, line_t *l, TwfOwnerFinishFn finish, const char *what)
-{
-    char message[192];
-
-    twfRequire(lineIsAlive(l), "the line must be alive before the owner's Finish handler runs");
-    lineRef(l);
-
-    finish(t, l);
-
-    snprintf(message, sizeof(message), "%s returned with its owned line still alive", what);
-    twfRequire(! lineIsAlive(l), message);
-
-    snprintf(message, sizeof(message), "%s left its own line state behind", what);
-    twfRequireLineStateZeroed(l, t, message);
-}
-
-/**
- * Drop the reference twfRunOwnerFinish() took and require that it was the last one, which is what proves the
- * owner dropped the creator's reference exactly once.
+ * After retirement, only the observer may still retain the allocation.
  *
  * The line goes back to its pool here, so @p l is dangling on return. A caller that keeps the pointer in a
  * fixture must clear it before any teardown that would inspect it.
@@ -278,10 +244,8 @@ static void twfRequireOwnedLineReclaimed(line_t *l, const char *what)
 {
     char message[192];
 
-    snprintf(message,
-             sizeof(message),
-             "%s did not leave exactly the caller's reference; a duplicate or missing lineDestroy()",
-             what);
+    twfRequire(! lineIsAlive(l), "observer outlived a missing retirement");
+    snprintf(message, sizeof(message), "%s did not leave exactly the observer reference", what);
     twfRequireEqualU32(twfLineRefCount(l), 1, message);
 
     lineUnref(l);

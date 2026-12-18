@@ -26,7 +26,10 @@ enum
     kVlessMaxResponseLen = kVlessResponseLen + UINT8_MAX,
     kVlessUdpHeaderLen   = 2,
     kVlessMaxUdpBody     = UINT16_MAX,
-    kVlessMaxUdpFrame    = kVlessUdpHeaderLen + kVlessMaxUdpBody
+    kVlessMaxUdpFrame    = kVlessUdpHeaderLen + kVlessMaxUdpBody,
+
+    /* Keep a large wire batch in its reader across worker turns. */
+    kVlessUdpBurst = 64
 };
 
 typedef enum vless_header_result_e

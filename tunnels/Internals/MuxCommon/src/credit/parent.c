@@ -321,7 +321,10 @@ static void failParent(mux_credit_parent_t *p, mux_cid_t cid, const char *reason
          reason,
          p->client ? "MuxClient" : "MuxServer",
          muxNodeLabel(tunnelGetNode(p->t)));
-    p->config.loss(p->t, p->parent, true);
+    if (p->finishing)
+        p->input_failed = true;
+    else
+        p->config.loss(p->t, p->parent, true);
 }
 
 static void sendWire(mux_credit_parent_t *p, sbuf_t *buf)
@@ -473,28 +476,36 @@ static void sendFeedback(mux_credit_parent_t *p, mux_session_t *s)
     sendWire(p, buf);
 }
 
+/* Keep the handed-off prefix separate from buffered input. Even an
+ * initially idle child can yield before its reverse Pause reaches us. */
+static void settleDelivery(mux_credit_parent_t *p, mux_session_t *s)
+{
+    assert(s->pending_delivery);
+    s->retired          = s->child && ! s->reset ? s->retired + s->pending_delivery : s->arrived;
+    s->pending_delivery = 0;
+    progress(p, s, s->child == NULL);
+    if (s->child && ! s->paused && s->pause_sent)
+        enqueue(p, s, kFeedback);
+}
+
 static void deliver(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
 {
-    const size_t count = sbufGetLength(buf);
-    line_t      *child = s->child;
-    assert(! s->pending_delivery && ! s->paused && count);
-    s->pending_delivery = true;
+    line_t *child = s->child;
+    assert(! s->pending_delivery && ! s->paused && sbufGetLength(buf));
+    s->pending_delivery = sbufGetLength(buf);
     lineRef(child);
     if (p->client)
         tunnelPrevDownStreamPayload(p->t, child, buf);
     else
         tunnelNextUpStreamPayload(p->t, child, buf);
-    bool active = lineIsAlive(child) && ! p->destroyed && s->child == child;
+    if (! p->destroyed)
+    {
+        if (s->child == child && tunnelDispatchHasFeedback(child))
+            enqueue(p, s, kReady);
+        else
+            settleDelivery(p, s);
+    }
     lineUnref(child);
-    if (p->destroyed)
-        return;
-    s->pending_delivery = false;
-    // The only reentrant action that can retire bytes behind this handoff
-    // is terminal disposal. Nested input waits in the carrier stream.
-    s->retired = active ? s->retired + count : s->arrived;
-    progress(p, s, ! active);
-    if (active && ! s->paused && s->pause_sent)
-        enqueue(p, s, kFeedback);
 }
 
 void muxCreditSetPaused(mux_credit_parent_t *p, mux_cid_t cid, bool paused)
@@ -520,7 +531,7 @@ static void handleControl(mux_credit_parent_t *p, const mux_frame_t *frame, uint
     const mux_cid_t cid = frame->cid;
     if (frame->flags == kMuxFlagPing || frame->flags == kMuxFlagPong)
     {
-        if (p->config.keepalive)
+        if (! p->finishing && p->config.keepalive)
         {
             if (frame->flags == kMuxFlagPing)
             {
@@ -541,7 +552,7 @@ static void handleControl(mux_credit_parent_t *p, const mux_frame_t *frame, uint
             return;
         }
         s = newSession(p, cid);
-        if (! p->grace_at)
+        if (! p->finishing && ! p->grace_at)
             p->config.open(p->t, p->parent, cid);
         if (! p->destroyed && ! s->attached_once)
             beginClose(p, s, true);
@@ -620,7 +631,7 @@ static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
     const bool first    = ! p->client && ! s->first_received && s->child;
     const bool complete = count == p->remaining;
     s->arrived          = s->rx.committed - (p->remaining - count);
-    if (s->child && p->config.activity)
+    if (! p->finishing && s->child && p->config.activity)
         p->config.activity(p->t, s->child);
     if (first && ! complete)
     {
@@ -634,12 +645,18 @@ static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
     if (! s->child || s->reset)
     {
         splicestreamDiscardFrameChunk(stream, count, complete);
-        s->retired = s->arrived;
-        progress(p, s, false);
+        /* A local reset can cross the tail of a partially delivered
+         * frame. Only the outstanding handoff can retire that prefix. */
+        if (! s->pending_delivery)
+        {
+            s->retired = s->arrived;
+            progress(p, s, false);
+        }
         return;
     }
     s->first_received = true;
-    if (! s->paused && ! bufferqueueGetLength(s->queue))
+    if (! p->finishing && ! s->paused && ! s->pending_delivery && ! bufferqueueGetLength(s->queue) &&
+        ! tunnelDispatchHasFeedback(s->child))
     {
         sbuf_t *buf = splicestreamMoveFrameChunk(stream, bufferpoolGetSpliceBuffer(p->pool), count, complete);
         deliver(p, s, buf);
@@ -672,6 +689,8 @@ static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
         return;
     }
     muxPressureQueue(p->config.pressure, &s->pressure, s->queue);
+    if (! s->paused)
+        enqueue(p, s, kReady);
 }
 
 static void readFrame(mux_credit_parent_t *p)
@@ -715,6 +734,29 @@ static void readFrame(mux_credit_parent_t *p)
         p->remaining = frame->length;
     }
     receiveData(p, lookup(p, frame->cid));
+}
+
+void muxCreditFinishInput(mux_credit_parent_t *p)
+{
+    if (! muxCreditReady(p) || p->config.worker->quiesced || p->parent->aborting)
+        return;
+
+    /* A pump can yield inside an accepted input or still be awaiting
+     * return from its own carrier write. The carrier owns the remaining
+     * bounded stream only until this Finish returns. Decode it without
+     * another pump turn, new services, timers or carrier writes. Each
+     * step consumes bytes or stops at an incomplete or invalid frame.
+     * Child queues retain their normal limits and detached accounting. */
+    p->finishing = true;
+    while (p->input_ready && ! p->input_failed)
+        readFrame(p);
+
+    /* A staging refusal or an over-limit receive can still owe a reset.
+     * Settle that child before detaching the eligible queues. The wrapper
+     * has closed carrier admission and cannot reenter the pump here. */
+    for (mux_session_t *s = p->lists[kClosing].head; s != NULL; s = s->links[kClosing].next)
+        if (s->reset && s->child)
+            p->config.close(p->t, s->child);
 }
 
 static void syncSource(mux_credit_parent_t *p, mux_session_t *s)
@@ -859,8 +901,10 @@ static void sendData(mux_credit_parent_t *p, mux_session_t *s, uint32_t room)
         p->config.close(p->t, s->child);
         return;
     }
-    if (p->config.output->transport_paused && s->child)
+    if (s->child && p->config.output->transport_paused)
         enqueue(p, s, kTransport);
+    else if (s->child && tunnelDispatchHasFeedback(p->parent))
+        p->pending_writer = s->cid;
     if (s->closing || s->head || ! available(p, s))
         enqueue(p, s, kReady);
     syncSource(p, s);
@@ -869,6 +913,18 @@ static void sendData(mux_credit_parent_t *p, mux_session_t *s, uint32_t room)
 static void visit(mux_credit_parent_t *p, mux_session_t *s)
 {
     unlinkSession(p, s, kReady);
+    /* A fresh producer callback may be active on this very child.
+     * Only older queued deliveries can still change its permission. */
+    if (s->child && ! s->reset &&
+        (((s->pending_delivery || (! s->paused && s->peer_terminal)) && tunnelDispatchHasFeedback(s->child)) ||
+         (! s->paused && bufferqueueGetLength(s->queue) && ! tunnelDispatchCanStartBatch(s->child))))
+    {
+        enqueue(p, s, kReady);
+        p->wait_feedback = true;
+        return;
+    }
+    if (s->pending_delivery)
+        settleDelivery(p, s);
     if (s->child && (s->reset || (s->peer_terminal && ! s->paused && ! bufferqueueGetLength(s->queue))))
     {
         p->config.close(p->t, s->child);
@@ -1036,7 +1092,12 @@ static bool step(mux_credit_parent_t *p)
         expireSession(p, closing);
         return true;
     }
-    if (p->release_at && p->release_at <= now)
+    /* A fresh producer can run between the 1 ms deadline and its timer.
+     * Taking its only queued write for a timed Release leaves the Data
+     * staged. The following datagram would see a false producer hold.
+     * Keep the deadline armed for its own turn. Already pending controls
+     * and threshold feedback retain their priority. */
+    if (p->release_at && p->release_at <= now && (! p->lists[kReady].head || tunnelDispatchCanStartBatch(p->parent)))
     {
         mux_session_t *s = p->lists[kDirty].head;
         unlinkSession(p, s, kDirty);
@@ -1055,7 +1116,7 @@ static bool step(mux_credit_parent_t *p)
         return true;
     }
     wakeWriters(p);
-    if (p->input_ready && (p->read_turn || ! p->lists[kReady].head))
+    if (p->input_ready && (p->read_turn || ! p->lists[kReady].head || ! tunnelDispatchCanStartBatch(p->parent)))
     {
         p->read_turn = false;
         readFrame(p);
@@ -1097,12 +1158,13 @@ static bool settleInput(mux_credit_parent_t *p)
 
 static bool pumpMustDefer(const mux_credit_parent_t *p)
 {
-    return *p->config.close_depth || p->config.output->pumping;
+    return *p->config.close_depth || p->config.output->pumping ||
+           (tunnelDispatchHasFeedback(p->parent) && ! (p->input_ready && muxCreditReady(p)));
 }
 
 void muxCreditPump(mux_credit_parent_t *p)
 {
-    if (! p->started || p->running || p->config.worker->quiesced)
+    if (! p->started || p->running || p->finishing || p->config.worker->quiesced || ! lineCanStartWork(p->parent, p->t))
         return;
     if (pumpMustDefer(p))
     {
@@ -1112,19 +1174,46 @@ void muxCreditPump(mux_credit_parent_t *p)
     line_t *parent = p->parent;
     lineRef(parent);
     p->running                = true;
+    p->wait_feedback          = false;
     p->config.output->pumping = true;
-    unsigned n                = 0;
-    while (! p->destroyed && lineIsAlive(parent) && ! p->config.worker->quiesced && ! p->input_failed &&
-           n < kPumpSteps && step(p))
+    /* A queued handoff has no transport verdict yet. A synthetic Pause
+     * on every such write would discard unrelated incoming datagrams.
+     * Resolve the CID after feedback, before admitting the next writer. */
+    if (p->pending_writer && ! tunnelDispatchHasFeedback(parent))
+    {
+        mux_session_t *writer = lookup(p, p->pending_writer);
+        p->pending_writer     = 0;
+        if (writer && writer->child && p->config.output->transport_paused)
+        {
+            enqueue(p, writer, kTransport);
+            enqueue(p, writer, kReady);
+        }
+    }
+    unsigned n = 0;
+    while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->config.worker->quiesced && ! p->input_failed &&
+           ! p->wait_feedback && n < kPumpSteps)
+    {
+        if (tunnelDispatchHasFeedback(parent))
+        {
+            /* Pending carrier feedback blocks the next write. It must not
+             * block the current received bytes. The next event may be a
+             * Finish, which transfers only decoded queues to the children. */
+            if (! p->input_ready || ! muxCreditReady(p))
+                break;
+            readFrame(p);
+        }
+        else if (! step(p))
+            break;
         ++n;
-    if (! p->destroyed && lineIsAlive(parent))
+    }
+    if (! p->destroyed && lineCanStartWork(parent, p->t))
     {
         p->config.output->pumping = false;
         if (p->input_failed || ! settleInput(p))
             failParent(p, 0, "carrier input limit");
         else if (! p->config.worker->quiesced)
         {
-            if (n == kPumpSteps)
+            if (n == kPumpSteps || p->wait_feedback || tunnelDispatchHasFeedback(parent))
                 muxCreditDefer(p);
             if (! muxCreditSchedule(p, nextDeadline(p)))
                 failParent(p, 0, "timer admission refused");

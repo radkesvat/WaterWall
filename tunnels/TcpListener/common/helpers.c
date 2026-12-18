@@ -33,12 +33,7 @@ void tcplistenerInitiateClose(tunnel_t *t, line_t *l)
 static void onRecv(wio_t *io, sbuf_t *buf)
 {
     tcplistener_lstate_t *ls = weventGetUserdata(io);
-    if (UNLIKELY(ls == NULL || ! lineCanStartWork(ls->line, ls->tunnel)))
-    {
-        // WIO can still deliver reads after the line detaches while queued writes drain.
-        bufferpoolReuseBuffer(wloopGetBufferPool(weventGetLoop(io)), buf);
-        return;
-    }
+    assert(ls != NULL && ls->io == io);
     line_t               *l  = ls->line;
     tunnel_t             *t  = ls->tunnel;
     tcplistener_tstate_t *ts = tunnelGetState(t);
@@ -53,29 +48,49 @@ static void onRecv(wio_t *io, sbuf_t *buf)
 static void onClose(wio_t *io)
 {
     tcplistener_lstate_t *ls = (tcplistener_lstate_t *) (weventGetUserdata(io));
-    if (ls != NULL)
-    {
-        LOGD("TcpListener: received close for FD:%x ", wioGetFD(io));
-        line_t               *l  = ls->line;
-        tunnel_t             *t  = ls->tunnel;
-        tcplistener_tstate_t *ts = tunnelGetState(t);
+    assert(ls != NULL && ls->io == io);
+    LOGD("TcpListener: received close for FD:%x ", wioGetFD(io));
+    line_t               *l  = ls->line;
+    tunnel_t             *t  = ls->tunnel;
+    tcplistener_tstate_t *ts = tunnelGetState(t);
 
-        weventSetUserData(ls->io, NULL);
-        local_idle_item_t *idle_item = ls->idle_handle;
-        ls->idle_handle              = NULL;
-        bool removed                 = localidletableRemoveIdleItem(tcplistenerGetLineIdleTable(ts, l), idle_item);
-        if (! removed)
-        {
-            LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(io));
-            abortProgramNow(1);
-        }
-
-        tcplistenerInitiateClose(t, l);
-    }
-    else
+    tcpAdapterDetach(io);
+    local_idle_item_t *idle_item = ls->idle_handle;
+    ls->idle_handle              = NULL;
+    bool removed                 = localidletableRemoveIdleItem(tcplistenerGetLineIdleTable(ts, l), idle_item);
+    if (! removed)
     {
-        LOGD("TcpListener: sent close for FD:%x ", wioGetFD(io));
+        LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(io));
+        abortProgramNow(1);
     }
+
+    tcplistenerInitiateClose(t, l);
+}
+
+static void settleSocket(void *userdata)
+{
+    tcplistener_lstate_t *ls = userdata;
+    if (ls->starting)
+    {
+        ls->starting = false;
+        if (wioIsClosed(ls->io))
+            return;
+        tcplistenerApplyReadPreference(ls);
+        if (! ls->read_paused)
+            discard wioRead(ls->io);
+        else if (ls->line->watch_paused_eof)
+            wioPauseTcpReadWatchingEOF(ls->io);
+    }
+
+    // An earlier queued reply can block the writer again before Resume.
+    if (wioIsOpened(ls->io) && wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
+        tunnelNextUpStreamResume(ls->tunnel, ls->line);
+}
+
+static void awaitSocketFeedback(tcplistener_lstate_t *ls)
+{
+    const bool admitted = tunnelAfterFeedback(ls->line, &ls->feedback, settleSocket, ls);
+    discard    admitted; // Quiescence leaves the holds in place through idle inventory drain.
 }
 
 void tcplistenerOnInboundConnected(wevent_t *ev)
@@ -151,23 +166,16 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     if (UNLIKELY(ls->idle_handle == NULL))
     {
         LOGE("TcpListener: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
-        weventSetUserData(io, NULL);
+        tcpAdapterDetach(io);
         wioClose(io);
         tcplistenerInitiateClose(t, l);
         return;
     }
 
-    /* The first Init can close the line or suppress reads through connector pressure. */
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t) || ! lineCanStartWork(l, t))
-    {
-        LOGW("TcpListener: socket just got closed by upstream before anything happend");
-        return;
-    }
-
-    // Init may attach this source to an already backpressured Mux parent.
-    tcplistenerApplyReadPreference(ls);
-    if (! ls->read_paused)
-        discard wioRead(io);
+    /* A direct Init can retire this source. In a loop callback an already
+     * pressured Mux parent can still have a Pause waiting behind a yield. */
+    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->io == io)
+        awaitSocketFeedback(ls);
     return;
 
 refuse_socket:
@@ -175,63 +183,17 @@ refuse_socket:
     socketacceptresultDestroy(data);
 }
 
-void tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate)
-{
-    assert(lstate->io != NULL && ! wioIsClosed(lstate->io));
-
-    sbuf_t *buf;
-    while ((buf = awqPopForFinish(&lstate->write_queue, lineGetBufferPool(lstate->line))) != NULL)
-    {
-        wioWriteWithHint(lstate->io, buf, awqGetQueuedBytes(&lstate->write_queue) != 0);
-    }
-}
-
-// Returns true only after draining the FIFO with the line still alive.
-static bool resumeWriteQueue(tcplistener_lstate_t *lstate)
-{
-    line_t   *line = lstate->line;
-    tunnel_t *t    = lstate->tunnel;
-    wio_t    *io   = lstate->io;
-    // Suppress synchronous WIO completion reentry until this FIFO drain yields.
-    wioSetCallBackWrite(io, NULL);
-    awqReleaseCompleted(&lstate->write_queue);
-    sbuf_t *buf;
-    while ((buf = awqNextToWrite(&lstate->write_queue, lineGetBufferPool(line))) != NULL)
-    {
-        const uint32_t bytes  = sbufGetLength(buf);
-        const int      nwrite = wioWriteWithHint(io, buf, awqGetQueuedBytes(&lstate->write_queue) != 0);
-        if (UNLIKELY(! lineCanStartWork(line, t)))
-            return false;
-        const awq_write_result_t result = awqAfterWrite(&lstate->write_queue, nwrite, bytes, wioGetWriteBufSize(io));
-        if (UNLIKELY(result == kAwqWriteFailed))
-            return false;
-        if (result == kAwqWriteBlocked)
-        {
-            wioSetCallBackWrite(io, tcplistenerOnWriteComplete);
-            return false;
-        }
-    }
-    return true;
-}
-
 void tcplistenerOnWriteComplete(wio_t *io)
 {
     tcplistener_lstate_t *ls = weventGetUserdata(io);
-    if (ls == NULL || ! lineCanStartWork(ls->line, ls->tunnel))
-        return;
+    assert(ls != NULL && ls->io == io);
     tcplistenerApplyReadPreference(ls);
     awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(io));
     if (! wioCheckWriteComplete(io))
         return;
-    line_t   *line = ls->line;
-    tunnel_t *t    = ls->tunnel;
-    lineRef(line);
-    if (resumeWriteQueue(ls))
-    {
-        if (awqTakeResume(&ls->write_queue))
-            tunnelNextUpStreamResume(t, line);
-    }
-    lineUnref(line);
+    if (tcpAdapterDrainWrites(io, &ls->write_queue, tcplistenerOnWriteComplete) == kAwqWriteComplete &&
+        awqResumePending(&ls->write_queue))
+        awaitSocketFeedback(ls);
 }
 
 void tcplistenerOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
@@ -247,9 +209,7 @@ void tcplistenerOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
     line_t   *l = ls->line;
 
     LOGW("TcpListener: expired 1 tcp connection on FD:%x ", wioGetFD(ls->io));
-    weventSetUserData(ls->io, NULL);
-    wioSetCallBackWrite(ls->io, NULL);
-    tcplistenerFlushWriteQueue(ls);
+    tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
     wioClose(ls->io);
     tcplistenerInitiateClose(t, l);
 }

@@ -4,7 +4,6 @@
 
 static void tcpudplistenerConfigureCallbacks(tunnel_t *t)
 {
-    t->fnInitD    = &tcpudplistenerTunnelDownStreamInit;
     t->fnEstD     = &tcpudplistenerTunnelDownStreamEst;
     t->fnFinD     = &tcpudplistenerTunnelDownStreamFinish;
     t->fnPayloadD = &tcpudplistenerTunnelDownStreamPayload;

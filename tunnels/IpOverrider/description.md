@@ -214,6 +214,7 @@ checksum recalculation.
 
 - upstream payload is rewritten in place and then forwarded to the next node
 - downstream payload is rewritten in place and then forwarded to the previous node
+- the worker packet line carries `Init`, `Est`, `Pause`, `Resume` and `Finish` in the received direction
 
 If no rule exists for a given direction, packets in that direction simply pass through unchanged.
 

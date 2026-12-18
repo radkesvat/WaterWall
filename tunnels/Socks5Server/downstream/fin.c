@@ -9,16 +9,13 @@ void socks5serverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->kind == kSocks5ServerLineKindUdpRemote)
     {
-        socks5serverDetachRemoteFromClient(ls);
-        socks5serverLinestateDestroy(ls);
-        lineDestroy(l);
+        socks5serverCleanup(t, l);
         return;
     }
 
     if (ls->kind == kSocks5ServerLineKindControlTcp)
     {
-        // next/upstream side finished us. The unified close sends a SOCKS5 failure reply (only if
-        // the request was still pending), closes prev, and safely handles the re-entrant write.
+        // A backend rejection before CONNECT success still owes a failure reply before Finish.
         socks5serverCloseControlLineFromDownstream(t, l);
         return;
     }

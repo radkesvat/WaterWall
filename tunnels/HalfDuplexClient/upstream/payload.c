@@ -50,74 +50,65 @@ static bool frameIntro(line_t *child, sbuf_t *input, sbuf_t **upload, sbuf_t **d
     return true;
 }
 
-void halfduplexclientPump(halfduplexclient_pair_t *pair, sbuf_t *direct)
+// A retained upload must observe feedback from each earlier handoff,
+// including the final one before source Resume or transport close.
+static void pump(void *userdata)
 {
-    halfduplexclient_tstate_t *ts = tunnelGetState(pair->tunnel);
-    if (direct != NULL && pair->intro == kHalfDuplexUploadIntroSent)
+    halfduplexclient_pair_t *pair = userdata;
+    tunnel_t                *t    = pair->tunnel;
+    // The pair is registered until EndPair, which cancels this wake.
+    // Replies on each member and all sibling events wait for our return.
+    const bool closing   = pair->main == NULL;
+    unsigned remaining = 64;
+    for (;;)
     {
-        // Established traffic can reenter directly without the startup FIFO's
-        // size limit. Finish waits until every active upload handoff returns.
-        ++pair->refs;
-        ++pair->handoff_depth;
-        discard lineCallWithRefWithBuf(pair->upload, tunnelUpStreamPayload, ts->upload_tunnel, direct);
-        --pair->handoff_depth;
-        if (pair->main == NULL || bufferqueueGetEntryCount(&pair->pending) != 0)
-            halfduplexclientPump(pair, NULL);
-        halfduplexclientReleasePair(pair);
-        return;
-    }
-    if (pair->pumping || pair->starting || pair->ending || pair->handoff_depth != 0)
-    {
-        assert(direct == NULL);
-        return;
-    }
-    // A ready input and its nested first-intro batch may finish under advisory
-    // Pause. Startup backlog and a detached drain wait for receiver permission.
-    const bool admitted = direct != NULL;
-    ++pair->refs;
-    pair->pumping = true;
-    while (! pair->ending)
-    {
-        const bool closing = pair->main == NULL;
-        if (closing)
+        if (closing && closeDrainTimeRemaining(&pair->deadline) == 0)
         {
-            if (closeDrainTimeRemaining(&pair->deadline) == 0)
-            {
-                halfduplexclientEndPair(pair, "close drain deadline ended");
-                break;
-            }
-            if (pair->download != NULL && pair->download_read_paused)
-            {
-                pair->download_read_paused = false;
-                discard lineCallWithRef(pair->download, tunnelUpStreamResume, ts->download_tunnel);
-                continue;
-            }
-        }
-        if (pair->upload == NULL)
-            break;
-        if (direct == NULL && pair->upload_intro == NULL && bufferqueueGetEntryCount(&pair->pending) == 0)
-        {
-            if (closing)
-                halfduplexclientCloseChild(pair, &pair->upload, true);
+            halfduplexclientEndPair(pair, "close drain deadline ended");
             break;
         }
-        const bool send_download_intro = pair->intro == kHalfDuplexIntroPending;
-        if (closing)
+        // Finish and local close unlink each member before retiring it.
+        // Wait for feedback on all members still attached to this pair.
+        if (remaining-- == 0 || (pair->main != NULL && ! tunnelDispatchCanStartBatch(pair->main)) ||
+            (pair->upload != NULL && ! tunnelDispatchCanStartBatch(pair->upload)) ||
+            (pair->download != NULL && ! tunnelDispatchCanStartBatch(pair->download)))
         {
-            if (send_download_intro ? pair->download_paused : pair->upload_paused)
-                break;
+            halfduplexclientSchedulePump(pair);
+            return;
         }
-        else if (! admitted && pair->upload_intro == NULL && (pair->upload_paused || pair->download_paused))
+        if (closing && pair->download != NULL && pair->download_read_paused)
+        {
+            pair->download_read_paused = false;
+            tunnelNextUpStreamResume(t, pair->download);
+            continue;
+        }
+        if (pair->upload_intro == NULL && bufferqueueGetEntryCount(&pair->pending) == 0)
+        {
+            if (closing && pair->upload != NULL)
+            {
+                line_t *upload = pair->upload;
+                pair->upload   = NULL;
+                tunnelCloseFrom(t, upload, halfduplexclientCleanup);
+                if (pair->download == NULL)
+                    halfduplexclientEndPair(pair, NULL);
+            }
+            else if (! closing && pair->source_pause_sent && ! pair->upload_paused && ! pair->download_paused)
+            {
+                pair->source_pause_sent = false;
+                tunnelPrevDownStreamResume(t, pair->main);
+            }
+            break;
+        }
+        const bool download = pair->intro == kHalfDuplexIntroPending;
+        if (closing ? (download ? pair->download_paused : pair->upload_paused)
+                    : (pair->upload_paused || pair->download_paused))
             break;
 
         sbuf_t *buf        = pair->upload_intro;
         pair->upload_intro = NULL;
         if (buf == NULL)
-        {
-            buf    = direct != NULL ? direct : bufferqueuePopFront(&pair->pending);
-            direct = NULL;
-        }
-        if (send_download_intro)
+            buf = bufferqueuePopFront(&pair->pending);
+        if (download)
         {
             sbuf_t *intro;
             if (! frameIntro(pair->upload, buf, &pair->upload_intro, &intro))
@@ -125,25 +116,22 @@ void halfduplexclientPump(halfduplexclient_pair_t *pair, sbuf_t *direct)
                 halfduplexclientEndPair(pair, closing ? "could not frame the upload intro" : NULL);
                 break;
             }
-            // Both copies and the first body are owned before either callback.
             pair->intro = kHalfDuplexDownloadIntroSent;
-            discard lineCallWithRefWithBuf(pair->download, tunnelUpStreamPayload, ts->download_tunnel, intro);
+            tunnelNextUpStreamPayload(t, pair->download, intro);
         }
         else
         {
             pair->intro = kHalfDuplexUploadIntroSent;
-            discard lineCallWithRefWithBuf(pair->upload, tunnelUpStreamPayload, ts->upload_tunnel, buf);
+            tunnelNextUpStreamPayload(t, pair->upload, buf);
         }
     }
-    pair->pumping = false;
-    if (! pair->ending && pair->main == NULL)
-    {
-        if (pair->upload == NULL && pair->download == NULL)
-            halfduplexclientEndPair(pair, NULL);
-        else if (! closeDrainArm(&pair->deadline, getCurrentWorkerLoop()))
-            halfduplexclientEndPair(pair, "close drain timer refused");
-    }
-    halfduplexclientReleasePair(pair);
+}
+
+void halfduplexclientSchedulePump(halfduplexclient_pair_t *pair)
+{
+    // Quiescence can cancel/refuse a wake. Stop still owns every pair.
+    if (! wloopDeferPending(&pair->wake))
+        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, pump, pair);
 }
 
 void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *buf)
@@ -154,8 +142,8 @@ void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *bu
         lineReuseBuffer(main, buf);
         return;
     }
-    if (pair->starting || pair->pumping || (pair->handoff_depth != 0 && pair->intro != kHalfDuplexUploadIntroSent) ||
-        pair->upload_paused || pair->download_paused || bufferqueueGetEntryCount(&pair->pending) != 0)
+    if (pair->source_pause_sent || pair->upload_paused || pair->download_paused ||
+        bufferqueueGetEntryCount(&pair->pending) != 0)
     {
         size_t length = sbufGetLength(buf);
         if (UNLIKELY(length > kHalfDuplexClientMaxPendingBytes ||
@@ -187,7 +175,22 @@ void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *bu
             halfduplexclientEndPair(pair, NULL);
             return;
         }
-        buf = NULL;
+        return;
     }
-    halfduplexclientPump(pair, buf);
+    if (pair->intro == kHalfDuplexIntroPending)
+    {
+        // This admitted batch crosses lines. Both submissions queue before
+        // either transport can call back. No future Est is required.
+        sbuf_t *download;
+        sbuf_t *upload;
+        if (! frameIntro(pair->upload, buf, &upload, &download))
+        {
+            halfduplexclientEndPair(pair, NULL);
+            return;
+        }
+        pair->intro = kHalfDuplexUploadIntroSent;
+        tunnelNextUpStreamPayload(t, pair->download, download);
+        buf = upload;
+    }
+    tunnelNextUpStreamPayload(t, pair->upload, buf);
 }

@@ -12,7 +12,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 It supports two behaviors:
 
 - `passive` mode accepts the line, reports downstream `Est` to the previous side, and silently drops upstream payload
-- `active` mode immediately sends downstream `Finish` to the previous side during upstream `Init`
+- `active` mode rejects the connection during upstream `Init`
 
 Because `BlackHole` is an adapter, downstream callbacks are not part of its valid runtime surface. Do not place another node after it.
 
@@ -100,7 +100,7 @@ In passive mode:
 
 - upstream `Init` sends downstream `Est` to the previous side
 - upstream payload is dropped and recycled
-- upstream `Est`, `Finish`, `Pause`, and `Resume` are no-ops
+- upstream `Finish`, `Pause` and `Resume` are absorbed. Upstream `Est` is valid only on worker packet lines
 - downstream callbacks are disabled by the adapter edge
 
 Passive mode does not close the line by itself. It consumes payload until the previous side closes the line.
@@ -109,7 +109,8 @@ Passive mode does not close the line by itself. It consumes payload until the pr
 
 In active mode:
 
-- upstream `Init` sends downstream `Finish` to the previous side and returns immediately
+- on a normal line, upstream `Init` requests local close and the dispatcher sends downstream `Finish`
+- on a worker packet line, upstream `Init` sends downstream `Finish` without retiring the shared line
 - upstream payload is still dropped and recycled if any payload reaches the node
 - downstream callbacks are disabled by the adapter edge
 

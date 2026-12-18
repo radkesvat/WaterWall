@@ -51,5 +51,5 @@ void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     assert(lineGetWID(packet_line) == wid);
     assert(tunnelchainIsWorkerPacketLine(chain, packet_line));
 
-    disturberLinestateDestroy(packet_line, lineGetState(packet_line, t));
+    disturberLinestateDestroy(t, packet_line);
 }

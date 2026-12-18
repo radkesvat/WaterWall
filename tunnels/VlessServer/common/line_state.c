@@ -11,22 +11,19 @@ void vlessserverLinestateInitialize(vlessserver_lstate_t *ls, tunnel_t *t, line_
     };
     bufferreaderInit(&ls->reader, lineGetBufferPool(l), ls->header, sizeof(ls->header));
     bufferqueueInitEmpty(&ls->pending_up);
-    bufferqueueInitEmpty(&ls->pending_down);
     buffer_budget_cost_t limits = {kVlessServerMaxPendingBytes, kVlessServerMaxPendingCharge};
     bufferbudgetInit(&ls->upstream_budget, limits);
-    bufferbudgetInit(&ls->response_budget, limits);
-    bufferqueueAttachBudget(&ls->pending_down, &ls->response_budget);
 }
 
 void vlessserverLinestateDestroy(vlessserver_lstate_t *ls)
 {
+    if (wloopDeferPending(&ls->input_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     addresscontextReset(&ls->udp_target);
     bufferreaderDestroy(&ls->reader);
     bufferqueueDestroy(&ls->pending_up);
-    bufferqueueDestroy(&ls->pending_down);
     fallbackReplayDestroy(&ls->fallback, lineGetBufferPool(ls->line));
     bufferbudgetAssertEmpty(&ls->upstream_budget);
-    bufferbudgetAssertEmpty(&ls->response_budget);
     if (ls->auth_username != NULL)
     {
         memoryFree(ls->auth_username);

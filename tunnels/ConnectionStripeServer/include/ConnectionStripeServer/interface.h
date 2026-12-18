@@ -6,7 +6,6 @@ WW_EXPORT node_t    nodeConnectionStripeServerGet(void);
 WW_EXPORT tunnel_t *connectionstripeserverTunnelCreate(node_t *node);
 
 void connectionstripeserverTunnelUpStreamInit(tunnel_t *t, line_t *line);
-void connectionstripeserverTunnelUpStreamEst(tunnel_t *t, line_t *line);
 void connectionstripeserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void connectionstripeserverTunnelUpStreamPause(tunnel_t *t, line_t *line);
 void connectionstripeserverTunnelUpStreamResume(tunnel_t *t, line_t *line);

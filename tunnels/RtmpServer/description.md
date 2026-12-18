@@ -65,9 +65,11 @@ It also raises the amount this node can queue per connection when the applicatio
 
 ## When the backend opens
 
-After validating the application and stream names, `RtmpServer` initializes the next node.
-Once that call returns with the session open, the server accepts the publication and can
-exchange application bytes. A destination connection may still be pending at that point.
+After validating the application and stream names, `RtmpServer` submits Init
+to the next node. If that node accepts the line, the server accepts the
+publication and can exchange application bytes. A destination connection
+may still be pending at that point. A refusal during Init closes the session
+before the server announces a successful publication.
 
 For example, place `VlessServer` directly after `RtmpServer`. VLESS reads the destination
 from the first application bytes and then opens its outbound connection.

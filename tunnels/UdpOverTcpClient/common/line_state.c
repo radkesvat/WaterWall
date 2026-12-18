@@ -4,13 +4,14 @@
 
 void udpovertcpclientLinestateInitialize(udpovertcpclient_lstate_t *ls, buffer_pool_t *pool, bool splice_output)
 {
-    spliceframereaderInit(&ls->reader, pool, kHeaderSize, kMaxReentryBytes, kReadChargeLimit, splice_output);
+    spliceframereaderInit(&ls->input, pool, kHeaderSize, 0, kReadChargeLimit, splice_output);
     ls->size_drop_log       = (log_rate_limiter_t) {0};
     ls->last_rejected_bytes = 0;
 }
 
-void udpovertcpclientLinestateDestroy(udpovertcpclient_lstate_t *ls)
+void udpovertcpclientLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    udpovertcpclient_lstate_t      *ls     = lineGetState(l, t);
     const log_rate_limiter_report_t report = logRateLimiterFlush(&ls->size_drop_log);
     if (report.should_log)
         LOGW("UdpOverTcpClient: dropped datagrams with unsupported payload size at line close "
@@ -19,7 +20,7 @@ void udpovertcpclientLinestateDestroy(udpovertcpclient_lstate_t *ls)
              report.total,
              ls->last_rejected_bytes,
              (unsigned) kMaxAllowedUDPPacketLength);
-    spliceframereaderDestroy(&ls->reader);
+    spliceframereaderDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));
 }
 

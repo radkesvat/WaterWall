@@ -27,12 +27,14 @@ TcpListener -> TlsServer -> PreConnectServer -> TcpConnector
 
 ## Behavior
 
+- The server selects TCP at `Init`. An offer without TCP closes the line.
 - While waiting, the server discards empty buffers without extending the
   deadline or changing a pending `Pause`.
 - The first nonempty payload triggers `Init` toward `next`. After `Init`,
   the server relays any outstanding `Pause`, then forwards the original
   payload and any bytes that arrived meanwhile in order. An early `Resume`
-  clears a pending `Pause`.
+  clears a pending `Pause`. A `Resume` submitted during `Init` follows
+  the first payload.
 - A line that sends no bytes before its monotonic
   `initial-idle-timeout-ms` deadline is closed. Each worker maintains its own
   waiting-line expiry table. If the expiry callback has not run yet, a first
@@ -53,19 +55,15 @@ creates no companion line and never destroys the owner's line. Waiting defers
 state without notifying a next branch that was never initialized. An expiry
 notifies only the previous direction, where the line's owner settles its lifetime.
 
-The first nonempty payload opens the next branch on that same live line. The bounded
-next-Init gate preserves the initiating payload, reentrant bytes, and the latest
-flow-control state until the opening callbacks finish. Its checks retain both
-allocation liveness and the local opening phase: a live line can already have
-lost this node's association during a callback. Successful replay clears the
-local slot and permanently bypasses the node. Finish during opening settles the
-initialized direction synchronously and releases queued bytes before returning.
+The first nonempty payload removes the deadline before opening the next
+branch. Later input waits in the worker FIFO behind `Init`, any outstanding
+`Pause` and the first payload. After that first handoff the server clears its protocol
+state and forwards waiting and future events transparently.
+A queued `Finish` still follows the initialized path.
 
-Worker quiescence stops waiting deadlines. Worker Stop detaches each remaining
-waiting item, clears its local state, and sends Finish toward the line's owner
-for synchronous settlement before releasing the waiting table. The line remains
-borrowed throughout; PreConnectServer never destroys it or finishes an unopened
-next branch.
+Worker quiescence stops waiting deadlines. Worker Stop detaches each
+remaining item, requests close toward its owner and releases the waiting
+table. A line cannot start a new wait once the worker is quiescing.
 
 ## Settings
 

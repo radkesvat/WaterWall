@@ -34,7 +34,7 @@ void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp)
         ls->idle_handle = NULL; /* Worker drain has already unlinked the item. */
     else
         LOGW("UdpConnector: expired 1 udp connection");
-    udpconnectorLineDetach(ls->tunnel, ls->line, ls, true);
+    tunnelCloseFrom(ls->tunnel, ls->line, udpconnectorLinestateDestroy);
 }
 
 bool udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf)

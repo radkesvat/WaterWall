@@ -237,7 +237,8 @@ For stream traffic, `SpeedLimit` may release only part of a large queued buffer,
 
 This helps preserve ordering while still shaping the average speed.
 
-When the queue becomes empty again, the tunnel resumes the paused source side.
+When the queue empties, the tunnel resumes its source once external pressure
+has also cleared.
 
 #### In `drop` mode
 
@@ -262,12 +263,15 @@ the packet size (`sample_payload_bytes`) and maximum bucket credit (`max_credit_
 Waiting longer cannot make the packet fit. If the queue is full, only the arriving
 packet is dropped. If its drain timer fails, the affected direction discards its
 queue and releases its local pause. The worker packet line and the opposite queue
-remain available.
+remain available. The retained charge includes the saved routing information
+for each waiting packet. Packet Finish discards both queues, forwards in its
+received direction and preserves the worker packet line.
 
 In stream `pause` mode, orderly `Finish` cancels pacing and hands queued bytes to
-the surviving neighbor in FIFO order before returning. The final handoff can burst
-through the configured rate and an outstanding consumer Pause. If the receiver
-closes during a handoff, the node releases the remainder and sends nothing further.
+the surviving neighbor in FIFO order before forwarding Finish. The final handoff can burst
+through the configured rate and an outstanding consumer Pause. Delivery can wait
+behind earlier output on the same line. If the receiver closes, dispatch releases
+the remaining buffers.
 After `UdpOverTcpClient` this rule applies to the framed TCP stream. After
 `UdpOverTcpServer` the UDP output uses `drop` mode.
 
@@ -281,8 +285,9 @@ During normal operation, a consumer Pause stops the corresponding timer drain. T
 by this node, without repeated timer polling while paused. Resume rearms the drain,
 but the source remains paused until both the local queue hold and external pressure
 have cleared. On a normal line, if creating or rearming the drain timer is refused, both queues are
-released and the affected connection closes through its owner. Notification
-callbacks can close the line safely.
+released by managed close on that connection. A pending notification can
+delay the final Resume across a worker turn. Rate credit uses elapsed
+monotonic time, so wall-clock corrections do not change the allowance.
 
 The node advertises `kNodeFlagSupportsSplice`. Whole-buffer forwarding and queued
 payloads preserve private pipes. In `pause` mode, partial grants use `sbufMoveRangeTo()`

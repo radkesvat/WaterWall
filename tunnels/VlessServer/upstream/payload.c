@@ -14,44 +14,25 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         discard vlessserverSendFallbackPayload(t, l, ls, buf);
         return;
     }
-    bool tcp = ls->phase == kVlessServerPhaseTcp;
-    if (tcp && ! ls->input_dispatching)
+    if (ls->phase == kVlessServerPhaseTcp)
     {
         tunnelNextUpStreamPayload(t, l, buf);
         return;
     }
-    /* Empty parser input owns no bytes, but an empty first callback still
-     * selects fallback. Output/reentry queues account even empty entries. */
-    if (! tcp && sbufGetLength(buf) == 0)
+    /* An empty first callback still selects fallback. */
+    if (sbufGetLength(buf) == 0)
         lineReuseBuffer(l, buf);
-    else
+    else if (! bufferreaderTryPush(&ls->reader, &buf, kVlessServerMaxBufferedBytes))
     {
-        bool admitted = tcp ? bufferqueueTryPushBack(&ls->pending_up, &buf)
-                            : bufferreaderTryPush(&ls->reader, &buf, kVlessServerMaxBufferedBytes);
-        if (! admitted)
-            goto refused;
+        lineReuseBuffer(l, buf);
+        vlessserverCloseLineBidirectional(t, l);
+        return;
     }
-    if (ls->input_dispatching)
+    if (wloopDeferPending(&ls->input_wake))
     {
-        if (ls->phase == kVlessServerPhaseUdp && ! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
+        if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
             vlessserverCloseLineBidirectional(t, l);
         return;
     }
-    lineRef(l);
-    ls->input_dispatching = true;
-    bool ok               = vlessserverDrainInput(t, l, ls);
-    if (ok)
-    {
-        ls = lineGetState(l, t);
-        if (ls->tunnel == t && ls->phase != kVlessServerPhaseClosing)
-        {
-            ls->input_dispatching = false;
-            vlessserverTryBypassTcp(t, l);
-        }
-    }
-    lineUnref(l);
-    return;
-refused:
-    lineReuseBuffer(l, buf);
-    vlessserverCloseLineBidirectional(t, l);
+    discard vlessserverDrainInput(t, l, ls);
 }

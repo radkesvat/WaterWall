@@ -52,16 +52,19 @@ static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tl
     ls->handshake_completed = true;
     if (! ts->handshake_takeover_enabled)
     {
-        return tlsclientDrainPendingPlaintext(t, l) ? kTlsClientHandshakeComplete : kTlsClientHandshakeClosed;
+        return tlsclientDrainPendingPlaintext(t, l, false) ? kTlsClientHandshakeComplete : kTlsClientHandshakeFailed;
     }
 
-    /* The owner can immediately release TLS, take the unread wire tail or finish the line. */
+    /* The owner can release TLS or take the unread tail. It cannot
+     * request its own retirement while this TLS handler is active. */
     if (! ls->handshake_ready_sent)
     {
+        if (! lineCanStartWork(l, ts->handshake_owner))
+            return kTlsClientHandshakeClosed;
         ls->handshake_ready_sent = true;
         ts->handshake_ready(ts->handshake_owner, l);
-        if (! lineIsAlive(l) || ls->tunnel != t)
-            return kTlsClientHandshakeClosed;
+        if (ls->takeover_phase == kTlsClientTakeoverRejected)
+            return kTlsClientHandshakeFailed;
     }
 
     if (ls->takeover_phase != kTlsClientTakeoverDrain && ls->takeover_phase != kTlsClientTakeoverPassthrough)
@@ -84,16 +87,11 @@ static tlsclient_handshake_result_t advanceHandshake(tunnel_t *t, line_t *l, tls
             return kTlsClientHandshakeFailed;
         }
 
-        /* Even WANT_READ can produce a flight. A wire callback may finish the
-         * handshake reentrantly before this frame regains control. */
-        if (! tlsclientFlushSslOutput(t, l, ls))
+        /* Even WANT_READ can produce a flight. Submit it before readiness. */
+        if (! tlsclientFlushSslOutput(t, l, ls, false))
         {
-            if (! lineIsAlive(l) || ls->tunnel != t || ls->resources_released)
-                return kTlsClientHandshakeClosed;
             return kTlsClientHandshakeFailed;
         }
-        if (ls->handshake_completed)
-            return kTlsClientHandshakeComplete;
         if (SSL_is_init_finished(ls->ssl))
             return completeHandshake(t, l, ls);
 

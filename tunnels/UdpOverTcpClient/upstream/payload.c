@@ -5,7 +5,7 @@
 void udpovertcpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(buf != NULL);
-    assert(spliceframereaderIsAttached(&((udpovertcpclient_lstate_t *) lineGetState(l, t))->reader));
+    assert(spliceframereaderIsAttached(&((udpovertcpclient_lstate_t *) lineGetState(l, t))->input));
     const uint32_t length = sbufGetLength(buf);
     if (length > kMaxAllowedUDPPacketLength)
     {
@@ -14,7 +14,8 @@ void udpovertcpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    assert(sbufGetHeadroom(buf) >= kHeaderSize);
+    assert(t->node->required_padding_left >= kHeaderSize);
+    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kHeaderSize);
     sbufShiftLeft(buf, kHeaderSize);
     sbufWriteUnAlignedUI16(buf, htons((uint16_t) length));
     tunnelNextUpStreamPayload(t, l, buf);

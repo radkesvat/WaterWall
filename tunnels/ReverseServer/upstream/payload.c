@@ -2,49 +2,65 @@
 
 #include "loggers/network_logger.h"
 
-void reverseserverTunnelUpStreamPayload(tunnel_t *t, line_t *reverse_line, sbuf_t *buf)
+void reverseserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    reverseserver_lstate_t *reverse_state = lineGetState(reverse_line, t);
-    if (reverse_state->phase == kReverseHalfDraining || reverse_state->phase == kReverseHalfClosed)
+    reverseserver_lstate_t *state = lineGetState(line, t);
+    if (state->phase == kReverseHalfDraining || state->phase == kReverseHalfClosed || state->phase == kReverseHalfMoved)
     {
-        lineReuseBuffer(reverse_line, buf);
+        lineReuseBuffer(line, buf);
         return;
     }
-    if (reverse_state->phase == kReverseHalfPaired)
+    if (state->phase == kReverseHalfPaired)
     {
-        reverseserverForwardPairedPayload(t, reverse_line, buf);
+        reverseserverForwardPairedPayload(t, line, buf);
         return;
     }
 
-    reverseserver_tstate_t       *ts           = tunnelGetState(t);
-    reverseserver_worker_state_t *worker_state = &ts->workers[lineGetWID(reverse_line)];
-    buf                                        = sbufEnsureOrdinary(lineGetBufferPool(reverse_line), buf);
-    if (reverse_state->phase == kReverseHalfOpening)
+    if (state->user_line == line)
     {
-        const uint32_t count = min(sbufGetLength(buf), ts->handshake_length - reverse_state->handshake_read);
+        if (reverseserverRetainPayload(t, line, buf))
+            reverseserverMatchUser(t, line);
+        return;
+    }
+    reverseserver_tstate_t       *ts           = tunnelGetState(t);
+    reverseserver_worker_state_t *worker_state = &ts->workers[lineGetWID(line)];
+    sbuf_t                       *ordinary     = sbufTryEnsureOrdinary(lineGetBufferPool(line), buf);
+    if (ordinary == NULL)
+    {
+        lineReuseBuffer(line, buf);
+        reverseserverCloseLine(t, line);
+        return;
+    }
+    buf = ordinary;
+    const bool opening = state->phase == kReverseHalfOpening;
+    if (opening)
+    {
+        const uint32_t count = min(sbufGetLength(buf), ts->handshake_length - state->handshake_read);
         /* Compare every fragment, but reveal no match result before the complete handshake arrives. */
-        reverse_state->handshake_mismatch |=
-            ! wCryptoEqual(sbufGetRawPtr(buf), ts->handshake_bytes + reverse_state->handshake_read, count);
-        reverse_state->handshake_read += count;
+        state->handshake_mismatch |=
+            ! wCryptoEqual(sbufGetRawPtr(buf), ts->handshake_bytes + state->handshake_read, count);
+        state->handshake_read += count;
         sbufShiftRight(buf, count);
-        if (reverse_state->handshake_read != ts->handshake_length)
+        if (state->handshake_read != ts->handshake_length)
         {
-            lineReuseBuffer(reverse_line, buf);
+            lineReuseBuffer(line, buf);
             return;
         }
-        if (reverse_state->handshake_mismatch)
+        if (state->handshake_mismatch)
         {
             LOGD("ReverseServer: invalid reverse handshake");
-            lineReuseBuffer(reverse_line, buf);
-            reverseserverCloseLine(t, reverse_line);
+            lineReuseBuffer(line, buf);
+            reverseserverCloseLine(t, line);
             return;
         }
-        reverseserverEnterWaiting(&worker_state->reverse_links, reverse_state);
     }
-    /* Own the coalesced application tail before Pause can reenter. */
-    if (! reverseserverRetainPayload(t, reverse_line, buf) || ! reverseserverReconcileSource(t, reverse_line))
+    if (! reverseserverRetainPayload(t, line, buf))
         return;
-    if (reverse_state->phase != kReverseHalfWaiting)
-        return;
-    reverseserverMatchReverse(t, reverse_line);
+    if (opening)
+        reverseserverEnterWaiting(&worker_state->reverse_links, state);
+    assert(state->phase == kReverseHalfWaiting);
+    reverseserverReconcileSource(t, line);
+    reverseserverMatchReverse(t, line);
+    if (opening && state->migrated)
+        reverseserverCompleteTransfer(t, lineGetWID(line));
 }

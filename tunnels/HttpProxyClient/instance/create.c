@@ -10,9 +10,6 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
     t->fnInitU         = httpproxyclientTunnelUpStreamInit;
     t->fnPayloadU      = httpproxyclientTunnelUpStreamPayload;
     t->fnFinU          = httpproxyclientTunnelUpStreamFinish;
-    t->fnPauseU        = httpproxyclientTunnelUpStreamPause;
-    t->fnResumeU       = httpproxyclientTunnelUpStreamResume;
-    t->fnEstD          = httpproxyclientTunnelDownStreamEst;
     t->fnPayloadD      = httpproxyclientTunnelDownStreamPayload;
     t->fnFinD          = httpproxyclientTunnelDownStreamFinish;
     t->fnPauseD        = httpproxyclientTunnelDownStreamPause;

@@ -284,13 +284,22 @@ inside `settings` (explicitly selects a 1.5 MiB resume threshold):
 }
 ```
 
-The Reactive Mux gate uses retained queue charge (`sbufGetQueueCharge`), including header,
-capacity, padding and alignment, rather than wire length. Resume runs before the
-next FIFO pop, after the prior delivery returns. Synchronous resumed output
-appends behind existing frames and complete splice batches. A new pause stops
-an interrupted Resume pass; the FIFO of locally held children preserves later
-release opportunities. Init/Est completion reconciles deferred producer permission.
-Peer FlowPause and terminal close remain independent reasons to stop a source.
+The Reactive Mux gate counts retained capacity, padding, the buffer header
+and alignment. It waits for the last transport handoff and any queued Pause
+before resuming writers or taking the next frame. Resumed output follows
+existing frames and complete splice batches. A new Pause stops this pass.
+Writers keep their places for later release. The worker reconciles startup
+holds after Init and Est feedback. Peer FlowPause and terminal close remain
+independent reasons to stop a source.
+
+One carrier read can contain many frames. Reactive Mux submits up to 64
+fresh chunks and 4 MiB of buffer charge across lines before queuing the
+remainder for the affected children. A local Pause requests `FlowPause`
+immediately for an open stream. If startup or dispatch delays a writable
+child, reaching `child-buffer-resume-threshold` in its decoded queue also
+requests `FlowPause` for that `cid`. The worker drains that queue in order
+and requests `FlowResume` once the child is writable and queued payload
+falls below the threshold.
 
 Reactive Mux releases local writer holds when the transport is writable
 and the queue charge is at or below the resume threshold. Data already
@@ -592,7 +601,7 @@ A child queue must stay strictly below `child-buffer-limit`. A separate
 outgoing parent queue can reach `parent-write-buffer-limit` exactly.
 Detached queues retain their per-worker settings and zero/unlimited meanings.
 The FlowResume threshold counts
-logical payload bytes; FlowPause follows the local child pause state. Ordinary
+logical payload bytes. Child Pause and delayed delivery can each trigger FlowPause. Ordinary
 child candidates may still compact to a cheaper pooled tier; valid splice
 candidates are not individually materialized for queue pressure.
 
@@ -703,7 +712,12 @@ When an `Open` frame arrives:
 - an admitted Open reserves capacity and creates a child line on the same worker
 - initializes line state for that child
 - links it to the parent line
-- calls upstream `init` on the next node for that child line
+- submits upstream `Init` to the next node on that child line
+
+Init can queue behind work on the carrier. If Open, Data and Close arrive
+together, MuxServer keeps the first nonempty frame whole. It waits for the
+service to accept the child and for any Pause to clear, then delivers the
+earlier bytes in order before Finish.
 
 After that, `Data`, `Pause`, `Resume`, and `Close` frames for the same `cid` are routed to that child.
 
@@ -740,19 +754,21 @@ If `MuxServer` receives a `Close` frame for a child:
 - the `Close` remains ordered after all earlier queued `Data`
 - queued data drains only while the next destination is writable
 - if paused, the child remains addressable by `cid` until Resume empties the queue
-- upstream Finish and owned-line destruction happen only at the empty-and-writable barrier
+- MuxServer requests Finish once the queue is empty and the child is writable
 
 During normal operation, if a child finishes from the service-facing side, `MuxServer` sends a `Close` frame back on the parent line.
 
-When its parent transport is lost, `MuxServer` clears the borrowed parent's MUX
-state immediately. If several children are affected, or a child close on that parent is
+When its parent transport is lost, `MuxServer` closes admission and detaches
+the whole group before notifying any child. Credit Mux first transfers
+complete pending input for established streams to their bounded queues.
+A peer Reset cancels any undelivered suffix. If several children are affected, or a child close on that parent is
 already in progress, the owner worker delivers child callbacks on a later turn. Each
 writable child receives its accepted bytes in order before Finish. A paused child
 counts toward the worker's `detached-buffer-limit` and `detached-child-limit` as
 soon as it detaches. Reaching either limit discards that child's backlog. An
 admitted paused child can drain on Resume. Mux rejects new outbound child data
-after parent loss. `MuxServer` owns the child lines and destroys each one when
-its close completes.
+after parent loss. `MuxServer` owns the child lines. The dispatcher releases
+each line when all its participants and lifetime holds have settled.
 
 #### Pause and resume behavior
 
@@ -773,7 +789,7 @@ compaction runs first. Remaining pressure closes the largest queued child with t
 rechecking after each callback. Multiple closes may be needed; unrelieved pressure closes the parent.
 
 Logical queue length remains the sum of application payload bytes and drives the `FlowResume` threshold.
-`FlowPause` follows the local child pause state, independently of queue length.
+A local child Pause needs no queued bytes to request `FlowPause`.
 Zero-length `Data` is consumed without a child callback or queued buffer and remains non-activity
 for child idle timing.
 
@@ -805,8 +821,9 @@ aggregate gate, parent loss, or quiescence interrupts release. Writable output
 continues draining and reconsiders waiting children without requiring an extra
 transport event. Peer FlowPause and terminal-close reasons remain independent.
 
-Release snapshots reference every locally held line before the first callback;
-callbacks may destroy siblings or the parent. Only surviving, attached, open,
+A high-water mark takes effect immediately. The worker can notify the group
+on a later turn. Release snapshots retain each held line before the first
+callback because the callback can close siblings or the parent. Only surviving, attached, open,
 non-starting children are notified. Init/Est records reasons separately from
 already-emitted producer permission, then reconciles once safe. Unlink, terminal
 transition and shutdown remove registry membership before state destruction and
@@ -847,7 +864,7 @@ for peer confirmation.
 During worker quiescence, `MuxServer` detaches its idle timer and switches terminal cleanup to discard retained
 MUX queues without sending payload, Close frames, or flow-control work. Its worker-local child idle table
 inventories every owned child, attached or detached. Worker stop drains the complete table, releases each child’s
-queue charge and live reservation exactly once, finishes toward the child destination, and destroys the child.
+queue charge and live reservation exactly once and initiates close toward the child destination.
 A borrowed parent can survive until its owner sends Finish. Reactive Mux retains its outgoing
 FIFO until that close. The worker destroys its idle table after drain. Aggregate live-child checks
 run after all workers have stopped.

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-static bool rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, mux_cid_t cid,
+static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, mux_cid_t cid,
                             const char *reason, uint32_t aggregate_limit, bool aggregate_evaluated)
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
@@ -20,7 +20,7 @@ static bool rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
                  (unsigned) kMuxServerRejectedOpenRefillPerSecond);
         }
         muxserverHandleParentLoss(t, parent_l, true);
-        return false;
+        return;
     }
 
     if (atomicLogRateLimiterShouldLog(&ts->resource_admission_log_limiter, kMuxServerAdmissionLogIntervalMs))
@@ -40,13 +40,11 @@ static bool rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
 
     /* A Credit Mux Open already has a counted session. Leaving it unattached queues RESET
      * and lets the decoder retire crossed DATA through the peer's terminal marker. */
-    if (parent_ls->parent_state->credit != NULL)
-        return true;
-
-    return muxserverReactiveSendClose(t, parent_l, cid);
+    if (parent_ls->parent_state->credit == NULL)
+        discard muxserverReactiveSendClose(t, parent_l, cid);
 }
 
-bool muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
+void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
 {
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, t);
     LOGD("MuxServer: UpStreamPayload: Open frame received, cid: %u", cid);
@@ -60,17 +58,18 @@ bool muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
             LOGW("MuxServer: closing parent on duplicate Open cid %u", (unsigned int) cid);
         }
         muxserverHandleParentLoss(t, parent_l, true);
-        return false;
+        return;
     }
 
     const wid_t wid = lineGetWID(parent_l);
     if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[wid])))
-        return false;
+        return;
 
     if (parent_ls->children_count >= ts->max_children)
     {
-        return rejectFreshOpen(
+        rejectFreshOpen(
             t, parent_l, parent_ls, cid, "per-parent live-child limit reached", ts->max_live_children, false);
+        return;
     }
 
     const muxserver_memory_admission_t admission = muxserverEvaluateMemoryAdmission(ts);
@@ -84,27 +83,30 @@ bool muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     }
     if (! admission.permits_memory)
     {
-        return rejectFreshOpen(
+        rejectFreshOpen(
             t, parent_l, parent_ls, cid, "memory pressure gate is closed", admission.effective_ceiling, true);
+        return;
     }
     if (! muxserverTryReserveLiveChildSlot(ts, admission.effective_ceiling))
     {
-        return rejectFreshOpen(t,
-                               parent_l,
-                               parent_ls,
-                               cid,
-                               admission.snapshot_status == kSystemMemorySnapshotFresh
-                                   ? "aggregate live-child limit reached"
-                                   : "memory-snapshot fallback live-child limit reached",
-                               admission.effective_ceiling,
-                               true);
+        rejectFreshOpen(t,
+                        parent_l,
+                        parent_ls,
+                        cid,
+                        admission.snapshot_status == kSystemMemorySnapshotFresh
+                            ? "aggregate live-child limit reached"
+                            : "memory-snapshot fallback live-child limit reached",
+                        admission.effective_ceiling,
+                        true);
+        return;
     }
 
     if (UNLIKELY(! muxserverEnsureChildIdleTable(t, parent_l)))
     {
         muxserverReleaseLiveChildSlot(ts);
-        return rejectFreshOpen(
+        rejectFreshOpen(
             t, parent_l, parent_ls, cid, "worker idle timer admission is closed", admission.effective_ceiling, true);
+        return;
     }
 
     line_t *child_l = lineCreateForTunnel(t, wid);
@@ -115,14 +117,10 @@ bool muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     muxserverArmChildIdle(t, new_child_ls);
     muxserverJoinConnection(parent_ls, new_child_ls);
 
-    lineRef(parent_l);
     new_child_ls->child_flow.source_starting = true;
     lineRef(child_l);
     tunnelNextUpStreamInit(t, child_l);
-    if (lineIsAlive(child_l))
+    if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
         muxserverChildSourceStarted(t, child_l);
     lineUnref(child_l);
-    bool parent_alive = lineIsAlive(parent_l);
-    lineUnref(parent_l);
-    return parent_alive;
 }

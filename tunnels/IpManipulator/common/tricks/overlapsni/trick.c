@@ -59,38 +59,6 @@ bool ipmanipulatorOverlapTestScheduleTimed(wid_t wid, WorkerMessageCallback call
 
 static void overlapsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-static void overlapsnitrickDestroyCapturedPacket(ipmanipulator_captured_packet_t *packet)
-{
-    if (packet == NULL)
-    {
-        return;
-    }
-
-    if (packet->buf != NULL)
-    {
-        sbufDestroy(packet->buf);
-    }
-
-    packet->line = NULL;
-    packet->buf  = NULL;
-}
-
-static void overlapsnitrickRecycleCapturedPacket(ipmanipulator_captured_packet_t *packet)
-{
-    if (packet == NULL)
-    {
-        return;
-    }
-
-    if (packet->line != NULL && packet->buf != NULL)
-    {
-        lineReuseBuffer(packet->line, packet->buf);
-    }
-
-    packet->line = NULL;
-    packet->buf  = NULL;
-}
-
 static void overlapsnitrickDestroyPacketSequence(overlapsnitrick_packet_sequence_t *sequence)
 {
     if (sequence == NULL)
@@ -137,7 +105,7 @@ static void overlapsnitrickDestroyHeldPacketLocked(ipmanipulator_overlap_flow_t 
     }
 
     line_t *held_line = held_packet.line;
-    overlapsnitrickDestroyCapturedPacket(&held_packet);
+    ipmanipulatorDiscardPacket(&held_packet);
     if (held_line != NULL)
     {
         lineUnref(held_line);
@@ -357,15 +325,7 @@ static void overlapsnitrickReleaseTimedOutHold(tunnel_t *t, const ipmanipulator_
              state->trick_overlap_sni_hold_timeout_ms);
 
         line_t *held_line = held_packet.line;
-        if (held_line != NULL && held_packet.buf != NULL)
-        {
-            overlapsnitrickSendNormalNow(t, held_line, held_packet.buf);
-        }
-        else if (held_packet.buf != NULL)
-        {
-            sbufDestroy(held_packet.buf);
-        }
-
+        discard ipmanipulatorReplayPacket(t, &held_packet, overlapsnitrickSendNormalNow);
         if (held_line != NULL)
         {
             lineUnref(held_line);
@@ -401,12 +361,11 @@ static void overlapsnitrickCleanupHoldTimeout(void *arg1, void *arg2, void *arg3
     lineUnref(l);
 }
 
-static bool overlapsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipmanipulator_flow_key_t *key,
+static void overlapsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipmanipulator_flow_key_t *key,
                                                uint64_t generation, uint32_t delay_ms)
 {
     /* Configuration rejects zero; keep direct/internal state fail-open too. */
-    delay_ms                     = max(delay_ms, 1U);
-    const bool recover_on_caller = lineIsOnCurrentWorker(l);
+    delay_ms = max(delay_ms, 1U);
 
     overlapsnitrick_hold_timeout_t *context = memoryAllocate(sizeof(*context));
     *context = (overlapsnitrick_hold_timeout_t) {
@@ -414,30 +373,28 @@ static bool overlapsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipm
         .generation = generation,
     };
 
-    /* The queued message owns a separate reference from the held flow record. */
+    // The timer owns a separate reference from the held record.
+    // Refusal invokes cleanup synchronously, including the owner release.
     lineRef(l);
 #ifdef IPMANIPULATOR_OVERLAP_TEST_HOOKS
-    bool scheduled = ipmanipulatorOverlapTestScheduleTimed(lineGetWID(l),
-                                                           (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
-                                                           overlapsnitrickCleanupHoldTimeout,
-                                                           delay_ms,
-                                                           t,
-                                                           l,
-                                                           context);
+    discard ipmanipulatorOverlapTestScheduleTimed(lineGetWID(l),
+                                                  (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
+                                                  overlapsnitrickCleanupHoldTimeout,
+                                                  delay_ms,
+                                                  t,
+                                                  l,
+                                                  context);
 #else
-    bool scheduled = sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                                       (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
-                                                       overlapsnitrickCleanupHoldTimeout,
-                                                       delay_ms,
-                                                       t,
-                                                       l,
-                                                       context) == kWorkerMessageSubmitAccepted;
+    const worker_message_submit_result_e result =
+        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
+                                          (WorkerMessageCallback) overlapsnitrickRunHoldTimeout,
+                                          overlapsnitrickCleanupHoldTimeout,
+                                          delay_ms,
+                                          t,
+                                          l,
+                                          context);
+    discard result;
 #endif
-    if (! scheduled && recover_on_caller)
-    {
-        overlapsnitrickReleaseTimedOutHold(t, key, generation);
-    }
-    return scheduled;
 }
 
 static sbuf_t *overlapsnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l)
@@ -710,26 +667,11 @@ static bool overlapsnitrickBuildPacketSequence(tunnel_t *t, line_t *l,
     return sequence->count >= 3;
 }
 
-static bool overlapsnitrickSendUpstreamDirect(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    if (t == NULL || l == NULL || buf == NULL)
-    {
-        return l != NULL ? lineIsAlive(l) : false;
-    }
-
-    if (! lineIsAlive(l))
-    {
-        lineReuseBuffer(l, buf);
-        return false;
-    }
-
-    return ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
-}
-
 static void overlapsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     /* Stateful-SNI validation forbids same-instance packet duplication. */
-    discard overlapsnitrickSendUpstreamDirect(t, l, buf);
+    if (t != NULL && l != NULL && buf != NULL)
+        discard ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 static void overlapsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_captured_packet_t *held_packet,
@@ -741,7 +683,7 @@ static void overlapsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_
     {
         if (held_packet != NULL)
         {
-            overlapsnitrickDestroyCapturedPacket(held_packet);
+            ipmanipulatorDiscardPacket(held_packet);
         }
 
         if (current_buf != NULL)
@@ -752,38 +694,10 @@ static void overlapsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_
         return;
     }
 
-    lineRef(line);
-
-    bool alive = lineIsAlive(line);
-
     if (held_packet != NULL && held_packet->buf != NULL)
-    {
-        if (alive)
-        {
-            alive = overlapsnitrickSendUpstreamDirect(t, line, held_packet->buf);
-        }
-        else
-        {
-            lineReuseBuffer(line, held_packet->buf);
-        }
+        discard ipmanipulatorReplayPacket(t, held_packet, overlapsnitrickSendNormalNow);
 
-        held_packet->line = NULL;
-        held_packet->buf  = NULL;
-    }
-
-    if (current_buf != NULL)
-    {
-        if (alive)
-        {
-            discard overlapsnitrickSendUpstreamDirect(t, line, current_buf);
-        }
-        else
-        {
-            lineReuseBuffer(line, current_buf);
-        }
-    }
-
-    lineUnref(line);
+    overlapsnitrickSendNormalNow(t, line, current_buf);
 }
 
 static void overlapsnitrickSendOutputs(tunnel_t *t, line_t *l, overlapsnitrick_packet_sequence_t *normal_sequence)
@@ -794,58 +708,14 @@ static void overlapsnitrickSendOutputs(tunnel_t *t, line_t *l, overlapsnitrick_p
         return;
     }
 
-    lineRef(l);
-
-    bool alive = lineIsAlive(l);
-
-    if (normal_sequence->count > 0 && normal_sequence->packets[0] != NULL)
+    // Egress recycles later packets if a previous handoff bypassed this transform.
+    for (uint8_t i = 0; i < normal_sequence->count; ++i)
     {
-        if (alive)
-        {
-            alive = overlapsnitrickSendUpstreamDirect(t, l, normal_sequence->packets[0]);
-        }
-        else
-        {
-            lineReuseBuffer(l, normal_sequence->packets[0]);
-        }
-        normal_sequence->packets[0] = NULL;
-    }
-
-    if (normal_sequence->count > 1 && normal_sequence->packets[1] != NULL)
-    {
-        if (alive)
-        {
-            alive = overlapsnitrickSendUpstreamDirect(t, l, normal_sequence->packets[1]);
-        }
-        else
-        {
-            lineReuseBuffer(l, normal_sequence->packets[1]);
-        }
-        normal_sequence->packets[1] = NULL;
-    }
-
-    for (uint8_t i = 2; i < normal_sequence->count; ++i)
-    {
-        sbuf_t *packet = normal_sequence->packets[i];
-        if (packet == NULL)
-        {
-            continue;
-        }
-
-        if (alive)
-        {
-            alive = overlapsnitrickSendUpstreamDirect(t, l, packet);
-        }
-        else
-        {
-            lineReuseBuffer(l, packet);
-        }
-
+        overlapsnitrickSendNormalNow(t, l, normal_sequence->packets[i]);
         normal_sequence->packets[i] = NULL;
     }
 
     normal_sequence->count = 0;
-    lineUnref(l);
 }
 
 static void overlapsnitrickLogRejectedFlow(const sbuf_t *combined_packet, const sni_match_t *match,
@@ -881,7 +751,7 @@ static bool overlapsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_
     {
         if (held_packet != NULL)
         {
-            overlapsnitrickRecycleCapturedPacket(held_packet);
+            ipmanipulatorRecyclePacket(held_packet);
         }
 
         if (current_buf != NULL)
@@ -895,7 +765,7 @@ static bool overlapsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_
     if (! overlapsnitrickParseTcpPacketInfo(
             sbufGetRawPtr(held_packet->buf), sbufGetLength(held_packet->buf), &held_info))
     {
-        overlapsnitrickRecycleCapturedPacket(held_packet);
+        ipmanipulatorRecyclePacket(held_packet);
         overlapsnitrickSendNormalNow(t, l, current_buf);
         return true;
     }
@@ -964,7 +834,7 @@ static bool overlapsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_
 
         reuseBuffer(generated_hello);
         sbufDestroy(combined_packet);
-        overlapsnitrickRecycleCapturedPacket(held_packet);
+        ipmanipulatorRecyclePacket(held_packet);
         lineReuseBuffer(l, current_buf);
         return true;
     }
@@ -998,7 +868,7 @@ static bool overlapsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_
 
     reuseBuffer(generated_hello);
     sbufDestroy(combined_packet);
-    overlapsnitrickRecycleCapturedPacket(held_packet);
+    ipmanipulatorRecyclePacket(held_packet);
     lineReuseBuffer(l, current_buf);
 
     if (result != NULL)
@@ -1085,28 +955,7 @@ bool overlapsnitrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         line_t *held_line = held_packet.line;
 
-        if (held_line != NULL && held_packet.buf != NULL)
-        {
-            if (lineIsOnCurrentWorker(held_line))
-            {
-                overlapsnitrickSendNormalNow(t, held_line, held_packet.buf);
-            }
-            else
-            {
-                /*
-                 * Cross-worker replay must first return to the held line's
-                 * owner worker. Valid configuration still makes this a
-                 * single-send path because packet duplication is incompatible
-                 * with stateful SNI in the same instance.
-                 */
-                ipmanipulatorForwardCapturedPacketNormal(t, held_line, held_packet.buf);
-            }
-        }
-        else if (held_packet.buf != NULL)
-        {
-            sbufDestroy(held_packet.buf);
-        }
-
+        discard ipmanipulatorReplayPacket(t, &held_packet, overlapsnitrickSendNormalNow);
         if (held_line != NULL)
         {
             lineUnref(held_line);
@@ -1284,16 +1133,7 @@ bool overlapsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                    "held packet state",
                                                    lineGetWID(l),
                                                    held_line != NULL ? lineGetWID(held_line) : kInvalidWID);
-            if (held_line != NULL && held_packet.buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, held_line, held_packet.buf);
-                held_packet.buf = NULL;
-            }
-            else if (held_packet.buf != NULL)
-            {
-                sbufDestroy(held_packet.buf);
-                held_packet.buf = NULL;
-            }
+            discard ipmanipulatorReplayPacket(t, &held_packet, NULL);
             if (held_line != NULL)
             {
                 lineUnref(held_line);
@@ -1353,7 +1193,7 @@ bool overlapsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         flow->phase            = kIpManipulatorOverlapFlowPhaseHoldThird;
         flow->held_wid         = lineGetWID(l);
-        flow->held_packet      = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+        flow->held_packet      = ipmanipulatorKeepPacket(l, buf);
         flow->hold_generation  = ipmanipulatorAllocateFlowGeneration(state);
         flow->hold_timer_armed = true;
 
@@ -1394,16 +1234,7 @@ bool overlapsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                    "held packet state",
                                                    lineGetWID(l),
                                                    held_line != NULL ? lineGetWID(held_line) : kInvalidWID);
-            if (held_line != NULL && held_packet.buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, held_line, held_packet.buf);
-                held_packet.buf = NULL;
-            }
-            else if (held_packet.buf != NULL)
-            {
-                sbufDestroy(held_packet.buf);
-                held_packet.buf = NULL;
-            }
+            discard ipmanipulatorReplayPacket(t, &held_packet, NULL);
             if (held_line != NULL)
             {
                 lineUnref(held_line);

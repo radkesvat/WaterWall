@@ -14,6 +14,7 @@
  * Both callers are covered: the real-line upstream Init and the temporary ClientHello helper.
  */
 #include "TlsClient/structure.h"
+#include "fixtures/managed_lines.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
@@ -140,6 +141,7 @@ static const uint8_t kAlpnWireH2[] = {0x02, 'h', '2'};
 typedef struct tlsclient_fixture_s
 {
     twf_worker_env_t env;
+    tunnel_chain_t  *chain;
     twf_trace_t      trace;
     SSL_CTX         *ssl_ctx;
     SSL_CTX         *ssl_ctx_slot[1];
@@ -165,6 +167,11 @@ static void fixtureSetup(tlsclient_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->tls);
     tunnelBind(fixture->tls, fixture->next);
 
+    tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
+    fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
+    fixture->tls->fnInitU        = tlsclientTunnelUpStreamInit;
+    fixture->tls->fnFinU         = tlsclientTunnelUpStreamFinish;
+    fixture->tls->fnFinD         = tlsclientTunnelDownStreamFinish;
     tlsclient_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->alpn_wire                = (uint8_t *) (uintptr_t) kAlpnWireH2;
@@ -176,6 +183,7 @@ static void fixtureSetup(tlsclient_fixture_t *fixture)
 static void fixtureTeardown(tlsclient_fixture_t *fixture)
 {
     twfRequireNoLeakedBuffers();
+    twfChainDestroy(fixture->chain);
     SSL_CTX_free(fixture->ssl_ctx);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->tls);
@@ -194,12 +202,12 @@ static void caseRealLineInitFails(tlsclient_injection_t injection, const char *c
     tlsclient_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    line_t        *l             = twfLineCreate(fixture.tls->lstate_size);
+    line_t        *l             = twfObservedLine(fixture.prev);
     const uint32_t refc_at_start = twfLineRefCount(l);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
 
     injectionArm(injection);
-    tlsclientTunnelUpStreamInit(fixture.tls, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     injectionDisarm();
 
     twfRequireEqualText(fixture.trace.seq, "f", "the failing line did not close exactly the previous side");
@@ -208,25 +216,24 @@ static void caseRealLineInitFails(tlsclient_injection_t injection, const char *c
     twfRequireEqualU32(fixture.trace.next_finish, 0, "the next tunnel received Finish it never opened");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "the previous side was not finished exactly once");
     twfRequireLineStateZeroed(l, fixture.tls, "the failing TlsClient line state was not zeroed");
-    twfRequireEqualU32(twfLineRefCount(l), refc_at_start, "the line reference count did not return to its start");
+    twfRequireEqualU32(twfLineRefCount(l), refc_at_start - 1U, "the failed line retained more than its observer");
     twfRequireNoLeakedBuffers();
 
-    twfLineDestroy(l);
+    twfReleaseObservedLine(l);
 
     // A second line must still initialize and hand its ClientHello to the next tunnel.
     memoryZero(&fixture.trace, sizeof(fixture.trace));
-    line_t *sibling = twfLineCreate(fixture.tls->lstate_size);
+    line_t *sibling = twfObservedLine(fixture.prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(sibling), kAddressContextTransportTcp);
-    tlsclientTunnelUpStreamInit(fixture.tls, sibling);
+    tunnelNextUpStreamInit(fixture.prev, sibling);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though nothing failed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not reach the next tunnel");
     twfRequire(fixture.trace.next_payload_bytes > 0, "the sibling line produced no ClientHello bytes");
 
-    tlsclient_lstate_t *sibling_ls = lineGetState(sibling, fixture.tls);
-    tlsclientLinestateDestroy(sibling_ls);
+    tunnelCloseFrom(fixture.prev, sibling, NULL);
     twfRequireLineStateZeroed(sibling, fixture.tls, "the sibling line state was not zeroed");
-    twfLineDestroy(sibling);
+    twfReleaseObservedLine(sibling);
 
     fixtureTeardown(&fixture);
 }
@@ -268,13 +275,13 @@ static void caseInnerClientHelloFailureReleasesRuntimeBios(tlsclient_injection_t
     tlsclient_tstate_t *ts                        = tunnelGetState(fixture.tls);
     ts->ech_grease_sni_override                   = (char *) "inner.example.com";
     ts->threadlocal_ech_grease_inner_ssl_contexts = fixture.ssl_ctx_slot;
-    line_t        *l                              = twfLineCreate(fixture.tls->lstate_size);
+    line_t        *l                              = twfObservedLine(fixture.prev);
     const uint32_t refs                           = twfLineRefCount(l);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
 
     injectionArm(injection);
     g_track_runtime_bios = true;
-    tlsclientTunnelUpStreamInit(fixture.tls, l);
+    tunnelNextUpStreamInit(fixture.prev, l);
     g_track_runtime_bios = false;
     injectionDisarm();
 
@@ -283,8 +290,8 @@ static void caseInnerClientHelloFailureReleasesRuntimeBios(tlsclient_injection_t
                "outer runtime BIOs leaked before SSL configuration");
     twfRequireEqualText(fixture.trace.seq, "f", "inner failure notified an uninitialized next side");
     twfRequireLineStateZeroed(l, fixture.tls, "inner failure retained outer line state");
-    twfRequireEqualU32(twfLineRefCount(l), refs, "inner failure retained a line reference");
-    twfLineDestroy(l);
+    twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "inner failure retained a line reference");
+    twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
 }
 

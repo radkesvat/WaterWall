@@ -35,15 +35,13 @@ bool httpserverSendBytesDown(tunnel_t *t, line_t *l, const void *data, uint32_t 
     while (rem > 0)
     {
         uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpFrameBuffer(pool, chunk);
+        sbuf_t  *buf =
+            ls->runtime_proto == kHttpServerRuntimeHttp2 ? httpDataBuffer(pool, chunk) : httpFrameBuffer(pool, chunk);
 
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 
-        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf))
-        {
-            return false;
-        }
+        tunnelPrevDownStreamPayload(t, l, buf);
 
         if (UNLIKELY(! httpserverCanSendDownstream(ls)))
         {
@@ -78,10 +76,7 @@ bool httpserverSendRawDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf
         return httpserverTransportSendHttp2DataFrame(t, l, ls, buf, false);
     }
 
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf))
-    {
-        return false;
-    }
+    tunnelPrevDownStreamPayload(t, l, buf);
 
     return httpserverCanSendDownstream(ls);
 }
@@ -105,12 +100,12 @@ bool httpserverForwardUpstreamPayload(tunnel_t *t, line_t *l, httpserver_lstate_
         return true;
     }
     line_t *target = httpserverUpstreamTargetLine(ls, l);
-    if (! lineIsAlive(target))
+    if (target != l && ! lineCanStartWork(target, t))
     {
         lineReuseBuffer(l, buf);
         return false;
     }
-    discard lineCallWithRefWithBuf(target, tunnelNextUpStreamPayload, t, buf);
+    tunnelNextUpStreamPayload(t, target, buf);
     return lineIsAlive(l) && httpserverLinestateIsActive(ls) &&
            (ls->next_finished || httpserverUpstreamTargetLine(ls, l) == target);
 }
@@ -161,34 +156,27 @@ static bool sendResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sb
     return httpserverSendRawDown(t, l, ls, buf);
 }
 
-bool httpserverTransportDrainResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    assert(ls->pending_down_draining);
-    /* Each encoder owns its input before calling out. A chunk encoder can
-     * publish an unsent suffix here before handing off a complete chunk. */
-    while (! ls->websocket_close_sent)
-    {
-        sbuf_t *payload         = ls->pending_down_active;
-        ls->pending_down_active = NULL;
-        if (payload == NULL)
-            payload = bufferqueuePopFront(&ls->pending_down);
-        if (payload == NULL)
-            break;
-        if (! sendResponseBody(t, l, ls, payload))
-            return false;
-    }
-    return true;
-}
-
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
 {
     const httpserver_tstate_t *ts = tunnelGetState(t);
-    /* A Close reply can reenter before the receive loop retires the wire. */
+    /* A service response may arrive after Close on the separate wire. */
     if (ls->websocket_close_sent || ls->websocket_close_received)
     {
         if (payload != NULL)
             lineReuseBuffer(l, payload);
         return true;
+    }
+    if (payload != NULL && ls->runtime_proto == kHttpServerRuntimeUpgradedRaw)
+    {
+        const size_t held = bufferqueueGetCharge(&ls->pending_down);
+        if (held > kHttpServerUpgradeQueueChargeLimit ||
+            sbufGetQueueCharge(payload) > kHttpServerUpgradeQueueChargeLimit - held)
+        {
+            lineReuseBuffer(l, payload);
+            return false;
+        }
+        if (ls->receive.draining)
+            return httpserverTransportQueuePendingDown(l, ls, payload);
     }
     if (ls->pending_down_draining || (ts->websocket_enabled && ! ls->websocket_active) ||
         ls->runtime_proto == kHttpServerRuntimeUnknown ||
@@ -199,8 +187,7 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
         return payload == NULL || httpserverTransportQueuePendingDown(l, ls, payload);
     }
 
-    /* A ready delivery can be larger than the backlog allowance. Publish
-     * it separately and retain older queued data through header output. */
+    /* Keep a ready response outside the backlog allowance. */
     if (bufferqueueGetEntryCount(&ls->pending_down) != 0)
     {
         if (payload != NULL && ! httpserverTransportQueuePendingDown(l, ls, payload))
@@ -210,11 +197,31 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
     else if (payload == NULL && ls->split_role != kHttpServerSplitRoleDownload)
         return true;
 
-    ls->pending_down_active   = payload;
+    buffer_pool_t *pool       = lineGetBufferPool(l);
     ls->pending_down_draining = true;
-    if (! sendResponseHeaders(t, l, ls) || ! httpserverTransportDrainResponseBody(t, l, ls))
+    if (! sendResponseHeaders(t, l, ls))
+    {
+        if (payload != NULL)
+            bufferpoolReuseBuffer(pool, payload);
         return false;
+    }
 
+    /* Independent drains can receive a new response before a write
+     * returns. Finish the current body before taking another entry. */
+    while (! ls->websocket_close_sent)
+    {
+        if (payload == NULL)
+        {
+            payload = bufferqueuePopFront(&ls->pending_down);
+            if (payload == NULL)
+                break;
+        }
+        if (! sendResponseBody(t, l, ls, payload))
+            return false;
+        payload = NULL;
+    }
+    if (payload != NULL)
+        bufferpoolReuseBuffer(pool, payload);
     ls->pending_down_draining = false;
     return true;
 }
@@ -224,61 +231,26 @@ bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lsta
     return httpserverTransportWriteResponse(t, l, ls, NULL);
 }
 
-static void httpserverTransportCloseDirections(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, bool close_next,
-                                               bool close_prev)
-{
-    /*
-     * A failed transport operation can mean a re-entrant Finish already
-     * destroyed the state while leaving the owner line alive. In that case the
-     * callback that received Finish owns propagation; reflecting another
-     * Finish from this unwinding failure path would violate the closed side.
-     */
-    if (UNLIKELY(! httpserverLinestateIsActive(ls)))
-    {
-        return;
-    }
-
-    if (ls->line_role == kHttpServerLineWire)
-    {
-        httpserverWireClose(t, l, close_prev);
-        return;
-    }
-
-    lineRef(l);
-
-    bool    send_next   = close_next && ! ls->next_finished;
-    bool    send_prev   = close_prev && ! ls->prev_finished;
-    line_t *next_target = send_next ? httpserverUpstreamTargetLine(ls, l) : NULL;
-
-    ls->next_finished = true;
-    ls->prev_finished = true;
-
-    httpserverLinestateDestroy(ls);
-
-    if (next_target != NULL && lineIsAlive(next_target))
-    {
-        tunnelNextUpStreamFinish(t, next_target);
-    }
-
-    if (lineIsAlive(l) && send_prev)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-
-    lineUnref(l);
-}
-
 void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    httpserverTransportCloseDirections(t, l, ls, true, true);
-}
-
-void httpserverTransportCloseNextDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    httpserverTransportCloseDirections(t, l, ls, true, false);
+    if (ls->line_role == kHttpServerLineWire)
+        httpserverWireClose(t, l, true);
+    else if (ls->line == l)
+    {
+        ls->prev_finished = true;
+        ls->next_finished = true;
+        tunnelCloseFrom(t, l, httpserverCleanupLine);
+    }
 }
 
 void httpserverTransportClosePrevDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    httpserverTransportCloseDirections(t, l, ls, false, true);
+    if (ls->line_role == kHttpServerLineWire)
+    {
+        httpserverWireClose(t, l, true);
+        return;
+    }
+    /* Only the direct HTTP/1 service Finish uses this path on a shared line. */
+    httpserverLinestateDestroy(ls);
+    tunnelPrevDownStreamFinish(t, l);
 }

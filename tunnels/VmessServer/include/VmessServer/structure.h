@@ -88,13 +88,6 @@ typedef enum vmessserver_phase_e
     kVmessServerPhaseClosing
 } vmessserver_phase_t;
 
-typedef enum vmessserver_close_origin_e
-{
-    kVmessServerCloseInternal = 0,
-    kVmessServerCloseFromPrev,
-    kVmessServerCloseFromNext
-} vmessserver_close_origin_t;
-
 typedef enum vmessserver_auth_result_e
 {
     kVmessServerAuthPending = 0,
@@ -153,9 +146,10 @@ struct vmessserver_lstate_s
     bool                                  auth_recognized;
     bool                                  crypto_ready;
     bool                                  closing_output;
-    bool                                  next_finished, prev_finished;
+    bool                                  next_finished;
     /* The independent wire drain may outlive its detached TCP service. */
-    bool                                  response_finish_pending;
+    wloop_deferred_t                      input_wake, response_wake, permission_wake;
+    tunnel_feedback_t                     branch_feedback;
     size_t                                unauth_bytes;
     uint16_t                              request_length;
     vmess_record_reader_t                 record_reader;
@@ -174,7 +168,6 @@ struct vmessserver_lstate_s
     vmessserver_lstate_t *owned_prev, *owned_next;
     vmessserver_reason_t  terminal_reason;
     bool                  packetaddr, backend_paused, backend_pause_sent;
-    bool                  permission_dispatching, permission_pending;
     buffer_queue_t        pending_up;
     sbuf_t               *input_head;
     /* Source wire bytes, including handshake metadata but excluding reader-owned records. */
@@ -192,13 +185,9 @@ struct vmessserver_lstate_s
     vmessserver_phase_t     phase;
     vmessserver_line_kind_t line_kind;
 
-    /* Worker-owned dispatch, response and fallback flags share storage. */
-    bool input_dispatching : 1;
-    bool branch_initializing : 1;
     bool client_line_ref_held : 1;
     bool response_sent : 1;
     bool transport_est_sent : 1;
-    bool response_dispatching : 1;
     /* Startup receiver-pressure replay and UDP producer control only. */
     bool response_paused : 1;
     /* Client-side upstream permission: current backend contribution and emitted hold. */
@@ -211,6 +200,7 @@ enum
     kTunnelStateSize = sizeof(vmessserver_tstate_t),
     kLineStateSize   = sizeof(vmessserver_lstate_t),
 
+    kVmessServerBurst            = 64, // Cross-line records per input turn.
     kVmessServerMaxUnauthBytes   = 64 * 1024,
     kVmessServerMaxPendingBytes  = 2 * 1024 * 1024,
     kVmessServerMaxPendingCharge = 8 * 1024 * 1024,

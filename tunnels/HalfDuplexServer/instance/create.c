@@ -50,7 +50,8 @@ static bool halfduplexserverReadPair(node_t *node, halfduplexserver_tstate_t *ts
 tunnel_t *halfduplexserverTunnelCreate(node_t *node)
 {
     assert(node != NULL);
-    tunnel_t *t = tunnelCreate(node, kTunnelStateSize + getWorkersCount() * sizeof(close_drain_t *), kLineStateSize);
+    tunnel_t *t =
+        tunnelCreate(node, kTunnelStateSize + getWorkersCount() * sizeof(halfduplexserver_worker_t), kLineStateSize);
     if (! t)
     {
         return NULL;
@@ -59,7 +60,6 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
     halfduplexserver_tstate_t *ts = tunnelGetState(t);
 
     t->fnInitU    = &halfduplexserverTunnelUpStreamInit;
-    t->fnEstU     = &halfduplexserverTunnelUpStreamEst;
     t->fnFinU     = &halfduplexserverTunnelUpStreamFinish;
     t->fnPayloadU = &halfduplexserverTunnelUpStreamPayload;
     t->fnPauseU   = &halfduplexserverTunnelUpStreamPause;

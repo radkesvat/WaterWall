@@ -6,6 +6,27 @@
 void testerclientStartWorkerTestInvoke(worker_t *worker, tunnel_t *t);
 #endif
 
+static void testerclientArmWatchdog(tunnel_t *t, line_t *l)
+{
+    const line_task_submit_result_e result =
+        lineScheduleDelayedTask(l, testerclientWatchdogTask, kTesterClientWatchdogMs, t, NULL);
+    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
+        testerclientFail(t, l, "failed to arm watchdog");
+    else
+        assert(result == kLineTaskSubmitTimerArmed);
+}
+
+static void testerclientInitSettled(void *userdata)
+{
+    tunnel_t              *t  = userdata;
+    testerclient_tstate_t *ts = tunnelGetState(t);
+    line_t                *l  = ts->workers[getCurrentWorkerWID()].line;
+    testerclient_lstate_t *ls = lineGetState(l, t);
+    ls->request_ready         = true;
+    if (testerclientScheduleRequestSend(t, l, ls))
+        testerclientArmWatchdog(t, l);
+}
+
 void testerclientStartLine(tunnel_t *t, line_t *l)
 {
     const wid_t                  wid         = lineGetWID(l);
@@ -16,7 +37,7 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
     assert(lineIsOnCurrentWorker(l));
     assert(ts->packet_mode == tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     // A peer head can initialize this packet line first through a Bridge.
-    if (ls->read_stream.pool == NULL)
+    if (! ts->packet_mode || ls->read_stream.pool == NULL)
     {
         testerclientLinestateInitialize(ls, lineGetBufferPool(l));
     }
@@ -49,13 +70,15 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
 
     if (! ts->packet_mode)
     {
-        ls->request_ready = true;
-        if (! ls->request_paused && ! testerclientScheduleRequestSend(t, l, ls))
-        {
-            return;
-        }
+        // A direct startup may already have lost this slot. A worker
+        // startup needs the final pressure state after any queued replies.
+        if (lineCanStartWork(l, t) && ! tunnelAfterFeedback(l, &ls->feedback, testerclientInitSettled, t))
+            tunnelCloseFrom(t, l, testerclientReleaseStream);
+        return;
     }
-    else if (ts->packet_start_immediately)
+    if (ls->terminal_failure)
+        return;
+    if (ts->packet_start_immediately)
     {
         ls->request_ready = true;
         if (ts->packet_start_delay_ms > 0)
@@ -80,23 +103,7 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
         }
     }
 
-    const line_task_submit_result_e watchdog_result =
-        lineScheduleDelayedTask(l, testerclientWatchdogTask, kTesterClientWatchdogMs, t, NULL);
-    if (UNLIKELY(watchdog_result == kLineTaskSubmitRejectedSettled))
-    {
-        if (ts->packet_mode)
-        {
-            testerclientFail(t, l, "failed to arm watchdog");
-        }
-        else
-        {
-            testerclientFailOwnedLine(t, l, "failed to arm watchdog", true);
-        }
-    }
-    else
-    {
-        assert(watchdog_result == kLineTaskSubmitTimerArmed);
-    }
+    testerclientArmWatchdog(t, l);
 }
 
 static void testerclientStartWorker(void *worker, void *arg1, void *arg2, void *arg3)

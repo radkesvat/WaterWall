@@ -12,8 +12,7 @@ void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (ls->network_offer == 0)
     {
         tunnelLogTransportRequirement(t, dest, "a valid network for routing");
-        routerLinestateDestroy(l, ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, routerCleanup);
         return;
     }
     addresscontextClearDetectedProtocols(dest);
@@ -31,8 +30,7 @@ void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (match.result == kRouterClassifyError)
     {
         LOGE("Router: static rule evaluation failed during Init, closing this line");
-        routerLinestateDestroy(l, ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, routerCleanup);
         return;
     }
 

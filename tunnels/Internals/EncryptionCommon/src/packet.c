@@ -71,7 +71,6 @@ wcrypto_status_t encryptionPacketDeriveKeys(const uint8_t base_key[32], uint8_t 
 encryption_packet_result_t encryptionEncodePacket(const uint8_t key[32], sbuf_t **buf)
 {
     assert(buf != NULL && *buf != NULL && ! sbufIsSplice(*buf));
-    assert(sbufGetHeadroom(*buf) >= kEncryptionPacketNonceSize);
     ipv4_packet_view_t               view   = {0};
     const encryption_packet_result_t parsed = packetView(*buf, &view);
     if (parsed != kEncryptionPacketOk)
@@ -79,6 +78,7 @@ encryption_packet_result_t encryptionEncodePacket(const uint8_t key[32], sbuf_t 
     const uint32_t total = (uint32_t) view.ip_total_length + kEncryptionPacketOverhead;
     if (total > kEncryptionPacketMaxLength)
         return kEncryptionPacketTooLarge;
+    assert(sbufGetHeadroom(*buf) >= kEncryptionPacketNonceSize);
     const uint8_t *original = sbufGetRawPtr(*buf);
     const bool     udp_zero = view.protocol == IPPROTO_UDP && ! sbufGetRecalculateChecksum(*buf) &&
                           original[view.transport_offset + 6] == 0 && original[view.transport_offset + 7] == 0;

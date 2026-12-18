@@ -12,6 +12,7 @@
 #include "HttpClient/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "http_managed_fixture.h"
 
 enum
 {
@@ -28,6 +29,12 @@ typedef struct httpclient_chunked_fixture_s
     line_t          *line;
 } httpclient_chunked_fixture_t;
 
+static void responseInit(tunnel_t *http, line_t *line)
+{
+    httpclientLinestateInitialize(lineGetState(line, http), http, line);
+    tunnelNextUpStreamInit(http, line);
+}
+
 static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
 {
     memoryZero(fixture, sizeof(*fixture));
@@ -41,9 +48,13 @@ static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
-    fixture->line           = twfLineCreate(fixture->http->lstate_size);
+    fixture->http->fnInitU    = responseInit;
+    fixture->http->fnPayloadD = httpclientTunnelDownStreamPayload;
+    fixture->http->fnFinD     = httpclientTunnelDownStreamFinish;
+    discard httpTestChain(fixture->http);
+    fixture->line = httpTestLine(fixture->prev);
+    tunnelNextUpStreamInit(fixture->prev, fixture->line);
     httpclient_lstate_t *ls = lineGetState(fixture->line, fixture->http);
-    httpclientLinestateInitialize(ls, fixture->http, fixture->line);
     ls->runtime_proto     = kHttpClientRuntimeHttp1;
     ls->h1_headers_parsed = true;
     ls->h1_body_mode      = kHttpClientH1BodyChunked;
@@ -55,17 +66,18 @@ static void fixtureFeed(httpclient_chunked_fixture_t *fixture, const char *bytes
     sbuf_t        *buf = bufferpoolGetLargeBuffer(fixture->env.pool);
     sbufSetLength(buf, len);
     sbufWrite(buf, bytes, len);
-    httpclientTunnelDownStreamPayload(fixture->http, fixture->line, buf);
+    tunnelPrevDownStreamPayload(fixture->next, fixture->line, buf);
 }
 
 static void fixtureTeardown(httpclient_chunked_fixture_t *fixture)
 {
     httpclient_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     twfRequire(ls->tunnel == fixture->http, "HttpClient destroyed its state at HTTP body end");
-    httpclientLinestateDestroy(ls);
+    tunnelCloseFrom(fixture->next, fixture->line, NULL);
     twfRequireNoLeakedBuffers();
 
-    twfLineDestroy(fixture->line);
+    twfReleaseObservedLine(fixture->line);
+    twfChainDestroy(fixture->http->chain);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);

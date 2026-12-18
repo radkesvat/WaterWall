@@ -23,8 +23,7 @@ static void advanceBody(hpc_lstate_t *ls, size_t n)
 }
 static bool deliver(tunnel_t *t, line_t *l, sbuf_t *b)
 {
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, b))
-        return false;
+    tunnelPrevDownStreamPayload(t, l, b);
     hpc_tstate_t *ts = tunnelGetState(t);
     hpc_lstate_t *ls = lineGetState(l, t);
     if (! ts->connect && ls->body.kind == kHpsBodyDone)
@@ -46,18 +45,12 @@ static sbuf_t *detach(hpc_lstate_t *ls)
     bufferbudgetReservationRelease(&ls->active_cost);
     return b;
 }
-bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
+static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     size_t        n  = sbufGetLength(b);
     assert(n <= kHpcDeliveryLimit);
-    if (! ls->header_sent)
-    {
-        lineReuseBuffer(l, b);
-        hpcClose(t, l);
-        return false;
-    }
     if (ls->accepted && (ts->connect || bodyRange(ls, n)))
     {
         if (! ts->connect)
@@ -229,7 +222,7 @@ void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     size_t        n  = sbufGetLength(b);
-    if (ls->prev_finished || ! hpcAllowed(t, l) || ! n)
+    if (! hpcAllowed(t, l) || ! n)
     {
         lineReuseBuffer(l, b);
         return;
@@ -250,18 +243,6 @@ void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         ls->header_started = true;
         ls->header_at      = ls->progress_at;
     }
-    if (ls->down_busy || bufferqueueGetEntryCount(&ls->pending[1]))
-    {
-        if (! hpcQueue(t, l, b, 1))
-            return;
-        hpcDrainResponse(t, l);
-        return;
-    }
-    ls->down_busy = true;
-    if (! hpcResponse(t, l, b))
-        return;
-    ls->down_busy = false;
-    if (! hpcDrainResponse(t, l))
-        return;
-    hpcDrainUpload(t, l);
+    if (hpcResponse(t, l, b))
+        discard hpcDrainUpload(t, l);
 }

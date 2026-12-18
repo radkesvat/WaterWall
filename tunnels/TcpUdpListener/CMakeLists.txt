@@ -5,7 +5,6 @@ add_library(TcpUdpListener STATIC
     instance/node.c
     instance/chain.c
     common/helpers.c
-    downstream/init.c
     downstream/est.c
     downstream/fin.c
     downstream/payload.c

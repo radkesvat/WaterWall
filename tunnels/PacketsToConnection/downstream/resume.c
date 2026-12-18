@@ -13,21 +13,6 @@ void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     ls->read_paused = false;
 
-    if (ls->kind != kPtcLineKindTcp || ls->read_paused_len == 0)
-    {
-        return;
-    }
-
-    ww_lwip_engine_t *previous;
-    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-    assert(entered);
-    discard        entered;
-    const uint32_t paused = ls->read_paused_len;
-    if (ptcReturnReceiveCreditLocked(ls, paused))
-    {
-        ls->read_paused_len = 0;
-        if (ls->tcp_pcb != NULL)
-            tcp_output(ls->tcp_pcb);
-    }
-    wwLwipEngineLeave(ls->engine, previous);
+    if (ls->kind == kPtcLineKindTcp && ls->read_paused_len != 0)
+        ptcAwaitFeedback(ls);
 }

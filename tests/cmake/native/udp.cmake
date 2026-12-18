@@ -51,6 +51,7 @@ if(TARGET UdpListener)
         ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include
         ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include/UdpListener
     )
+    target_link_options(tcpudplistener_dynamic_provider_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
     target_link_libraries(tcpudplistener_dynamic_provider_test PRIVATE TcpUdpListener UdpListener ww)
     add_waterwall_unit_test(
       waterwall.tcpudplistener_dynamic_provider_unit
@@ -65,7 +66,8 @@ if(TARGET UdpListener)
   target_compile_definitions(udplistener_dynamic_endpoint_test PRIVATE UDPLISTENER_DYNAMIC_ENDPOINT_TEST_HOOKS=1)
   target_link_options(udplistener_dynamic_endpoint_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
   if(LINUX)
-    target_link_options(udplistener_dynamic_endpoint_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer")
+    target_link_options(udplistener_dynamic_endpoint_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer"
+      "-Wl,--wrap=udppayloadDestroy")
   endif()
   target_link_libraries(udplistener_dynamic_endpoint_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(

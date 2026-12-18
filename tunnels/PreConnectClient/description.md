@@ -63,8 +63,10 @@ This preserves the connector's fallback close policy.
   TCP on the application line, even if it offered both TCP and UDP, then
   immediately reports `Est`.
 - **Take or open, never wait.** A line takes the oldest eligible ready spare.
-  Expired spares are skipped and retired even if their timer has not run.
-  If none is eligible, the line bypasses `PreConnectClient` and opens normally.
+  Expired spares are retired even before the next timer sweep. A spare with
+  pending callbacks is skipped until those callbacks settle. On a miss, the
+  client opens the application line directly, then switches to transparent
+  forwarding.
 - **Refill.** The pool is topped up after every take, close and miss, toward
   `ready + opening = minimum-unused` per worker. Healthy refill permits at
   most four queued or connecting background opens per worker, replenishing
@@ -99,17 +101,15 @@ owned by `PreConnectClient`, created and registered on its worker before `next`
 receives `Init`. Taking a spare links these two existing lifetimes; it does not
 transfer ownership of the application line or replace the spare's empty context.
 
-On `Finish`, both local association slots and the spare's inventory entry are
-removed before a neighbor is called. The owned spare is logically destroyed
-synchronously. The application line closes through its owner toward `prev`.
-A Finish is never reflected toward its sender. Background refill may create a
-new spare later, but it does not postpone retirement of the finished spare.
+During application `Init`, the client queues `Est`, any held `Pause` and
+server-first data in order. A later owner close can prevent delivery of
+remaining data. It cannot undo a completed take.
 
-A successful allocation-liveness check after `Est`, held `Pause`, or a held-data
-callback does not prove that the pair still exists. Handoff also checks that the
-application slot still names the same spare before continuing FIFO replay.
-Reentrant bytes remain in that bounded FIFO until handoff completes. Worker Stop
-retires every owned spare, including active pairs, after refill admission closes.
+On `Finish`, the client unlinks both lines and removes the spare from its
+worker’s inventory before notifying the other side. Earlier deliveries may
+already be queued on the detached line. Those deliveries release their
+buffers without using the old association. Worker Stop settles all spares,
+including active pairs, after refill admission closes.
 
 ## Settings
 

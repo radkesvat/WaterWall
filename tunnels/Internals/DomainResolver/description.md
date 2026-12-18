@@ -726,8 +726,9 @@ then forwards that Init and releases retained application payload in FIFO order.
 The next node can submit replies and `Est` during its Init. The dispatcher
 delivers these downstream after the upstream traversal returns.
 
-Pending application input is bounded by both 2 MiB of logical bytes and 2 MiB of
-retained allocation charge per line. The first queued input pauses its source.
+The resolver can retain up to 2 MiB of application data and 2 MiB of buffer
+allocation charge per line. Input submitted during the next Init counts against
+these limits when the resolver receives it. The first queued input pauses its source.
 This local hold is separate from a received Pause. The DNS exchange can
 proceed independently. The resolver respects consumer pressure and keeps
 new input behind older bytes. Overflow or resolution failure closes only

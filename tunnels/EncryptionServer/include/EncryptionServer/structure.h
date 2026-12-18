@@ -17,7 +17,6 @@ typedef struct encryptionserver_tstate_s
 typedef struct encryptionserver_lstate_s
 {
     buffer_stream_t read_stream;
-    buffer_queue_t *pending_encode; // Borrowed only while a multi-record stream write is on the stack.
     bool            datagram;
 } encryptionserver_lstate_t;
 
@@ -39,11 +38,9 @@ void encryptionserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void encryptionserverLinestateInitialize(encryptionserver_lstate_t *ls, buffer_pool_t *pool, bool datagram);
-void encryptionserverLinestateDestroy(encryptionserver_lstate_t *ls);
+void encryptionserverLinestateDestroy(tunnel_t *t, line_t *l);
 
 void encryptionserverTunnelstateDestroy(encryptionserver_tstate_t *ts);
-
-void encryptionserverCloseLineBidirectional(tunnel_t *t, line_t *l);
 
 void encryptionserverPacketUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void encryptionserverPacketDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

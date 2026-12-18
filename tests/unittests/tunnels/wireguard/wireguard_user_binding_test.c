@@ -2,6 +2,7 @@
  * PTC metadata is initialized explicitly; the scoped PTC engine suite covers
  * protocol/flow retirement. CTest: waterwall.wireguard_user_binding_unit */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #define kTunnelStateSize kAuthStateSize
 #define kLineStateSize   kAuthLineSize
@@ -15,7 +16,7 @@
 
 /* Only the absent control transport is stubbed: correlated response parsing,
  * sticky rejection and Session recovery remain the production transitions. */
-void authenticationclientHandleResponseFrame(tunnel_t *, line_t *, uint8_t, uint32_t, const uint8_t *, uint32_t,
+bool authenticationclientHandleResponseFrame(tunnel_t *, line_t *, uint8_t, uint32_t, const uint8_t *, uint32_t,
                                              uint64_t, uint64_t, uint64_t);
 bool authenticationclientPendingAppend(authenticationclient_tstate_t *, uint32_t, uint8_t, uint64_t);
 void __wrap_authenticationclientRecoverControlLine(tunnel_t *, line_t *, bool);
@@ -88,7 +89,7 @@ static void exchangeProof(proof_t *proof)
     }
     proving = NULL;
 }
-static void setupProof(proof_t *proof, server_t *state, twf_line_pool_t *pool, const char *password)
+static void setupProof(proof_t *proof, server_t *state, tunnel_t *adapter, const char *password)
 {
     *proof = (proof_t) {.state = state};
     sha256_hash_t digest;
@@ -109,7 +110,7 @@ static void setupProof(proof_t *proof, server_t *state, twf_line_pool_t *pool, c
     atomic_init(&proof->ingress->references, 1);
     twfRequire(ipaddr_aton("192.0.2.1", &proof->ingress->ip), "proof endpoint invalid");
     proof->ingress->port = 40000;
-    proof->ingress->line = twfLinePoolCreateLine(pool);
+    proof->ingress->line = twfObservedLine(adapter);
 }
 static void controlResponse(tunnel_t *auth, bool reject)
 {
@@ -120,16 +121,17 @@ static void controlResponse(tunnel_t *auth, bool reject)
     const char *body = reject ? "authentication-failed"
                               : "1111111111111111111111111111111111111111111111111111111111111111"
                                 "2222222222222222222222222222222222222222222222222222222222222222";
-    authenticationclientHandleResponseFrame(auth,
-                                            NULL,
-                                            reject ? kAuthenticationClientResponseTypeError
-                                                   : kAuthenticationClientResponseTypeSession,
-                                            99,
-                                            (const uint8_t *) body,
-                                            (uint32_t) strlen(body),
-                                            0,
-                                            0,
-                                            0);
+    const bool  keep_reading = authenticationclientHandleResponseFrame(auth,
+                                                                      NULL,
+                                                                      reject ? kAuthenticationClientResponseTypeError
+                                                                              : kAuthenticationClientResponseTypeSession,
+                                                                      99,
+                                                                      (const uint8_t *) body,
+                                                                      (uint32_t) strlen(body),
+                                                                      0,
+                                                                      0,
+                                                                      0);
+    twfRequire(keep_reading == ! reject, "control parser returned the wrong session disposition");
     twfRequire(as->auth_rejected == reject, "correlated control transition failed");
 }
 static node_t   authentication_node;
@@ -157,8 +159,7 @@ node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, con
 }
 static void fixtureOwnedFinish(tunnel_t *owner, line_t *line)
 {
-    memoryZeroAligned32(lineGetState(line, owner), owner->lstate_size);
-    lineDestroy(line);
+    lineZeroState(lineGetState(line, owner), sizeof(ptc_lstate_t));
 }
 static void fixtureOpened(tunnel_t *sink, line_t *line)
 {
@@ -175,16 +176,12 @@ static void fixtureFinished(tunnel_t *sink, line_t *line)
 }
 static void closeFixtureLine(tunnel_t *owner, line_t *line)
 {
-    tunnelNextUpStreamFinish(owner, line);
-    memoryZeroAligned32(lineGetState(line, owner), owner->lstate_size);
-    lineDestroy(line);
-    lineUnref(line);
+    tunnelCloseFrom(owner, line, fixtureOwnedFinish);
+    twfReleaseObservedLine(line);
 }
-static line_t *prepareFixtureLine(server_t *state, twf_line_pool_t *pool, const binding_t *binding, const char *source,
-                                  bool datagram)
+static line_t *prepareFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
 {
-    line_t *line = twfLinePoolCreateLine(pool);
-    lineRef(line);
+    line_t *line = twfObservedLine(state->ptc);
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), source, 40000, datagram ? 17 : 6);
     addresscontextSetIpAddressPortProtocol(
         lineGetDestinationAddressContext(line), "203.0.113.1", 443, datagram ? 17 : 6);
@@ -193,10 +190,9 @@ static line_t *prepareFixtureLine(server_t *state, twf_line_pool_t *pool, const 
     metadata->source_epoch = binding->epoch;
     return line;
 }
-static line_t *openFixtureLine(server_t *state, twf_line_pool_t *pool, const binding_t *binding, const char *source,
-                               bool datagram)
+static line_t *openFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
 {
-    line_t *line = prepareFixtureLine(state, pool, binding, source, datagram);
+    line_t *line = prepareFixtureLine(state, binding, source, datagram);
     tunnelNextUpStreamInit(state->ptc, line);
     return line;
 }
@@ -279,16 +275,17 @@ int main(void)
     tunnelBind(state->ptc, state->binder);
     tunnelBind(state->binder, state->controller);
     tunnelBind(state->controller, sink);
-    state->controller->lstate_offset = state->ptc->lstate_size;
-    twf_line_pool_t pool;
-    twfLinePoolSetup(&pool, state->ptc->lstate_size + state->controller->lstate_size, 16);
+    tunnel_t *adapter = tunnelCreate(NULL, 0, 0);
+    tunnelBind(adapter, server);
+    tunnel_t       *path[]      = {adapter, server, state->ptc, state->binder, state->controller, sink};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
     state->receiving_generation = 2;
     twfRequire(wireguardserverCandidate(state, keys[0]) == NULL && peerLookupByPubkey(&state->engine, keys[0]) == NULL,
                "queued handshake predating credential ownership published a binding");
     state->receiving_generation = 7;
     proof_t proofs[2];
-    setupProof(&proofs[0], state, &pool, "first-account");
-    setupProof(&proofs[1], state, &pool, "second-account");
+    setupProof(&proofs[0], state, adapter, "first-account");
+    setupProof(&proofs[1], state, adapter, "second-account");
     for (unsigned i = 0; i < 2; ++i)
     {
         exchangeProof(&proofs[i]);
@@ -299,9 +296,9 @@ int main(void)
     wireguard_peer_t *first_peer     = peerLookupByPubkey(&state->engine, keys[0]);
     binding_t        *first_binding  = first_peer->context;
     binding_t        *second_binding = peerLookupByPubkey(&state->engine, keys[1])->context;
-    line_t           *a              = openFixtureLine(state, &pool, first_binding, "10.50.0.5", false);
-    line_t           *b              = openFixtureLine(state, &pool, first_binding, "10.50.0.5", true);
-    line_t           *other          = openFixtureLine(state, &pool, second_binding, "10.60.0.2", true);
+    line_t           *a              = openFixtureLine(state, first_binding, "10.50.0.5", false);
+    line_t           *b              = openFixtureLine(state, first_binding, "10.50.0.5", true);
+    line_t           *other          = openFixtureLine(state, second_binding, "10.60.0.2", true);
     twfRequire(opened_count == 3 && lineGetCurrentUser(a)->user_id == 42 && lineGetCurrentUser(other)->user_id == 43,
                "two accounts lost their independent inner-flow identities");
     atomicIncU64(&as->users_generation);
@@ -315,8 +312,8 @@ int main(void)
     twfRequire(account->runtime.active_cons_out == 2 && account->runtime.ip_usage_count == 1,
                "same inner IP did not share its account IP slot");
     const uint64_t saved_epoch = first_binding->epoch;
-    line_t        *delayed_tcp = prepareFixtureLine(state, &pool, first_binding, "10.50.0.5", false);
-    line_t        *delayed_udp = prepareFixtureLine(state, &pool, first_binding, "10.50.0.5", true);
+    line_t        *delayed_tcp = prepareFixtureLine(state, first_binding, "10.50.0.5", false);
+    line_t        *delayed_udp = prepareFixtureLine(state, first_binding, "10.50.0.5", true);
     controlResponse(auth, true);
     twfRequire(! authenticationclientCanAuthenticate(auth) &&
                    wireguardserverSourceEpoch(state, &continuous_source) == saved_epoch &&
@@ -326,12 +323,12 @@ int main(void)
     tunnelNextUpStreamInit(state->ptc, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "delayed TCP Init bypassed rejection or disturbed old reservations");
-    lineUnref(blocked);
+    twfReleaseObservedLine(blocked);
     blocked = delayed_udp;
     tunnelNextUpStreamInit(state->ptc, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "UDP Init bypassed rejection or disturbed old reservations");
-    lineUnref(blocked);
+    twfReleaseObservedLine(blocked);
     const uint64_t before_traffic = account->stats.traffic.u;
     existingTraffic(state, a);
     existingTraffic(state, b);
@@ -353,37 +350,40 @@ int main(void)
     controlResponse(auth, false);
     twfRequire(authenticationclientCanAuthenticate(auth) && first_binding->epoch == saved_epoch,
                "admission recovery changed a continuous epoch");
-    line_t *denied = openFixtureLine(state, &pool, first_binding, "10.50.0.6", false);
+    line_t *denied = openFixtureLine(state, first_binding, "10.50.0.6", false);
     twfRequire(! lineIsAlive(denied) && opened_count == 3, "second inner IP bypassed its limit");
-    lineUnref(denied);
-    line_t *spoof = openFixtureLine(state, &pool, second_binding, "10.50.0.5", true);
+    twfReleaseObservedLine(denied);
+    line_t *spoof = openFixtureLine(state, second_binding, "10.50.0.5", true);
     twfRequire(! lineIsAlive(spoof) && opened_count == 3, "peer acquired another account through source spoofing");
-    lineUnref(spoof);
+    twfReleaseObservedLine(spoof);
     closeFixtureLine(state->ptc, a);
     twfRequire(account->runtime.ip_usage_count == 1, "closing one flow released the shared IP slot");
     closeFixtureLine(state->ptc, b);
     twfRequire(account->runtime.ip_usage_count == 0 && account->runtime.active_cons_out == 0,
                "last flow leaked reservations");
-    line_t *replacement = openFixtureLine(state, &pool, first_binding, "10.50.0.6", false);
+    line_t *replacement = openFixtureLine(state, first_binding, "10.50.0.6", false);
     twfRequire(lineIsAlive(replacement) && opened_count == 4, "released IP slot was not reusable");
     closeFixtureLine(state->ptc, replacement);
     closeFixtureLine(state->ptc, other);
     twfRequire(usersSetUserEnabled(&users, account, false), "disable failed");
-    denied = openFixtureLine(state, &pool, first_binding, "10.50.0.5", true);
+    denied = openFixtureLine(state, first_binding, "10.50.0.5", true);
     twfRequire(! lineIsAlive(denied) && opened_count == 4 && account->runtime.active_cons_out == 0,
                "disabled account admitted a flow or leaked a reservation");
-    lineUnref(denied);
+    twfReleaseObservedLine(denied);
     twfRequire(usersSetUserEnabled(&users, account, true), "enable before retirement failed");
     for (unsigned i = 0; i < 2; ++i)
     {
         line_t *outer           = proofs[i].ingress->line;
         proofs[i].ingress->line = NULL;
-        lineDestroy(outer);
+        tunnelCloseFrom(adapter, outer, NULL);
+        twfReleaseObservedLine(outer);
     }
     wireguardserverClearBinding(state, first_binding);
     controlResponse(auth, true);
     twfRequire(wireguardserverCandidate(state, keys[0]) == NULL && peerLookupByPubkey(&state->engine, keys[0]) == NULL,
                "retired binding resurrected during rejection");
+    twfChainDestroy(chain);
+    tunnelDestroy(adapter);
     state->controller->onDestroy(state->controller, wwLifecycleStartupRollback());
     tunnelDestroy(state->ptc);
     tunnelDestroy(state->binder);
@@ -400,7 +400,6 @@ int main(void)
     wireguardDeviceDestroy(&state->engine);
     mutexDestroy(&state->bindings_lock);
     tunnelDestroy(server);
-    twfLinePoolTeardown(&pool);
     memoryFree(as->pending_requests);
     usersDestroy(&users);
     mutexDestroy(&as->control_mutex);

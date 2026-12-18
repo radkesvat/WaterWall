@@ -379,10 +379,10 @@ explicit `authenticationclientRequestPush()`, and the initial authentication flo
 same control line. Responses are matched to requests by `correlation_id`, so multiple replies can be recognized even when
 more than one request is pending on the same transport.
 
-The client keeps the control line open while the downstream transport stays alive. If that transport closes, downstream
-`Finish` closes and destroys the owned control line, clears the active session token, clears pending request state, and
-schedules reconnect. The next connection starts with a new `Authenticate` request; the old token is not reused by the
-client. The server releases the subscription when it observes the close.
+Downstream `Finish` detaches the control line and clears its active token
+and pending requests. When reconnect is allowed, the next connection starts
+with a new `Authenticate` request. The server releases the subscription when
+it observes the close.
 
 The local users table remains available as a cache under the admission policy. Server synchronization on a
 new control line begins after the client validates its `Session` response.
@@ -443,8 +443,9 @@ Worker 0 then:
 3. Initializes this tunnel's per-line state before calling the next tunnel.
 4. Sends `tunnelNextUpStreamInit()`.
 
-When the next tunnel's `Init` returns with the owned control line alive, the client can submit `Authenticate` with a zero
-session token. If the next tunnel paused writes, submission waits for `Resume`.
+After submitting `Init`, the client can send `Authenticate` with a zero
+session token on the same active line. Queued work preserves that order.
+A write Pause delays the request until `Resume`. It can precede `Est`.
 
 Send `name`, `secret`, `"sync":2` and the Boolean `brotli` capability.
 Include `epoch` to resume billing. Validate the
@@ -759,23 +760,18 @@ worker event loop that owns the timer.
 
 ### Lifecycle And Line Safety
 
-The control line's `AuthenticationClient` line state contains the downstream response read stream and its parser reentry guard. It is initialized
-before `tunnelNextUpStreamInit()` and destroyed before the client propagates an upstream finish or destroys the owned
-line.
+Worker 0 registers the creator and prepares the response parser before
+`tunnelNextUpStreamInit()`. On downstream `Finish`, the client detaches
+the line under the control mutex, clears the session and pending requests,
+and releases parser state. A malformed response or worker shutdown starts
+local close with `tunnelCloseFrom()`, which runs the same cleanup before
+notifying the transport. The dispatcher releases the creator reference
+when the last participant and lifetime hold are gone.
 
-Downstream `Finish` means the next side closed the transport. The client:
-
-1. Removes the active control-line pointer under the control mutex.
-2. Clears session token, authenticated state, in-flight flags, and pending requests.
-3. Destroys this tunnel's line state.
-4. Destroys the owned line.
-5. Preserves an unresolved usage batch and outstanding catch-up debt, then schedules reconnect unless stopping or in continuity error.
-
-When the client itself closes the control line, such as during worker-0 shutdown or malformed response handling, it
-destroys its local line state first, then sends `tunnelNextUpStreamFinish()`, then destroys the owned line. The outward Finish does not callback toward its sender.
-
-Response payload parsing holds a temporary line reference. If a re-entrant callback closes the line, the parser stops and
-returns without touching destroyed line state.
+Outstanding usage and catch-up debt survive detachment. Reconnection
+can be scheduled after detachment unless stopping or in continuity error.
+The parser stops as soon as its own slot retires, even if another
+participant is still finishing.
 
 ### Direction Ownership
 
@@ -784,7 +780,6 @@ The client sends all requests upstream:
 ```c
 tunnelNextUpStreamInit()
 tunnelNextUpStreamPayload()
-tunnelNextUpStreamFinish()
 ```
 
 It receives server responses from downstream callbacks:
@@ -802,8 +797,7 @@ previous data producer. They only update whether new protocol requests may be se
 
 ### Packet-Line Semantics
 
-`AuthenticationClient` is not a packet tunnel. It does not use packet lines and does not call `lineDestroy()` on any line
-except the normal control line that it created itself.
+`AuthenticationClient` always owns a normal stream control line.
 
 ### User Database Performance
 
@@ -831,7 +825,7 @@ Source-backed metadata:
 
 Complete response messages drain before incomplete-input limits are checked, so a delivery may contain several
 messages. Incomplete input stays below one maximum wire message (16 MiB plus the 20-byte envelope), with at most
-32 MiB allocation charge after compaction. Nested deliveries share a byte allowance of one maximum
-wire message plus 2 MiB, including the older unread suffix; fragmented storage is compacted before refusing it.
+32 MiB allocation charge after compaction. The current callback drains complete messages
+before the next delivery enters the parser.
 Empty deliveries are recycled. One extracted message and a compaction destination are bounded parsing scratch;
 the current synchronous delivery, account tables and pool caches are outside the retained-input allowance.

@@ -211,6 +211,7 @@ typedef struct tunnel_line_ops_s
     void (*make_transparent)(tunnel_t *, line_t *, TunnelLineCleanup);
     void (*bypass_packet)(tunnel_t *, line_t *);
     bool (*retiring)(const line_t *, const tunnel_t *);
+    bool (*neighbor_attached)(tunnel_t *, line_t *, bool upstream);
 } tunnel_line_ops_t;
 
 /**
@@ -629,13 +630,53 @@ static inline bool tunnelIsTransparentForLine(const tunnel_t *t, const line_t *l
     return ! line->is_packet_line && lineTunnelIsAttached(line, t) && ! tunnelIsActiveForLine(t, line);
 }
 
-/* Independent backlog drains need a fresh dispatch boundary to observe
- * reverse pressure between writes and before releasing their last hold. */
+/* Inspect the actual normal-line hop, including transparent slots and
+ * selected merges. Attachment alone does not establish Payload admission
+ * or delivery. In-tree accounting uses tunnelSubmitPayload for admission. */
+static inline bool tunnelNeighborIsAttached(tunnel_t *self, line_t *line, bool upstream)
+{
+    assert(! line->is_packet_line);
+    return self->line_ops->neighbor_attached(self, line, upstream);
+}
+
+/* An independent producer needs a quiet line before its next write or
+ * releasing a hold. A pending socket loss can still produce Finish. */
+bool tunnelDispatchHasFeedback(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
 
+/* Owner-only decision after the current root and the line's queued feedback.
+ * Requests run in registration order on the primary line. The linked form
+ * also waits for the specified companion's deliveries. It does not wait for
+ * that companion's decisions, so two linked decisions cannot deadlock.
+ * Zero-initialize and cancel before clearing or moving the owner's storage.
+ * The worker holds the allocation, not permission to use a protocol slot.
+ * The record is idle during run. A direct call outside a callback can run
+ * before return. Identical pending requests coalesce. Quiescence unlinks
+ * without calling run, so the owner keeps all resource cleanup obligations. */
+typedef struct tunnel_feedback_s
+{
+    struct list_node node, order;
+    line_t          *line, *companion;
+    void (*run)(void *);
+    void *userdata;
+} tunnel_feedback_t;
+
+WW_MUST_USE bool               tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_t *item,
+                                                         void (*run)(void *), void *userdata);
+WW_MUST_USE static inline bool tunnelAfterFeedback(line_t *line, tunnel_feedback_t *item, void (*run)(void *),
+                                                   void *userdata)
+{
+    return tunnelAfterLinkedFeedback(line, NULL, item, run, userdata);
+}
+void               tunnelCancelFeedback(tunnel_feedback_t *item);
+static inline bool tunnelFeedbackPending(const tunnel_feedback_t *item)
+{
+    return item->line != NULL;
+}
+
 /* Initiate normal close for self. Pass the slot destructor, or NULL for
- * an empty slot, then return. Independent work stops immediately. Nested
- * handlers share the outermost slot's lifetime. On another line cleanup
+ * an empty slot, then return. Independent work stops immediately. Only one
+ * flow frame can be using this normal slot. On another line cleanup
  * follows earlier submissions in the worker FIFO. A received Finish owns
  * its cleanup and forwards only away from the sender. */
 static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
@@ -644,8 +685,8 @@ static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelLineClean
 }
 
 /* Last protocol action of a normal relay. Submit all output first, hand
- * off cleanup and return. Every delivery still visits this position using
- * the ordinary forwarding defaults. A competing local close takes priority.
+ * off cleanup and return. The defaults must suffice for all queued and future
+ * events in both directions. A competing local close takes priority.
  * Creators, endpoints, transforms and owners of routing or local pressure
  * must remain active. */
 static inline void tunnelMakeTransparent(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
@@ -663,16 +704,21 @@ static inline void tunnelBypassLine(tunnel_t *self, line_t *line)
 /* A selected target includes private predecessors. Keep one stable entry
  * per ordered stream. Neighbor calls supply the actual sender, even from a
  * socket or companion. A resolved target can have an independent producer.
- * A worker executes one line at a time. Same-direction forwarding on that
- * line runs inline unless the receiver has older work. Reversals and calls
- * to another line always queue, including Init. Never assume a queued Init
- * has run. The current frame protects its slot across ordinary forwards.
- * An outermost caller can see Finish before this helper returns. */
+ * A worker executes one line at a time. Same-direction forwarding can
+ * enter an idle receiver inline. Older work at that hop, a pending handoff
+ * or a normal receiver anywhere on the active stack forces FIFO delivery.
+ * Reversals and calls to another line always queue, including Init. Never
+ * assume a queued Init has run. The current frame protects its own slot.
+ * The entire outer event callback and its captured batch return before
+ * FIFO service. Direct callers outside a protected operation can still
+ * receive Finish before this helper returns. */
 static inline void tunnelDispatchFlow(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream,
                                       sbuf_t *payload, tunnel_t *sender)
 {
-    assert(start->dispatch_flow != NULL);
-    start->dispatch_flow(start, line, kind, upstream, payload, sender);
+    // A merge can have no unique static prev. Its sender still has the host binding.
+    tunnel_t *host = sender == NULL ? start : sender;
+    assert(host->dispatch_flow != NULL);
+    host->dispatch_flow(start, line, kind, upstream, payload, sender);
 }
 
 /**
@@ -684,6 +730,15 @@ static inline void tunnelDispatchFlow(tunnel_t *start, line_t *line, tunnel_flow
 static inline void tunnelUpStreamInit(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowInit, true, NULL, NULL);
+}
+
+/* Select the callable entry of a normal branch and submit its Init. The
+ * worker records the exact edge before dispatch. Later resolved calls use
+ * this same entry, including any private predecessor of the target. */
+static inline void tunnelSelectUpStreamInit(tunnel_t *self, line_t *line, tunnel_t *entry)
+{
+    assert(entry != NULL && ! line->is_packet_line);
+    tunnelDispatchFlow(entry, line, kTunnelFlowInit, true, NULL, self);
 }
 
 /**

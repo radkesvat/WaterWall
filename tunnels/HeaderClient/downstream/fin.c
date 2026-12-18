@@ -2,6 +2,6 @@
 
 void headerclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    headerclientLinestateDestroy(lineGetState(l, t));
+    headerclientLinestateDestroy(t, l);
     tunnelPrevDownStreamFinish(t, l);
 }

@@ -19,6 +19,7 @@ import json
 from pathlib import Path
 import shutil
 import signal
+import select
 import socket
 import sys
 import os
@@ -48,6 +49,29 @@ def frame(data):
 
 def receive_frame(sock):
     return exact(sock, int.from_bytes(exact(sock, 2), "big"))
+
+
+def check_port_override(backend, identifier):
+    """Observe the recipient of both datagrams before and after a turn boundary."""
+    header = b"\x00" + uuid.UUID(identifier).bytes + b"\x00\x02" + address(27965)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as requested:
+        requested.bind(("127.0.0.1", 27965))
+        for mode, port in (("connection", 27963), ("packet", 27964)):
+            for split in (False, True):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    batch = (b"first", b"second")
+                    client.sendall(header + frame(batch[0]) + (b"" if split else frame(batch[1])))
+                    for index, expected in enumerate(batch):
+                        if split and index:
+                            client.sendall(frame(expected))
+                        ready, _, _ = select.select([backend, requested], [], [], 5)
+                        require(ready == [backend], f"{mode}: wrong recipient for {expected!r}, split={split}")
+                        data, peer = backend.recvfrom(1024)
+                        require(data == expected, f"{mode}: reordered datagram on configured port")
+                        backend.sendto(data, peer)
+                        if index == 0:
+                            require(exact(client, 2) == b"\x00\x00", "missing override VLESS response")
+                        require(receive_frame(client) == expected, "UDP reply framing changed after override")
 
 
 def shared_bandwidth_tcp(client, backend, header):
@@ -130,7 +154,7 @@ def shared_bandwidth_tcp(client, backend, header):
                     result.result(timeout=20)
 
 
-def run(binary, mode, enabled, fallback_delay=7):
+def run(binary, mode, enabled, fallback_delay=7, check_override=False):
     tracer = shutil.which("strace")
     if tracer is None:
         raise RuntimeError("strace is required to verify actual splice I/O")
@@ -158,6 +182,18 @@ def run(binary, mode, enabled, fallback_delay=7):
             {"name": "connect", "type": "UdpConnector" if udp else "TcpConnector",
              "settings": {"address": "dest_context->address", "port": "dest_context->port"}},
         ]
+        if check_override:
+            for port, balance in ((27963, "connection"), (27964, "packet")):
+                nodes.extend([
+                    {"name": balance + "-in", "type": "TcpListener", "next": balance + "-vless",
+                     "settings": {"address": "127.0.0.1", "port": port}},
+                    {"name": balance + "-vless", "type": "VlessServer", "next": balance + "-port",
+                     "settings": settings},
+                    {"name": balance + "-port", "type": "HeaderServer", "next": balance + "-out",
+                     "settings": {"override": 27962}},
+                    {"name": balance + "-out", "type": "UdpConnector", "settings": {
+                        "address": "dest_context->address", "port": "dest_context->port", "balance-mode": balance}},
+                ])
         if database:
             settings.pop("users")
             settings["auth-client-node-name"] = "auth-client"
@@ -245,6 +281,8 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 assert data == expected, "fixed destination UDP order changed"
                                 backend.sendto(data, origin)
                                 require(receive_frame(client) == expected)
+                            if check_override:
+                                check_port_override(backend, identifier)
                         elif shared_bandwidth:
                             shared_bandwidth_tcp(client, backend, header)
                         else:
@@ -311,5 +349,5 @@ def run(binary, mode, enabled, fallback_delay=7):
 if __name__ == "__main__":
     install_termination_handler()
     for delay in (0, 7) if sys.argv[2] == "fallback_http" else (7,):
-        run(str(Path(sys.argv[1]).resolve()), sys.argv[2], sys.argv[3] == "true", delay)
+        run(str(Path(sys.argv[1]).resolve()), sys.argv[2], sys.argv[3] == "true", delay, "--check-override" in sys.argv[4:])
     print("VlessServer socket integrity, actual splice transfers and orderly shutdown passed")

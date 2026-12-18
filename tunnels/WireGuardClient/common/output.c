@@ -1,9 +1,10 @@
+#include "routed_payload.h"
 #include "structure.h"
 
 static bool canTransmit(void *context, wireguard_peer_t *peer)
 {
     discard peer;
-    return wireguardclientCarrierWritable(context);
+    return wireguardclientReadyForData(context);
 }
 
 static bool sendToCarrier(void *context, sbuf_t *packet, wireguard_peer_t *selected_peer, const ip_addr_t *ip,
@@ -19,7 +20,7 @@ static bool sendToCarrier(void *context, sbuf_t *packet, wireguard_peer_t *selec
         reuseBuffer(packet);
         return false;
     }
-    discard lineCallWithRefWithBuf(state->carrier, tunnelNextUpStreamPayload, state->tunnel, packet);
+    tunnelNextUpStreamPayload(state->tunnel, state->carrier, packet);
     return true;
 }
 
@@ -29,7 +30,7 @@ static void deliverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer)
 
     wireguardclient_tstate_t *state = context;
     line_t                   *line  = tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
-    tunnelPrevDownStreamPayload(state->tunnel, line, packet);
+    lineDeliverPayloadSnapshot(line, tunnelPrevDownStreamPayload, state->tunnel, packet, NULL);
 }
 
 static void keyUnavailable(void *context, sbuf_t *packet, wireguard_peer_t *peer)
@@ -37,18 +38,18 @@ static void keyUnavailable(void *context, sbuf_t *packet, wireguard_peer_t *peer
     discard peer;
 
     wireguardclient_tstate_t *state = context;
-    assert(state->key_refused_packet != NULL && *state->key_refused_packet == NULL);
-    *state->key_refused_packet = packet;
+    assert(state->key_refused_packet == NULL);
+    state->key_refused_packet = packet;
 }
 
 sbuf_t *wireguardclientTrySendInner(wireguardclient_tstate_t *state, sbuf_t *packet)
 {
-    /* Carrier output can reenter the client. Each send owns its own refusal result. */
-    sbuf_t  *refused          = NULL;
-    sbuf_t **outer            = state->key_refused_packet;
-    state->key_refused_packet = &refused;
+    /* A refusal returns the plaintext synchronously without carrier output.
+     * Fresh inner packets always enter through the worker queue. */
+    assert(state->key_refused_packet == NULL);
     wireguardCommonSendInner(&state->engine, packet);
-    state->key_refused_packet = outer;
+    sbuf_t *refused           = state->key_refused_packet;
+    state->key_refused_packet = NULL;
     return refused;
 }
 

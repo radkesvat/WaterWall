@@ -4,6 +4,7 @@
  * CTest: waterwall.udpovertcp{client,server}_{splice,no_splice}_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 
 #ifdef TEST_UOT_SERVER
@@ -11,26 +12,25 @@
 #include "UdpOverTcpServer/structure.h"
 #define nodeGet         nodeUdpOverTcpServerGet
 #define nodeCreate      udpovertcpserverTunnelCreate
-#define encode(t, l, b) udpovertcpserverTunnelDownStreamPayload(t, l, b)
-#define decode(t, l, b) udpovertcpserverTunnelUpStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelDownStreamPayload(t, l, b)
+#define decode(t, l, b) tunnelUpStreamPayload(t, l, b)
 typedef udpovertcpserver_lstate_t node_state_t;
 #else
 #include "UdpOverTcpClient/interface.h"
 #include "UdpOverTcpClient/structure.h"
 #define nodeGet         nodeUdpOverTcpClientGet
 #define nodeCreate      udpovertcpclientTunnelCreate
-#define encode(t, l, b) udpovertcpclientTunnelUpStreamPayload(t, l, b)
-#define decode(t, l, b) udpovertcpclientTunnelDownStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelUpStreamPayload(t, l, b)
+#define decode(t, l, b) tunnelDownStreamPayload(t, l, b)
 typedef udpovertcpclient_lstate_t node_state_t;
 #endif
 
 #include <unistd.h>
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
-static tunnel_chain_t   chain;
+static tunnel_chain_t  *chain;
 static line_t          *line;
 static uint8_t          wire[256 * 1024], plain[256 * 1024];
 static size_t           wire_length, plain_length, measured_reads;
@@ -38,8 +38,8 @@ static uint32_t         datagrams[256];
 static unsigned         wire_calls, plain_calls, inits, finishes, pauses, resumes;
 static bool             measuring, require_splice, close_output, inject_encode, inject_decode;
 static bool             pause_output, startup_payload, startup_pause, close_init, fail_queue;
-static bool             inject_large_decode;
-static unsigned         decode_overflow;
+static bool             inject_large_decode, withhold_est;
+static bool             queue_ranges, pipe_ranges;
 static uint8_t          expected_source_protocol;
 static sbuf_t          *expected_identity;
 
@@ -107,20 +107,9 @@ static sbuf_t *input(const void *data, uint32_t length, bool splice, uint32_t pr
 
 static void finish(tunnel_t *t, line_t *l)
 {
+    discard t;
+    twfRequire(lineIsAlive(l), "retired endpoint received Finish");
     ++finishes;
-    if (t == prev)
-        lineDestroy(l);
-}
-
-static void closeFrom(tunnel_t *t, line_t *l)
-{
-    if (t == prev)
-    {
-        node->fnFinU(node, l);
-        lineDestroy(l);
-    }
-    else
-        node->fnFinD(node, l);
 }
 
 static void recordPause(tunnel_t *t, line_t *l)
@@ -164,12 +153,14 @@ static void init(tunnel_t *t, line_t *l)
 #endif
     if (close_init)
     {
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     if (startup_pause)
-        node->fnPauseD(node, l);
-    node->fnEstD(node, l);
+        tunnelDownStreamPause(node, l);
+    if (! withhold_est)
+        tunnelPrevDownStreamEst(t, l);
+    twfRequire(wire_calls == 0 && pauses == 0, "Est or Pause reentered Init");
 }
 
 static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -190,9 +181,9 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        node->fnPauseU(node, l);
+        tunnelUpStreamPause(node, l);
 #else
-        node->fnPauseD(node, l);
+        tunnelDownStreamPause(node, l);
 #endif
     }
     if (inject_encode)
@@ -201,7 +192,7 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
         encode(node, l, ordinary("nested", 6));
     }
     if (close_output)
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
 }
 
 static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -217,12 +208,42 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     measuring = saved;
     plain_length += length;
     lineReuseBuffer(l, buf);
+    if (queue_ranges)
+    {
+        address_context_t *destination = lineGetDestinationAddressContext(l);
+        if (plain_calls == 1)
+        {
+            /* The first range holds B and C's header. Do not let it consume
+             * C through the Pause or use the second datagram's route. */
+            const uint8_t ranges[] = {0, 1, 'B', 0, 1, 'C'};
+            destination->port      = 8001;
+            decode(node, l, input(ranges, 5, pipe_ranges, 0));
+#ifdef TEST_UOT_SERVER
+            tunnelUpStreamPause(node, l);
+#else
+            tunnelDownStreamPause(node, l);
+#endif
+            destination->port = 8002;
+            decode(node, l, input(ranges + 5, 1, pipe_ranges, 0));
+            destination->port = 53;
+            twfRequire(plain_calls == 1 && pauses == 0 && linePendingDispatchCount(l) == 3,
+                       "stream decoder reentered before its active callback returned");
+        }
+        else
+        {
+            twfRequire(pauses == plain_calls - 2 && length == 1,
+                       "a queued delivery overtook Pause or changed datagram boundaries");
+#ifdef TEST_UOT_SERVER
+            twfRequire(destination->port == 7999 + plain_calls, "datagram used the wrong delivery's route");
+#endif
+        }
+    }
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        node->fnPauseD(node, l);
+        tunnelDownStreamPause(node, l);
 #else
-        node->fnPauseU(node, l);
+        tunnelUpStreamPause(node, l);
 #endif
     }
     if (inject_decode)
@@ -238,21 +259,15 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbuf_t       *oversized = bufferpoolGetBestFit(env.pool, kReadChargeLimit + 1, 128);
         memoryCopy(sbufGetMutablePtr(oversized), nested, sizeof(nested));
         sbufSetLength(oversized, sizeof(nested));
+        node_state_t *ls       = lineGetState(l, node);
+        const size_t  retained = spliceframereaderLength(&ls->input);
         decode(node, l, oversized);
-        twfRequire(lineIsAlive(l), "nested input was refused before beneficial charge settlement");
-        node_state_t *ls = lineGetState(l, node);
-        twfRequire(plain_calls == 1 && spliceframereaderCharge(&ls->reader) <= kReadChargeLimit,
-                   "nested input reentered delivery or retained oversized storage");
-    }
-    if (decode_overflow != 0)
-    {
-        decode_overflow = 0;
-        sbuf_t *nested  = bufferpoolGetBestFit(env.pool, 2U * 1024U * 1024U + 1, 128);
-        sbufSetLength(nested, 2U * 1024U * 1024U + 1);
-        decode(node, l, nested);
+        twfRequire(plain_calls == 1 && spliceframereaderLength(&ls->input) == retained &&
+                       linePendingDispatchCount(l) == 1,
+                   "queued input entered the active reader");
     }
     if (close_output)
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
 }
 
 static void setup(uint8_t source_protocol)
@@ -264,8 +279,7 @@ static void setup(uint8_t source_protocol)
     inject_large_decode                                                                      = false;
     expected_identity                                                                        = NULL;
     twfWorkerEnvSetupWithBufferSizes(&env, 8192, 1024, 128, 65536, 65536);
-    decode_overflow = 0;
-    metadata        = nodeGet();
+    metadata = nodeGet();
     twfRequire(metadata.flags == kNodeFlagSupportsSplice && metadata.required_padding_left == 2,
                "incorrect UdpOverTcp capability or padding");
     node = nodeCreate(&metadata);
@@ -274,9 +288,9 @@ static void setup(uint8_t source_protocol)
     twfRequire(node != NULL && prev != NULL && next != NULL, "construct UdpOverTcp fixture");
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    memoryZero(&chain, sizeof(chain));
-    chain.supports_splice = WW_HAVE_SPLICE;
-    node->chain           = &chain;
+    tunnel_t *path[]       = {prev, node, next};
+    chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnFinD = next->fnFinU = finish;
     next->fnInitU               = init;
     prev->fnEstD                = est;
@@ -289,12 +303,10 @@ static void setup(uint8_t source_protocol)
     prev->fnPayloadD = capturePlain;
     next->fnPayloadU = captureWire;
 #endif
-    twfLinePoolSetup(&lines, node->lstate_size, 4);
-    line = twfLinePoolCreateLine(&lines);
-    lineRef(line);
+    line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    node->fnInitU(node, line);
+    tunnelNextUpStreamInit(prev, line);
 }
 
 static void checkInitialized(void)
@@ -308,17 +320,14 @@ static void checkInitialized(void)
 static void teardown(void)
 {
     fail_queue      = false;
-    startup_payload = startup_pause = close_init = false;
+    startup_payload = startup_pause = close_init = withhold_est = false;
     if (lineIsAlive(line))
-    {
-        node->fnFinU(node, line);
-        lineDestroy(line);
-    }
+        tunnelCloseFrom(prev, line, NULL);
     twfRequireLineStateZeroed(line, node, "UdpOverTcp retained line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "UdpOverTcp leaked a line reference");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&lines);
+    twfChainDestroy(chain);
     tunnelDestroy(node);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -442,30 +451,34 @@ static void testEmptyDatagrams(bool splice)
     teardown();
 }
 
+static void testDeferredRanges(void)
+{
+    twfSetCase("UDP over TCP keeps each decoded range behind earlier input and pressure");
+    for (unsigned splice = 0; splice <= WW_HAVE_SPLICE; ++splice)
+    {
+        setup(IP_PROTO_TCP);
+        queue_ranges          = true;
+        pipe_ranges           = splice;
+        const uint8_t first[] = {0, 1, 'A'};
+        decode(node, line, ordinary(first, sizeof(first)));
+        queue_ranges = false;
+        twfRequire(lineIsAlive(line) && plain_calls == 3 && pauses == 1 && plain_length == 3 &&
+                       memcmp(plain, "ABC", 3) == 0 && lineGetDestinationAddressContext(line)->port == 53,
+                   "deferred frame delivery changed the route or lost a datagram");
+        teardown();
+    }
+}
+
 static void testAdmission(void)
 {
-    twfSetCase("nested oversized storage settles before return and follows older frames");
+    twfSetCase("a queued datagram in a large allocation follows the current delivery");
     setup(IP_PROTO_UDP);
     checkInitialized();
-    inject_large_decode        = true;
-    const uint8_t  coalesced[] = {0, 1, 'A', 0, 1, 'B'};
-    sbuf_t        *older       = ordinary(coalesced, sizeof(coalesced));
-    const uint32_t unused      = sbufGetTailroom(older);
-    sbufSetLength(older, unused + sizeof(coalesced));
-    sbufShiftRight(older, unused);
-    memoryCopy(sbufGetMutablePtr(older), coalesced, sizeof(coalesced));
-    twfRequire(sbufGetTailroom(older) == 0, "fixture must require compaction instead of tail merging");
-    decode(node, line, older);
+    inject_large_decode       = true;
+    const uint8_t coalesced[] = {0, 1, 'A', 0, 1, 'B'};
+    decode(node, line, ordinary(coalesced, sizeof(coalesced)));
     twfRequire(lineIsAlive(line) && plain_calls == 3 && plain_length == 3 && memcmp(plain, "ABN", 3) == 0,
-               "nested charge settlement lost FIFO order or closed the carrier");
-    teardown();
-    twfSetCase("decoder reentry byte overflow closes without delivering newer bytes");
-    setup(IP_PROTO_TCP);
-    checkInitialized();
-    decode_overflow      = 1;
-    const uint8_t data[] = {0, 1, 'A', 0, 1, 'B'};
-    decode(node, line, ordinary(data, sizeof(data)));
-    twfRequire(! lineIsAlive(line) && finishes == 2 && plain_calls == 1, "unbounded decoder reentry survived");
+               "a queued datagram overtook the current delivery or closed the carrier");
     teardown();
     twfSetCase("compact oversized retained allocation while waiting for a full 16-bit frame");
     setup(IP_PROTO_UDP);
@@ -520,6 +533,34 @@ static void testFailures(void)
 
 static void testStartup(void)
 {
+    twfSetCase("incompatible transport rejected before forwarding Init");
+    setup(IP_PROTO_UDP);
+    line_t *incompatible = twfObservedLine(prev);
+#ifdef TEST_UOT_SERVER
+    const uint8_t wrong = kAddressContextTransportUdp;
+#else
+    const uint8_t wrong = kAddressContextTransportTcp;
+#endif
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(incompatible), wrong);
+    tunnelNextUpStreamInit(prev, incompatible);
+    twfRequire(inits == 1 && finishes == 1 && ! lineIsAlive(incompatible),
+               "incompatible transport reached next or retained a participant");
+    twfReleaseObservedLine(incompatible);
+    teardown();
+
+    twfSetCase("admission and short prefix space before transport Est");
+    withhold_est = true;
+    setup(IP_PROTO_UDP);
+    sbuf_t *buf = ordinary("x", 1);
+    buf->data   = buf->head;
+    sbufWrite(buf, "x", 1);
+    encode(node, line, buf);
+    twfRequire(wire_calls == 1 && wire_length == 3 && memcmp(wire, "\0\1x", 3) == 0,
+               "short headroom or missing Est stopped an admitted datagram");
+    decode(node, line, ordinary(wire, 3));
+    twfRequire(plain_calls == 1 && datagrams[0] == 1 && plain[0] == 'x', "decoder waited for Est");
+    teardown();
+
     twfSetCase("Init Est reentry frames early datagrams without control output");
     startup_payload = true;
     setup(IP_PROTO_TCP);
@@ -532,9 +573,9 @@ static void testStartup(void)
     setup(IP_PROTO_TCP);
     checkInitialized();
     twfRequire(pauses == 1, "Init-time Pause did not reach previous node");
-    node->fnResumeD(node, line);
-    node->fnPauseU(node, line);
-    node->fnResumeU(node, line);
+    tunnelDownStreamResume(node, line);
+    tunnelUpStreamPause(node, line);
+    tunnelUpStreamResume(node, line);
     twfRequire(pauses == 2 && resumes == 2 && wire_calls == 0, "Pause/Resume lost forwarding or emitted bytes");
     teardown();
     twfSetCase("encoder reentry follows the complete older datagram");
@@ -601,6 +642,7 @@ int main(void)
     testEmptyDatagrams(true);
 #endif
     testAdmission();
+    testDeferredRanges();
     testFailures();
     testStartup();
 #if WW_HAVE_SPLICE

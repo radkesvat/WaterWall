@@ -174,7 +174,7 @@ static void dnsTransportAdmitAfterInit(domainresolver_socket_t *socket)
 {
     /* A queued Init or its reverse Pause can outlive the submitting turn.
      * Reuse the channel's coalesced readiness wake until feedback settles. */
-    if (linePendingDispatchCount(socket->line) != 0)
+    if (tunnelDispatchHasFeedback(socket->line))
         asyncdnsWakeTransport(&socket->transport->resolver);
     else
         socket->write_admitted = lineTunnelIsAttached(socket->line, socket->transport->egress);
@@ -375,9 +375,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), socket->tcp ? IP_PROTO_TCP : IP_PROTO_UDP);
     linePreferOrdinaryReadBoth(line);
     lineRef(line);
-    domainresolver_tstate_t *ts       = tunnelGetState(transport->owner);
-    bool                     prepared = true;
-    bool                     alive    = true;
+    domainresolver_tstate_t *ts = tunnelGetState(transport->owner);
     if (dnsTransportUsesPreparation(ts))
     {
         /* This owned line already contains the exact transport association.
@@ -385,23 +383,21 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
          * preparation storage and run its destination selector once. */
         if (ts->user_lstate_size > 0)
             memoryZeroAligned32(domainresolverGetUserLineState(ts, ls), ts->user_lstate_size);
-        prepared = ts->prepare(transport->owner, ts->prepare_owner, line, domainresolverGetUserLineState(ts, ls));
-        alive    = lineCanStartWork(line, transport->creator);
-    }
-    if (alive)
-    {
-        if (prepared)
-            tunnelUpStreamInit(transport->egress, line);
-        else
+        const bool prepared =
+            ts->prepare(transport->owner, ts->prepare_owner, line, domainresolverGetUserLineState(ts, ls));
+        if (! lineCanStartWork(line, transport->creator))
+            goto failed;
+        if (! prepared)
+        {
             dnsTransportFail(socket, false);
-        alive = lineCanStartWork(line, transport->creator);
+            goto failed;
+        }
     }
+    /* The egress can close the DNS line before this outer Init returns. */
+    tunnelSelectUpStreamInit(transport->creator, line, transport->egress);
+    if (! lineCanStartWork(line, transport->creator))
+        goto failed;
     lineUnref(line);
-    if (! alive)
-    {
-        dnsTransportSetError(ECONNREFUSED);
-        return -1;
-    }
     dnsTransportAdmitAfterInit(socket);
     if (socket->tcp && ! socket->transport_established)
     {
@@ -409,6 +405,10 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
         return -1;
     }
     return 0;
+failed:
+    lineUnref(line);
+    dnsTransportSetError(ECONNREFUSED);
+    return -1;
 }
 
 static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, size_t length, int flags,
@@ -663,14 +663,18 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
     assert(query->raw == NULL || query->on_line == NULL);
     if (query->domain == NULL || query->domain[0] == '\0' || (query->raw == NULL && query->on_line == NULL))
         return ARES_EFORMERR;
-    if (transport->quiesced || (query->on_line != NULL && ! lineCanStartWork(line, query->tunnel)))
+    if (transport->quiesced)
         return ARES_ECANCELLED;
+    /* Immediate line-bound submission checks admission in the line API.
+     * Only the deferred path acquires its own line reference here. */
     if (tunnelDispatchCanStartBatch(line))
         return dnsTransportSubmitQuery(transport, line, query);
+    if (query->on_line != NULL && ! lineCanStartWork(line, query->tunnel))
+        return ARES_ECANCELLED;
 
     /* A virtual socket can open and immediately close its own DNS line.
-     * Enter c-ares outside the submitting tunnel's traversal, even if a
-     * full dispatcher would refuse the new line's first Init. */
+     * Enter c-ares outside the submitting tunnel's traversal so the new
+     * line's Init can run before the socket closes. */
     const size_t available    = kDnsTransportMaxQueryCharge - transport->pending_query_charge;
     const size_t domain_size  = stringLength(query->domain) + 1;
     const size_t service_size = query->service == NULL ? 0 : stringLength(query->service) + 1;

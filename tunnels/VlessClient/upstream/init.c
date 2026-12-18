@@ -14,8 +14,7 @@ void vlessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! vlessclientApplyTargetContext(t, l)))
     {
-        vlessclientLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, vlessclientCleanup);
         return;
     }
     assert(target->proto_tcp != target->proto_udp);

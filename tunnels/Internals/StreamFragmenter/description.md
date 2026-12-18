@@ -149,12 +149,13 @@ through their normal paths.
 
 Set `wait-for-est: false` to allow scheduling and upstream delivery before Est.
 
-The first downstream Est starts the timed eligibility window and is forwarded
-immediately. The startup gate remains closed during that notification: nested
-Payload, Resume or Est cannot release data or start a fragment-delay timer. After
-forwarding returns on the live line, scheduling begins at the FIFO head. Duplicate Est notifications still forward but do not restart either the
-eligibility window or fragment delays. Pause/Resume update source pressure without changing
-fragment scheduling.
+The first downstream Est starts the timed eligibility window. The node
+forwards it immediately and keeps the startup gate closed during that
+notification. If callbacks are pending, the first slice waits for them.
+A source closing during Est can therefore cancel the queued job before
+any bytes leave the fragmenter. Duplicate Est notifications still forward
+without restarting eligibility or delays. Pause and Resume update source
+pressure without changing fragment scheduling.
 
 This can keep configured delays from being consumed while a following TCP
 transport connects. It requires a genuine downstream Est to release input; no
@@ -166,23 +167,24 @@ so this setting does not guarantee packet boundaries or spacing on the wire.
 
 ### FIFO, pressure, and shutdown
 
-One FIFO owns all retained upstream payloads, including its active head. Bypassed
-payloads and arrivals after eligibility ends remain behind older work. Reentrant
-arrivals cannot overtake an active job's remainder.
+The per-line FIFO owns pending jobs and the active remainder. The worker delivers
+later input after the current handler returns. Only jobs retained by the
+fragmenter count against its limits. Bypassed payloads and arrivals after
+eligibility ends still follow older work.
 
 Pause/Resume are advisory. Upstream notifications forward transparently, including
 duplicates. Downstream notifications combine with local backlog pressure before
 notifying the source. Due fragments and ready FIFO work do not wait for Resume. The next
 fragment's delay starts only after the previous fragment is forwarded.
 
-Once shaping eligibility ends, or initial TLS handling finishes, the node
-permanently bypasses itself for that line after the startup wait, retained work,
-timer, and local pressure have settled. It destroys and zeros its line state
-before bypassing; later callbacks skip it. An incomplete TLS candidate still
-finishes or times out even if its selection scope has expired. Timed stream
-eligibility is checked on input or drain; no timer is added solely to retire an
-idle line. Disabled shaping can bypass during Init with `wait-for-est: false`,
-or after the first Est and queued input have settled with the default wait.
+After shaping eligibility ends or initial TLS handling finishes, the node
+switches to transparent forwarding once the startup wait, retained work,
+timer, feedback and local pressure have settled. It clears shaping state
+but stays in the path for later callbacks, including Finish. An incomplete
+TLS candidate still finishes or times out after selection expiry. Timed
+eligibility is checked on input or drain. Disabled shaping can become
+transparent after submitting Init with `wait-for-est: false`, or after
+the first Est and queued input have settled with the default wait.
 
 The fixed per-line budget includes waiting jobs and the active remainder:
 
@@ -201,14 +203,14 @@ to the next node. The local hold clears automatically at the low watermarks.
 The source stays paused while either this hold or the latest downstream Pause
 remains active; neither reason releases the other. Downstream notifications,
 including repeats, forward while the local hold is clear. Once local shaping
-retires, the matched source pressure remains in effect through permanent bypass.
+retires, a received Pause stays in effect through transparent forwarding.
 
 Admission overflow or recoverable job/timer setup refusal closes this connection
 in both directions. It never drops arbitrary TCP bytes while leaving the
-connection open. A received Finish cancels the timer, discards all retained
-payloads, clears local state, and forwards only away from its sender. There is
-no delayed flush after Finish. The node borrows its normal line; its creator
-owns line destruction and shutdown drain.
+connection open. A received Finish cancels the timer and any pending wake,
+discards all retained payloads, clears local state and forwards only away
+from its sender. The node borrows its normal line. The source owns shutdown
+drain and the dispatcher releases the line after all participants retire.
 
 ### Buffers and splice
 
@@ -221,10 +223,11 @@ handed onward directly. TLS inspection materializes only a bounded prefix throug
 the same range helpers; later opaque splice wrappers can pass through unchanged.
 No generic byte accessor reads pipe metadata as payload.
 
-Only one timer is published per line, for either assembly or fragment delay. All state, timers, and buffer
-recycling belong to that line's event worker. Callback continuations hold a line
-reference and stop after logical death. Generic worker quiescence detaches timers
-before owner-line drain releases retained buffers and timer handles.
+Only one timer is published per line, for either assembly or fragment delay.
+When a write leaves queued callbacks, a worker wake lets feedback reach the
+node before it starts a later delay or releases the local hold. This also
+covers a Pause triggered by the final write. Quiescence detaches timers
+and wakes before owner drain releases the retained buffers and timer handles.
 
 ### Acknowledgements
 

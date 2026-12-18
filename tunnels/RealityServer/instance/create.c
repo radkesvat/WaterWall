@@ -9,13 +9,14 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnPayloadU = &realityserverTunnelUpStreamPayload;
     t->fnPauseU   = &realityserverTunnelUpStreamPause;
     t->fnResumeU  = &realityserverTunnelUpStreamResume;
-    t->fnInitD    = &realityserverTunnelDownStreamInit;
     t->fnEstD     = &realityserverTunnelDownStreamEst;
     t->fnFinD     = &realityserverTunnelDownStreamFinish;
     t->fnPayloadD = &realityserverTunnelDownStreamPayload;
     t->fnPauseD   = &realityserverTunnelDownStreamPause;
     t->fnResumeD  = &realityserverTunnelDownStreamResume;
 
+    t->onWorkerQuiesce = &realityserverTunnelOnWorkerQuiesce;
+    t->onWorkerStop    = &realityserverTunnelOnWorkerStop;
     t->onChain   = &realityserverTunnelOnChain;
     t->onDestroy = &realityserverTunnelDestroy;
 }
@@ -122,5 +123,7 @@ tunnel_t *realityserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    ts->workers_count = getWorkersCount();
+    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
     return t;
 }

@@ -1,25 +1,85 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-/* Nested input settles before returning to the active parser. Otherwise
- * drain complete datagrams before settling the incomplete suffix. */
-static bool settleUdpInput(trojanclient_lstate_t *ls)
+/* A yielded suffix and a partial datagram share the same charge limit. */
+static void settleUdpInput(trojanclient_lstate_t *ls)
 {
     if (bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))
-        return true;
+        return;
 
     LOGW("TrojanClient: closing connection: retained input charge limit exceeded "
          "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
          bufferreaderCharge(&ls->reader),
          (unsigned) kTrojanClientMaxInputCharge);
     trojanclientCloseLine(ls->tunnel, ls->line, kTrojanClientCloseInternal);
-    return false;
+}
+
+/* Keep a coalesced wire suffix in the bounded reader. Its complete
+ * datagrams remain admitted through Pause. A later turn waits for older
+ * application deliveries. Only that wake needs to recheck both slots.
+ * A downstream application handoff cannot reenter the carrier or deliver
+ * reverse Finish until the enclosing callback returns. */
+static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls);
+
+static void continueInput(void *userdata)
+{
+    trojanclient_lstate_t *ls = userdata;
+    line_t                *l  = ls->line;
+    tunnel_t              *t  = ls->tunnel;
+    if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
+        return;
+    if (! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(ls->application_line))
+    {
+        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+        return;
+    }
+    runInput(t, l, ls);
+}
+
+static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
+{
+    assert(ls->kind == kTrojanClientLineKindUdpCarrier);
+    line_t *application = ls->application_line;
+    const bool independent = tunnelDispatchCanStartBatch(l);
+    unsigned remaining = kTrojanUdpBurst;
+    for (;;)
+    {
+        if (bufferreaderLength(&ls->reader) != 0 &&
+            (remaining-- == 0 || linePendingDispatchCount(application) >= kTrojanUdpBurst))
+        {
+            if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            {
+                trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+                return;
+            }
+            break;
+        }
+        const socks_address_result_t header = trojanclientReadUdpHeader(ls);
+        if (UNLIKELY(header == kSocksAddressInvalid))
+        {
+            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+            return;
+        }
+        if (header == kSocksAddressNeedMore || ! bufferreaderBodyReady(&ls->reader, ls->body_length))
+            break;
+        sbuf_t *body = trojanclientExtractUdpBody(ls);
+        /* Parser cursor and accounting are committed before any reentrant callback. */
+        tunnelPrevDownStreamPayload(t, application, body);
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+            remaining = 0;
+    }
+    settleUdpInput(ls);
 }
 
 void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kTrojanClientPhaseClosed);
+    if (ls->phase == kTrojanClientPhaseClosed)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
@@ -45,34 +105,10 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
         return;
     }
-    if (ls->receiving)
+    if (wloopDeferPending(&ls->input_wake))
     {
-        discard settleUdpInput(ls);
+        settleUdpInput(ls);
         return;
     }
-    assert(ls->kind == kTrojanClientLineKindUdpCarrier);
-    line_t *application = ls->application_line;
-    lineRef(l);
-    lineRef(application);
-    ls->receiving = true;
-    /* A nested call appends behind older bytes. Drain all complete frames
-     * through Pause. Closing either side destroys the owned carrier. */
-    while (lineIsAlive(l))
-    {
-        const socks_address_result_t header = trojanclientReadUdpHeader(ls);
-        if (UNLIKELY(header == kSocksAddressInvalid))
-        {
-            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-            break;
-        }
-        if (header == kSocksAddressNeedMore || ! bufferreaderBodyReady(&ls->reader, ls->body_length))
-            break;
-        sbuf_t *body = trojanclientExtractUdpBody(ls);
-        /* Parser cursor and accounting are committed before any reentrant callback. */
-        tunnelPrevDownStreamPayload(t, application, body);
-    }
-    if (lineIsAlive(l) && settleUdpInput(ls))
-        ls->receiving = false;
-    lineUnref(application);
-    lineUnref(l);
+    runInput(t, l, ls);
 }

@@ -21,6 +21,6 @@ void vmessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         vmessclientCloseLine(t, l, kVmessClientCloseInternal);
         return;
     }
-    if (vmessclientQueueInput(ls, &ls->pending_down, buf))
+    if (vmessclientAdmitInput(ls, &buf, NULL))
         vmessclientReceive(t, l);
 }

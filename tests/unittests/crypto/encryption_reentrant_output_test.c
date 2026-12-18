@@ -1,8 +1,8 @@
 /*
  * Covers: EncryptionClient/Server retain explicit direction and borrowed-line lifetime.
- * Setup: real pooled line, worker pool and AEAD; the first output synchronously closes
- * through the opposite Finish callback and the previous endpoint destroys its line.
- * Cases: nested stream input order, admission and close during encoding or coalesced decryption; empty stream input
+ * Setup: real pooled line, worker pool and AEAD. A receiving endpoint requests local
+ * close at the first output. Dispatch retires the participants through Finish.
+ * Cases: queued stream input order and close during encoding or coalesced decryption; empty stream input
  * discard; datagram boundaries, limits, malformed records and per-line selection on mixed input.
  * Checks: correctly directed output, exact plaintext, no output after close, zero
  * state and complete release of the original input and remaining buffered records.
@@ -10,33 +10,32 @@
  * waterwall.encryptionserver_reentrant_output_unit
  */
 #if defined(TEST_ENCRYPTION_CLIENT)
+#include "EncryptionClient/interface.h"
 #include "EncryptionClient/structure.h"
+#define nodeGet             nodeEncryptionClientGet
 #define encryption_tstate_t encryptionclient_tstate_t
 #define encryption_lstate_t encryptionclient_lstate_t
-#define initialize          encryptionclientTunnelUpStreamInit
-#define encodePayload       encryptionclientTunnelUpStreamPayload
-#define decodePayload       encryptionclientTunnelDownStreamPayload
-#define finishUp            encryptionclientTunnelUpStreamFinish
-#define finishDown          encryptionclientTunnelDownStreamFinish
+#define encodePayload       tunnelUpStreamPayload
+#define decodePayload       tunnelDownStreamPayload
 #define ENCODE_UPSTREAM     true
 #elif defined(TEST_ENCRYPTION_SERVER)
+#include "EncryptionServer/interface.h"
 #include "EncryptionServer/structure.h"
+#define nodeGet             nodeEncryptionServerGet
 #define encryption_tstate_t encryptionserver_tstate_t
 #define encryption_lstate_t encryptionserver_lstate_t
-#define initialize          encryptionserverTunnelUpStreamInit
-#define encodePayload       encryptionserverTunnelDownStreamPayload
-#define decodePayload       encryptionserverTunnelUpStreamPayload
-#define finishUp            encryptionserverTunnelUpStreamFinish
-#define finishDown          encryptionserverTunnelDownStreamFinish
+#define encodePayload       tunnelDownStreamPayload
+#define decodePayload       tunnelUpStreamPayload
 #define ENCODE_UPSTREAM     false
 #else
 #error "select an Encryption tunnel test role"
 #endif
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
+#include "net/datagram_peer.h"
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
 static tunnel_t        *prev, *encryption, *next;
 static bool             encoding, close_on_output;
 static unsigned         outputs, finishes;
@@ -49,7 +48,7 @@ static void ownerFinish(tunnel_t *t, line_t *line)
 {
     twfRequire(t == prev, "Finish reached the wrong owner");
     ++finishes;
-    lineDestroy(line);
+    twfRequire(lineIsAlive(line), "retired owner received Finish");
 }
 
 static void tailFinish(tunnel_t *t, line_t *line)
@@ -61,14 +60,8 @@ static void tailFinish(tunnel_t *t, line_t *line)
 
 static void closeFromOutput(tunnel_t *t, line_t *line)
 {
-    if (t == next)
-        finishDown(encryption, line);
-    else
-    {
-        /* The upstream Finish precedes retirement by the creator. */
-        finishUp(encryption, line);
-        lineDestroy(line);
-    }
+    tunnelCloseFrom(t, line, NULL);
+    twfRequire(lineIsAlive(line) && ! lineCanStartWork(line, t), "close did not retire the receiver");
 }
 
 static void capture(tunnel_t *t, line_t *line, sbuf_t *buffer)
@@ -147,11 +140,10 @@ static void tailInit(tunnel_t *t, line_t *line)
 
 static line_t *newLine(uint8_t source_protocol, uint8_t destination_protocol)
 {
-    line_t *line = twfLinePoolCreateLine(&lines);
+    line_t *line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), destination_protocol);
-    lineRef(line);
-    initialize(encryption, line);
+    tunnelNextUpStreamInit(prev, line);
     return line;
 }
 
@@ -165,10 +157,9 @@ static line_t *begin(bool encode)
 
 static void retire(line_t *line)
 {
-    finishUp(encryption, line);
-    lineDestroy(line);
+    tunnelCloseFrom(prev, line, NULL);
     twfRequireLineStateZeroed(line, encryption, "Finish retained Encryption line state");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     twfRequireNoLeakedBuffers();
 }
 
@@ -178,7 +169,7 @@ static void endClosed(line_t *line)
                "output close did not stop after one record and one Finish");
     twfRequireLineStateZeroed(line, encryption, "output close retained Encryption line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "output close leaked a temporary line reference");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     twfRequireNoLeakedBuffers();
 }
 
@@ -229,6 +220,9 @@ static void testEmptyInput(void)
     line_t *line       = newLine(IP_PROTO_TCP, kAddressContextTransportTcp);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), IP_PROTO_UDP);
     encodePayload(encryption, line, bufferpoolGetSmallBuffer(env.pool));
+    decodePayload(encryption, line, bufferpoolGetSmallBuffer(env.pool));
+    encryption_lstate_t *ls = lineGetState(line, encryption);
+    twfRequire(bufferstreamGetEntryCount(&ls->read_stream) == 0, "empty stream delivery retained a buffer");
     twfRequire(lineIsAlive(line) && outputs == 0 && finishes == 0,
                "empty application input emitted a record or closed the line");
     retire(line);
@@ -266,10 +260,11 @@ static void captureStream(tunnel_t *t, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (++outputs == 1)
     {
-        /* A synchronous reply causes the application to write again, before the second record. */
+        /* The reply reverses direction and waits for this traversal to finish. */
         sbuf_t *reply = streamBytes("R");
         twfRequire(encryptionEncodeFrame(ts->algorithm, ts->key, &reply) == kWCryptoOk, "could not encode reply");
         decodePayload(encryption, line, reply);
+        twfRequire(outputs == 1 && stream_length == 4, "reverse reply interrupted the first record");
         if (close_on_output)
             closeFromOutput(t, line);
     }
@@ -298,52 +293,136 @@ static void testStreamReentry(bool close)
     retire(line);
 }
 
-static bool test_charge_limit;
-
-static void fillStreamBacklog(tunnel_t *t, line_t *line, sbuf_t *buf)
+static sbuf_t *wireRecord(const char *text)
 {
-    twfRequire(t == (ENCODE_UPSTREAM ? next : prev), "stream output reversed direction");
-    lineReuseBuffer(line, buf);
+    const encryption_tstate_t *ts  = tunnelGetState(encryption);
+    sbuf_t                    *buf = streamBytes(text);
+    twfRequire(encryptionEncodeFrame(ts->algorithm, ts->key, &buf) == kWCryptoOk, "fixture record failed");
+    return buf;
+}
+
+static void nestedStream(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    const bool upstream = encoding == ENCODE_UPSTREAM;
+    twfRequire(t == (upstream ? next : prev), "nested stream changed direction");
+    const encryption_tstate_t *ts = tunnelGetState(encryption);
+    if (encoding)
+        twfRequire(encryptionDecodeFrame(ts->algorithm, ts->key, buf) == kWCryptoOk, "invalid nested ciphertext");
+    twfRequire(stream_length + sbufGetLength(buf) < sizeof(stream_output), "nested output overflow");
+    memoryCopy(stream_output + stream_length, sbufGetRawPtr(buf), sbufGetLength(buf));
+    stream_length += sbufGetLength(buf);
+    stream_output[stream_length] = '\0';
     ++outputs;
-    if (outputs == 1)
+    lineReuseBuffer(line, buf);
+    if (reentrant_input != NULL)
     {
-        /* Admit either exactly 2 MiB of plaintext or eight bytes in a large allocation. */
-        const size_t bytes    = test_charge_limit ? 8 : 2U * 1024U * 1024U;
-        const size_t capacity = test_charge_limit ? 7U * 1024U * 1024U : bytes;
-        sbuf_t      *nested   = bufferpoolGetBestFit(env.pool, capacity, kEncryptionFramePrefixSize);
-        sbufSetLength(nested, bytes);
-        memoryZero(sbufGetMutablePtr(nested), bytes);
-        encodePayload(encryption, line, nested);
-        twfRequire(lineIsAlive(line) && outputs == 1, "eligible nested input was refused or emitted inline");
-    }
-    else if (outputs == 3)
-    {
-        /* Two original records are complete. The active nested input has lost
-         * four logical bytes, but its full allocation still belongs to the writer. */
-        encodePayload(encryption, line, streamBytes("1234"));
-        twfRequire(lineIsAlive(line), "the first nested record did not release its byte allowance");
-        sbuf_t *extra =
-            bufferpoolGetBestFit(env.pool, test_charge_limit ? 1024U * 1024U : 1, kEncryptionFramePrefixSize);
-        sbufSetLength(extra, 1);
-        sbufWrite(extra, "x", 1);
-        encodePayload(encryption, line, extra);
-        twfRequire(! lineIsAlive(line), "active nested suffix escaped its backlog limit");
+        sbuf_t *nested  = reentrant_input;
+        reentrant_input = NULL;
+        if (encoding)
+            encodePayload(encryption, line, nested);
+        else
+            decodePayload(encryption, line, nested);
+        twfRequire(outputs == 1 && finishes == 0 && linePendingDispatchCount(line) == 1,
+                   "nested input reentered the active record drain or skipped its FIFO position");
     }
 }
 
-static void testStreamBacklog(bool charge)
+static void testNestedStream(bool encode, bool invalid)
 {
-    twfSetCase(charge ? "Encryption counts the allocation of an active nested input"
-                      : "Encryption counts the remaining bytes of an active nested input");
-    line_t *line      = begin(true);
-    test_charge_limit = charge;
-    prev->fnPayloadD = next->fnPayloadU = fillStreamBacklog;
-    encodePayload(encryption, line, streamBytes("ABCDEFGH"));
-    twfRequire(! lineIsAlive(line) && outputs == 3 && finishes == 2, "backlog refusal did not close both sides once");
-    twfRequireLineStateZeroed(line, encryption, "backlog refusal retained Encryption state");
-    twfRequireEqualU32(twfLineRefCount(line), 1, "backlog refusal leaked a line reference");
-    lineUnref(line);
-    twfRequireNoLeakedBuffers();
+    twfSetCase("Encryption serializes nested input behind complete older records");
+    line_t *line     = begin(encode);
+    prev->fnPayloadD = next->fnPayloadU = nestedStream;
+    stream_length                       = 0;
+    reentrant_input                     = encode ? streamBytes("xy") : wireRecord("N");
+    if (invalid)
+        sbufGetMutablePtr(reentrant_input)[sbufGetLength(reentrant_input) - 1] ^= 1;
+    if (encode)
+        encodePayload(encryption, line, streamBytes("ABCDEFGH"));
+    else
+    {
+        sbuf_t *first  = wireRecord("ABCD");
+        sbuf_t *second = wireRecord("EF");
+        sbufConcatNoCheck(first, second);
+        lineReuseBuffer(line, second);
+        decodePayload(encryption, line, first);
+    }
+    twfRequireEqualText(stream_output,
+                        encode    ? "ABCDEFGHxy"
+                        : invalid ? "ABCDEF"
+                                  : "ABCDEFN",
+                        "nested stream FIFO or refusal");
+    if (invalid)
+    {
+        twfRequire(outputs == 2 && finishes == 2, "bad nested record did not close both neighbors");
+        twfReleaseObservedLine(line);
+        twfRequireNoLeakedBuffers();
+    }
+    else
+    {
+        twfRequire(outputs == 3 && finishes == 0, "nested stream stalled or closed");
+        retire(line);
+    }
+}
+
+static void testStreamTail(void)
+{
+    twfSetCase("Encryption settles retained ciphertext and discards a truncated suffix on Finish");
+    line_t *line  = begin(false);
+    sbuf_t *wire  = wireRecord("AB");
+    sbuf_t *large = bufferpoolGetBestFit(env.pool, 1024U * 1024U, kEncryptionFramePrefixSize);
+    sbufMoveTo(large, wire, 6);
+    decodePayload(encryption, line, large);
+    const encryption_lstate_t *ls = lineGetState(line, encryption);
+    twfRequire(bufferstreamGetLength(&ls->read_stream) == 6 &&
+                   bufferstreamGetCharge(&ls->read_stream) < 1024U * 1024U && outputs == 0,
+               "partial record pinned the full input allocation");
+    lineReuseBuffer(line, wire);
+    retire(line);
+}
+
+enum
+{
+    kQueuedPlaintextBytes = 3U * 1024U * 1024U
+};
+
+static size_t delivered_bytes;
+
+static void measureStream(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    const encryption_tstate_t *ts = tunnelGetState(encryption);
+    twfRequire(t == (ENCODE_UPSTREAM ? next : prev), "encoder reversed large output");
+    twfRequire(encryptionDecodeFrame(ts->algorithm, ts->key, buf) == kWCryptoOk, "large record failed authentication");
+    twfRequire(sbufGetLength(buf) > 0 && sbufGetLength(buf) <= ts->max_frame_payload,
+               "large write violated the record size limit");
+    delivered_bytes += sbufGetLength(buf);
+    lineReuseBuffer(line, buf);
+    if (++outputs != 1)
+        return;
+
+    sbuf_t *pending = bufferpoolGetBestFit(env.pool, 9U * 1024U * 1024U, kEncryptionFramePrefixSize);
+    sbufSetLength(pending, kQueuedPlaintextBytes);
+    memoryZero(sbufGetMutablePtr(pending), kQueuedPlaintextBytes);
+    encodePayload(encryption, line, pending);
+    twfRequire(outputs == 1 && ! finishes && linePendingDispatchCount(line) == 1,
+               "large input interrupted the current encoder");
+}
+
+static void testQueuedStream(void)
+{
+    twfSetCase("Encryption applies the record size limit when queued plaintext reaches the encoder");
+    encryption_tstate_t *ts = tunnelGetState(encryption);
+    ts->max_frame_payload   = kEncryptionHardMaxFramePayload;
+    line_t *line            = begin(true);
+    delivered_bytes         = 0;
+    prev->fnPayloadD = next->fnPayloadU = measureStream;
+    const size_t bytes                  = ts->max_frame_payload + 1U;
+    sbuf_t      *input                  = bufferpoolGetBestFit(env.pool, bytes, kEncryptionFramePrefixSize);
+    sbufSetLength(input, bytes);
+    memoryZero(sbufGetMutablePtr(input), bytes);
+    encodePayload(encryption, line, input);
+    twfRequire(lineIsAlive(line) && ! finishes && delivered_bytes == bytes + kQueuedPlaintextBytes,
+               "large queued input was refused or truncated");
+    retire(line);
 }
 
 static sbuf_t *makeDatagram(uint32_t length, bool wire)
@@ -387,6 +466,58 @@ static void testMixedDestinationMode(void)
     retire(stream);
 }
 
+static const char *const peers[] = {"192.0.2.7", "2001:db8::8", "192.0.2.9"};
+
+static void captureReply(tunnel_t *owner, line_t *line, sbuf_t *buf)
+{
+    address_context_t sender = {0}, expected = {0};
+    twfRequire(outputs < ARRAY_SIZE(peers) && addresscontextSetIpAddressPort(&expected, peers[outputs], 8010 + outputs),
+               "invalid or duplicated reply");
+    twfRequire(datagramPeerTake(buf, &sender) && sender.port == expected.port &&
+                   ipAddrEqualsExact(&sender.ip_address, &expected.ip_address) && ! datagramPeerTake(buf, &sender),
+               "Encryption lost or corrupted a UDP reply sender");
+    captureDatagram(owner, line, buf);
+}
+
+static void testReplySender(void)
+{
+    twfSetCase("Encryption preserves UDP sender through tag growth, in-place delivery and short headroom");
+    encoding = ! ENCODE_UPSTREAM;
+    outputs = finishes             = 0;
+    prev->fnPayloadD               = captureReply;
+    line_t *line                   = twfObservedLine(prev);
+    line->wants_datagram_peer      = true;
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    twfRequire(addresscontextSetIpAddressPortProtocol(destination, "192.0.2.1", 53, IP_PROTO_UDP), "invalid route");
+    tunnelNextUpStreamInit(prev, line);
+    for (unsigned i = 0; i < ARRAY_SIZE(peers); ++i)
+    {
+        sbuf_t *buf;
+        if (encoding)
+        {
+            buf = bufferpoolGetSmallBuffer(env.pool);
+            if (i == 2)
+                buf->data = buf->head + sizeof(datagram_peer_t);
+            expected_length = i == 0 ? sbufGetWritableCapacity(buf) : i == 1 ? 17 : 0;
+            twfRequire(expected_length <= kEncryptionHardMaxFramePayload, "unexpected small buffer geometry");
+            sbufSetLength(buf, expected_length);
+            sbufWrite(buf, datagram_bytes, expected_length);
+        }
+        else
+        {
+            expected_length = i == 2 ? 0 : 17;
+            buf             = makeDatagram(expected_length, true);
+        }
+        sockaddr_u sender = {0};
+        sockaddrSetIpAddressPort(&sender, peers[i], 8010 + i);
+        datagramPeerStore(buf, &sender);
+        tunnelPrevDownStreamPayload(next, line, buf);
+        twfRequire(outputs == i + 1 && destination->port == 53, "encrypted reply delivery or route changed");
+    }
+    retire(line);
+    prev->fnPayloadD = captureDatagram;
+}
+
 static void testDatagramBoundaries(bool encode)
 {
     twfSetCase("Encryption transfers one record per datagram, including empty and max-size datagrams");
@@ -405,6 +536,11 @@ static void testDatagramBoundaries(bool encode)
         twfRequire(outputs == 3 && lineIsAlive(line) && finishes == 0, "oversized datagram was not dropped whole");
         deliverDatagram(line, 29);
         twfRequireEqualU32(outputs, 4, "valid datagram after oversized input was lost");
+        sbuf_t *short_prefix = makeDatagram(29, false);
+        short_prefix->data   = short_prefix->head;
+        sbufWrite(short_prefix, datagram_bytes, 29);
+        encodePayload(encryption, line, short_prefix);
+        twfRequireEqualU32(outputs, 5, "short datagram headroom lost a record");
     }
     retire(line);
 }
@@ -471,7 +607,7 @@ static void testMalformedDatagrams(void)
         twfRequire(outputs == 0 && finishes == 2 && ! lineIsAlive(line) && lineIsAlive(healthy),
                    "malformed record escaped, failed to close, or disrupted an independent line");
         twfRequireLineStateZeroed(line, encryption, "malformed record retained line state");
-        lineUnref(line);
+        twfReleaseObservedLine(line);
         deliverDatagram(healthy, 6);
         twfRequireEqualU32(outputs, 1, "independent line failed after malformed record");
     }
@@ -483,10 +619,13 @@ int main(void)
     twfRequire(globalstateInitializeSecureRandom(), "secure random initialization failed");
     twfRequire(frandGlobalInit(), "random initialization failed");
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto initialization failed");
-    twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize);
-    prev       = tunnelCreate(NULL, 0, 0);
-    encryption = tunnelCreate(NULL, sizeof(encryption_tstate_t), sizeof(encryption_lstate_t));
-    next       = tunnelCreate(NULL, 0, 0);
+    twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize + sizeof(datagram_peer_t));
+    node_t descriptor             = nodeGet();
+    node_t source                 = {.type = (char *) "Source", .required_padding_left = sizeof(datagram_peer_t)};
+    descriptor.node_settings_json = cJSON_Parse("{\"password\":\"fixture\",\"kdf-iterations\":1}");
+    prev                          = tunnelCreate(&source, 0, 0);
+    encryption                    = descriptor.createHandle(&descriptor);
+    next                          = tunnelCreate(NULL, 0, 0);
     twfRequire(prev != NULL && encryption != NULL && next != NULL, "failed to create Encryption fixture");
     tunnelBind(prev, encryption);
     tunnelBind(encryption, next);
@@ -500,7 +639,12 @@ int main(void)
     encryption_tstate_t *ts = tunnelGetState(encryption);
     ts->algorithm           = kEncryptionAlgorithmChaCha20Poly1305;
     ts->max_frame_payload   = 16;
-    twfLinePoolSetup(&lines, encryption->lstate_size, 4);
+    tunnel_t       *path[]  = {prev, encryption, next};
+    tunnel_chain_t *chain   = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *invalid = twfObservedLine(prev);
+    tunnelNextUpStreamInit(prev, invalid);
+    twfRequire(finishes == 1, "invalid offer reached next or did not close its owner");
+    twfReleaseObservedLine(invalid);
     testEncodeClose();
     testDecodeClose();
     testEmptyInput();
@@ -508,8 +652,11 @@ int main(void)
     ts->max_frame_payload = 4;
     testStreamReentry(false);
     testStreamReentry(true);
-    testStreamBacklog(false);
-    testStreamBacklog(true);
+    testNestedStream(true, false);
+    testNestedStream(false, false);
+    testNestedStream(false, true);
+    testStreamTail();
+    testQueuedStream();
 
     prev->fnPayloadD      = captureDatagram;
     next->fnPayloadU      = captureDatagram;
@@ -518,15 +665,17 @@ int main(void)
     for (size_t i = 0; i < sizeof(datagram_bytes); ++i)
         datagram_bytes[i] = (uint8_t) (i ^ (i >> 8));
     testMixedDestinationMode();
+    testReplySender();
     testDatagramBoundaries(true);
     testDatagramBoundaries(false);
     testDatagramReentry(true);
     testDatagramReentry(false);
     testMalformedDatagrams();
-    twfRequireEqualU32(masterpoolGetCheckedOut(lines.master), 0, "Encryption fixture leaked a line");
-    twfLinePoolTeardown(&lines);
+    twfChainDestroy(chain);
     tunnelDestroy(next);
-    tunnelDestroy(encryption);
+    encryption->onDestroy(encryption, wwLifecycleProcessShutdown());
+    cJSON_Delete(descriptor.node_settings_json);
+    memoryFree(descriptor.type);
     tunnelDestroy(prev);
     twfWorkerEnvTeardown(&env);
     wCryptoGlobalCleanup();

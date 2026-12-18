@@ -333,8 +333,7 @@ static void caseCarrierAdmissionAndDetach(void)
     tosPumpWorker(&f.env, 0);
     twfRequire(f.state->binding_head->pending == pending, "keyless return packet did not occupy the binding slot");
     discard tosSetCurrentWorker(1);
-    tunnelNextUpStreamFinish(f.adapter, carrier);
-    wgAdapterFinish(f.adapter, carrier);
+    tunnelCloseFrom(f.adapter, carrier, wgAdapterFinish);
     twfRequire(f.state->binding_head->pending == NULL &&
                    ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending) &&
                    ! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, pending),
@@ -449,8 +448,132 @@ static void caseRetirementShutdown(wid_t workers, bool completion_pending)
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
 
+static unsigned int published;
+
+typedef enum output_settlement
+{
+    kPublishBoth,
+    kRetireBeforePublish,
+    kStopBeforePublish,
+    kCloseBeforePublish,
+    kCloseOnPublish
+} output_settlement_t;
+
+static void queueFeedback(tunnel_t *receiver, line_t *line)
+{
+    for (unsigned i = 0; i < 65; ++i)
+    {
+        if (tunnelchainIsWorkerPacketLine(receiver->chain, line))
+            tunnelPrevDownStreamEst(receiver, line);
+        else
+            tunnelNextUpStreamResume(receiver, line);
+    }
+}
+
+static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+{
+    const bool inner = tunnelchainIsWorkerPacketLine(receiver->chain, line);
+    twfRequire(line->routing_context.peer_source_port == (inner ? 0 : 42000),
+               "delayed output borrowed unrelated routing metadata");
+    twfRequire(sbufGetRawPtr(packet)[28] == ++published, "busy delivery reordered packets");
+    lineReuseBuffer(line, packet);
+}
+
+static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+{
+    recordHandoff(receiver, line, packet);
+    tunnelCloseFrom(receiver, line, wgAdapterFinish);
+    server_line_t *slot = lineGetState(line, receiver->next);
+    twfRequire(slot->ingress != NULL && line->routing_context.peer_source_port == 42000,
+               "receiver close detached ingress during route restoration");
+}
+
+static void caseBusyOutput(bool inner, output_settlement_t settlement)
+{
+    testCaseSet("WireGuardServer rechecks held publication after dispatcher feedback");
+    wg_server_fixture_t f;
+    wgServerFixtureSetup(&f, 1, "");
+    twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "startup failed");
+    wgServerFixturePump(&f);
+    wgServerFixtureProof(&f);
+    binding_t *binding = f.state->binding_head;
+    line_t    *line    = inner ? tunnelchainGetWorkerPacketLine(f.chain, 0) : f.ingress[0];
+    published          = 0;
+    if (inner)
+    {
+        f.state->ptc->fnInitU    = queueFeedback;
+        f.state->ptc->fnPayloadU = recordHandoff;
+        tunnelNextUpStreamInit(f.server, line);
+    }
+    else
+    {
+        f.adapter->fnEstD     = queueFeedback;
+        f.adapter->fnPayloadD = settlement == kCloseOnPublish ? closeOnHandoff : recordHandoff;
+        tunnelPrevDownStreamEst(f.server, line);
+    }
+    twfRequire(linePendingDispatchCount(line) != 0, "test requires a pending feedback turn");
+    for (unsigned i = 1; i <= 2; ++i)
+    {
+        sbuf_t *packet                = wgServerFixtureUdpPacket(&f, 40001);
+        sbufGetMutablePtr(packet)[28] = (uint8_t) i;
+        if (inner)
+            wireguardserverInner(f.state, packet, binding->peer);
+        else
+        {
+            // Execute the posted job without letting the dispatcher wake run first.
+            held_retirement = (held_retirement_t) {0};
+            wg_submit_hook  = holdRetirementCompletion;
+            twfRequire(
+                wireguardserverOutput(f.state, packet, binding->peer, &binding->ingress->ip, binding->ingress->port),
+                "busy carrier output was refused");
+            wg_submit_hook = NULL;
+            twfRequire(held_retirement.callback != NULL, "missing held output");
+            held_retirement.callback(
+                &f.env.workers[0], held_retirement.arg1, held_retirement.arg2, held_retirement.arg3);
+        }
+    }
+    line->routing_context.peer_source_port = 1111;
+    twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 && atomicLoad(&f.state->dispatch.bytes) > 0,
+               "unsettled authenticated output lost its validation boundary or queue charge");
+    if (settlement == kRetireBeforePublish)
+        wireguardserverRetireBinding(f.state, binding);
+    if (settlement == kStopBeforePublish)
+    {
+        wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
+        twfRequire(published == 0, "shutdown published queued output");
+        return;
+    }
+    if (settlement == kCloseBeforePublish)
+    {
+        lineRef(line);
+        tunnelCloseFrom(f.adapter, line, wgAdapterFinish);
+    }
+    for (unsigned i = 0; i < 5; ++i)
+        wgServerFixturePump(&f);
+    twfRequire(atomicLoad(&f.state->dispatch.count) == 0 && atomicLoad(&f.state->dispatch.bytes) == 0,
+               "output retained its dispatch reservation");
+    if (settlement == kCloseOnPublish)
+        twfRequire(published == 1 && f.ingress[0] == NULL && f.ingress_finished == 1,
+                   "first handoff did not cancel its sibling and release the exact ingress");
+    else
+        twfRequire(published == (settlement == kPublishBoth ? 2 : 0) && line->routing_context.peer_source_port == 1111,
+                   "stale output escaped or publication changed the receiving worker's live route");
+    if (settlement == kCloseBeforePublish)
+    {
+        twfRequire(! lineIsAlive(line) && f.ingress_finished == 1, "late output survived adapter close");
+        lineUnref(line);
+    }
+    wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
+}
+
 int main(void)
 {
+    for (output_settlement_t settlement = kPublishBoth; settlement <= kCloseOnPublish; ++settlement)
+    {
+        caseBusyOutput(false, settlement);
+        if (settlement != kCloseBeforePublish && settlement != kCloseOnPublish)
+            caseBusyOutput(true, settlement);
+    }
     caseMissingAuthority();
     caseConnectionMtu(1500, "", 1420);
     caseConnectionMtu(1280, "", 1280);

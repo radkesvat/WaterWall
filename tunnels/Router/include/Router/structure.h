@@ -68,9 +68,7 @@ typedef struct router_lstate_s
     tunnel_t      *selected; // callable branch entry, including next. NULL until selection.
     uint32_t       sniffed_attributes;
     uint8_t        network_offer;
-    bool           replaying;           // selected Init and its initial FIFO are still running
     bool           preserve_deliveries; // selects the replay storage, even after a branch rewrites the destination
-    bool           pending_pause;       // receiver Pause waiting for the selected branch's Init
 } router_lstate_t;
 
 // Each classification gets independent source and destination lookups.
@@ -139,6 +137,7 @@ bool routerIsKnownConditionKey(const char *key);
 
 // --- line state ---
 void routerLinestateInitialize(router_lstate_t *ls, const address_context_t *dest);
+void routerCleanup(tunnel_t *t, line_t *l);
 void routerLinestateDestroy(line_t *l, router_lstate_t *ls);
 void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match_t match);
 

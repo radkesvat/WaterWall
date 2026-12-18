@@ -30,14 +30,24 @@ wio_t   *wioResolveDeferredEvent(const wevent_t *ev);
 
 /* The wake transport is control infrastructure and remains admissible while normal work closes. */
 bool wloopIOIsControl(const wio_t *io);
+void wloopRetireWakeReader(wio_t *io);
 
 typedef void (*wloop_callback_root_cb)(void *context);
 
-/* Require a live, non-NULL loop and non-NULL callback; context may be NULL. */
+/* Keep the target loop alive through exit. Nested callbacks restore the
+ * caller's exact authority. Only the outer return can settle closes and
+ * a control-only exit cannot start normal service. Context may be NULL. */
 bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
 /* Require a valid WIO. A NULL write callback is an ordinary no-op. */
 bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
+
+/* A synchronous write, direct traversal or cleanup can outlive a nested
+ * callback. Save its loop independently of anything the callback can free. */
+void wloopEnterOperation(void);
+void wloopLeaveOperation(wloop_t *loop);
+void wloopRequestBoundary(wloop_t *loop);
+bool wloopClosePending(const wloop_t *loop);
 
 static inline sbuf_t *wioGetTcpReadBuffer(wio_t *io)
 {

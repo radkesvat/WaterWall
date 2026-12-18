@@ -6,11 +6,10 @@ bool tlsserverLinestateInitialize(tlsserver_lstate_t *ls, SSL_CTX *ssl_ctx, buff
                                   const tlsrecordshaping_config_t *record_shaping, bool verbose)
 {
     *ls = (tlsserver_lstate_t) {
-        .pending_down            = bufferqueueCreate(2),
-        .fallback_probe          = bufferstreamCreate(pool, 0),
-        .fallback_close_draining = false,
-        .shaping_retired         = false,
-        .verbose                 = verbose,
+        .pending_down    = bufferqueueCreate(2),
+        .fallback_probe  = bufferstreamCreate(pool, 0),
+        .shaping_retired = false,
+        .verbose         = verbose,
     };
     bufferbudgetInit(&ls->pending_down_budget,
                      (buffer_budget_cost_t) {kTlsServerPendingPlaintextBytes, 8U * 1024U * 1024U});
@@ -57,6 +56,8 @@ void tlsserverLinestateRelease(tlsserver_lstate_t *ls)
         return;
     }
     ls->resources_released = true;
+    if (wloopDeferPending(&ls->output_wake))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake);
 
     tlsserverDisarmHandshakeDeadline(ls);
     tlsserverCancelShapedOutputTimer(ls);

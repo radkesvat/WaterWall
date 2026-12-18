@@ -66,24 +66,29 @@ Both values are fixed ASCII `5`-byte markers.
 
 - upstream `Init` only initializes local line state
 - upstream `Init` is intentionally delayed toward `next`
-- the continuing path is published before next Init, and every transport `Est` is forwarded promptly, including repeated Est from Init
-- before next Init, the latest upstream Pause is retained; Resume cancels it, including during Init reentry
+- the continuing path is published before next Init, and every transport `Est` is forwarded in order, including repeated Est from Init
+- a Resume received before next Init clears the pending upstream Pause
 - after next Init starts, `Pause` / `Resume` are forwarded transparently in both directions, including repeats
 
-The body coalesced with FISH? and the first post-probe payload retain their FIFO
-position across the FISH! reply, onward Init and nested Est callbacks. Temporary
-input ordering is bounded to 2 MiB and 1,024 buffers, including the body held across Init. It drains
-within the admitted dispatch and does not queue ready data merely for Pause or
-Est. The incomplete probe is at most four bytes; a complete probe can include an application body
-within the separate 2 MiB limit. Close during Init or Est releases older local input before returning.
+Submit the continuing path before replay. A body coalesced with `FISH?`
+stays ahead of bytes arriving during next Init and pending Pause replay.
+The server allows 2 MiB of payload and 8 MiB of buffer charge for the
+first body. Later input waits in the worker FIFO and consumes none of
+that allowance. A partial probe retains at most
+four bytes. The five-byte marker is separate from the body allowance.
 
-Once next Init, any pending Pause replay and all admitted input settle, the server destroys and zeros its line state
-and permanently bypasses itself on that line. This does not wait for Est or Resume. Before that point, an upstream
-Pause retained during setup is replayed after Init unless a newer Pause/Resume already handled it.
+The `FISH!` reply and transport Est notifications queue behind the current
+upstream traversal. Repeated Est still reaches the owner. Application data
+can proceed without waiting for Est. A closing receiver discards any later
+delivery addressed to its retired slot.
+
+After submitting next Init, outstanding Pause and the first body, the
+server switches to transparent forwarding. The worker delivers input
+and signals submitted during Init after that body. The slot stays attached until Finish.
 
 ### Finish And Safety Behavior
 
-- if the probe is invalid, the tunnel destroys its line state first and closes the previous side; next has not been initialized
+- an invalid probe requests managed close toward the initialized previous side
 - a real upstream `Finish` destroys local state and only propagates upstream if `next` was already initialized
 - a real downstream `Finish` destroys local state and propagates downstream toward `prev`
 - if a protocol error occurs before upstream init was sent to `next`, only the previous side is closed because there is no next-side line yet
@@ -97,8 +102,8 @@ marker retains at most four bytes, and the marker does not consume the applicati
 
 After setup and FIFO drain, the client releases its handshake streams and empty queue storage but
 keeps the main-to-selected-child mapping and endpoint flow control needed for payload, pressure and Finish.
-The server destroys and zeros its entire line state, then permanently bypasses itself after backend Init
-and replay settle. Ready payloads preserve their buffers without inspection, materialization or the startup
+The server releases its protocol state after backend Init and replay, then forwards transparently
+until Finish. Ready payloads preserve their buffers without inspection, materialization or the startup
 backlog limit. Server backend initialization still waits for the first application payload, so losing
 candidates create no backend connection. Neither node requests ordinary reads for the established TCP stream.
 

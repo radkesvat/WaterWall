@@ -10,10 +10,8 @@
  * or application-throughput behavior.
  * CTest: waterwall.reverseserver_large_wait_unit
  */
-#include "ReverseServer/structure.h"
-#include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "reverseserver_fixture.h"
 
-static TunnelFlowRoutinePayload receiveApplication;
 static bool                     activation_received;
 
 static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -25,7 +23,8 @@ static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
         sbufShiftRight(buf, 4);
         activation_received = true;
     }
-    receiveApplication(t, line, buf);
+    twfCapture(twfTrace(t), buf);
+    lineReuseBuffer(line, buf);
 }
 
 static void runCase(uint32_t large, uint32_t length, bool local_first, bool available)
@@ -37,32 +36,30 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     uint8_t    *capture    = memoryAllocate(length + 128);
     trace.capture          = capture;
     trace.capture_capacity = length + 128;
-    tunnel_t *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
-    receiveApplication  = prev->fnPayloadD;
+    tunnel_t *prev = twfCreatePrevTunnel(&trace), *next = twfCreatePrevTunnel(&trace);
     activation_received = false;
     prev->fnPayloadD    = stripActivation;
     tunnel_t *reverse   = tunnelCreate(
         NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_worker_state_t), sizeof(reverseserver_lstate_t));
-    tunnelBind(prev, reverse);
-    tunnelBind(reverse, next);
+    twfRequire(reverse != NULL, "missing ReverseServer");
+    tunnel_chain_t         *chain       = serverFixtureChain(prev, next, reverse);
     reverseserver_tstate_t *ts          = tunnelGetState(reverse);
     uint8_t                 handshake[] = {1, 2, 3};
     ts->handshake_bytes                 = handshake;
     ts->handshake_length                = sizeof(handshake);
     ts->activation_min_size = ts->activation_max_size = 4;
-    line_t *u = twfLineCreate(reverse->lstate_size), *d = twfLineCreate(reverse->lstate_size);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(u), IP_PROTO_TCP);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(d), IP_PROTO_TCP);
-    reverseserverTunnelUpStreamInit(reverse, d);
+    line_t *u = createTcpLine(next), *d = createTcpLine(prev);
+    tunnelNextUpStreamInit(d->dispatch_owner, d);
     if (local_first)
-        reverseserverTunnelDownStreamInit(reverse, u);
+        tunnelNextUpStreamInit(u->dispatch_owner, u);
     const uint64_t limit = kReverseServerPendingBytes;
     if (available)
     {
         sbuf_t *hello = bufferpoolGetSmallBuffer(env.pool);
         sbufWrite(hello, handshake, sizeof(handshake));
         sbufSetLength(hello, sizeof(handshake));
-        reverseserverTunnelUpStreamPayload(reverse, d, hello);
+        tunnelNextUpStreamPayload(d->dispatch_owner, d, hello);
+        settleReplay();
     }
     sbuf_t *buf     = bufferpoolGetLargeBuffer(env.pool);
     buf             = sbufReserveSpace(buf, length + (local_first ? 0 : sizeof(handshake)));
@@ -74,9 +71,9 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
         bytes[prefix + i] = (uint8_t) i;
     sbufSetLength(buf, length + prefix);
     if (local_first)
-        reverseserverTunnelDownStreamPayload(reverse, u, buf);
+        tunnelNextUpStreamPayload(u->dispatch_owner, u, buf);
     else
-        reverseserverTunnelUpStreamPayload(reverse, d, buf);
+        tunnelNextUpStreamPayload(d->dispatch_owner, d, buf);
     if (! available && length > limit)
     {
         twfRequire(trace.next_finish + trace.prev_finish == 1, "waiting overflow did not close");
@@ -91,28 +88,26 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
             {
                 sbufWrite(peer, handshake, sizeof(handshake));
                 sbufSetLength(peer, sizeof(handshake));
-                reverseserverTunnelUpStreamPayload(reverse, d, peer);
+                tunnelNextUpStreamPayload(d->dispatch_owner, d, peer);
             }
             else
             {
                 lineReuseBuffer(u, peer);
-                reverseserverTunnelDownStreamInit(reverse, u);
+                tunnelNextUpStreamInit(u->dispatch_owner, u);
             }
         }
+        settleReplay();
         twfRequire(trace.capture_len == length, "paired forwarding lost bytes");
         for (uint32_t i = 0; i < length; ++i)
             twfRequire(capture[i] == (uint8_t) i, "paired forwarding reordered bytes");
     }
-    reverseserver_lstate_t *user_state    = lineGetState(u, reverse);
-    reverseserver_lstate_t *reverse_state = lineGetState(d, reverse);
-    if (reverse_state->reverse_line)
-        reverseserverTunnelUpStreamFinish(reverse, d);
-    if (user_state->user_line)
-        reverseserverTunnelDownStreamFinish(reverse, u);
-    twfRequireLineStateZeroed(u, reverse, "local cleanup leaked state");
-    twfRequireLineStateZeroed(d, reverse, "reverse cleanup leaked state");
-    twfLineDestroy(u);
-    twfLineDestroy(d);
+    if (lineIsAlive(d))
+        tunnelCloseFrom(prev, d, NULL);
+    if (lineIsAlive(u))
+        tunnelCloseFrom(next, u, NULL);
+    twfReleaseObservedLine(u);
+    twfReleaseObservedLine(d);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     tunnelDestroy(reverse);

@@ -34,6 +34,6 @@ void    easyExpect(easy_fixture_t *f, sbuf_t *buf, const void *bytes, uint32_t l
 void    easyWatch(sbuf_t *buf);
 void    easyRequireDisposed(void);
 void    testHeaderSplice(bool splice);
-void    testBridgeAndBlackHoleSplice(bool splice);
+void    testBridgeSplice(bool splice);
 void    testUserControllerSplice(bool splice);
 void    testJunkSplice(bool splice);

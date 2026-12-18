@@ -3,7 +3,6 @@ add_library(GnsServer STATIC
   instance/node.c
   common/output.c
   upstream/init.c
-  upstream/est.c
   upstream/payload.c
   upstream/pause.c
   upstream/resume.c

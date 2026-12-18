@@ -37,9 +37,9 @@ order.
 - Every carrier line holds at most one ENet connection. The stream line toward
   `next` is created when ENet has accepted the connection, not when the first
   datagram arrives. It carries the carrier's source and destination addresses
-  and is marked as a stream. If the carrier reports readiness before the service
-  line exists, the service receives that `Est` after its `Init`. Each side receives
-  the other side's transport readiness once per association.
+  and is marked as a stream. Once the service reports `Est`, the server
+  passes readiness downstream on the carrier once. The server can send
+  stream bytes after service Init as flow control permits, before Est.
 - The remote side is `EnetClient`, or any ENet 1.3 application that uses the
   library defaults (no checksum, no compression) and exchanges reliable packets
   on channel 0.

@@ -12,33 +12,12 @@ void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
     case kSocks5ServerLineKindControlTcp:
         if (sbufGetLength(buf) == 0 || ls->phase == kSocks5ServerPhaseClosing ||
-            ls->phase == kSocks5ServerPhaseUdpControl)
+            ls->phase == kSocks5ServerPhaseUdpControl || ls->phase == kSocks5ServerPhaseConnectStarting)
         {
             lineReuseBuffer(l, buf);
             return;
         }
-        // Convert before nested handshake input can join the parser's FIFO.
-        if (ls->phase != kSocks5ServerPhaseTcpEstablished)
-        {
-            buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        }
-        if (ls->input_draining)
-        {
-            discard socks5serverQueueControl(t, l, buf, true);
-            return;
-        }
-        if (ls->phase == kSocks5ServerPhaseTcpEstablished && ! ls->control_draining &&
-            bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferstreamIsEmpty(&ls->in_stream))
-        {
-            tunnelNextUpStreamPayload(t, l, buf);
-            return;
-        }
-        if (ls->phase == kSocks5ServerPhaseConnectStarting || ls->phase == kSocks5ServerPhaseTcpEstablished)
-        {
-            if (socks5serverQueueControl(t, l, buf, true))
-                discard socks5serverDrainControl(t, l);
-            return;
-        }
+        buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
         bufferstreamPush(&ls->in_stream, buf);
         discard socks5serverControlDrainInput(t, l, ls);
         return;

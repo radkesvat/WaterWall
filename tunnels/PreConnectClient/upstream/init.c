@@ -4,9 +4,11 @@
 
 static void openDirectly(tunnel_t *t, line_t *application)
 {
-    preconnectclientLinestateDestroy(lineGetState(application, t));
-    tunnelBypassLine(t, application);
+    /* Input submitted during next Init waits for the transparent relay. */
+    preconnectclient_lstate_t *ls = lineGetState(application, t);
+    *ls                           = (preconnectclient_lstate_t) {.direct = true};
     tunnelNextUpStreamInit(t, application);
+    tunnelMakeTransparent(t, application, preconnectclientLinestateDestroy);
 }
 
 void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
@@ -25,33 +27,25 @@ void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     const wid_t                     wid   = lineGetWID(l);
     preconnectclient_worker_pool_t *pool  = &ts->workers[wid];
     preconnectclient_spare_t       *spare = pool->ready_head;
-    const uint64_t                  now   = spare != NULL ? getHRTimeUs() / 1000U : 0;
-    while (spare != NULL && spare->idle_handle->expire_at_ms <= now)
+    while (spare != NULL)
     {
-        spare = spare->ready_next;
-    }
-    const bool skipped_expired = spare != pool->ready_head;
-
-    if (spare == NULL)
-    {
-        LOGD("PreConnectClient (%s): pool miss, opening application line normally",
-             t->node != NULL ? t->node->name : "");
-        preconnectclientRefill(t, wid);
-        openDirectly(t, l);
-    }
-    else
-    {
-        addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
-        preconnectclientTake(spare, l);
-    }
-
-    /* Closing a spare can reenter the pool. Publish the association or bypass
-     * first, then reacquire the head after each close. */
-    if (skipped_expired)
-    {
-        while (pool->ready_head != NULL && pool->ready_head->idle_handle->expire_at_ms <= getHRTimeUs() / 1000U)
+        /* Retire expired heads before the last submission on this line.
+         * Carrier close always queues behind its own admitted work. */
+        preconnectclient_spare_t *next = spare->ready_next;
+        if (spare->idle_handle->expire_at_ms <= getHRTimeUs() / 1000U)
+            preconnectclientExpireUnusedSpare(spare);
+        else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasFeedback(spare->carrier) &&
+                 pool->open_feedback.line != spare->carrier)
         {
-            preconnectclientExpireUnusedSpare(pool->ready_head);
+            addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
+            preconnectclientTake(spare, l);
+            return;
         }
+        /* An older Pause, response or Finish must settle before selection. */
+        spare = next;
     }
+
+    LOGD("PreConnectClient (%s): pool miss, opening application line normally", t->node != NULL ? t->node->name : "");
+    preconnectclientRefill(t, wid);
+    openDirectly(t, l);
 }

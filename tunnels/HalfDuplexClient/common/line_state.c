@@ -4,13 +4,25 @@ halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main)
 {
     halfduplexclient_pair_t *pair = memoryAllocate(sizeof(*pair));
     *pair = (halfduplexclient_pair_t) {.tunnel = t, .main = main, .pool = lineGetBufferPool(main), .refs = 1};
+    halfduplexclient_tstate_t *ts = tunnelGetState(t);
+    pair->link                    = &ts->pairs[lineGetWID(main)];
+    pair->next                    = *pair->link;
+    if (pair->next != NULL)
+        pair->next->link = &pair->next;
+    *pair->link = pair;
     bufferqueueInitEmpty(&pair->pending);
     halfduplexclientSetPair(t, main, pair);
     return pair;
 }
 
-// The association owns one reference through its last Finish notification.
-// Frames which continue across a neighbor callback hold a temporary reference.
+// One reference per attached slot and one for the worker inventory.
+void halfduplexclientCleanup(tunnel_t *t, line_t *line)
+{
+    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, line);
+    lineZeroState(lineGetState(line, t), kLineStateSize);
+    halfduplexclientReleasePair(pair);
+}
+
 void halfduplexclientReleasePair(halfduplexclient_pair_t *pair)
 {
     assert(pair->refs != 0);

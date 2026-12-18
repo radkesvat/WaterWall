@@ -23,7 +23,9 @@ void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
     if (ls->split_role == kHttpClientSplitRoleUpload)
     {
         assert(ls->split_main_line != NULL);
-        tunnelPrevDownStreamPause(t, ls->split_main_line);
+        ls->next_paused = true;
+        if (! ((httpclient_lstate_t *) lineGetState(ls->split_main_line, t))->split_source_held)
+            tunnelPrevDownStreamPause(t, ls->split_main_line);
         return;
     }
     if (ls->split_role == kHttpClientSplitRoleDownload)

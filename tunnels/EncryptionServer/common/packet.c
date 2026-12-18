@@ -10,6 +10,16 @@ static bool packetTransform(tunnel_t *t, line_t *l, sbuf_t **buf, bool upstream)
     const bool                       encode = ! upstream;
     const uint8_t                   *key    = upstream ? ts->key : ts->packet_download_key;
     const size_t                     input_bytes = sbufGetLength(*buf);
+    if (encode)
+    {
+        assert(t->node->required_padding_left >= kEncryptionPacketNonceSize);
+        if (input_bytes <= kEncryptionPacketMaxLength && sbufGetHeadroom(*buf) < kEncryptionPacketNonceSize)
+        {
+            const bool repair = sbufGetRecalculateChecksum(*buf);
+            *buf              = sbufEnsureHeadroom(lineGetBufferPool(l), *buf, kEncryptionPacketNonceSize);
+            sbufSetRecalculateChecksum(*buf, repair);
+        }
+    }
     const encryption_packet_result_t result =
         encode ? encryptionEncodePacket(key, buf) : encryptionDecodePacket(key, *buf);
     if (result != kEncryptionPacketOk)

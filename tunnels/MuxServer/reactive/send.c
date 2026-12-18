@@ -47,7 +47,7 @@ bool muxserverSendControlFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t
     lineRef(child_l);
     const bool parent_alive = muxserverSendParentOutput(t, parent_l, control_buf, child, flag);
     const bool child_open =
-        lineIsAlive(child_l) && child->parent == parent_ls && child->close_state == kMuxServerChildCloseOpen;
+        lineCanStartWork(child_l, t) && child->parent == parent_ls && child->close_state == kMuxServerChildCloseOpen;
     lineUnref(child_l);
     return parent_alive && child_open;
 }

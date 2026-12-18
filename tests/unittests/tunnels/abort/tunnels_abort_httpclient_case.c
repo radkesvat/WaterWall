@@ -15,12 +15,6 @@
 
 tunnel_t *httpclientTunnelCreate(node_t *node);
 
-static void acceptFormerForward(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-}
-
 static int rejectReverseLifecycle(bool upstream)
 {
     cJSON *settings = cJSON_Parse("{\"host\":\"http1.example.test\",\"path\":\"/ww/http1\",\"scheme\":\"http\","
@@ -36,20 +30,13 @@ static int rejectReverseLifecycle(bool upstream)
         cJSON_Delete(settings);
         return kAbortCaseAllocationFailed;
     }
-    // Previously both callbacks forwarded here and returned normally.
-    tunnel_t neighbor = {.fnEstU = acceptFormerForward, .fnInitD = acceptFormerForward};
-    t->next           = &neighbor;
-    t->prev           = &neighbor;
+    line_t *line = tunnelsAbortPacketLine(t, NULL);
+    if (line == NULL)
+        return kAbortCaseAllocationFailed;
     if (upstream)
-    {
-        t->fnEstU(t, NULL);
-    }
+        tunnelUpStreamEst(t, line);
     else
-    {
-        t->fnInitD(t, NULL);
-    }
-    t->onDestroy(t, wwLifecycleStartupRollback());
-    cJSON_Delete(settings);
+        tunnelDownStreamInit(t, line);
     return 0;
 }
 

@@ -24,6 +24,7 @@ void httpserverSplitInitWorkers(httpserver_tstate_t *ts)
     for (wid_t wid = 0; wid < ts->split_worker_count; ++wid)
     {
         list_init(&ts->split_workers[wid].main_lines);
+        list_init(&ts->split_workers[wid].transports);
         list_init(&ts->split_workers[wid].pending_close);
     }
 }
@@ -33,8 +34,8 @@ void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts)
     for (wid_t wid = 0; wid < ts->split_worker_count; ++wid)
     {
         const httpserver_split_worker_t *worker = &ts->split_workers[wid];
-        if (UNLIKELY(! list_empty(&worker->main_lines) || ! list_empty(&worker->pending_close) ||
-                     wloopDeferPending(&worker->close_deferred)))
+        if (UNLIKELY(! list_empty(&worker->transports) || ! list_empty(&worker->main_lines) ||
+                     ! list_empty(&worker->pending_close) || wloopDeferPending(&worker->close_deferred)))
         {
             LOGF("HttpServer: split worker stopped with live close work");
             abortProgramNow(1);
@@ -286,17 +287,24 @@ static void splitUnlockMaps(httpserver_tstate_t *ts)
 }
 
 static void splitRemoveFromMaps(tunnel_t *t, httpserver_lstate_t *ls);
+typedef enum split_header_result_e
+{
+    kSplitHeaderContinue,
+    kSplitHeaderRejected,
+    kSplitHeaderTransferred
+} split_header_result_t;
 
-static bool splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, wid_t target_wid)
+static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l, httpserver_lstate_t *ls,
+                                                          wid_t target_wid)
 {
     sbuf_t *raw = bufferstreamFullRead(&ls->in_stream);
     if (raw == NULL)
     {
-        return false;
+        return kSplitHeaderRejected;
     }
 
     /* Header detection may finish in the first receive slice of a larger
-     * delivery. Detach every later byte before destroying this worker's state.
+     * delivery. Detach every later byte before publishing the assignment.
      * Keep the outer suffix separate from the bounded nested FIFO so their
      * combined size need not fit one sbuf or queue counter on 32-bit targets. */
     buffer_pool_t *pool   = lineGetBufferPool(l);
@@ -310,11 +318,13 @@ static bool splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l, httpserver_lsta
         bufferqueuePushBack(&pending, queued);
 
     splitRemoveFromMaps(t, ls);
-    httpserverLinestateDestroy(ls);
-
     const bool piped = pipeTo(t, l, target_wid);
     if (piped)
     {
+        /* Only the companion will parse HTTP. Keep the original child
+         * attached and dormant until its own wrapper forwards Finish. */
+        ls->split_role    = kHttpServerSplitRoleMoved;
+        ls->next_finished = true;
         bool attached = pipeReplayUpStreamPayload(t, l, raw);
         if (attached && active != NULL)
         {
@@ -329,15 +339,15 @@ static bool splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l, httpserver_lsta
     if (active != NULL)
         bufferpoolReuseBuffer(pool, active);
     bufferqueueDestroy(&pending);
-    if (! piped)
-        tunnelPrevDownStreamFinish(t, l);
-    return true;
+    /* Once ownership moved, replay can also retire the wrapper. No
+     * parser state is available to the original receive continuation. */
+    return piped ? kSplitHeaderTransferred : kSplitHeaderRejected;
 }
 
 static void splitRemoveFromMaps(tunnel_t *t, httpserver_lstate_t *ls)
 {
     httpserver_tstate_t *ts = tunnelGetState(t);
-    if (ls->split_hash == 0)
+    if (! ts->split_maps_initialized)
     {
         return;
     }
@@ -404,29 +414,27 @@ static void splitCloseTransport(tunnel_t *t, line_t *l, bool send_down_finish)
     send_down_finish = send_down_finish && ! ls->prev_finished;
     splitRemoveFromMaps(t, ls);
     splitDetachLine(t, l, ls);
-    httpserverLinestateDestroy(ls);
     if (send_down_finish)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
+        tunnelCloseFrom(t, l, httpserverCleanupLine);
+    else
+        httpserverLinestateDestroy(ls);
 }
 
 static void splitCloseMain(tunnel_t *t, line_t *main_line, bool send_next_finish)
 {
     httpserver_lstate_t *main_ls = lineGetState(main_line, t);
 
-    lineRef(main_line);
     splitDetachLine(t, main_line, main_ls);
-    httpserverLinestateDestroy(main_ls);
+    main_ls->split_main_line     = NULL;
+    main_ls->split_upload_line   = NULL;
+    main_ls->split_download_line = NULL;
     if (send_next_finish)
-    {
-        tunnelNextUpStreamFinish(t, main_line);
-    }
-    lineDestroy(main_line);
-    lineUnref(main_line);
+        tunnelCloseFrom(t, main_line, httpserverCleanupLine);
+    else
+        httpserverLinestateDestroy(main_ls);
 }
 
-static void splitRunPendingClose(struct list_head *pending)
+static void splitRunPendingClose(httpserver_split_worker_t *worker, struct list_head *pending)
 {
     while (! list_empty(pending))
     {
@@ -434,9 +442,15 @@ static void splitRunPendingClose(struct list_head *pending)
         tunnel_t            *t  = ls->tunnel;
         line_t              *l  = ls->line;
         assert(lineIsAlive(l) && ls->split_close != kHttpServerSplitCloseNone);
+        if (! lineCanStartWork(l, t))
+        {
+            list_del(&ls->split_entry);
+            ls->split_entry = (struct list_head) {0};
+            continue;
+        }
         if (ls->line_role == kHttpServerLineService)
         {
-            httpserverServiceClose(t, l, true);
+            httpserverServiceClose(t, l);
             continue;
         }
         if (ls->line_role == kHttpServerLineWire)
@@ -450,8 +464,7 @@ static void splitRunPendingClose(struct list_head *pending)
             list_del(&ls->split_entry);
             ls->split_entry = (struct list_head) {0};
             ls->split_close = kHttpServerSplitCloseNone;
-            httpserverFinishResponse(t, l);
-            if (lineIsAlive(l) && ls->line == l)
+            if (httpserverFinishResponse(t, l))
                 httpserverResumeInput(t, l);
             lineUnref(l);
             continue;
@@ -462,22 +475,31 @@ static void splitRunPendingClose(struct list_head *pending)
             continue;
         }
 
-        lineRef(l);
-        if (ls->split_close == kHttpServerSplitCloseResponse && ! ls->h1_response_headers_sent &&
-            httpserverTransportSendHttp1ResponseHeaders(t, l))
+        /* The response headers can queue the terminator behind a
+         * transport signal. Keep just this pair's upload open until
+         * those writes and the download Finish have reached its owner. */
+        if (! worker->stopping && ls->split_download_line != NULL && tunnelDispatchHasFeedback(ls->split_download_line))
         {
-            ls->h1_response_headers_sent = true;
+            list_move_tail(&ls->split_entry, &worker->pending_close);
+            continue;
         }
-        if (lineIsAlive(l) && ls->line == l && ls->split_role == kHttpServerSplitRoleDownload &&
-            ls->h1_response_headers_sent && ! ls->fin_sent)
-        {
-            ls->fin_sent = true;
-            discard httpserverTransportSendHttp1FinalChunk(t, l);
-        }
-        if (lineIsAlive(l) && ls->line == l)
+        if (ls->split_role != kHttpServerSplitRoleDownload || ls->fin_sent ||
+            (! ls->h1_response_headers_sent && ls->split_close != kHttpServerSplitCloseResponse))
         {
             splitCloseTransport(t, l, true);
+            continue;
         }
+
+        lineRef(l);
+        if (ls->h1_response_headers_sent || httpserverTransportSendHttp1ResponseHeaders(t, l))
+        {
+            ls->h1_response_headers_sent = true;
+            ls->fin_sent                 = true;
+            discard httpserverTransportSendHttp1FinalChunk(t, l);
+        }
+        /* Stop can run this drain directly outside a loop callback. */
+        if (lineCanStartWork(l, t))
+            splitCloseTransport(t, l, true);
         lineUnref(l);
     }
 }
@@ -488,7 +510,9 @@ static void splitCloseDeferred(void *userdata)
     struct list_head           pending;
     list_init(&pending);
     list_splice_init(&worker->pending_close, &pending);
-    splitRunPendingClose(&pending);
+    splitRunPendingClose(worker, &pending);
+    if (! list_empty(&worker->pending_close) && ! wloopDeferPending(&worker->close_deferred))
+        discard wloopDefer(getCurrentWorkerLoop(), &worker->close_deferred, splitCloseDeferred, worker);
 }
 
 void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
@@ -562,14 +586,25 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
         httpserver_lstate_t *ls = list_first_entry(&worker->main_lines, httpserver_lstate_t, split_entry);
         if (ls->line_role == kHttpServerLineService)
         {
-            httpserverServiceClose(t, ls->line, true);
+            httpserverServiceClose(t, ls->line);
             continue;
         }
         httpserverQueueClose(t, ls->split_download_line, kHttpServerSplitCloseFinish);
         httpserverQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
         httpserverQueueClose(t, ls->line, kHttpServerSplitCloseFinish);
     }
-    splitRunPendingClose(&worker->pending_close);
+    splitRunPendingClose(worker, &worker->pending_close);
+
+    /* A transport may outlive its service, or still be awaiting a match.
+     * Withdraw the HTTP slot even when the source owner stops later. */
+    while (! list_empty(&worker->transports))
+    {
+        httpserver_lstate_t *ls = list_first_entry(&worker->transports, httpserver_lstate_t, transport_entry);
+        if (ls->line_role == kHttpServerLineWire)
+            httpserverWireClose(t, ls->line, true);
+        else
+            splitCloseTransport(t, ls->line, true);
+    }
 }
 
 static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
@@ -589,7 +624,6 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
      * The service gets a fresh TCP destination independent of both transports. */
     line_t *main_line = lineCreateForTunnel(t, wid);
     lineCopyIngressContext(main_line, upload_line);
-    httpserverCopyObservedIpDomain(lineGetSourceAddressContext(main_line), lineGetSourceAddressContext(upload_line));
     const line_mark_t *mark = lineGetMark(upload_line);
     if (mark != NULL)
         lineSetMark(main_line, mark);
@@ -611,32 +645,19 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
     dls->split_upload_line   = upload_line;
     dls->split_download_line = download_line;
 
-    /* Pairing may run from the download while the upload has buffered bytes.
-     * Init and the first body output can inject more upload input, which must
-     * queue behind that retained prefix rather than start a recursive drain. */
+    /* A download can match an upload that already buffered bytes.
+     * In that case this callback owns the waiting upload's receive pass. */
     const bool own_receive_guard = ! uls->receive.draining;
     uls->receive.draining        = true;
 
-    if (! lineCallWithRef(main_line, tunnelNextUpStreamInit, t))
-    {
-        return false;
-    }
-
-    if (lineIsAlive(download_line) && dls->split_main_line == main_line && dls->prev_paused)
+    tunnelNextUpStreamInit(t, main_line);
+    /* A different line cannot enter before this pairing callback returns.
+     * Its Init, saved Pause and waiting body use the same upstream edge. */
+    if (dls->prev_paused)
     {
         dls->prev_paused = false;
-        if (! lineCallWithRef(main_line, tunnelNextUpStreamPause, t))
-            return false;
+        tunnelNextUpStreamPause(t, main_line);
     }
-
-    // Init or Pause can re-enter and close both transports. Callers hold a reference to the waiting peer, so
-    // both allocations remain present here, but their line states may already have been destroyed.
-    if (! lineIsAlive(upload_line) || ! lineIsAlive(download_line) || uls->line != upload_line ||
-        dls->line != download_line)
-    {
-        return false;
-    }
-
     return own_receive_guard ? httpserverDrainSplitInput(t, upload_line)
                              : httpserverTransportDrainHttp1RequestBody(t, upload_line, uls);
 }
@@ -670,8 +691,8 @@ static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t he
     ls->h1_request_finished = true;
 }
 
-static bool splitInsertOrPairUpload(tunnel_t *t, line_t *l, size_t header_end, const httpserver_split_request_t *info,
-                                    hash_t hash)
+static split_header_result_t splitInsertOrPairUpload(tunnel_t *t, line_t *l, size_t header_end,
+                                                     const httpserver_split_request_t *info, hash_t hash)
 {
     httpserver_tstate_t *ts            = tunnelGetState(t);
     httpserver_lstate_t *ls            = lineGetState(l, t);
@@ -683,11 +704,7 @@ static bool splitInsertOrPairUpload(tunnel_t *t, line_t *l, size_t header_end, c
     {
         httpserver_lstate_t *dls = it.ref->second;
         download_line            = dls->split_download_line;
-        if (dls->split_role != kHttpServerSplitRoleDownload || download_line == NULL || ! lineIsAlive(download_line))
-        {
-            hmap_httpserver_split_t_erase_at(&ts->split_download_map, it);
-            goto insert_upload;
-        }
+        assert(dls->split_role == kHttpServerSplitRoleDownload && download_line != NULL);
         wid_t download_wid = lineGetWID(download_line);
         if (download_wid != lineGetWID(l))
         {
@@ -695,36 +712,29 @@ static bool splitInsertOrPairUpload(tunnel_t *t, line_t *l, size_t header_end, c
             return splitPipeCurrentLineToWorker(t, l, ls, download_wid);
         }
         hmap_httpserver_split_t_erase_at(&ts->split_download_map, it);
-        // splitPair() re-enters the chain and can close this peer down to its last reference. A
-        // reference keeps the allocation readable for the liveness check below instead of letting
-        // it return to the pool, but does not claim that the line remains alive.
-        lineRef(download_line);
         splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleUpload, hash);
         splitUnlockMaps(ts);
         bool ok = splitPair(t, l, download_line);
-        if (! ok && lineIsAlive(download_line) && dls->line == download_line &&
-            dls->split_close == kHttpServerSplitCloseNone)
+        if (! ok && dls->split_close == kHttpServerSplitCloseNone && lineCanStartWork(download_line, t))
         {
             splitCloseTransport(t, download_line, true);
         }
-        lineUnref(download_line);
-        return ok;
+        return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
     }
 
-insert_upload:
     splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleUpload, hash);
     bool inserted = hmap_httpserver_split_t_insert(&ts->split_upload_map, hash, ls).inserted;
     splitUnlockMaps(ts);
     if (! inserted)
     {
         LOGW("HttpServer: duplicate split upload request closed");
-        return false;
+        return kSplitHeaderRejected;
     }
-    return true;
+    return kSplitHeaderContinue;
 }
 
-static bool splitInsertOrPairDownload(tunnel_t *t, line_t *l, size_t header_end, const httpserver_split_request_t *info,
-                                      hash_t hash)
+static split_header_result_t splitInsertOrPairDownload(tunnel_t *t, line_t *l, size_t header_end,
+                                                       const httpserver_split_request_t *info, hash_t hash)
 {
     httpserver_tstate_t *ts          = tunnelGetState(t);
     httpserver_lstate_t *ls          = lineGetState(l, t);
@@ -736,11 +746,7 @@ static bool splitInsertOrPairDownload(tunnel_t *t, line_t *l, size_t header_end,
     {
         httpserver_lstate_t *uls = it.ref->second;
         upload_line              = uls->split_upload_line;
-        if (uls->split_role != kHttpServerSplitRoleUpload || upload_line == NULL || ! lineIsAlive(upload_line))
-        {
-            hmap_httpserver_split_t_erase_at(&ts->split_upload_map, it);
-            goto insert_download;
-        }
+        assert(uls->split_role == kHttpServerSplitRoleUpload && upload_line != NULL);
         wid_t upload_wid = lineGetWID(upload_line);
         if (upload_wid != lineGetWID(l))
         {
@@ -748,41 +754,34 @@ static bool splitInsertOrPairDownload(tunnel_t *t, line_t *l, size_t header_end,
             return splitPipeCurrentLineToWorker(t, l, ls, upload_wid);
         }
         hmap_httpserver_split_t_erase_at(&ts->split_upload_map, it);
-        // splitPair() re-enters the chain and can close this peer down to its last reference. A
-        // reference keeps the allocation readable for the liveness check below instead of letting
-        // it return to the pool, but does not claim that the line remains alive.
-        lineRef(upload_line);
         splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleDownload, hash);
         splitUnlockMaps(ts);
         bool ok = splitPair(t, upload_line, l);
-        if (! ok && lineIsAlive(upload_line) && uls->line == upload_line &&
-            uls->split_close == kHttpServerSplitCloseNone)
+        if (! ok && uls->split_close == kHttpServerSplitCloseNone && lineCanStartWork(upload_line, t))
         {
             splitCloseTransport(t, upload_line, true);
         }
-        lineUnref(upload_line);
-        return ok;
+        return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
     }
 
-insert_download:
     splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleDownload, hash);
     bool inserted = hmap_httpserver_split_t_insert(&ts->split_download_map, hash, ls).inserted;
     splitUnlockMaps(ts);
     if (! inserted)
     {
         LOGW("HttpServer: duplicate split download request closed");
-        return false;
+        return kSplitHeaderRejected;
     }
     /* Pairing can happen inside the download header callback. Serialize
      * early service output behind the complete opening header. */
-    return httpserverTransportFlushPendingDown(t, l, ls);
+    return httpserverTransportFlushPendingDown(t, l, ls) ? kSplitHeaderContinue : kSplitHeaderRejected;
 }
 
-static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+static split_header_result_t splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
     if (ls->h1_headers_parsed)
     {
-        return true;
+        return kSplitHeaderContinue;
     }
 
     char  *header_text;
@@ -790,10 +789,10 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     if (! http1PeekHeader(&ls->in_stream, &header_text, &header_end))
     {
         LOGE("HttpServer: invalid or oversized HTTP/1.1 split request header");
-        return false;
+        return kSplitHeaderRejected;
     }
     if (header_text == NULL)
-        return true;
+        return kSplitHeaderContinue;
 
     httpserver_split_request_t info   = {0};
     const char                *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
@@ -801,7 +800,7 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     {
         LOGE("HttpServer: invalid split HTTP/1.1 request headers");
         memoryFree(header_text);
-        return false;
+        return kSplitHeaderRejected;
     }
 
     httpFindHeaderValue(fields, "Host", info.host, sizeof(info.host));
@@ -810,14 +809,14 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     if (! splitMatchRequest(tunnelGetState(t), &info, fields, &role, &hash))
     {
         memoryFree(header_text);
-        return false;
+        return kSplitHeaderRejected;
     }
 
     if (role == kHttpServerSplitRoleDownload && httpserverRequestHasBody(&info.framing))
     {
         LOGW("HttpServer: split download request must not carry a body");
         memoryFree(header_text);
-        return false;
+        return kSplitHeaderRejected;
     }
 
     memoryFree(header_text);
@@ -831,21 +830,28 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 
 void httpserverSplitUpStreamInit(tunnel_t *t, line_t *l)
 {
+    httpserver_tstate_t       *ts     = tunnelGetState(t);
+    httpserver_split_worker_t *worker = &ts->split_workers[lineGetWID(l)];
+    if (worker->stopping)
+    {
+        tunnelCloseFrom(t, l, NULL);
+        return;
+    }
     httpserver_lstate_t *ls = lineGetState(l, t);
     httpserverLinestateInitialize(ls, t, l);
+    list_add(&ls->transport_entry, &worker->transports);
     ls->runtime_proto = kHttpServerRuntimeHttp1;
     ls->split_role    = kHttpServerSplitRoleUnknown;
 }
 
-void httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->split_close != kHttpServerSplitCloseNone)
     {
         lineReuseBuffer(l, buf);
-        return;
+        return true;
     }
-    lineRef(l);
 
     if (ls->h1_request_finished)
     {
@@ -856,8 +862,7 @@ void httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             ls->h1_trailing_bytes_logged = true;
         }
         lineReuseBuffer(l, buf);
-        lineUnref(l);
-        return;
+        return true;
     }
 
     size_t         capacity;
@@ -866,13 +871,15 @@ void httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         lineReuseBuffer(l, buf);
         splitCloseFromTransport(t, l, true);
-        lineUnref(l);
-        return;
+        return false;
     }
     bufferstreamPush(&ls->in_stream, buf);
 
-    bool ok = splitHandleHeaders(t, l, ls);
-    if (ok && lineIsAlive(l) && ls->split_close == kHttpServerSplitCloseNone && ls->h1_headers_parsed &&
+    const split_header_result_t result = splitHandleHeaders(t, l, ls);
+    if (result == kSplitHeaderTransferred)
+        return false;
+    bool ok = result == kSplitHeaderContinue;
+    if (ok && ls->split_close == kHttpServerSplitCloseNone && ls->h1_headers_parsed &&
         ls->split_role == kHttpServerSplitRoleUpload)
     {
         if (ls->split_main_line != NULL)
@@ -893,12 +900,9 @@ void httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
     }
 
-    if (! ok && lineIsAlive(l) && ls->line == l)
-    {
+    if (! ok)
         splitCloseFromTransport(t, l, true);
-    }
-
-    lineUnref(l);
+    return ok;
 }
 
 void httpserverSplitUpStreamFinish(tunnel_t *t, line_t *l)
@@ -921,30 +925,32 @@ void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *mls           = lineGetState(l, t);
     line_t              *download_line = mls->split_download_line;
-    if (download_line == NULL || ! lineIsAlive(download_line))
+    if (download_line == NULL || ! lineCanStartWork(download_line, t))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    /* A nested Finish can destroy the main line. Only the borrowed
-     * download owns response state and the remaining handoff. */
-    lineRef(download_line);
+    /* The main frame serializes cross-line wire delivery. */
     httpserver_lstate_t *dls = lineGetState(download_line, t);
-    if (! httpserverTransportWriteResponse(t, download_line, dls, buf) && lineIsAlive(download_line) &&
-        dls->line == download_line)
+    if (! httpserverTransportWriteResponse(t, download_line, dls, buf))
         splitCloseFromTransport(t, download_line, true);
-    lineUnref(download_line);
 }
 
 static void splitFinishService(tunnel_t *t, line_t *l, bool notify_service)
 {
     httpserver_lstate_t *mls = lineGetState(l, t);
 
-    /* A final response write can synchronously close the borrowed download.
-     * Settle the owned main before that transport can call back into it. */
+    /* A retiring upload observes only its download's dispatch backlog.
+     * The download slot may retire before the last delivery. */
     httpserverQueueClose(t, mls->split_download_line, kHttpServerSplitCloseResponse);
     httpserverQueueClose(t, mls->split_upload_line, kHttpServerSplitCloseFinish);
+    if (mls->split_upload_line && mls->split_download_line)
+    {
+        httpserver_lstate_t *upload = lineGetState(mls->split_upload_line, t);
+        lineRef(mls->split_download_line);
+        upload->split_download_line = mls->split_download_line;
+    }
     splitCloseMain(t, l, notify_service);
 }
 
@@ -957,11 +963,6 @@ void httpserverSplitFinishRequest(tunnel_t *t, line_t *main)
 {
     if (main != NULL)
         splitFinishService(t, main, true);
-}
-
-void httpserverSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    httpserverTunnelUpStreamPayload(t, l, buf);
 }
 
 void httpserverSplitRejectInput(tunnel_t *t, line_t *l)

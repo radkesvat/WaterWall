@@ -135,10 +135,12 @@ typedef struct authenticationserver_lstate_s
     buffer_budget_reservation_t active_response_cost;
     sbuf_t                     *active_response;
     buffer_pool_t              *pool;
-    bool            response_paused;
+    wloop_deferred_t               response_wake;
+    tunnel_t                      *response_tunnel;
+    line_t                        *response_line;
+    bool                           response_paused;
     bool                        response_draining;
-    bool                        processing_requests;
-    bool                        reject_further_input;
+    bool                           reject_further_input;
 } authenticationserver_lstate_t;
 
 enum
@@ -265,9 +267,9 @@ void authenticationserverSessionsExpireIdle(tunnel_t *t);
 void authenticationserverSessionsDestroy(authenticationserver_tstate_t *ts);
 void authenticationserverAuthClientsDestroy(authenticationserver_tstate_t *ts);
 
-bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
-bool authenticationserverInputAllowance(tunnel_t *t, const line_t *l, buffer_stream_t *stream, const sbuf_t *input,
-                                        bool *ordinary_out);
+void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
+bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l, buffer_stream_t *stream);
+/* A flow frame, a line task or the wake's observation reference holds l. */
 bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
 void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason);
 

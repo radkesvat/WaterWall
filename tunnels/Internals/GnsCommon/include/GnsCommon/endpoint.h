@@ -10,7 +10,7 @@
  *   - the carrier line carries GNS datagrams to and from a UDP adapter.
  * GnsClient borrows the application line from the previous node and creates the carrier line toward the next
  * node. GnsServer borrows the carrier line from the previous node and creates the application line toward the
- * next node when GNS admits the native connection. Only the creator of a line destroys it.
+ * next node when GNS admits the native connection. Each attached slot holds one reference to the session.
  */
 
 typedef enum gns_endpoint_role_e
@@ -19,23 +19,19 @@ typedef enum gns_endpoint_role_e
     kGnsServerEndpoint,
 } gns_endpoint_role_t;
 
-/* Immutable node-owned output mapping, borrowed for the tunnel's lifetime. Each callback uses the normal tunnel
- * dispatch helpers, so the callback direction stays visible in the node. Payload transfers its buffer on every
- * return. Common code holds references across callouts and owns state cleanup and lineDestroy(); Finish callbacks
- * only notify the adjacent node. carrier_est is NULL in the client, which consumes Est on its application line. */
+/* Payload and pressure follow each role's actual neighbor. Both Init calls go upstream. Only the client
+ * maps carrier readiness to its application, and only the server maps service readiness to its carrier.
+ * Session termination closes each remaining slot through the dispatcher. */
 typedef struct gns_output_s
 {
-    TunnelFlowRoutineInit    init_owned; /* starts the line this node creates */
     TunnelFlowRoutineEst     application_est;
     TunnelFlowRoutinePayload application_payload;
     TunnelFlowRoutinePause   application_pause;
     TunnelFlowRoutineResume  application_resume;
-    TunnelFlowRoutineFin     application_finish;
     TunnelFlowRoutineEst     carrier_est;
     TunnelFlowRoutinePayload carrier_payload;
     TunnelFlowRoutinePause   carrier_pause;
     TunnelFlowRoutineResume  carrier_resume;
-    TunnelFlowRoutineFin     carrier_finish;
 } gns_output_t;
 
 /* Creates the tunnel with the shared state, the parsed settings and the lifecycle hooks. The node registers its

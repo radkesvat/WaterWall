@@ -43,10 +43,11 @@ typedef struct udpsock_s
 } udpsock_t;
 
 /**
- * @brief Get the current worker's UDP idle table for a listener socket.
+ * @brief Get this worker's UDP idle table, or NULL if the first timer is refused.
+ * Established peers keep their original table until owner drain.
  */
 local_idle_table_t *udpsockGetWorkerIdleTable(udpsock_t *socket);
-/* Called by the socket's close callback on its I/O worker. Detaches cached WIO
+/* Called by the socket owner on retirement or close. Detaches cached WIO
  * slots, closes cross-worker admission and queues owner-local peer drains.
  * Side-data and idle tables remain owned through shutdown. If a drain notification
  * cannot be queued, existing bounded idle deadlines remain authoritative; no

@@ -11,6 +11,7 @@
 
 #include "test_assert.h"
 
+#include "fixtures/managed_lines.h"
 #include "wwapi.h"
 
 enum
@@ -47,11 +48,9 @@ typedef struct mxb_environment_s
     master_pool_t             *medium_master;
     master_pool_t             *splice_master;
     master_pool_t             *wios_master;
-    master_pool_t             *line_master;
     buffer_pool_t             *pool;
     threadsafe_generic_pool_t *wios_pool;
     wloop_t                   *loop;
-    generic_pool_t            *line_pools[1];
     buffer_pool_t             *buffer_pools[1];
     threadsafe_generic_pool_t *wios_pools[1];
     wloop_t                   *loops[1];
@@ -63,6 +62,7 @@ typedef struct mxb_fixture_s
     mxb_environment_t env;
     tunnel_t         *mux;
     tunnel_t         *tls;
+    tunnel_t         *observer;
     tunnel_t         *wire;
     tunnel_t         *parent_peer;
     line_t           *parent;
@@ -82,7 +82,6 @@ typedef struct mxb_fixture_s
     uint32_t wire_finish_calls;
     uint32_t child_owner_finish_calls;
     uint32_t parent_control_payloads;
-    bool     child_owner_destroyed;
 
     bool            credit;
     bool            client;
@@ -95,20 +94,18 @@ typedef struct mxb_fixture_s
 } mxb_fixture_t;
 
 #define mxbRequire(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
-void    mxbStartCredit(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *));
-void    mxbRunCreditContinuations(mxb_fixture_t *fixture);
+void    mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *));
+void    mxbRunContinuations(void);
 void    mxbObserveParent(mxb_fixture_t *fixture, line_t *parent, sbuf_t *buf);
 void    mxbFinishCredit(mxb_fixture_t *fixture);
-void    mxbSetupEnvironment(mxb_fixture_t *fixture, uint32_t combined_lstate_size);
+void    mxbSetupEnvironment(mxb_fixture_t *fixture);
 void    mxbTeardownEnvironment(mxb_fixture_t *fixture);
-line_t *mxbCreateLine(mxb_fixture_t *fixture);
 sbuf_t *mxbMakeParentBatch(mxb_fixture_t *fixture, uint32_t cid, bool include_close);
 bool    mxbLineStateIsZero(const line_t *line, const tunnel_t *tunnel);
 void    mxbRequirePlaintext(const mxb_fixture_t *fixture);
 uint8_t mxbPatternByte(size_t index);
 
 void     mxbMuxClientCreate(mxb_fixture_t *fixture);
-void     mxbMuxClientInitializeLines(mxb_fixture_t *fixture);
 void     mxbMuxClientFeedParent(mxb_fixture_t *fixture, bool include_close);
 void     mxbMuxClientFinishParent(mxb_fixture_t *fixture);
 bool     mxbMuxClientChildIsPaused(const mxb_fixture_t *fixture);
@@ -123,7 +120,6 @@ size_t   mxbMuxClientDetachedCharge(const mxb_fixture_t *fixture);
 void     mxbMuxClientDestroy(mxb_fixture_t *fixture);
 
 void     mxbMuxServerCreate(mxb_fixture_t *fixture);
-void     mxbMuxServerInitializeLines(mxb_fixture_t *fixture);
 void     mxbMuxServerFeedParent(mxb_fixture_t *fixture, bool include_close);
 void     mxbMuxServerFinishParent(mxb_fixture_t *fixture);
 bool     mxbMuxServerChildIsPaused(const mxb_fixture_t *fixture);

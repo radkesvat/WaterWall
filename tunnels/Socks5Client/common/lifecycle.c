@@ -23,114 +23,64 @@ void socks5clientTunnelstateDestroy(socks5client_tstate_t *ts)
     memoryZeroAligned32(ts, tunnelGetCorrectAlignedStateSize(sizeof(*ts)));
 }
 
-static void finishOwnedLine(tunnel_t *t, line_t *l, bool close_next)
+void socks5clientCleanup(tunnel_t *t, line_t *line)
 {
-    socks5clientLinestateDestroy(lineGetState(l, t));
-    if (! close_next)
-    {
-        lineDestroy(l);
-        return;
-    }
-
-    lineRef(l);
-    tunnelNextUpStreamFinish(t, l);
-    lineDestroy(l);
-    lineUnref(l);
+    socks5clientLinestateDestroy(lineGetState(line, t));
 }
 
-/* The application opened only prev; the owned lines opened only next. Detach
- * every member before calling out so an independent Finish on a sibling
- * settles only that sibling, without returning to the initiating close. */
-static void detachUdpAssociation(tunnel_t *t, socks5client_lstate_t *application, line_t *origin, line_t *companions[2])
+/* The application has only prev, the owned control and relay only next.
+ * Detach all links before the first notification. A competing received
+ * Finish can take cleanup of an already detached member. */
+static void detachUdpAssociation(tunnel_t *t, line_t *application, line_t *origin)
 {
-    companions[0]             = application->udp_line;
-    companions[1]             = application->control_line;
-    application->udp_line     = NULL;
-    application->control_line = NULL;
-    application->phase        = kSocks5ClientPhaseClosing;
-
-    for (size_t i = 0; i < 2; ++i)
+    socks5client_lstate_t *app       = lineGetState(application, t);
+    line_t                *members[] = {app->udp_line, app->control_line, application};
+    app->phase                       = kSocks5ClientPhaseClosing;
+    app->udp_line = app->control_line = NULL;
+    if (wloopDeferPending(&app->wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &app->wake);
+    for (size_t i = 0; i < ARRAY_SIZE(members); ++i)
     {
-        line_t *member = companions[i];
-        if (member == NULL || member == origin)
-        {
-            companions[i] = NULL;
+        line_t *member = members[i];
+        if (member == NULL)
             continue;
-        }
-        lineRef(member);
-        socks5client_lstate_t *member_ls = lineGetState(member, t);
-        member_ls->application_line      = NULL;
-        member_ls->phase                 = kSocks5ClientPhaseClosing;
+        socks5client_lstate_t *ls = lineGetState(member, t);
+        ls->phase                 = kSocks5ClientPhaseClosing;
+        ls->application_line      = NULL;
     }
-}
-
-static void finishUdpCompanions(tunnel_t *t, line_t *companions[2])
-{
-    for (size_t i = 0; i < 2; ++i)
+    for (size_t i = 0; i < ARRAY_SIZE(members); ++i)
     {
-        line_t *member = companions[i];
-        if (member != NULL)
-        {
-            if (lineIsAlive(member))
-                finishOwnedLine(t, member, true);
-            lineUnref(member);
-        }
+        line_t *member = members[i];
+        if (member == NULL)
+            continue;
+        if (member != origin && lineCanStartWork(member, t))
+            tunnelCloseFrom(t, member, socks5clientCleanup);
     }
 }
 
 void socks5clientCloseLine(tunnel_t *t, line_t *l, socks5client_close_origin_t origin)
 {
-    socks5client_lstate_t *ls            = lineGetState(l, t);
-    line_t                *companions[2] = {NULL, NULL};
-
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
+    socks5client_lstate_t *ls     = lineGetState(l, t);
+    const bool             direct = ls->kind == kSocks5ClientLineKindDirect;
+    if (! direct && ls->phase != kSocks5ClientPhaseClosing)
     {
-        assert(origin != kSocks5ClientCloseFromNext);
-        detachUdpAssociation(t, ls, l, companions);
-        socks5clientLinestateDestroy(ls);
-        if (origin == kSocks5ClientCloseInternal)
-            tunnelPrevDownStreamFinish(t, l);
-        finishUdpCompanions(t, companions);
+        const bool application = ls->kind == kSocks5ClientLineKindUdpApplication;
+        assert(origin == kSocks5ClientCloseInternal || application == (origin == kSocks5ClientCloseFromPrev));
+        detachUdpAssociation(t, application ? l : ls->application_line, l);
+    }
+    if (origin == kSocks5ClientCloseInternal)
+    {
+        tunnelCloseFrom(t, l, socks5clientCleanup);
         return;
     }
 
-    if (ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay)
-    {
-        assert(origin != kSocks5ClientCloseFromPrev);
-        line_t *application = ls->application_line;
-        if (application != NULL)
-        {
-            lineRef(application);
-            detachUdpAssociation(t, lineGetState(application, t), l, companions);
-        }
-
-        finishOwnedLine(t, l, origin == kSocks5ClientCloseInternal);
-        finishUdpCompanions(t, companions);
-        if (application != NULL)
-        {
-            if (lineIsAlive(application))
-            {
-                socks5client_lstate_t *application_ls = lineGetState(application, t);
-                if (application_ls->kind == kSocks5ClientLineKindUdpApplication)
-                {
-                    socks5clientLinestateDestroy(application_ls);
-                    tunnelPrevDownStreamFinish(t, application);
-                }
-            }
-            lineUnref(application);
-        }
+    socks5clientCleanup(t, l);
+    if (! direct)
         return;
-    }
-
-    socks5clientLinestateDestroy(ls);
     if (origin == kSocks5ClientCloseFromPrev)
-    {
         tunnelNextUpStreamFinish(t, l);
-        return;
-    }
-    if (origin == kSocks5ClientCloseInternal && ! lineCallWithRef(l, tunnelNextUpStreamFinish, t))
-        return;
-    tunnelPrevDownStreamFinish(t, l);
+    else
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 void socks5clientCloseLineBidirectional(tunnel_t *t, line_t *l)

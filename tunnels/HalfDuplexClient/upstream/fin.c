@@ -3,11 +3,14 @@
 void halfduplexclientTunnelUpStreamFinish(tunnel_t *t, line_t *main)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    halfduplexclientSetPair(t, main, NULL);
-    pair->main = NULL;
     if (pair->ending)
+    {
+        halfduplexclientCleanup(t, main);
         return;
-    if (pair->starting || pair->upload == NULL || pair->download == NULL ||
+    }
+    pair->main = NULL;
+    halfduplexclientCleanup(t, main);
+    if (pair->upload == NULL || pair->download == NULL ||
         (pair->intro == kHalfDuplexIntroPending && bufferqueueGetEntryCount(&pair->pending) == 0))
     {
         halfduplexclientEndPair(pair, NULL);

@@ -12,3 +12,8 @@ void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls)
     routerinputDestroy(&ls->input, l);
     lineZeroState(ls, sizeof(*ls));
 }
+
+void sniffrouterCleanup(tunnel_t *t, line_t *l)
+{
+    sniffrouterLinestateDestroy(l, lineGetState(l, t));
+}

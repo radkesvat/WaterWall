@@ -3,7 +3,7 @@
  * Setup: Real FallbackReplay with the existing worker, normal-line, buffer ledger and delayed-task fixtures.
  * The fixture owns the normal line; FallbackReplay borrows it. No real timer or network endpoint is required.
  * Cases: moved unbound/bound transcripts; pressure compaction with shared budgets; byte/charge refusal;
- * initial inline and reentrant async replay;
+ * startup delivery across a worker turn, Stop, local refusal, and zero-delay ordering;
  * scheduler refusal; retired/dead queued tasks; mixed ordinary/private-pipe inputs and ordinary merge fallback.
  * Checks: exact replay bytes, callback counts, budget settlement, line-reference settlement and buffer ownership.
  * Limits: Component tests do not establish server authentication, host-network behavior or performance.
@@ -13,6 +13,7 @@
 
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "fixtures/protocols/splice_source.h"
+#include "tunnel_dispatch.h"
 #include "wfrand.h"
 
 typedef struct replay_test_state_s
@@ -25,7 +26,7 @@ typedef struct replay_test_state_s
 typedef struct replay_fixture_s
 {
     twf_worker_env_t          env;
-    twf_line_pool_t           lines;
+    tunnel_chain_t           *chain;
     fallback_finish_fixture_t branch;
     fallback_replay_config_t  config;
     tunnel_t                 *node;
@@ -92,11 +93,7 @@ static void capturePayload(tunnel_t *branch, line_t *line, sbuf_t *buffer)
                        &replayState(fixture)->replay, fixture->node, line, ordinary(fixture, "-nested"), replayTask) ==
                        kFallbackReplayOk,
                    "reentrant input was refused");
-        const bool nested_inline =
-            fixture->config.delay_ms == 0 && fixture->config.zero_delay_mode == kFallbackReplayInlineNested;
-        twfRequireEqualU32(capture->payload_calls,
-                           calls + (nested_inline ? 1 : 0),
-                           "nested input did not follow the configured dispatch policy");
+        twfRequireEqualU32(capture->payload_calls, calls, "replay recursively entered a busy branch");
         twfRequire(! g_fallback_finish_task.pending, "nested input scheduled before dispatch completed");
     }
     --fixture->callback_depth;
@@ -122,8 +119,9 @@ static void setup(replay_fixture_t *fixture)
     fixture->branch.node                                 = fixture->node;
     fallbackFinishCreateBranch(&fixture->branch);
     fixture->branch.fallback->fnPayloadU = capturePayload;
-    twfLinePoolSetup(&fixture->lines, fixture->node->lstate_size, 4);
-    fixture->line                     = twfLinePoolCreateLine(&fixture->lines);
+    tunnelBindDown(fixture->node, fixture->branch.fallback);
+    fixture->chain = twfChainCreate((tunnel_t *[]) {fixture->node, fixture->branch.fallback}, 2, false);
+    fixture->line  = twfObservedLine(fixture->node);
     replay_test_state_t       *state  = replayState(fixture);
     const buffer_budget_cost_t limits = {.bytes = 1024, .charge = SIZE_MAX};
     bufferbudgetInit(&state->budget, limits);
@@ -138,18 +136,22 @@ static void destroyReplay(replay_fixture_t *fixture)
     bufferbudgetAssertEmpty(&state->original_budget);
 }
 
+static void releaseReplay(tunnel_t *node, line_t *line)
+{
+    replay_fixture_t *fixture = *(replay_fixture_t **) tunnelGetState(node);
+    twfRequire(fixture->line == line, "replay cleanup used the wrong line");
+    destroyReplay(fixture);
+    lineZeroState(replayState(fixture), sizeof(replay_test_state_t));
+}
+
 static void teardown(replay_fixture_t *fixture)
 {
     twfRequire(! g_fallback_finish_task.pending, "fixture retained a scheduled task");
-    if (fixture->line != NULL)
-    {
-        destroyReplay(fixture);
-        twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "replay retained an unexpected line reference");
-        memoryZeroAligned32(replayState(fixture), fixture->node->lstate_size);
-        lineDestroy(fixture->line);
-    }
+    if (lineIsAlive(fixture->line))
+        tunnelCloseFrom(fixture->node, fixture->line, releaseReplay);
+    twfReleaseObservedLine(fixture->line);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&fixture->lines);
+    twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->branch.fallback);
     tunnelDestroy(fixture->node);
     twfWorkerEnvTeardown(&fixture->env);
@@ -164,7 +166,7 @@ static fallback_replay_result_e begin(replay_fixture_t *fixture, buffer_queue_t 
 
 static fallback_replay_result_e initialized(replay_fixture_t *fixture)
 {
-    tunnelUpStreamInit(fixture->branch.fallback, fixture->line);
+    tunnelSelectUpStreamInit(fixture->node, fixture->line, fixture->branch.fallback);
     fallbackReplayMarkInitialized(&replayState(fixture)->replay);
     return fallbackReplayInitDone(&replayState(fixture)->replay, fixture->node, fixture->line, replayTask);
 }
@@ -175,6 +177,97 @@ static void requireMoved(buffer_queue_t *transcript)
                    bufferqueueGetCharge(transcript) == 0 && transcript->budget == NULL,
                "Begin did not consume and unbind its source transcript");
     bufferqueueDestroy(transcript);
+}
+
+static void queueDuringInit(fallback_finish_fixture_t *branch, line_t *line)
+{
+    replay_fixture_t *fixture = *(replay_fixture_t **) tunnelGetState(branch->node);
+    /* Only B reaches the replay buffer on this turn. C remains in the dispatcher. */
+    for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
+        tunnelUpStreamPause(branch->fallback, line);
+    tunnelUpStreamPayload(branch->node, line, largeOrdinary(fixture, "B"));
+    tunnelUpStreamPayload(branch->node, line, largeOrdinary(fixture, "C"));
+    twfRequire(lineCanStartWork(line, branch->node) && ! branch->payload_calls && ! g_fallback_finish_task.pending,
+               "queued input interrupted startup");
+}
+
+static void replayStartup(tunnel_t *owner, line_t *line, sbuf_t *buf)
+{
+    replay_fixture_t  *fixture = *(replay_fixture_t **) tunnelGetState(owner);
+    fallback_replay_t *replay  = &replayState(fixture)->replay;
+    if (replay->branch != NULL)
+    {
+        const fallback_replay_result_e result = fallbackReplaySubmit(replay, owner, line, buf, replayTask);
+        if (result == kFallbackReplayRefused)
+            tunnelCloseFrom(owner, line, releaseReplay);
+        else
+            twfRequire(result == kFallbackReplayOk, "queued startup input lost the replay owner");
+        return;
+    }
+    buffer_queue_t transcript;
+    bufferqueueInitEmpty(&transcript);
+    bufferqueuePushBack(&transcript, buf);
+    twfRequire(begin(fixture, &transcript) == kFallbackReplayOk, "startup transcript refused");
+    requireMoved(&transcript);
+    tunnelSelectUpStreamInit(owner, line, fixture->branch.fallback);
+    if (! lineCanStartWork(line, owner))
+        return;
+    fallbackReplayMarkInitialized(replay);
+    twfRequire(fallbackReplayInitDone(replay, owner, line, replayTask) == kFallbackReplayOk &&
+                   g_fallback_finish_task.pending,
+               "startup did not schedule the initial transcript");
+}
+
+static void caseQueuedStartup(void)
+{
+    enum
+    {
+        kDeliver,
+        kStop,
+        kFullBatch
+    };
+    for (unsigned mode = kDeliver; mode <= kFullBatch; ++mode)
+    {
+        twfSetCase("queued startup input is charged at delivery across a yield and cancellation");
+        replay_fixture_t fixture;
+        setup(&fixture);
+        fixture.config.compact_ordinary   = true;
+        fixture.config.max_batch_bytes    = mode == kFullBatch ? 2 : 3;
+        fixture.node->fnPayloadU          = replayStartup;
+        fixture.node->fnFinD              = releaseReplay;
+        fixture.branch.inject_during_init = queueDuringInit;
+        sbuf_t              *first        = ordinary(&fixture, "A");
+        const size_t         charge       = sbufGetQueueCharge(first);
+        replay_test_state_t *state        = replayState(&fixture);
+        bufferbudgetInit(&state->budget, (buffer_budget_cost_t) {3, charge});
+        tunnelUpStreamPayload(fixture.node, fixture.line, first);
+        twfRequire(fixture.branch.pause_calls == kTunnelDispatchQuantum - 1 &&
+                       wloopDeferPending(&fixture.env.worker.dispatch.wake) &&
+                       linePendingDispatchCount(fixture.line) == 1 && state->budget.used.charge == charge &&
+                       state->budget.used.bytes == 2 && g_fallback_finish_task.pending,
+                   "queued C was charged before delivery or B was not compacted");
+        if (mode == kStop)
+        {
+            tunnelDispatchQuiesce(&fixture.env.worker);
+            tunnelDispatchDrain(&fixture.env.worker);
+        }
+        else if (wloopDeferPending(&fixture.env.worker.dispatch.wake))
+            discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(! linePendingDispatchCount(fixture.line) && ! fixture.branch.payload_calls,
+                   "startup input leaked or bypassed the delay");
+        fallbackFinishDriveDelayedTask();
+        if (mode == kDeliver)
+        {
+            twfRequire(fixture.branch.payload_calls == 1 && fixture.task_calls == 1,
+                       "startup split the delayed batch or repeated the task");
+            twfRequireEqualText((const char *) fixture.branch.received, "ABC", "compaction changed startup order");
+        }
+        else
+            twfRequire(! lineIsAlive(fixture.line) && ! fixture.branch.payload_calls &&
+                           fixture.branch.finish_calls == 1 && ! fixture.task_calls,
+                       "cancellation leaked a prefix or lost the branch Finish");
+        teardown(&fixture);
+    }
 }
 
 static void caseTranscriptBudgetTransfer(unsigned binding)
@@ -391,7 +484,7 @@ static void caseInitialAndReentrantZeroDelay(void)
     fallback_replay_t *replay = &replayState(&fixture)->replay;
     twfRequire(wloopDeferPending(&replay->deferred) && ! g_fallback_finish_task.pending,
                "nested retained bytes did not schedule one owner-local drain");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "owner-local wake retained a line task reference");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "owner-local wake retained a line task reference");
     twfRequire(
         fallbackReplaySubmit(
             &replayState(&fixture)->replay, fixture.node, fixture.line, ordinary(&fixture, "-later"), replayTask) ==
@@ -461,32 +554,32 @@ static void caseCallerDrivenZeroDelay(void)
     teardown(&fixture);
 }
 
-static void caseNestedInlineZeroDelay(void)
+static void caseImmediateZeroDelay(void)
 {
-    twfSetCase("inline-nested zero delay preserves recursive callback completion");
+    twfSetCase("immediate zero delay submits after the current branch callback");
     replay_fixture_t fixture;
     setup(&fixture);
     fixture.config.delay_ms        = 0;
-    fixture.config.zero_delay_mode = kFallbackReplayInlineNested;
+    fixture.config.zero_delay_mode = kFallbackReplayImmediate;
     fixture.inject_payload         = true;
     buffer_queue_t transcript;
     bufferqueueInitEmpty(&transcript);
     bufferqueuePushBack(&transcript, ordinary(&fixture, "initial"));
     bufferqueuePushBack(&transcript, ordinary(&fixture, "-tail"));
-    twfRequire(begin(&fixture, &transcript) == kFallbackReplayOk, "nested-inline transcript refused");
+    twfRequire(begin(&fixture, &transcript) == kFallbackReplayOk, "immediate transcript refused");
     requireMoved(&transcript);
-    twfRequire(initialized(&fixture) == kFallbackReplayOk, "nested-inline initial batch failed");
-    twfRequireEqualU32(fixture.branch.payload_calls, 2, "nested-inline input did not complete within the initial send");
-    twfRequireEqualU32(fixture.max_callback_depth, 2, "nested-inline callback did not preserve nesting");
-    twfRequireEqualText((const char *) fixture.branch.received, "initial-tail-nested", "nested-inline FIFO changed");
-    twfRequire(! g_fallback_finish_task.pending, "nested-inline input scheduled a zero-delay task");
+    twfRequire(initialized(&fixture) == kFallbackReplayOk, "immediate initial batch failed");
+    twfRequireEqualU32(fixture.branch.payload_calls, 2, "immediate input did not complete within the initial send");
+    twfRequireEqualU32(fixture.max_callback_depth, 1, "immediate submission recursively entered the branch");
+    twfRequireEqualText((const char *) fixture.branch.received, "initial-tail-nested", "immediate FIFO changed");
+    twfRequire(! g_fallback_finish_task.pending, "immediate input scheduled a zero-delay task");
     teardown(&fixture);
 }
 
 static void casePositiveDelayMode(fallback_replay_zero_delay_mode_e mode)
 {
     twfSetCase(mode == kFallbackReplayCallerDriven ? "caller-driven mode retains positive-delay batching"
-                                                   : "inline-nested mode retains positive-delay batching");
+                                                   : "immediate mode retains positive-delay batching");
     replay_fixture_t fixture;
     setup(&fixture);
     fixture.config.zero_delay_mode = mode;
@@ -541,7 +634,7 @@ static void caseSchedulerRefusal(bool deferred)
         g_fallback_finish_task.refuse = true;
     twfRequire(initialized(&fixture) == kFallbackReplayRefused, "scheduling refusal was not reported");
     twfRequireEqualU32(fixture.branch.payload_calls, deferred ? 1 : 0, "refused work delivered bytes inline");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "refused work retained a line reference");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "refused work retained a line reference");
     twfRequire(bufferbudgetGetUsage(&replayState(&fixture)->budget).bytes == (deferred ? 7U : 8U),
                "scheduling refusal abandoned owned replay bytes");
     teardown(&fixture);
@@ -596,13 +689,10 @@ static void caseLateTask(bool dead_line)
     twfRequire(begin(&fixture, &transcript) == kFallbackReplayOk, "late-task transcript was refused");
     requireMoved(&transcript);
     twfRequire(initialized(&fixture) == kFallbackReplayOk, "late-task scheduling failed");
-    destroyReplay(&fixture);
     if (dead_line)
-    {
-        memoryZeroAligned32(replayState(&fixture), fixture.node->lstate_size);
-        lineDestroy(fixture.line);
-        fixture.line = NULL;
-    }
+        tunnelCloseFrom(fixture.node, fixture.line, releaseReplay);
+    else
+        destroyReplay(&fixture);
     fallbackFinishDriveDelayedTask();
     twfRequireEqualU32(fixture.task_calls, dead_line ? 0 : 1, "late-task dispatch did not respect logical life");
     if (! dead_line)
@@ -688,6 +778,7 @@ static void caseSplicePressure(void)
 
 int main(void)
 {
+    caseQueuedStartup();
     for (unsigned binding = 0; binding < 3; ++binding)
         caseTranscriptBudgetTransfer(binding);
     for (unsigned limit = 0; limit < 4; ++limit)
@@ -705,9 +796,9 @@ int main(void)
     caseCompactTranscript(true, true, true);
     caseInitialAndReentrantZeroDelay();
     caseCallerDrivenZeroDelay();
-    caseNestedInlineZeroDelay();
+    caseImmediateZeroDelay();
     casePositiveDelayMode(kFallbackReplayCallerDriven);
-    casePositiveDelayMode(kFallbackReplayInlineNested);
+    casePositiveDelayMode(kFallbackReplayImmediate);
     caseSchedulerRefusal(false);
     caseSchedulerRefusal(true);
     caseJitteredBatch(false);

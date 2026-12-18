@@ -8,7 +8,6 @@ void authenticationclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     mutexLock(&ts->control_mutex);
     assert(ts->control_line == l);
-    discard l;
     ts->write_paused = false;
     if (ts->verbose)
     {
@@ -16,5 +15,5 @@ void authenticationclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
     }
     mutexUnlock(&ts->control_mutex);
 
-    authenticationclientResumeSync(t);
+    authenticationclientAwaitControlWrites(t, l);
 }

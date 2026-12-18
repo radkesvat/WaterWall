@@ -27,11 +27,10 @@ void obfuscatorclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void obfuscatorclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void obfuscatorclientLinestateInitialize(obfuscatorclient_lstate_t *ls, line_t *l, bool from_downstream);
-void obfuscatorclientLinestateDestroy(obfuscatorclient_lstate_t *ls);
+void obfuscatorclientLinestateInitialize(obfuscatorclient_lstate_t *ls, line_t *l);
+void obfuscatorclientLinestateDestroy(tunnel_t *t, line_t *l);
 
 void obfuscatorclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void obfuscatorclientTunnelDownStreamInit(tunnel_t *t, line_t *l);
 void obfuscatorclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void obfuscatorclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void obfuscatorclientEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf);

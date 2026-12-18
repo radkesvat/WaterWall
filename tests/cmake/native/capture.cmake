@@ -87,7 +87,7 @@ if(TARGET ww AND LINUX)
     "-Wl,--wrap=recvmmsg"
     "-Wl,--wrap=sendto"
     "-Wl,--wrap=sendmmsg"
-    "-Wl,--wrap=wioGet"
+    "-Wl,--wrap=wioGetBorrowed"
     "-Wl,--wrap=wioAdd"
     "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
     "-Wl,--wrap=memoryFree"

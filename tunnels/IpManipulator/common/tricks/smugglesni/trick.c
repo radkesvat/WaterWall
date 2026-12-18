@@ -29,16 +29,10 @@ typedef enum smugglesnitrick_action_e
     kSmuggleSniActionCapture
 } smugglesnitrick_action_e;
 
-typedef struct smugglesnitrick_fake_batch_entry_s
-{
-    line_t *line;
-    sbuf_t *buf;
-} smugglesnitrick_fake_batch_entry_t;
-
 typedef struct smugglesnitrick_fake_batch_s
 {
     uint8_t                            count;
-    smugglesnitrick_fake_batch_entry_t entries[kIpManipulatorTlsCaptureMaxPackets];
+    ipmanipulator_captured_packet_t    entries[kIpManipulatorTlsCaptureMaxPackets];
 } smugglesnitrick_fake_batch_t;
 
 static bool smugglesnitrickParseTcpPacketInfo(const uint8_t *packet, uint32_t packet_length,
@@ -209,25 +203,7 @@ static void smugglesnitrickSendFakeBatchNow(tunnel_t *t, smugglesnitrick_fake_ba
 
     for (uint8_t i = 0; i < batch->count; ++i)
     {
-        smugglesnitrick_fake_batch_entry_t *entry = &batch->entries[i];
-
-        if (entry->line != NULL && entry->buf != NULL)
-        {
-            if (! lineIsOnCurrentWorker(entry->line))
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, entry->line, entry->buf);
-            }
-            else if (lineIsAlive(entry->line))
-            {
-                smugglesnitrickSendNormalNow(t, entry->line, entry->buf);
-            }
-            else
-            {
-                lineReuseBuffer(entry->line, entry->buf);
-            }
-            entry->line = NULL;
-            entry->buf  = NULL;
-        }
+        discard ipmanipulatorReplayPacket(t, &batch->entries[i], smugglesnitrickSendNormalNow);
     }
 }
 
@@ -261,6 +237,7 @@ static void smugglesnitrickStartOrderedFakeBatch(tunnel_t *t, const ipmanipulato
         outputs[i] = (ipmanipulator_ordered_output_t) {
             .line   = batch->entries[i].line,
             .buf    = batch->entries[i].buf,
+            .route  = batch->entries[i].route,
             .send   = smugglesnitrickSendNormalNow,
             .due_ms = due_ms,
         };
@@ -300,8 +277,7 @@ static void smugglesnitrickStartOrderedFakeBatch(tunnel_t *t, const ipmanipulato
     {
         for (uint8_t i = 0; i < batch->count; ++i)
         {
-            batch->entries[i].line = NULL;
-            batch->entries[i].buf  = NULL;
+            batch->entries[i] = (ipmanipulator_captured_packet_t) {0};
         }
 
         if (needs_schedule)
@@ -494,7 +470,10 @@ static bool smugglesnitrickBuildFakeBatch(tunnel_t *t, line_t *l, ipmanipulator_
             goto fail;
         }
 
-        batch->entries[i] = (smugglesnitrick_fake_batch_entry_t) {.line = orig_entry->line, .buf = fake_buf};
+        routing_context_t *route = memoryAllocate(sizeof(*route));
+        *route                   = routingcontextSnapshot(orig_entry->route);
+        batch->entries[i] =
+            (ipmanipulator_captured_packet_t) {.line = orig_entry->line, .buf = fake_buf, .route = route};
         batch->count++;
     }
 
@@ -512,8 +491,8 @@ fail:
         if (batch->entries[i].buf != NULL)
         {
             smugglesnitrickCleanupDelayedBuffer(batch->entries[i].line, batch->entries[i].buf);
-            batch->entries[i].buf  = NULL;
-            batch->entries[i].line = NULL;
+            lineDiscardPayloadRoute(batch->entries[i].route);
+            batch->entries[i] = (ipmanipulator_captured_packet_t) {0};
         }
     }
     batch->count = 0;
@@ -759,8 +738,7 @@ bool smugglesnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return true;
         }
 
-        bool alive = ipmanipulatorDelayBatchSendUpstream(t, &release_batch);
-        if (alive && lineIsAlive(l))
+        if (ipmanipulatorDelayBatchSendUpstream(t, &release_batch))
         {
             smugglesnitrickSendNormalNow(t, l, buf);
         }
@@ -894,13 +872,7 @@ bool smugglesnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     for (uint8_t i = 0; i < captured_slot.captured_packets_count; ++i)
     {
-        ipmanipulator_captured_packet_t *captured = &captured_slot.captured_packets[i];
-        if (captured->line != NULL && captured->buf != NULL)
-        {
-            smugglesnitrickSendRealNow(t, captured->line, captured->buf);
-            captured->line = NULL;
-            captured->buf  = NULL;
-        }
+        discard ipmanipulatorReplayPacket(t, &captured_slot.captured_packets[i], smugglesnitrickSendRealNow);
     }
     captured_slot.captured_packets_count = 0;
 

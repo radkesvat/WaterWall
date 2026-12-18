@@ -14,7 +14,7 @@
  *
  * So the pcb and the remaining bytes move here, to an object the CTP instance
  * owns rather than the line. That ownership boundary is the whole point: the
- * line's owner may call lineDestroy() the instant its Finish handler returns, so
+ * line can be reclaimed as soon as its final participant retires, so
  * a drain must not retain a line_t, a ctp_lstate_t, or a worker-local pool
  * buffer. The bytes are copied into one global-allocator block on the way in.
  *

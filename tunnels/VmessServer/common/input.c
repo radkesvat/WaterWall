@@ -50,33 +50,79 @@ void vmessserverRetainActiveHead(vmessserver_lstate_t *ls)
     }
 }
 
-static bool deliverDecoded(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload)
+static bool deliverDecoded(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload, line_t **selected)
 {
-    if (ls->next_finished)
-    {
-        lineReuseBuffer(line, payload);
-        return false;
-    }
     if (ls->request.command == kVmessCmdUdp)
-        return vmessserverDeliverUdp(t, line, ls, payload);
+        return vmessserverDeliverUdp(t, line, ls, payload, selected);
 
     line_t *service = ls->tcp_service_line;
     assert(service != NULL);
+    *selected                = service;
     vmessserver_tstate_t *ts = tunnelGetState(t);
     atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-    lineRef(line);
-    discard lineCallWithRefWithBuf(service, tunnelNextUpStreamPayload, t, payload);
-    bool    active = lineIsAlive(line) && ls->tunnel == t && ! ls->next_finished;
-    lineUnref(line);
-    return active;
+    tunnelNextUpStreamPayload(t, service, payload);
+    return true;
+}
+
+/* Yield between batches of TCP or UDP records. Leave the suffix in the
+ * parser with its original reservation and resume independently of Pause. */
+static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls)
+{
+    if (ls->tcp_service_line)
+        return linePendingDispatchCount(ls->tcp_service_line);
+    if (ls->udp_remote_line)
+        return linePendingDispatchCount(ls->udp_remote_line);
+
+    /* A new carrier buffer can arrive before any handoff from the
+     * previous one ran. All packetaddr destinations share this burst. */
+    size_t pending = 0;
+    if (ls->udp_destinations)
+    {
+        const vmessserver_tstate_t *ts = tunnelGetState(t);
+        for (size_t i = 0; i < ts->packetaddr_max_destinations && pending < kVmessServerBurst; ++i)
+            if (ls->udp_destinations[i])
+                pending += linePendingDispatchCount(ls->udp_destinations[i]);
+    }
+    return pending;
+}
+
+static void continueInput(void *userdata)
+{
+    vmessserver_lstate_t *ls   = userdata;
+    tunnel_t             *t    = ls->tunnel;
+    line_t               *line = ls->line;
+    if (! lineCanStartWork(line, t) || ls->next_finished)
+        return;
+    if (! tunnelDispatchCanStartBatch(line) || pendingDeliveries(t, ls) != 0)
+    {
+        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            vmessserverCloseLineBidirectional(t, line);
+        return;
+    }
+    vmessserverProcessInput(t, line);
 }
 
 static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
 {
     const vmess_record_input_t input = {
         .pending = &ls->pending_up, .head = &ls->input_head, .reservation = &ls->input_reservation};
+    const bool independent = tunnelDispatchCanStartBatch(l);
+    line_t    *selected    = NULL;
+    size_t used = pendingDeliveries(t, ls);
     while (ls->input_bytes != 0)
     {
+        /* A direct handoff can retire its receiver while reverse Finish
+         * still waits. Preserve the unread records for a replacement
+         * backend, or let wire/service loss cancel the reader. */
+        if (used >= kVmessServerBurst ||
+            (independent && (tunnelDispatchHasFeedback(l) || (selected && tunnelDispatchHasFeedback(selected)))))
+        {
+            if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+                return true;
+            vmessserverReason(ls, kVmessServerReasonAdmission);
+            goto close;
+        }
+        ++used;
         if (ls->input_crypto.raw)
         {
             sbuf_t *out = receiveHead(ls);
@@ -85,7 +131,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             ls->input_head = NULL;
             ls->input_bytes -= sbufGetLength(out);
             bufferbudgetReservationRelease(&ls->input_reservation);
-            if (! deliverDecoded(t, l, ls, out))
+            if (! deliverDecoded(t, l, ls, out, &selected))
                 return false;
             continue;
         }
@@ -119,7 +165,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             goto close;
         }
         sbuf_t *out = result.payload;
-        if (! deliverDecoded(t, l, ls, out))
+        if (! deliverDecoded(t, l, ls, out, &selected))
             return false;
         if (ls->input_crypto.counter_policy == kVmessCounterStrict &&
             ls->input_crypto.security != VMESS_SECURITY_NONE && ls->input_crypto.counter > UINT16_MAX)
@@ -135,24 +181,16 @@ close:
     return false;
 }
 
-bool vmessserverDrainInput(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
-{
-    if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
-        return false;
-    if (ls->crypto_ready && ! ls->branch_initializing)
-        return drainRecords(t, l, ls);
-    return true;
-}
-
+/* A flow frame, authentication callback or parser wake owns one input
+ * pass. Backend replies cannot reenter the wire in any of these contexts. */
 void vmessserverProcessInput(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->input_dispatching || ls->phase == kVmessServerPhaseClosing)
+    if (ls->phase == kVmessServerPhaseClosing || ls->next_finished || wloopDeferPending(&ls->input_wake) ||
+        tunnelFeedbackPending(&ls->branch_feedback))
         return;
-    lineRef(l);
-    ls->input_dispatching = true;
-    /* A successful drain leaves this client and its state usable. */
-    if (vmessserverDrainInput(t, l, ls))
-        ls->input_dispatching = false;
-    lineUnref(l);
+    if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
+        return;
+    if (ls->crypto_ready)
+        discard drainRecords(t, l, ls);
 }

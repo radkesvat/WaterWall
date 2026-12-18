@@ -5,19 +5,16 @@
 
 void trojanserverResetHeader(trojanserver_lstate_t *ls)
 {
-    ls->body_length     = 0;
-    ls->frame_ready     = false;
-    ls->frame_selected  = false;
-    ls->selected_remote = NULL;
+    ls->body_length = 0;
+    ls->frame_ready = false;
 }
 
-void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
     if (ls->short_password)
     {
         LOGW("TrojanServer: rejected segmented password authentication on worker %u", (unsigned int) lineGetWID(l));
-        trojanserverStartFallback(t, l, ls);
-        return;
+        return trojanserverStartFallback(t, l, ls);
     }
     uint16_t prefix   = (uint16_t) min(bufferreaderLength(&ls->reader), (size_t) kTrojanCommandOffset);
     bool     gathered = bufferreaderGather(&ls->reader, prefix);
@@ -28,11 +25,10 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     const uint8_t *separator = ls->header + kTrojanPasswordHexLen;
     if (! memoryEqual(separator, "\r\n", prefix - kTrojanPasswordHexLen))
     {
-        if (ls->credential_accepted)
-            trojanserverCloseLineBidirectional(t, l);
-        else
-            trojanserverStartFallback(t, l, ls);
-        return;
+        if (! ls->credential_accepted)
+            return trojanserverStartFallback(t, l, ls);
+        trojanserverCloseLineBidirectional(t, l);
+        return false;
     }
     const trojanserver_tstate_t *ts = tunnelGetState(t);
     if (! ls->credential_accepted)
@@ -43,32 +39,29 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
             (ts->no_auth || trojanserverAuthenticateHash(t, l, digest, &ls->user_handle) == kTrojanServerAuthAccepted);
         memoryZero(digest, sizeof(digest));
         if (! accepted)
-        {
-            trojanserverStartFallback(t, l, ls);
-            return;
-        }
+            return trojanserverStartFallback(t, l, ls);
         ls->credential_accepted = true;
     }
     if (! bufferreaderGather(&ls->reader, kTrojanAddressOffset))
-        return;
+        return true;
     uint8_t command = ls->header[kTrojanCommandOffset];
     if (! ((command == kTrojanCmdConnect && ts->allow_connect) || (command == kTrojanCmdUdpAssociate && ts->allow_udp)))
     {
         trojanserverCloseLineBidirectional(t, l);
-        return;
+        return false;
     }
     socks_address_t              target;
     const socks_address_result_t parsed =
         trojanGatherAddress(&ls->reader, kTrojanAddressOffset, kTrojanCrlfLen, &target);
     if (parsed == kSocksAddressNeedMore)
-        return;
+        return true;
     const uint16_t header_length = bufferreaderHeaderLength(&ls->reader);
     if (parsed == kSocksAddressInvalid ||
         ! memoryEqual(ls->header + header_length - kTrojanCrlfLen, "\r\n", kTrojanCrlfLen) ||
         (command == kTrojanCmdConnect && target.port == 0))
     {
         trojanserverCloseLineBidirectional(t, l);
-        return;
+        return false;
     }
     if (! ts->no_auth)
     {
@@ -80,7 +73,7 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         ls->branch = kTrojanServerBranchTrojan;
         ls->phase  = kTrojanServerPhaseUdpWaitPacket;
         trojanserverResetHeader(ls);
-        return;
+        return true;
     }
     trojanserverApplyDestinationContext(l, &target, false);
     trojanserverResetHeader(ls);
@@ -89,19 +82,15 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         ! bufferqueueTryAttachBudget(&ls->pending_up, &ls->output_budget))
     {
         trojanserverCloseLineBidirectional(t, l);
-        return;
+        return false;
     }
-    ls->branch              = kTrojanServerBranchTrojan;
-    ls->phase               = kTrojanServerPhaseTcpConnecting;
-    ls->next_initialized    = true;
-    ls->branch_initializing = true;
+    ls->branch           = kTrojanServerBranchTrojan;
+    ls->phase            = kTrojanServerPhaseTcpConnecting;
+    ls->next_initialized = true;
     tunnelNextUpStreamInit(t, l);
-    if (lineIsAlive(l) && ls->line == l)
-    {
-        ls->branch_initializing = false;
-        if (ls->prev_paused && ! ls->next_pause_sent)
-            tunnelUpStreamPause(t, l);
-    }
+    if (ls->prev_paused)
+        trojanserverSetPrevPaused(t, l, true);
+    return true;
 }
 
 static sbuf_t *trojanserverExtractBody(trojanserver_lstate_t *ls)
@@ -111,13 +100,16 @@ static sbuf_t *trojanserverExtractBody(trojanserver_lstate_t *ls)
     return result;
 }
 
-bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+/* False stops the parser after local close. A partial input remains
+ * charged and waits for another carrier delivery. */
+bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, line_t **selected)
 {
+    *selected = NULL;
     if (! ls->frame_ready)
     {
         const socks_address_result_t parsed = trojanReadUdpHeader(&ls->reader, &ls->body_length);
         if (parsed == kSocksAddressNeedMore)
-            return false;
+            return true;
         if (parsed == kSocksAddressInvalid)
         {
             trojanserverCloseLineBidirectional(t, l);
@@ -127,47 +119,33 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     }
     if (! bufferreaderBodyReady(&ls->reader, ls->body_length))
     {
-        if (! bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))
-            trojanserverCloseLineBidirectional(t, l);
+        if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))
+            return true;
+        trojanserverCloseLineBidirectional(t, l);
         return false;
     }
-    if (! ls->frame_selected)
-    {
-        ls->frame_selected = true;
-        /* Cached wire metadata outlives partial-body input without owning a domain. */
-        socks_address_t        target;
-        socks_address_result_t decoded = socksAddressDecode(ls->header, bufferreaderHeaderLength(&ls->reader), &target);
-        assert(decoded == kSocksAddressComplete);
-        discard decoded;
-        line_t *remote = trojanserverGetOrCreateUdpRemoteLine(t, l, ls, &target);
-        if (UNLIKELY(remote == NULL))
-        {
-            /* The current datagram was never transferred. Losing its backend
-             * during Init cannot silently discard it and continue this batch. */
-            if (lineIsAlive(l))
-                trojanserverCloseLineBidirectional(t, l);
-            return false;
-        }
-        ls->selected_remote = remote;
-        return true; // Reconcile newly initialized backend permission first.
-    }
-    line_t *remote = ls->selected_remote;
+    /* Cache only the wire address until a complete body is available.
+     * Each backend owns its immutable address key for the map lifetime. */
+    socks_address_t        target;
+    socks_address_result_t decoded = socksAddressDecode(ls->header, bufferreaderHeaderLength(&ls->reader), &target);
+    assert(decoded == kSocksAddressComplete);
+    discard decoded;
+    line_t *remote = trojanserverGetOrCreateUdpRemoteLine(t, l, ls, &target);
     if (UNLIKELY(remote == NULL))
     {
         trojanserverCloseLineBidirectional(t, l);
         return false;
     }
-    lineRef(remote);
+
     sbuf_t *body = trojanserverExtractBody(ls);
     ls->phase    = kTrojanServerPhaseUdpEstablished;
-    tunnelNextUpStreamPayload(t, remote, body);
-    bool remote_alive = lineIsAlive(remote);
-    lineUnref(remote);
-    if (UNLIKELY(lineIsAlive(l) && ! remote_alive))
-    {
-        trojanserverCloseLineBidirectional(t, l);
-        return false;
-    }
+    ++ls->pending_udp;
+    trojanserver_lstate_t *destination = lineGetState(remote, t);
+    ++destination->pending_udp;
+    /* The backend creator observes actual peer admission on its own
+     * line. Init and any remembered pressure precede this handoff. */
+    *selected = remote;
+    tunnelUpStreamPayload(t, remote, body);
     return true;
 }
 

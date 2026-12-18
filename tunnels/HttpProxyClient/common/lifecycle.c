@@ -12,6 +12,8 @@ bool hpcAllowed(tunnel_t *t, line_t *l)
 }
 void hpcDetachTimer(hpc_lstate_t *ls)
 {
+    if (wloopDeferPending(&ls->replay))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->replay);
     if (! ls->timer)
         return;
     hpc_tstate_t *ts = tunnelGetState(ls->t);
@@ -50,27 +52,18 @@ void hpcDestroyState(tunnel_t *t, line_t *l)
         memoryZero(sbufGetMutablePtr(ls->request), sbufGetLength(ls->request));
         lineReuseBuffer(l, ls->request);
     }
-    if (ls->suffix)
-        lineReuseBuffer(l, ls->suffix);
     if (ls->active)
         lineReuseBuffer(l, ls->active);
     bufferbudgetReservationRelease(&ls->active_cost);
-    for (unsigned d = 0; d < 2; ++d)
-    {
-        bufferqueueDestroy(&ls->pending[d]);
-        bufferbudgetAssertEmpty(&ls->budgets[d]);
-    }
+    bufferqueueDestroy(&ls->uploads);
+    bufferbudgetAssertEmpty(&ls->budgets[0]);
+    bufferbudgetAssertEmpty(&ls->budgets[1]);
     hpcReleaseResponseStorage(ls);
     lineZeroState(ls, sizeof(*ls));
 }
 void hpcClose(tunnel_t *t, line_t *l)
 {
-    hpc_lstate_t *ls        = lineGetState(l, t);
-    bool          next_init = ls->next_init;
-    hpcDestroyState(t, l);
-    if (next_init)
-        tunnelNextUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, hpcDestroyState);
 }
 static void timeout(wtimer_t *timer)
 {
@@ -78,14 +71,15 @@ static void timeout(wtimer_t *timer)
     tunnel_t     *t   = ls->t;
     line_t       *l   = ls->line;
     hpc_tstate_t *ts  = tunnelGetState(t);
+    if (! lineCanStartWork(l, t) || ! hpcAllowed(t, l))
+        return;
     uint64_t      now = hpcNow(l);
     if ((ls->header_started && ! ls->accepted && now - ls->header_at >= ts->header_timeout) ||
-        (ts->connect && ls->header_sent && ! ls->accepted && now - ls->connect_at >= ts->connect_timeout) ||
+        (ts->connect && ! ls->accepted && now - ls->connect_at >= ts->connect_timeout) ||
         now - ls->progress_at >= ts->idle_timeout)
     {
         const bool header = ls->header_started && ! ls->accepted && now - ls->header_at >= ts->header_timeout;
-        const bool connect =
-            ts->connect && ls->header_sent && ! ls->accepted && now - ls->connect_at >= ts->connect_timeout;
+        const bool connect = ts->connect && ! ls->accepted && now - ls->connect_at >= ts->connect_timeout;
         LOGW("HttpProxyClient: closing connection: %s deadline expired (elapsed_ms=%" PRIu64 ", timeout_ms=%u)",
              header    ? "response header"
              : connect ? "CONNECT response"
@@ -99,9 +93,9 @@ static void timeout(wtimer_t *timer)
         hpcClose(t, l);
         return;
     }
-    if (! hpcSendHeader(t, l) || ! hpcDrainUpload(t, l))
-        return;
-    hpcDrainResponse(t, l);
+    lineRef(l);
+    discard hpcDrainUpload(t, l);
+    lineUnref(l);
 }
 bool hpcStartTimer(tunnel_t *t, line_t *l)
 {

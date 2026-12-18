@@ -15,11 +15,7 @@ tunnel_t *headerserverTunnelCreate(node_t *node)
     t->fnPayloadU = &headerserverTunnelUpStreamPayload;
     t->fnPauseU   = &headerserverTunnelUpStreamPause;
     t->fnResumeU  = &headerserverTunnelUpStreamResume;
-    t->fnEstD     = &headerserverTunnelDownStreamEst;
     t->fnFinD     = &headerserverTunnelDownStreamFinish;
-    t->fnPayloadD = &headerserverTunnelDownStreamPayload;
-    t->fnPauseD   = &headerserverTunnelDownStreamPause;
-    t->fnResumeD  = &headerserverTunnelDownStreamResume;
 
     headerserver_tstate_t *ts = tunnelGetState(t);
     if (! headerserverLoadSettings(ts, node->node_settings_json))

@@ -1,5 +1,5 @@
 /* Actual QUIC node constructors and registered callbacks: repeated Est/flow and eager data during Init,
- * synchronous Finish from Init/Est/wire/pressure, directional Finish, carrier
+ * managed close from Init/Est/wire/pressure, directional Finish, carrier
  * datagram bounds, byte/empty-entry admission, direct constructor string validation and
  * owner-worker quiescence/drain, split-line ownership, pre-readiness Finish,
  * bounded reliable close and peer Finish, including enforced carrier read holds.
@@ -7,6 +7,7 @@
  * exact creator/reference cleanup.
  * CTest: waterwall.quic_node_unit, Debug and optimized Release/no-LTO. */
 
+#include "net/tunnel_dispatch.h"
 #include "quic_common.h"
 #include "runtime.h"
 
@@ -60,10 +61,11 @@ static void fixtureInit(tunnel_t *t, line_t *l)
     est_fixture_t *f = estContext(t);
     twfRequire(owned_line == NULL && l != f->line, "QUIC reused the borrowed line for next Init");
     owned_line = l;
-    lineRef(l); /* Observe exact owner death after synchronous Finish. */
+    lineRef(l); /* Observe exact owner death after terminal dispatch. */
     twfRequire(lineGetWID(l) == lineGetWID(f->line), "QUIC companion line changed worker");
-    twfRequire(quicGetContext(f->node, l) == quicGetContext(f->node, f->line),
-               "QUIC did not publish both association links before Init");
+    quic_context_t *context = quicGetContext(f->node, l);
+    twfRequire(context != NULL && ! context->driving && context == quicGetContext(f->node, f->line),
+               "QUIC nested companion Init or failed to publish both links");
     estInit(t, l);
 }
 
@@ -99,7 +101,6 @@ static void fixtureFinish(tunnel_t *t, line_t *l)
     {
         previous_finished = true;
         ++f->down_finish_count;
-        lineDestroy(l);
     }
 }
 
@@ -168,7 +169,7 @@ static bool roleEnabled(bool client)
 
 static void setupQuicWithBudget(est_fixture_t *f, bool client, uint32_t max_bytes, uint32_t max_buffers)
 {
-    estFixtureSetup(f, sizeof(quic_tstate_t), sizeof(quic_lstate_t));
+    estFixtureBegin(f);
     owned_line        = NULL;
     previous_finished = next_finished = false;
 
@@ -212,18 +213,7 @@ static void setupQuicWithBudget(est_fixture_t *f, bool client, uint32_t max_byte
 
     tunnel_t *node = metadata->createHandle(metadata);
     twfRequire(node != NULL, "QUIC production constructor rejected valid fixture settings");
-    /* Adopt the production tunnel before Init; the fixture's pooled normal
-     * line remains owned by its previous endpoint and borrowed by QUIC. */
-    twfRequire(node->lstate_size == f->node->lstate_size, "QUIC constructor changed the fixture line geometry");
-    node->chain = f->chain;
-    tunnelBind(f->prev, node);
-    tunnelBind(node, f->next);
-    tunnelDestroy(f->node);
-    f->node                 = node;
-    f->prev->chain_index    = 0;
-    f->node->chain_index    = 1;
-    f->next->chain_index    = 2;
-    f->chain->workers_count = 1;
+    estFixtureBindNode(f, node);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), client ? IP_PROTO_TCP : IP_PROTO_UDP);
     f->next->fnInitU        = fixtureInit;
     f->prev->fnEstD         = fixtureEst;
@@ -256,7 +246,7 @@ static void requireSettled(est_fixture_t *f)
         twfRequireLineStateZeroed(owned_line, f->node, "QUIC retired owned line state was not zeroed");
         twfRequire(! lineIsAlive(owned_line), "QUIC retained an owned normal line after retirement");
     }
-    twfRequire(state->workers[0] == NULL, "QUIC retired context survived in borrowed registry");
+    twfRequire(state->workers[0].sessions == NULL, "QUIC retired context survived in borrowed registry");
     twfRequire(wloopNTimers(f->env.loop) == 0, "QUIC retired context left an armed alarm");
 }
 
@@ -265,14 +255,15 @@ static void destroyQuic(est_fixture_t *f)
     requireSettled(f);
     twfRequire(! lineIsAlive(f->line), "QUIC owner line remained logically alive");
     twfRequireEqualU32(twfLineRefCount(f->line), 1, "QUIC leaked a driver line reference");
-    lineUnref(f->line);
     if (owned_line != NULL)
     {
         twfRequireEqualU32(twfLineRefCount(owned_line), 1, "QUIC leaked an owned-line reference");
-        lineUnref(owned_line);
+        twfReleaseObservedLine(owned_line);
         owned_line = NULL;
     }
-    twfLinePoolTeardown(&f->lines);
+    twfRequire(((quic_tstate_t *) tunnelGetState(f->node))->workers[0].contexts == 0,
+               "detached QUIC driver or slot survived teardown");
+    estFixtureReleaseLines(f);
     tunnelDestroy(f->prev);
     node_t *metadata = tunnelGetNode(f->node);
     f->node->onDestroy(f->node, NULL);
@@ -280,7 +271,6 @@ static void destroyQuic(est_fixture_t *f)
     memoryFree(metadata->type);
     memoryFree(metadata);
     tunnelDestroy(f->next);
-    memoryFree(f->chain);
     twfWorkerEnvTeardown(&f->env);
 }
 
@@ -288,23 +278,19 @@ static void ownerFinish(est_fixture_t *f, line_t *l)
 {
     twfRequire(l == f->line && ! previous_finished, "fixture owner finished the wrong line or finished twice");
     previous_finished = true;
-    tunnelNextUpStreamFinish(f->prev, l);
-    /* Logical line life is independent of this borrowed node's attachment. */
-    twfRequire(lineIsAlive(l), "QUIC borrower destroyed its creator's line");
-    twfRequireLineStateZeroed(l, f->node, "QUIC Finish left borrowed application/carrier state attached");
-    lineDestroy(l);
+    tunnelCloseFrom(f->prev, l, NULL);
+    twfRequire(! lineCanStartWork(l, f->prev), "closed owner still admitted QUIC work");
 }
 
 static void nextFinish(est_fixture_t *f, line_t *l)
 {
     twfRequire(l == owned_line && ! next_finished, "fixture next finished the wrong line or finished twice");
     next_finished = true;
-    tunnelPrevDownStreamFinish(f->next, l);
-    twfRequire(! lineIsAlive(l), "QUIC owner returned from Finish with its exact line alive");
-    twfRequireLineStateZeroed(l, f->node, "QUIC owned Finish did not clear line state");
+    tunnelCloseFrom(f->next, l, NULL);
+    twfRequire(! lineCanStartWork(l, f->next), "closed peer still admitted QUIC work");
 }
 
-static void abortCarrier(est_fixture_t *f)
+static void requestCarrierClose(est_fixture_t *f)
 {
     if (fixtureIsClient(f))
     {
@@ -315,6 +301,11 @@ static void abortCarrier(est_fixture_t *f)
     {
         ownerFinish(f, f->line);
     }
+}
+
+static void abortCarrier(est_fixture_t *f)
+{
+    requestCarrierClose(f);
     requireSettled(f);
 }
 
@@ -339,7 +330,7 @@ static void testDirectConstructorStrings(void)
         }
         est_fixture_t f;
         setupQuic(&f, client != 0);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         node_t candidate    = *tunnelGetNode(f.node);
         candidate.node_json = NULL; /* No config loader or envelope supplies validation. */
         for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
@@ -369,15 +360,15 @@ static void eagerInit(est_fixture_t *f, line_t *l)
     quic_tstate_t *state = tunnelGetState(f->node);
     if (state->client)
     {
-        tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, "A", 1));
+        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "A", 1));
     }
     else
     {
-        tunnelDownStreamPayload(f->node, l, estBytes(l, "server-first", 12));
+        tunnelPrevDownStreamPayload(f->next, l, estBytes(l, "server-first", 12));
     }
     twfRequire(f->up_len == 0 && f->down_len == 0, "QUIC output reentered its active Init driver");
-    tunnelDownStreamEst(f->node, l);
-    tunnelDownStreamEst(f->node, l);
+    tunnelPrevDownStreamEst(f->next, l);
+    tunnelPrevDownStreamEst(f->next, l);
 }
 
 static void testInitAndSignals(void)
@@ -391,17 +382,17 @@ static void testInitAndSignals(void)
         est_fixture_t f;
         setupQuic(&f, client != 0);
         f.on_init = eagerInit;
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         twfRequire(f.init_count == 1 && f.est_count == 2, "QUIC changed Init identity or suppressed repeated Est");
         twfRequire(lineIsAlive(f.line), "QUIC eager pre-readiness data closed the line");
         twfRequire(client ? f.up_len >= 1200 && f.down_len == 0 : f.up_len == 0 && f.down_len == 0,
                    "QUIC exposed unready plaintext or required Est before handshake output");
         for (unsigned i = 0; i < 2; ++i)
         {
-            tunnelUpStreamPause(f.node, f.line);
-            tunnelDownStreamPause(f.node, owned_line);
-            tunnelUpStreamResume(f.node, f.line);
-            tunnelDownStreamResume(f.node, owned_line);
+            tunnelNextUpStreamPause(f.prev, f.line);
+            tunnelPrevDownStreamPause(f.next, owned_line);
+            tunnelNextUpStreamResume(f.prev, f.line);
+            tunnelPrevDownStreamResume(f.next, owned_line);
         }
         twfRequire(f.pause_count == 4 && resume_count == 4, "QUIC absorbed repeated advisory flow signals");
         abortCarrier(&f);
@@ -413,7 +404,7 @@ static void testInitAndSignals(void)
 #if QUIC_TEST_HAS_CLIENT
     est_fixture_t f;
     setupQuic(&f, true);
-    tunnelUpStreamInit(f.node, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
     twfRequire(f.est_count == 0 && f.up_len >= 1200, "QUIC handshake output incorrectly requires transport Est");
     abortCarrier(&f);
     destroyQuic(&f);
@@ -494,7 +485,7 @@ static void testSplitLineContexts(void)
             linePreferOrdinaryReadUpstream(f.line);
             linePreferOrdinaryReadDownstream(f.line);
             f.on_init = checkSplitLineContextAtInit;
-            tunnelUpStreamInit(f.node, f.line);
+            tunnelNextUpStreamInit(f.prev, f.line);
             twfRequire(addresscontextDestinationIsPinned(destination) && addresscontextIsResolverDns(destination) &&
                            destination->port == 443 && destination->proto_tcp == (client != 0) &&
                            destination->proto_udp == (client == 0) &&
@@ -534,8 +525,8 @@ static void testWireFinishReentry(void)
          * application owner, which can close its own line in response. */
         f.on_up  = previous ? emitEst : nextFinish;
         f.on_est = previous ? ownerFinish : NULL;
-        tunnelUpStreamInit(f.node, f.line);
-        twfRequire(! lineIsAlive(f.line), "QUIC reentrant Finish retained its owner's line");
+        tunnelNextUpStreamInit(f.prev, f.line);
+        twfRequire(! lineIsAlive(f.line), "QUIC Finish retained its owner's line");
         twfRequire(f.down_finish_count == (previous ? 0U : 1U) && f.up_finish_count == 0 && f.est_count == previous &&
                        lineIsAlive(owned_line) == (previous != 0),
                    "QUIC reflected wire-triggered Finish or mixed line lifetimes");
@@ -558,11 +549,11 @@ static void testPressureReentry(void)
     est_fixture_t f;
     setupQuic(&f, true);
     f.prev->fnPauseD = finishFromPressure;
-    tunnelUpStreamInit(f.node, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
     uint8_t data[50000] = {0};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, data, sizeof(data)));
+    tunnelNextUpStreamPayload(f.prev, f.line, estBytes(f.line, data, sizeof(data)));
     twfRequire(! lineIsAlive(f.line) && f.pause_count == 1 && f.up_finish_count == 0 && f.down_finish_count == 0,
-               "QUIC local pressure reentry reflected Finish or retained application state");
+               "QUIC pressure feedback reflected Finish or retained application state");
     abortCarrier(&f);
     destroyQuic(&f);
 }
@@ -580,7 +571,7 @@ static void testInitFinishReentryBothRoles(void)
             setupQuic(&f, client != 0);
             f.on_init = previous ? emitEst : nextFinish;
             f.on_est  = previous ? ownerFinish : NULL;
-            tunnelUpStreamInit(f.node, f.line);
+            tunnelNextUpStreamInit(f.prev, f.line);
             twfRequire(f.est_count == previous, "QUIC did not reach the closing endpoint from Init");
             bool application_finished = client == previous;
             if (application_finished)
@@ -604,6 +595,85 @@ static void testInitFinishReentryBothRoles(void)
     }
 }
 
+enum
+{
+    kStartupEstCount = 2 * kTunnelDispatchQuantum + 1
+};
+
+static void queueStartupSignals(est_fixture_t *f, line_t *l)
+{
+    for (unsigned i = 0; i < kStartupEstCount; ++i)
+        tunnelPrevDownStreamEst(f->next, l);
+    twfRequire(lineCanStartWork(l, f->node) && f->est_count == 0, "queued Est interrupted companion Init");
+}
+
+static void testBackloggedStartup(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        est_fixture_t f;
+        setupQuic(&f, client != 0);
+        f.on_init = queueStartupSignals;
+        tunnelNextUpStreamInit(f.prev, f.line);
+        twfRequire(wloopDeferPending(&f.env.worker.dispatch.wake), "startup feedback did not span a dispatch turn");
+        /* Each Est traverses the companion and then the original line. */
+        const unsigned turns = 2 * kStartupEstCount / kTunnelDispatchQuantum + 2;
+        for (unsigned i = 0; i < turns && wloopDeferPending(&f.env.worker.dispatch.wake); ++i)
+            discard wloopProcessEvents(f.env.loop, 0);
+        twfRequire(f.est_count == kStartupEstCount && f.init_count == 1 && ! f.up_finish_count &&
+                       ! f.down_finish_count && lineCanStartWork(f.line, f.node) &&
+                       lineCanStartWork(owned_line, f.node) && ! wloopDeferPending(&f.env.worker.dispatch.wake),
+                   "repeated Est during startup lost feedback or closed a QUIC participant");
+        abortCarrier(&f);
+        destroyQuic(&f);
+    }
+}
+
+static void loseCarrierWithPendingInput(est_fixture_t *f, line_t *carrier)
+{
+    twfRequire(carrier == carrierLine(f), "fixture lost the wrong QUIC carrier");
+    requestCarrierClose(f);
+    /* A separate application producer can already have work in flight.
+     * The carrier's Finish will retire the session before those callbacks
+     * reach the application slot, whose cleanup queues behind them. */
+    line_t *app = applicationLine(f);
+    twfRequire(lineCanStartWork(app, f->node), "carrier close interrupted the active wire callback");
+    if (fixtureIsClient(f))
+    {
+        tunnelNextUpStreamPayload(f->prev, app, estBytes(app, "late", 4));
+        tunnelNextUpStreamPause(f->prev, app);
+        tunnelNextUpStreamResume(f->prev, app);
+    }
+    else
+    {
+        tunnelPrevDownStreamPayload(f->next, app, estBytes(app, "late", 4));
+        tunnelPrevDownStreamEst(f->next, app);
+        tunnelPrevDownStreamPause(f->next, app);
+        tunnelPrevDownStreamResume(f->next, app);
+    }
+}
+
+static void testPendingInputAfterCarrierLoss(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        est_fixture_t f;
+        setupQuic(&f, client != 0);
+        f.on_init = client ? loseCarrierWithPendingInput : emitEst;
+        f.on_est  = client ? NULL : loseCarrierWithPendingInput;
+        tunnelNextUpStreamInit(f.prev, f.line);
+        twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(owned_line) && f.init_count == 1 && f.est_count == ! client &&
+                       f.down_finish_count == client && f.up_finish_count == ! client && f.up_len == 0 &&
+                       f.down_len == 0 && f.pause_count == 0 && resume_count == 0,
+                   "detached QUIC input reached a peer or caused a second Finish");
+        destroyQuic(&f);
+    }
+}
+
 static void testApplicationBudgets(void)
 {
     if (! roleEnabled(true))
@@ -612,12 +682,12 @@ static void testApplicationBudgets(void)
     {
         est_fixture_t f;
         setupQuic(&f, true);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         if (! empty_entries)
         {
             uint8_t data[65536] = {0};
             /* Opening marker has reserved credit before a full eager payload. */
-            tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, data, sizeof(data)));
+            tunnelNextUpStreamPayload(f.prev, f.line, estBytes(f.line, data, sizeof(data)));
         }
         else
         {
@@ -625,7 +695,7 @@ static void testApplicationBudgets(void)
             for (unsigned i = 0; i < 8; ++i)
             {
                 twfRequire(lineIsAlive(f.line), "QUIC empty-entry budget failed before its configured bound");
-                tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, "", 0));
+                tunnelNextUpStreamPayload(f.prev, f.line, estBytes(f.line, "", 0));
             }
         }
         twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == 1,
@@ -648,13 +718,13 @@ static void testOpeningMarkerCharge(void)
     {
         est_fixture_t f;
         setupQuicWithBudget(&f, true, budget + extra, 8);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         for (unsigned i = 0; i < 2; ++i)
         {
             twfRequire(lineIsAlive(f.line), "QUIC refused the first read before the charge limit");
             sbuf_t *buffer = twfTrackAcquired(sbufCreate(65536));
             sbufAppendBytesInPlace(buffer, "x", 1);
-            tunnelUpStreamPayload(f.node, f.line, buffer);
+            tunnelNextUpStreamPayload(f.prev, f.line, buffer);
         }
         twfRequire(lineIsAlive(f.line) == (extra != 0), "QUIC miscounted the pending marker allocation");
         abortCarrier(&f);
@@ -662,21 +732,20 @@ static void testOpeningMarkerCharge(void)
     }
 }
 
-static void stageCarrierBacklog(est_fixture_t *f, line_t *next)
-{
-    discard next;
-    line_t *carrier = carrierLine(f);
-    /* Each empty datagram exercises one FIFO entry without changing the engine's handshake. */
-    for (unsigned i = 0; i < 2 * kQuicPumpWork + 8; ++i)
-        quicSubmitCarrier(f->node, carrier, estBytes(carrier, "", 0));
-}
+static void deliverPeerPacket(est_fixture_t *f, sbuf_t *packet);
 
 static quic_context_t *setupPumpBacklog(est_fixture_t *f, bool client)
 {
     setupQuicWithBudget(f, client, 2 * 1024 * 1024, 1024);
-    f->on_init = stageCarrierBacklog;
-    tunnelUpStreamInit(f->node, f->line);
+    tunnelNextUpStreamInit(f->prev, f->line);
     quic_context_t *context = quicGetContext(f->node, f->line);
+    /* Isolate the native driver quota. While the owner holds the driver,
+     * normal carrier callbacks can admit datagrams but cannot run its pump. */
+    twfRequire(quicEnter(context), "fixture could not reserve the QUIC driver");
+    for (unsigned i = 0; i < 2 * kQuicPumpWork + 8; ++i)
+        deliverPeerPacket(f, estBytes(carrierLine(f), "", 0));
+    quicPump(context);
+    quicLeave(context);
     twfRequire(bufferqueueGetEntryCount(&context->input) > kQuicPumpWork && ! list_empty(&f->env.loop->deferred) &&
                    wloopNTimers(f->env.loop) == 1,
                "QUIC pump did not retain both a continuation and its handshake alarm");
@@ -722,7 +791,7 @@ static void testDeadlineRearm(void)
      * early wakeup so the pump must schedule the remainder of that deadline. */
     est_fixture_t f;
     setupQuic(&f, false);
-    tunnelUpStreamInit(f.node, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
     quic_context_t *context  = quicGetContext(f.node, f.line);
     const uint64_t  deadline = ww_quic_engine_deadline(context->engine);
     const uint64_t  first    = weventGetId(context->timer);
@@ -748,13 +817,17 @@ static void testQuiescenceBeforeOwnerDrain(void)
         est_fixture_t f;
         discard        setupPumpBacklog(&f, client != 0);
         quic_tstate_t *state = tunnelGetState(f.node);
-        twfRequire(wloopNTimers(f.env.loop) == 1 && state->workers[0] != NULL,
+        twfRequire(wloopNTimers(f.env.loop) == 1 && state->workers[0].sessions != NULL,
                    "QUIC active handshake has no owner alarm/registry entry");
-        f.node->onQuiesceRequest(f.node, NULL);
+        /* A local quiesce can precede the coordinator's request. */
         f.node->onWorkerQuiesce(f.node, 0, NULL);
-        twfRequire(lineIsAlive(f.line) && state->workers[0] != NULL && wloopNTimers(f.env.loop) == 0 &&
-                       list_empty(&f.env.loop->deferred),
+        const size_t queued = bufferqueueGetEntryCount(&state->workers[0].sessions->input);
+        deliverPeerPacket(&f, estBytes(carrierLine(&f), "", 0));
+        twfRequire(lineIsAlive(f.line) && state->workers[0].sessions != NULL && wloopNTimers(f.env.loop) == 0 &&
+                       list_empty(&f.env.loop->deferred) &&
+                       bufferqueueGetEntryCount(&state->workers[0].sessions->input) == queued,
                    "QUIC worker quiescence failed to detach wakeups from the live association");
+        f.node->onQuiesceRequest(f.node, NULL);
         twfRequire(f.node->onWorkerStop != NULL, "QUIC owner has no worker drain hook");
         f.node->onWorkerStop(f.node, 0, NULL);
         twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(owned_line) && f.up_finish_count == 1 &&
@@ -772,26 +845,26 @@ static void testCarrierResourceEntries(void)
             continue;
         est_fixture_t f;
         setupQuic(&f, client != 0);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         quic_context_t *context = quicGetContext(f.node, f.line);
         line_t         *carrier = carrierLine(&f);
         twfRequire(quicEnter(context), "fixture could not retain the QUIC driver");
-        /* Serialize nested carrier arrivals before feeding input. Empty and
+        /* Stage several carrier arrivals before feeding input. Empty and
          * oversized datagrams still occupy queue slots until the driver drops them. */
         const uint8_t oversized[WW_QUIC_MAX_DATAGRAM + 1] = {0};
-        quicSubmitCarrier(f.node, carrier, estBytes(carrier, oversized, sizeof(oversized)));
+        deliverPeerPacket(&f, estBytes(carrier, oversized, sizeof(oversized)));
         for (unsigned i = 1; i < 8; ++i)
-            quicSubmitCarrier(f.node, carrier, estBytes(carrier, "", 0));
+            deliverPeerPacket(&f, estBytes(carrier, "", 0));
         twfRequire(lineIsAlive(f.line) && bufferqueueGetEntryCount(&context->input) == 8,
                    "carrier queue refused configured entry equality");
         twfRequire(quicFeedCarrierDatagram(context) && quicFeedCarrierDatagram(context) &&
                        bufferqueueGetEntryCount(&context->input) == 6 && lineIsAlive(f.line),
                    "dropping an oversized and empty datagram did not settle both carrier entries");
         for (unsigned i = 0; i < 2; ++i)
-            quicSubmitCarrier(f.node, carrier, estBytes(carrier, "", 0));
+            deliverPeerPacket(&f, estBytes(carrier, "", 0));
         twfRequire(lineIsAlive(f.line) && bufferqueueGetEntryCount(&context->input) == 8,
                    "carrier queue did not reuse released entries up to the configured limit");
-        quicSubmitCarrier(f.node, carrier, estBytes(carrier, "", 0));
+        deliverPeerPacket(&f, estBytes(carrier, "", 0));
         twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == 1,
                    "queued datagrams escaped the carrier entry limit");
         quicLeave(context);
@@ -811,7 +884,7 @@ static void testCooperativeResourcePressure(void)
         {
             est_fixture_t f;
             setupQuicWithBudget(&f, client != 0, allocation ? 131072 : 65536, 8);
-            tunnelUpStreamInit(f.node, f.line);
+            tunnelNextUpStreamInit(f.prev, f.line);
             unsigned count = 0;
             while (f.pause_count == 0 && count < 8)
             {
@@ -821,11 +894,11 @@ static void testCooperativeResourcePressure(void)
                 *(uint8_t *) sbufGetMutablePtr(buffer) = 'x';
                 if (client)
                 {
-                    tunnelUpStreamPayload(f.node, f.line, buffer);
+                    tunnelNextUpStreamPayload(f.prev, f.line, buffer);
                 }
                 else
                 {
-                    tunnelDownStreamPayload(f.node, owned_line, buffer);
+                    tunnelPrevDownStreamPayload(f.next, owned_line, buffer);
                 }
                 ++count;
                 twfRequire(lineIsAlive(f.line), "cooperative QUIC producer hit hard refusal before resource Pause");
@@ -842,11 +915,11 @@ static void carrierSignal(est_fixture_t *f, bool client, bool pause)
 {
     if (client)
     {
-        (pause ? tunnelDownStreamPause : tunnelDownStreamResume)(f->node, owned_line);
+        (pause ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume)(f->next, owned_line);
     }
     else
     {
-        (pause ? tunnelUpStreamPause : tunnelUpStreamResume)(f->node, f->line);
+        (pause ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)(f->prev, f->line);
     }
 }
 
@@ -858,11 +931,11 @@ static void fillApplicationBacklog(est_fixture_t *f, bool client)
         sbuf_t *buffer = estBytes(f->line, "x", 1);
         if (client)
         {
-            tunnelUpStreamPayload(f->node, f->line, buffer);
+            tunnelNextUpStreamPayload(f->prev, f->line, buffer);
         }
         else
         {
-            tunnelDownStreamPayload(f->node, owned_line, buffer);
+            tunnelPrevDownStreamPayload(f->next, owned_line, buffer);
         }
     }
     twfRequire(lineIsAlive(f->line), "cooperative QUIC producer hit hard refusal before resource Pause");
@@ -879,7 +952,7 @@ static void testCarrierFlowUnderPressure(void)
         }
         est_fixture_t f;
         setupQuic(&f, client != 0);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         fillApplicationBacklog(&f, client != 0);
         twfRequire(f.pause_count == 1 && resume_count == 0, "QUIC did not pause for its own backlog");
         carrierSignal(&f, client != 0, true);
@@ -889,7 +962,7 @@ static void testCarrierFlowUnderPressure(void)
         destroyQuic(&f);
 
         setupQuic(&f, client != 0);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         carrierSignal(&f, client != 0, true);
         twfRequire(f.pause_count == 1, "carrier Pause did not reach the application");
         fillApplicationBacklog(&f, client != 0);
@@ -902,8 +975,8 @@ static void testCarrierFlowUnderPressure(void)
 }
 
 /* A real opposite-role engine supplies ACKs/FINs through the production node's
- * carrier callback. The wire FIFO preserves ownership until the next peer step,
- * while explicit callbacks below still exercise synchronous Finish reentry. */
+ * carrier callback. The wire FIFO preserves ownership until the next peer step.
+ * Receivers can submit a final reply and Finish in the same callback. */
 typedef enum peer_resume_action
 {
     kResumeDeliverInput,
@@ -926,7 +999,7 @@ static struct
     peer_resume_action_t resume_action;
     unsigned             final_wire;
     unsigned             carrier_resumes;
-    unsigned             reentrant_inputs;
+    unsigned             resume_inputs;
 } peer;
 
 static void finishApplication(est_fixture_t *f)
@@ -950,22 +1023,21 @@ static void peerWire(tunnel_t *t, line_t *l, sbuf_t *buffer)
     if (applicationFinished(f))
     {
         ++peer.final_wire;
-        /* These callbacks target the still-open carrier. They must not reach
-         * the already-detached application even inside its Finish stack. */
+        /* Signals on the draining carrier must skip the detached application. */
         if (fixtureIsClient(f))
         {
-            tunnelDownStreamEst(f->node, l);
-            tunnelDownStreamPause(f->node, l);
-            tunnelDownStreamResume(f->node, l);
+            tunnelPrevDownStreamEst(f->next, l);
+            tunnelPrevDownStreamPause(f->next, l);
+            tunnelPrevDownStreamResume(f->next, l);
         }
         else
         {
-            tunnelUpStreamPause(f->node, l);
-            tunnelUpStreamResume(f->node, l);
+            tunnelNextUpStreamPause(f->prev, l);
+            tunnelNextUpStreamResume(f->prev, l);
         }
         if (peer.abort_on_final_wire)
         {
-            abortCarrier(f);
+            requestCarrierClose(f);
         }
     }
 }
@@ -986,7 +1058,7 @@ static void setupPeer(est_fixture_t *f, bool client)
     else
         f->prev->fnPayloadD = peerWire;
     twfRequire(ww_quic_engine_start(peer.engine), "peer engine startup failed");
-    tunnelUpStreamInit(f->node, f->line);
+    tunnelNextUpStreamInit(f->prev, f->line);
 }
 
 static sbuf_t *takePeerPacket(est_fixture_t *f, const ww_quic_event_t *event)
@@ -1006,12 +1078,12 @@ static void deliverPeerPacket(est_fixture_t *f, sbuf_t *packet)
 {
     line_t *carrier = carrierLine(f);
     if (fixtureIsClient(f))
-        tunnelDownStreamPayload(f->node, carrier, packet);
+        tunnelPrevDownStreamPayload(f->next, carrier, packet);
     else
-        tunnelUpStreamPayload(f->node, carrier, packet);
+        tunnelNextUpStreamPayload(f->prev, carrier, packet);
 }
 
-static void stepPeer(est_fixture_t *f)
+static void pumpPeer(est_fixture_t *f)
 {
     sbuf_t *buffer;
     while ((buffer = bufferqueuePopFront(&peer.wire)) != NULL)
@@ -1061,6 +1133,11 @@ static void stepPeer(est_fixture_t *f)
     if (ww_quic_engine_peer_finished(peer.engine) && ww_quic_engine_finish_acked(peer.engine) &&
         ! ww_quic_engine_closing(peer.engine) && ! ww_quic_engine_closed(peer.engine))
         ww_quic_engine_begin_close(peer.engine);
+}
+
+static void stepPeer(est_fixture_t *f)
+{
+    pumpPeer(f);
     discard wloopProcessEvents(f->env.loop, 0);
 }
 
@@ -1086,16 +1163,17 @@ static void waitForRetirement(est_fixture_t *f)
 {
     quic_tstate_t *state    = tunnelGetState(f->node);
     uint64_t       deadline = ww_quic_now_us() + 2000000;
-    uint64_t       first_deadline =
-        state->workers[0] != NULL && state->workers[0]->draining ? state->workers[0]->drain_deadline_us : 0;
-    while (state->workers[0] != NULL && ww_quic_now_us() < deadline)
+    uint64_t       first_deadline = state->workers[0].sessions != NULL && state->workers[0].sessions->draining
+                                        ? state->workers[0].sessions->drain_deadline_us
+                                        : 0;
+    while (state->workers[0].sessions != NULL && ww_quic_now_us() < deadline)
     {
         stepPeer(f);
-        if (state->workers[0] != NULL && state->workers[0]->draining)
+        if (state->workers[0].sessions != NULL && state->workers[0].sessions->draining)
         {
             if (first_deadline == 0)
-                first_deadline = state->workers[0]->drain_deadline_us;
-            twfRequire(state->workers[0]->drain_deadline_us == first_deadline,
+                first_deadline = state->workers[0].sessions->drain_deadline_us;
+            twfRequire(state->workers[0].sessions->drain_deadline_us == first_deadline,
                        "handshake or later peer FIN extended the first close deadline");
         }
         wwSleepMS(1);
@@ -1172,14 +1250,91 @@ static void sendApplicationBytes(est_fixture_t *f, const void *bytes, size_t len
     line_t *app    = applicationLine(f);
     sbuf_t *buffer = estBytes(app, bytes, length);
     if (fixtureIsClient(f))
-        tunnelUpStreamPayload(f->node, app, buffer);
+        tunnelNextUpStreamPayload(f->prev, app, buffer);
     else
-        tunnelDownStreamPayload(f->node, app, buffer);
+        tunnelPrevDownStreamPayload(f->next, app, buffer);
 }
 
 static void sendApplication(est_fixture_t *f, const char *bytes)
 {
     sendApplicationBytes(f, bytes, strlen(bytes));
+}
+
+typedef struct ack_action
+{
+    est_fixture_t *fixture;
+    bool           finish;
+    bool           done;
+} ack_action_t;
+
+static void acknowledgeAndSignal(void *userdata)
+{
+    ack_action_t  *action = userdata;
+    est_fixture_t *f      = action->fixture;
+    pumpPeer(f);
+    quic_context_t   *context = quicGetContext(f->node, carrierLine(f));
+    ww_quic_storage_t storage;
+    ww_quic_engine_storage(context->engine, &storage);
+    if (storage.send_entries * 2 < kPeerMaxBuffers)
+    {
+        /* The same outer callback receives ACKs and then carrier pressure
+         * or application Finish. No new application read may slip through. */
+        twfRequire(context->pressure && tunnelFeedbackPending(&context->release_pressure) && resume_count == 0,
+                   "QUIC released pressure inside the ACK callback");
+        if (action->finish)
+            finishApplication(f);
+        else
+            carrierSignal(f, fixtureIsClient(f), true);
+        action->done = true;
+    }
+}
+
+static void testCarrierPauseWithAck(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        for (unsigned finish = 0; finish < 2; ++finish)
+        {
+            est_fixture_t f;
+            setupPeer(&f, client != 0);
+            handshakePeer(&f);
+            const unsigned count = kPeerMaxBuffers * 3 / 4 + 1;
+            for (unsigned n = 0; n < count; ++n)
+                sendApplication(&f, "a");
+            quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
+            twfRequire(context->pressure && f.pause_count == 1, "unacknowledged chunks did not pause the application");
+            const uint64_t deadline = ww_quic_now_us() + 1000000;
+            ack_action_t   action   = {.fixture = &f, .finish = finish != 0};
+            while (! action.done && ww_quic_now_us() < deadline)
+            {
+                wloop_deferred_t input = {0};
+                twfRequire(wloopDefer(f.env.loop, &input, acknowledgeAndSignal, &action), "ACK callback rejected");
+                discard wloopProcessEvents(f.env.loop, 0);
+                twfRequire(! wloopDeferPending(&input), "ACK callback did not run");
+                if (! action.done)
+                    wwSleepMS(1);
+            }
+            twfRequire(
+                action.done && lineIsAlive(carrierLine(&f)) && quicGetContext(f.node, carrierLine(&f)) == context &&
+                    ! tunnelFeedbackPending(&context->release_pressure) && f.pause_count == 1 && resume_count == 0,
+                "ACK feedback produced a transient Resume or retained a decision");
+            if (action.finish)
+                twfRequire(context->application_line == NULL && context->draining,
+                           "application Finish did not cancel its pressure release");
+            else
+            {
+                twfRequire(context->carrier_paused && ! context->pressure, "ACK did not release its own pressure");
+                carrierSignal(&f, client != 0, false);
+                twfRequire(resume_count == 1, "carrier release did not resume the application once");
+                finishApplication(&f);
+            }
+            waitForRetirement(&f);
+            twfRequire(peer.length == count && peer.peer_fin, "pressure lost accepted application bytes or FIN");
+            destroyPeer(&f);
+        }
+    }
 }
 
 static void testReliableFinalReply(void)
@@ -1201,10 +1356,10 @@ static void testReliableFinalReply(void)
             if (abort)
             {
                 /* If data was emitted just before Finish, FIN still produces
-                 * a final wire callback in which the carrier closes reentrantly. */
+                 * a final wire callback in which the carrier requests close. */
                 waitForRetirement(&f);
                 twfRequire(f.up_finish_count == 0 && f.down_finish_count == 0,
-                           "reentrant carrier Finish reflected into an already finished endpoint");
+                           "carrier Finish reflected into an already finished endpoint");
             }
             else
             {
@@ -1285,7 +1440,7 @@ static void resumePeerReads(tunnel_t *t, line_t *l)
     peer.carrier_reads_paused = false;
     if (peer.resume_action == kResumeFinishCarrier)
     {
-        abortCarrier(f);
+        requestCarrierClose(f);
         return;
     }
     if (peer.resume_action == kResumeRequestStop)
@@ -1297,8 +1452,8 @@ static void resumePeerReads(tunnel_t *t, line_t *l)
     if (ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM)
     {
         sbuf_t *packet = takePeerPacket(f, &event);
-        twfRequire(packet != NULL, "carrier Resume lost the exact line for reentrant input");
-        ++peer.reentrant_inputs;
+        twfRequire(packet != NULL, "carrier Resume lost the exact line for its pending input");
+        ++peer.resume_inputs;
         deliverPeerPacket(f, packet);
     }
 }
@@ -1311,15 +1466,15 @@ static void pausePeerCarrier(est_fixture_t *f)
     {
         adapter->fnPauseU  = holdPeerReads;
         adapter->fnResumeU = resumePeerReads;
-        tunnelUpStreamPause(f->node, applicationLine(f));
-        tunnelUpStreamPause(f->node, applicationLine(f));
+        tunnelNextUpStreamPause(f->prev, applicationLine(f));
+        tunnelNextUpStreamPause(f->prev, applicationLine(f));
     }
     else
     {
         adapter->fnPauseD  = holdPeerReads;
         adapter->fnResumeD = resumePeerReads;
-        tunnelDownStreamPause(f->node, applicationLine(f));
-        tunnelDownStreamPause(f->node, applicationLine(f));
+        tunnelPrevDownStreamPause(f->next, applicationLine(f));
+        tunnelPrevDownStreamPause(f->next, applicationLine(f));
     }
     twfRequire(peer.carrier_reads_paused, "application Pause did not hold the carrier fixture");
 }
@@ -1410,9 +1565,9 @@ static void testPausedCarrierDrain(void)
                     wwSleepMS(1);
                 } while (ww_quic_now_us() < deadline);
                 twfRequire(ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM,
-                           "fixture did not hold peer input for synchronous Resume");
+                           "fixture did not hold peer input for Resume");
                 finishApplication(&f);
-                twfRequire(peer.reentrant_inputs == 1, "carrier Resume did not synchronously deliver pending input");
+                twfRequire(peer.resume_inputs == 1, "carrier Resume did not submit the pending input");
             }
             bufferqueueDestroy(&admitted);
             twfRequire(peer.carrier_resumes == 1 && ! peer.carrier_reads_paused && ! lineIsAlive(applicationLine(&f)) &&
@@ -1439,7 +1594,7 @@ static void testPausedCarrierResumeAbortReentry(void)
             peer.resume_action = quiesce ? kResumeRequestStop : kResumeFinishCarrier;
             sendApplication(&f, "queued");
             finishApplication(&f);
-            twfRequire(peer.carrier_resumes == 1, "Resume reentry released carrier reads twice");
+            twfRequire(peer.carrier_resumes == 1, "Resume feedback released carrier reads twice");
             if (quiesce)
             {
                 quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
@@ -1463,7 +1618,7 @@ static void testPausedCarrierResumeAbortReentry(void)
             else
             {
                 twfRequire(peer.final_wire == 0 && f.up_finish_count == 0 && f.down_finish_count == 0,
-                           "carrier Finish reentry continued protocol work or reflected Finish");
+                           "carrier Finish continued protocol work or reflected Finish");
             }
             requireSettled(&f);
             destroyPeer(&f);
@@ -1537,11 +1692,11 @@ static void testCloseDeadlineAndShutdown(void)
         {
             est_fixture_t f;
             setupQuic(&f, client != 0);
-            tunnelUpStreamInit(f.node, f.line);
+            tunnelNextUpStreamInit(f.prev, f.line);
             sendApplication(&f, "unacknowledged");
             finishApplication(&f);
             quic_tstate_t *state = tunnelGetState(f.node);
-            twfRequire(state->workers[0] != NULL && lineIsAlive(carrierLine(&f)),
+            twfRequire(state->workers[0].sessions != NULL && lineIsAlive(carrierLine(&f)),
                        "closing association was not retained independently of its application");
             if (shutdown)
             {
@@ -1553,7 +1708,7 @@ static void testCloseDeadlineAndShutdown(void)
             else
             {
                 uint64_t started = ww_quic_now_us();
-                while (state->workers[0] != NULL && ww_quic_now_us() - started < 1000000)
+                while (state->workers[0].sessions != NULL && ww_quic_now_us() - started < 1000000)
                 {
                     discard wloopProcessEvents(f.env.loop, 0);
                     wwSleepMS(1);
@@ -1579,9 +1734,16 @@ static void testClosedAdmission(void)
         est_fixture_t f;
         setupQuic(&f, client != 0);
         f.node->onQuiesceRequest(f.node, NULL);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 1,
                    "closed QUIC admission created a companion or forwarded Init");
+        destroyQuic(&f);
+
+        setupQuic(&f, client != 0);
+        f.node->onWorkerQuiesce(f.node, 0, NULL);
+        tunnelNextUpStreamInit(f.prev, f.line);
+        twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 1,
+                   "quiesced worker admitted a QUIC companion before the global request");
         destroyQuic(&f);
     }
 }
@@ -1599,7 +1761,7 @@ static void testTransportAdmission(void)
         setupQuic(&f, client != 0);
         address_context_t *destination = lineGetDestinationAddressContext(f.line);
         addresscontextSetTransportOffer(destination, incompatible);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 1,
                    "QUIC accepted an incompatible borrowed transport");
         destroyQuic(&f);
@@ -1607,7 +1769,7 @@ static void testTransportAdmission(void)
         setupQuic(&f, client != 0);
         destination = lineGetDestinationAddressContext(f.line);
         addresscontextSetTransportOffer(destination, kAddressContextTransportBoth);
-        tunnelUpStreamInit(f.node, f.line);
+        tunnelNextUpStreamInit(f.prev, f.line);
         twfRequire(f.init_count == 1 && addresscontextGetTransportOffer(destination) == expected,
                    "QUIC did not select its borrowed transport from a flexible offer");
         abortCarrier(&f);
@@ -1638,18 +1800,18 @@ static void testIdleResumeFinishReentry(void)
         if (client)
         {
             f.prev->fnResumeD = finishOnResume;
-            tunnelDownStreamResume(f.node, owned_line);
+            tunnelPrevDownStreamResume(f.next, owned_line);
         }
         else
         {
             f.next->fnResumeU = finishOnResume;
-            tunnelUpStreamResume(f.node, f.line);
+            tunnelNextUpStreamResume(f.prev, f.line);
         }
         twfRequire(resume_count == 1 && ! lineIsAlive(applicationLine(&f)),
-                   "Resume reentry did not synchronously retire the application");
+                   "direct Resume returned before the application retired");
         waitForRetirement(&f);
         twfRequire(peer.length == 7 && memoryCompare(peer.bytes, "resumed", 7) == 0 && peer.peer_fin,
-                   "idle Resume stranded its reentrant payload or Finish");
+                   "idle Resume stranded its queued payload or Finish");
         destroyPeer(&f);
     }
 }
@@ -1664,6 +1826,8 @@ int main(void)
     TEST_RUN_CASE(testWireFinishReentry);
     TEST_RUN_CASE(testPressureReentry);
 #endif
+    TEST_RUN_CASE(testBackloggedStartup);
+    TEST_RUN_CASE(testPendingInputAfterCarrierLoss);
     TEST_RUN_CASE(testApplicationBudgets);
     TEST_RUN_CASE(testOpeningMarkerCharge);
     TEST_RUN_CASE(testInitFinishReentryBothRoles);
@@ -1674,6 +1838,7 @@ int main(void)
     TEST_RUN_CASE(testCarrierAllocationCharge);
     TEST_RUN_CASE(testCooperativeResourcePressure);
     TEST_RUN_CASE(testCarrierFlowUnderPressure);
+    TEST_RUN_CASE(testCarrierPauseWithAck);
     TEST_RUN_CASE(testReliableFinalReply);
     TEST_RUN_CASE(testPeerFinish);
     TEST_RUN_CASE(testPausedCarrierDrain);

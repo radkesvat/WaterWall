@@ -8,7 +8,7 @@ void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -43,11 +43,9 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
              httpclientLogTextBytes(ts->path));
     }
 
-    /* Until next Init returns, input must wait behind the opening headers. */
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-        return;
-
-    lineRef(l);
+    /* An owned carrier Init can still be queued. Publish its association
+     * first and submit all opening bytes through the same ordered edge. */
+    tunnelNextUpStreamInit(t, l);
     bool ok;
     if (ts->start_mode == kHttpClientStartHttp2)
     {
@@ -60,7 +58,6 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
         ls->runtime_proto  = upgrade ? kHttpClientRuntimeWaitUpgrade : kHttpClientRuntimeHttp1;
         ok                 = httpclientTransportSendHttp1RequestHeaders(t, l);
     }
-    if (! ok && lineIsAlive(l) && ls->tunnel != NULL)
+    if (! ok)
         httpclientTransportCloseBothDirections(t, l, ls);
-    lineUnref(l);
 }

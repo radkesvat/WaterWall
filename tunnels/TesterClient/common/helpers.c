@@ -467,76 +467,37 @@ static bool testerclientDecodePacketIpv4(tunnel_t *t, sbuf_t *buf, testerclient_
     return true;
 }
 
-/*
- * Category B (orderly runtime failure): the test driver has reached a verdict,
- * so the process must end, but this runs on an arbitrary worker with the caller
- * still owning its callback frame. Request an orderly shutdown and return; every
- * caller returns immediately afterwards, and worker 0 performs the real
- * teardown.
- *
- * This reports the verdict and closes nothing, so it is only correct where the
- * callback is not the one responsible for the line's closure: the payload
- * verifiers, the watchdog, and packet mode, whose line is the process-lifetime
- * worker packet line. A verdict reached inside a Finish handler for a normal line
- * this tunnel created must go through testerclientFailOwnedLine() instead.
- */
+void testerclientReleaseStream(tunnel_t *t, line_t *l)
+{
+    testerclient_tstate_t       *ts   = tunnelGetState(t);
+    testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
+    assert(! ts->packet_mode && slot->line == l);
+    slot->line            = NULL;
+    slot->close_scheduled = true;
+    slot->closed          = true;
+    testerclientLinestateDestroy(lineGetState(l, t));
+}
+
+/* On received Finish the worker slot is already detached. A local
+ * verdict closes admission now, even if worker Stop is a later turn. */
 void testerclientFail(tunnel_t *t, line_t *l, const char *reason)
 {
+    testerclient_tstate_t *ts = tunnelGetState(t);
     LOGE("TesterClient: worker %u failed: %s", (unsigned int) lineGetWID(l), reason);
-    discard t;
-
     if (! requestProgramShutdown(1))
     {
         LOGF("TesterClient: worker %u failed: %s; orderly shutdown unavailable", (unsigned int) lineGetWID(l), reason);
         abortProgramNow(1);
     }
-}
-
-/*
- * The same Category-B verdict, reached while holding a normal line this tunnel
- * created. requestProgramShutdown() only schedules worker 0's teardown: this
- * callback still returns and unwinds through every suspended frame above it, and
- * those frames keep reading lineIsAlive(). So the owner postcondition applies
- * unchanged - detach the worker slot, destroy the line state and mark the line
- * dead, then report the verdict.
- *
- * Never call this for packet mode: that line belongs to the chain and outlives
- * every verdict. Proactive failures pass send_upstream_finish=true so every
- * initialized neighbor releases its state. The downstream Finish handler passes
- * false because that next side is the sender and must not receive a reflection.
- */
-void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool send_upstream_finish)
-{
-    testerclient_tstate_t       *ts   = tunnelGetState(t);
-    testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
-    testerclient_lstate_t       *ls   = lineGetState(l, t);
-
-    assert(! ts->packet_mode);
-    assert(slot->line == l);
-
-    // lineDestroy() below can drop the last reference. A line reference keeps
-    // the allocation readable long enough for the verdict helper to still name
-    // its worker, but does not claim that the line remains alive.
-    lineRef(l);
-
-    // Detach before destroying: the completion sweep schedules close tasks
-    // straight off this slot, and it must not find a line that is about to die.
-    slot->line            = NULL;
-    slot->close_scheduled = true;
-    slot->closed          = true;
-
-    testerclientLinestateDestroy(ls);
-
-    if (send_upstream_finish)
+    if (ts->packet_mode)
     {
-        tunnelNextUpStreamFinish(t, l);
+        testerclient_lstate_t *ls = lineGetState(l, t);
+        ls->terminal_failure      = true;
     }
-
-    lineDestroy(l);
-
-    testerclientFail(t, l, reason);
-
-    lineUnref(l);
+    else if (ts->workers[lineGetWID(l)].line == l)
+    {
+        tunnelCloseFrom(t, l, testerclientReleaseStream);
+    }
 }
 
 uint8_t testerclientGetChunkCount(tunnel_t *t)
@@ -712,7 +673,8 @@ bool testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_
 
 bool testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate_t *ls)
 {
-    if (ls->request_send_scheduled || ls->request_complete || ! ls->request_ready)
+    if (ls->terminal_failure || ls->request_send_scheduled || ls->request_complete || ! ls->request_ready ||
+        ls->request_paused)
     {
         return true;
     }
@@ -722,19 +684,50 @@ bool testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->request_send_scheduled = false;
-        testerclient_tstate_t *ts  = tunnelGetState(t);
-        if (ts->packet_mode)
-        {
-            testerclientFail(t, l, "failed to schedule request progress");
-        }
-        else
-        {
-            testerclientFailOwnedLine(t, l, "failed to schedule request progress", true);
-        }
+        testerclientFail(t, l, "failed to schedule request progress");
         return false;
     }
     assert(result == kLineTaskSubmitAcceptedAsync);
     return true;
+}
+
+static void testerclientBurstSettled(void *userdata)
+{
+    tunnel_t              *t   = userdata;
+    testerclient_tstate_t *ts  = tunnelGetState(t);
+    const wid_t            wid = getCurrentWorkerWID();
+    line_t *l = ts->packet_mode ? tunnelchainGetWorkerPacketLine(tunnelGetChain(t), wid) : ts->workers[wid].line;
+    testerclient_lstate_t *ls = lineGetState(l, t);
+    if (ls->request_complete || ls->request_paused)
+    {
+        ls->request_send_scheduled = false;
+        ls->split_payloads_sent    = 0;
+        if (ls->request_complete && ls->close_after_request)
+            tunnelCloseFrom(t, l, testerclientReleaseCompletedStream);
+        return;
+    }
+
+    // Pressure feedback can split a configured burst over several owner
+    // tasks. Only the last slice spends the pacing delay.
+    if (ts->packet_mode || ts->max_payload_size == 0 || ls->split_payloads_sent < ts->split_payload_burst)
+    {
+        ls->request_send_scheduled = false;
+        discard testerclientScheduleRequestSend(t, l, ls);
+        return;
+    }
+
+    ls->split_payloads_sent                = 0;
+    const uint32_t                  delay  = ts->split_payload_delay_ms;
+    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerclientRequestSendTask, delay, t, NULL);
+    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
+    {
+        ls->request_send_scheduled = false;
+        testerclientFail(t, l, "failed to schedule split request progress");
+    }
+    else
+    {
+        assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
+    }
 }
 
 void testerclientRequestSendTask(tunnel_t *t, line_t *l)
@@ -743,13 +736,13 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
     buffer_pool_t         *pool = lineGetBufferPool(l);
     testerclient_tstate_t *ts   = tunnelGetState(t);
 
-    /* Keep the sender reserved across Payload, which can synchronously deliver Resume. */
-    assert(ls->request_send_scheduled);
+    /* Keep the sender reserved through feedback and any split delay. */
+    if (! ls->request_send_scheduled || ls->terminal_failure)
+        return;
 
-    const uint8_t chunk_count         = testerclientGetChunkCount(t);
-    uint32_t      split_payloads_sent = 0;
+    const uint8_t chunk_count = testerclientGetChunkCount(t);
 
-    while (! ls->request_paused && ls->request_tx_index < chunk_count)
+    while (! ls->request_paused && ls->request_tx_index < chunk_count && tunnelDispatchCanStartBatch(l))
     {
         uint32_t chunk_size = testerclientGetChunkSize(t, ls->request_tx_index);
         uint32_t remaining  = chunk_size - ls->request_tx_offset;
@@ -779,61 +772,26 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
             ls->request_tx_offset = 0;
         }
 
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
-        {
-            return;
-        }
-
-        if (! ts->packet_mode && ts->max_payload_size > 0 && ! ls->request_paused && ls->request_tx_index < chunk_count)
-        {
-            split_payloads_sent += 1;
-
-            if (split_payloads_sent >= ts->split_payload_burst)
-            {
-                if (ts->split_payload_delay_ms == 0)
-                {
-                    const line_task_submit_result_e result = lineScheduleTask(l, testerclientRequestSendTask, t, NULL);
-                    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-                    {
-                        ls->request_send_scheduled = false;
-                        testerclientFailOwnedLine(t, l, "failed to schedule split request progress", true);
-                    }
-                    else
-                    {
-                        assert(result == kLineTaskSubmitAcceptedAsync);
-                    }
-                }
-                else
-                {
-                    const line_task_submit_result_e result =
-                        lineScheduleDelayedTask(l, testerclientRequestSendTask, ts->split_payload_delay_ms, t, NULL);
-                    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-                    {
-                        ls->request_send_scheduled = false;
-                        testerclientFailOwnedLine(t, l, "failed to schedule delayed split request progress", true);
-                    }
-                    else
-                    {
-                        assert(result == kLineTaskSubmitTimerArmed);
-                    }
-                }
-                return;
-            }
-        }
+        /* Publish completion before the peer can reply. */
+        ls->request_complete = ls->request_tx_index == chunk_count;
+        tunnelNextUpStreamPayload(t, l, buf);
+        if (ts->packet_mode && ls->terminal_failure)
+            break;
+        if (! ts->packet_mode && ts->max_payload_size > 0 && ++ls->split_payloads_sent >= ts->split_payload_burst)
+            break;
     }
 
-    if (ls->request_tx_index == chunk_count)
-    {
-        ls->request_complete = true;
-    }
-    ls->request_send_scheduled = false;
+    if (ts->packet_mode && (ls->request_complete || ls->terminal_failure))
+        ls->request_send_scheduled = false;
+    else if (! tunnelAfterFeedback(l, &ls->feedback, testerclientBurstSettled, t))
+        ls->request_send_scheduled = false;
 }
 
 void testerclientWatchdogTask(tunnel_t *t, line_t *l)
 {
     testerclient_lstate_t *ls = lineGetState(l, t);
 
-    if (! ls->response_complete)
+    if (! ls->terminal_failure && (! ls->request_complete || ! ls->response_complete))
     {
         LOGE("TesterClient: worker %u timed out after %u ms (request_complete=%d, response_index=%u)",
              (unsigned int) lineGetWID(l),
@@ -841,7 +799,7 @@ void testerclientWatchdogTask(tunnel_t *t, line_t *l)
              (int) ls->request_complete,
              (unsigned int) ls->response_rx_index);
 
-        testerclientFail(t, l, "watchdog expired before response verification completed");
+        testerclientFail(t, l, "watchdog expired before the integrity exchange completed");
         return;
     }
 }
@@ -856,6 +814,8 @@ static void testerclientScheduleCompletedStreamCloseOnWorker(void *worker, void 
     discard arg2;
     discard arg3;
 
+    /* Each worker owns a single stream. Finish and local close both
+     * clear slot->line before this worker can run the sweep. */
     if (slot->line != NULL && slot->completed && ! slot->close_scheduled)
     {
         slot->close_scheduled = true;
@@ -864,7 +824,7 @@ static void testerclientScheduleCompletedStreamCloseOnWorker(void *worker, void 
         if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
         {
             slot->close_scheduled = false;
-            testerclientFailOwnedLine(t, slot->line, "failed to schedule completed-line close", true);
+            testerclientFail(t, slot->line, "failed to schedule completed-line close");
         }
         else
         {
@@ -916,33 +876,12 @@ static void testerclientRequestSuccessfulShutdown(tunnel_chain_t *tc)
     }
 }
 
-void testerclientCloseCompletedOwnedLine(tunnel_t *t, line_t *l, bool send_upstream_finish)
+void testerclientReleaseCompletedStream(tunnel_t *t, line_t *l)
 {
-    testerclient_tstate_t       *ts   = tunnelGetState(t);
-    testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
-    testerclient_lstate_t       *ls   = lineGetState(l, t);
-    tunnel_chain_t              *tc   = tunnelGetChain(t);
-
-    assert(! ts->packet_mode);
-    assert(slot->completed);
-    assert(! slot->closed);
-    assert(slot->line == l);
-
-    // Detach before destroying the line. The completion sweep runs on this
-    // worker and must observe either this closed slot or a live line.
-    slot->line            = NULL;
-    slot->close_scheduled = true;
-    slot->closed          = true;
-
-    testerclientLinestateDestroy(ls);
-
-    if (send_upstream_finish)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    lineDestroy(l);
-
+    testerclient_tstate_t *ts = tunnelGetState(t);
+    tunnel_chain_t        *tc = tunnelGetChain(t);
+    assert(ts->workers[lineGetWID(l)].completed);
+    testerclientReleaseStream(t, l);
     unsigned int closed = (unsigned int) atomicIncRelaxed(&ts->closed_workers) + 1U;
     if (closed == (unsigned int) tc->workers_count)
     {
@@ -959,6 +898,7 @@ void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
     testerclient_lstate_t       *ls   = lineGetState(l, t);
 
     assert(slot->line == l && ! slot->closed);
+    discard slot;
 
     if (! ls->response_complete)
     {
@@ -968,24 +908,16 @@ void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    if (! ls->request_complete)
+    if (! ls->request_complete || tunnelFeedbackPending(&ls->feedback))
     {
-        slot->close_scheduled = false;
-        const line_task_submit_result_e result =
-            lineScheduleDelayedTask(l, testerclientCloseCompletedStreamTask, kTesterClientSplitPayloadDelayMs, t, NULL);
-        if (result == kLineTaskSubmitTimerArmed)
-        {
-            slot->close_scheduled = true;
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitRejectedSettled);
-            testerclientFailOwnedLine(t, l, "failed to reschedule completed-line close", true);
-        }
+        /* An early verified reply can precede the last request bytes.
+         * The existing sender, peer Finish or original watchdog settles
+         * the stream. Waiting for Resume must not create a polling timer. */
+        ls->close_after_request = true;
         return;
     }
 
-    testerclientCloseCompletedOwnedLine(t, l, true);
+    tunnelCloseFrom(t, l, testerclientReleaseCompletedStream);
 }
 
 void testerclientMarkWorkerComplete(tunnel_t *t, line_t *l)

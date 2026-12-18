@@ -1,10 +1,11 @@
 /*
  * Covers: first-byte admission, empty deliveries, deadline freshness and
- * expiry, nested payload admission, bypass, owner-ordered shutdown, and exact-line
- * synchronous Finish before/during Init and after permanent bypass.
+ * expiry, nested payload admission, transparency, owner-ordered shutdown, and exact-line
+ * Finish before/during Init and after transparent handoff.
  * CTest: waterwall.preconnectserver_deadline_unit
  */
 #include "PreConnectServer/structure.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_lines.h"
 #include "test_assert.h"
 
@@ -26,26 +27,32 @@ typedef struct deadline_fixture_s
     line_t          *line;
     unsigned         next_init, next_pause, next_payload, next_finish, prev_finish;
     unsigned         close_during_init;
-    bool             reenter_during_init;
+    bool             reenter_during_init, resume_in_init;
+    unsigned         next_resume;
 } deadline_fixture_t;
 
 static deadline_fixture_t *fixture;
 
+static void ownerAbort(tunnel_t *t, line_t *l)
+{
+    tunnelCloseFrom(t, l, NULL);
+}
+
 static void nextInit(tunnel_t *t, line_t *l)
 {
-    discard t;
     require(l == fixture->line, "wrong backend line");
     ++fixture->next_init;
+    if (fixture->resume_in_init)
+        tunnelNextUpStreamResume(fixture->prev, l);
     if (fixture->close_during_init == 1)
     {
-        tunnelNextUpStreamFinish(fixture->prev, l);
-        require(lineIsAlive(l), "server destroyed a borrowed line during Init");
-        lineDestroy(l);
+        tunnelUpStreamPause(fixture->prev, l);
+        require(lineIsAlive(l) && ! lineCanStartWork(l, fixture->prev), "owner loss did not wait for Init");
     }
     else if (fixture->close_during_init == 2)
     {
-        tunnelPrevDownStreamFinish(fixture->next, l);
-        require(! lineIsAlive(l), "backend Finish during Init did not reach the owner before return");
+        tunnelCloseFrom(t, l, NULL);
+        require(lineIsAlive(l) && fixture->prev_finish == 0, "backend Finish interrupted Init");
     }
     else if (fixture->reenter_during_init)
     {
@@ -60,9 +67,17 @@ static void nextInit(tunnel_t *t, line_t *l)
 static void nextPause(tunnel_t *t, line_t *l)
 {
     discard t;
-    require(l == fixture->line && fixture->next_init == 1 && fixture->next_payload == 0,
+    require(l == fixture->line && fixture->next_init == 1 && (fixture->next_pause != 0 || fixture->next_payload == 0),
             "pending Pause must follow Init and precede the first payload");
     ++fixture->next_pause;
+}
+
+static void nextResume(tunnel_t *t, line_t *l)
+{
+    discard t;
+    require(l == fixture->line && fixture->next_init == 1 && fixture->next_pause >= 1 && fixture->next_payload == 4,
+            "Resume interrupted the first payload or canceled the latched Pause during Init");
+    ++fixture->next_resume;
 }
 
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -91,7 +106,6 @@ static void prevFinish(tunnel_t *t, line_t *l)
     discard t;
     require(l == fixture->line && fixture->prev_finish == 0, "duplicate or wrong frontend Finish");
     ++fixture->prev_finish;
-    lineDestroy(l);
 }
 
 static preconnectserver_tstate_t *state(void)
@@ -114,6 +128,7 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
         NULL, sizeof(preconnectserver_tstate_t) + sizeof(local_idle_table_t *), sizeof(preconnectserver_lstate_t));
     f->next = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->server != NULL && f->next != NULL, "failed to create test tunnels");
+    f->prev->fnPauseU     = ownerAbort;
     f->prev->fnFinD       = prevFinish;
     f->server->fnInitU    = preconnectserverTunnelUpStreamInit;
     f->server->fnFinU     = preconnectserverTunnelUpStreamFinish;
@@ -122,26 +137,21 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
     f->server->fnPauseU   = preconnectserverTunnelUpStreamPause;
     f->next->fnInitU      = nextInit;
     f->next->fnPauseU     = nextPause;
+    f->server->fnResumeU  = preconnectserverTunnelUpStreamResume;
+    f->next->fnResumeU    = nextResume;
     f->next->fnPayloadU   = nextPayload;
     f->next->fnFinU       = nextFinish;
     tunnelBind(f->prev, f->server);
     tunnelBind(f->server, f->next);
-    f->prev->chain_index          = 0;
-    f->server->chain_index        = 1;
-    f->next->chain_index          = 2;
-    f->chain                      = tunnelchainCreate(1);
-    f->chain->sum_line_state_size = f->server->lstate_size;
-    f->prev->chain = f->server->chain = f->next->chain = f->chain;
-    tunnelchainFinalize(f->chain);
+    tunnel_t *path[]                 = {f->prev, f->server, f->next};
+    f->chain                         = twfChainCreate(path, ARRAY_SIZE(path), false);
     state()->initial_idle_timeout_ms = 30000;
-    f->line                          = lineCreate(tunnelchainGetLinePools(f->chain), 0);
+    f->line                          = twfObservedLine(f->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
-    lineRef(f->line);
     if (! initialize)
         return;
     tunnelNextUpStreamInit(f->prev, f->line);
-    require(lineIsAlive(f->line) && lineState()->phase == kPreConnectServerPhaseWaiting &&
-                lineState()->idle_handle != NULL && f->next_init == 0,
+    require(lineIsAlive(f->line) && ! lineState()->gate.opened && lineState()->idle_handle != NULL && f->next_init == 0,
             "server did not install its first-payload deadline");
 }
 
@@ -167,8 +177,7 @@ static void sendEmpty(void)
 
 static void ownerClose(void)
 {
-    tunnelNextUpStreamFinish(fixture->prev, fixture->line);
-    lineDestroy(fixture->line);
+    tunnelCloseFrom(fixture->prev, fixture->line, NULL);
 }
 
 static void teardown(void)
@@ -182,13 +191,11 @@ static void teardown(void)
         ownerClose();
     wloopQuiesceNormalWork(f->env.loop);
     preconnectserverTunnelOnWorkerStop(f->server, 0, context);
-    require(state()->waiting_lines[0] == NULL && lineState()->phase == kPreConnectServerPhaseNone &&
-                ! lineIsAlive(f->line),
+    require(state()->waiting_lines[0] == NULL && lineState()->l == NULL && ! lineIsAlive(f->line),
             "server retained its waiting deadline or borrowed state");
-    lineUnref(f->line);
-    require(masterpoolGetCheckedOut(f->chain->masterpool_line_pool) == 0, "server leaked a line reference");
+    twfReleaseObservedLine(f->line);
     preconnectserverTunnelOnStop(f->server, context);
-    tunnelchainDestroy(f->chain);
+    twfChainDestroy(f->chain);
     preconnectserverTunnelDestroy(f->server, context);
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
@@ -211,8 +218,8 @@ static void testFirstPayload(bool late)
                 "late first payload opened the backend before the sweep");
     else
         require(lineIsAlive(f.line) && f.next_init == 1 && f.next_payload == 4 &&
-                    ! tunnelIsActiveForLine(f.server, f.line),
-                "on-time first payload did not open and bypass");
+                    tunnelIsTransparentForLine(f.server, f.line),
+                "on-time first payload did not open and handoff");
     teardown();
 }
 
@@ -224,14 +231,37 @@ static void testEmptyBeforeFirstByte(void)
     tunnelNextUpStreamPause(f.prev, f.line);
     fake_now_us = (deadline - 1U) * 1000U;
     sendEmpty();
-    require(lineIsAlive(f.line) && f.next_init == 0 && f.next_pause == 0 &&
-                lineState()->phase == kPreConnectServerPhaseWaiting && lineState()->idle_handle != NULL &&
-                lineState()->idle_handle->expire_at_ms == deadline,
+    require(lineIsAlive(f.line) && f.next_init == 0 && f.next_pause == 0 && ! lineState()->gate.opened &&
+                lineState()->idle_handle != NULL && lineState()->idle_handle->expire_at_ms == deadline,
             "empty input opened the backend or changed the first-byte deadline");
     sendFirst();
     fake_now_us = 0;
-    require(f.next_init == 1 && f.next_pause == 1 && f.next_payload == 4 && ! tunnelIsActiveForLine(f.server, f.line),
+    require(f.next_init == 1 && f.next_pause == 1 && f.next_payload == 4 &&
+                tunnelIsTransparentForLine(f.server, f.line),
             "first bytes failed to open the backend and replay the pending Pause");
+    teardown();
+}
+
+static void testStartupPressure(bool in_init)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    f.resume_in_init = in_init;
+    tunnelNextUpStreamPause(f.prev, f.line);
+    tunnelNextUpStreamPause(f.prev, f.line);
+    if (! in_init)
+        tunnelNextUpStreamResume(f.prev, f.line);
+    sendFirst();
+    require(f.next_pause == in_init && f.next_resume == in_init && f.next_payload == 4,
+            "wrong early pressure after opening");
+    if (in_init)
+    {
+        tunnelNextUpStreamPause(f.prev, f.line);
+        tunnelNextUpStreamPause(f.prev, f.line);
+        tunnelNextUpStreamResume(f.prev, f.line);
+        tunnelNextUpStreamResume(f.prev, f.line);
+        require(f.next_pause == 3 && f.next_resume == 3, "transparent forwarding suppressed repeated pressure");
+    }
     teardown();
 }
 
@@ -265,20 +295,14 @@ static void testFreshDeadlineOnExistingTable(void)
     teardown();
 }
 
-static void testOpeningReentry(bool refuse)
+static void testOpeningReentry(void)
 {
     deadline_fixture_t f;
     setup(&f);
     f.reenter_during_init = true;
-    if (refuse)
-        lineState()->gate.limits.bytes = 0;
     sendFirst();
-    if (refuse)
-        require(! lineIsAlive(f.line) && f.next_finish == 1 && f.prev_finish == 1 && f.next_payload == 0,
-                "refusing nested input did not close both initialized sides before replay");
-    else
-        require(lineIsAlive(f.line) && f.next_payload == 5 && ! tunnelIsActiveForLine(f.server, f.line),
-                "nested input did not drain before bypass");
+    require(lineIsAlive(f.line) && f.next_payload == 5 && tunnelIsTransparentForLine(f.server, f.line),
+            "nested input failed to cross the transparent handoff");
     teardown();
 }
 
@@ -319,16 +343,14 @@ static void testLateInit(bool have_table)
     if (have_table)
     {
         ownerClose();
-        lineUnref(f.line);
-        f.line = lineCreate(tunnelchainGetLinePools(f.chain), 0);
+        twfReleaseObservedLine(f.line);
+        f.line = twfObservedLine(f.prev);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
-        lineRef(f.line);
     }
     require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before Init");
     tunnelNextUpStreamInit(f.prev, f.line);
-    require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 &&
-                lineState()->phase == kPreConnectServerPhaseWaiting && lineState()->idle_handle != NULL &&
-                ! wloopIsQuiescing(f.env.loop),
+    require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 && ! lineState()->gate.opened &&
+                lineState()->idle_handle != NULL && ! wloopIsQuiescing(f.env.loop),
             "stop request revoked a waiting Init before the owner quiesced");
     teardown();
 }
@@ -370,25 +392,42 @@ static void testCloseBoundary(unsigned boundary, bool from_backend)
     {
         f.close_during_init = from_backend ? 2U : 1U;
         sendFirst();
-        require(f.next_init == 1 && f.next_payload == 0 && f.next_finish == (from_backend ? 0U : 1U) &&
-                    f.prev_finish == (from_backend ? 1U : 0U),
-                "Init close replayed bytes or reflected/duplicated Finish");
+        require(f.next_init == 1 && f.next_payload == (from_backend ? 0U : 4U) &&
+                    f.next_finish == (from_backend ? 0U : 1U) && f.prev_finish == (from_backend ? 1U : 0U),
+                "Init close broke admitted replay or reflected/duplicated Finish");
     }
     else
     {
         sendFirst();
-        require(! tunnelIsActiveForLine(f.server, f.line), "first payload did not bypass the retired server slot");
+        require(tunnelIsTransparentForLine(f.server, f.line), "first payload did not handoff the retired server slot");
         if (from_backend)
-            tunnelPrevDownStreamFinish(f.next, f.line);
+            tunnelCloseFrom(f.next, f.line, NULL);
         else
             ownerClose();
         require(f.next_init == 1 && f.next_payload == 4 && f.next_finish == (from_backend ? 0U : 1U) &&
                     f.prev_finish == (from_backend ? 1U : 0U),
-                "bypassed close lost its initialized direction or reflected Finish");
+                "transparent close lost its initialized direction or reflected Finish");
     }
-    require(! lineIsAlive(f.line) && lineState()->phase == kPreConnectServerPhaseNone &&
+    require(! lineIsAlive(f.line) && lineState()->l == NULL &&
                 localidletableGetItemCount(state()->waiting_lines[0]) == 0,
             "close returned with a live owner, retired state, or deadline");
+    teardown();
+}
+
+static void testRejectedInit(bool quiescing)
+{
+    deadline_fixture_t f;
+    setupLine(&f, false);
+    if (quiescing)
+    {
+        require(wloopCloseNormalAdmission(f.env.loop), "could not close server admission");
+        wloopBeginQuiesce(f.env.loop);
+    }
+    else
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
+    tunnelNextUpStreamInit(f.prev, f.line);
+    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && state()->waiting_lines[0] == NULL,
+            "refused Init left an expiry item or opened a backend");
     teardown();
 }
 
@@ -396,13 +435,16 @@ int main(void)
 {
     testCaseSet("preconnectserver_deadline_test");
 
+    testRejectedInit(false);
+    testRejectedInit(true);
     testFirstPayload(false);
     testFirstPayload(true);
     testEmptyBeforeFirstByte();
+    testStartupPressure(false);
+    testStartupPressure(true);
     testEmptyAtDeadline();
     testFreshDeadlineOnExistingTable();
-    testOpeningReentry(false);
-    testOpeningReentry(true);
+    testOpeningReentry();
     testNaturalExpiry();
     testServerDrainsBeforeOwner();
     testLateInit(false);

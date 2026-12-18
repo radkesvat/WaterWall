@@ -7,7 +7,7 @@ typedef enum fallback_replay_zero_delay_mode_e
 {
     kFallbackReplayDeferred = 0, /* Reentrant input drains on a later loop turn. */
     kFallbackReplayCallerDriven, /* The node's synchronous pump drains each entry. */
-    kFallbackReplayInlineNested  /* Ready input may reenter the branch inline. */
+    kFallbackReplayImmediate     /* Submit ready input immediately, including to a busy branch. */
 } fallback_replay_zero_delay_mode_e;
 
 /* Immutable, stable node-owned policy. Keep it alive until all lines drain. */
@@ -29,7 +29,9 @@ typedef enum fallback_replay_result_e
 
 /* Embedded at a stable address in a borrowed normal line's state. Zero is idle;
  * Destroy returns it to zero. All operations run on the line/pool owner worker.
- * Fields are private to FallbackReplay; callers use the operations below. */
+ * Submit under the current flow frame or an independently referenced task.
+ * Only the previous-side Finish handler can perform the final handoff.
+ * Fields are private to FallbackReplay. Callers use the operations below. */
 typedef struct fallback_replay_s
 {
     buffer_queue_t                  pending;
@@ -44,7 +46,6 @@ typedef struct fallback_replay_s
     bool                            dispatching : 1;
     bool                            scheduled : 1;
     bool                            closing : 1;
-    bool                            branch_finished : 1;
 } fallback_replay_t;
 
 /* Consumes transcript on every result, leaving it empty and unbound. Preserves
@@ -61,9 +62,9 @@ fallback_replay_result_e fallbackReplayBegin(fallback_replay_t *replay, line_t *
  * check, BEFORE replaying Pause. The startup FIFO barrier remains held. */
 void fallbackReplayMarkInitialized(fallback_replay_t *replay);
 
-/* Release the startup barrier after Pause replay. Zero delay sends the complete
- * initial batch inline, then follows the configured reentry policy. Positive
- * delay schedules one FIFO drain, even if jitter selects a zero-ms timer. */
+/* Release the startup barrier after Pause replay. Only bytes delivered so far
+ * belong to this initial batch. Zero delay submits it together. Positive delay
+ * schedules one FIFO drain, even if jitter selects a zero-ms timer. */
 fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                                 LineTaskFnNoBuf task);
 
@@ -89,16 +90,10 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
 fallback_replay_result_e fallbackReplayDrainOne(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                                 LineTaskFnNoBuf task, bool *dispatched);
 
-/* Call on the first previous-side Finish for an active replay. The node MUST
- * publish its Closing phase or finished-side guard first, suppressing callbacks
- * toward the finished previous side. Drain at most one final batch, or discard
- * it while branch Init is still executing. On Ok, destroy the node state before
- * sending branch Finish if send_finish is true. Gone permits neither action. */
-fallback_replay_result_e fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line, bool *send_finish);
-
-/* Consume a branch Finish nested in the final replay. Other branch Finish
- * callbacks remain the node's responsibility. */
-bool fallbackReplayAbsorbBranchFinish(fallback_replay_t *replay);
+/* In upstream Finish, drain one final batch to an initialized branch.
+ * Destroy the caller's slot and forward Finish along the selected path.
+ * A competing branch close retires its receiver before that forward. */
+void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line);
 
 /* Accepts zeroed state without a pool (e.g. before line attachment). Otherwise
  * pool must be the line's owner-worker pool and settle all retained buffers. */

@@ -19,6 +19,7 @@ void testerserverLinestateInitialize(testerserver_lstate_t *ls, buffer_pool_t *p
 
 void testerserverLinestateDestroy(testerserver_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->feedback);
     bufferstreamDestroy(&ls->read_stream);
     bufferqueueDestroy(&ls->response_queue);
 

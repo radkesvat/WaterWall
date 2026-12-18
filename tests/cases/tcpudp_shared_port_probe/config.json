@@ -1,0 +1,16 @@
+{
+  "name": "tcpudp-shared-port-probe",
+  "nodes": [
+    {
+      "name": "entry",
+      "type": "TcpUdpListener",
+      "settings": {"address": "127.0.0.1", "port": 26760},
+      "next": "backend"
+    },
+    {
+      "name": "backend",
+      "type": "TcpUdpConnector",
+      "settings": {"address": "127.0.0.1", "port": 26761, "balance-mode": "packet"}
+    }
+  ]
+}

@@ -7,6 +7,7 @@
  * waterwall.http_proxy_client_no_splice_unit
  */
 #include "HttpProxyClient/interface.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/splice_inventory.h"
 
 #include "test_assert.h"
@@ -32,6 +33,20 @@ static bool            in_init, init_est, init_pause, init_resume, init_finish, 
 static unsigned        on_write, write_action, on_receive, receive_action, close_signal;
 static bool            source_paused, late_init, quiesce_in_init;
 static bool            resume_from_pause, pause_from_resume;
+
+static bool close_source, close_next;
+
+/* This fixture owns the loop and the source. Never run another iteration
+ * from a flow callback, including the test's reentry actions. */
+static void settleClient(void)
+{
+    worker_t *worker = getWorker(0);
+    if (worker->dispatch.active || worker->dispatch.driving)
+        return;
+    wloop_t *loop = worker->loop;
+    for (unsigned i = 0; ! list_empty(&loop->deferred) || ! list_empty(&loop->deferred_ready); ++i)
+        require(i < 256 && wloopProcessEvents(loop, 0) >= 0, "proxy client replay did not settle");
+}
 
 static bool check_connect_retirement;
 static void requireParsingRetired(void)
@@ -88,6 +103,7 @@ static void sendn(bool down, const void *bytes, size_t length)
         tunnelDownStreamPayload(proxy, line, b);
     else
         tunnelUpStreamPayload(entry, line, b);
+    settleClient();
 }
 static void sendText(bool down, const char *bytes)
 {
@@ -95,16 +111,14 @@ static void sendText(bool down, const char *bytes)
 }
 static void sourceClose(void)
 {
-    tunnelUpStreamFin(entry, line);
-    require(lineIsAlive(line), "client destroyed borrowed line");
-    lineDestroy(line);
+    tunnelCloseFrom(prev, line, NULL);
+    settleClient();
 }
 static void previousFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     require(l == line, "finish exact line");
     ++previous_finishes;
-    lineDestroy(l);
 }
 static void nextFinish(tunnel_t *t, line_t *l)
 {
@@ -116,6 +130,12 @@ static void previousEst(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
+    if (close_source)
+    {
+        close_source = false;
+        sourceClose();
+        return;
+    }
     ++established;
     if (close_signal == 1)
     {
@@ -181,10 +201,31 @@ static void nextResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
+    if (close_next)
+    {
+        close_next = false;
+        tunnelCloseFrom(t, l, NULL);
+        return;
+    }
     ++resumes[1];
 }
-static void action(unsigned which)
+static void action(tunnel_t *owner, unsigned which)
 {
+    if (which == 14)
+    {
+        /* Unlike a reverse Finish, same-direction input into an idle
+         * proxy slot may interrupt an independent replay write. */
+        sbuf_t *overflow = bufferpoolGetBestFit(lineGetBufferPool(line), kHpcDeliveryLimit + 1U, 0);
+        sbufSetLength(overflow, kHpcDeliveryLimit + 1U);
+        tunnelNextUpStreamPayload(prev, line, overflow);
+        require(! lineCanStartWork(line, proxy), "same-direction refusal did not retire the replay owner");
+    }
+    if (which == 13)
+    {
+        for (unsigned i = 0; i < 130; ++i)
+            tunnelPrevDownStreamEst(owner, line);
+        tunnelPrevDownStreamPause(owner, line);
+    }
     if (which == 12)
         tunnelDownStreamResume(proxy, line);
     if (which == 1)
@@ -197,10 +238,28 @@ static void action(unsigned which)
         tunnelDownStreamResume(proxy, line);
         sendText(false, "new");
     }
+    /* Reach the other endpoint through a control delivery. Its own
+     * handler initiates close and earlier accepted data stays ordered. */
     if (which == 4)
-        sourceClose();
+    {
+        if (owner == prev)
+            sourceClose();
+        else
+        {
+            close_source = true;
+            tunnelDownStreamEst(prev, line);
+        }
+    }
     if (which == 5)
-        tunnelDownStreamFin(proxy, line);
+    {
+        if (owner == next)
+            tunnelCloseFrom(next, line, NULL);
+        else
+        {
+            close_next = true;
+            tunnelUpStreamResume(next, line);
+        }
+    }
     if (which == 6)
         sendText(true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokTAIL");
     if (which == 7)
@@ -223,7 +282,7 @@ static void action(unsigned which)
         tunnelDownStreamResume(proxy, line);
         tunnelDownStreamEst(proxy, line);
         sendText(true, "ignored");
-        tunnelDownStreamFin(proxy, line);
+        tunnelCloseFrom(next, line, NULL);
     }
 }
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *b)
@@ -246,7 +305,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     {
         unsigned selected = write_action;
         on_write          = 0;
-        action(selected);
+        action(t, selected);
     }
 }
 static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
@@ -264,7 +323,7 @@ static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     {
         unsigned selected = receive_action;
         on_receive        = 0;
-        action(selected);
+        action(t, selected);
     }
 }
 static void nextInit(tunnel_t *t, line_t *l)
@@ -297,7 +356,7 @@ static void nextInit(tunnel_t *t, line_t *l)
     if (init_resume)
         tunnelDownStreamResume(proxy, l);
     if (init_finish)
-        tunnelDownStreamFin(proxy, l);
+        tunnelCloseFrom(t, l, NULL);
     if (quiesce_in_init)
         httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
     in_init = false;
@@ -341,23 +400,12 @@ static void openLine(const char *settings)
     next->fnPayloadU            = nextPayload;
     next->fnPauseU              = nextPause;
     next->fnResumeU             = nextResume;
-    chain                       = tunnelchainCreate(1);
-    chain->masterpool_line_pool = masterpoolCreateWithCapacity(8);
-    uint32_t size, offset = 0;
-    prev->onIndex(prev, 0, &offset);
-    if (entry != proxy)
-    {
-        entry->onIndex(entry, 1, &offset);
-        entry->chain = chain;
-    }
-    proxy->onIndex(proxy, entry != proxy ? 2 : 1, &offset);
-    next->onIndex(next, entry != proxy ? 3 : 2, &offset);
-    require(tunnelchainTryComputeLineItemSize(offset, &size), "line size");
-    chain->line_pools[0] =
-        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(chain->masterpool_line_pool, size, 4);
-    proxy->chain = chain;
-    line         = lineCreateForWorker(0, chain->line_pools, 0);
-    lineRef(line);
+    tunnel_t *direct[]          = {prev, proxy, next};
+    tunnel_t *resolved[]        = {prev, entry, proxy, next};
+    chain                       = entry == proxy ? twfChainCreate(direct, ARRAY_SIZE(direct), false)
+                                                 : twfChainCreate(resolved, ARRAY_SIZE(resolved), false);
+    line                        = twfObservedLine(prev);
+    close_next = close_source = false;
     require(addresscontextSetIpAddress(lineGetDestinationAddressContext(line), "::1"), "dynamic origin");
     lineGetDestinationAddressContext(line)->port = 443;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
@@ -370,7 +418,10 @@ static void openLine(const char *settings)
     if (late_init)
         httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
     if (! defer_start)
-        tunnelUpStreamInit(entry, line);
+    {
+        tunnelNextUpStreamInit(prev, line);
+        settleClient();
+    }
     require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
             "client selected ordinary reads instead of retaining its direct body paths");
 }
@@ -378,12 +429,12 @@ static void closeLine(void)
 {
     if (lineIsAlive(line))
         sourceClose();
-    lineUnref(line);
-    require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "line leak");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     httpproxyclientTunnelDestroy(proxy, NULL);
     tunnelDestroy(prev);
     tunnelDestroy(next);
-    tunnelchainDestroy(chain);
+
     cJSON_Delete(node.node_settings_json);
     init_est = init_pause = init_resume = init_finish = source_in_est = rewrite_target = false;
     late_init = quiesce_in_init = false;
@@ -574,7 +625,7 @@ static void combinedPressure(void)
         require(pauses[0] == 1 && resumes[0] == 0 && source_paused && writes == 1,
                 "external notifications released CONNECT's local hold or repeated its Pause");
         sendText(true, "HTTP/1.1 200 OK\r\n\r\nreply");
-        require(ls->accepted && ! bufferqueueGetEntryCount(&ls->pending[0]) && strstr(sent, "\r\n\r\noldnew") &&
+        require(ls->accepted && ! bufferqueueGetEntryCount(&ls->uploads) && strstr(sent, "\r\n\r\noldnew") &&
                     ! stringCompare(received, "reply"),
                 "combined pressure gated admitted CONNECT backlog or changed FIFO");
         if (! external_first)
@@ -603,6 +654,56 @@ static void combinedPressure(void)
     require(! source_paused && ! ls->source_paused && resumes[0] == 2, "new reentrant external hold did not release");
     closeLine();
 }
+static void delayedUploadFeedback(bool cancel)
+{
+    openLine(connect_settings);
+    sendText(false, "old");
+    sendText(false, "new");
+    on_write          = 2;
+    write_action      = 13;
+    const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
+    tunnelPrevDownStreamPayload(next, line, input(reply, stringLength(reply)));
+    hpc_lstate_t *ls = lineGetState(line, proxy);
+    require(wloopDeferPending(&ls->replay) && ls->replay_hold && source_paused && ! resumes[0] && writes == 1,
+            "acceptance released the source before delivering its backlog");
+    if (cancel)
+    {
+        sourceClose();
+        require(writes == 1 && finishes == 1 && previous_finishes == 0 && ! wloopDeferPending(&ls->replay),
+                "source close retained or sent a queued upload");
+    }
+    else
+    {
+        require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && linePendingDispatchCount(line) && writes == 2 &&
+                    source_paused && ! resumes[0],
+                "a queued second upload crossed the feedback boundary");
+        settleClient();
+        require(writes == 3 && established == 130 && source_paused && ! resumes[0] && ls->next_paused &&
+                    ! ls->replay_hold && strstr(sent, "\r\n\r\noldnew"),
+                "backlog lost data or cleared an independent hold");
+        tunnelPrevDownStreamResume(next, line);
+        require(! source_paused && resumes[0] == 1, "last feedback hold did not release the source");
+    }
+    closeLine();
+}
+
+static void closedAdmission(void)
+{
+    openLine(connect_settings);
+    sendText(false, "older");
+    wloop_t *loop = getWorkerLoop(0);
+    require(wloopCloseNormalAdmission(loop), "could not request owner quiescence");
+    wloopBeginQuiesce(loop);
+    sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+    require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 1 && ! wloopNTimers(loop),
+            "refused upload wake retained a line, timer or input");
+    closeLine();
+    openLine(connect_settings);
+    require(! lineIsAlive(line) && ! next_inits && ! finishes && previous_finishes == 1 && ! wloopNTimers(loop),
+            "timer refusal initialized the proxy transport");
+    closeLine();
+}
+
 static void connectParserRetirement(void)
 {
     const char *reply  = "HTTP/1.1 103 Early Hints\r\nLink: /hint\r\n\r\n"
@@ -628,15 +729,18 @@ static void connectParserRetirement(void)
         closeLine();
         check_connect_retirement = false;
     }
-    for (unsigned close = 0; close < 3; ++close)
+    for (unsigned close = 0; close < 4; ++close)
     {
         openLine(connect_settings);
         sendText(false, "upload");
         check_connect_retirement = true;
-        if (close == 0)
+        if (close == 0 || close == 3)
         {
+            /* The first replay write queues a reverse close. Keep the
+             * unsent entry in the local queue until that feedback settles. */
+            sendText(false, "unsent");
             on_write     = 2;
-            write_action = 4;
+            write_action = close == 0 ? 4 : 14;
         }
         else if (close == 1)
             close_signal = 3;
@@ -647,6 +751,12 @@ static void connectParserRetirement(void)
         }
         sendText(true, reply);
         require(! lineIsAlive(line), "CONNECT transition callback close did not settle");
+        if (close == 0)
+            require(writes == 2 && ! strstr(sent, "unsent") && finishes == 1 && ! previous_finishes,
+                    "CONNECT replay continued after source Finish");
+        if (close == 3)
+            require(writes == 2 && ! strstr(sent, "unsent") && finishes == 1 && previous_finishes == 1,
+                    "CONNECT replay continued after inline upload refusal");
         closeLine();
         check_connect_retirement = false;
     }
@@ -733,8 +843,14 @@ static void reentry(void)
         write_action = event;
         sendText(false, "old");
         if (event == 4 || event == 5 || event == 6)
-            require(! lineIsAlive(line) && ! strstr(sent, "old\r\n"),
-                    "active frame emitted suffix after Finish/final response");
+        {
+            /* A receiver closing itself rejects the suffix. Reverse
+             * feedback reaches the sender after its admitted chunk. */
+            const char *body     = strstr(sent, "\r\n\r\n");
+            const char *expected = event == 4 ? "3\r\nold\r\n0\r\n\r\n" : event == 5 ? "3\r\nold" : "3\r\nold\r\n";
+            require(! lineIsAlive(line) && body && ! stringCompare(body + 4, expected),
+                    "chunk suffix or terminator crossed a finished side");
+        }
         else if (event == 2 || event == 7)
         {
             require(strstr(sent, "3\r\nold\r\n") != NULL, "Pause split admitted chunk");
@@ -873,12 +989,12 @@ static void additionalBoundaries(void)
     init_est     = true;
     close_signal = 1;
     openLine(connect_settings);
-    require(! lineIsAlive(line) && finishes == 1 && ! writes, "Est closure continued Init");
+    require(! lineIsAlive(line) && finishes == 1 && writes == 1, "Est closure changed the admitted header");
     closeLine();
     init_pause   = true;
     close_signal = 2;
     openLine(connect_settings);
-    require(! lineIsAlive(line) && finishes == 1 && ! writes, "Pause closure continued Init");
+    require(! lineIsAlive(line) && finishes == 1 && writes == 1, "Pause closure changed the admitted header");
     closeLine();
     openLine(connect_settings);
     close_signal = 3;
@@ -889,7 +1005,7 @@ static void additionalBoundaries(void)
     on_write     = 3;
     write_action = 4;
     sendText(false, "old");
-    require(! lineIsAlive(line) && writes == 3 && ! strstr(sent, "0\r\n\r\n"), "tail closure emitted final chunk");
+    require(! lineIsAlive(line) && writes == 4 && strstr(sent, "old\r\n0\r\n\r\n"), "tail closure lost terminal order");
     closeLine();
     openLine(get_settings);
     on_receive     = 1;
@@ -981,12 +1097,12 @@ static void additionalBoundaries(void)
     require(writes == before, "truncated fixed upload emitted completion");
     closeLine();
     openLine(connect_settings);
-    tunnelDownStreamFin(proxy, line);
+    tunnelCloseFrom(next, line, NULL);
     require(! lineIsAlive(line) && ! finishes, "response truncation reflected");
     closeLine();
     openLine(get_settings);
     sendText(true, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc");
-    tunnelDownStreamFin(proxy, line);
+    tunnelCloseFrom(next, line, NULL);
     require(! lineIsAlive(line) && ! finishes, "truncated body reflected");
     closeLine();
     /* Real pipe materialization must exceed the deliberately tiny pool tiers. */
@@ -1041,7 +1157,7 @@ static void limitsAndTimers(void)
     require(admitted > 1024 && admitted < limits.bytes, "small-buffer charge boundary fixture");
     for (size_t i = 0; i < admitted; ++i)
         sendText(false, "x");
-    require(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->pending[0]) == admitted &&
+    require(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->uploads) == admitted &&
                 bufferbudgetGetUsage(&ls->budgets[0]).charge == admitted * charge,
             "small-buffer retention was capped before its charge budget");
     sendText(false, "x");
@@ -1110,6 +1226,7 @@ int main(void)
     GSTATE.shortcut_loops        = &loop;
     worker_t worker              = {.wid = 0, .buffer_pool = pool, .wios_pool = io_pool, .loop = loop};
     GSTATE.workers  = &worker;
+    atomicStoreExplicit(&loop->status, WLOOP_STATUS_RUNNING, memory_order_release);
     testWorkerBindWID(0);
     wloopUpdateTime(loop);
     configuration();
@@ -1119,6 +1236,8 @@ int main(void)
     startup();
     pinnedDestinations();
     combinedPressure();
+    delayedUploadFeedback(false);
+    delayedUploadFeedback(true);
     connectParserRetirement();
     framing();
     reentry();
@@ -1137,6 +1256,7 @@ int main(void)
         directBuffers();
     }
 #endif
+    closedAdmission();
     wloopDestroy(&loop);
     testWorkerUnbindWID();
     threadsafegenericpoolDestroy(io_pool);

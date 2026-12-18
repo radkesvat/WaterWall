@@ -183,7 +183,7 @@ do not automatically recover native packets from it.
 | Input to Ping6Server | Action |
 | --- | --- |
 | downstream native packet | Emit a fresh type-128, code-0 request toward `prev`. |
-| upstream request | Optionally send an independent reply toward `prev`, then deliver the decoded original toward `next` once. |
+| upstream request | Optionally queue an independent reply toward `prev`, then deliver the decoded original toward `next` once. |
 | upstream matching reply | Consume the reply. |
 | upstream valid unmatched reply | Forward the complete carrier unchanged toward `next`. |
 
@@ -196,6 +196,8 @@ generates an IPv4 ID and clears fragmentation flags. In the new mode it also
 reverses the received inner IPv6 pair, copies **inner** Traffic Class independently
 of outer TOS, resets Flow Label to zero and Hop Limit to 64, and retains Echo length. Data delivery never waits
 for a reply. The original and reply have independent buffer ownership.
+The reply changes direction and waits in the worker queue. The original
+can reach its destination first.
 
 Each node has synchronized 1,024-entry outstanding and replay rings. Matching
 uses type/code, identifier, sequence, payload length and a locally keyed digest

@@ -90,11 +90,21 @@ int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *do
                                 LineDnsResolveFn cb, tunnel_t *callback_tunnel, void *userdata)
 {
     assert(lineIsOnCurrentWorker(line));
+    const domainresolver_tstate_t *consumer = tunnelGetState(provider);
+    const enum domain_strategy     strategy =
+        consumer->use_line_strategy ? lineGetDestinationAddressContext(line)->domain_strategy : consumer->strategy;
+    return domainresolverResolveWithStrategy(
+        provider, line, domain, service, socktype, strategy, cb, callback_tunnel, userdata);
+}
+
+int domainresolverResolveWithStrategy(tunnel_t *provider, line_t *line, const char *domain, const char *service,
+                                      int socktype, enum domain_strategy strategy, LineDnsResolveFn cb,
+                                      tunnel_t *callback_tunnel, void *userdata)
+{
+    assert(lineIsOnCurrentWorker(line));
     if (! domainresolverTunnelResolutionEnabled(provider))
         return ARES_EBADNAME;
-    const domainresolver_tstate_t *consumer = tunnelGetState(provider);
-    const int                      family   = dnsstrategyQueryFamily(
-        consumer->use_line_strategy ? lineGetDestinationAddressContext(line)->domain_strategy : consumer->strategy);
+    const int family            = dnsstrategyQueryFamily(strategy);
     provider                    = domainresolverEffectiveProvider(provider);
     domainresolver_tstate_t *ts = tunnelGetState(provider);
     if (! ts->resolve)

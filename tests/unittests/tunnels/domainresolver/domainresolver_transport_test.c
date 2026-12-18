@@ -9,7 +9,9 @@
  */
 #include "DomainResolver/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "loggers/dns_logger.h"
+#include "net/node_layer_solver.h"
 #include "tunnel_dispatch.h"
 
 /* Exercise the private socket boundary without exposing test-only runtime APIs. */
@@ -82,6 +84,10 @@ static void destroyOwnedPreparation(tunnel_t *helper, tunnel_t *owner, line_t *l
 
 static void observeInit(tunnel_t *next, line_t *line)
 {
+    tunnel_chain_t *chain = tunnelGetChain(resolver);
+    twfRequire(chain->finalized && tunnelGetChain(next) == chain && tunnelGetChain(next->prev) == chain &&
+                   line->pools == tunnelchainGetLinePools(chain) && line->dispatch_owner == next->prev,
+               "DNS creator, pool and egress must share the finalized chain");
     twfRequire(lineTunnelIsAttached(line, next->prev) && lineTunnelIsAttached(line, next),
                "DNS owner and egress must participate before the egress Init callback");
     twfRequire(lineTunnelIsAttached(line, resolver) == (next->prev == resolver),
@@ -248,7 +254,7 @@ static void releaseObserved(void)
     twfRequire(observed_line != NULL && ! lineIsAlive(observed_line), "owned DNS line survived close");
     twfRequireLineStateZeroed(observed_line, resolver, "DNS close left resolver state behind");
     twfRequire(twfLineRefCount(observed_line) == 1, "DNS close leaked a line reference");
-    lineUnref(observed_line);
+    twfReleaseObservedLine(observed_line);
     observed_line = NULL;
 }
 
@@ -290,6 +296,9 @@ static void testTransportFinishWithWaiters(tunnel_t *next, const asyncdns_option
                                                           resolver,
                                                           survivor) == ARES_SUCCESS,
                "failed to submit application waiters on one channel");
+    /* Est from the first Init settles after c-ares returns. A write-ready
+     * pass submits both queries before the later read-ready pass. */
+    dnsTransportProcess(transport);
     twfRequire(observed_line != NULL && transport->socket_count == 1 &&
                    ares_queue_active_queries(transport->resolver.channel) == 2 &&
                    bufferqueueGetEntryCount(&transport->sockets->input) == 2 && results == before_results,
@@ -927,7 +936,7 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
     domainresolver_transport_t *transport = ts->dns_workers[0];
     twfRequire(transport->sockets == NULL && transport->pending_query_charge != 0,
                "consumer callback opened a private DNS line inline");
-    if (nested_backlog == kTunnelDispatchEntryLimit)
+    if (nested_backlog > kTunnelDispatchQuantum)
     {
         const size_t saved     = transport->pending_query_charge;
         char        *oversized = memoryAllocate(kDnsTransportMaxQueryCharge);
@@ -951,17 +960,15 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
     {
         const bool retire = mode == 2;
         const bool cancel = mode == 3;
-        nested_backlog    = mode < 2 ? kTunnelDispatchEntryLimit - 1 + mode : 0;
+        nested_backlog    = mode < 2 ? kTunnelDispatchQuantum + mode : 0;
         twfSetCase(cancel      ? "quiesce before deferred DNS submission"
                    : retire    ? "retire before deferred DNS submission"
-                   : mode == 0 ? "consumer lookup one entry before capacity"
-                               : "consumer lookup at dispatcher capacity");
+                   : mode == 0 ? "consumer lookup at a dispatch turn boundary"
+                               : "consumer lookup across a dispatch yield");
         nested_line_result                   = (family_result_t) {.family = AF_INET};
         const unsigned initial_results       = results;
         const unsigned initial_cancellations = cancellations;
-        line_t        *line                  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
-        lineRegisterCreator(line, source);
-        lineRef(line);
+        line_t        *line                  = twfObservedLine(source);
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(line), "127.0.0.1", 53, IP_PROTO_UDP),
                    "failed to prepare consumer destination");
@@ -989,7 +996,7 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
         if (! cancel)
             releaseObserved();
         twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 1, "consumer lookup leaked a line reference");
-        lineUnref(line);
+        twfReleaseObservedLine(line);
     }
 }
 
@@ -1008,10 +1015,9 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
     ts->prepare                             = NULL;
     ts->user_lstate_destroy                 = NULL;
     application->fnInitU = application->fnFinU = checkResolvedApplication;
-    tunnel_t *source                           = tunnelCreate(NULL, 0, 0);
-    twfRequire(source != NULL, "failed to create lookup source");
-    tunnelBind(source, resolver);
-    source->chain_index = tunnelGetChain(resolver)->tunnels.len;
+    tunnel_t *source                           = resolver->prev;
+    twfRequire(source != NULL && tunnelGetChain(source) == tunnelGetChain(application),
+               "application source was not indexed on the DNS chain");
 
     for (unsigned mode = 0; mode < 3; ++mode)
     {
@@ -1023,9 +1029,7 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
         ts->dns_options = *options;
         if (tcp)
             ts->dns_options.flags |= ARES_FLAG_USEVC;
-        line_t *line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
-        lineRegisterCreator(line, source);
-        lineRef(line);
+        line_t            *line        = twfObservedLine(source);
         address_context_t *destination = lineGetDestinationAddressContext(line);
         addresscontextDomainSet(destination, "lookup.test", 11);
         addresscontextSetPort(destination, 443);
@@ -1060,13 +1064,11 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
             releaseObserved();
         }
         twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 1, "application cleanup leaked a lookup reference");
-        lineUnref(line);
+        twfReleaseObservedLine(line);
     }
     init_establishes = true;
     ts->dns_options  = *options;
     testNestedLookup(source, application);
-    resolver->prev = NULL;
-    tunnelDestroy(source);
     installEgress(application);
     *ts = saved;
 }
@@ -1074,13 +1076,28 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
 static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *options)
 {
     twfSetCase("dedicated DNS branch has its own creator and keeps socket state in the resolver slot");
-    // Let the production attachment code create and wire the private head.
-    // Only the terminal connector is synthetic, owned by resolver teardown.
+    /* Assemble this topology separately. The shared entry has already
+     * drained, and no finalized pool may grow a private branch. */
+    node_t    source_node = {.type                  = (char *) "FixtureSource",
+                             .flags                 = kNodeFlagChainHead,
+                             .layer_group           = kNodeLayer4,
+                             .layer_group_next_node = kNodeLayer4,
+                             .layer_group_prev_node = kNodeLayerNone,
+                             .can_have_next         = true};
+    tunnel_t *source      = tunnelCreate(&source_node, 0, 0);
+    twfRequire(source != NULL, "failed to create lookup source");
+    tunnelBind(source, resolver);
+    tunnel_chain_t *chain = tunnelchainCreate(1);
+    tunnelchainInsert(chain, source);
+    tunnelchainInsert(chain, resolver);
+    tunnelchainInsert(chain, application);
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
     ts->mode                    = kDomainResolverModeDirect;
     ts->dns_connector_node      = (node_t) {.type                  = stringDuplicate("FixtureDnsEgress"),
+                                            .flags                 = kNodeFlagChainEnd,
                                             .layer_group           = kNodeLayer4,
                                             .layer_group_prev_node = kNodeLayer4,
+                                            .layer_group_next_node = kNodeLayerNone,
                                             .can_have_prev         = true};
     ts->dns_connector           = tunnelCreate(&ts->dns_connector_node, 0, 0);
     twfRequire(ts->dns_connector != NULL, "failed to create the DNS branch egress");
@@ -1092,19 +1109,27 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
                    ts->dns_egress == ts->dns_connector && ts->dns_egress->prev == ts->dns_head &&
                    resolver->next == application,
                "private DNS branch replaced the application path");
-    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "DNS branch failed startup");
-    tunnel_chain_t *chain = tunnelGetChain(resolver);
-    twfRequire(chain->tunnels.len == 4, "DNS head and egress were not inserted into the application chain");
-    uint32_t offset = resolver->lstate_size;
-    for (uint16_t i = 2; i < chain->tunnels.len; ++i)
+    twfRequire(chain == tunnelGetChain(resolver) && chain->tunnels.len == 5,
+               "DNS head and egress were not inserted into the application chain");
+    node_layer_solver_status_t status = {0};
+    twfRequire(nodeLayerSolveChain(chain, &status), status.message);
+    uint32_t offset = 0;
+    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
     {
         tunnel_t *t = chain->tunnels.tuns[i];
         t->onIndex(t, i, &offset);
     }
-    twfRequire(offset == resolver->lstate_size, "fixture DNS branch unexpectedly requires additional storage");
+    twfRequire(offset == resolver->lstate_size && offset == chain->sum_line_state_size,
+               "fixture DNS branch unexpectedly requires additional storage");
+    tunnelchainFinalize(chain);
+    const ww_startup_result_t result = wwStartupContextEnd(&startup);
+    twfRequire(chain->finalized && wwStartupSucceeded(result), "DNS branch failed startup");
     testEarlyTcpQuery(ts->dns_egress, options, true);
     testTransportFinishWithWaiters(ts->dns_egress, options);
     testCustomLookupTurn(application, options);
+    twfChainDestroy(chain);
+    resolver->prev = NULL;
+    tunnelDestroy(source);
 }
 
 int main(int argc, char **argv)
@@ -1118,22 +1143,21 @@ int main(int argc, char **argv)
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 65536, 32);
     twfRequire(ares_library_init(ARES_LIB_INIT_ALL) == ARES_SUCCESS, "c-ares library init failed");
-    node_t node        = {.type = (char *) "DomainResolver"};
+    node_t node        = nodeDomainResolverGet();
     resolver           = domainresolverTunnelCreate(&node);
-    node_t    app_node = {.type = (char *) "FixtureApplication"};
+    node_t    app_node = {.type                  = (char *) "FixtureApplication",
+                          .flags                 = kNodeFlagChainEnd,
+                          .layer_group           = kNodeLayer4,
+                          .layer_group_prev_node = kNodeLayer4,
+                          .layer_group_next_node = kNodeLayerNone,
+                          .can_have_prev         = true};
     tunnel_t *next     = tunnelCreate(&app_node, 0, 0);
     twfRequire(resolver != NULL && next != NULL, "failed to create fixture tunnels");
     tunnelBind(resolver, next);
-    resolver->chain_index = 0;
-    next->chain_index     = 1;
     installEgress(next);
     domainresolverTunnelSetPrepareHook(resolver, next, 32, prepareOwned, destroyOwnedPreparation);
-    twf_line_pool_t lines;
-    twfLinePoolSetup(&lines, resolver->lstate_size, 8);
-    tunnel_chain_t *chain = tunnelchainCreate(1);
-    chain->line_pools[0]  = lines.pools[0];
-    tunnelchainInsert(chain, resolver);
-    tunnelchainInsert(chain, next);
+    tunnel_t          *shared[] = {resolver, next};
+    tunnel_chain_t    *chain    = twfChainCreate(shared, ARRAY_SIZE(shared), false);
     asyncdns_options_t options;
     asyncdnsOptionsSetDefaults(&options);
     options.servers_csv                   = (char *) "127.0.0.53:53";
@@ -1230,11 +1254,16 @@ int main(int argc, char **argv)
     answer_queries   = true;
     init_establishes = true;
     submitting       = true;
+    const unsigned writes_before_query = writes;
     twfRequire(asyncdnsResolve(&transport->resolver, "fixture.test", NULL, SOCK_STREAM, resolved, NULL) == ARES_SUCCESS,
                "real c-ares lookup submission failed");
     submitting = false;
-    twfRequire(results == 0 && transport->resolver.watches == NULL,
-               "virtual handle reached native watcher or reentered");
+    twfRequire(results == 0 && transport->resolver.watches == NULL && writes == writes_before_query &&
+                   transport->resolver.transport_pending && transport->sockets->transport_established,
+               "c-ares submission bypassed Init feedback or lost the virtual write wake");
+    dnsTransportProcess(transport);
+    twfRequire(results == 0 && writes > writes_before_query && transport->resolver.transport_pending,
+               "write readiness delivered an answer early or lost the next read wake");
     dnsTransportProcess(transport);
     twfRequire(results == 1, "timer-deferred synchronous DNS answers did not complete");
     const unsigned writes_before_cache = writes;
@@ -1275,13 +1304,12 @@ int main(int argc, char **argv)
     }
     testQueryFamilies(next, &options);
     testLimitLogging(next, &options);
+    twfChainDestroy(chain);
     if (selected == NULL)
         testDedicatedHead(next, &options);
-    chain->line_pools[0] = NULL;
-    tunnelchainDestroy(chain);
-    twfLinePoolTeardown(&lines);
     tunnelDestroy(next);
     domainresolverTunnelDestroy(resolver, wwLifecycleStartupRollback());
+    memoryFree(node.type);
     ares_library_cleanup();
     twfWorkerEnvTeardown(&env);
     return 0;

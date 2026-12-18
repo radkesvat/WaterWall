@@ -2,21 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-/*
- * Rejecting happens before anything was published, so the only obligations are
- * releasing this node's own line state and telling prev - the line's owner -
- * that the flow is over. The line itself is never destroyed here.
- */
-static void ctpRejectLine(tunnel_t *t, line_t *l, ctp_lstate_t *ls)
-{
-    ctpLinestateDestroy(ls);
-    if (ctpPrevGateEnter(t))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-        ctpPrevGateLeave(t);
-    }
-}
-
 static void ctpFailEstablishedTaskAdmission(tunnel_t *t, line_t *l)
 {
     LOGF("ConnectionToPackets: failed to admit required established task");
@@ -56,14 +41,14 @@ void ctpTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (UNLIKELY(ctpTunnelIsStopping(t)))
     {
         LOGD("ConnectionToPackets: refusing a new flow because the node is stopping");
-        ctpRejectLine(t, l, ls);
+        ctpCloseLineTowardPrevWithoutDrain(t, l);
         return;
     }
 
     if (! addresscontextCanConvertToSockAddr(dest_ctx) || ! addresscontextHasPort(dest_ctx))
     {
         LOGE("ConnectionToPackets: destination address or port is not initialized");
-        ctpRejectLine(t, l, ls);
+        ctpCloseLineTowardPrevWithoutDrain(t, l);
         return;
     }
 
@@ -74,7 +59,7 @@ void ctpTunnelUpStreamInit(tunnel_t *t, line_t *l)
         // destination or a chain that resolved one on this node's behalf.
         LOGE("ConnectionToPackets: this node emits IPv4 only, but the destination is IPv6. "
              "Give this chain an IPv4 destination");
-        ctpRejectLine(t, l, ls);
+        ctpCloseLineTowardPrevWithoutDrain(t, l);
         return;
     }
 
@@ -82,7 +67,7 @@ void ctpTunnelUpStreamInit(tunnel_t *t, line_t *l)
     {
         if (! ctpUdpOpenFlow(t, l, ls, &dest_ctx->ip_address, dest_ctx->port))
         {
-            ctpRejectLine(t, l, ls);
+            ctpCloseLineTowardPrevWithoutDrain(t, l);
             return;
         }
 
@@ -103,24 +88,13 @@ void ctpTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     if (! ctpTcpOpenFlow(t, l, ls, &dest_ctx->ip_address, dest_ctx->port))
     {
-        ctpRejectLine(t, l, ls);
+        ctpCloseLineTowardPrevWithoutDrain(t, l);
         return;
     }
 
     if (! ctpArmConnectDeadline(t, l, ls))
     {
-        /*
-         * Without the deadline this connect would have no bound at all, so the
-         * flow is torn down here rather than started and left to hang. The pcb
-         * has to go back before the line state does.
-         */
         LOGE("ConnectionToPackets: could not arm the connect deadline timer, refusing the flow");
-        ww_lwip_engine_t *previous;
-        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-        assert(entered);
-        discard entered;
-        ctpDetachFlowLocked(t, ls, false);
-        wwLwipEngineLeave(ls->engine, previous);
-        ctpRejectLine(t, l, ls);
+        ctpCloseLineTowardPrevWithoutDrain(t, l);
     }
 }

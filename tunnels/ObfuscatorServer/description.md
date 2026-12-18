@@ -147,10 +147,12 @@ This only imitates the post-handshake TLS record shape. It is not a real TLS han
 
 `ObfuscatorServer` forwards non-payload events in their original direction:
 
-- upstream `init`, `est`, `finish`, `pause`, `resume`
-- downstream `init`, `est`, `finish`, `pause`, `resume`
+- Upstream Init and downstream Est.
+- Pause, Resume and Finish in either direction.
+- Downstream Init and upstream Est only on worker packet lines.
 
-With TLS-like framing, normal stream Init initializes receive state and records the source side; Finish releases it.
+Framed normal streams initialize their receive state during upstream Init.
+Finish releases any partial record before forwarding away from the sender.
 Pause/Resume always relay transparently and do not gate encoding or decoding.
 
 #### Implementation details
@@ -188,7 +190,7 @@ Pause/Resume relay transparently, including repeats; complete records decode wit
 Incoming bytes plus any retained partial record are bounded by
 a fixed **2,162,692 bytes** (`2 MiB + 65,540`), independent of pool sizes, RAM
 profile and splice settings. The 65,535-byte record-body limit is separate. Malformed records
-and overflow close the borrowed normal line, finishing the opposite side before the source side after local cleanup.
+and overflow request managed close of this normal line. Dispatch notifies each attached neighbor after cleanup.
 After complete records drain, the decoder compacts a partial record if its
 storage exceeds both 512 KiB and the best-fit allocation with chain padding.
 This frees excess storage without rejecting the input.

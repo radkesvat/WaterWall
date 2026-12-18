@@ -19,7 +19,8 @@ static void require(bool condition, const char *message)
 static void onClose(wio_t *io)
 {
     require(wioGetContext(io) == &closes && wioGetError(io) == ETIMEDOUT, "socket lost its context or close error");
-    ++closes;
+    require(++closes == 1 && wioIsClosed(io) && wioGetFD(io) >= 0, "socket close lost its descriptor or repeated");
+    require(requestProgramShutdown(0), "shutdown request refused");
 }
 
 static void unexpectedEvent(wevent_t *event)
@@ -38,9 +39,12 @@ static void onTimer(wtimer_t *timer)
     require(io != NULL && wioIsOpened(io), "could not create UDP handle");
     wioSetContext(io, &closes);
     wioSetCallBackClose(io, onClose);
-    require(wioCloseWithError(io, ETIMEDOUT) == 0 && closes == 1, "socket close callback did not run exactly once");
+    require(wioCloseWithError(io, ETIMEDOUT) == 0 && wioIsClosed(io) && closes == 0,
+            "socket close callback interrupted the timer");
+    weventSetCallBack(io, unexpectedEvent);
+    require(weventGetCallBack(io) == NULL, "terminal socket accepted a replacement event callback");
     wioFree(io);
-    require(requestProgramShutdown(0), "shutdown request refused");
+    require(closes == 0, "free bypassed the pending close callback");
 }
 
 int main(void)

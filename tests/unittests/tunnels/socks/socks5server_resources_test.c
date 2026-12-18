@@ -1,11 +1,12 @@
 /*
  * Covers: socks5server resources.
- * Cases: optionalSettings, roles, queueFailure, remoteReuse
+ * Cases: optionalSettings, roles, queuedBody, remoteReuse
  * CTest: waterwall.socks5server_resources_unit
  */
 #include "Socks5Server/interface.h"
 #include "Socks5Server/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "socks5server_lines.h"
 
 static bool             measuring;
 static unsigned         allocations, inits;
@@ -46,11 +47,6 @@ static void noop(tunnel_t *t, line_t *l)
     discard t;
     discard l;
 }
-static void ownerFinish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    lineDestroy(l);
-}
 static void initNext(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -73,27 +69,23 @@ static bool lineInfo(tunnel_t *t, const line_t *l, udplistener_dynamic_line_info
                                               .bound_local_port = 1080};
     return true;
 }
-static void setup(socks5server_line_kind_t kind)
+static void setup(void)
 {
     twfWorkerEnvSetup(&env, 8192, 300);
-    server = tunnelCreate(NULL, sizeof(socks5server_tstate_t), sizeof(socks5server_lstate_t));
+    server = twfSocks5Server();
     prev   = tunnelCreate(NULL, 0, 0);
     next   = tunnelCreate(NULL, 0, 0);
     tunnelBind(prev, server);
     tunnelBind(server, next);
-    prev->fnFinD     = ownerFinish;
+    prev->fnFinD     = noop;
     prev->fnPayloadD = payload;
     prev->fnPauseD = prev->fnResumeD = prev->fnEstD = noop;
     next->fnInitU                                   = initNext;
     next->fnPayloadU                                = payload;
     next->fnFinU = next->fnPauseU = next->fnResumeU = noop;
-    chain                                           = tunnelchainCreate(1);
-    chain->sum_line_state_size                      = server->lstate_size;
-    tunnelchainFinalize(chain);
-    server->chain = chain;
-    client        = lineCreate(tunnelchainGetLinePools(chain), 0);
-    lineRef(client);
-    socks5serverLinestateInitialize(lineGetState(client, server), server, client, kind);
+    tunnel_t *path[]                                = {prev, server, next};
+    chain                                           = twfChainCreate(path, ARRAY_SIZE(path), false);
+    client                                          = twfObservedLine(prev);
     inits = 0;
 }
 static void teardown(void)
@@ -101,18 +93,17 @@ static void teardown(void)
     measuring = false;
     if (lineIsAlive(client))
     {
-        socks5serverTunnelUpStreamFinish(server, client);
-        lineDestroy(client);
+        tunnelCloseFrom(prev, client, NULL);
     }
     twfRequire(twfLineRefCount(client) == 1, "client reference leak");
-    lineUnref(client);
+    twfReleaseObservedLine(client);
     socks5server_tstate_t *ts = tunnelGetState(server);
     if (ts->worker_associations)
     {
         socks5server_assoc_map_t_drop(ts->worker_associations);
         memoryFree(ts->worker_associations);
     }
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(server);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -178,9 +169,9 @@ static void roles(bool measure_only)
     for (unsigned kind = 0; kind <= kSocks5ServerLineKindRejected; ++kind)
     {
         twfSetCase("role backing allocations and empty destruction");
-        setup((socks5server_line_kind_t) kind);
+        setup();
+        /* These allocation-only measurements have no flow callbacks. */
         socks5server_lstate_t *ls = lineGetState(client, server);
-        socks5serverLinestateDestroy(ls);
         allocations = 0;
         measuring   = true;
         socks5serverLinestateInitialize(ls, server, client, (socks5server_line_kind_t) kind);
@@ -191,46 +182,73 @@ static void roles(bool measure_only)
                        "unused role reserved backing storage");
         /* Bare role fixtures have no neighbouring ownership to Finish. */
         socks5serverLinestateDestroy(ls);
-        lineDestroy(client);
         teardown();
     }
 }
-static void queueFailure(void)
+static sbuf_t *queued_body;
+static void    receiveBody(tunnel_t *t, line_t *l, sbuf_t *b)
 {
-    twfSetCase("ordering queue byte budget refusal");
-    setup(kSocks5ServerLineKindControlTcp);
-    socks5server_lstate_t *ls = lineGetState(client, server);
-    ls->phase                 = kSocks5ServerPhaseConnectStarting;
-    ls->next_initialized      = true;
-    ls->next_initializing     = true;
-    sbuf_t *b                 = bufferpoolGetBestFit(env.pool, kSocks5ServerMaxPendingBytes + 1U, 0);
-    sbufSetLength(b, kSocks5ServerMaxPendingBytes + 1U);
-    socks5serverTunnelUpStreamPayload(server, client, b);
-    twfRequire(! lineIsAlive(client), "first queue refusal did not close and settle the flow");
+    discard t;
+    twfRequire(tunnelIsTransparentForLine(server, l) && b == queued_body, "queued body changed during handoff");
+    queued_body = NULL;
+    lineReuseBuffer(l, b);
+}
+static void queueDuringInit(tunnel_t *t, line_t *l)
+{
+    initNext(t, l);
+    const uint32_t length = 1024U * 1024U + 1;
+    queued_body           = bufferpoolGetBestFit(env.pool, length, 0);
+    sbufSetLength(queued_body, length);
+    tunnelNextUpStreamPayload(prev, l, queued_body);
+    twfRequire(lineCanStartWork(l, server) && queued_body, "large body interrupted CONNECT Init");
+}
+
+static void queuedBody(void)
+{
+    twfSetCase("large body queued during CONNECT Init");
+    setup();
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_TCP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(prev, client);
+    socks5server_lstate_t *ls                                         = lineGetState(client, server);
+    ls->phase                                                         = kSocks5ServerPhaseWaitRequest;
+    ((socks5server_tstate_t *) tunnelGetState(server))->allow_connect = true;
+    next->fnInitU                                                     = queueDuringInit;
+    next->fnPayloadU                                                  = receiveBody;
+    const uint8_t request[]                                           = {5, 1, 0, 1, 127, 0, 0, 1, 0, 80};
+    sbuf_t       *b                                                   = bufferpoolGetSmallBuffer(env.pool);
+    sbufSetLength(b, sizeof(request));
+    sbufWrite(b, request, sizeof(request));
+    tunnelNextUpStreamPayload(prev, client, b);
+    twfRequire(inits == 1 && lineIsAlive(client) && ! queued_body && tunnelIsTransparentForLine(server, client),
+               "queued body did not complete through the transparent slot");
     teardown();
 }
 static void remoteReuse(void)
 {
     twfSetCase("remote registry insertion and reuse");
-    setup(kSocks5ServerLineKindUdpClient);
+    setup();
     socks5server_tstate_t *ts = tunnelGetState(server);
     ts->workers_count         = 1;
     ts->worker_associations   = memoryAllocateZero(sizeof(*ts->worker_associations));
     ts->dynamic_provider      = (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo};
     socks5server_lstate_t *ls = lineGetState(client, server);
-    ls->dynamic_handle        = (udplistener_dynamic_endpoint_handle_t) {.owner_wid = 0, .generation = 1};
+    udplistener_dynamic_endpoint_handle_t handle       = {.owner_wid = 0, .generation = 1};
     lineGetRoutingContext(client)->local_listener_port = 1080;
     socks5server_assoc_entry_t entry                   = {
-                          .generation = 1, .owner_wid = 0, .dynamic_handle = ls->dynamic_handle, .assigned_port = 1080, .active = true};
+                          .generation = 1, .owner_wid = 0, .dynamic_handle = handle, .assigned_port = 1080, .active = true};
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted,
                "fixture association insert");
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_UDP);
+    tunnelNextUpStreamInit(prev, client);
     const uint8_t datagram[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'X'};
     for (unsigned attempt = 0; attempt < 2; ++attempt)
     {
         sbuf_t *b = bufferpoolGetSmallBuffer(env.pool);
         sbufSetLength(b, sizeof(datagram));
         memoryCopy(sbufGetMutablePtr(b), datagram, sizeof(datagram));
-        socks5serverTunnelUpStreamPayload(server, client, b);
+        tunnelNextUpStreamPayload(prev, client, b);
         twfRequire(lineIsAlive(client), "remote reuse destroyed borrowed client");
         twfRequire(inits == 1 && socks5server_remote_map_t_size(&ls->udp_remote_lines) == 1,
                    "remote registry duplicated an existing backend");
@@ -255,7 +273,7 @@ int main(int argc, char **argv)
     if (! measure_only)
     {
         optionalSettings();
-        queueFailure();
+        queuedBody();
         remoteReuse();
     }
     return 0;

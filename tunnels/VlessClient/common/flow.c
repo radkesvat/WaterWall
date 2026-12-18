@@ -1,46 +1,55 @@
 #include "internal.h"
 
-bool vlessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
+void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
-    if (! lineIsAlive(next_line))
-        return false;
-    /* Closing either UDP side synchronously destroys the owned carrier. */
-    if (next_line != prev_line)
-        return true;
-    /* A nested TCP exchange can bypass us after clearing the live line's slot. */
-    const vlessclient_lstate_t *ls = lineGetState(next_line, t);
-    return ls->phase != kVlessClientPhaseClosed;
-}
-
-void vlessclientTryBypass(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
-{
-    if (ls->kind != kVlessClientLineKindDirect || ! ls->request_sent || ! ls->response_complete || ls->receiving)
+    if (ls->kind != kVlessClientLineKindDirect || ! ls->request_sent || ! ls->response_complete)
         return;
     assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
            bufferreaderEntryCount(&ls->reader) == 0);
-    vlessclientLinestateDestroy(ls);
-    tunnelBypassLine(t, l);
+    tunnelMakeTransparent(t, l, vlessclientCleanup);
 }
 
-void vlessclientSendDueRequest(tunnel_t *t, line_t *l)
+/* The caller supplies a flow frame or a physical timer-root reference. */
+static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
         return;
-    /* Encoding consumes no caller input and performs its sole callback last. */
+
+    const bool complete = ls->kind == kVlessClientLineKindDirect && ls->response_complete;
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
         vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+    else if (complete && lineCanStartWork(l, t))
+        vlessclientTryCompleteTcp(t, l, ls);
+}
+
+static void sendIdleHeader(void *owner)
+{
+    vlessclient_lstate_t *ls   = owner;
+    line_t               *line = ls->line;
+    tunnel_t             *t    = ls->tunnel;
+    if (! lineCanStartWork(line, t) || ls->request_sent || ls->carrier_paused)
+        return;
+    if (ls->kind == kVlessClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    {
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        return;
+    }
+    lineRef(line);
+    sendDueRequest(t, line);
+    lineUnref(line);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vlessclient_lstate_t *ls = owner;
     if (event == kFirstPayloadWindowDue)
-        vlessclientSendDueRequest(ls->tunnel, ls->line);
+        sendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
-        vlessclientCloseLine(ls->tunnel, ls->line, kVlessClientCloseInternal);
+        if (lineCanStartWork(ls->line, ls->tunnel))
+            vlessclientCloseLine(ls->tunnel, ls->line, kVlessClientCloseInternal);
     }
 }
 
@@ -51,34 +60,30 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     /* The next transport may replace its destination during Init. */
     proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->resolve_domains);
 
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
+    /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
+     * its Init until the application frame returns. In either case the
+     * first request cannot arrive before the deadline is armed. */
     tunnelNextUpStreamInit(t, l);
-    if (vlessclientAssociationAlive(t, l, application) && ! ls->request_sent)
+    assert(! ls->request_sent);
+    wloop_t *loop = getWorkerLoop(lineGetWID(l));
+    firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
+    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
     {
-        wloop_t *loop = getWorkerLoop(lineGetWID(l));
-        firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-        switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
-        {
-        case kFirstPayloadWindowArmDue:
-            vlessclientSendDueRequest(t, l);
-            break;
-        case kFirstPayloadWindowArmFailed:
-            vlessclientCloseLine(t, l, kVlessClientCloseInternal);
-            break;
-        case kFirstPayloadWindowArmed:
-            break;
-        }
+    case kFirstPayloadWindowArmDue:
+        sendDueRequest(t, l);
+        break;
+    case kFirstPayloadWindowArmFailed:
+        vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+        break;
+    case kFirstPayloadWindowArmed:
+        break;
     }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
 }
 
 void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
-    assert(ls->phase != kVlessClientPhaseClosed);
+    if (ls->phase == kVlessClientPhaseClosed)
+        return;
     assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect)
     {
@@ -95,7 +100,8 @@ void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *
 void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kVlessClientPhaseClosed);
+    if (ls->phase == kVlessClientPhaseClosed)
+        return;
     assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect)
     {
@@ -114,11 +120,6 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         tunnelPrevDownStreamPause(t, application);
         return;
     }
-    lineRef(l);
-    lineRef(application);
     tunnelPrevDownStreamResume(t, application);
-    if (lineIsAlive(l))
-        vlessclientSendDueRequest(t, l);
-    lineUnref(application);
-    lineUnref(l);
+    sendDueRequest(t, l);
 }

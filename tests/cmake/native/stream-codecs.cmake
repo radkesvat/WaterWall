@@ -52,6 +52,9 @@ if(TARGET Bgp4Client AND TARGET Bgp4Server)
     endforeach()
     waterwall_add_native_executable(bgp4_no_splice_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/bgp/bgp4_large_stream_test.c ${WATERWALL_LINE_FAILURE_WW_SOURCES}
       $<TARGET_OBJECTS:bgp4_Client_no_splice_objects> $<TARGET_OBJECTS:bgp4_Server_no_splice_objects>)
+    target_include_directories(bgp4_no_splice_test PRIVATE
+      $<TARGET_PROPERTY:Bgp4Client,INTERFACE_INCLUDE_DIRECTORIES>
+      $<TARGET_PROPERTY:Bgp4Server,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(bgp4_no_splice_test PRIVATE WW_HAVE_SPLICE=0)
     target_link_libraries(bgp4_no_splice_test PRIVATE ww)
     target_link_options(bgp4_no_splice_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}

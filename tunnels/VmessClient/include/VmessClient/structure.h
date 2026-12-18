@@ -32,6 +32,7 @@ enum
 {
     kVmessClientMaxOrderBytes   = 2 * 1024 * 1024,
     kVmessClientMaxOrderCharge  = 8 * 1024 * 1024,
+    kVmessClientUdpBurst        = 64,
     kVmessClientUuidLen         = 16
 };
 typedef enum vmessclient_reason_e
@@ -86,17 +87,16 @@ typedef struct vmessclient_lstate_s
     address_context_t       target_addr;
     first_payload_window_t  first_payload;
     bool                    request_sent, carrier_paused;
-    bool                    response_complete, transmitting, receiving;
-    /* Storage belongs to the outer synchronous close frame. */
-    struct vmessclient_close_context_s *close_context;
+    bool                                response_complete;
+    wloop_deferred_t                    due_wake, input_wake;
     bool                                stats_counted, reason_recorded;
     vmess_packet_addr_t                 packet_target;
     vmess_body_ctx_t                    output_crypto, input_crypto;
     uint8_t                             response_key[16], response_iv[16], response_marker;
-    buffer_queue_t                      pending_up, pending_down;
+    buffer_queue_t                      pending_down;
     buffer_budget_t                     upstream_budget, downstream_budget;
-    buffer_budget_reservation_t         transmit_reservation, input_reservation;
-    sbuf_t                             *transmit_head, *receive_head;
+    buffer_budget_reservation_t         input_reservation;
+    sbuf_t                             *receive_head;
     vmess_record_reader_t               record_reader;
     uint8_t                             header[VMESS_RESPONSE_WIRE_MAX];
     uint16_t                            header_filled, response_length;

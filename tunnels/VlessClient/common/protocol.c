@@ -49,6 +49,7 @@ bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t 
     const size_t   request_len = requestLength(&ls->target_addr);
     const size_t   header_len  = request_len + (udp && body != NULL ? kVlessUdpHeaderLen : 0);
     const uint64_t total       = (uint64_t) header_len + body_len;
+    assert(header_len <= t->node->required_padding_left);
     assert(header_len <= kVlessClientInitialPadding && (! udp || body_len <= kVlessMaxUdpBody));
 
     buffer_pool_t *pool    = lineGetBufferPool(l);
@@ -80,9 +81,6 @@ bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t 
     }
     firstPayloadWindowCancel(&ls->first_payload);
     ls->request_sent = true;
-    /* A peer response may already be complete. Retire before handoff only if
-     * no outer receive batch still owns parser/order state. */
-    vlessclientTryBypass(t, l, ls);
     tunnelNextUpStreamPayload(t, l, buf);
     return true;
 }

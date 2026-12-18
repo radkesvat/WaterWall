@@ -80,7 +80,9 @@ accepts arrays such as `[6, 17]` or `["TCP", "UDP"]`.
 - source ranges are processed in order and are not interleaved
 - prebuilt packet storage is capped at `8 GiB` and also must fit in the platform `size_t` address space
 - does not close or finish worker packet lines after sending
-- stops a worker's timer and send loop if the downstream side finishes that worker packet line
+- pauses that worker's sends on downstream `Pause` and continues on `Resume` using the original schedule
+- waits for queued feedback before sending another packet or reporting completion
+- cancels the worker's timer and any pending send when downstream `Finish` arrives
 
 ### Node Metadata
 

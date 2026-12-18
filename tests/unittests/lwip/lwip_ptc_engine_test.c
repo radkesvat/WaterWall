@@ -12,6 +12,7 @@
  */
 #include "PacketsToConnection/structure.h"
 #include "devices/device_flow_affinity.h"
+#include "fixtures/managed_lines.h"
 #include "lwip/stats.h"
 
 /* Keep the two nodes' private state-size enums in separate translation units. */
@@ -36,7 +37,7 @@ void      ipoverriderDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
 typedef struct fixture_s
 {
-    tunnel_t       *ptc, *prev, *next;
+    tunnel_t       *ptc, *prev, *next, *shift;
     tunnel_chain_t *chain;
 } fixture_t;
 typedef struct probe_s
@@ -60,6 +61,7 @@ static void              stageUndeliveredChild(wid_t wid);
 static unsigned          ownedLineCount(tunnel_t *t, wid_t wid);
 static unsigned          routeChildCount(interface_route_context_t *route);
 static void              udpLengthMatrix(fixture_t *fixture, line_t *packet_line);
+static void              emit(tunnel_t *t, line_t *line, sbuf_t *buf);
 
 void __real_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
 void __wrap_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
@@ -169,7 +171,6 @@ static void checkScopedOutput(void)
     for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
     {
         fixture_t               *f        = &fixtures[cases[i].fixture];
-        TunnelFlowRoutinePayload original = f->prev->fnPayloadD;
         f->prev->fnPayloadD               = scopeOutput;
         scope_outputs                     = 0;
         atomic_store(&scope_epoch, cases[i].capture);
@@ -191,7 +192,7 @@ static void checkScopedOutput(void)
             run(getWorker(0), held_scope_args[0], held_scope_args[1], held_scope_args[2]);
         }
         CHECK(scope_outputs == (unsigned) cases[i].emitted);
-        f->prev->fnPayloadD = original;
+        f->prev->fnPayloadD = emit;
     }
     atomic_store(&scope_epoch, 1);
 }
@@ -277,7 +278,7 @@ static void inject(fixture_t *f, line_t *line, sbuf_t *buf)
         sbufShiftRight(shifted, 1);
         memcpy(sbufGetMutablePtr(shifted), bytes, length);
         lineReuseBuffer(line, buf);
-        ptcTunnelUpStreamPayload(f->ptc, line, shifted);
+        tunnelUpStreamPayload(f->ptc, line, shifted);
         return;
     }
     uint8_t *raw = sbufGetMutablePtr(buf);
@@ -295,7 +296,7 @@ static void inject(fixture_t *f, line_t *line, sbuf_t *buf)
     }
     CHECK(candidate < 255);
     CHECK(calcFullPacketChecksum(raw, sbufGetLength(buf)));
-    f->prev->fnPayloadU(f->prev, line, buf);
+    tunnelUpStreamPayload(f->prev, line, buf);
 }
 
 static void injectForeignCancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
@@ -334,7 +335,7 @@ static void shiftedRequestedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (probe->tcp_input[1] == buf)
         probe->tcp_input[1] = NULL;
     lineReuseBuffer(line, buf);
-    ptcTunnelUpStreamPayload(t, line, copy);
+    tunnelNextUpStreamPayload(t, line, copy);
 }
 static void emit(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
@@ -391,6 +392,17 @@ static void opened(tunnel_t *t, line_t *line)
     ++probes[lineGetWID(line)].init;
     tunnelPrevDownStreamEst(t, line);
 }
+static void startLengthMatrix(tunnel_t *t, line_t *packet_line)
+{
+    udpLengthMatrix(fixtureFor(t), packet_line);
+}
+
+static void queueLengthMatrix(fixture_t *fixture, wid_t wid)
+{
+    line_t *packet_line = tunnelchainGetWorkerPacketLine(fixture->chain, wid);
+    CHECK(lineScheduleTask(packet_line, startLengthMatrix, fixture->next, NULL) == kLineTaskSubmitAcceptedAsync);
+}
+
 static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     CHECK(wwLwipEngineCurrent() == NULL);
@@ -406,11 +418,8 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
         fixture_t  *fixture = fixtureFor(t);
         const wid_t wid     = lineGetWID(line);
         lineReuseBuffer(line, buf);
-        lineRef(line);
-        tunnelPrevDownStreamFinish(t, line);
-        CHECK(! lineIsAlive(line));
-        lineUnref(line);
-        udpLengthMatrix(fixture, tunnelchainGetWorkerPacketLine(fixture->chain, wid));
+        queueLengthMatrix(fixture, wid);
+        tunnelCloseFrom(t, line, NULL);
         return;
     }
     if (lineGetDestinationAddressContext(line)->proto_tcp)
@@ -425,16 +434,11 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
     const bool  close        = lineGetDestinationAddressContext(line)->proto_tcp || fixtureFor(t) == &fixtures[1];
     const bool  start_matrix = ! lineGetDestinationAddressContext(line)->proto_tcp && fixtureFor(t) == &fixtures[1];
     const wid_t wid          = lineGetWID(line);
-    lineRef(line);
     tunnelPrevDownStreamPayload(t, line, buf);
-    if (close)
-    {
-        tunnelPrevDownStreamFinish(t, line);
-        CHECK(! lineIsAlive(line));
-    }
-    lineUnref(line);
     if (start_matrix)
-        udpLengthMatrix(&fixtures[0], tunnelchainGetWorkerPacketLine(fixtures[0].chain, wid));
+        queueLengthMatrix(&fixtures[0], wid);
+    if (close)
+        tunnelCloseFrom(t, line, NULL);
 }
 static void finishedLine(tunnel_t *t, line_t *line)
 {
@@ -630,7 +634,7 @@ static void udpLengthMatrix(fixture_t *fixture, line_t *packet_line)
         udpLengthSetHeader(bytes, input);
         /* Direct ingress preserves our declared-span checksum. The ordinary
          * fixture's tuple rewriter intentionally recalculates whole packets. */
-        ptcTunnelUpStreamPayload(fixture->ptc, packet_line, buf);
+        tunnelUpStreamPayload(fixture->ptc, packet_line, buf);
         CHECK(lineIsAlive(packet_line));
         /* The bounded engine fixture has only eight shared UDP PCBs. Retire
          * each accepted test flow in its real delivery callback before the
@@ -731,10 +735,11 @@ int main(void)
     initTcpIpStack();
     CHECK(GSTATE.flag_lwip_initialized);
     CHECK(pthread_barrier_init(&barrier, NULL, 2) == 0);
-    static node_t nodes[2];
+    static node_t nodes[2], rewrite_nodes[2];
     for (unsigned i = 0; i < 2; ++i)
     {
         fixture_t *f                = &fixtures[i];
+        nodes[i].type               = (char *) "PacketsToConnection";
         nodes[i].node_settings_json = cJSON_Parse("{\"fake-dns\":{\"cache-size\":2,\"ttl\":0}}");
         f->ptc                      = ptcTunnelCreate(&nodes[i]);
         CHECK(f->ptc);
@@ -743,32 +748,39 @@ int main(void)
         if (i == 0)
             ptcSetSourceEpochProvider(f->ptc, NULL, sourceEpoch);
 #endif
-        if (i == 1)
-            f->ptc->fnPayloadU = shiftedRequestedInput;
         cJSON_Delete(nodes[i].node_settings_json);
+        nodes[i].type               = (char *) "PacketsToConnection";
         nodes[i].node_settings_json = NULL;
-        node_t rewrite_node         = {.node_settings_json =
-                                           cJSON_Parse("{\"up\":{\"source-ip\":{\"ipv4\":\"10.0.0.2\"}},\"chance\":100}")};
-        CHECK(rewrite_node.node_settings_json);
-        f->prev = ipoverriderCreate(&rewrite_node);
-        cJSON_Delete(rewrite_node.node_settings_json);
+        rewrite_nodes[i]            = (node_t) {
+                       .type               = (char *) "IpOverrider",
+                       .node_settings_json = cJSON_Parse("{\"up\":{\"source-ip\":{\"ipv4\":\"10.0.0.2\"}},\"chance\":100}")};
+        CHECK(rewrite_nodes[i].node_settings_json);
+        f->prev = ipoverriderCreate(&rewrite_nodes[i]);
+        cJSON_Delete(rewrite_nodes[i].node_settings_json);
         f->next = tunnelCreate(NULL, 0, 0);
         CHECK(f->prev && f->next);
         f->prev->fnPayloadD = emit;
         f->next->fnInitU    = opened;
         f->next->fnPayloadU = payload;
         f->next->fnFinU     = finishedLine;
-        tunnelBind(f->prev, f->ptc);
         tunnelBind(f->ptc, f->next);
-        f->chain = tunnelchainCreate(2);
-        CHECK(f->chain);
-        f->chain->sum_line_state_size  = f->ptc->lstate_size;
-        f->chain->contains_packet_node = true;
-        tunnelchainFinalize(f->chain);
-        CHECK(f->chain->finalized);
-        f->ptc->chain  = f->chain;
-        f->prev->chain = f->chain;
-        f->next->chain = f->chain;
+        if (i == 1)
+        {
+            f->shift = tunnelCreate(NULL, 0, 0);
+            CHECK(f->shift);
+            f->shift->fnPayloadU = shiftedRequestedInput;
+            f->shift->fnPayloadD = tunnelDefaultDownStreamPayload;
+            tunnelBind(f->prev, f->shift);
+            tunnelBind(f->shift, f->ptc);
+            tunnel_t *path[] = {f->prev, f->shift, f->ptc, f->next};
+            f->chain         = twfChainCreateForWorkers(path, 4, true, 2);
+        }
+        else
+        {
+            tunnelBind(f->prev, f->ptc);
+            tunnel_t *path[] = {f->prev, f->ptc, f->next};
+            f->chain         = twfChainCreateForWorkers(path, 3, true, 2);
+        }
         ptcTunnelOnStart(f->ptc);
 #ifdef PTC_TRUSTED_FIXTURE
         /* Publication may occur after PTC onStart; routes must read it lazily. */
@@ -813,6 +825,8 @@ int main(void)
         ptcTunnelDestroy(fixtures[i].ptc, wwLifecycleProcessShutdown());
         ipoverriderDestroy(fixtures[i].prev, wwLifecycleProcessShutdown());
         tunnelDestroy(fixtures[i].next);
+        if (fixtures[i].shift != NULL)
+            tunnelDestroy(fixtures[i].shift);
     }
     CHECK(pthread_barrier_destroy(&barrier) == 0);
     destroyGlobalState();

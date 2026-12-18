@@ -169,12 +169,6 @@ void authenticationclientReconnectTimerCallback(wtimer_t *timer)
     authenticationclientOpenControlLine(t);
 }
 
-void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool propagate_finish)
-{
-    authenticationclientCloseControlLine(t, l, propagate_finish);
-    authenticationclientScheduleReconnect(t);
-}
-
 static void requestDeadline(wtimer_t *timer)
 {
     tunnel_t *t = weventGetUserdata(timer);

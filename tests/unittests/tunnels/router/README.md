@@ -5,8 +5,9 @@ private-pipe and resident-prefix-plus-pipe input: split sniffing, exact initial
 replay, opaque forwarding in both directions, metadata-only Init commitment,
 complete oversized headers, and Finish during retained input or branch callbacks.
 It verifies direct-next bypass and zeroed state, retained off-next dispatch,
-repeatable advisory notifications, nested startup FIFO through Pause, bounded
-startup overflow, and borrowed Finish before the owner destroys the line.
+repeatable advisory notifications, nested startup FIFO through Pause, delivery of large
+buffers queued during branch Init, and borrowed Finish before the owner destroys
+the line.
 SniffRouter's configured-target upstream Est suppression remains covered even
 when that target equals next. It also checks Router's internal DomainResolver capability. Run it in both
 `linux-unit-debug` and `linux-unit-release`. The existing node-layer units cover

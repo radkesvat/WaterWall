@@ -4,6 +4,7 @@
 
 void packetgeneratorTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
-    discard t;
-    discard l;
+    assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
+    packetgenerator_tstate_t *state      = tunnelGetState(t);
+    state->workers[lineGetWID(l)].paused = true;
 }

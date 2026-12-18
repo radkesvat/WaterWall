@@ -21,23 +21,14 @@ int tunnelsAbortTlsServerDrainingInitCase(void)
     {
         return kAbortCaseAllocationFailed;
     }
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
+    line_t *l = tunnelsAbortPacketLine(t, NULL);
     if (l == NULL)
-    {
-        tunnelDestroy(t);
         return kAbortCaseAllocationFailed;
-    }
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive                    = true;
-    l->wid                      = 0;
     tlsserver_lstate_t *ls      = lineGetState(l, t);
     ls->fallback_mode           = true;
-    ls->fallback_close_draining = true;
-    t->fnInitD(t, l);
+    ls->fallback.closing        = true;
+    tunnelDownStreamInit(t, l);
 
-    memoryFreeAligned(l);
-    tunnelDestroy(t);
     return 0;
 }
 
@@ -49,21 +40,12 @@ int tunnelsAbortTlsServerClosingEstCase(void)
     {
         return kAbortCaseAllocationFailed;
     }
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
+    line_t *l = tunnelsAbortPacketLine(t, NULL);
     if (l == NULL)
-    {
-        tunnelDestroy(t);
         return kAbortCaseAllocationFailed;
-    }
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive               = true;
-    l->wid                 = 0;
     tlsserver_lstate_t *ls = lineGetState(l, t);
     ls->upstream_finished  = true;
-    t->fnEstU(t, l);
+    tunnelUpStreamEst(t, l);
 
-    memoryFreeAligned(l);
-    tunnelDestroy(t);
     return 0;
 }

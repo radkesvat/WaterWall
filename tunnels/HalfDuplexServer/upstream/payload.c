@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-static void checkWaitingLimit(tunnel_t *t, line_t *l, halfduplexserver_tstate_t *ts, halfduplexserver_lstate_t *ls)
+static void checkWaitingLimit(tunnel_t *t, line_t *l, halfduplexserver_lstate_t *ls)
 {
     if (sbufGetLength(ls->buffering) >= halfduplexserverWaitingLimit(l))
     {
@@ -10,23 +10,7 @@ static void checkWaitingLimit(tunnel_t *t, line_t *l, halfduplexserver_tstate_t 
              "(buffered_bytes=%zu, effective_limit_bytes=%" PRIu64 ")",
              sbufGetLength(ls->buffering),
              halfduplexserverWaitingLimit(l));
-        mutexLock(&(ts->pending_line_maps_mutex));
-        hmap_cons_t_iter f_iter = hmap_cons_t_find(&(ts->upload_line_map), ls->pair_id);
-        bool             found  = f_iter.ref != hmap_cons_t_end(&(ts->upload_line_map)).ref;
-
-        if (! found)
-        {
-            mutexUnlock(&(ts->pending_line_maps_mutex));
-            LOGF("HalfDuplexServer: Thread safety is done incorrectly  [%s:%d]", __FILENAME__, __LINE__);
-            abortProgramNow(1);
-        }
-        hmap_cons_t_erase_at(&(ts->upload_line_map), f_iter);
-        mutexUnlock(&(ts->pending_line_maps_mutex));
-
-        lineReuseBuffer(l, ls->buffering);
-        ls->buffering = NULL;
-        halfduplexserverLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, halfduplexserverCleanup);
     }
 }
 
@@ -123,13 +107,14 @@ static halfduplexserver_pending_decision_t pendingClaim(halfduplexserver_tstate_
     halfduplexserverPendingMissTestSeam(is_upload);
 #endif
 
-    ls->state = is_upload ? kCsUploadInTable : kCsDownloadInTable;
     if (is_upload)
     {
         ls->buffering = buf;
     }
     decision.result = hmap_cons_t_insert(own_map, pair_id, ls).inserted ? kHalfDuplexServerPendingInserted
                                                                         : kHalfDuplexServerPendingDuplicate;
+    if (decision.result == kHalfDuplexServerPendingInserted)
+        ls->state = is_upload ? kCsUploadInTable : kCsDownloadInTable;
     mutexUnlock(&ts->pending_line_maps_mutex);
     return decision;
 }
@@ -170,12 +155,7 @@ static line_t *createAndInitializeMainLine(tunnel_t *t, line_t *upload_line, lin
 static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *initial)
 {
     halfduplexserver_lstate_t *ls       = lineGetState(main, t);
-    line_t                    *upload   = ls->upload_line;
-    line_t                    *download = ls->download_line;
-    lineRef(main);
-    if (upload != NULL)
-        lineRef(upload);
-    lineRef(download);
+    halfduplexserverRegisterService(t, main);
     assert(! sbufIsSplice(initial));
     sbufShiftRight(initial, kHLFDIntroSize);
     ls->startup_pool    = lineGetBufferPool(main);
@@ -190,45 +170,30 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
         (buffer_budget_cost_t) {.bytes = kHalfDuplexServerStartupBytes, .charge = kHalfDuplexServerStartupCharge});
     bufferqueueInitEmpty(&ls->startup_pending);
     bufferqueueAttachBudget(&ls->startup_pending, &ls->startup_budget);
-    ls->startup_active       = true;
-    ls->startup_initializing = true;
+    ls->startup_active                        = true;
+    const halfduplexserver_lstate_t *download = lineGetState(ls->download_line, ls->download_tunnel);
+    /* Both submissions wait behind this transport callback. Keep the
+     * initial body on the service until it can observe feedback from Init. */
     tunnelNextUpStreamInit(t, main);
-    if (lineIsAlive(main))
-    {
-        ls->startup_initializing = false;
-        if (ls->download_line == download)
-        {
-            halfduplexserver_lstate_t *download_ls = lineGetState(download, ls->download_tunnel);
-            if (download_ls->transport_paused)
-            {
-                tunnelNextUpStreamPause(t, main);
-                if (! lineIsAlive(main))
-                    goto done;
-            }
-        }
-        if (closeDrainIsActive(&ls->close_drain))
-            halfduplexserverPumpClose(t, main);
-        else
-            halfduplexserverReplayStartup(t, main);
-    }
-done:
-    lineUnref(download);
-    if (upload != NULL)
-        lineUnref(upload);
-    lineUnref(main);
+    if (download->transport_paused)
+        tunnelNextUpStreamPause(t, main);
+    halfduplexserverScheduleStartup(t, main);
 }
 
 static void handlePipeToWorker(tunnel_t *t, line_t *l, sbuf_t *buf, wid_t target_wid, halfduplexserver_lstate_t *ls)
 {
-    halfduplexserverLinestateDestroy(ls);
     if (pipeTo(t, l, target_wid))
     {
+        /* The local child remains attached for the wrapper's final Finish. */
+        ls->upload_line = ls->download_line = NULL;
+        ls->upload_tunnel = ls->download_tunnel = NULL;
+        ls->state                               = kCsTransportMigrated;
         discard pipeReplayUpStreamPayload(t, l, buf);
         return;
     }
 
     lineReuseBuffer(l, buf);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, halfduplexserverCleanup);
 }
 
 static void handleUploadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls,
@@ -251,8 +216,7 @@ static void handleDuplicateUploadConnection(tunnel_t *t, line_t *l, halfduplexse
     LOGW("HalfDuplexServer: duplicate upload connection closed");
     lineReuseBuffer(l, ls->buffering);
     ls->buffering = NULL;
-    halfduplexserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, halfduplexserverCleanup);
 }
 
 static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls,
@@ -274,8 +238,7 @@ static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, h
             LOGW("HalfDuplexServer: detached upload timed out with %u undelivered upload bytes",
                  sbufGetLength(initial) - kHLFDIntroSize);
             lineReuseBuffer(l, initial);
-            halfduplexserverLinestateDestroy(ls);
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, halfduplexserverCleanup);
             return;
         }
         tunnel_t *owner = halfduplexserverOwner(t);
@@ -308,12 +271,11 @@ static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, h
     initializeMainLineConnection(halfduplexserverOwner(t), main_line, buf_upline);
 }
 
-static void handleDuplicateDownloadConnection(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls)
+static void handleDuplicateDownloadConnection(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     lineReuseBuffer(l, buf);
     LOGW("HalfDuplexServer: duplicate download connection closed");
-    halfduplexserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, halfduplexserverCleanup);
 }
 
 static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_tstate_t *ts,
@@ -330,8 +292,7 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
     if (! extractPairIdAndSetupConnection(l, ls, buf, &is_upload, &pair_id))
     {
         lineReuseBuffer(l, buf);
-        halfduplexserverLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, halfduplexserverCleanup);
         return;
     }
 
@@ -345,7 +306,7 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
         }
         else
         {
-            checkWaitingLimit(t, l, ts, ls);
+            checkWaitingLimit(t, l, ls);
         }
         return;
 
@@ -356,7 +317,7 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
         }
         else
         {
-            handleDuplicateDownloadConnection(t, l, buf, ls);
+            handleDuplicateDownloadConnection(t, l, buf);
         }
         return;
 
@@ -379,13 +340,12 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
     assert(false);
 }
 
-static void handleUploadInTable(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_tstate_t *ts,
-                                halfduplexserver_lstate_t *ls)
+static void handleUploadInTable(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls)
 {
     assert(ls->buffering != NULL);
     ls->buffering = sbufAppendMerge(lineGetBufferPool(l), ls->buffering, buf);
 
-    checkWaitingLimit(t, l, ts, ls);
+    checkWaitingLimit(t, l, ls);
 }
 
 void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -398,6 +358,14 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     // download-only input is discarded without materialization.
     if (ls->state == kCsUnkown || ls->state == kCsUploadInTable)
     {
+        /* A source that stops later may flush the last intro before
+         * Finish. Pairing now could publish a service after its owner
+         * drained, with no remaining turn to run Init or replay. */
+        if (UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop())))
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
         buffer_pool_t *pool    = lineGetBufferPool(l);
         const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
         assert(ls->buffering == NULL || ! sbufIsSplice(ls->buffering));
@@ -430,7 +398,7 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         break;
 
     case kCsUploadInTable:
-        handleUploadInTable(t, l, buf, ts, ls);
+        handleUploadInTable(t, l, buf, ls);
         break;
 
     case kCsUploadDirect:
@@ -438,14 +406,14 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             line_t                    *main    = ls->main_line;
             halfduplexserver_lstate_t *main_ls = lineGetState(main, owner);
-            if (main_ls->startup_active || (main_ls->next_paused && ! main_ls->startup_dispatching))
+            if (main_ls->startup_active || main_ls->next_paused)
             {
                 main_ls->startup_active = true;
                 sbuf_t *ordinary        = sbufTryEnsureOrdinary(lineGetBufferPool(l), buf);
                 if (ordinary == NULL)
                 {
                     lineReuseBuffer(l, buf);
-                    halfduplexserverAbortPair(owner, main);
+                    halfduplexserverCloseGroup(t, main, NULL, NULL);
                     return;
                 }
                 buf = ordinary;
@@ -468,13 +436,21 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                          incoming_charge,
                          limits.charge);
                     lineReuseBuffer(l, buf);
-                    halfduplexserverAbortPair(owner, main);
+                    halfduplexserverCloseGroup(t, main, NULL, NULL);
                     return;
                 }
-                halfduplexserverReplayStartup(owner, main);
+                halfduplexserverScheduleStartup(owner, main);
+                // The first retained delivery owns a local producer hold.
+                // A ready in-process source could otherwise send its entire
+                // stream before the worker gets a chance to replay startup.
+                if (! main_ls->source_paused)
+                {
+                    main_ls->source_paused = true;
+                    tunnelPrevDownStreamPause(t, l);
+                }
                 return;
             }
-            halfduplexserverSendServicePayload(owner, main, buf);
+            tunnelNextUpStreamPayload(owner, main, buf);
         }
         else
         {
@@ -484,9 +460,12 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     case kCsDownloadDirect:
     case kCsDownloadInTable:
+    case kCsTransportMigrated:
     case kCsTransportFinishPending:
         lineReuseBuffer(l, buf);
         break;
+    case kCsService:
+    case kCsServiceFinishPending:
     case kCsUploadDetached:
         assert(false); // Detached rendezvous entries have no associated line.
         break;
@@ -495,11 +474,5 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 setup_failure:
     lineReuseBuffer(l, buf);
-    // These setup states have no main line; Finish removes any waiting map
-    // entry and retained input before notifying the borrowed half's owner.
-    if (ls->state == kCsUploadInTable)
-        halfduplexserverDiscardWaitingUpload(t, l);
-    else
-        halfduplexserverTunnelUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, halfduplexserverCleanup);
 }

@@ -149,20 +149,24 @@ of incomplete input, including the two-byte header. The decoder accepts wire len
 from 0 through 65,535 bytes. The outbound datagram limit is 65,505 bytes.
 
 Retained buffer charge is capped at 4 MiB, with beneficial compaction attempted after complete frames drain.
-Unrepresentable storage or exhausted budgets close the carrier through its owner. Decoder reentry shares a 2 MiB byte limit and 4 MiB charge limit with its
-retained stream. The parser never discards arbitrary stream bytes to continue.
+The worker queues later input in order and transfers each buffer to the decoder
+on its turn. The decoder requests closure if it cannot retain the incomplete frame. The parser never discards arbitrary stream bytes to continue.
 
 #### Lifecycle behavior
 
-When the line is initialized, the client creates its framing state and immediately initializes the next
-node. Transport Est, Pause and Resume are forwarded promptly.
+Upstream `Init` requires UDP in the destination transport offer. An incompatible
+offer closes the line before the next hop opens. On acceptance the node
+initializes its framing state, publishes TCP and forwards `Init`. Data can flow
+before `Est`. The node forwards `Est`, `Pause` and `Resume`, including repeats.
 
 When either side sends Finish, the node destroys its own framing state and forwards Finish away from the
 sender. It borrows the normal line and does not call `lineDestroy()`.
 
 ### Splice Support
 
-Both nodes accept ordinary buffers and private-pipe bodies. Each outbound UDP datagram keeps its body,
+Both nodes accept ordinary buffers and private-pipe bodies. A short prefix
+reservation triggers buffer replacement that preserves every byte.
+Each outbound UDP datagram keeps its body,
 gains a resident two-byte length prefix, and is forwarded in one callback. Oversized datagrams are dropped
 intact. The decoder caches only the two-byte length header and extracts each complete datagram as one owned
 buffer, with ordinary fallback when pipe resources are unavailable.

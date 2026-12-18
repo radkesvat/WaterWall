@@ -25,23 +25,12 @@ void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return;
     }
-    // Handshake-time nested input later enters the ordinary-only parser too.
-    if (ls->phase != kSocks5ClientPhaseEstablished)
-    {
-        buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    }
-    if (ls->input_draining || bufferqueueGetEntryCount(&ls->pending_down) != 0)
-    {
-        if (socks5clientQueueReplyInput(t, l, buf) && ! ls->input_draining)
-            discard socks5clientDrainHandshakeInput(t, l, ls);
-        return;
-    }
     if (ls->phase == kSocks5ClientPhaseEstablished)
     {
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
     }
 
-    bufferstreamPush(&ls->in_stream, buf);
-    discard socks5clientDrainHandshakeInput(t, l, ls);
+    bufferstreamPush(&ls->in_stream, sbufEnsureOrdinary(lineGetBufferPool(l), buf));
+    socks5clientDrainHandshakeInput(t, l, ls);
 }

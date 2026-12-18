@@ -48,7 +48,7 @@ bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, lin
     return true;
 }
 
-void udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls)
+static void udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls)
 {
     udpconnector_packet_dns_request_t *request = ls->packet_dns_requests;
 
@@ -82,7 +82,7 @@ static void udpconnectorPacketDestinationCachesDestroy(udpconnector_lstate_t *ls
     addresscontextReset(&ls->packet_base_dest_ctx);
 }
 
-void udpconnectorLinestateDestroy(udpconnector_lstate_t *ls)
+void udpconnectorReleasePacketState(udpconnector_lstate_t *ls)
 {
     if (UNLIKELY(ls->idle_handle != NULL || ls->fixed_binding != NULL || ls->bindings_head != NULL ||
                  ls->bindings_count != 0 || udpconnector_peer_binding_map_size(&ls->peer_bindings) != 0))
@@ -91,9 +91,9 @@ void udpconnectorLinestateDestroy(udpconnector_lstate_t *ls)
         abortProgramNow(1);
     }
 
+    tunnelCancelFeedback(&ls->write_feedback);
     udpconnectorCancelPacketDnsRequests(ls);
     udpconnectorPacketDestinationCachesDestroy(ls);
     bufferbudgetAssertEmpty(&ls->write_budget);
     udpconnector_peer_binding_map_drop(&ls->peer_bindings);
-    lineZeroState(ls, sizeof(*ls));
 }

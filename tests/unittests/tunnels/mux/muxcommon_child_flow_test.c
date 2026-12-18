@@ -3,12 +3,13 @@
  * Setup: Stack-owned flow entries, parent lists and a live line whose creator
  * reference remains held. Stack tunnels register both directions of Pause/Resume.
  * Cases: all list positions, repeated add/remove, FIFO reinsertion, fatal count
- * underflow, every peer/local/open combination, orientation, suppression, nested
+ * underflow, every peer/local/open combination, orientation, suppression, queued
  * transitions and flow retirement. Node-specific attachment and Finish behavior
  * remain in the frame-encoding fixtures.
  * CTest: waterwall.muxcommon_child_flow_unit
  */
 #include "MuxCommon/mux_child_flow.h"
+#include "fixtures/single_worker.h"
 #include "loggers/network_logger.h"
 #include "wwapi.h"
 
@@ -151,6 +152,7 @@ typedef struct notification_probe_s
     unsigned          pauses;
     unsigned          resumes;
     bool              reverse_transition;
+    bool              deferred;
     bool              retire;
 } notification_probe_t;
 
@@ -158,10 +160,10 @@ static notification_probe_t *probe;
 
 static void syncProbe(bool child_open, bool quiescing)
 {
-    const uint32_t references = atomicLoadU32Relaxed(&probe->child->refc);
     muxChildFlowSync(probe->sender, probe->child, &probe->flow, child_open, quiescing, probe->orientation);
-    require(atomicLoadU32Relaxed(&probe->child->refc) == references,
-            "notification leaked its temporary child reference");
+    const uint32_t expected = linePendingDispatchCount(probe->child) != 0 ? 3U : 2U;
+    require(atomicLoadU32Relaxed(&probe->child->refc) == expected,
+            "expected only creator, observation and shared FIFO references");
 }
 
 static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upstream)
@@ -170,7 +172,9 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
                 upstream == (probe->orientation == kMuxChildrenTowardNext),
             "source notification used the wrong neighbor or direction");
     require(child == probe->child && lineIsAlive(child), "source notification changed or destroyed the child");
-    require(atomicLoadU32Relaxed(&child->refc) >= 2, "source notification lacks a temporary child reference");
+    require(atomicLoadU32Relaxed(&child->refc) == (probe->deferred ? 3U : 2U),
+            "unexpected child reference count during notification");
+    probe->deferred = false;
     require(probe->flow.source_pause_notified == pause, "notification latch was not published before dispatch");
     if (pause)
         ++probe->pauses;
@@ -180,7 +184,11 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
     {
         probe->reverse_transition    = false;
         probe->flow.peer_flow_paused = ! pause;
+        const unsigned notifications = probe->pauses + probe->resumes;
         syncProbe(true, false);
+        require(probe->pauses + probe->resumes == notifications && linePendingDispatchCount(child) == 1,
+                "second notification entered the busy source");
+        probe->deferred = true;
     }
     if (probe->retire)
         probe->flow = (mux_child_flow_t) {0}; // A borrowed line can outlive this tunnel's retired state.
@@ -203,23 +211,35 @@ static void recordResumeD(tunnel_t *t, line_t *child)
     recordNotification(t, child, false, false);
 }
 
+static void acceptInit(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
+}
+
 static void testNotifications(void)
 {
     const mux_orientation_t orientations[] = {kMuxChildrenTowardPrev, kMuxChildrenTowardNext};
     for (size_t i = 0; i < ARRAY_SIZE(orientations); ++i)
     {
-        tunnel_t             sender = {0}, prev = {0}, next = {0};
-        line_t               child = {
-                          .alive = true, .active_tunnels_mask = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}, .refc = 1};
+        tunnel_t *sender = tunnelCreate(NULL, 0, 0);
+        tunnel_t *prev   = tunnelCreate(NULL, 0, 0);
+        tunnel_t *next   = tunnelCreate(NULL, 0, 0);
+        require(sender && prev && next, "construct notification path");
+        tunnelBind(prev, sender);
+        tunnelBind(sender, next);
+        tunnel_chain_t      *chain = twfChainCreate((tunnel_t *[]) {prev, sender, next}, 3, false);
+        line_t              *child = twfObservedLine(prev);
         notification_probe_t p     = {
-                .orientation = orientations[i], .sender = &sender, .prev = &prev, .next = &next, .child = &child};
-        probe         = &p;
-        sender.prev   = &prev;
-        sender.next   = &next;
-        prev.fnPauseU = next.fnPauseU = recordPauseU;
-        prev.fnPauseD = next.fnPauseD = recordPauseD;
-        prev.fnResumeU = next.fnResumeU = recordResumeU;
-        prev.fnResumeD = next.fnResumeD = recordResumeD;
+                .orientation = orientations[i], .sender = sender, .prev = prev, .next = next, .child = child};
+        probe          = &p;
+        prev->fnPauseU = next->fnPauseU = recordPauseU;
+        prev->fnPauseD = next->fnPauseD = recordPauseD;
+        prev->fnResumeU = next->fnResumeU = recordResumeU;
+        prev->fnResumeD = next->fnResumeD = recordResumeD;
+        next->fnInitU                     = acceptInit;
+        next->fnFinU                      = acceptInit;
+        tunnelNextUpStreamInit(prev, child);
 
         syncProbe(true, false);
         p.flow.peer_flow_paused = true;
@@ -263,14 +283,13 @@ static void testNotifications(void)
         p.reverse_transition    = true;
         syncProbe(true, false);
         require(! p.flow.source_pause_notified && p.pauses == 4 && p.resumes == 4,
-                "outer Pause overwrote the nested Resume");
+                "Pause overwrote the deferred Resume");
         p.flow.peer_flow_paused = true;
         syncProbe(true, false);
         p.flow.peer_flow_paused = false;
         p.reverse_transition    = true;
         syncProbe(true, false);
-        require(p.flow.source_pause_notified && p.pauses == 6 && p.resumes == 5,
-                "outer Resume overwrote the nested Pause");
+        require(p.flow.source_pause_notified && p.pauses == 6 && p.resumes == 5, "Resume overwrote the deferred Pause");
 
         p.flow.peer_flow_paused = false;
         syncProbe(true, false);
@@ -279,6 +298,12 @@ static void testNotifications(void)
         syncProbe(true, false);
         require(! p.flow.peer_flow_paused && ! p.flow.source_pause_notified,
                 "notification wrote flow state after callback retirement");
+        tunnelCloseFrom(prev, child, NULL);
+        twfReleaseObservedLine(child);
+        twfChainDestroy(chain);
+        tunnelDestroy(next);
+        tunnelDestroy(sender);
+        tunnelDestroy(prev);
     }
     probe = NULL;
 }
@@ -288,7 +313,9 @@ int main(void)
     TEST_RUN_CASE(testCountUnderflow);
     TEST_RUN_CASE(testHoldMembership);
     TEST_RUN_CASE(testEffectiveState);
+    twfRuntimeSetup();
     TEST_RUN_CASE(testNotifications);
+    twfRuntimeTeardown();
     puts("muxcommon_child_flow_test: all cases passed");
     return 0;
 }

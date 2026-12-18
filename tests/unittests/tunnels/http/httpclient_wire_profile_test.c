@@ -3,7 +3,7 @@
  * Setup: Production constructor and callbacks, worker-zero pools, captured next-neighbour buffers,
  *        an nghttp2 peer, borrowed application lines, and HttpClient-owned HTTP/2 carriers.
  * Checks: Exact framing/payload bytes, settings and windows, one request stream, WebSocket/h2c
- *         negotiation and Close ordering, nested-payload FIFO order, custom-upgrade bypass and refusal,
+ *         negotiation and Close ordering, nested-payload FIFO order, custom-upgrade handoff and refusal,
  *         readiness/provider limits, reentrant Finish, retained uploads, fixed deadlines,
  *         timer refusal/quiescence, stay-alive teardown, pressure, cancellation and exact line ownership.
  * Limits: No TLS record, network-packet, browser traffic timing, or multi-stream equivalence claims.
@@ -12,6 +12,8 @@
 #include "HttpClient/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "http_managed_fixture.h"
+#include "tunnel_dispatch.h"
 #include "wfrand.h"
 #include "wloop_internal.h"
 
@@ -36,7 +38,6 @@ static const char    kPreface[]        = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 typedef struct fixture_s
 {
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
     twf_trace_t      trace;
     cJSON           *settings;
     node_t           node;
@@ -48,9 +49,9 @@ typedef struct fixture_s
     uint8_t          wire[kWireCapacity];
     uint32_t         lengths[kMaxWrites];
     size_t           wire_length, writes, peer_offset;
-    bool             nested_payload, finish_first;
+    bool             nested_payload, finish_first, pause_on_next_output;
     bool             h2_startup_payload;
-    bool             h2_finish_during_data, h2_fin_in_progress;
+    bool             h2_finish_during_data, cancel_second;
     bool             custom_startup_reply, raw_up_reentry, raw_down_reentry, raw_down_finish;
     bool             pending_refill, expire_drain_output;
     nghttp2_session *peer;
@@ -91,6 +92,17 @@ CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_frame_send_call
 uint64_t __wrap_getHRTimeUs(void);
 uint64_t __wrap_getHRTimeUs(void)
 {
+    /* Transport callbacks on the independent carrier are queued. Advance
+     * the clock when serialization spends its first DATA credit instead. */
+    if (active && active->expire_drain_output)
+    {
+        const httpclient_lstate_t *ls = lineGetState(active->carrier, active->http);
+        if (ls->close_drain_deadline_ms && h2DataPendingBytes(&ls->h2_data) < kLargeBody)
+        {
+            now_us                      = ls->close_drain_deadline_ms * 1000;
+            active->expire_drain_output = false;
+        }
+    }
     return now_us;
 }
 
@@ -128,6 +140,10 @@ static void captureInit(tunnel_t *next, line_t *line)
                        ip_addr_cmp(&routing->src_ctx.ip_address, &active->line->routing_context.src_ctx.ip_address) &&
                        ip_addr_cmp(&routing->dest_ctx.ip_address, &active->line->routing_context.dest_ctx.ip_address),
                    "carrier Init lost routing context or source-port metadata");
+        twfRequire(routing->dest_ctx.domain &&
+                       routing->dest_ctx.domain != active->line->routing_context.dest_ctx.domain &&
+                       ! routing->dest_ctx.domain_resolved && strcmp(routing->dest_ctx.domain, "destination.test") == 0,
+                   "carrier lost the independent observed destination name");
         twfRequire(lineHasAuthenticatedCredentials(line, "fixture-user", "fixture-password"),
                    "carrier Init lost application authentication markers");
         lineRef(line); /* Inspect the owned carrier after HttpClient destroys it. */
@@ -145,10 +161,7 @@ static sbuf_t *textPayload(fixture_t *f, const char *text)
 
 static sbuf_t *chargedPayload(size_t charge, const char *text)
 {
-    const uint32_t padding = 64;
-    sbuf_t        *buf     = twfTrackAcquired(
-        sbufCreateWithPadding((uint32_t) (charge - sizeof(sbuf_t) - kSbufAllocationAlignment - padding), padding));
-    twfRequire(sbufGetQueueCharge(buf) == charge, "fixture charge was rounded unexpectedly");
+    sbuf_t *buf = httpTestChargedBuffer(charge);
     sbufSetLength(buf, (uint32_t) strlen(text));
     sbufWrite(buf, text, (uint32_t) strlen(text));
     return buf;
@@ -161,7 +174,7 @@ static void captureRawDown(tunnel_t *prev, line_t *line, sbuf_t *buf)
     if (f->raw_down_finish)
     {
         f->raw_down_finish = false;
-        tunnelUpStreamFin(f->http, line);
+        tunnelCloseFrom(prev, line, NULL);
         return;
     }
     if (f->raw_down_reentry)
@@ -177,7 +190,7 @@ static void ownerFinish(tunnel_t *t, line_t *line)
 {
     discard t;
     ++active->trace.prev_finish;
-    lineDestroy(line);
+    discard line;
 }
 
 static sbuf_t *payload(fixture_t *f, uint32_t length, bool no_tail)
@@ -205,19 +218,13 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
     memoryCopy(f->wire + f->wire_length, sbufGetRawPtr(buf), length);
     f->wire_length += length;
     lineReuseBuffer(line, buf);
-    if (f->expire_drain_output)
-    {
-        httpclient_lstate_t *ls = lineGetState(line, f->http);
-        twfRequire(ls->close_drain_deadline_ms != 0, "final output preceded the drain deadline");
-        now_us = ls->close_drain_deadline_ms * 1000;
-    }
     if (f->pending_refill)
     {
         f->pending_refill       = false;
         httpclient_lstate_t *ls = lineGetState(line, f->http);
         twfRequire(bufferbudgetGetUsage(&ls->pending_up_budget).charge == kHttpClientPendingMaxCharge - 192,
                    "readiness replay did not release exactly the dispatched buffer's charge");
-        httpclientTunnelUpStreamPayload(f->http, f->line, chargedPayload(192, "nested!"));
+        tunnelUpStreamPayload(f->http, f->line, chargedPayload(192, "nested!"));
         twfRequire(lineIsAlive(line) && f->writes == 1 && bufferqueueGetEntryCount(&ls->pending_up) == 2 &&
                        bufferbudgetGetUsage(&ls->pending_up_budget).charge == kHttpClientPendingMaxCharge,
                    "nested readiness input overtook the backlog or failed to use released capacity");
@@ -231,8 +238,8 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
         twfRequire(ls->h2_data.active != NULL && ls->h2_data.head != NULL,
                    "reentrant H2 close did not retain both active and pending providers");
         twfRequireEqualU32(g_twf_buffers.live_count, 2, "H2 provider payloads were released before close");
-        httpclientTunnelDownStreamFinish(f->http, line);
-        twfRequire(! lineIsAlive(line), "owned H2 carrier survived its downstream Finish");
+        tunnelCloseFrom(next, line, NULL);
+        twfRequire(! lineCanStartWork(line, next), "retired transport admitted independent work");
     }
     else if (f->custom_startup_reply)
     {
@@ -247,19 +254,20 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
     else if (f->raw_up_reentry)
     {
         f->raw_up_reentry = false;
-        twfRequire(tunnelIsActiveForLine(f->http, line), "custom upgrade retired during upstream drain");
+        twfRequire(tunnelIsTransparentForLine(f->http, line) && lineTunnelIsAttached(line, f->http),
+                   "queued upload lost the transparent route");
         tunnelUpStreamPayload(f->http, line, textPayload(f, "GH"));
         tunnelDownStreamPayload(f->http, line, textPayload(f, "last"));
     }
     else if (f->finish_first)
     {
         f->finish_first = false;
-        httpclientTunnelDownStreamFinish(f->http, line);
+        tunnelCloseFrom(next, line, NULL);
     }
     else if (f->h2_startup_payload)
     {
         f->h2_startup_payload = false;
-        httpclientTunnelUpStreamPayload(f->http, f->line, payload(f, 20000, false));
+        tunnelUpStreamPayload(f->http, f->line, payload(f, 20000, false));
     }
     else if (f->nested_payload)
     {
@@ -267,7 +275,7 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
         sbuf_t *nested    = bufferpoolGetBestFit(f->env.pool, 7, kHttpClientRequiredPaddingLeft);
         sbufSetLength(nested, 7);
         sbufWrite(nested, "nested!", 7);
-        httpclientTunnelUpStreamPayload(f->http, f->line, nested);
+        tunnelUpStreamPayload(f->http, f->line, nested);
     }
 }
 
@@ -298,20 +306,15 @@ static void setupFixture(fixture_t *f, const char *json)
     f->next->fnInitU    = captureInit;
     tunnelBind(f->prev, f->http);
     tunnelBind(f->http, f->next);
-    f->prev->chain_index = 0;
-    f->http->chain_index = 1;
-    f->next->chain_index = 2;
-    twfLinePoolSetup(&f->lines, f->http->lstate_size, 4);
-    f->chain                = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
-    f->chain->workers_count = 1;
-    f->chain->line_pools[0] = f->lines.pools[0];
-    f->http->chain          = f->chain;
-    f->line                 = twfLinePoolCreateLine(&f->lines);
-    lineRef(f->line); /* The fixture owns the line; retain allocation across reentrant owner Finish. */
+    f->chain                   = httpTestChain(f->http);
+    f->line                    = httpTestLine(f->prev);
     routing_context_t *routing = lineGetRoutingContext(f->line);
     twfRequire(addresscontextSetIpAddressPortProtocol(&routing->src_ctx, "127.0.0.9", 12345, IPPROTO_TCP) &&
                    addresscontextSetIpAddressPortProtocol(&routing->dest_ctx, "127.0.0.10", 23456, IPPROTO_TCP),
                "fixture routing context initialization failed");
+    twfRequire(addresscontextSetObservedDomain(&routing->dest_ctx, (const uint8_t *) "destination.test", 16),
+               "failed to install the observed destination name");
+    routing->dest_ctx.domain_resolved = false;
     routing->local_listener_port = 34567;
     routing->peer_source_port    = 45678;
     lineAddAuthenticatedCredentials(f->line, "fixture-user", "fixture-password");
@@ -323,7 +326,7 @@ static void setupWithStartupAction(fixture_t *f, const char *json, unsigned acti
     f->h2_startup_payload   = action == 1;
     f->finish_first         = action == 2;
     f->custom_startup_reply = action == 3;
-    httpclientTunnelUpStreamInit(f->http, f->line);
+    tunnelNextUpStreamInit(f->prev, f->line);
     twfRequire(lineIsAlive(f->line) == (action != 2), "startup callback did not preserve the expected line lifetime");
 }
 
@@ -339,33 +342,23 @@ static void resetWire(fixture_t *f)
 
 static void teardown(fixture_t *f)
 {
-    if (f->carrier != f->line && lineIsAlive(f->carrier))
-        httpclientTunnelDownStreamFinish(f->http, f->carrier);
-    httpclient_lstate_t *ls = lineGetState(f->line, f->http);
-    if (ls->tunnel != NULL)
-        httpclientLinestateDestroy(ls);
-    if (lineIsAlive(f->line))
-        lineDestroy(f->line);
-    twfRequireLineStateZeroed(f->line, f->http, "HttpClient state remained at line release");
-    twfRequireEqualU32(twfLineRefCount(f->line), 1, "HttpClient retained an application reference");
-    lineUnref(f->line);
+    if (lineCanStartWork(f->carrier, f->next))
+        tunnelCloseFrom(f->next, f->carrier, NULL);
+    if (lineCanStartWork(f->line, f->prev))
+        tunnelCloseFrom(f->prev, f->line, NULL);
+    httpTestSettle(f->env.loop);
+    twfReleaseObservedLine(f->line);
     if (f->carrier != f->line)
-    {
-        twfRequire(! lineIsAlive(f->carrier), "HttpClient retained an owned carrier");
-        twfRequireLineStateZeroed(f->carrier, f->http, "HttpClient retained carrier state");
-        twfRequireEqualU32(twfLineRefCount(f->carrier), 1, "HttpClient retained a carrier reference");
-        lineUnref(f->carrier);
-    }
+        twfReleaseObservedLine(f->carrier);
     if (f->peer != NULL)
         nghttp2_session_del(f->peer);
     twfRequireNoLeakedBuffers();
     twfRequire(wloopNTimers(f->env.loop) == 0, "HttpClient retained a drain timer");
-    twfLinePoolTeardown(&f->lines);
+    twfChainDestroy(f->chain);
     httpclientTunnelDestroy(f->http, wwLifecycleStartupRollback());
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
     cJSON_Delete(f->settings);
-    memoryFree(f->chain);
     GSTATE.shortcut_context_pools = NULL;
     genericpoolDestroy(f->contexts);
     masterpoolMakeEmpty(f->context_master);
@@ -385,7 +378,7 @@ static void caseOwnedTransportInitAfterWorkerStop(bool split)
     wloopCloseNormalAdmission(f.env.loop);
     wloopBeginQuiesce(f.env.loop);
     f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
-    httpclientTunnelUpStreamInit(f.http, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
     httpclient_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(! lineIsAlive(f.line) && f.carrier == NULL && f.trace.next_init == 0 && f.trace.next_finish == 0 &&
                    f.trace.prev_finish == 1 && ts->workers[0].owned_lines == NULL,
@@ -452,7 +445,7 @@ static void caseHttp1PayloadFromInit(void)
     setupFixture(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
     f.prev->fnEstD  = submitPayloadFromEst;
     f.next->fnInitU = establishDuringInit;
-    httpclientTunnelUpStreamInit(f.http, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
 
     twfRequireEqualU32(f.trace.prev_est, 1, "HttpClient delayed or duplicated startup Est");
     twfRequire(f.wire_length < sizeof(f.wire), "startup capture has no terminator room");
@@ -469,10 +462,8 @@ static void caseHttp1PayloadFromInit(void)
 
 static void finishDirectFromPause(tunnel_t *prev, line_t *line)
 {
-    tunnelNextUpStreamFinish(prev, line);
-    twfRequire(lineIsAlive(line), "HttpClient destroyed its borrowed application");
-    twfRequireLineStateZeroed(line, prev->next, "direct application Finish left work for a later turn");
-    lineDestroy(line);
+    tunnelCloseFrom(prev, line, NULL);
+    twfRequire(! lineCanStartWork(line, prev), "closing source still admitted work");
 }
 
 static void pauseFirstUpload(tunnel_t *next, line_t *line, sbuf_t *buf)
@@ -480,6 +471,8 @@ static void pauseFirstUpload(tunnel_t *next, line_t *line, sbuf_t *buf)
     capture(next, line, buf);
     if (active->writes == 1)
         tunnelPrevDownStreamPause(next, line);
+    if (active->cancel_second && active->writes == 2)
+        tunnelCloseFrom(next, line, NULL);
 }
 
 static void caseFinishDuringCompleteHeader(void)
@@ -494,18 +487,13 @@ static void caseFinishDuringCompleteHeader(void)
     f.nested_payload   = true;
     tunnelNextUpStreamInit(f.prev, f.line);
     const char *separator = strstr((const char *) f.wire, "\r\n\r\n");
-    twfRequire(separator != NULL && strcmp(separator + 4, "5\r\nfirst\r\n7\r\nnested!\r\n0\r\n\r\n") == 0,
+    /* The same-direction header callback injects its payload before the
+     * queued reverse Est can trigger a second submission from the source. */
+    twfRequire(separator != NULL && strcmp(separator + 4, "7\r\nnested!\r\n5\r\nfirst\r\n0\r\n\r\n") == 0,
                "application Finish overtook startup bytes or omitted the terminal chunk");
     twfRequire(! lineIsAlive(f.line) && f.trace.next_finish == 1 && f.trace.prev_finish == 0,
                "opening header Finish did not settle the wire once");
     teardown(&f);
-}
-
-static void cancelDirectFromPause(tunnel_t *prev, line_t *line)
-{
-    /* Close the transport on the next handoff, during the source's Finish. */
-    active->finish_first = true;
-    finishDirectFromPause(prev, line);
 }
 
 static void caseFinishDuringUpload(bool cancel)
@@ -515,7 +503,8 @@ static void caseFinishDuringUpload(bool cancel)
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
     resetWire(&f);
-    f.prev->fnPauseD   = cancel ? cancelDirectFromPause : finishDirectFromPause;
+    f.prev->fnPauseD   = finishDirectFromPause;
+    f.cancel_second    = cancel;
     f.next->fnPayloadU = pauseFirstUpload;
     f.nested_payload   = true;
     tunnelNextUpStreamPayload(f.prev, f.line, payload(&f, cancel ? kLargeBody : kH1BodyLimit + 1, true));
@@ -567,11 +556,11 @@ static void caseHttp1Chunks(uint32_t length, bool no_tail)
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
     resetWire(&f);
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, length, no_tail));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, length, no_tail));
     twfRequire(f.writes == (length + kH1BodyLimit - 1U) / kH1BodyLimit, "wrong H1 chunk count");
     checkChunks(&f, length, false);
     resetWire(&f);
-    httpclientTunnelUpStreamFinish(f.http, f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
     twfRequire(f.writes == 1 && f.wire_length == 5 && memoryCompare(f.wire, "0\r\n\r\n", 5) == 0,
                "Finish did not emit exactly one complete terminal chunk");
     twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0,
@@ -586,7 +575,7 @@ static void caseHttp1NestedPayload(void)
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
     resetWire(&f);
     f.nested_payload = true;
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, true));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, true));
     twfRequire(lineIsAlive(f.line), "nested H1 payload closed the line");
     checkChunks(&f, kLargeBody, true);
     teardown(&f);
@@ -599,7 +588,7 @@ static void caseHttp1FinishDuringBody(void)
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
     resetWire(&f);
     f.finish_first = true;
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, true));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, true));
     twfRequire(! lineIsAlive(f.line), "fixture owner did not close the line");
     twfRequire(f.writes == 1 && f.trace.prev_finish == 1 && f.trace.next_finish == 0,
                "body output continued or Finish reflected after reentrant close");
@@ -634,7 +623,7 @@ static void casePendingLimits(unsigned mode, bool charge_limit)
     sbuf_t              *first =
         charge_limit ? chargedPayload(kHttpClientPendingMaxCharge, "") : payload(&f, kHttpClientPendingMaxBytes, false);
     size_t charge = sbufGetQueueCharge(first);
-    httpclientTunnelUpStreamPayload(f.http, f.line, first);
+    tunnelUpStreamPayload(f.http, f.line, first);
     twfRequire(lineIsAlive(f.line) && f.writes == 0 && bufferqueueGetEntryCount(&ls->pending_up) == 1,
                "readiness queue rejected its inclusive limit or sent before ready");
     buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->pending_up_budget);
@@ -644,7 +633,7 @@ static void casePendingLimits(unsigned mode, bool charge_limit)
                    bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
                    bufferbudgetGetUsage(&ls->pending_up_budget).charge == charge,
                "not-ready flush changed or uncharged the backlog");
-    httpclientTunnelUpStreamPayload(f.http, f.line, textPayload(&f, charge_limit ? "" : "x"));
+    tunnelUpStreamPayload(f.http, f.line, textPayload(&f, charge_limit ? "" : "x"));
     twfRequire(! lineIsAlive(f.line) && f.writes == 0 && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
                "readiness refusal did not close exactly the affected connection");
     twfRequireLineStateZeroed(f.line, f.http, "readiness refusal retained buffers or budget accounting");
@@ -658,8 +647,8 @@ static void casePendingWebSocketReplay(bool finish)
     fixture_t f;
     setupPending(&f, 2);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    httpclientTunnelUpStreamPayload(f.http, f.line, chargedPayload(192, "first!"));
-    httpclientTunnelUpStreamPayload(f.http, f.line, chargedPayload(kHttpClientPendingMaxCharge - 192, "second!"));
+    tunnelUpStreamPayload(f.http, f.line, chargedPayload(192, "first!"));
+    tunnelUpStreamPayload(f.http, f.line, chargedPayload(kHttpClientPendingMaxCharge - 192, "second!"));
     twfRequire(bufferbudgetGetUsage(&ls->pending_up_budget).charge == kHttpClientPendingMaxCharge,
                "fixture did not fill readiness charge allowance");
     ls->websocket_active = true;
@@ -702,13 +691,13 @@ static void casePendingManyBuffers(void)
     fixture_t f;
     setupPending(&f, 0);
     for (unsigned i = 0; i < 32; ++i)
-        httpclientTunnelUpStreamPayload(f.http, f.line, textPayload(&f, ""));
+        tunnelUpStreamPayload(f.http, f.line, textPayload(&f, ""));
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(lineIsAlive(f.line) && bufferqueueGetEntryCount(&ls->pending_up) == 32 &&
                    bufferbudgetGetUsage(&ls->pending_up_budget).bytes == 0 &&
                    bufferbudgetGetUsage(&ls->pending_up_budget).charge != 0,
                "empty queued buffers were uncharged or rejected by count");
-    httpclientTunnelUpStreamFinish(f.http, f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
     twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0,
                "readiness teardown reflected Finish toward its sender");
     twfRequireLineStateZeroed(f.line, f.http, "readiness teardown retained queue accounting");
@@ -795,7 +784,7 @@ static void peerPump(fixture_t *f)
         sbuf_t *buffer = bufferpoolGetBestFit(f->env.pool, (uint32_t) length, 0);
         sbufSetLength(buffer, (uint32_t) length);
         sbufWrite(buffer, data, (uint32_t) length);
-        httpclientTunnelDownStreamPayload(f->http, f->carrier, buffer);
+        tunnelDownStreamPayload(f->http, f->carrier, buffer);
         if (! lineIsAlive(f->carrier))
         {
             peerConsume(f);
@@ -931,7 +920,7 @@ static void caseHttp2WireProfile(void)
                "peer did not receive ENABLE_PUSH=0");
     twfRequire(f.request_streams == 1, "startup did not open exactly one H2 request stream");
     resetWire(&f);
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, false));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, kLargeBody, false));
     peerPump(&f);
     size_t offset = 0, data_bytes = 0, data_frames = 0;
     while (offset < f.wire_length)
@@ -953,7 +942,7 @@ static void caseHttp2WireProfile(void)
     twfRequire(data_bytes == kLargeBody && f.received_body == kLargeBody && data_frames == 5,
                "H2 DATA lost bytes or did not honor its cap");
     twfRequire(f.request_streams == 1 && f.end_streams == 0, "payload changed the one-stream contract");
-    httpclientTunnelUpStreamFinish(f.http, f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
     peerConsume(&f);
     twfRequire(f.end_streams == 1, "Finish did not terminate the single H2 stream");
     teardown(&f);
@@ -987,7 +976,9 @@ static void caseHttp2FinishWithActiveAndPending(bool upstream_finish)
                                : "HttpClient H2 DATA callback Finish settles active and pending providers");
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":2}");
-    createPeer(&f);
+    /* Limit stream credit to one frame. The first handoff reaches the
+     * transport after the application callback, with both providers live. */
+    createPeerWithWindow(&f, kH2BodyLimit, true);
     resetWire(&f);
     const uint32_t       initial_refs     = twfLineRefCount(f.line);
     const uint32_t       initial_recycles = twfRecycleCount();
@@ -995,24 +986,21 @@ static void caseHttp2FinishWithActiveAndPending(bool upstream_finish)
     twfRequire(h2DataTryAppend(&ls->h2_data, payload(&f, kLargeBody, false), false),
                "upload provider admission failed");
     f.h2_finish_during_data = true;
-    f.h2_fin_in_progress    = upstream_finish;
     if (upstream_finish)
     {
         twfRequire(h2DataTryAppend(&ls->h2_data, payload(&f, 251, false), false),
                    "pending upload provider admission failed");
-        httpclientTunnelUpStreamFinish(f.http, f.line);
+        tunnelCloseFrom(f.prev, f.line, NULL);
     }
     else
     {
-        httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, 251, false));
+        tunnelUpStreamPayload(f.http, f.line, payload(&f, 251, false));
     }
-    twfRequire(lineIsAlive(f.line) == upstream_finish, "H2 reentrant Finish changed line ownership");
+    twfRequire(! lineIsAlive(f.line), "H2 close retained the application");
     twfRequire(f.writes == 1 && f.trace.next_finish == 0 && f.trace.prev_finish == (upstream_finish ? 0U : 1U),
                "H2 provider output continued or Finish reflected after reentrant close");
     twfRequireLineStateZeroed(f.line, f.http, "H2 reentrant Finish retained provider/session state");
-    twfRequireEqualU32(twfLineRefCount(f.line),
-                       initial_refs - (upstream_finish ? 0U : 1U),
-                       "H2 reentrant Finish leaked a line reference");
+    twfRequireEqualU32(twfLineRefCount(f.line), initial_refs - 1, "H2 reentrant Finish leaked a line reference");
     twfRequireEqualU32(twfRecycleCount() - initial_recycles,
                        3,
                        "H2 reentrant Finish did not settle both payloads and the wire buffer exactly once");
@@ -1029,13 +1017,13 @@ static void caseHttp2FlowControlResumes(void)
     createPeerWithWindow(&f, window, true);
     resetWire(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, first_length, false));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, first_length, false));
     twfRequire(ls->h2_data.active != NULL && ls->h2_data.head == NULL && f.writes == 2,
                "stream window did not stop a partially consumed H2 provider");
     twfRequire(nghttp2_session_get_stream_remote_window_size(ls->session, 1) == 0,
                "H2 provider did not exhaust the peer's stream window");
     const size_t blocked_length = f.wire_length;
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, pending_length, false));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, pending_length, false));
     twfRequire(f.wire_length == blocked_length && ls->h2_data.active != NULL && ls->h2_data.head != NULL,
                "H2 pending admission emitted bytes despite the exhausted stream window");
     peerConsume(&f);
@@ -1049,7 +1037,7 @@ static void caseHttp2FlowControlResumes(void)
     twfRequire(ls->h2_data.active == NULL && ls->h2_data.head == NULL && ls->h2_data.tail == NULL,
                "resumed H2 output retained a completed provider");
     twfRequireNoLeakedBuffers();
-    httpclientTunnelUpStreamFinish(f.http, f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
     peerConsume(&f);
     twfRequire(f.end_streams == 1, "H2 terminal provider failed after flow-control recovery");
     teardown(&f);
@@ -1078,7 +1066,7 @@ static void caseH2cSettings(void)
                "h2c no longer begins with an HTTP/1 request");
 
     resetWire(&f);
-    httpclientTunnelDownStreamPayload(
+    tunnelDownStreamPayload(
         f.http,
         f.carrier,
         textPayload(&f, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"));
@@ -1090,11 +1078,48 @@ static void caseH2cSettings(void)
     teardown(&f);
 }
 
+static void caseCustomUpgradeSlices(void)
+{
+    static const char header[] = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: unit\r\n\r\n";
+    for (int step = -1; step <= 1; ++step)
+    {
+        twfSetCase("HttpClient consumes every raw upgrade slice before forwarding later input");
+        fixture_t f;
+        setup(&f, "{\"host\":\"unit.test\",\"http-version\":\"both\",\"upgrade\":true,\"upgrade-protocol\":\"unit\"}");
+        resetWire(&f);
+        uint8_t bytes[kHttpReceiveSliceBytes + 8] = {0};
+        f.trace.capture                           = bytes;
+        f.trace.capture_capacity                  = sizeof(bytes);
+        f.prev->fnPayloadD                        = captureRawDown;
+        f.raw_down_reentry                        = true;
+        sbuf_t      *buf     = httpTestChargedBuffer(kHttpClientHttp1NestedMaxCharge + step * kSbufAllocationAlignment);
+        const size_t initial = kHttpReceiveSliceBytes - (sizeof(header) - 1);
+        sbufSetLength(buf, kHttpReceiveSliceBytes + 1);
+        memoryCopy(sbufGetMutablePtr(buf), header, sizeof(header) - 1);
+        memorySet(sbufGetMutablePtr(buf) + sizeof(header) - 1, 'A', initial);
+        sbufGetMutablePtr(buf)[kHttpReceiveSliceBytes] = 'B';
+        tunnelDownStreamPayload(f.http, f.line, buf);
+        for (size_t i = 0; i < initial; ++i)
+            twfRequire(bytes[i] == 'A', "raw response lost the first slice");
+        twfRequireLineStateZeroed(f.line, f.http, "upgrade retained protocol storage");
+        if (step > 0)
+            twfRequire(! lineIsAlive(f.line) && f.trace.capture_len == initial && ! f.writes &&
+                           f.trace.prev_finish == 1 && f.trace.next_finish == 1,
+                       "accepted oversized raw suffix or leaked later input");
+        else
+            twfRequire(tunnelIsTransparentForLine(f.http, f.line) && f.trace.capture_len == initial + 5 &&
+                           memoryCompare(bytes + initial, "Btail", 5) == 0 && f.wire_length == 2 &&
+                           memoryCompare(f.wire, "EF", 2) == 0,
+                       "raw suffix or queued delivery overtook the handoff");
+        teardown(&f);
+    }
+}
+
 static void caseCustomUpgrade(unsigned action)
 {
-    twfSetCase(action == 3   ? "HttpClient custom upgrade defers bypass until opening write returns"
+    twfSetCase(action == 3   ? "HttpClient custom upgrade remains active during the opening write"
                : action == 2 ? "HttpClient custom upgrade stops after borrowed-line Finish"
-                             : "HttpClient custom upgrade drains nested FIFO and permanently bypasses");
+                             : "HttpClient custom upgrade drains the nested FIFO before turning transparent");
     fixture_t f;
     setupWithStartupAction(
         &f,
@@ -1121,20 +1146,21 @@ static void caseCustomUpgrade(unsigned action)
             f.line,
             textPayload(&f, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: unit\r\n"));
         twfRequire(tunnelIsActiveForLine(f.http, f.line) && f.writes == 0,
-                   "custom upgrade bypassed before the complete response header");
+                   "custom upgrade turned transparent before the complete response header");
         tunnelDownStreamPayload(f.http, f.line, textPayload(&f, "\r\nserver"));
     }
     twfRequireLineStateZeroed(f.line, f.http, "custom upgrade retained state after transition");
-    twfRequire(lineIsAlive(f.line), "custom upgrade destroyed a borrowed line");
+    twfRequire(lineIsAlive(f.line) == (action != 2), "custom upgrade changed the owner lifetime");
     if (action == 2)
     {
-        twfRequire(tunnelIsActiveForLine(f.http, f.line) && f.writes == 0 && f.trace.next_finish == 1 &&
+        twfRequire(! lineCanStartWork(f.line, f.http) && f.writes == 2 && f.trace.next_finish == 1 &&
                        f.trace.prev_finish == 0,
-                   "custom upgrade bypassed or sent payload/Finish after reentrant Finish");
+                   "custom upgrade turned transparent or sent payload/Finish after reentrant Finish");
     }
     else
     {
-        twfRequire(! tunnelIsActiveForLine(f.http, f.line), "custom raw upgrade did not bypass");
+        twfRequire(tunnelIsTransparentForLine(f.http, f.line) && lineTunnelIsAttached(f.line, f.http),
+                   "custom raw upgrade lost transparency or participation");
         if (action == 3)
         {
             twfRequire(f.writes == 2 && f.wire[f.wire_length - 1] == 'Q' && f.trace.prev_payload_bytes == 1,
@@ -1156,12 +1182,12 @@ static void caseCustomUpgrade(unsigned action)
             tunnelDownStreamResume(f.http, f.line);
             tunnelDownStreamEst(f.http, f.line);
         }
-        twfRequire(strcmp(f.trace.seq, "URureURure") == 0, "bypassed custom upgrade lost repeated notifications");
+        twfRequire(strcmp(f.trace.seq, "URureURure") == 0, "transparent custom upgrade lost repeated notifications");
         tunnelUpStreamPayload(f.http, f.line, textPayload(&f, "Z"));
-        twfRequire(f.wire[f.wire_length - 1] == 'Z', "bypassed custom upgrade changed later payload");
-        tunnelUpStreamFin(f.http, f.line);
-        twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0, "bypassed custom upgrade lost Finish");
-        twfRequireLineStateZeroed(f.line, f.http, "bypassed callbacks revived custom upgrade state");
+        twfRequire(f.wire[f.wire_length - 1] == 'Z', "transparent custom upgrade changed later payload");
+        tunnelCloseFrom(f.prev, f.line, NULL);
+        twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0, "transparent custom upgrade lost Finish");
+        twfRequireLineStateZeroed(f.line, f.http, "transparent callbacks revived custom upgrade state");
     }
     teardown(&f);
 }
@@ -1176,11 +1202,10 @@ static void advanceClock(fixture_t *f, uint64_t time_us)
 static void finishApplication(fixture_t *f)
 {
     twfRequire(f->carrier != f->line, "HTTP/2 Init reused the borrowed application line for its carrier");
-    httpclientTunnelUpStreamFinish(f->http, f->line);
-    twfRequire(lineIsAlive(f->line), "HttpClient destroyed its borrowed application line");
+    tunnelCloseFrom(f->prev, f->line, NULL);
+    twfRequire(! lineIsAlive(f->line), "application owner retained a closed line");
     twfRequireLineStateZeroed(f->line, f->http, "application Finish retained HTTP state on the borrowed line");
     twfRequire(f->trace.prev_finish == 0, "application Finish reflected toward its sender");
-    lineDestroy(f->line); /* The source owner may destroy this exact line immediately. */
 }
 
 static void setupBlockedUpload(fixture_t *f)
@@ -1188,7 +1213,7 @@ static void setupBlockedUpload(fixture_t *f)
     setup(f, "{\"host\":\"unit.test\",\"http-version\":2,\"close-drain-timeout-ms\":1000}");
     createPeerWithWindow(f, 0, true);
     resetWire(f);
-    httpclientTunnelUpStreamPayload(f->http, f->line, payload(f, kLargeBody, false));
+    tunnelUpStreamPayload(f->http, f->line, payload(f, kLargeBody, false));
     httpclient_lstate_t *ls = lineGetState(f->carrier, f->http);
     twfRequire(h2DataPendingBytes(&ls->h2_data) == kLargeBody && f->writes == 0,
                "zero peer window did not retain the complete upload");
@@ -1212,7 +1237,7 @@ static void feedWire(fixture_t *f, const uint8_t *bytes, uint32_t length)
     sbuf_t *buf = bufferpoolGetBestFit(f->env.pool, length, 0);
     sbufSetLength(buf, length);
     sbufWrite(buf, bytes, length);
-    httpclientTunnelDownStreamPayload(f->http, f->carrier, buf);
+    tunnelDownStreamPayload(f->http, f->carrier, buf);
 }
 
 static void peerStartResponse(fixture_t *f, bool end_stream)
@@ -1366,7 +1391,7 @@ static void caseHttp2CarrierFinishDuringDrain(void)
     fixture_t f;
     setupBlockedUpload(&f);
     finishApplication(&f);
-    httpclientTunnelDownStreamFinish(f.http, f.carrier);
+    tunnelCloseFrom(f.next, f.carrier, NULL);
     requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "carrier Finish reflected toward the closed application");
     teardown(&f);
@@ -1478,7 +1503,7 @@ static void caseHttp2FinishBeforeWebSocketReady(void)
     twfSetCase("HttpClient application Finish retains pre-handshake bytes until its fixed deadline");
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"close-drain-timeout-ms\":40}");
-    httpclientTunnelUpStreamPayload(f.http, f.line, textPayload(&f, "queued"));
+    tunnelUpStreamPayload(f.http, f.line, textPayload(&f, "queued"));
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(lineIsAlive(f.carrier) && bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
@@ -1903,12 +1928,20 @@ static void caseHttp2StayAlivePeerGoAway(uint32_t error_code)
 
 static void discardPressureWire(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
-    discard next;
     twfRequire(line == active->carrier, "HTTP/2 output used the application line");
     lineReuseBuffer(line, buf);
+    if (active->pause_on_next_output)
+    {
+        active->pause_on_next_output = false;
+        /* The first DATA write after credit queues a later transport
+         * Pause. Empty inputs force the pressure across a worker yield. */
+        for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
+            tunnelPrevDownStreamPayload(next, line, bufferpoolGetSmallBuffer(active->env.pool));
+        tunnelPrevDownStreamPause(next, line);
+    }
 }
 
-static void caseHttp2PressureCombinesTransportPause(void)
+static void caseHttp2PressureCombinesTransportPause(bool during_write)
 {
     twfSetCase("HttpClient upload high/low pressure combines with the next transport's Pause");
     fixture_t f;
@@ -1917,10 +1950,15 @@ static void caseHttp2PressureCombinesTransportPause(void)
     f.trace.len          = 0;
     f.trace.seq[0]       = '\0';
     const uint32_t bytes = 1024 * 1024 + 1;
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, bytes, false));
+    tunnelUpStreamPayload(f.http, f.line, payload(&f, bytes, false));
     twfRequireEqualText(f.trace.seq, "u", "upload above high water did not Pause its application once");
-    httpclientTunnelDownStreamPause(f.http, f.carrier);
-    twfRequireEqualText(f.trace.seq, "uu", "transport Pause did not reach the held application");
+    if (during_write)
+        f.pause_on_next_output = true;
+    else
+    {
+        tunnelDownStreamPause(f.http, f.carrier);
+        twfRequireEqualText(f.trace.seq, "uu", "transport Pause did not reach the held application");
+    }
     f.next->fnPayloadU      = discardPressureWire;
     const uint32_t credit   = bytes - 128 * 1024;
     const uint8_t  update[] = {0,
@@ -1937,11 +1975,18 @@ static void caseHttp2PressureCombinesTransportPause(void)
                                (uint8_t) (credit >> 8),
                                (uint8_t) credit};
     feedWire(&f, update, sizeof(update));
+    if (during_write)
+    {
+        twfRequire(! f.pause_on_next_output && linePendingDispatchCount(f.carrier) != 0,
+                   "transport feedback did not cross a worker yield");
+        twfRequireEqualText(f.trace.seq, "u", "low water escaped before transport feedback");
+        httpTestSettle(f.env.loop);
+    }
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(h2DataPendingBytes(&ls->h2_data) == 128 * 1024,
                "WINDOW_UPDATE did not lower retained upload below low water");
     twfRequireEqualText(f.trace.seq, "uu", "low water resumed the application while its transport remained paused");
-    httpclientTunnelDownStreamResume(f.http, f.carrier);
+    tunnelDownStreamResume(f.http, f.carrier);
     twfRequireEqualText(f.trace.seq, "uur", "clearing both pressure reasons did not Resume once");
     teardown(&f);
 }
@@ -1958,46 +2003,40 @@ static void caseHttp2QueueHardLimit(bool charge, bool custom_limit)
     const uint32_t limit = (custom_limit ? 2U : 16U) * 1024 * 1024;
     if (charge)
     {
-        httpclientTunnelUpStreamPayload(f.http, f.line, chargedPayload(limit, "x"));
+        tunnelUpStreamPayload(f.http, f.line, chargedPayload(limit, "x"));
         httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
         twfRequire(lineIsAlive(f.carrier) && h2DataRetainedCharge(&ls->h2_data) == limit &&
                        h2DataPendingBytes(&ls->h2_data) == 1,
                    "HTTP/2 provider rejected its inclusive allocation-charge limit");
-        httpclientTunnelUpStreamPayload(f.http, f.line, textPayload(&f, "x"));
+        tunnelUpStreamPayload(f.http, f.line, textPayload(&f, "x"));
     }
     else
-        httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, limit + 1, false));
+        tunnelUpStreamPayload(f.http, f.line, payload(&f, limit + 1, false));
     requireCarrierClosed(&f, 1);
     twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 1,
                "HTTP/2 provider limit did not settle the affected application");
     teardown(&f);
 }
 
-static void finishDetachedApplicationFromOwner(tunnel_t *next, line_t *carrier)
+static void finishApplicationAfterQueuedReset(tunnel_t *prev, line_t *line)
 {
     fixture_t *f = active;
-    twfRequire(carrier == f->carrier && carrier != f->line && lineIsAlive(f->line),
-               "carrier callback reached the wrong identity");
-    twfNextFinish(next, carrier);
-
-    /* A next-side Mux close can close another application's branch. Its source
-     * can then lose the shared prev-side parent and finish this application. */
-    tunnelNextUpStreamPayload(f->prev, f->line, textPayload(f, "late"));
-    tunnelNextUpStreamPause(f->prev, f->line);
-    tunnelNextUpStreamResume(f->prev, f->line);
-    tunnelNextUpStreamFinish(f->prev, f->line);
-    twfRequireLineStateZeroed(f->line, f->http, "independent application Finish retained its closing state");
-    lineDestroy(f->line);
+    /* The carrier reset runs first, requesting retirement on the
+     * application behind its already submitted source Finish. */
+    const uint8_t reset[] = {0, 0, 4, NGHTTP2_RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, NGHTTP2_CANCEL};
+    feedWire(f, reset, sizeof(reset));
+    tunnelCloseFrom(prev, line, NULL);
+    twfRequire(! lineCanStartWork(line, prev) && lineIsAlive(f->carrier),
+               "queued carrier loss entered a different active line");
 }
 
 static void caseHttp2CarrierCloseAllowsIndependentApplicationFinish(void)
 {
-    twfSetCase("HttpClient local carrier close absorbs an independent application Finish");
+    twfSetCase("HttpClient queued carrier close competes with an earlier application Finish");
     fixture_t f;
     setupBlockedUpload(&f);
-    f.next->fnFinU = finishDetachedApplicationFromOwner;
-
-    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, 16 * 1024 * 1024 + 1U, false));
+    f.prev->fnPauseD = finishApplicationAfterQueuedReset;
+    tunnelDownStreamPause(f.prev, f.line);
     requireCarrierClosed(&f, 1);
     twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 0 && f.writes == 0,
                "carrier close reflected to the finished application or admitted more output");
@@ -2010,8 +2049,8 @@ static void finishCarrierOnReadResume(tunnel_t *next, line_t *carrier)
     twfRequire(carrier == f->carrier && carrier != f->line, "Resume reached the wrong transport");
     twfRequireLineStateZeroed(f->line, f->http, "Resume found the original application still associated");
     twfNextResume(next, carrier);
-    httpclientTunnelDownStreamFinish(f->http, carrier);
-    twfRequire(! lineIsAlive(carrier), "Finish during Resume returned with the owned carrier alive");
+    tunnelCloseFrom(next, carrier, NULL);
+    twfRequire(! lineCanStartWork(carrier, next), "transport remained admitted after close");
 }
 
 static void caseHttp2FinishReleasesApplicationReadPause(bool carrier_finishes)
@@ -2021,7 +2060,7 @@ static void caseHttp2FinishReleasesApplicationReadPause(bool carrier_finishes)
     setupBlockedUpload(&f);
     f.trace.len    = 0;
     f.trace.seq[0] = '\0';
-    httpclientTunnelUpStreamPause(f.http, f.line);
+    tunnelUpStreamPause(f.http, f.line);
     twfRequireEqualText(f.trace.seq, "U", "application read Pause did not reach its owned carrier");
     if (carrier_finishes)
         f.next->fnResumeU = finishCarrierOnReadResume;
@@ -2056,7 +2095,8 @@ static void caseSplitRequestPaths(void)
     // Both owned halves are settled through their normal deferred close.
     f.next->fnInitU = twfNextInit;
     f.carrier       = f.line;
-    httpclientTunnelUpStreamInit(f.http, f.line);
+    tunnelNextUpStreamInit(f.prev, f.line);
+    twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "split startup did not run");
     twfRequire(lineIsAlive(f.line) && f.wire_length < sizeof(f.wire), "split startup failed");
     f.wire[f.wire_length]         = '\0';
     const httpclient_lstate_t *ls = lineGetState(f.line, f.http);
@@ -2075,8 +2115,7 @@ static void caseSplitRequestPaths(void)
                    strcmp(accept, "application/octet-stream") == 0,
                "download lost its request-specific Accept");
 
-    httpclientTunnelUpStreamFinish(f.http, f.line);
-    lineDestroy(f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
     twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0 && f.trace.next_finish == 2,
                "split close did not retire both transports");
     teardown(&f);
@@ -2146,7 +2185,8 @@ int main(void)
     caseDeclinedUpgrade(false, false);
     caseDeclinedUpgrade(false, true);
     caseDeclinedUpgrade(true, false);
-    caseHttp2PressureCombinesTransportPause();
+    caseHttp2PressureCombinesTransportPause(false);
+    caseHttp2PressureCombinesTransportPause(true);
     caseHttp2QueueHardLimit(false, false);
     caseHttp2QueueHardLimit(true, false);
     caseHttp2QueueHardLimit(true, true);
@@ -2177,6 +2217,7 @@ int main(void)
     caseCustomUpgrade(0);
     caseCustomUpgrade(2);
     caseCustomUpgrade(3);
+    caseCustomUpgradeSlices();
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

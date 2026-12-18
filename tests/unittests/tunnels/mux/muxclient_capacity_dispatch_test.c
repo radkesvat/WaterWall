@@ -15,6 +15,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "mux_idle_timer_admission_fixture.h"
 #include "mux_selector_cases.h"
+#include "muxclient_fixture.h"
 
 enum
 {
@@ -26,7 +27,6 @@ enum
 typedef struct muxclient_capacity_fixture_s
 {
     twf_worker_env_t env;
-    twf_line_pool_t  child_lines;
     twf_trace_t      trace;
     tunnel_chain_t  *chain;
     tunnel_t        *prev;
@@ -84,11 +84,8 @@ static void fixtureBind(muxclient_capacity_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->next);
 
-    fixture->chain                      = tunnelchainCreate(1);
-    fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
-    tunnelchainFinalize(fixture->chain);
-    fixture->mux->chain = fixture->chain;
-    twfLinePoolSetup(&fixture->child_lines, fixture->mux->lstate_size, kClientDispatchChildren * 2U);
+    muxclientTestBind(fixture->mux);
+    fixture->chain   = twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->mux, fixture->next}, 3, false);
     g_client_fixture = fixture;
 }
 
@@ -129,20 +126,20 @@ static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, ui
 
 static line_t *fixtureOpenChild(muxclient_capacity_fixture_t *fixture)
 {
-    line_t *child_l = twfLinePoolCreateLine(&fixture->child_lines);
+    line_t *child_l = lineCreateForTunnel(fixture->prev, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child_l), IP_PROTO_TCP);
     fixtureTrackChild(fixture, child_l);
-    muxclientTunnelUpStreamInit(fixture->mux, child_l);
+    tunnelNextUpStreamInit(fixture->prev, child_l);
+    muxclient_tstate_t *ts = tunnelGetState(fixture->mux);
+    if (ts->flow_control == kMuxCredit)
+        muxTestSettle();
     return child_l;
 }
 
 static void fixtureFinishChild(muxclient_capacity_fixture_t *fixture, line_t *child_l)
 {
-    muxclient_lstate_t *child_ls = lineGetState(child_l, fixture->mux);
-    if (lineIsAlive(child_l) && child_ls->l != NULL)
-    {
-        muxclientTunnelUpStreamFinish(fixture->mux, child_l);
-    }
+    if (lineCanStartWork(child_l, fixture->prev))
+        tunnelCloseFrom(fixture->prev, child_l, NULL);
 }
 
 static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
@@ -152,11 +149,7 @@ static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
         line_t *child_l = fixture->children[i];
         fixtureFinishChild(fixture, child_l);
         twfRequireLineStateZeroed(child_l, fixture->mux, "MuxClient teardown retained borrowed-child state");
-        if (lineIsAlive(child_l))
-        {
-            lineDestroy(child_l);
-        }
-        lineUnref(child_l);
+        twfReleaseObservedLine(child_l);
     }
 
     muxclient_tstate_t *ts = tunnelGetState(fixture->mux);
@@ -167,10 +160,9 @@ static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
     twfRequire(ts->worker_states[0].stall_retired_parents == 0, "shutdown retained stalled-parent accounting");
 
     twfRequireNoLeakedBuffers();
-    tunnelchainDestroy(fixture->chain);
+    twfChainDestroy(fixture->chain);
 
     memoryFree(fixture->children);
-    twfLinePoolTeardown(&fixture->child_lines);
     tunnelDestroy(fixture->prev);
     muxclientTunnelDestroy(fixture->mux, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->next);
@@ -189,7 +181,7 @@ static void sendParentFrame(muxclient_capacity_fixture_t *fixture, line_t *paren
     {
         sbufGetMutablePtr(frame)[kMuxFrameLength] = body;
     }
-    muxclientTunnelDownStreamPayload(fixture->mux, parent_l, frame);
+    tunnelPrevDownStreamPayload(fixture->next, parent_l, frame);
 }
 
 static void caseCounterParentRetiresOnlyOnNextSelection(void)
@@ -446,7 +438,7 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
                "paused server Close did not enter peer-draining state");
     twfRequire(muxclientFindChildByConnectionId(parent_ls, third_cid) == third_ls,
                "peer-draining client CID left the index before true leave");
-    muxclientTunnelUpStreamResume(fixture.mux, third);
+    tunnelNextUpStreamResume(fixture.prev, third);
     twfRequireLineStateZeroed(third, fixture.mux, "peer-draining Resume did not finish the borrowed child");
     twfRequire(muxclientFindChildByConnectionId(parent_ls, third_cid) == NULL,
                "finished peer-draining CID remained indexed");
@@ -510,6 +502,11 @@ static void quietParentFinish(tunnel_t *next, line_t *parent_l)
     ++g_client_fixture->quiet_parent_finishes;
 }
 
+static void quietChildEst(tunnel_t *prev, line_t *child)
+{
+    twfRequire(lineCanStartWork(child, prev), "scalable child Est ran after retirement");
+}
+
 static void caseProductionHashDispatchAtScale(void)
 {
     twfSetCase("MuxClient production parser dispatches thousands of non-sequential CIDs through its hash index");
@@ -525,23 +522,23 @@ static void caseProductionHashDispatchAtScale(void)
     fixture.next->fnPayloadU = quietParentPayload;
     fixture.next->fnFinU     = quietParentFinish;
 
-    line_t *selector = twfLineCreate(fixture.mux->lstate_size);
-    line_t *parent_l = muxclientGetParentLineForNewChild(fixture.mux, selector);
-    twfRequire(parent_l != NULL, "fixed selection did not create its production parent");
-    twfLineDestroy(selector);
-    muxclient_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
-
+    fixture.prev->fnEstD = quietChildEst;
     line_t **children = memoryAllocate(sizeof(*children) * kClientDispatchChildren);
     twfRequire(children != NULL, "failed to allocate the scalable child pointer set");
-    for (uint32_t i = 0; i < kClientDispatchChildren; ++i)
+    children[0]                   = fixtureOpenChild(&fixture);
+    muxclient_lstate_t *first     = lineGetState(children[0], fixture.mux);
+    muxclient_lstate_t *parent_ls = first->parent;
+    twfRequire(parent_ls != NULL && first->connection_id == 1, "initial child did not join the new parent");
+    line_t *parent_l            = parent_ls->l;
+    first->open_frame_submitted = true;
+    for (uint32_t i = 1; i < kClientDispatchChildren; ++i)
     {
         const mux_cid_t cid = (i * 104729U) + 17U;
-        children[i]         = twfLinePoolCreateLine(&fixture.child_lines);
-        fixtureTrackChild(&fixture, children[i]);
+        parent_ls->connection_id     = cid - 1;
+        children[i]                  = fixtureOpenChild(&fixture);
         muxclient_lstate_t *child_ls = lineGetState(children[i], fixture.mux);
-        muxclientLinestateInitialize(fixture.mux, child_ls, children[i], true, cid);
+        twfRequire(child_ls->connection_id == cid && child_ls->parent == parent_ls, "wrong child association");
         child_ls->open_frame_submitted = true;
-        muxclientJoinConnection(parent_ls, child_ls);
     }
     twfRequireEqualU32(parent_ls->children_count, kClientDispatchChildren, "scalable setup did not publish every CID");
     twfRequireEqualU32((uint32_t) muxclient_child_map_t_size(&parent_ls->parent_state->child_map),
@@ -587,27 +584,33 @@ static void caseProductionHashDispatchAtScale(void)
 static line_t *g_shutdown_other_parent;
 static bool    g_shutdown_other_finished;
 
+static void closeFromEndpoint(tunnel_t *t, line_t *line)
+{
+    tunnelCloseFrom(t, line, NULL);
+}
+
 static void shutdownSourceFinish(tunnel_t *t, line_t *child_l)
 {
     twfPrevFinish(t, child_l);
     twfRequireLineStateZeroed(child_l, g_client_fixture->mux, "source Finish observed live MUX state");
-    lineDestroy(child_l);
     if (g_shutdown_other_parent != NULL)
     {
         line_t *other           = g_shutdown_other_parent;
         g_shutdown_other_parent = NULL;
-        if (lineIsAlive(other))
+        if (lineCanStartWork(other, g_client_fixture->next) && lineCanStartWork(other, g_client_fixture->mux))
         {
             g_shutdown_other_finished = true;
-            muxclientTunnelDownStreamFinish(g_client_fixture->mux, other);
+            tunnelUpStreamPause(g_client_fixture->next, other);
         }
     }
 }
 
 static void shutdownInitFinish(tunnel_t *t, line_t *parent_l)
 {
-    discard t;
-    muxclientTunnelDownStreamFinish(g_client_fixture->mux, parent_l);
+    muxclient_lstate_t *parent = lineGetState(parent_l, g_client_fixture->mux);
+    twfRequire(parent->children_count == 1 && parent->child_next != NULL && parent->child_next->parent == parent,
+               "carrier Init ran before the first child joined");
+    tunnelCloseFrom(t, parent_l, NULL);
 }
 
 static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentrant)
@@ -616,6 +619,7 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, mode, mode == kConcurrencyModeFixedConnectionsCount ? 3 : 0);
     fixture.prev->fnFinD         = shutdownSourceFinish;
+    fixture.next->fnPauseU       = closeFromEndpoint;
     muxclient_tstate_t *ts       = tunnelGetState(fixture.mux);
     ts->concurrency_capacity     = 1;
     if (mode == kConcurrencyModeFixedConnectionsCount)
@@ -648,13 +652,11 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
     if (order == 1)
     {
         fixtureFinishChild(&fixture, first);
-        lineDestroy(first);
         fixtureFinishChild(&fixture, second);
-        lineDestroy(second);
     }
     else if (order == 2)
     {
-        muxclientTunnelDownStreamFinish(fixture.mux, parent_a);
+        tunnelCloseFrom(fixture.next, parent_a, NULL);
     }
     if (reentrant)
     {
@@ -686,7 +688,7 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
 
 static void caseInitClosesInventoriedParent(void)
 {
-    twfSetCase("MuxClient re-entrant Init failure removes selection and ownership");
+    twfSetCase("MuxClient queued carrier Init failure retires the first child and removes parent ownership");
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, kConcurrencyModeCounter, 0);
     fixture.next->fnInitU     = shutdownInitFinish;
@@ -733,13 +735,15 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
     tunnel_t           *muxes[2];
     tunnel_t           *nexts[2];
     muxclient_tstate_t *states[2];
-    twf_line_pool_t     lines[2];
+    tunnel_chain_t     *chains[2];
     for (unsigned instance = 0; instance < 2; ++instance)
     {
         muxes[instance] = tunnelCreate(
             NULL, sizeof(muxclient_tstate_t) + 2 * sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
         nexts[instance] = twfCreateNextTunnel(&traces[instance]);
         tunnelBind(muxes[instance], nexts[instance]);
+        muxclientTestBind(muxes[instance]);
+        chains[instance] = twfChainCreateForWorkers((tunnel_t *[]) {muxes[instance], nexts[instance]}, 2, false, 2);
         states[instance]                                = tunnelGetState(muxes[instance]);
         states[instance]->workers_count                 = 2;
         for (wid_t wid = 0; wid < 2; ++wid)
@@ -766,9 +770,6 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
             states[instance]->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
         }
     }
-    twfLinePoolSetup(&lines[0], muxes[0]->lstate_size, 8);
-    twfLinePoolSetup(&lines[1], muxes[0]->lstate_size, 8);
-    generic_pool_t *line_pools[2] = {lines[0].pools[0], lines[1].pools[0]};
     line_t         *parents[2][2];
     for (wid_t wid = 0; wid < 2; ++wid)
     {
@@ -780,17 +781,16 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
         {
             tunnel_t           *mux = muxes[instance];
             muxclient_tstate_t *ts  = states[instance];
-            parents[instance][wid]  = lineCreateForWorker(wid, line_pools, wid);
-            lineRef(parents[instance][wid]);
+            parents[instance][wid]     = twfObservedLine(mux);
             muxclient_lstate_t *parent = lineGetState(parents[instance][wid], mux);
             muxclientLinestateInitialize(mux, parent, parents[instance][wid], false, 0);
             muxclientRegisterParent(ts, parent);
             ts->worker_states[wid].unsatisfied_line = parents[instance][wid];
             parent->parent_state->selection_slot    = &ts->worker_states[wid].unsatisfied_line;
+            tunnelNextUpStreamInit(mux, parents[instance][wid]);
             if (flow_control == kMuxCredit)
             {
                 line_t *carrier = parents[instance][wid];
-                twfRequire(lineCallWithRef(carrier, tunnelNextUpStreamInit, mux), "Credit Mux carrier Init failed");
                 wloopUpdateTime(loops[wid]);
                 muxCreditStart(parent->parent_state->credit);
                 twfRequire(ts->worker_states[wid].credit.timer != NULL, "missing owner-worker handshake deadline");
@@ -801,14 +801,14 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
                 sbuf_t                   *buf   = bufferpoolGetSmallBuffer(pools[wid]);
                 sbufSetLength(buf, kMuxCreditPrefaceLength);
                 muxEncodeCreditPreface(sbufGetMutablePtr(buf), &offer);
-                muxclientTunnelDownStreamPayload(mux, carrier, buf);
+                tunnelPrevDownStreamPayload(nexts[instance], carrier, buf);
                 twfRequire(muxCreditReady(parent->parent_state->credit),
                            "Credit Mux handshake did not finish on the owner worker");
                 // Deadline setup refreshes the loop clock. Restore the same keepalive start on both workers.
                 loops[wid]->cur_hrtime        = 1000000;
                 traces[instance].next_payload = 0;
             }
-            muxclientTunnelDownStreamEst(mux, parents[instance][wid]);
+            tunnelPrevDownStreamEst(nexts[instance], parents[instance][wid]);
         }
         twfRequire(states[0]->worker_states[wid].keepalive_table != states[1]->worker_states[wid].keepalive_table,
                    "different MuxClient instances shared an idle table");
@@ -854,15 +854,13 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
             twfRequire(! lineIsAlive(parents[instance][wid]) &&
                            states[instance]->worker_states[wid].keepalive_table == NULL,
                        "worker drain retained its parent or idle table");
-            lineUnref(parents[instance][wid]);
+            twfReleaseObservedLine(parents[instance][wid]);
         }
-        twfRequireEqualU32(masterpoolGetCheckedOut(lines[wid].master), 0, "worker retained pooled lines");
     }
-    // Both workers' final lineUnref calls read the item size from line_pools[0].
-    twfLinePoolTeardown(&lines[0]);
-    twfLinePoolTeardown(&lines[1]);
+    testWorkerBindWID(0);
     for (unsigned instance = 0; instance < 2; ++instance)
     {
+        twfChainDestroy(chains[instance]);
         tunnelDestroy(muxes[instance]);
         tunnelDestroy(nexts[instance]);
     }
@@ -890,17 +888,18 @@ static void outputEstProducer(tunnel_t *prev, line_t *child_l)
     output_est_active = true;
     sbuf_t *buf       = bufferpoolGetSmallBuffer(g_client_fixture->env.pool);
     sbufSetLength(buf, 1);
-    muxclientTunnelUpStreamPayload(g_client_fixture->mux, child_l, buf);
+    tunnelNextUpStreamPayload(g_client_fixture->prev, child_l, buf);
     if (output_release_in_est)
     {
         muxclient_lstate_t *child  = lineGetState(child_l, g_client_fixture->mux);
-        muxclientTunnelDownStreamResume(g_client_fixture->mux, child->parent->l);
-        twfRequire(child->child_flow.parent_write_paused, "starting child was visited during release fanout");
+        tunnelPrevDownStreamResume(g_client_fixture->next, child->parent->l);
+        twfRequire(child->parent->parent_state->output.transport_paused, "carrier Resume nested into application Est");
     }
     if (output_close_in_est)
     {
-        muxclientTunnelUpStreamFinish(g_client_fixture->mux, child_l);
-        lineDestroy(child_l);
+        output_est_active = false;
+        tunnelCloseFrom(prev, child_l, NULL);
+        return;
     }
     output_est_active = false;
 }
@@ -925,14 +924,15 @@ static void caseNewChildInheritsOutputGate(bool close_in_est, bool release_in_es
     line_t             *first        = fixtureOpenChild(&f);
     muxclient_lstate_t *child        = lineGetState(first, f.mux);
     line_t             *parent       = child->parent->l;
-    muxclientTunnelDownStreamPause(f.mux, parent);
+    tunnelPrevDownStreamPause(f.next, parent);
     sbuf_t *buf = bufferpoolGetSmallBuffer(f.env.pool);
     sbufSetLength(buf, 1);
-    muxclientTunnelUpStreamPayload(f.mux, first, buf);
+    tunnelNextUpStreamPayload(f.prev, first, buf);
     f.prev->fnEstD      = outputEstProducer;
     output_close_in_est = close_in_est;
     output_release_in_est = release_in_est;
     line_t *second      = fixtureOpenChild(&f);
+    muxTestSettle();
     if (close_in_est)
         twfRequire(! lineIsAlive(second), "reentrant Est Finish was lost");
     else
@@ -944,7 +944,8 @@ static void caseNewChildInheritsOutputGate(bool close_in_est, bool release_in_es
         twfRequire(f.quiet_pauses == (release_in_est ? 1U : 2U), "new child received incorrect Pause count");
     }
     twfRequire(f.quiet_resumes == (release_in_est ? 1U : 0U), "startup emitted Resume without a delivered Pause");
-    muxclientTunnelDownStreamResume(f.mux, parent);
+    tunnelPrevDownStreamResume(f.next, parent);
+    muxTestSettle();
     twfRequire(f.quiet_resumes == f.quiet_pauses, "startup permission callbacks did not balance");
     fixtureTeardown(&f);
 }
@@ -966,10 +967,10 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
         parent_state->creation_epoch = 0;
         ts->concurrency_duration     = 1;
     }
-    muxclientTunnelDownStreamPause(f.mux, parent);
+    tunnelPrevDownStreamPause(f.next, parent);
     sbuf_t *buf = bufferpoolGetSmallBuffer(f.env.pool);
     sbufSetLength(buf, 1);
-    muxclientTunnelUpStreamPayload(f.mux, child, buf);
+    tunnelNextUpStreamPayload(f.prev, child, buf);
     fixtureFinishChild(&f, child);
     twfRequire(lineIsAlive(parent) && parent_state->children_count == 0 && parent_state->parent_state->owned &&
                    bufferqueueGetEntryCount(&parent_state->parent_state->output.pending) == 2,
@@ -985,7 +986,8 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
     }
     else
     {
-        muxclientTunnelDownStreamResume(f.mux, parent);
+        tunnelPrevDownStreamResume(f.next, parent);
+        muxTestSettle();
         twfRequire(f.trace.next_payload == 2, "idle parent lost final ordered output");
         twfRequire(lineIsAlive(parent) == (mode == kConcurrencyModeFixedConnectionsCount),
                    "idle drain failed to close exhausted parent or closed reusable fixed parent");
@@ -1039,7 +1041,7 @@ static void caseParentMemoryBudget(bool fixed)
     const uint32_t previous_profile = GSTATE.ram_profile;
     GSTATE.ram_profile              = kRamProfileS1Memory;
     // Exactly one S1 parent fits (8 MiB receive plus 4 MiB write).
-    node_t node = {0};
+    node_t node = {.type = (char *) "MuxClient", .required_padding_left = 2 * kMuxFrameLength};
     node.node_settings_json =
         cJSON_Parse(fixed ? "{\"mode\":\"fixed-connections-count\",\"per-worker-connections-count\":2,"
                             "\"flow-control\":\"credit\",\"memory-budget\":12582912}"
@@ -1071,22 +1073,25 @@ static void caseParentMemoryBudget(bool fixed)
 
     const mux_cid_t cid = child->connection_id;
     fixtureFinishChild(&f, first);
-    lineDestroy(first);
     if (fixed)
     {
+        /* An empty Credit session owes Open before the peer can close. */
+        muxTestSettle();
+        twfRequire(f.trace.next_payload_bytes == kMuxCreditPrefaceLength + 2 * kMuxFrameLength,
+                   "empty session did not send exactly Open and Close");
         sendParentFrame(&f, carrier, cid, kMuxFlagClose, 0);
         twfRequire(lineIsAlive(carrier), "fixed carrier closed before Done");
         sendParentFrame(&f, carrier, cid, kMuxFlagDone, 0);
     }
     else
     {
-        muxclientTunnelDownStreamPause(f.mux, carrier);
+        tunnelPrevDownStreamPause(f.next, carrier);
         fixtureFinishChild(&f, second);
-        lineDestroy(second);
         line_t *early = fixtureOpenChild(&f);
         twfRequire(lineIsAlive(carrier) && ! lineIsAlive(early) && f.trace.next_init == 1,
                    "pending final output released the parent reservation early");
-        muxclientTunnelDownStreamResume(f.mux, carrier);
+        tunnelPrevDownStreamResume(f.next, carrier);
+        muxTestSettle();
         twfRequire(! lineIsAlive(carrier), "retired parent survived final output drain");
         twfRequireLineStateZeroed(carrier, f.mux, "retired parent retained local state");
     }
@@ -1118,7 +1123,8 @@ int main(void)
     caseKeepaliveLoopAdmission(kMuxIdleTimerStopAfterAdmission);
     caseKeepaliveLoopAdmission(kMuxIdleTimerNoStop);
     caseSeparatePingAndReplyItems();
-    caseCappedTimeoutRetriesWithoutSelection();
+    caseCappedTimeoutRetriesWithoutSelection(false);
+    caseCappedTimeoutRetriesWithoutSelection(true);
     caseReplyDeadlinePrecedesNextPing();
     caseParentFirstProbeWaitsForInterval(false);
     caseParentFirstProbeWaitsForInterval(true);

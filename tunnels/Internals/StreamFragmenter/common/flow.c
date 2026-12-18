@@ -2,6 +2,15 @@
 #include "structure.h"
 
 static void fragmentTimer(wtimer_t *timer);
+static void drain(tunnel_t *t, line_t *l, bool independent);
+static void continueDrain(void *userdata);
+
+void streamfragmenterYieldDrain(streamfragmenter_lstate_t *ls)
+{
+    ls->draining = false;
+    /* Quiescence can cancel the wake. Finish still owns the FIFO. */
+    discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->wake, continueDrain, ls);
+}
 
 void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const char *operation, size_t incoming_bytes,
                                          size_t incoming_charge)
@@ -21,7 +30,8 @@ void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const ch
          (unsigned) kStreamFragmenterHardJobs);
 }
 
-bool streamfragmenterUpdatePressure(tunnel_t *t, line_t *l)
+/* Only a change in combined pressure can call into the source. */
+static void updatePressure(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls    = lineGetState(l, t);
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ls->budget);
@@ -30,19 +40,20 @@ bool streamfragmenterUpdatePressure(tunnel_t *t, line_t *l)
         paused = true;
     else if (usage.charge <= kStreamFragmenterLowCharge && ls->job_count <= kStreamFragmenterLowJobs)
         paused = false;
-    if (paused == ls->source_paused)
-        return true;
+    if (paused == ls->source_paused || (! paused && wloopDeferPending(&ls->wake)))
+        return;
     ls->source_paused = paused;
     if (ls->next_paused)
-        return true;
-    if (! lineCallWithRef(l, paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume, t))
-        return false;
-    return ((streamfragmenter_lstate_t *) lineGetState(l, t))->tunnel == t;
+        return;
+    if (paused)
+        tunnelPrevDownStreamPause(t, l);
+    else
+        tunnelPrevDownStreamResume(t, l);
 }
 
 bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind)
 {
-    streamfragmenter_lstate_t *ls  = lineGetState(l, t);
+    streamfragmenter_lstate_t *ls = lineGetState(l, t);
     if (ls->job_count >= kStreamFragmenterHardJobs)
     {
         LOGW("StreamFragmenter: closing line: queued job limit reached "
@@ -122,46 +133,74 @@ bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l)
     return true;
 }
 
+static void runIndependentDrain(streamfragmenter_lstate_t *ls, bool assembly)
+{
+    line_t   *l = ls->line;
+    tunnel_t *t = ls->tunnel;
+    if (! lineCanStartWork(l, t))
+        return;
+    if (assembly)
+    {
+        /* An early timer rearms. At the deadline the candidate becomes
+         * ordinary input and can drain with the rest of the queue. */
+        if (! streamfragmenterArmAssemblyTimer(t, l))
+        {
+            LOGW("StreamFragmenter: assembly timer admission refused; closing line");
+            streamfragmenterCloseLine(t, l);
+            return;
+        }
+        if (ls->timer != NULL)
+            return;
+    }
+    if (! tunnelDispatchCanStartBatch(l))
+    {
+        streamfragmenterYieldDrain(ls);
+        return;
+    }
+    lineRef(l);
+    drain(t, l, true);
+    lineUnref(l);
+}
+
+static void continueDrain(void *userdata)
+{
+    runIndependentDrain(userdata, false);
+}
+
 static void fragmentTimer(wtimer_t *timer)
 {
     streamfragmenter_lstate_t *ls = weventGetUserdata(timer);
     assert(ls != NULL && ls->timer == timer);
     const streamfragmenter_timer_kind_t kind = ls->timer_kind;
-    ls->timer                                = NULL; /* The event loop reclaims this one-shot after dispatch. */
-    ls->timer_kind                           = kStreamFragmenterTimerNone;
-    if (kind == kStreamFragmenterTimerAssembly)
-    {
-        if (getHRTimeUs() < ls->assembly_deadline_us)
-        {
-            if (! streamfragmenterArmAssemblyTimer(ls->tunnel, ls->line))
-            {
-                LOGW("StreamFragmenter: assembly timer admission refused; closing line");
-                streamfragmenterCloseLine(ls->tunnel, ls->line);
-            }
-            return;
-        }
-        streamfragmenterCandidateFallback(ls->tunnel, ls->line);
-    }
-    else
-        assert(kind == kStreamFragmenterTimerDelay);
-    streamfragmenterDrain(ls->tunnel, ls->line);
+    assert(kind == kStreamFragmenterTimerAssembly || kind == kStreamFragmenterTimerDelay);
+    ls->timer      = NULL; /* The event loop reclaims this one-shot after dispatch. */
+    ls->timer_kind = kStreamFragmenterTimerNone;
+    runIndependentDrain(ls, kind == kStreamFragmenterTimerAssembly);
 }
 
 void streamfragmenterDrain(tunnel_t *t, line_t *l)
 {
+    drain(t, l, false);
+}
+
+static void drain(tunnel_t *t, line_t *l, bool independent)
+{
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
+    /* A timer or wake can dispatch a new flow before its drain resumes. */
     if (ls->draining)
         return;
+    if (wloopDeferPending(&ls->wake))
+    {
+        updatePressure(t, l);
+        return;
+    }
     ls->draining = true;
-    lineRef(l);
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     for (;;)
     {
-        if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
-            streamfragmenterCandidateFallback(t, l);
-        if (! streamfragmenterUpdatePressure(t, l))
-            goto release_line;
-        /* Pressure callbacks can append work or destroy the complete FIFO. */
+        /* Downstream pressure cannot interrupt the drain with reverse
+         * input or Finish. Sample the assembly deadline after the call. */
+        updatePressure(t, l);
         if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
             streamfragmenterCandidateFallback(t, l);
         streamfragmenter_job_t *job = ls->head;
@@ -186,7 +225,7 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
             {
                 LOGW("StreamFragmenter: timer admission refused; closing line");
                 streamfragmenterCloseLine(t, l);
-                goto release_line;
+                return;
             }
             ls->timer_kind = kStreamFragmenterTimerDelay;
             weventSetUserData(ls->timer, ls);
@@ -224,14 +263,19 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
             memoryFree(job->mapped_cuts);
             memoryFree(job);
         }
-        /* Publish remainder ownership and accounting before the handoff. Nested
-         * arrivals append behind it; Finish can release it synchronously. */
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, output) || ls->tunnel != t)
-            goto release_line;
+        /* Publish the remainder before handing off this slice. Let queued
+         * delivery and any feedback run before another delay or local Resume.
+         * During an independent wake, same-direction input can still
+         * exceed the job limit and retire this slot inline. */
+        tunnelNextUpStreamPayload(t, l, output);
+        if (independent && ! lineCanStartWork(l, t))
+            return;
+        if (tunnelDispatchHasFeedback(l) && (ls->head != NULL || ls->source_paused))
+        {
+            streamfragmenterYieldDrain(ls);
+            return;
+        }
     }
     ls->draining = false;
-    streamfragmenterTryBypass(t, l);
-
-release_line:
-    lineUnref(l);
+    streamfragmenterTryTransparent(t, l);
 }

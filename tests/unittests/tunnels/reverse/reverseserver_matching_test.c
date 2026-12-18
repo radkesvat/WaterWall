@@ -7,6 +7,7 @@
 #include "ReverseClient/reverseclient_handshake.h"
 #include "ReverseServer/interface.h"
 #include "application_shutdown.h"
+#include "fixtures/managed_lines.h"
 #include "wloop_internal.h"
 #include "worker_messages.h"
 
@@ -14,7 +15,9 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_QUICK_EXIT, condition, message)
 
-static tunnel_t    *wrapper, *server;
+static tunnel_t    *wrapper, *server, *peers, *bridge;
+static line_t      *observed[16];
+static unsigned     observed_count;
 static line_t      *users[2];
 static line_t      *waiting_spares[3]; /* One spare per source worker, accessed on its owner. */
 static atomic_u32_t activations;
@@ -49,13 +52,12 @@ static void finishSpare(tunnel_t *t, line_t *line)
 {
     discard t;
     require(lineIsOnCurrentWorker(line) && waiting_spares[lineGetWID(line)] == NULL, "spare closed without activation");
-    lineDestroy(line);
 }
 
 static void unexpectedUserFinish(tunnel_t *t, line_t *line)
 {
     discard t;
-    lineDestroy(line);
+    discard line;
     require(false, "server dropped a user while matching live spares");
 }
 
@@ -71,7 +73,14 @@ typedef struct
     operation_t operation;
     unsigned    user;
     atomic_bool done;
+    tunnel_feedback_t applied;
 } request_t;
+
+static void operationApplied(void *userdata)
+{
+    request_t *request = userdata;
+    atomicStoreExplicit(&request->done, true, memory_order_release);
+}
 
 static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
 {
@@ -84,29 +93,36 @@ static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
         line_t *line         = users[request->user];
         users[request->user] = NULL;
         require(lineIsOnCurrentWorker(line), "user closed by a foreign worker");
-        tunnelDownStreamFin(server, line);
-        lineDestroy(line);
+        tunnelCloseFrom(bridge, line, NULL);
     }
     else
     {
-        line_t *line = lineCreateForTunnel(server, worker->wid);
+        line_t *line = twfObservedLine(request->operation == kOpenSpare ? peers : bridge);
+        require(observed_count < ARRAY_SIZE(observed), "too many observed matching lines");
+        observed[observed_count++] = line;
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
         if (request->operation == kOpenSpare)
         {
             waiting_spares[worker->wid] = line;
-            require(lineCallWithRef(line, tunnelUpStreamInit, wrapper), "reverse Init failed");
+            require(lineCallWithRef(line, tunnelNextUpStreamInit, peers), "reverse Init failed");
             sbuf_t *buf = bufferpoolGetSmallBuffer(worker->buffer_pool);
             sbufWrite(buf, reverseclientHandshakeBytes, reverseclientHandshakeLength);
             sbufSetLength(buf, reverseclientHandshakeLength);
-            tunnelUpStreamPayload(wrapper, line, buf);
+            tunnelNextUpStreamPayload(peers, line, buf);
+            // The handshake may wait behind Est. Publish readiness only
+            // after this worker has submitted its reservation and transfer.
+            require(tunnelAfterFeedback(line, &request->applied, operationApplied, request),
+                    "spare handshake publication refused");
+            return;
         }
         else
         {
             users[request->user] = line;
-            require(lineCallWithRef(line, tunnelDownStreamInit, server), "user Init failed");
+            tunnelSelectUpStreamInit(bridge, line, server);
+            require(lineCanStartWork(line, bridge) && lineTunnelIsAttached(line, server), "user Init failed");
         }
     }
-    atomicStoreExplicit(&request->done, true, memory_order_release);
+    operationApplied(request);
 }
 
 /* Wait for this action alone. In particular, do not pump worker 0 while a
@@ -138,8 +154,22 @@ static void awaitActivations(uint32_t count, const char *failure)
 static void awaitCleanup(void)
 {
     master_pool_t *pool = server->chain->masterpool_line_pool;
-    for (unsigned i = 0; i < 5000 && masterpoolGetCheckedOut(pool) != 0; ++i)
+    for (unsigned i = 0; i < 5000; ++i)
+    {
+        bool settled = masterpoolGetCheckedOut(pool) == observed_count;
+        for (unsigned n = 0; n < observed_count && settled; ++n)
+            settled = atomicLoadU32(&observed[n]->refc) == 1;
+        if (settled)
+            break;
         discard wloopProcessEvents(getWorkerLoop(0), 1);
+    }
+    for (unsigned n = 0; n < observed_count; ++n)
+    {
+        require(atomicLoadU32(&observed[n]->refc) == 1 && ! lineIsAlive(observed[n]),
+                "matching retained a participant");
+        lineUnref(observed[n]);
+    }
+    observed_count = 0;
     require(masterpoolGetCheckedOut(pool) == 0, "matching retained user, spare or PipeTunnel companion lines");
     atomicStoreU32(&activations, 0);
 }
@@ -155,28 +185,24 @@ int main(void)
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     node_t node      = nodeReverseServerGet();
     wrapper          = node.createHandle(&node);
-    tunnel_t *peers  = tunnelCreate(NULL, 0, 0);
-    tunnel_t *bridge = tunnelCreate(NULL, 0, 0);
+    peers            = tunnelCreate(NULL, 0, 0);
+    bridge           = tunnelCreate(NULL, 0, 0);
     require(wrapper && peers && bridge, "endpoint construction failed");
     peers->fnEstD     = established;
     peers->fnPauseD   = pressure;
     peers->fnResumeD  = pressure;
     peers->fnPayloadD = receiveActivation;
     peers->fnFinD     = finishSpare;
-    bridge->fnEstU    = established;
-    bridge->fnPauseU  = pressure;
-    bridge->fnResumeU = pressure;
-    bridge->fnFinU    = unexpectedUserFinish;
+    bridge->fnEstD    = established;
+    bridge->fnPauseD  = pressure;
+    bridge->fnResumeD = pressure;
+    bridge->fnFinD    = unexpectedUserFinish;
 
-    tunnel_chain_t *chain = tunnelchainCreate(getWorkersCount());
-    wrapper->onChain(wrapper, chain);
-    server = wrapper->next;
+    server = *(tunnel_t **) tunnelGetState(wrapper);
     tunnelBind(peers, wrapper);
-    tunnelBind(server, bridge);
-    uint32_t offset = 0;
-    wrapper->onIndex(wrapper, 0, &offset);
-    server->onIndex(server, 1, &offset);
-    tunnelchainFinalize(chain);
+    tunnelBind(wrapper, server);
+    tunnel_t       *path[] = {peers, wrapper, server, bridge};
+    tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, getWorkersCount());
     wrapper->onStart(wrapper);
     server->onStart(server);
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
@@ -223,18 +249,17 @@ int main(void)
     line_t *retiring = waiting_spares[0];
     require(retiring != NULL, "spare activated before worker 0 could process the request");
     waiting_spares[0] = NULL;
-    tunnelUpStreamFin(wrapper, retiring);
-    lineDestroy(retiring);
+    tunnelCloseFrom(peers, retiring, NULL);
     awaitActivations(1, "worker did not retry after the first spare closed");
     runOn(2, kCloseUser, 0);
     awaitCleanup();
 
     require(! applicationShutdownWasRequested() && requestProgramShutdown(0), "unexpected shutdown");
     globalstateRunShutdownSequence();
+    twfChainDestroy(chain);
     wrapper->onDestroy(wrapper, wwLifecycleProcessShutdown());
     tunnelDestroy(peers);
     tunnelDestroy(bridge);
-    tunnelchainDestroy(chain);
     memoryFree(node.type);
     destroyGlobalState();
     return 0;

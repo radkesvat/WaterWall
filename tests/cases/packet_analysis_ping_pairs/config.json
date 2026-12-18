@@ -1,0 +1,54 @@
+{
+  "name": "packet-analysis-ping-pairs",
+  "nodes": [
+    {
+      "name": "sender",
+      "type": "PacketGenerator",
+      "settings": {
+        "source-ipv4-range": "198.51.100.0/31",
+        "dest-ipv4": "203.0.113.10",
+        "protocol-number": "UDP",
+        "src-port": 26000,
+        "dest-port": 26001,
+        "duration-ms": 100,
+        "packets-per-ip": 3
+      },
+      "next": "ping-client"
+    },
+    {
+      "name": "ping-client",
+      "type": "PingClient",
+      "settings": {"identifier": 25},
+      "next": "ping-server"
+    },
+    {
+      "name": "ping-server",
+      "type": "PingServer",
+      "settings": {"send-replies": true},
+      "next": "ping6-client"
+    },
+    {
+      "name": "ping6-client",
+      "type": "Ping6Client",
+      "settings": {"identifier": 26},
+      "next": "ping6-server"
+    },
+    {
+      "name": "ping6-server",
+      "type": "Ping6Server",
+      "settings": {"send-replies": true},
+      "next": "receiver"
+    },
+    {
+      "name": "receiver",
+      "type": "PacketCounter",
+      "settings": {
+        "source-ipv4-range": "198.51.100.0/31",
+        "protocol-number": "UDP",
+        "expected-packets-per-ip": 3,
+        "report-after-ms": 900,
+        "output-file": "packet-counter-report.txt"
+      }
+    }
+  ]
+}

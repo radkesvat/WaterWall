@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseserverTunnelUpStreamFinish(tunnel_t *t, line_t *reverse_line)
+void reverseserverTunnelUpStreamFinish(tunnel_t *t, line_t *line)
 {
-    reverseserverFinishHalf(t, reverse_line);
+    reverseserverFinishHalf(t, line);
 }

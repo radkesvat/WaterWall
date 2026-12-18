@@ -48,6 +48,6 @@ void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void headerclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void headerclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 
-void headerclientLinestateDestroy(headerclient_lstate_t *ls);
+void headerclientLinestateDestroy(tunnel_t *t, line_t *l);
 
 bool headerclientLoadSettings(headerclient_tstate_t *ts, const cJSON *settings);

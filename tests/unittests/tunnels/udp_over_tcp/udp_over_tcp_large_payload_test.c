@@ -12,17 +12,18 @@
  */
 /* Source protocol metadata never changes datagram framing or size limits. */
 #ifdef TEST_UOT_SERVER
+#include "UdpOverTcpServer/interface.h"
 #include "UdpOverTcpServer/structure.h"
-#define createUot       udpovertcpserverTunnelCreate
-#define destroyUotState udpovertcpserverLinestateDestroy
-typedef udpovertcpserver_lstate_t uot_lstate_t;
+#define nodeGet        nodeUdpOverTcpServerGet
+#define encodeDatagram tunnelDownStreamPayload
 #else
+#include "UdpOverTcpClient/interface.h"
 #include "UdpOverTcpClient/structure.h"
-#define createUot       udpovertcpclientTunnelCreate
-#define destroyUotState udpovertcpclientLinestateDestroy
-typedef udpovertcpclient_lstate_t uot_lstate_t;
+#define nodeGet        nodeUdpOverTcpClientGet
+#define encodeDatagram tunnelUpStreamPayload
 #endif
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "loggers/network_logger.h"
 
 static uint32_t expected_length;
@@ -66,25 +67,27 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
     twfWorkerEnvSetup(&env, LARGE_BUFFER_SIZE_RAM_HIGH, 32);
     twf_trace_t trace = {0};
     tunnel_t   *prev  = twfCreatePrevTunnel(&trace);
-    tunnel_t   *uot   = createUot(NULL);
+    node_t      descriptor = nodeGet();
+    tunnel_t   *uot        = descriptor.createHandle(&descriptor);
     tunnel_t   *next  = twfCreateNextTunnel(&trace);
     twfRequire(uot != NULL, "could not create UOT");
-    tunnel_chain_t chain = {0};
-    uot->chain           = &chain;
     tunnelBind(prev, uot);
     tunnelBind(uot, next);
-    line_t *line = twfLineCreate(uot->lstate_size);
+    tunnel_t       *path[] = {prev, uot, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line   = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    uot->fnInitU(uot, line);
+    tunnelNextUpStreamInit(prev, line);
 #ifdef TEST_UOT_SERVER
     twfRequire(lineGetDestinationAddressContext(line)->proto_udp && ! lineGetDestinationAddressContext(line)->proto_tcp,
                "UOT server did not initialize UDP destination");
     prev->fnPayloadD = encodedSink;
 #else
+    twfRequire(lineGetDestinationAddressContext(line)->proto_tcp && ! lineGetDestinationAddressContext(line)->proto_udp,
+               "UOT client did not initialize TCP destination");
     next->fnPayloadU = encodedSink;
 #endif
-    uot_lstate_t *ls    = lineGetState(line, uot);
     sbuf_t       *input = bufferpoolGetLargeBuffer(env.pool);
     uint8_t      *raw   = sbufGetMutablePtr(input);
     for (uint32_t i = 0; i < length; ++i)
@@ -94,11 +97,7 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
     payload_calls   = 0;
     captured_log[0] = '\0';
     drop_reports    = 0;
-#ifdef TEST_UOT_SERVER
-    uot->fnPayloadD(uot, line, input);
-#else
-    uot->fnPayloadU(uot, line, input);
-#endif
+    encodeDatagram(uot, line, input);
     const bool accepted = length <= kMaxAllowedUDPPacketLength;
     twfRequire(payload_calls == (accepted ? 1U : 0U),
                "UOT emitted multiple callbacks or accepted an oversized datagram");
@@ -114,18 +113,16 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
         /* A second event is aggregated and must be reported by line cleanup. */
         sbuf_t *second = bufferpoolGetLargeBuffer(env.pool);
         sbufSetLength(second, length);
-#ifdef TEST_UOT_SERVER
-        uot->fnPayloadD(uot, line, second);
-#else
-        uot->fnPayloadU(uot, line, second);
-#endif
+        encodeDatagram(uot, line, second);
         twfRequire(drop_reports == 1, "UOT repeated datagram rejection flooded diagnostics");
     }
-    destroyUotState(ls);
+    tunnelCloseFrom(prev, line, NULL);
     twfRequire(accepted ? drop_reports == 0 : drop_reports == 2 && strstr(captured_log, "total_drops=2") != NULL,
                "UOT final drop summary lost pending rejections or logged accepted data");
-    twfLineDestroy(line);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(uot);
+    memoryFree(descriptor.type);
     tunnelDestroy(prev);
     tunnelDestroy(next);
     twfRequireNoLeakedBuffers();

@@ -45,6 +45,7 @@ static void onLingerExpire(local_idle_item_t *item)
     tcp_adapter_linger_t *linger = item->userdata;
     item->userdata               = NULL;
     linger->idle                 = NULL;
+    linger->table                = NULL;
     // Stop and expiry discard any pending output without extending the deadline.
     wioFree(linger->io);
 }

@@ -8,19 +8,17 @@ void httpproxyserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     hps_session_t *s  = ls->session;
     hps_tstate_t  *ts = tunnelGetState(t);
     assert(s && ! ls->child);
-    if (ts->workers[lineGetWID(l)].quiescing)
+    if (s->phase == kHpsClosed || ts->workers[lineGetWID(l)].quiescing)
     {
         lineReuseBuffer(l, buf);
         return;
     }
     hps_direction_state_t *up = &s->directions[kHpsUpstream];
     hpsRetain(s);
-    lineRef(l);
-    ++up->receiving;
+    up->receiving = true;
     hpsAcceptPayload(s, l, buf, kHpsUpstream);
-    --up->receiving;
+    up->receiving = false;
     hpsPump(s);
-    lineUnref(l);
     hpsRelease(s);
 }
 
@@ -66,7 +64,7 @@ bool hpsProcessRequest(hps_session_t *s)
         lineMarkFallback(s->client);
         up->header_at = down->header_at = 0;
         if (! hpsQueueOutput(s, kHpsUpstream, original, (size_t) n))
-            hpsClose(s, false);
+            hpsClose(s);
         error = 0;
     }
     else if (! error)
@@ -83,8 +81,8 @@ bool hpsProcessRequest(hps_session_t *s)
                      identity.user_id == s->identity.user_id && ! stringCompare(key, s->credentials);
         if (! reuse)
         {
-            hpsCloseChild(s, false);
-            if (! hpsIsActive(s))
+            hpsCloseChild(s);
+            if (s->phase == kHpsClosed)
                 goto cleanup;
         }
         s->http10          = h.http10;

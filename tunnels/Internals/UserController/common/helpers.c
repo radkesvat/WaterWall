@@ -287,15 +287,12 @@ static void usercontrollerRecheck(tunnel_t *t, wid_t wid, uint64_t id)
     while (i < ws->line_count)
     {
         line_t *line = ws->lines[i];
-        if (UNLIKELY(! lineIsAlive(line)))
+        /* A pending cleanup still owns its inventory reference. */
+        if (! lineCanStartWork(line, t))
         {
-            ws->line_count -= 1U;
-            ws->lines[i]              = ws->lines[ws->line_count];
-            ws->lines[ws->line_count] = NULL;
-            lineUnref(line);
+            ++i;
             continue;
         }
-
         usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
         assert(ls->registered && ls->managed);
 
@@ -364,9 +361,9 @@ void usercontrollerPostRecheck(tunnel_t *t, uint64_t id)
                 wid, usercontrollerRecheckOnWorker, usercontrollerRecheckCanceled, t, slot, NULL) !=
             kWorkerMessageSubmitAccepted)
         {
-            /* Synchronous cleanup cleared the slot. Delivery remains gated
-             * and the periodic sweep covers idle lines on queue refusal. */
-            assert(atomicLoadU64(slot) == 0);
+            /* Cancellation already cleared this submission. Another policy
+             * writer can have claimed the slot again before we return. */
+            continue;
         }
     }
 }
@@ -403,32 +400,24 @@ static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)
 void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin_t origin)
 {
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
-    if (ls->phase == kUserControllerFlushingToPrev || ls->phase == kUserControllerFlushingToNext)
-    {
-        /* Both shapers are quiesced. Only the receiver can send Finish during final Payload. */
-        assert(origin == (ls->phase == kUserControllerFlushingToNext ? kUserControllerCloseFromNext
-                                                                     : kUserControllerCloseFromPrev));
-        usercontrollerLinestateDestroy(t, l);
-        return;
-    }
     assert(ls->phase == kUserControllerOpen);
     if (origin == kUserControllerCloseInternal)
     {
+        if (! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
+        {
+            tunnelCloseFrom(t, l, usercontrollerLinestateDestroy);
+            return;
+        }
         const bool owner_next = ls->started_from_next;
         usercontrollerLinestateDestroy(t, l);
         usercontrollerFinishNeighbor(t, l, ! owner_next);
         usercontrollerFinishNeighbor(t, l, owner_next);
         return;
     }
-
     const bool next = origin == kUserControllerCloseFromPrev;
-    ls->phase       = next ? kUserControllerFlushingToNext : kUserControllerFlushingToPrev;
-    lineRef(l);
+    /* The public promotion helper can still run outside dispatch. */
+    ls->phase = kUserControllerClosed;
     usercontrollerFlushAccepted(t, l, next);
-    if (lineIsAlive(l) && ls->phase != kUserControllerClosed)
-    {
-        usercontrollerLinestateDestroy(t, l);
-        usercontrollerFinishNeighbor(t, l, next);
-    }
-    lineUnref(l);
+    usercontrollerLinestateDestroy(t, l);
+    usercontrollerFinishNeighbor(t, l, next);
 }

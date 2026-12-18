@@ -2,13 +2,14 @@
  * Covers: decoded TCP/UDP worker ownership, checksum requests and packet lifetime.
  * Setup: real worker queues, packet-line identities and shared fragment table.
  * Cases: cross/same/single-worker delivery; opaque and normal-line pass-through;
- * admission refusal, foreign cancellation, dead target, late fragments and shutdown.
+ * admission refusal, foreign cancellation, bypassed target, per-packet routes, late fragments and shutdown.
  * Limits: kernel queue selection and decoder wire formats have separate coverage.
  * CTest: waterwall.packet_affinity_unit
  */
 #include "devices/device_flow_affinity.h"
 #include "devices/device_packet_checksum_internal.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 #include "loggers/internal_logger.h"
 #include "packet_affinity.h"
 #include "packet_batch.h"
@@ -43,12 +44,15 @@ typedef struct affinity_fixture_s
     uint16_t                   ids[1024];
     bool                       receiving;
     bool                       close_after_first;
+    bool                       bypass_after_first;
+    unsigned                   replies;
     packet_batch_participant_t participant;
     unsigned                   batch_begins;
     unsigned                   batch_ends;
     sbuf_t                    *retained;
     sbuf_t                    *nested;
     bool                       check_fragment_checksum;
+    bool                       check_routes;
 } affinity_fixture_t;
 
 typedef struct forward_call_s
@@ -109,6 +113,20 @@ static void receivePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     fixture->ids[index]       = GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 4);
     fixture->requested        = packettunnelTakeChecksumRequest(buf);
     fixture->requests[index]  = fixture->requested;
+    if (fixture->check_routes)
+    {
+        routing_context_t *route    = &line->routing_context;
+        const unsigned     expected = 31 + index;
+        twfRequire(route->src_ctx.port == expected && route->dest_ctx.port == 2 * expected &&
+                       route->local_listener_port == 3 * expected && route->peer_source_port == 4 * expected,
+                   "queued packet used the destination worker or another packet's route");
+        twfRequire(route->src_ctx.domain != NULL && route->src_ctx.domain[0] == (char) ('a' + index) &&
+                       ! route->src_ctx.domain_constant && route->dest_ctx.domain != NULL &&
+                       route->dest_ctx.domain[0] == (char) ('A' + index) && addresscontextIsIp(&route->dest_ctx),
+                   "queued packet lost a borrowed name or numeric endpoint observation");
+        // Mutations during delivery must not alter either worker's persistent route.
+        routingcontextReset(route);
+    }
     if (fixture->check_fragment_checksum)
     {
         const uint8_t *bytes = sbufGetRawPtr(buf);
@@ -130,8 +148,20 @@ static void receivePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     }
     if (fixture->close_after_first && fixture->delivered == 1)
         discard wloopCloseNormalAdmission(getCurrentWorkerLoop());
+    if (fixture->bypass_after_first && fixture->delivered == 1)
+        tunnelBypassLine(t, line);
     fixture->receiving = false;
     lineReuseBuffer(line, buf);
+}
+
+static void setupChain(affinity_fixture_t *fixture, tunnel_t **path, uint16_t count)
+{
+    // Install a specialized path only before publishing the first packet.
+    if (fixture->chain != NULL)
+        twfChainDestroy(fixture->chain);
+    fixture->chain = twfChainCreateForWorkers(path, count, true, fixture->env.count);
+    for (wid_t wid = 0; wid < fixture->env.count; ++wid)
+        fixture->lines[wid] = tunnelchainGetWorkerPacketLine(fixture->chain, wid);
 }
 
 static void setup(affinity_fixture_t *fixture, wid_t workers)
@@ -143,15 +173,7 @@ static void setup(affinity_fixture_t *fixture, wid_t workers)
     fixture->tunnel = tunnelCreate(NULL, sizeof(affinity_fixture_t *), 0);
     twfRequire(fixture->tunnel != NULL, "could not create decoder fixture");
     *(affinity_fixture_t **) tunnelGetState(fixture->tunnel) = fixture;
-    fixture->chain                                           = tunnelchainCreate(workers);
-    fixture->chain->packet_lines                             = fixture->lines;
-    fixture->tunnel->chain                                   = fixture->chain;
-    for (wid_t wid = 0; wid < workers; ++wid)
-    {
-        fixture->lines[wid]                 = twfLineCreate(0);
-        fixture->lines[wid]->wid            = wid;
-        fixture->lines[wid]->is_packet_line = true;
-    }
+    setupChain(fixture, &fixture->tunnel, 1);
     fixture->affinity = packetAffinityCreate(fixture->tunnel, receivePacket);
     twfRequire(fixture->affinity != NULL, "could not create packet affinity");
 }
@@ -162,11 +184,11 @@ static void teardown(affinity_fixture_t *fixture)
     for (wid_t wid = 0; wid < fixture->env.count; ++wid)
     {
         twfRequire(twfLineRefCount(fixture->lines[wid]) == 1, "queued packet retained its target line");
-        twfLineDestroy(fixture->lines[wid]);
+        twfRequire(lineIsAlive(fixture->lines[wid]), "affinity destroyed the worker packet line");
     }
     twfRequire(g_twf_buffers.live_count == 0, "decoded packet was neither delivered nor discarded");
     tunnelDestroy(fixture->tunnel);
-    memoryFree(fixture->chain);
+    tunnelchainDestroy(fixture->chain);
     tosWorkerEnvTeardown(&fixture->env);
 }
 
@@ -218,11 +240,55 @@ static void caseWorkerSelection(void)
     twfRequire(fixture.delivered == before + 1 && fixture.last_wid == 0, "same-worker delivery was queued");
     forwardPacket(fixture.affinity, fixture.lines[0], makePacket(50, 0, false, false));
     twfRequire(fixture.delivered == before + 2 && fixture.last_wid == 0, "opaque input was redistributed");
-    line_t *normal = twfLineCreate(0);
+    line_t *normal = twfObservedLine(fixture.tunnel);
     forwardPacket(fixture.affinity, normal, makePacket(17, 3, false, false));
     twfRequire(fixture.delivered == before + 3 && fixture.last_wid == 0, "normal line escaped its owner");
-    twfLineDestroy(normal);
+    tunnelCloseFrom(fixture.tunnel, normal, NULL);
+    twfReleaseObservedLine(normal);
     teardown(&fixture);
+}
+
+static void submitRoutedPacket(affinity_fixture_t *fixture, unsigned index, sbuf_t *buf)
+{
+    line_t            *source      = fixture->lines[getCurrentWorkerWID()];
+    routing_context_t *route       = &source->routing_context;
+    char               borrowed[]  = {(char) ('a' + index), 0};
+    uint8_t            observed[]  = {(uint8_t) ('A' + index), 0};
+    route->src_ctx.domain          = borrowed;
+    route->src_ctx.domain_len      = 1;
+    route->src_ctx.domain_constant = true;
+    const uint16_t port            = (uint16_t) (31 + index);
+    route->src_ctx.port            = port;
+    route->local_listener_port     = 3 * port;
+    route->peer_source_port        = 4 * port;
+    twfRequire(addresscontextSetIpAddressPort(&route->dest_ctx, "192.0.2.14", 2 * port) &&
+                   addresscontextSetObservedDomain(&route->dest_ctx, observed, 1),
+               "failed to prepare a routed test packet");
+    forwardPacket(fixture->affinity, source, buf);
+    borrowed[0] = 'x';
+    routingcontextReset(route);
+}
+
+static void casePacketRoutes(void)
+{
+    affinity_fixture_t fixture;
+    setup(&fixture, 4);
+    fixture.check_routes = true;
+    testWorkerBindWID(2);
+    fixture.lines[2]->routing_context.local_listener_port = 19;
+    testWorkerBindWID(0);
+    submitRoutedPacket(&fixture, 0, makePacket(17, 2, false, false));
+    submitRoutedPacket(&fixture, 1, makePacket(17, 2, true, true));
+    testWorkerBindWID(1);
+    submitRoutedPacket(&fixture, 2, makePacket(17, 2, true, false));
+    submitRoutedPacket(&fixture, 3, makePacket(17, 2, false, false));
+    twfRequire(fixture.delivered == 0, "queued packet ran on its source worker");
+    tosPumpWorker(&fixture.env, 2);
+    testWorkerBindWID(2);
+    twfRequire(fixture.delivered == 4 && fixture.lines[2]->routing_context.local_listener_port == 19,
+               "route restoration overwrote the destination worker's live context");
+    submitRoutedPacket(&fixture, 4, makePacket(17, 2, true, true));
+    teardown(&fixture); // Incomplete datagram still owns its route.
 }
 
 static void caseFragmentFlow(void)
@@ -257,11 +323,18 @@ static void caseSettlement(unsigned mode)
 {
     affinity_fixture_t fixture;
     setup(&fixture, 4);
+    tunnel_t *previous = tunnelCreate(NULL, 0, 0);
+    tunnel_t *next     = tunnelCreate(NULL, 0, 0);
+    twfRequire(previous != NULL && next != NULL, "could not create packet neighbors");
+    tunnelBind(previous, fixture.tunnel);
+    tunnelBind(fixture.tunnel, next);
+    tunnel_t *path[] = {previous, fixture.tunnel, next};
+    setupChain(&fixture, path, ARRAY_SIZE(path));
     if (mode == 0)
         workerMessagesCloseAdmission(&fixture.env.workers[2]);
     sbuf_t *packet = makePacket(6, 2, false, false);
     sbufSetRecalculateChecksum(packet, true);
-    forwardPacket(fixture.affinity, fixture.lines[0], packet);
+    submitRoutedPacket(&fixture, 0, packet);
     if (mode == 1)
     {
         /* Admission closes before execution; cleanup runs on a foreign thread
@@ -273,10 +346,21 @@ static void caseSettlement(unsigned mode)
     }
     else if (mode == 2)
     {
-        fixture.lines[2]->alive = false;
+        testWorkerBindWID(2);
+        tunnelBypassLine(fixture.tunnel, fixture.lines[2]);
+        testWorkerBindWID(0);
         tosPumpWorker(&fixture.env, 2);
     }
-    twfRequire(fixture.delivered == 0, "refused/canceled/dead-target packet reached a continuation");
+    else if (mode == 3)
+    {
+        fixture.bypass_after_first = true;
+        submitRoutedPacket(&fixture, 1, makePacket(6, 2, false, false));
+        tosPumpWorker(&fixture.env, 2);
+    }
+    twfRequire(fixture.delivered == (mode == 3 ? 1U : 0U),
+               "refused/canceled/bypassed-target packet reached a continuation");
+    tunnelDestroy(previous);
+    tunnelDestroy(next);
     teardown(&fixture);
 }
 
@@ -444,6 +528,19 @@ static void     receiveFinish(tunnel_t *t, line_t *line)
     ++finishes;
 }
 
+static void receiveAndReply(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    receivePacket(t, line, buf);
+    tunnelPrevDownStreamPause(t, line);
+}
+
+static void receiveReply(tunnel_t *t, line_t *line)
+{
+    affinity_fixture_t *fixture = *(affinity_fixture_t **) tunnelGetState(t);
+    twfRequire(lineGetWID(line) == 2 && fixture->batch_ends == 1, "reply interrupted the destination packet batch");
+    ++fixture->replies;
+}
+
 static void caseDirectionalTunnel(flow_affinity_direction_t direction)
 {
     affinity_fixture_t fixture;
@@ -455,12 +552,12 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     twfRequire(previous != NULL, "could not create opposite-direction observer");
     *(affinity_fixture_t **) tunnelGetState(previous) = &fixture;
     previous->fnPayloadD                              = receivePacket;
-    fixture.tunnel->fnPayloadU                        = receivePacket;
-    helper->chain                                     = fixture.chain;
-    helper->prev                                      = previous;
-    helper->next                                      = fixture.tunnel;
-    previous->next                                    = helper;
-    fixture.tunnel->prev                              = helper;
+    previous->fnPauseD                                = receiveReply;
+    fixture.tunnel->fnPayloadU = direction == kFlowAffinityUpstream ? receiveAndReply : receivePacket;
+    tunnelBind(previous, helper);
+    tunnelBind(helper, fixture.tunnel);
+    tunnel_t *path[] = {previous, helper, fixture.tunnel};
+    setupChain(&fixture, path, ARRAY_SIZE(path));
     if (direction == kFlowAffinityUpstream)
     {
         tunnelUpStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 1));
@@ -476,6 +573,7 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     tosPumpWorker(&fixture.env, 2);
     twfRequire(fixture.delivered == 2 && fixture.last_wid == 2 && fixture.ids[1] == 1,
                "selected helper direction did not establish flow ownership");
+    twfRequire(fixture.replies == (direction == kFlowAffinityUpstream ? 1U : 0U), "missing or duplicated packet reply");
     /* A terminal packet neighbor may finish this worker lane while an older
      * payload is queued. Nothing may arrive toward that side afterwards. */
     finishes               = 0;
@@ -524,11 +622,13 @@ int main(void)
     caseInheritedBatch();
     testCaseSet("packet affinity same-worker closed admission");
     caseSameWorkerClosed();
+    testCaseSet("packet affinity queued routes and staged fragment metadata");
+    casePacketRoutes();
     testCaseSet("packet affinity worker selection");
     caseWorkerSelection();
     testCaseSet("packet affinity fragments");
     caseFragmentFlow();
-    for (unsigned mode = 0; mode < 3; ++mode)
+    for (unsigned mode = 0; mode < 4; ++mode)
     {
         testCaseSet("packet affinity settlement");
         caseSettlement(mode);

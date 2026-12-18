@@ -1,15 +1,10 @@
 #include "structure.h"
 
-void speedlimitDownstreamDrainTimerCallback(wtimer_t *timer)
-{
-    trafficshaperTimerCallback(timer);
-}
-
 void speedlimitTunnelDownStreamPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
 {
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     speedlimit_lstate_t *state    = lineGetState(line, tunnel);
-    if (state->close_phase != kSpeedLimitOpen)
+    if (line->is_packet_line && state->line == NULL)
     {
         lineReuseBuffer(line, buffer);
         return;

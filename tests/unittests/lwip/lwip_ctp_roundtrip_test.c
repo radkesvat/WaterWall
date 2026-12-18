@@ -14,6 +14,7 @@
 #include "ConnectionToPackets/structure.h"
 #include "PacketsToConnection/interface.h"
 #include "devices/device_flow_affinity.h"
+#include "fixtures/managed_lines.h"
 #include "port_registry.h"
 #include "worker_messages.h"
 
@@ -62,12 +63,8 @@ static void closeClient(wid_t wid, unsigned protocol)
 {
     line_t *line = clients[wid][protocol];
     CHECK(line != NULL && lineIsAlive(line));
-    lineRef(line);
-    tunnelNextUpStreamFinish(source, line);
-    CHECK(lineIsAlive(line));
-    lineDestroy(line);
-    lineUnref(line);
     clients[wid][protocol] = NULL;
+    tunnelCloseFrom(source, line, NULL);
 }
 void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *ctx)
 {
@@ -123,7 +120,7 @@ static void queueStaleUdpReply(line_t *line)
     PUT_BE16(p + 24, 16);
     memcpy(p + 28, "stale001", 8);
     CHECK(calcFullPacketChecksum(p, 36));
-    ctpTunnelDownStreamPayload(ctp, packet_line, buf);
+    tunnelPrevDownStreamPayload(wire, packet_line, buf);
     const uint64_t    old_generation = ls->generation;
     ww_lwip_engine_t *previous;
     CHECK(wwLwipEngineEnter(ls->engine, &previous));
@@ -145,13 +142,22 @@ static void queueStaleUdpReply(line_t *line)
     wwLwipEngineLeave(ls->engine, previous);
 }
 
+static void sendUdpRequest(tunnel_t *t, line_t *l)
+{
+    // Begin outside a normal-line callback. The old generation must reach
+    // the CTP packet reader before the fixture replaces its registration.
+    queueStaleUdpReply(l);
+    tunnelNextUpStreamPayload(t, l, bytes(l, "udp-echo"));
+}
+
 static void sourceEst(tunnel_t *t, line_t *l)
 {
     CHECK(t == source && wwLwipEngineCurrent() == NULL && currentThreadOwnsWorker(lineGetWID(l)));
-    if (protocolOf(l) == 1)
-        queueStaleUdpReply(l);
     ++established[lineGetWID(l)];
-    tunnelNextUpStreamPayload(t, l, bytes(l, protocolOf(l) == 0 ? "tcp-echo" : "udp-echo"));
+    if (protocolOf(l) == 1)
+        CHECK(lineScheduleTask(l, sendUdpRequest, t, NULL) == kLineTaskSubmitAcceptedAsync);
+    else
+        tunnelNextUpStreamPayload(t, l, bytes(l, "tcp-echo"));
 }
 
 static void udpLengthMatrix(line_t *line)
@@ -183,7 +189,7 @@ static void udpLengthMatrix(line_t *line)
         memcpy(p + 28, udp_length_payload, row->available - 8);
         CHECK(calcFullPacketChecksum(p, length));
         udpLengthSetHeader(p, input);
-        ctpTunnelDownStreamPayload(ctp, packet_line, buf);
+        tunnelPrevDownStreamPayload(wire, packet_line, buf);
         CHECK(lineIsAlive(packet_line));
         CHECK(ls->flow_registered && ls->generation == udp_length_generation[wid]);
     }
@@ -224,7 +230,6 @@ static void sourceFinish(tunnel_t *t, line_t *l)
 {
     CHECK(t == source);
     clients[lineGetWID(l)][protocolOf(l)] = NULL;
-    lineDestroy(l);
 }
 static void echoInit(tunnel_t *t, line_t *l)
 {
@@ -327,12 +332,12 @@ static void openClients(wid_t wid)
     IP_ADDR4(&remote, 10, 90, 0, 2);
     for (unsigned proto = 0; proto < 2; ++proto)
     {
-        line_t *l           = lineCreate(tunnelchainGetLinePools(chain), wid);
+        line_t *l           = lineCreateForTunnel(source, wid);
         clients[wid][proto] = l;
         addresscontextSetIpPortProtocol(
             lineGetDestinationAddressContext(l), &remote, ports[proto], proto == 0 ? 6 : 17);
-        tunnelNextUpStreamInit(source, l);
-        CHECK(lineIsAlive(l));
+        CHECK(lineCallWithRef(l, tunnelNextUpStreamInit, source));
+        CHECK(lineCanStartWork(l, source));
         ctp_lstate_t *ls = lineGetState(l, ctp);
         CHECK(ls->flow_registered && ls->engine == wwLwipRuntimeGet(wid));
         local_ports[wid][proto] = ls->flow_key.local_port;
@@ -430,18 +435,8 @@ int main(void)
     tunnelBind(ctp, wire);
     tunnelBind(wire, ptc);
     tunnelBind(ptc, echo);
-    chain = tunnelchainCreate(2);
-    CHECK(chain);
-    chain->contains_packet_node = true;
-    tunnel_t *nodes[]           = {source, resolver, ctp, wire, ptc, echo};
-    for (unsigned i = 0; i < 6; ++i)
-    {
-        nodes[i]->chain = chain;
-        // Resolver bypass must clear only its own bit in this synthetic chain.
-        tunnelDefaultOnIndex(nodes[i], (uint16_t) i, &chain->sum_line_state_size);
-    }
-    tunnelchainFinalize(chain);
-    CHECK(chain->finalized);
+    tunnel_t *nodes[] = {source, resolver, ctp, wire, ptc, echo};
+    chain             = twfChainCreateForWorkers(nodes, 6, true, 2);
     ptc->onStart(ptc);
     ctp->onStart(ctp);
     for (wid_t i = 0; i < 2; ++i)

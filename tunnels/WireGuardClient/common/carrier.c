@@ -1,9 +1,54 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
+static void afterCarrierFeedback(void *userdata)
+{
+    wireguardclient_tstate_t *state = userdata;
+    if (wireguardclientReadyForData(state))
+    {
+        wireguardclientFlushPending(state);
+        wireguardclientStartPendingHandshake(state);
+    }
+}
+
+void wireguardclientWaitForCarrier(wireguardclient_tstate_t *state)
+{
+    /* Repeated requests share the carrier's decision, even over a yield.
+     * On shutdown or abort the FIFO remains owned by the client. */
+    const bool waiting = tunnelAfterFeedback(state->carrier, &state->feedback, afterCarrierFeedback, state);
+    discard    waiting;
+}
+
+/* A payload received on this carrier can immediately generate a protocol
+ * response. Only the independent producer must wait for prior feedback.
+ * In particular, do not consume keys, retry windows or another FIFO entry
+ * while a queued Init, Pause or Finish can still change this carrier. */
+static bool settleCarrier(wireguardclient_tstate_t *state)
+{
+    line_t *line = state->carrier;
+    if (line == NULL || tunnelFeedbackPending(&state->feedback) || ! atomicLoad(&state->dispatch.open) ||
+        ! lineCanStartWork(line, state->tunnel))
+        return false;
+    if (! tunnelDispatchCanStartBatch(line))
+    {
+        wireguardclientWaitForCarrier(state);
+        return false;
+    }
+    wireguardclient_carrier_phase_t *phase = lineGetState(line, state->tunnel);
+    assert(*phase != kCarrierUnused);
+    *phase = kCarrierOpen;
+    return true;
+}
+
+bool wireguardclientReadyForData(wireguardclient_tstate_t *state)
+{
+    return settleCarrier(state) && ! state->paused;
+}
+
 bool wireguardclientCarrierWritable(wireguardclient_tstate_t *state)
 {
-    if (state->carrier == NULL || state->paused || ! atomicLoad(&state->dispatch.open))
+    if (state->carrier == NULL || state->paused || ! atomicLoad(&state->dispatch.open) ||
+        ! lineCanStartWork(state->carrier, state->tunnel))
         return false;
     const wireguardclient_carrier_phase_t *phase = lineGetState(state->carrier, state->tunnel);
     return *phase == kCarrierOpen;
@@ -14,10 +59,7 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     assert(currentThreadOwnsWorker(0));
     line_t *line = state->carrier;
     if (LIKELY(line != NULL))
-    {
-        const wireguardclient_carrier_phase_t *phase = lineGetState(line, state->tunnel);
-        return *phase == kCarrierOpen ? line : NULL;
-    }
+        return settleCarrier(state) ? line : NULL;
     const uint32_t now = getTickMS();
     if (! atomicLoad(&state->dispatch.open) ||
         (state->attempted && now - state->last_attempt < kCarrierRetryIntervalMs))
@@ -38,6 +80,5 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     addresscontextCopy(lineGetDestinationAddressContext(line), &state->endpoint);
     if (! lineCallWithRef(line, tunnelNextUpStreamInit, state->tunnel))
         return NULL;
-    *phase = kCarrierOpen;
-    return line;
+    return state->carrier == line && settleCarrier(state) ? line : NULL;
 }

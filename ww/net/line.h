@@ -212,7 +212,8 @@ void lineCopyUsers(line_t *const dest, const line_t *const src);
  * Both arguments must be distinct, live normal lines. The current worker
  * must own the source and have exclusive access to the newly created,
  * unpublished destination with no user markers. The destination may already
- * be assigned to another worker. Its destination address and line mark are caller-managed.
+ * be assigned to another worker. The copy owns all ingress names, including
+ * observations on IP addresses. Its destination address and mark are caller-managed.
  */
 void lineCopyIngressContext(line_t *const dest, const line_t *const src);
 
@@ -223,10 +224,10 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * The destination must be newly created and unpublished, with no user markers
  * or credentials. Node-local state may already be initialized.
  *
- * Copies both address contexts through addresscontextCopy(), the listener/source
- * ports, and all user markers/credentials. Address copying selects the IP or
- * domain endpoint; an observed name attached to an IP needs an explicit private
- * copy when the new role inherits that route. The companion keeps its own mark.
+ * Inherits the ingress snapshot, ports, users and selected destination endpoint.
+ * Any domain endpoint is independently owned. For an IP destination, preserve
+ * an observed name explicitly only when the companion inherits that route.
+ * The companion keeps its own mark.
  * The caller selects the final endpoints and protocols
  * before Init. No callback is dispatched and no association is created.
  *
@@ -549,7 +550,7 @@ typedef enum line_task_cancel_reason_e
     kLineTaskCancelLineDead,
     /** The participant retired, became transparent or bypassed its packet line. */
     kLineTaskCancelTunnelRetired,
-    /** The worker is forcing cleanup after an admission failure or at drain. */
+    /** The worker is forcing cleanup during drain. */
     kLineTaskCancelLineAborting
 } line_task_cancel_reason_e;
 
@@ -748,6 +749,7 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
+ * Queued feedback waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.
@@ -774,6 +776,7 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
+ * Queued feedback waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.

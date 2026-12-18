@@ -45,49 +45,26 @@ if(LINUX AND TARGET WireGuardCommon)
   )
 endif()
 
-if(LINUX AND TARGET EncryptionClient)
-  waterwall_add_native_executable(encryptionclient_crypto_failure_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_crypto_failure_test.c
-    ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/common/helpers.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/common/line_state.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/downstream/payload.c)
-  target_compile_definitions(encryptionclient_crypto_failure_test PRIVATE TEST_ENCRYPTION_CLIENT=1)
-  target_include_directories(encryptionclient_crypto_failure_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/include
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/include/EncryptionClient
-  )
-  target_link_libraries(encryptionclient_crypto_failure_test PRIVATE EncryptionCommon ww)
-  target_link_options(encryptionclient_crypto_failure_test PRIVATE
-    "-Wl,--wrap=wCryptoChaCha20Poly1305Decrypt"
-  )
-  add_waterwall_unit_test(
-    waterwall.encryptionclient_crypto_failure_unit
-    encryptionclient_crypto_failure_test
-    "unit;tunnels;encryptionclient;crypto;failure"
-  )
-endif()
-
-if(LINUX AND TARGET EncryptionServer)
-  waterwall_add_native_executable(encryptionserver_crypto_failure_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_crypto_failure_test.c
-    ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/common/helpers.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/common/line_state.c
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/upstream/payload.c)
-  target_compile_definitions(encryptionserver_crypto_failure_test PRIVATE TEST_ENCRYPTION_SERVER=1)
-  target_include_directories(encryptionserver_crypto_failure_test PRIVATE
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/include
-    ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/include/EncryptionServer
-  )
-  target_link_libraries(encryptionserver_crypto_failure_test PRIVATE EncryptionCommon ww)
-  target_link_options(encryptionserver_crypto_failure_test PRIVATE
-    "-Wl,--wrap=wCryptoChaCha20Poly1305Decrypt"
-  )
-  add_waterwall_unit_test(
-    waterwall.encryptionserver_crypto_failure_unit
-    encryptionserver_crypto_failure_test
-    "unit;tunnels;encryptionserver;crypto;failure"
-  )
-endif()
+foreach(encryption_role Client Server)
+  if(LINUX AND TARGET Encryption${encryption_role})
+    string(TOLOWER "${encryption_role}" encryption_role_lower)
+    string(TOUPPER "${encryption_role}" encryption_role_upper)
+    set(encryption_test "encryption${encryption_role_lower}_crypto_failure_test")
+    # Keep the wrapped crypto call and the pool releases outside Release IPO.
+    waterwall_add_native_executable(${encryption_test} SUPPORT
+      SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_crypto_failure_test.c
+        ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
+        ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_stream.c)
+    waterwall_line_failure_test_use_tunnel(${encryption_test} Encryption${encryption_role})
+    target_compile_definitions(${encryption_test} PRIVATE TEST_ENCRYPTION_${encryption_role_upper}=1)
+    target_link_libraries(${encryption_test} PRIVATE EncryptionCommon ww)
+    target_link_options(${encryption_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+      "-Wl,--wrap=wCryptoChaCha20Poly1305Decrypt")
+    add_waterwall_unit_test(
+      waterwall.encryption${encryption_role_lower}_crypto_failure_unit ${encryption_test}
+      "unit;tunnels;encryption${encryption_role_lower};crypto;failure")
+  endif()
+endforeach()
 
 if(LINUX AND TARGET EncryptionCommon)
   waterwall_add_native_executable(encryption_packet_test SUPPORT
@@ -132,19 +109,13 @@ if(LINUX AND TARGET EncryptionCommon)
       string(TOLOWER "${encryption_role}" encryption_role_lower)
       string(TOUPPER "${encryption_role}" encryption_role_upper)
       set(encryption_test "encryption${encryption_role_lower}_reentrant_output_test")
-      set(encryption_dir "${CMAKE_SOURCE_DIR}/tunnels/Encryption${encryption_role}")
       waterwall_add_native_executable(${encryption_test} SUPPORT
         SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_reentrant_output_test.c
           ${encryption_test_sources}
           ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c
-          ${encryption_dir}/common/helpers.c ${encryption_dir}/common/line_state.c
-          ${encryption_dir}/upstream/init.c
-          ${encryption_dir}/upstream/payload.c ${encryption_dir}/downstream/payload.c
-          ${encryption_dir}/upstream/fin.c ${encryption_dir}/downstream/fin.c
         LIBRARIES EncryptionCommon ww)
+      waterwall_line_failure_test_use_tunnel(${encryption_test} Encryption${encryption_role})
       target_compile_definitions(${encryption_test} PRIVATE TEST_ENCRYPTION_${encryption_role_upper}=1)
-      target_include_directories(${encryption_test} PRIVATE
-        ${encryption_dir}/include ${encryption_dir}/include/Encryption${encryption_role})
       target_link_options(${encryption_test} PRIVATE ${encryption_test_wraps})
       add_waterwall_unit_test(waterwall.encryption${encryption_role_lower}_reentrant_output_unit ${encryption_test}
         "unit;tunnels;encryption;crypto;lifetime;reentrant")

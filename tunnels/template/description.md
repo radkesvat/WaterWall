@@ -16,11 +16,11 @@ This folder is mainly for developers, not for production use.
 
 If you use this folder as the base for a new tunnel, remember the core Waterwall rules:
 
-- upstream talks to `tunnelNext*`
-- downstream talks to `tunnelPrev*`
-- destroy per-line state before propagating `Finish`
-- protect lines around re-entrant callbacks with `lineCallWithRef()` or manual `lineRef()` and `lineUnref()`
-- do not access line state after a callback path that may have closed the line
+- forward upstream with `tunnelNextUpStream*` and downstream with `tunnelPrevDownStream*`
+- initialize local state in upstream `Init` before calling out
+- on received `Finish`, clear the slot and forward once away from the sender
+- on a local error, call `tunnelCloseFrom(t, line, templateLinestateDestroy)` and return
+- a flow callback protects its own line. At a separate callback root, retain the line if continuing, check survival and use `lineCanStartWork(line, t)` before independent work
 - if your tunnel prepends bytes, update `required_padding_left` in `instance/node.c`
 
 ## Typical placement
@@ -84,20 +84,22 @@ There are no tunnel-specific settings in the current implementation.
 The current files are intentionally minimal:
 
 - upstream `Init` calls `tunnelNextUpStreamInit()`
-- upstream `Est` calls `tunnelNextUpStreamEst()`
 - upstream `Payload` calls `tunnelNextUpStreamPayload()`
 - upstream `Finish` calls `tunnelNextUpStreamFinish()`
 - upstream `Pause` and `Resume` forward unchanged
 
 And in the other direction:
 
-- downstream `Init` calls `tunnelPrevDownStreamInit()`
 - downstream `Est` calls `tunnelPrevDownStreamEst()`
 - downstream `Payload` calls `tunnelPrevDownStreamPayload()`
 - downstream `Finish` calls `tunnelPrevDownStreamFinish()`
 - downstream `Pause` and `Resume` forward unchanged
 
-So as shipped, `Template` is effectively a transparent relay.
+This Layer 4 relay borrows its line. It never uses the packet-only callback
+directions. The example lists the normal callbacks so their directions are
+visible. In a concrete node, inherit unchanged forwarding handlers from
+`tunnelCreate()`. The dispatcher queues reversals and calls to other lines.
+Keep prepared state available until the receiving `Init` runs or is canceled.
 
 #### State layout
 

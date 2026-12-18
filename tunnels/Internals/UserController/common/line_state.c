@@ -42,16 +42,19 @@ bool usercontrollerResolvePayloadMode(tunnel_t *t, line_t *l, usercontroller_pay
 
 void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
 {
+    const bool packet = tunnelchainIsWorkerPacketLine(tunnelGetChain(tunnel), line);
+    assert(! from_next || packet);
     usercontroller_payload_mode_t mode;
     if (! usercontrollerResolvePayloadMode(tunnel, line, &mode))
     {
-        if (from_next)
+        if (! packet)
+            tunnelCloseFrom(tunnel, line, NULL);
+        else if (from_next)
             tunnelNextUpStreamFinish(tunnel, line);
         else
             tunnelPrevDownStreamFinish(tunnel, line);
         return;
     }
-
     usercontroller_lstate_t *state = usercontrollerGetLineState(tunnel, line);
     state->phase                   = kUserControllerOpen;
     state->started_from_next       = from_next;
@@ -62,6 +65,11 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
     if (result != kUserAdmissionOk)
     {
         usercontrollerLogAdmissionRejected(tunnel, line, state, result);
+        if (! packet)
+        {
+            tunnelCloseFrom(tunnel, line, usercontrollerLinestateDestroy);
+            return;
+        }
         usercontrollerLinestateDestroy(tunnel, line);
         if (from_next)
             tunnelNextUpStreamFinish(tunnel, line);

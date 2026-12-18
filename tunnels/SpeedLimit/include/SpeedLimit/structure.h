@@ -42,18 +42,10 @@ typedef struct speedlimit_direction_s
     bool                 upstream;
 } speedlimit_direction_t;
 
-typedef enum speedlimit_close_phase_e
-{
-    kSpeedLimitClosed,
-    kSpeedLimitOpen,
-    kSpeedLimitFlushing
-} speedlimit_close_phase_t;
-
 struct speedlimit_lstate_s
 {
     tunnel_t                *tunnel;
     line_t                  *line;
-    speedlimit_close_phase_t close_phase;
     bool                     packet_line;
     traffic_shaper_t         up;
     traffic_shaper_t         down;
@@ -70,7 +62,6 @@ enum
 {
     kTunnelStateSize          = sizeof(speedlimit_tstate_t),
     kLineStateSize            = sizeof(speedlimit_lstate_t),
-    kSpeedLimitQueueCap       = 4,
     kSpeedLimitMaxQueueBytes  = 16U * 1024U * 1024U,
     kSpeedLimitMaxQueueCharge = 32U * 1024U * 1024U,
     kSpeedLimitImmediateMs    = 1,
@@ -111,7 +102,7 @@ void                              speedlimitLogDrop(tunnel_t *t, line_t *line, s
 void                              speedlimitInitShaper(speedlimit_direction_t *direction);
 void                              speedlimitSubmit(speedlimit_direction_t *direction, sbuf_t *buffer);
 void                              speedlimitLinestateInitialize(speedlimit_lstate_t *ls, tunnel_t *t, line_t *l);
-void                              speedlimitLinestateDestroy(speedlimit_lstate_t *ls);
+void                              speedlimitLinestateDestroy(tunnel_t *t, line_t *l);
 extern const traffic_shaper_ops_t speedlimitShaperOps;
 void speedlimitTunnelWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void speedlimitTunnelWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
@@ -119,19 +110,4 @@ void speedlimitTunnelWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_co
 uint64_t speedlimitPeekAvailableUnits(tunnel_t *t, line_t *l);
 size_t   speedlimitGrantBytes(tunnel_t *t, line_t *l, size_t requested_bytes, bool allow_partial);
 uint32_t speedlimitGetRetryDelayMs(tunnel_t *t, line_t *l, size_t wanted);
-/* Drain scheduling requires a positive delay; false means timer admission was refused. */
-bool speedlimitScheduleUpstreamDrain(speedlimit_lstate_t *ls, uint32_t delay_ms);
-bool speedlimitScheduleDownstreamDrain(speedlimit_lstate_t *ls, uint32_t delay_ms);
-
-/**
- * Close an already fully initialized line after retention or drain failure.
- *
- * @param ls           line state of the failing line, destroyed by this call.
- * @param detached_buf still locally owned buffer that will not be forwarded, or NULL.
- */
-void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *ls, sbuf_t *detached_buf);
-
-void speedlimitUpstreamDrainTimerCallback(wtimer_t *timer);
-void speedlimitDownstreamDrainTimerCallback(wtimer_t *timer);
-
-void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream);
+void     speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream);

@@ -8,12 +8,13 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 ## Overview
 
 `HeaderServer` is the server-side reader for small connection metadata headers.
-It can do four different jobs:
+It supports five modes.
 
 - consume the WaterWall 2-byte port header from `HeaderClient` and write it into `dest_context->port`
 - consume the WaterWall 1-byte TCP/UDP header and set the destination transport to the decoded TCP or UDP
+- consume a 16-byte line mark and leave the carrier on TCP
 - consume HAProxy PROXY protocol v1 or v2 and write the advertised client IPv4 and port into `src_context`
-- set one constant destination port during upstream `Init`
+- set a constant destination port at startup and on each upstream datagram
 
 Header-parsing modes read a byte stream. A protocol override publishes TCP or UDP
 on its output. Line-mark, port-header and PROXY modes continue on a stream. Constant-port mode preserves streams and
@@ -113,7 +114,7 @@ Accepted values:
 | `"line->dest_ctx->protocol"` | Alias for `"dest_context->protocol"`. |
 | `"line-mark"` | Read exactly 16 raw bytes and assign them to the line before the next Init. |
 | `"proxy-protocol->source-fields"` | Read PROXY protocol v1 or v2, then set `src_ctx.ip` and `src_ctx.port`. |
-| `1` through `65535` | Set this constant destination port during upstream `Init`. |
+| `1` through `65535` | Set this port at startup and on each upstream datagram. |
 
 Startup fails if `override` is missing, is not one of the accepted strings, or
 is a number outside `1` through `65535`.
@@ -318,20 +319,23 @@ lineGetDestinationAddressContext(line)->port = configured port
 ```
 
 Then it immediately forwards upstream `Init` to `next`. All upstream payload is
-forwarded unchanged.
+forwarded unchanged. If the incoming line allows UDP, the server stays active
+and applies this port to every datagram, including the first queued one.
+The address can still change with each datagram.
 
 ## Implementation details
 
-### Startup ordering and bypass
+### Startup ordering and transparent forwarding
 
-`HeaderServer` publishes its continuing-path state before calling the next Init, so a synchronous transport Est is
-forwarded promptly, including repeated notifications. Input submitted reentrantly from Init, Est or initial replay stays behind the original
-accepted bytes. This temporary ordering FIFO is bounded to 2 MiB logical bytes / 8 MiB queue charge and is drained within the current
-synchronous dispatch; it is empty on the ordinary direct path. Overflow closes the borrowed line through its owner.
+The server publishes the chosen context before submitting the next `Init`.
+Constant-port mode does this immediately. Parsing modes wait for the full header.
+The server submits any outstanding upstream `Pause` and the original
+tail. A `Resume` received before opening clears that Pause. A `Resume`
+or new input submitted during Init follows the tail.
 
-After next Init and the initial FIFO replay finish, the node destroys and zeros its line state and permanently
-bypasses itself. Constant-port mode bypasses immediately after applying the port, before forwarding Init.
-Pause/Resume are transparent and repeatable once the next side is initialized; they do not gate the initial replay.
+Except for the UDP port override, the server releases its parser after submitting the tail and remains attached as a
+transparent relay. A response or `Finish` submitted during the next `Init` can
+arrive after this handoff. Repeated `Est`, `Pause` and `Resume` still pass through.
 
 ### Direction Behavior
 
@@ -340,10 +344,9 @@ Pause/Resume are transparent and repeatable once the next side is initialized; t
 | upstream `Init` | Initialize local state, but delay `next` init until the configured header is decoded. |
 | upstream payload before header | Buffer until the full configured header is available. |
 | upstream payload after header | Forward to `next`. |
-| upstream pause/resume before header | Ignored; there is no initialized next side yet. |
+| upstream pause/resume before header | Keep the latest outstanding pause. A resume clears it. |
 | upstream pause/resume after header | Forward to `next`. |
-| downstream `Est` / pause / resume before header | Ignored. |
-| downstream payload before header | Recycled, then the previous side is closed. |
+| downstream callbacks before header | No next participant has joined yet. |
 | downstream callbacks after header | Forward to the previous node. |
 
 In constant mode, the line starts established during upstream `Init`, so normal
@@ -353,28 +356,18 @@ upstream and downstream callbacks are forwarded directionally.
 
 ### Finish Behavior
 
-After bypass, Finish travels directly to the next active node in its direction.
-The following cleanup applies while header routing or initial replay is active.
-
-On upstream `Finish`, `HeaderServer` destroys local line state. It forwards the
-finish to `next` only if the line had already completed header routing and
-initialized the next side.
-
-On downstream `Finish`, it destroys local line state and forwards the finish to
-the previous node.
-
-On protocol error, it destroys local state, closes `next` if `next` had already
-been initialized, and closes the previous side.
-
-The tunnel does not call `lineDestroy()` because it does not create the line.
+`HeaderServer` borrows the line. A malformed header causes local close.
+A received `Finish` releases any incomplete header and travels only in its
+incoming direction. A branch that never received `Init` receives no `Finish`.
+After handoff, the dispatcher forwards `Finish` through this hop once.
 
 ### Splice Support
 
 `HeaderServer` advertises `kNodeFlagSupportsSplice`. While waiting for a WaterWall
-port/protocol header or a PROXY protocol header, it materializes the entire received
+port, protocol, line-mark or PROXY header, it materializes each nonempty
 payload with `sbufEnsureOrdinary()` before passing it to BufferStream. This also
 preserves any application bytes coalesced with the header. Once header routing
-is complete, both directions and the bounded initial-reentry queue preserve
+is complete, both directions and the worker FIFO preserve
 opaque splice buffers. Constant-port mode needs no payload inspection.
 
 It does not request ordinary reads during temporary header parsing: read

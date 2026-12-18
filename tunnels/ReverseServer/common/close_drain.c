@@ -2,51 +2,47 @@
 
 #include "loggers/network_logger.h"
 
-static void closePair(tunnel_t *t, line_t *user_line, line_t *reverse_line)
+static void cleanupHalf(tunnel_t *t, line_t *line)
 {
-    reverseserverLinestateDestroy(lineGetState(user_line, t));
-    reverseserverLinestateDestroy(lineGetState(reverse_line, t));
-    lineRef(user_line);
-    tunnelPrevDownStreamFinish(t, reverse_line);
-    if (lineIsAlive(user_line))
-        tunnelNextUpStreamFinish(t, user_line);
-    lineUnref(user_line);
-}
-
-static void destroyUnpairedHalf(tunnel_t *t, line_t *line, reverseserver_lstate_t *half)
-{
+    reverseserver_lstate_t *half = lineGetState(line, t);
+    const bool              failed_transfer = half->phase == kReverseHalfOpening && half->migrated;
     if (half->phase == kReverseHalfWaiting)
     {
-        reverseserver_tstate_t       *ts           = tunnelGetState(t);
-        reverseserver_worker_state_t *worker_state = &ts->workers[lineGetWID(line)];
-        reverseserver_waitlist_t *list = half->user_line == line ? &worker_state->users : &worker_state->reverse_links;
-        reverseserverLeaveWaiting(list, half, kReverseHalfClosed);
+        reverseserver_tstate_t       *ts     = tunnelGetState(t);
+        reverseserver_worker_state_t *worker = &ts->workers[lineGetWID(line)];
+        reverseserverLeaveWaiting(
+            half->user_line == line ? &worker->users : &worker->reverse_links, half, kReverseHalfClosed);
     }
     reverseserverLinestateDestroy(half);
+    if (failed_transfer)
+        reverseserverCompleteTransfer(t, lineGetWID(line));
 }
 
 void reverseserverCloseLine(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *half = lineGetState(line, t);
-    if (half->phase == kReverseHalfPaired)
+    if (half->phase != kReverseHalfPaired)
     {
-        closePair(t, half->user_line, half->reverse_line);
+        tunnelCloseFrom(t, line, cleanupHalf);
         return;
     }
-
-    const bool user = half->user_line == line;
-    destroyUnpairedHalf(t, line, half);
-    if (user)
-        tunnelNextUpStreamFinish(t, line);
-    else
-        tunnelPrevDownStreamFinish(t, line);
+    // A local failure revokes both halves before calling out. Older
+    // callbacks on either line see a closed association until cleanup.
+    line_t                 *other = half->user_line == line ? half->reverse_line : half->user_line;
+    reverseserver_lstate_t *peer  = lineGetState(other, t);
+    half->phase = peer->phase = kReverseHalfClosed;
+    lineRef(line);
+    tunnelCloseFrom(t, other, cleanupHalf);
+    if (lineCanStartWork(line, t))
+        tunnelCloseFrom(t, line, cleanupHalf);
+    lineUnref(line);
 }
 
 static void cancelCloseDrain(close_drain_t *drain, const char *reason)
 {
     reverseserver_lstate_t *half = container_of(drain, reverseserver_lstate_t, close_drain);
     LOGW("ReverseServer: %s with %zu undelivered application bytes", reason, bufferqueueGetLength(&half->pending));
-    reverseserverCloseLine(half->drain_tunnel, half->user_line != NULL ? half->user_line : half->reverse_line);
+    reverseserverCloseLine(half->tunnel, half->line);
 }
 
 static void closeDrainExpired(close_drain_t *drain)
@@ -59,8 +55,11 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     discard                 context;
     reverseserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
-    for (close_drain_t *drain = ts->workers[wid].drains; drain != NULL; drain = drain->next)
-        closeDrainCancelTimer(drain);
+    for (reverseserver_lstate_t *ls = ts->workers[wid].active; ls; ls = ls->next_active)
+    {
+        discard wloopDeferCancel(getWorkerLoop(wid), &ls->wake);
+        closeDrainCancelTimer(&ls->close_drain);
+    }
 }
 
 void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -68,30 +67,33 @@ void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_
     discard                 context;
     reverseserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
-    while (ts->workers[wid].drains != NULL)
-        cancelCloseDrain(ts->workers[wid].drains, "worker stopped during close drain");
+    reverseserver_worker_state_t *worker = &ts->workers[wid];
+    while (worker->active != NULL)
+        reverseserverCloseLine(t, worker->active->line);
+    /* All worker inboxes have quiesced. A canceled PipeTunnel Init never
+     * reached a companion slot, so these grants belong to the worker. */
+    atomicStore(&worker->incoming, 0);
+    assert(worker->users.head == NULL && worker->reverse_links.head == NULL && worker->drains == NULL);
 }
 
-void reverseserverPumpClose(tunnel_t *t, line_t *line)
+static void replayClose(void *userdata)
 {
-    reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->phase != kReverseHalfDraining || ls->replaying || ls->handoff_depth != 0)
+    reverseserver_lstate_t *ls   = userdata;
+    line_t                 *line = ls->line;
+    tunnel_t               *t    = ls->tunnel;
+    if (! lineCanStartWork(line, t) || ls->phase != kReverseHalfDraining)
         return;
-
-    wloop_t   *loop = getWorkerLoop(lineGetWID(line));
-    const bool user = ls->user_line == line;
-    lineRef(line);
-    ++ls->handoff_depth;
-    while (lineIsAlive(line) && ls->phase == kReverseHalfDraining)
+    unsigned remaining = 64;
+    for (;;)
     {
-        if (ls->activation == NULL && bufferqueueGetEntryCount(&ls->pending) == 0)
-        {
-            reverseserverCloseLine(t, line);
-            break;
-        }
         if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
             cancelCloseDrain(&ls->close_drain, "close drain deadline ended");
+            break;
+        }
+        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(line))
+        {
+            reverseserverPumpClose(t, line);
             break;
         }
         if (ls->activation != NULL)
@@ -101,29 +103,28 @@ void reverseserverPumpClose(tunnel_t *t, line_t *line)
             tunnelPrevDownStreamPayload(t, line, activation);
             continue;
         }
+        if (bufferqueueGetEntryCount(&ls->pending) == 0)
+        {
+            reverseserverCloseLine(t, line);
+            break;
+        }
         if (ls->source_paused)
         {
             ls->source_paused = false;
-            if (user)
-                tunnelNextUpStreamResume(t, line);
-            else
-                tunnelPrevDownStreamResume(t, line);
+            tunnelPrevDownStreamResume(t, line);
             continue;
         }
         if (ls->output_paused)
-        {
-            --ls->handoff_depth;
-            if (! closeDrainArm(&ls->close_drain, loop))
-                cancelCloseDrain(&ls->close_drain, "close drain timer refused");
             break;
-        }
-        sbuf_t *buf = bufferqueuePopFront(&ls->pending);
-        if (user)
-            tunnelNextUpStreamPayload(t, line, buf);
-        else
-            tunnelPrevDownStreamPayload(t, line, buf);
+        tunnelPrevDownStreamPayload(t, line, bufferqueuePopFront(&ls->pending));
     }
-    lineUnref(line);
+}
+
+void reverseserverPumpClose(tunnel_t *t, line_t *line)
+{
+    reverseserver_lstate_t *ls = lineGetState(line, t);
+    if (! wloopDeferPending(&ls->wake))
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replayClose, ls);
 }
 
 void reverseserverFinishHalf(tunnel_t *t, line_t *line)
@@ -131,17 +132,15 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     reverseserver_lstate_t *source = lineGetState(line, t);
     if (source->phase != kReverseHalfPaired)
     {
-        destroyUnpairedHalf(t, line, source);
+        cleanupHalf(t, line);
         return;
     }
-
     const bool              from_user = source->user_line == line;
     line_t                 *survivor  = from_user ? source->reverse_line : source->user_line;
     reverseserver_lstate_t *receiver  = lineGetState(survivor, t);
 
-    /* Each FIFO originally holds bytes from its own source. Discard bytes for
-     * the departing source and move its accepted output onto the survivor.
-     * The identical budget is empty since pop releases cost before handoff. */
+    // Keep only the departing source's output. No future delivery can
+    // target that source. The surviving budget has the same empty limits.
     bufferqueueDestroy(&receiver->pending);
     if (UNLIKELY(! bufferqueueTryRebindBudget(&source->pending, &receiver->pending_budget)))
     {
@@ -150,13 +149,23 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     }
     receiver->pending = source->pending;
     bufferqueueInitEmpty(&source->pending);
-
+    receiver->phase        = kReverseHalfDraining;
+    receiver->user_line    = from_user ? NULL : survivor;
+    receiver->reverse_line = from_user ? survivor : NULL;
+    if (wloopDeferPending(&receiver->wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &receiver->wake);
+    cleanupHalf(t, line);
+    if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0)
+    {
+        reverseserverCloseLine(t, survivor);
+        return;
+    }
     reverseserver_tstate_t *ts = tunnelGetState(t);
-    receiver->phase            = kReverseHalfDraining;
-    receiver->user_line        = from_user ? NULL : survivor;
-    receiver->reverse_line     = from_user ? survivor : NULL;
-    receiver->drain_tunnel     = t;
     closeDrainBegin(&receiver->close_drain, &ts->workers[lineGetWID(survivor)].drains, closeDrainExpired);
-    reverseserverLinestateDestroy(source);
+    if (! closeDrainArm(&receiver->close_drain, getCurrentWorkerLoop()))
+    {
+        cancelCloseDrain(&receiver->close_drain, "close drain timer refused");
+        return;
+    }
     reverseserverPumpClose(t, survivor);
 }

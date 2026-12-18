@@ -8,7 +8,7 @@ void halfduplexserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -17,13 +17,4 @@ void halfduplexserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     ls->ingress_tunnel = t;
 
     tunnelPrevDownStreamEst(t, l);
-
-}
-
-void halfduplexserverTunnelUpStreamEst(tunnel_t *t, line_t *l)
-{
-    // This borrowed transport ends here; the reconstructed application has
-    // its own lifecycle. Repeated transport readiness does not start it.
-    discard t;
-    discard l;
 }

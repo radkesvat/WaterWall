@@ -7,6 +7,6 @@ void speedtestserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
     ls->send_paused = false;
-    speedtestserverScheduleSend(t, l, ls);
+    discard speedtestserverScheduleSend(t, l, ls);
 }
 

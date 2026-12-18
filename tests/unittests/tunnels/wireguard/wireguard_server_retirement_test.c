@@ -568,7 +568,7 @@ static void scenario(wid_t workers)
     twfRequire(calcFullPacketChecksum(bytes, sbufGetLength(deferred)), "deferred checksum failed");
     discard        tosSetCurrentWorker(workers - 1);
     const unsigned before_deferred = held_count;
-    ptcTunnelUpStreamPayload(f.state->ptc, tunnelchainGetWorkerPacketLine(f.chain, workers - 1), deferred);
+    tunnelNextUpStreamPayload(f.server, tunnelchainGetWorkerPacketLine(f.chain, workers - 1), deferred);
     if (held_count == before_deferred + 1)
         releaseMessage(before_deferred); /* Cross-worker affinity first reaches the protocol owner. */
     twfRequire(held_count >= before_deferred + 2 && owned(&f, workers - 1, "10.50.0.5") >= 2,

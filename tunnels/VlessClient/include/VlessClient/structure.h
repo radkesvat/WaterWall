@@ -31,7 +31,6 @@ enum
 {
     kVlessClientInitialPadding      = kVlessMaxRequestLen + kVlessUdpHeaderLen,
     kVlessClientMaxOrderBytes       = 2 * 1024 * 1024,
-    kVlessClientMaxOrderCharge      = 8 * 1024 * 1024,
     kVlessClientMaxInputCharge      = 8 * 1024 * 1024,
     kVlessClientMaxTcpWireBytes     = kVlessClientMaxOrderBytes + kVlessMaxResponseLen,
     kVlessClientMaxUdpBufferedBytes = kVlessClientMaxOrderBytes + kVlessMaxUdpFrame
@@ -69,7 +68,6 @@ typedef struct vlessclient_lstate_s
     bool request_sent : 1;
     bool carrier_paused : 1; // UDP carrier-head permission for the independent idle-header producer.
     bool response_complete : 1;
-    bool receiving : 1;
 
     /* Only the line sending the request owns a snapshot of the prepared target. */
     address_context_t target_addr;
@@ -77,11 +75,12 @@ typedef struct vlessclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
+    wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
+    wloop_deferred_t       due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
 
-    /* Admitted input follows the active head in FIFO order; pressure compaction
-     * may coalesce entries. The outer parser completes these batches in order
-     * and retains only an incomplete wire suffix. No ready output or application
-     * payload is queued for Pause or Est. */
+    /* Keep an incomplete frame or a coalesced wire suffix in order.
+     * Enforce retained charge before returning to an outer parser, yielding
+     * to queued deliveries or waiting for more bytes. */
     buffer_reader_t reader;
 
     /* Response metadata on direct/carrier lines, then UDP metadata on carriers.

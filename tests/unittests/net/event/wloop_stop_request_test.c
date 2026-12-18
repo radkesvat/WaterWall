@@ -1927,6 +1927,20 @@ ssize_t __wrap_write(int fd, const void *buffer, size_t count)
     return __real_write(fd, buffer, count);
 }
 
+static void connectFromWake(wevent_t *event)
+{
+    wio_t          *io   = event->userdata;
+    connect_race_t *race = wioGetContext(io);
+    // A public asynchronous request may be refused. A subsequent owner failure
+    // must publish terminal state even if the wake channel could not be armed.
+    refused_wake_write_fd = event->loop->eventfds[1];
+    require(wioCloseAsync(io) == -1 && refused_wake_write_fd == -1 && wioIsOpened(io) &&
+                event_queue_empty(&event->loop->control_events),
+            "a refused asynchronous close mutated owner state or hid its failure");
+    require(wioConnect(io) == -1 && wioIsClosed(io) && wioGetFD(io) == race->fd && race->close_callbacks == 0,
+            "a failed connect was left usable or interrupted the wake");
+}
+
 static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
@@ -1945,12 +1959,15 @@ static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
 
     refused_native_connect_fd = race.fd;
     if (refuse_close_post)
-        refused_wake_write_fd = loop->eventfds[1];
-    require(wioConnect(io) == -1 && refused_native_connect_fd == -1 && refused_wake_write_fd == -1 &&
-                wioGetError(io) == ECONNREFUSED,
-            "immediate connect error or wake refusal did not reach the backend");
-    require(wioIsClosed(io) == refuse_close_post && race.close_callbacks == (refuse_close_post ? 1U : 0U),
-            "immediate connect error did not preserve the accepted or refused close-post ordering");
+    {
+        wevent_t event = {.cb = connectFromWake, .userdata = io};
+        require(wloopPostEvent(loop, &event) && wloopProcessEvents(loop, 0) >= 0, "could not run connect wake");
+    }
+    else
+        require(wioConnect(io) == -1, "immediate connect error reported success");
+    require(refused_native_connect_fd == -1 && wioGetError(io) == ECONNREFUSED && wioIsClosed(io) &&
+                race.close_callbacks == 1 && event_queue_empty(&loop->control_events),
+            "owner connect failure did not settle once at its safe boundary");
     require(wloopCloseNormalAdmission(loop), "failed to close the immediate connect error loop");
     wloopQuiesceNormalWork(loop);
     require(wioIsClosed(io) && race.close_callbacks == 1 && wloopNIOS(loop) == initial_ios && wloopNTimers(loop) == 0 &&

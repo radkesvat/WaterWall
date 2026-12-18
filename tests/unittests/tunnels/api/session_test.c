@@ -4,6 +4,7 @@
  * and refusal seams cover FIFO, request/output windows, late jobs and reentry.
  * CTest: waterwall.apiserver_session_unit. No sockets or public network. */
 #include "APIServer/structure.h"
+#include "fixtures/managed_lines.h"
 #include "instance/worker_messages.h"
 #include "wloop_internal.h"
 
@@ -232,9 +233,7 @@ static apiserver_lstate_t *state(void)
 }
 static void sourceCloseLine(line_t *l)
 {
-    tunnelUpStreamFin(api, l);
-    require(lineIsAlive(l), "borrower destroyed its line");
-    lineDestroy(l);
+    tunnelCloseFrom(source, l, NULL);
 }
 static void sourceClose(void)
 {
@@ -245,7 +244,6 @@ static void onFinish(tunnel_t *t, line_t *l)
     discard t;
     ++finishes;
     require(((apiserver_lstate_t *) lineGetState(l, api))->tunnel == NULL, "local Finish preceded state destruction");
-    lineDestroy(l);
 }
 static void onEst(tunnel_t *t, line_t *l)
 {
@@ -304,10 +302,9 @@ static void pump(void)
 
 static void secondLine(void)
 {
-    line = lineCreate(chain->line_pools, 0);
+    line = twfObservedLine(source);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    lineRef(line);
-    tunnelUpStreamInit(api, line);
+    tunnelNextUpStreamInit(source, line);
 }
 
 static void releaseLine(line_t *l)
@@ -316,7 +313,7 @@ static void releaseLine(line_t *l)
         sourceCloseLine(l);
     for (size_t i = 0; i < api->lstate_size; ++i)
         require(((uint8_t *) lineGetState(l, api))[i] == 0, "borrowed state retained bytes");
-    lineUnref(l);
+    twfReleaseObservedLine(l);
 }
 
 static void openSettings(const char *text)
@@ -340,18 +337,14 @@ static void openSettings(const char *text)
     require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "valid allowlist rejected");
     nodeApiFreeze();
     source             = tunnelCreate(NULL, 0, 0);
+    require(source != NULL, "fixture source creation");
     source->fnFinD     = onFinish;
     source->fnEstD     = onEst;
     source->fnPauseD   = onPause;
     source->fnResumeD  = onResume;
     source->fnPayloadD = onOutput;
     tunnelBind(source, api);
-    chain = tunnelchainCreate(1);
-    tunnelchainInsert(chain, api);
-    uint32_t offset = 0;
-    source->onIndex(source, 0, &offset);
-    api->onIndex(api, 1, &offset);
-    tunnelchainFinalize(chain);
+    chain = twfChainCreate((tunnel_t *[]) {source, api}, 2, false);
     secondLine();
 }
 
@@ -383,11 +376,11 @@ static void closeLine(void)
     nodeApiDomainGetUsage(ts->unauthenticated_domain, &bytes, &jobs);
     require(bytes == 0 && jobs == 0, "API unauthenticated reservation leak");
     require(getWorkerLoop(0)->ntimers == timer_baseline, "API timer leak");
+    twfChainDestroy(chain);
     api->onDestroy(api, wwLifecycleStartupRollback());
     nodeApiUnregister(&target);
     nodeApiRegistryDestroy();
     tunnelDestroy(source);
-    tunnelchainDestroy(chain);
     cJSON_Delete(node.node_settings_json);
     memoryFree(node.type);
     require(held.callback == NULL && ! hold_message && ! hold_reply, "held detached completion leaked");
@@ -1033,6 +1026,24 @@ static void resumeQueuedErrors(wevent_t *event)
     tunnelUpStreamResume(api, line);
 }
 
+static void pauseFromFirstQueuedReply(void)
+{
+    openLine();
+    tunnelNextUpStreamPause(source, line);
+    for (unsigned i = 0; i < 9; ++i)
+        sendNumberedOperation(i, "unlisted");
+    pause_output = true;
+    tunnelNextUpStreamResume(source, line);
+    require(writes == 1 && state()->output_paused && state()->request_count == 8,
+            "a queued write overtook feedback from the first resumed reply");
+    pump();
+    require(writes == 1 && ! wloopDeferPending(&state()->continuation), "paused replies continued polling or writing");
+    pause_output = false;
+    tunnelNextUpStreamResume(source, line);
+    expectQueuedResponsesDrained(9, false);
+    closeLine();
+}
+
 static void queuedErrorsContinueAfterResume(void)
 {
     for (unsigned extra_resume = 0; extra_resume < 2; ++extra_resume)
@@ -1045,7 +1056,7 @@ static void queuedErrorsContinueAfterResume(void)
                     state()->input_paused && pauses > 0,
                 "paused immediate-error queue fixture did not reach input pressure");
         tunnelUpStreamResume(api, line);
-        require(writes == kApiTurnFrames && wloopDeferPending(&state()->continuation) && state()->timer &&
+        require(writes == 1 && wloopDeferPending(&state()->continuation) && state()->timer &&
                     state()->timer->next_timeout > now_us + 1000,
                 "ready replies did not yield with their real request deadline intact");
         if (extra_resume)
@@ -1055,8 +1066,8 @@ static void queuedErrorsContinueAfterResume(void)
             bool     ran   = false;
             wevent_t event = {.cb = resumeQueuedErrors, .userdata = &ran};
             require(wloopPostEvent(getWorkerLoop(0), &event), "could not post a second Resume");
-            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && ran && writes == 2 * kApiTurnFrames &&
-                        state()->request_count == 1 && wloopDeferPending(&state()->continuation),
+            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && ran && writes == 2 && state()->request_count == 7 &&
+                        wloopDeferPending(&state()->continuation),
                     "Resume and a superseded continuation spent two output quanta in the same turn");
         }
         expectQueuedResponsesDrained(9, false);
@@ -1080,12 +1091,12 @@ static void rawBacklogContinuation(void)
     {
         openLine();
         sendBytes(batch, count * size);
-        require(writes == kApiTurnFrames && state()->input_head && ! state()->requests && state()->timer == NULL &&
-                    wloopDeferPending(&state()->continuation),
-                "raw input suffix needs one next-turn wake with no synthetic timer");
+        require(writes == 1 && state()->input_head && state()->request_count == kApiTurnFrames - 1 && state()->timer &&
+                    state()->timer->next_timeout > now_us + 1000 && wloopDeferPending(&state()->continuation),
+                "raw input suffix lost its wake or pending request deadline");
         if (mode == 0)
         {
-            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 2 * kApiTurnFrames &&
+            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 1 + kApiTurnFrames &&
                         wloopDeferPending(&state()->continuation),
                     "raw input suffix exceeded or missed its next-turn budget");
             require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == count &&
@@ -1103,7 +1114,7 @@ static void rawBacklogContinuation(void)
                         "quiescence released borrowed session input before its owner closed");
             }
             require(list_empty(&getWorkerLoop(0)->deferred) && wloopProcessEvents(getWorkerLoop(0), 0) >= 0 &&
-                        writes == kApiTurnFrames,
+                        writes == 1,
                     "a cancelled parser continuation delivered output");
         }
         closeLine();
@@ -1358,9 +1369,28 @@ static void hardLimits(void)
     nested_fragments = 3;
     sendRequest(request);
     settle(1);
-    require(! lineIsAlive(line) && finishes == 1 && writes == 1,
-            "nested tiny fragments bypassed the input entry limit");
+    /* Each queued reversal enters after the completion returned. The parser
+     * consumes each byte before the next arrives, leaving just the prefix. */
+    require(lineIsAlive(line) && finishes == 0 && writes == 1 && state()->input_fragments == 0 &&
+                state()->header_size == 3 && state()->input_bytes == 3,
+            "consumed header fragments counted as retained entries");
     closeLine();
+
+    // Fill the parsed queue so that the same tiny fragments really must wait.
+    openWithLimit("max_input_fragments", 2);
+    ts = tunnelGetState(api);
+    for (size_t i = 0; i <= ts->limits.max_queued_requests; ++i)
+        sendRequest(request);
+    const uint8_t fragment = 0;
+    sendBytes(&fragment, 1);
+    sendBytes(&fragment, 1);
+    require(state()->input_fragments == 2 && state()->input_paused && writes == 0,
+            "the exact queued-fragment limit was refused or did not hold the producer");
+    sendBytes(&fragment, 1);
+    require(! lineIsAlive(line) && finishes == 1 && ! writes && ! calls,
+            "a late third retained fragment bypassed the limit");
+    closeLine();
+    require(! calls, "a detached API job executed after the hard refusal");
 
     openLine();
     ts                       = tunnelGetState(api);
@@ -1580,6 +1610,7 @@ int main(void)
     TEST_RUN_CASE(policyAndResults);
     TEST_RUN_CASE(quietRuntimeRequests);
     TEST_RUN_CASE(pressureAndReentry);
+    TEST_RUN_CASE(pauseFromFirstQueuedReply);
     TEST_RUN_CASE(queuedErrorsContinueAfterResume);
     TEST_RUN_CASE(rawBacklogContinuation);
     TEST_RUN_CASE(queuedErrorsContinueAfterAsyncReply);

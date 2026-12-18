@@ -18,6 +18,7 @@ tunnel_t *udplistenerShutdownFixtureCreateTunnel(void)
     if (udp != NULL)
     {
         udp->fnEstD = udplistenerTunnelDownStreamEst;
+        udp->fnFinD = udplistenerTunnelDownStreamFinish;
     }
     return udp;
 }
@@ -26,7 +27,11 @@ local_idle_item_t *udplistenerShutdownFixtureAttach(tunnel_t *udp, line_t *line,
                                                     udpsock_t *socket, hash_t hash)
 {
     udplistener_lstate_t *ls = lineGetState(line, udp);
-    *ls                      = (udplistener_lstate_t) {.tunnel = udp, .line = line, .uio = socket, .listener_fd = -1};
+    sockaddr_u            peer = {0}, local = {0};
+    if (sockaddrSetIpAddressPort(&peer, "127.0.0.1", 35001) != 0 ||
+        sockaddrSetIpAddressPort(&local, "127.0.0.2", 35002) != 0)
+        return NULL;
+    udplistenerLinestateInitialize(ls, line, udp, socket, &peer, &local, &local);
 
     local_idle_item_t *idle = localidletableCreateItem(table, hash, ls, udplistenerOnConnectionExpire, UINT64_C(30000));
     if (idle != NULL)

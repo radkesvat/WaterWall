@@ -9,105 +9,11 @@
 
 #include "HalfDuplexClient/structure.h"
 
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/halfduplex_splice_fixture.h"
 
 static bool splice_inputs;
 static bool split_paths;
-
-typedef struct halfduplexclient_fixture_s
-{
-    twf_worker_env_t env;
-    twf_line_pool_t  line_pool;
-    twf_trace_t      trace;
-    tunnel_t        *prev;
-    tunnel_t        *halfduplex;
-    tunnel_t        *next;
-    line_t          *main_line;
-    line_t          *upload_line;
-    line_t          *download_line;
-} halfduplexclient_fixture_t;
-
-static halfduplexclient_fixture_t *g_fixture;
-
-static void nextFinishReentrantlyClosesMain(tunnel_t *next, line_t *line)
-{
-    halfduplexclient_fixture_t *fixture = g_fixture;
-    twfRequire(fixture != NULL && next == fixture->next && line == fixture->upload_line,
-               "HalfDuplexClient finished an unexpected sibling");
-    ++fixture->trace.next_finish;
-    twfRecord(&fixture->trace, 'F');
-
-    halfduplexclientTunnelUpStreamFinish(fixture->halfduplex, fixture->main_line);
-    twfRequireLineStateZeroed(
-        fixture->main_line, fixture->halfduplex, "re-entrant main Finish left HalfDuplexClient state alive");
-    lineDestroy(fixture->main_line);
-}
-
-static void fixtureSetup(halfduplexclient_fixture_t *fixture)
-{
-    memoryZero(fixture, sizeof(*fixture));
-    twfWorkerEnvSetup(&fixture->env, 4096, 0);
-
-    fixture->prev       = twfCreatePrevTunnel(&fixture->trace);
-    fixture->halfduplex = tunnelCreate(NULL, kTunnelStateSize, kLineStateSize);
-    fixture->next       = twfCreateNextTunnel(&fixture->trace);
-    twfRequire(fixture->halfduplex != NULL, "failed to create HalfDuplexClient fixture tunnel");
-    tunnelBind(fixture->prev, fixture->halfduplex);
-    tunnelBind(fixture->halfduplex, fixture->next);
-    halfduplexclient_tstate_t *ts = tunnelGetState(fixture->halfduplex);
-    ts->upload_tunnel             = fixture->next;
-    ts->download_tunnel           = fixture->next;
-    fixture->next->fnFinU         = nextFinishReentrantlyClosesMain;
-
-    twfLinePoolSetup(&fixture->line_pool, fixture->halfduplex->lstate_size, 6);
-    fixture->main_line     = twfLinePoolCreateLine(&fixture->line_pool);
-    fixture->upload_line   = twfLinePoolCreateLine(&fixture->line_pool);
-    fixture->download_line = twfLinePoolCreateLine(&fixture->line_pool);
-
-    halfduplexclient_pair_t *state = halfduplexclientCreatePair(fixture->halfduplex, fixture->main_line);
-    state->upload                  = fixture->upload_line;
-    state->download                = fixture->download_line;
-    halfduplexclientSetPair(fixture->halfduplex, state->upload, state);
-    halfduplexclientSetPair(fixture->halfduplex, state->download, state);
-    g_fixture              = fixture;
-}
-
-static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
-{
-    twfSetCase("HalfDuplexClient synchronous sibling close survives re-entrant main Finish");
-    halfduplexclient_fixture_t fixture;
-    fixtureSetup(&fixture);
-
-    lineRef(fixture.main_line);
-    lineRef(fixture.upload_line);
-    lineRef(fixture.download_line);
-    halfduplexclientTunnelDownStreamFinish(fixture.halfduplex, fixture.download_line);
-
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "synchronous sibling close did not propagate exactly once");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "outer frame re-finished the re-entrantly closed main line");
-    twfRequire(! lineIsAlive(fixture.main_line) && ! lineIsAlive(fixture.upload_line) &&
-                   ! lineIsAlive(fixture.download_line),
-               "HalfDuplexClient left a line logically alive after close rejection");
-    twfRequireLineStateZeroed(
-        fixture.upload_line, fixture.halfduplex, "rejected close left the upload sibling state alive");
-    twfRequireLineStateZeroed(
-        fixture.download_line, fixture.halfduplex, "rejected close left the download sibling state alive");
-    twfRequireEqualU32(twfLineRefCount(fixture.main_line), 1, "main line retained an extra reference");
-    twfRequireEqualU32(twfLineRefCount(fixture.upload_line), 1, "upload sibling retained an extra reference");
-    twfRequireEqualU32(twfLineRefCount(fixture.download_line), 1, "download sibling retained an extra reference");
-
-    lineUnref(fixture.download_line);
-    lineUnref(fixture.upload_line);
-    lineUnref(fixture.main_line);
-    twfRequireEqualU32(masterpoolGetCheckedOut(fixture.line_pool.master), 0, "HalfDuplexClient leaked a line");
-
-    tunnelDestroy(fixture.next);
-    tunnelDestroy(fixture.halfduplex);
-    tunnelDestroy(fixture.prev);
-    twfLinePoolTeardown(&fixture.line_pool);
-    g_fixture = NULL;
-    twfWorkerEnvTeardown(&fixture.env);
-}
 
 typedef enum upload_finish_stage_e
 {
@@ -151,7 +57,7 @@ typedef struct runtime_fixture_s
     uint8_t               response[32];
     size_t                response_length;
     bool                  injected, close_upload_during_drain, inject_large_ready_upload;
-    bool                  keep_main_alive, finish_on_resume, retirement_case;
+    bool                  retain_main, finish_on_resume, retirement_case, delayed_pause;
     upload_finish_stage_t upload_finish_stage;
 } runtime_fixture_t;
 static runtime_fixture_t r;
@@ -166,8 +72,7 @@ static void runtimeOwnerFinish(tunnel_t *t, line_t *l)
     discard t;
     twfRequire(l == r.main, "owned child Finish escaped to app owner");
     ++r.owner_finishes;
-    if (! r.keep_main_alive)
-        lineDestroy(l);
+    twfRequire(lineIsAlive(l), "owner lost main before the terminal callback");
 }
 static void runtimeChildFinish(tunnel_t *t, line_t *l)
 {
@@ -179,18 +84,22 @@ static void runtimeChildFinish(tunnel_t *t, line_t *l)
     else
         ++r.download_finishes;
     if (r.mode == 14 && l == r.upload && lineIsAlive(r.download))
-        halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+        tunnelUpStreamPause(r.download_next, r.download);
+    if (r.mode == 17 && l == r.upload)
+        tunnelDownStreamResume(r.prev, r.main);
 }
 static void runtimePause(tunnel_t *t, line_t *l)
 {
     discard t;
     twfRequire(l == r.main, "Pause escaped child mapping");
     ++r.pause_count;
+    if (r.upload_finish_stage == kUploadFinishDuringUploadIntro)
+        tunnelUpStreamPause(r.next, r.upload);
     if ((r.mode == 8 || r.mode == 9) && ! r.injected)
     {
         r.injected = true;
-        halfduplexclientTunnelUpStreamPayload(r.client, l, runtimePayload("A", 1));
-        halfduplexclientTunnelUpStreamPause(r.client, l);
+        tunnelNextUpStreamPayload(r.prev, l, runtimePayload("A", 1));
+        tunnelNextUpStreamPause(r.prev, l);
     }
 }
 static void runtimeResume(tunnel_t *t, line_t *l)
@@ -198,14 +107,22 @@ static void runtimeResume(tunnel_t *t, line_t *l)
     discard t;
     twfRequire(l == r.main, "Resume escaped child mapping");
     ++r.resume_count;
-    if (r.finish_on_resume)
+    if (r.finish_on_resume || r.mode == 6 || r.mode == 17)
     {
-        halfduplexclientTunnelUpStreamFinish(r.client, l);
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 static void runtimeReadPause(tunnel_t *t, line_t *l)
 {
+    // A cross-line owner action runs on the target's own callback.
+    if (l == r.upload || r.mode == 14)
+    {
+        if (r.upload_finish_stage == kUploadFinishDuringUploadIntro)
+            twfRequire(bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 1,
+                       "intro callback did not retain the paused upload");
+        tunnelCloseFrom(t, l, NULL);
+        return;
+    }
     twfRequire(t == r.download_next, "read Pause used the wrong branch");
     twfRequire(l == r.download, "application read Pause used uninitialized/wrong child");
     ++r.read_pauses;
@@ -223,11 +140,10 @@ static void runtimeEstablished(tunnel_t *t, line_t *l)
     ++r.est_count;
     if (r.mode == 2)
     {
-        halfduplexclientTunnelUpStreamFinish(r.client, l);
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
     }
     else if (r.mode != 7 && (r.mode < 10 || r.mode == 14))
-        halfduplexclientTunnelUpStreamPayload(r.client, l, runtimePayload(r.mode == 8 || r.mode == 9 ? "B" : "A", 1));
+        tunnelNextUpStreamPayload(r.prev, l, runtimePayload(r.mode == 8 || r.mode == 9 ? "B" : "A", 1));
 }
 static void runtimeInitialize(tunnel_t *t, line_t *l)
 {
@@ -240,43 +156,34 @@ static void runtimeInitialize(tunnel_t *t, line_t *l)
         r.download = l;
     if (r.mode == 0 && r.init_count == 1)
     {
-        halfduplexclientTunnelUpStreamPause(r.client, r.main);
-        halfduplexclientTunnelUpStreamResume(r.client, r.main);
+        tunnelNextUpStreamPause(r.prev, r.main);
+        tunnelNextUpStreamResume(r.prev, r.main);
     }
     if (r.mode == 8 || r.mode == 9)
     {
         if (r.init_count == 1 || r.mode == 9)
-            halfduplexclientTunnelDownStreamPause(r.client, l);
+            tunnelPrevDownStreamPause(t, l);
     }
-    if (r.mode >= 10 && r.mode <= 13 && r.init_count == 1)
+    if ((r.mode >= 10 && r.mode <= 13) ||
+        (r.retirement_case && r.upload_finish_stage == kUploadFinishDuringDownloadIntro))
     {
-        bool     entries = r.mode >= 12;
-        unsigned count   = 1;
-        uint32_t length  = entries ? 0 : kHalfDuplexClientMaxPendingBytes;
-        uint8_t *data    = memoryAllocate(length + 1);
-        memset(data, 'x', length);
-        for (unsigned i = 0; i < count; ++i)
-        {
-            sbuf_t *pending = entries
-                                  ? twfTrackAcquired(sbufCreateWithPadding(kHalfDuplexClientMaxPendingCharge - 128, 64))
-                                  : runtimePayload(data, length);
-            if (entries)
-                sbufSetLength(pending, 0);
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, pending);
-        }
-        twfRequire(lineIsAlive(r.main), "exact temporary input bound refused");
-        if (r.mode == 11 || r.mode == 13)
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("x", 1));
-        memoryFree(data);
-        if (! lineIsAlive(r.main))
-            return;
+        if (r.init_count == 1)
+            tunnelPrevDownStreamPause(t, l);
+    }
+    if (r.retirement_case && r.upload_finish_stage == kUploadFinishDuringDownloadInit)
+    {
+        if (r.init_count == 2)
+            tunnelUpStreamPause(r.next, r.upload);
+        return;
+    }
+    if (r.mode == 3 || r.mode == 4)
+    {
+        if (r.init_count == r.mode - 2)
+            tunnelCloseFrom(t, l, NULL);
+        return;
     }
     if (r.mode != 7)
-        halfduplexclientTunnelDownStreamEst(r.client, l);
-    if (r.retirement_case && r.upload_finish_stage == kUploadFinishDuringDownloadInit && r.init_count == 2)
-        halfduplexclientTunnelDownStreamFinish(r.client, r.upload);
-    if ((r.mode == 3 && r.init_count == 1) || (r.mode == 4 && r.init_count == 2))
-        halfduplexclientTunnelDownStreamFinish(r.client, l);
+        tunnelPrevDownStreamEst(t, l);
 }
 static void runtimeReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -309,37 +216,41 @@ static void runtimeReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbuf_t        *large        = bufferpoolGetBestFit(r.env.pool, size, 0);
         memset(sbufGetMutablePtr(large), 'C', size);
         sbufSetLength(large, size);
-        halfduplexclientTunnelUpStreamPayload(r.client, r.main, large);
+        tunnelNextUpStreamPayload(r.prev, r.main, large);
     }
     if (r.close_upload_during_drain && l == r.upload)
-        halfduplexclientTunnelDownStreamFinish(r.client, l);
+    {
+        tunnelCloseFrom(t, l, NULL);
+        return;
+    }
+    if (r.delayed_pause && l == r.upload)
+    {
+        r.delayed_pause = false;
+        for (unsigned i = 0; i < 80; ++i)
+            tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownStreamPause(t, l);
+    }
     if (r.retirement_case)
     {
         if (r.upload_finish_stage == kUploadFinishDuringDownloadIntro && l == r.download)
-            halfduplexclientTunnelDownStreamFinish(r.client, r.upload);
+            tunnelUpStreamPause(r.next, r.upload);
         if (r.upload_finish_stage == kUploadFinishDuringUploadIntro && l == r.upload)
         {
-            halfduplexclientTunnelDownStreamPause(r.client, r.upload);
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("queued", 6));
-            twfRequire(bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 1,
-                       "intro reentry did not retain the pending upload");
-            halfduplexclientTunnelDownStreamFinish(r.client, r.upload);
+            tunnelPrevDownStreamPause(r.next, r.upload);
+            tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("queued", 6));
         }
     }
     if (l == r.download)
     {
         if (r.mode == 1)
         {
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("B", 1));
-            halfduplexclientTunnelDownStreamPause(r.client, r.upload);
+            tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("B", 1));
+            tunnelPrevDownStreamPause(r.next, r.upload);
         }
         if (r.mode == 5)
-            halfduplexclientTunnelDownStreamFinish(r.client, l);
+            tunnelCloseFrom(t, l, NULL);
         if (r.mode == 6)
-        {
-            halfduplexclientTunnelUpStreamFinish(r.client, r.main);
-            lineDestroy(r.main);
-        }
+            tunnelDownStreamResume(r.prev, r.main);
     }
 }
 
@@ -358,12 +269,15 @@ static void runtimeResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void runtimeSetup(void)
 {
     twfWorkerEnvSetup(&r.env, 4096, 64);
-    r.client_node = (node_t) {.next = (char *) "transport"};
+    r.client_node = (node_t) {
+        .type = (char *) "HalfDuplexClient", .next = (char *) "transport", .required_padding_left = kHLFDIntroSize};
     r.client      = halfduplexclientTunnelCreate(&r.client_node);
     r.prev        = tunnelCreate(NULL, 0, 0);
     r.next        = tunnelCreate(NULL, 0, 0);
+    twfRequire(r.prev != NULL && r.client != NULL && r.next != NULL, "missing client endpoint");
     tunnelBind(r.prev, r.client);
     r.download_next = split_paths ? tunnelCreate(NULL, 0, 0) : r.next;
+    twfRequire(r.download_next != NULL, "missing download endpoint");
     tunnelBind(r.client, r.download_next);
     tunnelBindDown(r.client, r.next);
     halfduplexclient_tstate_t *ts = tunnelGetState(r.client);
@@ -384,29 +298,29 @@ static void runtimeSetup(void)
     r.download_next->fnPauseU     = runtimeReadPause;
     r.next->fnResumeU             = runtimeReadResume;
     r.download_next->fnResumeU    = runtimeReadResume;
-    r.chain                       = tunnelchainCreate(1);
-    r.chain->sum_line_state_size  = r.client->lstate_size;
-    tunnelchainFinalize(r.chain);
-    r.client->chain = r.chain;
-    r.main          = lineCreate(tunnelchainGetLinePools(r.chain), 0);
-    lineRef(r.main);
+    tunnel_t *path[]              = {r.prev, r.client, r.download_next, r.next};
+    r.chain                       = twfChainCreate(path, split_paths ? 4 : 3, false);
+    r.main                        = twfObservedLine(r.prev);
+    if (r.retain_main)
+        lineRef(r.main);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(r.main), IP_PROTO_TCP);
-    halfduplexclientTunnelUpStreamInit(r.client, r.main);
+    tunnelNextUpStreamInit(r.prev, r.main);
+}
+
+static void runtimeTurn(void)
+{
+    discard wloopProcessEvents(r.env.loop, 0);
 }
 
 static void runtimeTeardown(void)
 {
-    twfRequireLineStateZeroed(r.main, r.client, "main state survived close");
-    lineUnref(r.main);
-    twfRequireLineStateZeroed(r.upload, r.client, "upload state survived close");
-    lineUnref(r.upload);
-    if (r.download != NULL)
-    {
-        twfRequireLineStateZeroed(r.download, r.client, "download state survived close");
-        lineUnref(r.download);
-    }
+    halfduplexclient_tstate_t *ts = tunnelGetState(r.client);
+    twfRequire(ts->pairs[0] == NULL && r.env.loop->ntimers == 0, "client retained pair or timer after close");
+    twfReleaseObservedLine(r.main);
+    twfReleaseObservedLine(r.upload);
+    twfReleaseObservedLine(r.download);
     twfRequireNoLeakedBuffers();
-    tunnelchainDestroy(r.chain);
+    twfChainDestroy(r.chain);
     if (r.download_next != r.next)
         tunnelDestroy(r.download_next);
     tunnelDestroy(r.next);
@@ -421,61 +335,85 @@ static void runRuntimeCase(unsigned mode)
     memoryZero(&r, sizeof(r));
     r.mode = mode;
     runtimeSetup();
+    if (mode >= 10 && mode <= 13)
+    {
+        const bool     entries = mode >= 12;
+        const uint32_t length  = entries ? 0 : kHalfDuplexClientMaxPendingBytes;
+        sbuf_t        *pending =
+            twfTrackAcquired(sbufCreateWithPadding(entries ? kHalfDuplexClientMaxPendingCharge - 128 : length, 64));
+        memset(sbufGetMutablePtr(pending), 'x', length);
+        sbufSetLength(pending, length);
+        tunnelNextUpStreamPayload(r.prev, r.main, pending);
+        twfRequire(lineIsAlive(r.main) &&
+                       bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 1,
+                   "exact temporary input bound refused");
+        if (mode == 11 || mode == 13)
+            tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("x", 1));
+        else
+        {
+            tunnelPrevDownStreamResume(r.next, r.upload);
+            runtimeTurn();
+        }
+    }
     if (mode == 15)
     {
         // No headroom forces the checked framing path. Its synthetic length
         // must be rejected before allocating or accessing any body bytes.
         sbuf_t *input = twfTrackAcquired(sbufCreateWithPadding(0, 0));
         input->len    = UINT32_MAX;
-        halfduplexclientTunnelUpStreamPayload(r.client, r.main, input);
+        tunnelNextUpStreamPayload(r.prev, r.main, input);
     }
     bool closes = (mode >= 2 && mode <= 6) || mode == 11 || mode == 13 || mode == 15;
     if (closes)
     {
         if (mode == 6)
         {
+            runtimeTurn();
             twfRequire(lineIsAlive(r.download) && r.upload_length == kHLFDIntroSize + 1 &&
                            r.upload_bytes[kHLFDIntroSize] == 'A',
                        "reentrant source Finish lost the upload intro or its accepted body");
-            halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+            tunnelCloseFrom(r.download_next, r.download, NULL);
         }
         twfRequire(! lineIsAlive(r.main) && ! lineIsAlive(r.upload) &&
                        (r.download == NULL || ! lineIsAlive(r.download)),
                    "Init/intro Finish leaked an owned line");
         if (mode == 3 || mode == 4)
             twfRequire(r.est_count == 0, "closed Init emitted mapped Est");
-        twfRequire(mode == 6 || r.upload_length == 0, "terminal intro callback emitted later upload bytes");
+        twfRequire(r.upload_length == ((mode == 5 || mode == 6) ? kHLFDIntroSize + 1 : 0),
+                   "terminal callback changed the already admitted intro batch");
     }
     else
     {
         if (mode == 0)
         {
-            twfRequire(r.read_pauses == 0 && r.read_resumes == 0, "canceled pre-child Pause was replayed after Init");
-            halfduplexclientTunnelUpStreamPause(r.client, r.main);
-            halfduplexclientTunnelUpStreamPause(r.client, r.main);
-            halfduplexclientTunnelUpStreamResume(r.client, r.main);
-            halfduplexclientTunnelUpStreamResume(r.client, r.main);
-            twfRequire(r.read_pauses == 2 && r.read_resumes == 2,
+            twfRequire(r.read_pauses == 1 && r.read_resumes == 1,
+                       "queued read notifications did not follow download Init");
+            tunnelNextUpStreamPause(r.prev, r.main);
+            tunnelNextUpStreamPause(r.prev, r.main);
+            tunnelNextUpStreamResume(r.prev, r.main);
+            tunnelNextUpStreamResume(r.prev, r.main);
+            twfRequire(r.read_pauses == 3 && r.read_resumes == 3,
                        "application read notifications were filtered after child Init");
         }
         if (mode == 7)
         {
             twfRequire(r.est_count == 0, "pair fabricated Est");
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("A", 1));
+            tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
         }
         if (mode == 8 || mode == 9)
         {
             twfRequire(r.upload_length == 0 && r.est_count == 1 && r.read_pauses == 1,
                        "Init backlog drained through Pause or lost pending read Pause");
-            halfduplexclientTunnelDownStreamResume(r.client, r.upload);
+            tunnelPrevDownStreamResume(r.next, r.upload);
             if (mode == 9)
             {
                 twfRequire(r.upload_length == 0 && r.resume_count == 0, "one child Resume cleared sibling pressure");
-                halfduplexclientTunnelDownStreamResume(r.client, r.download);
+                tunnelPrevDownStreamResume(r.download_next, r.download);
             }
+            runtimeTurn();
         }
-        halfduplexclientTunnelDownStreamEst(r.client, r.upload);
-        halfduplexclientTunnelDownStreamEst(r.client, r.download);
+        tunnelPrevDownStreamEst(r.next, r.upload);
+        tunnelPrevDownStreamEst(r.download_next, r.download);
         twfRequire(r.est_count == 1, "child duplicate Est escaped without lineMarkEstablished");
         twfRequire(r.download_callbacks == 1 && r.upload_length >= kHLFDIntroSize &&
                        r.upload_bytes[0] == kHLFDCmdUpload &&
@@ -497,10 +435,10 @@ static void runRuntimeCase(unsigned mode)
                        "first-intro nested batch stranded behind Pause");
         if (mode == 12)
             twfRequire(r.upload_callbacks == 1, "temporary charge equality lost empty admitted inputs");
-        halfduplexclientTunnelUpStreamFinish(r.client, r.main);
-        lineDestroy(r.main);
+        tunnelCloseFrom(r.prev, r.main, NULL);
+        runtimeTurn();
         if (lineIsAlive(r.download))
-            halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+            tunnelCloseFrom(r.download_next, r.download, NULL);
     }
     runtimeTeardown();
 }
@@ -516,28 +454,29 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     halfduplexclient_tstate_t *ts = tunnelGetState(r.client);
 
     refuse_close_timer = scenario == kUploadDrainTimerRefused;
-    halfduplexclientTunnelUpStreamFinish(r.client, r.main);
+    tunnelCloseFrom(r.prev, r.main, NULL);
     refuse_close_timer = false;
-    lineDestroy(r.main);
-    twfRequire(r.read_pauses == 1 && r.read_resumes == 1 && r.download_callbacks == 1,
+    runtimeTurn();
+    twfRequire(r.read_pauses == 1 && r.read_resumes == (scenario != kUploadDrainTimerRefused) &&
+                   r.download_callbacks == (scenario != kUploadDrainTimerRefused),
                "source Finish left an obsolete download hold or skipped its intro");
     if (scenario != kUploadDrainTimerRefused)
     {
-        twfRequire(lineIsAlive(r.upload) && lineIsAlive(r.download) && r.upload_finishes == 0 &&
-                       ts->drains[0] != NULL && r.env.loop->ntimers == 1,
+        twfRequire(lineIsAlive(r.upload) && lineIsAlive(r.download) && r.upload_finishes == 0 && ts->pairs[0] != NULL &&
+                       r.env.loop->ntimers == 1,
                    "source Finish retired a child before its paused body drained");
-        const uint64_t deadline = ts->drains[0]->deadline_ms;
-        halfduplexclientTunnelDownStreamPause(r.client, r.upload);
-        twfRequire(ts->drains[0]->deadline_ms == deadline, "repeat Pause restarted the upload drain deadline");
+        const uint64_t deadline = ts->pairs[0]->deadline.deadline_ms;
+        tunnelPrevDownStreamPause(r.next, r.upload);
+        twfRequire(ts->pairs[0]->deadline.deadline_ms == deadline, "repeat Pause restarted the upload drain deadline");
     }
     if (scenario == kSourceDrainAfterDownloadFinish)
     {
-        halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+        tunnelCloseFrom(r.download_next, r.download, NULL);
         twfRequire(lineIsAlive(r.upload), "early download Finish truncated the outstanding upload");
     }
     if (scenario == kUploadDrainDeadline)
     {
-        close_drain_t *drain = ts->drains[0];
+        close_drain_t *drain = &ts->pairs[0]->deadline;
         drain->deadline_ms   = getHRTimeUs() / 1000U;
         twfRequire(wtimerReset(drain->timer, 1), "failed to advance upload deadline timer");
         r.env.loop->status = WLOOP_STATUS_RUNNING;
@@ -552,7 +491,8 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     else if (scenario < kUploadDrainDeadline)
     {
         r.close_upload_during_drain = scenario == kUploadClosedDuringDrain;
-        halfduplexclientTunnelDownStreamResume(r.client, r.upload);
+        tunnelPrevDownStreamResume(r.next, r.upload);
+        runtimeTurn();
     }
 
     const size_t body_length   = scenario < kUploadClosedDuringDrain ? 2 : scenario == kUploadClosedDuringDrain ? 1 : 0;
@@ -569,37 +509,42 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     if (scenario == kSourceDrain || scenario == kUploadClosedDuringDrain)
     {
         twfRequire(lineIsAlive(r.download), "upload settlement retired the download before the peer");
-        halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+        tunnelCloseFrom(r.download_next, r.download, NULL);
     }
-    twfRequire(! lineIsAlive(r.download) && r.env.loop->ntimers == 0 && ts->drains[0] == NULL,
+    twfRequire(! lineIsAlive(r.download) && r.env.loop->ntimers == 0 && ts->pairs[0] == NULL,
                "upload drain leaked association, download or timer");
     runtimeTeardown();
 }
 
 static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold_download, bool finish_on_resume,
-                                          bool keep_main_alive)
+                                          bool retain_main)
 {
     twfSetCase(stage == kUploadFinishDuringDownloadInit    ? "HalfDuplex upload Finish during download Init"
                : stage == kUploadFinishDuringDownloadIntro ? "HalfDuplex upload Finish before upload intro"
                : stage == kUploadFinishDuringUploadIntro   ? "HalfDuplex upload Finish during upload intro"
                : finish_on_resume                          ? "HalfDuplex upload retirement Resume closes application"
                : hold_download                             ? "HalfDuplex upload retirement preserves download Pause"
-               : keep_main_alive                           ? "HalfDuplex response tail with borrowed main retained"
+               : retain_main                               ? "HalfDuplex response tail with borrowed main retained"
                                                            : "HalfDuplex upload-first Finish preserves response tail");
     memoryZero(&r, sizeof(r));
     r.mode                = 16; // Establish both children without injecting application input.
     r.retirement_case     = true;
     r.upload_finish_stage = stage;
     r.finish_on_resume    = finish_on_resume;
-    r.keep_main_alive     = keep_main_alive;
+    r.retain_main         = retain_main;
     runtimeSetup();
 
     static const uint8_t prefix[]   = {'p', 0, 'r', 'e'};
     static const uint8_t tail[]     = {'t', 'a', 0, 'i', 'l'};
     static const uint8_t expected[] = {'p', 0, 'r', 'e', 't', 'a', 0, 'i', 'l'};
     if (stage != kUploadFinishDuringDownloadInit)
-        halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("A", 1));
+        tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
 
+    if (stage == kUploadFinishDuringDownloadIntro)
+    {
+        tunnelPrevDownStreamResume(r.next, r.upload);
+        runtimeTurn();
+    }
     if (stage == kUploadFinishDuringDownloadInit || stage == kUploadFinishDuringDownloadIntro)
     {
         twfRequire(! lineIsAlive(r.main) && ! lineIsAlive(r.upload) && ! lineIsAlive(r.download),
@@ -618,12 +563,13 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
     {
         if (stage == kUploadFinishAfterStartup)
         {
-            halfduplexclientTunnelDownStreamPayload(r.client, r.download, runtimePayload(prefix, sizeof(prefix)));
-            halfduplexclientTunnelDownStreamPause(r.client, r.upload);
+            tunnelPrevDownStreamPayload(r.download_next, r.download, runtimePayload(prefix, sizeof(prefix)));
+            tunnelPrevDownStreamPause(r.next, r.upload);
             if (hold_download)
-                halfduplexclientTunnelDownStreamPause(r.client, r.download);
-            halfduplexclientTunnelDownStreamFinish(r.client, r.upload);
+                tunnelPrevDownStreamPause(r.download_next, r.download);
+            tunnelCloseFrom(r.next, r.upload, NULL);
         }
+        runtimeTurn();
         twfRequire(! lineIsAlive(r.upload), "upload Finish retained its owned transport");
         if (! finish_on_resume)
             twfRequire(lineIsAlive(r.main) && lineIsAlive(r.download),
@@ -647,32 +593,33 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
             twfRequire(bufferqueueGetEntryCount(&pair->pending) == 0,
                        "upload retirement retained queued application input");
             const unsigned upload_callbacks = r.upload_callbacks;
-            halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("late", 4));
+            tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("late", 4));
             twfRequireEqualU32(r.upload_callbacks, upload_callbacks, "late application payload reached retired upload");
             twfRequire(bufferqueueGetEntryCount(&pair->pending) == 0,
                        "late application payload was queued after upload retirement");
-            halfduplexclientTunnelUpStreamPause(r.client, r.main);
-            halfduplexclientTunnelUpStreamResume(r.client, r.main);
+            tunnelNextUpStreamPause(r.prev, r.main);
+            tunnelNextUpStreamResume(r.prev, r.main);
             twfRequireEqualU32(r.read_pauses, 1, "application Pause lost the surviving download mapping");
             twfRequireEqualU32(r.read_resumes, 1, "application Resume lost the surviving download mapping");
             if (hold_download)
             {
-                halfduplexclientTunnelDownStreamResume(r.client, r.download);
+                tunnelPrevDownStreamResume(r.download_next, r.download);
+                runtimeTurn();
                 twfRequireEqualU32(r.resume_count, 1, "download Resume stranded main after upload retirement");
             }
             if (stage == kUploadFinishDuringUploadIntro)
-                halfduplexclientTunnelDownStreamPayload(r.client, r.download, runtimePayload(prefix, sizeof(prefix)));
-            halfduplexclientTunnelDownStreamPayload(r.client, r.download, runtimePayload(tail, sizeof(tail)));
+                tunnelPrevDownStreamPayload(r.download_next, r.download, runtimePayload(prefix, sizeof(prefix)));
+            tunnelPrevDownStreamPayload(r.download_next, r.download, runtimePayload(tail, sizeof(tail)));
             twfRequire(r.response_length == sizeof(expected) && memoryEqual(r.response, expected, sizeof(expected)),
                        "upload-first Finish truncated or changed the exact response bytes");
-            halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+            tunnelCloseFrom(r.download_next, r.download, NULL);
             twfRequireEqualU32(r.owner_finishes, 1, "download Finish did not finish main exactly once");
             twfRequireEqualU32(r.download_finishes, 0, "download Finish was reflected toward its sender");
-            twfRequire(lineIsAlive(r.main) == keep_main_alive, "download Finish violated borrowed main ownership");
-            if (keep_main_alive)
+            twfRequire(! lineIsAlive(r.main), "download Finish retained the borrowed main participant");
+            if (retain_main)
             {
                 twfRequireLineStateZeroed(r.main, r.client, "download Finish retained borrowed main state");
-                lineDestroy(r.main);
+                lineUnref(r.main);
             }
         }
     }
@@ -689,13 +636,58 @@ static void caseLargeReadyReentry(void)
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("A", 1));
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
     r.inject_large_ready_upload = true;
-    halfduplexclientTunnelUpStreamPayload(r.client, r.main, runtimePayload("B", 1));
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("B", 1));
     twfRequire(r.upload_length == kHLFDIntroSize + 3 + kHalfDuplexClientMaxPendingBytes &&
                    memoryEqual(r.upload_bytes + kHLFDIntroSize, "ABC", 3) && r.upload_bytes[r.upload_length - 1] == 'C',
                "ready upload reentry encountered the startup queue limit");
-    halfduplexclientTunnelDownStreamFinish(r.client, r.download);
+    tunnelCloseFrom(r.download_next, r.download, NULL);
+    runtimeTeardown();
+}
+
+static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
+{
+    twfSetCase("HalfDuplexClient worker Stop loses the main slot during sibling close");
+    memoryZero(&r, sizeof(r));
+    r.mode = 17;
+    runtimeSetup();
+    halfduplexclientQuiesceDrains(r.client, 0, NULL);
+    halfduplexclientStopDrains(r.client, 0, NULL);
+    twfRequire(r.owner_finishes == 0 && r.upload_finishes == 1 && r.download_finishes == 1 && r.resume_count == 1,
+               "worker stop reflected or duplicated sibling close");
+    runtimeTeardown();
+}
+
+static void caseDelayedPressure(bool stop)
+{
+    twfSetCase("HalfDuplexClient last upload waits for feedback across dispatcher yield");
+    memoryZero(&r, sizeof(r));
+    r.mode = 16;
+    runtimeSetup();
+    tunnelPrevDownStreamPause(r.next, r.upload);
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
+    r.delayed_pause = true;
+    tunnelPrevDownStreamResume(r.next, r.upload);
+    if (stop)
+    {
+        halfduplexclientQuiesceDrains(r.client, 0, NULL);
+        halfduplexclientStopDrains(r.client, 0, NULL);
+        runtimeTurn();
+        twfRequire(! r.upload_callbacks && ! r.resume_count, "worker Stop allowed a late replay");
+    }
+    else
+    {
+        runtimeTurn();
+        twfRequire(r.upload_callbacks == 1 && ! r.resume_count && linePendingDispatchCount(r.upload) != 0,
+                   "source resumed before all transport feedback");
+        runtimeTurn();
+        twfRequire(! r.resume_count, "late Pause failed to protect the producer");
+        tunnelPrevDownStreamResume(r.next, r.upload);
+        runtimeTurn();
+        twfRequire(r.resume_count == 1, "final producer Resume missing or repeated");
+        tunnelCloseFrom(r.download_next, r.download, NULL);
+    }
     runtimeTeardown();
 }
 
@@ -724,6 +716,9 @@ int main(void)
             runRuntimeCase(mode);
         runUploadFinishCases();
         caseLargeReadyReentry();
+        caseSynchronousSiblingCloseSurvivesReentrantMainFinish();
+        caseDelayedPressure(false);
+        caseDelayedPressure(true);
         for (source_close_case_t scenario = kSourceDrain; scenario <= kUploadDrainTimerRefused; ++scenario)
             caseSourceFinishDrainsUpload(scenario);
 #if WW_HAVE_SPLICE
@@ -732,11 +727,13 @@ int main(void)
             runRuntimeCase(mode);
         runUploadFinishCases();
         caseLargeReadyReentry();
+        caseSynchronousSiblingCloseSurvivesReentrantMainFinish();
+        caseDelayedPressure(false);
+        caseDelayedPressure(true);
         for (source_close_case_t scenario = kSourceDrain; scenario <= kUploadDrainTimerRefused; ++scenario)
             caseSourceFinishDrainsUpload(scenario);
 #endif
     }
-    caseSynchronousSiblingCloseSurvivesReentrantMainFinish();
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

@@ -21,7 +21,7 @@ static vless_header_result_t readDestination(vlessserver_lstate_t *ls, address_c
             return kVlessHeaderInvalid;
         if (! bufferreaderGather(reader, kVlessDomainOffset + length))
             return kVlessHeaderIncomplete;
-        if (port == 0)
+        if (port == 0 || memchr(header + kVlessDomainOffset, 0, length) != NULL)
             return kVlessHeaderInvalid;
         addresscontextDomainSet(out, (const char *) header + kVlessDomainOffset, length);
         addresscontextSetPort(out, port);
@@ -70,25 +70,15 @@ static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_cont
         vlessserverCloseLineBidirectional(t, l);
         return false;
     }
-    assert(ls->input_dispatching);
-    ls->phase                  = kVlessServerPhaseTcp;
-    ls->pending_receiver_pause = ls->response_paused;
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-        return false;
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-        return false;
-    if (! vlessserverReplayReceiverPause(t, l, ls))
-        return false;
-    while (ls->tunnel == t && ls->phase != kVlessServerPhaseClosing)
-    {
-        sbuf_t *out = bufferqueuePopFront(&ls->pending_up);
-        if (out == NULL)
-            return true;
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, out))
-            return false;
-    }
-    return false;
+    /* TCP selection and its retained tail belong to the same input frame. */
+    ls->phase = kVlessServerPhaseTcp;
+    tunnelNextUpStreamInit(t, l);
+    if (ls->response_paused)
+        tunnelNextUpStreamPause(t, l);
+    sbuf_t *out;
+    while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
+        tunnelNextUpStreamPayload(t, l, out);
+    return true;
 }
 
 bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
@@ -127,7 +117,7 @@ bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_
     if (! ((cmd == kVlessCmdTcp && ts->allow_connect) || (cmd == kVlessCmdUdp && ts->allow_udp)))
         goto malformed;
 
-    address_context_t target = {0};
+    address_context_t           target = {0};
     const vless_header_result_t result = readDestination(ls, &target);
     if (result == kVlessHeaderIncomplete)
         return true;

@@ -77,8 +77,8 @@ int main(void)
     }
 
     tcpudpconnector_tstate_t *state = tunnelGetState(selector);
-    state->tcp_connector            = tcp;
-    state->udp_connector            = udp;
+    state->tcp_entry                = tcp;
+    state->udp_entry                = udp;
 
     for (size_t dest_index = 0; dest_index < ARRAY_SIZE(kCases); ++dest_index)
     {

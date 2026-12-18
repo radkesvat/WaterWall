@@ -15,7 +15,7 @@
 
 #include "array.h"
 #define FDS_INIT_SIZE 64
-ARRAY_DECL(struct pollfd, pollfds);
+ARRAY_DECL(struct pollfd, pollfds)
 
 typedef struct poll_ctx_s
 {
@@ -56,8 +56,9 @@ int iowatcherAddEvent(wloop_t *loop, int fd, int events)
     struct pollfd *pfd      = NULL;
     if (idx < 0)
     {
-        io->event_index[0] = idx = poll_ctx->fds.size;
-        if (idx == poll_ctx->fds.maxsize)
+        // Each entry belongs to a unique descriptor in 0..WIO_MAX_FD.
+        io->event_index[0] = idx = (int) poll_ctx->fds.size;
+        if (poll_ctx->fds.size == poll_ctx->fds.maxsize)
         {
             pollfds_double_resize(&poll_ctx->fds);
         }
@@ -70,7 +71,7 @@ int iowatcherAddEvent(wloop_t *loop, int fd, int events)
     else
     {
         pfd = poll_ctx->fds.ptr + idx;
-        assert(pfd->fd == fd);
+        assert((int) pfd->fd == fd);
     }
     if (events & WW_READ)
     {
@@ -94,7 +95,7 @@ int iowatcherDelEvent(wloop_t *loop, int fd, int events)
     if (idx < 0)
         return 0;
     struct pollfd *pfd = poll_ctx->fds.ptr + idx;
-    assert(pfd->fd == fd);
+    assert((int) pfd->fd == fd);
     if (events & WW_READ)
     {
         pfd->events &= ~POLLIN;
@@ -107,7 +108,7 @@ int iowatcherDelEvent(wloop_t *loop, int fd, int events)
     {
         pollfds_del_nomove(&poll_ctx->fds, idx);
         // NOTE: correct event_index
-        if (idx < poll_ctx->fds.size)
+        if ((size_t) idx < poll_ctx->fds.size)
         {
             wio_t *last          = loop->ios.ptr[poll_ctx->fds.ptr[idx].fd];
             last->event_index[0] = idx;
@@ -124,7 +125,7 @@ int iowatcherPollEvents(wloop_t *loop, int timeout)
         return 0;
     if (poll_ctx->fds.size == 0)
         return 0;
-    int npoll = poll(poll_ctx->fds.ptr, poll_ctx->fds.size, timeout);
+    int npoll = poll(poll_ctx->fds.ptr, (unsigned long) poll_ctx->fds.size, timeout);
     if (npoll < 0)
     {
         if (errno == EINTR)
@@ -137,9 +138,9 @@ int iowatcherPollEvents(wloop_t *loop, int timeout)
     if (npoll == 0)
         return 0;
     int nevents = 0;
-    for (int i = 0; i < poll_ctx->fds.size; ++i)
+    for (size_t i = 0; i < poll_ctx->fds.size; ++i)
     {
-        int   fd      = poll_ctx->fds.ptr[i].fd;
+        int   fd      = (int) poll_ctx->fds.ptr[i].fd;
         short revents = poll_ctx->fds.ptr[i].revents;
         if (revents)
         {

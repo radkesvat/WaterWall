@@ -1,12 +1,7 @@
 #include "structure.h"
+#include "tunnel_admission.h"
 
 #include "loggers/network_logger.h"
-
-static bool tlsclientPlaintextStateIsActive(tunnel_t *t, line_t *l)
-{
-    tlsclient_lstate_t *ls = lineGetState(l, t);
-    return ls->tunnel == t && ! ls->resources_released && ls->ssl != NULL;
-}
 
 static bool tlsclientQueuePlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -34,11 +29,11 @@ static bool tlsclientQueuePlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
         return false;
     }
     ls->plaintext_producer_paused = true;
-    return tlsclientUpdateSourcePressure(t, l);
+    return tlsclientUpdateSourcePressure(t, l, false);
 }
 
 /* Publish consumption before TLS output can call either neighbour. */
-static bool tlsclientWritePlaintextChunk(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
+static bool tlsclientWritePlaintextChunk(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent)
 {
     sbuf_t *buf    = ls->pending_plaintext;
     int     length = (int) min(sbufGetLength(buf), (uint32_t) SSL3_RT_MAX_PLAIN_LENGTH);
@@ -50,12 +45,11 @@ static bool tlsclientWritePlaintextChunk(tunnel_t *t, line_t *l, tlsclient_lstat
     }
     sbufShiftRight(buf, n);
     bufferbudgetReservationSetBytes(&ls->pending_reservation, sbufGetLength(buf));
-    return tlsclientFlushSslOutput(t, l, ls);
+    return tlsclientFlushSslOutput(t, l, ls, independent);
 }
 
-/* Finish can take over the published head while a normal pump is suspended at
- * a ciphertext handoff. */
-static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool final)
+/* Finish can take over a suspended wake or an independent ciphertext handoff. */
+static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool final, bool independent)
 {
     while (final || ! ls->shaping_producer_paused || ls->pending_reservation.budget == &ls->direct_budget)
     {
@@ -74,9 +68,15 @@ static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *l
             bufferbudgetReservationRelease(&ls->pending_reservation);
             continue;
         }
-        if (UNLIKELY(! tlsclientWritePlaintextChunk(t, l, ls) || ls->resources_released))
-        {
+        if (! tlsclientWritePlaintextChunk(t, l, ls, independent))
             return false;
+        /* Pending records can reverse direction at handshake completion.
+         * Do not turn a bounded early FIFO into an unbounded dispatch burst. */
+        if (! final && ls->pending_reservation.budget == &ls->pending_budget && tunnelDispatchHasFeedback(l) &&
+            (sbufGetLength(ls->pending_plaintext) != 0 || bufferqueueGetEntryCount(&ls->pending_plaintext_queue) != 0))
+        {
+            tlsclientYieldOutput(ls);
+            break;
         }
     }
     return true;
@@ -93,38 +93,25 @@ bool tlsclientDrainFinalPlaintext(tunnel_t *t, line_t *l)
             return true;
     }
 
-    /* Finish can reenter the last handshake write. Flush any remaining flight
-     * bytes before enabling application record shaping. */
-    if (! tlsclientFlushSslOutput(t, l, ls))
+    /* Submit remaining flight bytes before enabling application record shaping. */
+    if (! tlsclientFlushSslOutput(t, l, ls, false))
         return false;
     ls->handshake_completed = true;
-    return tlsclientPumpPlaintext(t, l, ls, true);
+    return tlsclientPumpPlaintext(t, l, ls, true, false);
 }
 
-bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l)
+bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l, bool independent)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->plaintext_write_in_progress || ! ls->handshake_completed)
+    if (ls->plaintext_write_in_progress || ! ls->handshake_completed || wloopDeferPending(&ls->output_wake))
         return true;
-
-    lineRef(l);
     ls->plaintext_write_in_progress = true;
-    if (! tlsclientPumpPlaintext(t, l, ls, false))
-    {
-        if (lineIsAlive(l) && tlsclientPlaintextStateIsActive(t, l))
-            tlsclientCloseLineBidirectional(t, l);
-        lineUnref(l);
+    if (! tlsclientPumpPlaintext(t, l, ls, false, independent))
         return false;
-    }
-
     ls->plaintext_write_in_progress = false;
     if (ls->pending_plaintext == NULL && bufferqueueGetEntryCount(&ls->pending_plaintext_queue) == 0)
-    {
         ls->plaintext_producer_paused = false;
-    }
-    bool active = tlsclientUpdateSourcePressure(t, l);
-    lineUnref(l);
-    return active;
+    return tlsclientUpdateSourcePressure(t, l, independent);
 }
 
 void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -137,17 +124,15 @@ void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     if (! ls->handshake_completed || ls->plaintext_write_in_progress || ls->pending_plaintext != NULL ||
+        tunnelPayloadIsReplay(t, l) || wloopDeferPending(&ls->output_wake) ||
         bufferqueueGetEntryCount(&ls->pending_plaintext_queue) != 0)
     {
-        if (LIKELY(tlsclientQueuePlaintext(t, l, buf)))
-        {
-            discard tlsclientDrainPendingPlaintext(t, l);
-        }
+        if (tlsclientQueuePlaintext(t, l, buf) && ! tlsclientDrainPendingPlaintext(t, l, false))
+            tlsclientCloseLineBidirectional(t, l);
         return;
     }
 
-    /* Retain one direct input under its own accounting. Reentrant input still
-     * enters the bounded FIFO and cannot overtake this head. */
+    /* This direct input is exempt from the pending plaintext limits. */
     if (UNLIKELY(! bufferbudgetTryReserve(&ls->direct_budget, buf, &ls->pending_reservation)))
     {
         lineReuseBuffer(l, buf);
@@ -155,5 +140,6 @@ void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     ls->pending_plaintext = buf;
-    discard tlsclientDrainPendingPlaintext(t, l);
+    if (! tlsclientDrainPendingPlaintext(t, l, false))
+        tlsclientCloseLineBidirectional(t, l);
 }

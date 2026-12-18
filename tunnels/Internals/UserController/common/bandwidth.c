@@ -1,5 +1,6 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
+#include "tunnel_admission.h"
 
 static void usercontrollerLogOversize(const usercontroller_direction_t *direction, log_rate_limiter_report_t report)
 {
@@ -58,14 +59,15 @@ static traffic_shaper_commit_t usercontrollerBandwidthCommit(void *context, size
     usercontroller_lstate_t    *ls        = usercontrollerBandwidthLineState(direction);
     if (usercontrollerBandwidthStopping(direction))
         return kTrafficShaperReject;
-    const user_delivery_decision_t result =
-        authenticationclientUserCommitDelivery(ts->auth_client_tunnel,
-                                               &ls->handle,
-                                               usercontrollerBandwidthUserDirection(direction),
-                                               queued ? direction->ticket : 0,
-                                               bytes,
-                                               ls->payload_mode == kUserControllerPayloadDatagram,
-                                               remaining);
+    const user_bandwidth_direction_t flow     = usercontrollerBandwidthUserDirection(direction);
+    const uint64_t                   ticket   = queued ? direction->ticket : 0;
+    const bool                       datagram = ls->payload_mode == kUserControllerPayloadDatagram;
+    const user_delivery_decision_t   result =
+        direction->line->is_packet_line
+              ? authenticationclientUserCommitDelivery(
+                  ts->auth_client_tunnel, &ls->handle, flow, ticket, bytes, datagram, remaining)
+              : authenticationclientUserReserveDelivery(
+                  ts->auth_client_tunnel, &ls->handle, flow, ticket, bytes, datagram, remaining, &direction->grant);
     switch (result)
     {
     case kUserDeliveryForward:
@@ -81,10 +83,94 @@ static traffic_shaper_commit_t usercontrollerBandwidthCommit(void *context, size
     abortProgramNow(1);
 }
 
+/* A normal delivery can outlive the controller's slot, including every
+ * final slice handed off during Finish. The dispatcher holds the line. An
+ * owner-worker reference per submitted grant keeps the shared stop decision
+ * and membership handle alive independently of any shaper or user table. */
+typedef struct usercontroller_delivery_s
+{
+    struct usercontroller_meter_s *meter;
+    user_delivery_grant_t          grant;
+    bool                           settled;
+} usercontroller_delivery_t;
+
+typedef struct usercontroller_meter_s
+{
+    tunnel_t                 *owner;
+    line_t                   *line;
+    user_handle_t             user;
+    unsigned                  references;
+    bool                      stopped;
+    usercontroller_delivery_t first;
+} usercontroller_meter_t;
+
+static void usercontrollerReleaseMeter(usercontroller_meter_t *meter)
+{
+    assert(meter->references != 0);
+    if (--meter->references == 0)
+        memoryFree(meter);
+}
+
+static bool usercontrollerCommitGrant(void *context)
+{
+    usercontroller_delivery_t     *delivery = context;
+    usercontroller_meter_t        *meter    = delivery->meter;
+    const usercontroller_tstate_t *ts       = tunnelGetState(meter->owner);
+    if (meter->stopped || atomicLoadExplicit(&ts->shaping_stopping, memory_order_acquire))
+        return false;
+    const user_delivery_decision_t result =
+        authenticationclientUserSettleDelivery(ts->auth_client_tunnel, &meter->user, &delivery->grant, true);
+    delivery->settled = true;
+    meter->stopped    = result != kUserDeliveryForward;
+    return result == kUserDeliveryForward || result == kUserDeliveryForwardClose;
+}
+
+static void usercontrollerSettleGrant(void *context, bool delivered)
+{
+    usercontroller_delivery_t *delivery = context;
+    usercontroller_meter_t    *meter    = delivery->meter;
+    assert(! delivered || delivery->settled);
+    discard delivered;
+    if (! delivery->settled && delivery->grant.limited)
+    {
+        const usercontroller_tstate_t *ts = tunnelGetState(meter->owner);
+        discard authenticationclientUserSettleDelivery(ts->auth_client_tunnel, &meter->user, &delivery->grant, false);
+    }
+    if (delivery != &meter->first)
+        memoryFree(delivery);
+    if (meter->stopped && lineCanStartWork(meter->line, meter->owner))
+        usercontrollerCloseLine(meter->owner, meter->line, kUserControllerCloseInternal);
+    usercontrollerReleaseMeter(meter);
+}
+
+static tunnel_payload_result_t usercontrollerSubmitGrant(usercontroller_direction_t *direction, sbuf_t *buf)
+{
+    usercontroller_lstate_t *ls = usercontrollerBandwidthLineState(direction);
+    if (ls->meter == NULL)
+    {
+        ls->meter             = memoryAllocateZero(sizeof(*ls->meter));
+        ls->meter->owner      = direction->tunnel;
+        ls->meter->line       = direction->line;
+        ls->meter->user       = ls->handle;
+        ls->meter->references = 1;
+    }
+    usercontroller_meter_t *meter = ls->meter;
+    /* Reuse the first record on ordinary inline writes. Overlapping queued
+     * submissions must own different grants even through a dispatch yield. */
+    usercontroller_delivery_t *delivery = meter->references == 1 ? &meter->first : memoryAllocate(sizeof(*delivery));
+    ++meter->references;
+    *delivery                             = (usercontroller_delivery_t) {.meter = meter, .grant = direction->grant};
+    const tunnel_payload_delivery_t guard = {
+        .context = delivery, .commit = usercontrollerCommitGrant, .settle = usercontrollerSettleGrant};
+    return tunnelSubmitPayload(meter->owner, meter->line, direction->upstream, buf, NULL, &guard);
+}
+
 static void usercontrollerBandwidthForward(void *context, sbuf_t *buf)
 {
     usercontroller_direction_t *direction = context;
-    if (direction->upstream)
+    if (! direction->line->is_packet_line)
+        discard usercontrollerSubmitGrant(direction, buf);
+    else if (direction->upstream)
         tunnelNextUpStreamPayload(direction->tunnel, direction->line, buf);
     else
         tunnelPrevDownStreamPayload(direction->tunnel, direction->line, buf);
@@ -194,6 +280,7 @@ void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l)
         direction->upstream                   = i == 0;
         trafficshaperInit(&direction->shaper,
                           l,
+                          t,
                           &ls->budget,
                           &usercontrollerBandwidthOps,
                           direction,
@@ -218,6 +305,8 @@ void usercontrollerBandwidthDestroy(usercontroller_lstate_t *ls)
         trafficshaperDestroy(&ls->directions[i].shaper);
     }
     bufferbudgetAssertEmpty(&ls->budget);
+    if (ls->meter != NULL)
+        usercontrollerReleaseMeter(ls->meter);
 }
 
 void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream)
@@ -257,10 +346,8 @@ void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool ups
                 usercontrollerBandwidthCommit(direction, sbufGetLength(buf), false, false);
             if (decision == kTrafficShaperForward || decision == kTrafficShaperForwardClose)
             {
-                if (decision == kTrafficShaperForward)
-                    usercontrollerBandwidthForward(direction, buf);
-                else if (lineCallWithRefWithBuf(
-                             l, upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload, t, buf))
+                usercontrollerBandwidthForward(direction, buf);
+                if (decision == kTrafficShaperForwardClose)
                     usercontrollerBandwidthClose(direction);
                 return;
             }
@@ -286,7 +373,7 @@ void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstre
 {
     usercontroller_lstate_t    *ls        = usercontrollerGetLineState(t, l);
     usercontroller_direction_t *direction = &ls->directions[upstream ? 0 : 1];
-    if (ls->phase != kUserControllerOpen || direction->shaper.stopped)
+    if ((l->is_packet_line && ls->phase != kUserControllerOpen) || direction->shaper.stopped)
         return;
     bool limited = false;
     if (ls->managed)
@@ -322,24 +409,17 @@ void usercontrollerFlushAccepted(tunnel_t *t, line_t *l, bool upstream)
     /* Output addressed to the closed sender can no longer be delivered. Its
      * reservation may be needed to split the surviving FIFO's first chunk. */
     trafficshaperDiscardPending(&ls->directions[upstream ? 1 : 0].shaper);
-    usercontroller_tstate_t *ts = tunnelGetState(t);
-    sbuf_t                  *buffer;
-    while (! usercontrollerBandwidthStopping(direction) &&
+    sbuf_t *buffer;
+    while (! usercontrollerBandwidthStopping(direction) && (ls->meter == NULL || ! ls->meter->stopped) &&
            (buffer = trafficshaperPopForFinish(&direction->shaper, kUserBandwidthStreamQuantum)) != NULL)
     {
-        user_delivery_decision_t result =
-            authenticationclientUserCommitFinalDelivery(ts->auth_client_tunnel,
-                                                        &ls->handle,
-                                                        usercontrollerBandwidthUserDirection(direction),
-                                                        sbufGetLength(buffer));
-        if (result == kUserDeliveryReject)
-        {
-            lineReuseBuffer(l, buffer);
-            return;
-        }
-        assert(result == kUserDeliveryForward || result == kUserDeliveryForwardClose);
-        usercontrollerBandwidthForward(direction, buffer);
-        if (! lineIsAlive(l) || ls->phase == kUserControllerClosed || result == kUserDeliveryForwardClose)
+        /* Orderly close waives pacing, not the eligibility and quota gate.
+         * A queued Init may still own the next receiver's startup. */
+        direction->grant                     = (user_delivery_grant_t) {.bytes     = sbufGetLength(buffer),
+                                                                        .direction = usercontrollerBandwidthUserDirection(direction)};
+        const tunnel_payload_result_t result = usercontrollerSubmitGrant(direction, buffer);
+        if (result == kTunnelPayloadRefused ||
+            (result == kTunnelPayloadInline && ! tunnelNeighborIsAttached(t, l, upstream)))
             return;
     }
 }

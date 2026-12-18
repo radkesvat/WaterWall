@@ -20,6 +20,12 @@ enum realityserver_gcm_nonce_policy_e
     kRealityServerGcmNoncePolicyRandom,
 };
 
+typedef struct realityserver_worker_s
+{
+    struct realityserver_lstate_s *visitors;
+    bool                           quiescing;
+} realityserver_worker_t;
+
 typedef struct realityserver_tstate_s
 {
     uint32_t algorithm;
@@ -29,6 +35,8 @@ typedef struct realityserver_tstate_s
 
     node_t   *destination_node;
     tunnel_t *destination_tunnel;
+    realityserver_worker_t *workers;
+    wid_t                   workers_count;
 } realityserver_tstate_t;
 
 enum realityserver_tls_parser_role_e
@@ -100,15 +108,15 @@ typedef struct realityserver_tls_record_boundary_tracker_s
     bool     failed;
 } realityserver_tls_record_boundary_tracker_t;
 
-typedef struct realityserver_backlog_s
-{
-    buffer_queue_t              queue;
-    buffer_budget_t             budget;
-    buffer_budget_reservation_t active;
-} realityserver_backlog_t;
-
 typedef struct realityserver_lstate_s
 {
+    tunnel_t *owner;
+    line_t   *line;
+    line_t   *peer;
+    /* Only the owned visitor participates in this worker's inventory. */
+    struct realityserver_lstate_s              *visitor_next;
+    struct realityserver_lstate_s             **visitor_link;
+    wloop_deferred_t                            cover_resume;
     buffer_stream_t                             read_stream;
     realityserver_tls_parser_t                  client_hello_parser;
     realityserver_tls_parser_t                  server_hello_parser;
@@ -128,11 +136,6 @@ typedef struct realityserver_lstate_s
     uint64_t                                    server_tls_sequence_base;
     uint64_t                                    server_gcm_counter_next;
 
-    /* Upstream startup stages later wire bytes behind the first decoded record. */
-    buffer_budget_cost_t startup_input;
-    /* Allocated only if downstream input reenters an active send. */
-    realityserver_backlog_t *backlog;
-
     uint32_t             failed_candidates;
     uint32_t             handoff_tail_records;
     uint32_t             handoff_tail_bytes;
@@ -141,20 +144,14 @@ typedef struct realityserver_lstate_s
     uint8_t              tls13_pre_request_cover_records_remaining;
     bool                 session_keys_ready : 1;
     bool                 protected_init_sent : 1;
-    bool                 starting_protected : 1;
     bool                 pending_protected_pause : 1;
     bool                 destination_init_sent : 1;
     bool                 destination_up_finished : 1;
-    bool                 forwarding_cover : 1;
-    bool                 sending_downstream : 1;
     bool                 destination_downstream_cutoff : 1;
     bool                 handoff_request_authenticated : 1;
     bool                 handoff_ack_sent : 1;
-    bool                 handoff_ack_dispatching : 1;
     bool                 frontend_read_paused : 1;
     bool                 protected_read_paused : 1;
-    bool                 prev_finished : 1;
-    bool                 next_finished : 1;
     bool                 terminal_closing : 1;
 } realityserver_lstate_t;
 
@@ -175,8 +172,6 @@ enum realityserver_frame_e
     kRealityServerTlsVersionMinor                     = 0x03,
     kRealityServerMaxFramePrefixSize                  = kRealityServerTlsHeaderSize + kRealityV2MaxVisiblePrefixSize,
     kRealityServerMaxTlsRecordBody                    = kRealityV2MaxTlsRecordBody,
-    kRealityServerPendingBytes                        = 2U * 1024U * 1024U,
-    kRealityServerPendingCharge                       = 8U * 1024U * 1024U,
     kRealityServerDefaultSniffingAttempts             = 8,
     kRealityServerTls13PreRequestCoverRecordAllowance = 1,
     kRealityServerMaxHandoffTailRecords               = 8,
@@ -201,6 +196,11 @@ WW_EXPORT void         realityserverTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *realityserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t realityserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
+void    realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
+void    realityserverVisitorFinished(tunnel_t *t, line_t *visitor);
+line_t *realityserverFrontend(tunnel_t *t, line_t *source);
 void realityserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 void realityserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
@@ -209,7 +209,6 @@ void realityserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void realityserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
 void realityserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
 
-void realityserverTunnelDownStreamInit(tunnel_t *t, line_t *l);
 void realityserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void realityserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
@@ -217,7 +216,7 @@ void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void realityserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool);
-void realityserverResetDownstream(realityserver_lstate_t *ls);
+void realityserverCleanup(tunnel_t *t, line_t *l);
 void realityserverLinestateDestroy(realityserver_lstate_t *ls);
 void realityserverTunnelstateDestroy(realityserver_tstate_t *ts);
 

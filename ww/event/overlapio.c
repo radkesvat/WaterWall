@@ -16,13 +16,18 @@
 #include "werr.h"
 #include "wevent.h"
 #include "wloop_internal.h"
-#include "worker.h"
 
 #define ACCEPTEX_NUM 10
 
 #if defined(WATERWALL_IOCP_TEST_HOOKS)
 static int (*direct_stream_send_hook)(wio_t *io, const char *data, int length);
 static void (*after_direct_send_hook)(wio_t *io);
+static int next_send_error;
+
+void wioIocpTestFailNextSend(int error)
+{
+    next_send_error = error;
+}
 
 void wioIocpTestSetDirectStreamSendHook(int (*hook)(wio_t *io, const char *data, int length))
 {
@@ -230,28 +235,7 @@ static void recordReleaseResources(woverlapped_t *record)
     }
 }
 
-static void wioIocpMaybeFinalize(wio_t *io)
-{
-    if (! io->iocp_deferred_finalize || io->iocp_close_in_progress)
-        return;
-
-    /* A nested wClose must still find the outer close's descriptor ownership.
-     * Detach after that close stack releases the handle, even if pending nodes
-     * or native records retain the allocation. Never detach a replacement WIO. */
-    assert(io->closed && io->fd < 0);
-    if (io->loop != NULL && io->io_slot >= 0 && io->io_slot < (int) io->loop->ios.maxsize &&
-        io->loop->ios.ptr[io->io_slot] == io)
-    {
-        io->loop->ios.ptr[io->io_slot] = NULL;
-    }
-    if (wioIocpCanFinalize(io))
-    {
-        wioFinalizeNow(io);
-    }
-}
-
-// Release a dequeued (unposted) record and drop the live reference it held. May
-// finalize a deferred wio_t; callers iterating io must do so only after the loop.
+// Release a dequeued record. The enclosing batch decides when it can release the WIO.
 static void recordRetire(woverlapped_t *record)
 {
     wio_t *io = record->io;
@@ -763,7 +747,17 @@ static int post_send(wio_t *io, woverlapped_t *record)
 
     DWORD dwbytes = 0;
     recordMarkPosted(record);
-    int ret = WSASend(wioGetFD(io), &record->buf, 1, &dwbytes, 0, &record->ovlp, NULL);
+    int ret;
+#if defined(WATERWALL_IOCP_TEST_HOOKS)
+    if (next_send_error != 0)
+    {
+        WSASetLastError(next_send_error);
+        next_send_error = 0;
+        ret             = SOCKET_ERROR;
+    }
+    else
+#endif
+        ret = WSASend(wioGetFD(io), &record->buf, 1, &dwbytes, 0, &record->ovlp, NULL);
     if (ret != 0)
     {
         int err = WSAGetLastError();
@@ -970,7 +964,7 @@ static void dispatch_send(wio_t *io, woverlapped_t *record)
     if (io->write_cb != NULL)
     {
         io->last_write_hrtime = io->loop->cur_hrtime;
-        discard wloopInvokeWriteCallback(io, io->write_cb); // may close io synchronously
+        discard wloopInvokeWriteCallback(io, io->write_cb); // May retire I/O before this record is reposted.
     }
 
     if (io->closed || record->io_id != io->id || (io->events & WW_WRITE) == 0)
@@ -1011,7 +1005,6 @@ static void dispatch_send(wio_t *io, woverlapped_t *record)
         if (io->close)
         {
             // A close deferred by wioClose() while payload was still queued.
-            io->close = 0;
             wioClose(io);
             return;
         }
@@ -1050,12 +1043,7 @@ static void dispatch_connect(wio_t *io, woverlapped_t *record)
     addrlen = sizeof(sockaddr_u);
     getpeername(wioGetFD(io), io->peeraddr, &addrlen);
 
-    wioDelConnectTimer(io);
-    io->connected = 1;
-    if (io->connect_cb != NULL)
-    {
-        io->connect_cb(io);
-    }
+    wioConnectCallBack(io);
     // Keep the operation reference through connect_cb. In particular, wioFree()
     // from the callback must defer returning io to its pool until the pending
     // dispatcher has also released its cursor.
@@ -1141,7 +1129,7 @@ static void dispatch_accept(wio_t *io, woverlapped_t *record)
             // No event io took ownership of the accepted socket.
             closesocket(connfd);
         }
-        // A closed event io already released the socket; replenish the slot.
+        // A terminal WIO owns descriptor release. Replenish the slot.
         repostAcceptOrScheduleRetry(io, record);
         return;
     }
@@ -1157,12 +1145,9 @@ static void dispatch_accept(wio_t *io, woverlapped_t *record)
         memoryCopy(connio->peeraddr, ppeeraddr, (size_t) peeraddrlen);
     }
 
-    if (io->accept_cb != NULL)
-    {
-        // A close of the listener inside accept_cb drains the other posted accept
-        // records without callbacks; this record stays local and safe.
-        io->accept_cb(connio);
-    }
+    // Closing the listener here cancels all other accept records. This local
+    // record still holds the listener through the repost decision.
+    wioAcceptCallBack(connio);
 
     // Repost only if the listener is still open, the generation matches, and
     // read/accept interest is still enabled.
@@ -1172,8 +1157,9 @@ static void dispatch_accept(wio_t *io, woverlapped_t *record)
 // Drain and dispatch every completed record for an active io. The record is
 // popped into a local variable (holding its live reference) before any user
 // callback, so a re-entrant close/free cannot see or free it.
-static void wioIocpDispatchCompleted(wio_t *io)
+static void wio_handle_events(wio_t *io)
 {
+    assert(io->pending && wloopCurrentThreadInNormalCallback(io->loop));
     for (;;)
     {
         woverlapped_t *record = recordPopCompleted(io);
@@ -1200,15 +1186,6 @@ static void wioIocpDispatchCompleted(wio_t *io)
             break;
         }
     }
-    wioIocpMaybeFinalize(io);
-}
-
-// io->cb installed by wioAdd; invoked from the pending queue for active io.
-static void wio_handle_events(wio_t *io)
-{
-    assert(! io->iocp_pending_dispatch);
-    io->iocp_pending_dispatch = 1;
-    wioIocpDispatchCompleted(io);
 }
 
 // -----------------------------------------------------------------------------
@@ -1235,7 +1212,7 @@ void wioIocpRetireCompletedWithoutCallbacks(wio_t *io)
         }
         recordRetire(record);
     }
-    wioIocpMaybeFinalize(io);
+    wioTryFinalize(io);
 }
 
 static bool recordMatchesEvents(const woverlapped_t *record, int event_mask)
@@ -1255,7 +1232,7 @@ static bool recordMatchesEvents(const woverlapped_t *record, int event_mask)
 
 void wioIocpCancel(wio_t *io, int event_mask, woverlapped_cancel_reason_e reason)
 {
-    const bool cancel_all = (event_mask & WW_READ) != 0 && (event_mask & WW_WRITE) != 0;
+    const bool cancel_all = reason == WOVERLAPPED_CANCEL_CLOSE;
 
     if ((event_mask & WW_READ) != 0)
     {
@@ -1277,7 +1254,7 @@ void wioIocpCancel(wio_t *io, int event_mask, woverlapped_cancel_reason_e reason
         {
             continue;
         }
-        // First reason wins: wioClose marks CLOSE before wioDel re-enters with STOP.
+        // A prior read/write stop still owns the cancellation of its record.
         if (record->cancel_reason == WOVERLAPPED_NOT_CANCELED)
         {
             record->cancel_reason = reason;
@@ -1308,27 +1285,14 @@ void wioIocpCancel(wio_t *io, int event_mask, woverlapped_cancel_reason_e reason
     }
 }
 
-bool wioIocpCanFinalize(wio_t *io)
-{
-    // A live AcceptEx retry timer still holds a pointer to io, so it counts as a
-    // lifetime reference exactly like an outstanding record. Deferring is always
-    // preferable to letting a timer reach pooled memory.
-    return io->closed && io->iocp_completed_head == NULL && io->iocp_send_active == NULL &&
-           io->iocp_posted_count == 0 && io->iocp_live_records == 0 && io->iocp_accept_retry_timer == NULL &&
-           ! io->pending && ! io->iocp_pending_dispatch && ! io->iocp_close_in_progress;
-}
-
-void wioIocpFinalizeDeferred(wio_t *io)
-{
-    wioIocpMaybeFinalize(io);
-}
-
 // -----------------------------------------------------------------------------
 // Public wio operations
 // -----------------------------------------------------------------------------
 
 int wioAccept(wio_t *io)
 {
+    if (io->closed || io->close)
+        return -1;
     io->accept    = 1;
     int add_error = wioAdd(io, wio_handle_events, WW_READ);
     if (UNLIKELY(add_error != 0))
@@ -1370,29 +1334,10 @@ int wioAccept(wio_t *io)
     return 0;
 }
 
-// Mirrors the normal backend's connect timeout (nio.c __connect_timeout_cb).
-// Armed only after a successful ConnectEx submission, so an immediate submission
-// failure never leaves a timer behind. wioClose() may finalize io, so this
-// function must not touch io afterwards.
-static void __connect_timeout_cb(wtimer_t *timer)
-{
-    wio_t *io = (wio_t *) timer->privdata;
-    if (io)
-    {
-        char localaddrstr[SOCKADDR_STRLEN] = {0};
-        char peeraddrstr[SOCKADDR_STRLEN]  = {0};
-        wlogw("closing connection: connect timeout (fd=%d, timeout_ms=%d) [%s] <=> [%s]",
-              wioGetFD(io),
-              io->connect_timeout ? io->connect_timeout : WIO_DEFAULT_CONNECT_TIMEOUT,
-              SOCKADDR_STR(io->localaddr, localaddrstr),
-              SOCKADDR_STR(io->peeraddr, peeraddrstr));
-        io->error = ETIMEDOUT;
-        wioClose(io);
-    }
-}
-
 int wioConnect(wio_t *io)
 {
+    if (io->closed || io->close)
+        return -1;
     int connect_error = 0;
     if (! io->loop->normal_admission_open)
     {
@@ -1508,7 +1453,7 @@ int wioConnect(wio_t *io)
         // clears io->connect_timeout, so the effective value is read above.
         wioDelConnectTimer(io);
     }
-    io->connect_timer = wtimerAdd(io->loop, __connect_timeout_cb, (uint32_t) connect_timeout_ms, 1);
+    io->connect_timer = wtimerAdd(io->loop, wioConnectTimeout, (uint32_t) connect_timeout_ms, 1);
     if (UNLIKELY(io->connect_timer == NULL))
     {
         connect_error = WSA_OPERATION_ABORTED;
@@ -1525,6 +1470,8 @@ error:
 
 int wioRead(wio_t *io)
 {
+    if (io->closed || io->close)
+        return -1;
     io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     assert(io->loop->bufpool != NULL);
     // Restore read interest first so a restart re-enables the one-shot/stopped
@@ -1573,35 +1520,8 @@ int wioRead(wio_t *io)
     return 0;
 }
 
-int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr)
+int wioBackendWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
 {
-    return wioWriteDatagramFrom(io, buf, peer_addr, NULL);
-}
-
-int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
-{
-    assert(local_addr == NULL || io->io_type == WIO_TYPE_UDP);
-    if (io->closed)
-    {
-        io->error = EBADF;
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-    if ((io->io_type & WIO_TYPE_SOCK_DGRAM) == 0 && (io->io_type & WIO_TYPE_SOCK_RAW) == 0)
-    {
-        io->error = EINVAL;
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-    // One-shot nonblocking send with an explicit destination. A datagram that
-    // cannot be sent immediately is dropped and recycled; no overlapped retry is
-    // created and io->peeraddr is not read or written.
-    if (! io->loop->normal_admission_open)
-    {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-
     int len    = (int) sbufGetLength(buf);
     int nwrite =
         local_addr != NULL
@@ -1625,39 +1545,9 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     return nwrite;
 }
 
-static bool wioSettleWriteClose(wio_t *io, bool target_callback)
-{
-    /* Exact-loop callback authority can differ from worker identity.
-     * Close inline only from a target callback on the owning worker. */
-    if (target_callback && currentThreadOwnsWorker((wid_t) wloopGetWID(io->loop)))
-    {
-        wioClose(io);
-        return true;
-    }
-    return wioCloseAsync(io) == 0;
-}
-
-int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
+int wioBackendWriteStream(wio_t *io, sbuf_t *buf, bool more_after)
 {
     discard more_after;
-    return wioWrite(io, buf);
-}
-
-int wioWrite(wio_t *io, sbuf_t *buf)
-{
-    if (io->closed)
-    {
-        io->error = EBADF;
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-    if ((io->io_type & WIO_TYPE_SOCK_DGRAM) || (io->io_type & WIO_TYPE_SOCK_RAW))
-    {
-        // Datagrams never enter the overlapped retry path; snapshot the default
-        // peer so a later read cannot redirect this datagram.
-        sockaddr_u peer_addr = *io->peeraddr_u;
-        return wioWriteDatagram(io, buf, &peer_addr);
-    }
     if (io->io_type != WIO_TYPE_TCP)
     {
         io->error = EINVAL;
@@ -1665,13 +1555,6 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         return -1;
     }
 
-    if (! io->loop->normal_admission_open)
-    {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-
-    const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
     int len = (int) sbufGetLength(buf);
     if (len == 0)
     {
@@ -1688,19 +1571,17 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         {
             io->error = add_error < 0 ? -add_error : add_error;
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
-            return wioSettleWriteClose(io, nested_callback) ? add_error : -1;
+            return wioFailWrite(io, add_error);
         }
         if (UNLIKELY(enqueue_send(io, buf) != 0))
         {
-            discard wioSettleWriteClose(io, nested_callback);
-            return -1;
+            return wioFailWrite(io, -1);
         }
         int send_error = start_next_send(io);
         if (UNLIKELY(send_error != 0))
         {
             io->error = send_error;
-            discard wioSettleWriteClose(io, nested_callback);
-            return -1;
+            return wioFailWrite(io, -1);
         }
         return 0;
     }
@@ -1721,15 +1602,15 @@ int wioWrite(wio_t *io, sbuf_t *buf)
             io->error = err;
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
             runAfterDirectSendHook(io);
-            discard wioSettleWriteClose(io, nested_callback);
-            return -1;
+            return wioFailWrite(io, -1);
         }
     }
     if (nwrite == 0 && ! send_blocked)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         runAfterDirectSendHook(io);
-        return wioSettleWriteClose(io, nested_callback) ? 0 : -1;
+        io->error = WSAECONNRESET;
+        return wioFailWrite(io, -1);
     }
 
     if (nwrite == len)
@@ -1757,21 +1638,19 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         io->error = add_error < 0 ? -add_error : add_error;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         runAfterDirectSendHook(io);
-        return wioSettleWriteClose(io, nested_callback) ? add_error : -1;
+        return wioFailWrite(io, add_error);
     }
     if (UNLIKELY(enqueue_send(io, buf) != 0))
     {
         runAfterDirectSendHook(io);
-        discard wioSettleWriteClose(io, nested_callback);
-        return -1;
+        return wioFailWrite(io, -1);
     }
     int send_error = start_next_send(io);
     if (UNLIKELY(send_error != 0))
     {
         io->error = send_error;
         runAfterDirectSendHook(io);
-        discard wioSettleWriteClose(io, nested_callback);
-        return -1;
+        return wioFailWrite(io, -1);
     }
 
     runAfterDirectSendHook(io);
@@ -1784,102 +1663,6 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         discard wloopInvokeWriteCallback(io, cb);
     }
     return nwrite;
-}
-
-static void __close_timeout_cb(wtimer_t *timer)
-{
-    wio_t *io = (wio_t *) timer->privdata;
-    if (io)
-    {
-        char localaddrstr[SOCKADDR_STRLEN] = {0};
-        char peeraddrstr[SOCKADDR_STRLEN]  = {0};
-        wlogw("forcing socket close: output drain timeout (fd=%d, queued_bytes=%u, timeout_ms=%d) [%s] <=> [%s]",
-              wioGetFD(io),
-              io->write_bufsize,
-              io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT,
-              SOCKADDR_STR(io->localaddr, localaddrstr),
-              SOCKADDR_STR(io->peeraddr, peeraddrstr));
-        io->error = ETIMEDOUT;
-        wioClose(io);
-    }
-}
-
-int wioClose(wio_t *io)
-{
-    if (io->closed)
-    {
-        // wioFree may begin deferred finalization after an earlier close.
-        wioIocpFinalizeDeferred(io);
-        return 0;
-    }
-
-    /*
-     * Graceful close: an overlapped send in flight or buffers still queued behind
-     * it are real payload. Cancelling now would truncate the stream (wioDone
-     * recycles the queue), so mirror the nio backend and finish the close once the
-     * serialized send stream drains. wioFree()/finalization must never defer.
-     */
-    if ((io->iocp_send_active != NULL || ! write_queue_empty(&io->write_queue)) && io->error == 0 && io->close == 0 &&
-        io->destroy == 0 && ! io->iocp_deferred_finalize && ! io->peer_write_shutdown)
-    {
-        io->close = 1;
-        wlogd("write_queue not empty, close later.");
-        int timeout_ms  = io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT;
-        io->close_timer = wtimerAdd(io->loop, __close_timeout_cb, (uint32_t) timeout_ms, 1);
-        if (io->close_timer != NULL)
-        {
-            io->close_timer->privdata = io;
-            return 0;
-        }
-        io->close = 0;
-        io->error = WSA_OPERATION_ABORTED;
-    }
-
-    io->iocp_close_in_progress = 1;
-    io->closed                 = 1;
-
-    // Mark closed before cancellation so completion handlers/callbacks cannot post
-    // new work, then request cancellation of every outstanding operation. Posted
-    // records and their buffers are NOT freed here; their completion packets still
-    // arrive and retire them.
-    wioIocpCancel(io, WW_RDWR, WOVERLAPPED_CANCEL_CLOSE);
-
-    // Remove loop interest (also flips the io inactive). wioDel re-enters
-    // wioIocpCancel with STOP, but the records are already CLOSE-marked so the
-    // reason is preserved.
-    wioDone(io);
-
-    // Drop completions already sitting in the queue without user callbacks.
-    wioIocpRetireCompletedWithoutCallbacks(io);
-
-    /*
-     * Same teardown as the nio backend (__close_cb): every timer holds
-     * privdata == io and only wtimerDelete() removes it from the loop heap, so a
-     * surviving timer would fire on a pooled/reused wio_t. Delete all six before
-     * user code can free the object.
-     *
-     * The close-callback contract is preserved: user code runs before the socket
-     * handle is closed, and iocp_close_in_progress keeps io out of the pool if
-     * that callback calls wioFree().
-     */
-    wioDelConnectTimer(io);
-    wioDelCloseTimer(io);
-    wioDelReadTimer(io);
-    wioDelWriteTimer(io);
-    wioDelKeepaliveTimer(io);
-    wioDelHeartBeatTimer(io);
-    wioCloseCallBack(io);
-
-    // Outstanding I/O was cancelled above; native operation records still protect the WIO allocation.
-    wioReleaseFD(io, false);
-
-    /*
-     * Release the close-stack lifetime reference last. Finalization may return io
-     * to the pool, so this function must not access it after the call.
-     */
-    io->iocp_close_in_progress = 0;
-    wioIocpFinalizeDeferred(io);
-    return 0;
 }
 
 #else

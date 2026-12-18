@@ -70,18 +70,48 @@ static int readResponse(vmessclient_lstate_t *ls)
     return 1;
 }
 
-static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
+/* Large wire reads yield between UDP batches so other work can run.
+ * Keep the unparsed suffix and its original reservation on the carrier.
+ * Recheck both slots when the wake runs. A downstream handoff to the
+ * UDP application cannot reenter the carrier or deliver reverse Finish
+ * until this callback returns. Direct TCP runs in its own flow frame. */
+static void continueInput(void *owner)
+{
+    vmessclient_lstate_t *ls = owner;
+    line_t               *l  = ls->line;
+    tunnel_t             *t  = ls->tunnel;
+    if (! lineCanStartWork(l, t) || ls->phase == kVmessClientPhaseClosed || ! lineCanStartWork(ls->application_line, t))
+        return;
+    if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(ls->application_line))
+        vmessclientReceive(t, l);
+    else if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+}
+
+static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
 {
     vmessclient_tstate_t      *ts    = tunnelGetState(t);
     const vmess_record_input_t input = {
         .pending = &ls->pending_down, .head = &ls->receive_head, .reservation = &ls->input_reservation};
-    while (vmessclientAssociationAlive(t, l, application))
+    const bool independent = application != l && tunnelDispatchCanStartBatch(l);
+    unsigned remaining = kVmessClientUdpBurst;
+    for (;;)
     {
+        if (application != l && (ls->receive_head != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0))
+        {
+            if (remaining == 0 || linePendingDispatchCount(application) >= kVmessClientUdpBurst)
+            {
+                if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+                    goto close;
+                return;
+            }
+            --remaining;
+        }
         if (ls->input_crypto.raw)
         {
             sbuf_t *out = receiveHead(ls);
             if (out == NULL)
-                return true;
+                return;
             ls->receive_head = NULL;
             bufferbudgetReservationRelease(&ls->input_reservation);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
@@ -89,11 +119,11 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             continue;
         }
         const uint32_t        ordinal = ls->input_crypto.counter;
-        vmess_record_result_t result  = vmessRecordReaderRead(&ls->record_reader, &ls->input_crypto, &input);
+        vmess_record_result_t result = vmessRecordReaderRead(&ls->record_reader, &ls->input_crypto, &input);
         switch (result.status)
         {
         case kVmessRecordNeedMore:
-            return true;
+            return;
         case kVmessRecordLengthError:
             vmessclientSetReason(ls, kVmessClientReasonLengthFailure);
             goto close;
@@ -139,8 +169,8 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         {
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
             tunnelPrevDownStreamPayload(t, application, out);
-            if (! vmessclientAssociationAlive(t, l, application))
-                return false;
+            if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+                remaining = 0;
         }
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ts->counter_policy == kVmessCounterStrict &&
             ls->input_crypto.counter > UINT16_MAX)
@@ -149,33 +179,22 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             goto close;
         }
     }
-    return false;
 close:
     vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-    return false;
 }
 
 void vmessclientReceive(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->receiving)
+    if (ls->phase == kVmessClientPhaseClosed || wloopDeferPending(&ls->input_wake))
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
-    lineRef(l);
-    if (application != l)
-        lineRef(application);
-    ls->receiving = true;
-    int result    = ls->response_complete ? 1 : readResponse(ls);
+    int     result      = ls->response_complete ? 1 : readResponse(ls);
     if (result < 0)
     {
         vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
         vmessclientCloseLine(t, l, kVmessClientCloseInternal);
     }
-    else if (result == 0 || drainRecords(t, l, application, ls))
-    {
-        ls->receiving = false;
-    }
-    if (application != l)
-        lineUnref(application);
-    lineUnref(l);
+    else if (result > 0)
+        drainRecords(t, l, application, ls);
 }

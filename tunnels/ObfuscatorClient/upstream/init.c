@@ -9,11 +9,11 @@ void obfuscatorclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
         {
             tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-            tunnelPrevDownStreamFinish(t, l);
+            tunnelCloseFrom(t, l, NULL);
             return;
         }
         addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
-        obfuscatorclientLinestateInitialize(lineGetState(l, t), l, false);
+        obfuscatorclientLinestateInitialize(lineGetState(l, t), l);
     }
     tunnelNextUpStreamInit(t, l);
 }

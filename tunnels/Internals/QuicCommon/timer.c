@@ -2,6 +2,7 @@
 
 void quicCancelWakeups(quic_context_t *context)
 {
+    tunnelCancelFeedback(&context->release_pressure);
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
     wtimerDeleteAndClear(&context->timer);
@@ -32,7 +33,7 @@ static void quicTimer(wtimer_t *timer)
 void quicScheduleWakeups(quic_context_t *context, bool more_work)
 {
     quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (atomicLoadRelaxed(&state->stopping))
+    if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
     {
         quicCancelWakeups(context);
         return;

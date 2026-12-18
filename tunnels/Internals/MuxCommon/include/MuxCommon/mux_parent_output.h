@@ -5,6 +5,10 @@
 typedef struct mux_parent_output_s
 {
     buffer_queue_t pending;
+    tunnel_feedback_t wake;
+    tunnel_t        *owner;
+    line_t          *carrier;
+    line_t          *writer; // Borrowed only while the matching child remains linked.
     size_t         charge;
     uint64_t       throttle_started_us;
     uint64_t       last_throttle_us;
@@ -12,7 +16,30 @@ typedef struct mux_parent_output_s
     bool           sources_throttled;
     bool           pumping;
     bool           notifying;
+    bool             notify_pending;
 } mux_parent_output_t;
+
+/* A resumed writer can refill the FIFO before another child may run.
+ * Keep that release part of the pump until its queued response settles. */
+static inline bool muxParentOutputBusy(const mux_parent_output_t *output)
+{
+    return output->pumping || tunnelFeedbackPending(&output->wake);
+}
+
+static inline void muxParentOutputDefer(mux_parent_output_t *output, tunnel_t *t, line_t *line, line_t *writer,
+                                        WLoopDeferredFn run)
+{
+    if (tunnelFeedbackPending(&output->wake))
+    {
+        if (writer == NULL || output->wake.companion == writer)
+            return;
+        tunnelCancelFeedback(&output->wake);
+    }
+    output->owner   = t;
+    output->carrier = line;
+    const bool waiting = tunnelAfterLinkedFeedback(line, writer, &output->wake, run, output);
+    discard    waiting; // The parent inventory settles retained bytes at quiescence.
+}
 
 /* The boolean makes timestamp zero a valid start. Time comes from the owner loop. */
 static inline void muxParentOutputSetThrottled(mux_parent_output_t *output, bool throttled, uint64_t now_us)
@@ -66,6 +93,8 @@ static inline sbuf_t *muxParentOutputPop(mux_parent_output_t *output)
 
 static inline void muxParentOutputDestroy(mux_parent_output_t *output, buffer_pool_t *pool)
 {
+    tunnelCancelFeedback(&output->wake);
+    assert(output->writer == NULL);
     const size_t discarded = muxDiscardRetainedQueue(&output->pending, pool);
     if (UNLIKELY(discarded != output->charge))
     {

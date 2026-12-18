@@ -4,5 +4,6 @@
 
 void headerserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
-    headerserverCloseLineFromUpstream(t, l);
+    headerserverLinestateDestroy(t, l);
+    tunnelNextUpStreamFinish(t, l);
 }

@@ -30,16 +30,6 @@ static void connectionstripeserverResumeApplication(tunnel_t *t, line_t *line)
     tunnelNextUpStreamResume(t, line);
 }
 
-static void connectionstripeserverFinishTransport(tunnel_t *t, line_t *line)
-{
-    tunnelPrevDownStreamFinish(t, line);
-}
-
-static void connectionstripeserverFinishApplication(tunnel_t *t, line_t *line)
-{
-    tunnelNextUpStreamFinish(t, line);
-}
-
 /* Incoming transports are borrowed; this node creates the application. */
 const stripe_output_t connectionstripeserverOutput = {
     .owned_line_role     = kStripeApplicationLine,
@@ -49,6 +39,4 @@ const stripe_output_t connectionstripeserverOutput = {
     .application_payload = connectionstripeserverSendApplication,
     .application_pause   = connectionstripeserverPauseApplication,
     .application_resume  = connectionstripeserverResumeApplication,
-    .transport_finish    = connectionstripeserverFinishTransport,
-    .application_finish  = connectionstripeserverFinishApplication,
 };

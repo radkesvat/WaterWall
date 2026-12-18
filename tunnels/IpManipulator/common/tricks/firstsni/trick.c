@@ -148,41 +148,14 @@ static uint32_t firstsnitrickGetTailDelayMs(const ipmanipulator_tstate_t *state)
 
 static void firstsnitrickSendPreparedBatchNow(tunnel_t *t, line_t *l, sbuf_t **packets, uint8_t count)
 {
-    if (! lineIsAlive(l))
-    {
-        for (uint8_t i = 0; i < count; ++i)
-        {
-            if (packets[i] != NULL)
-            {
-                lineReuseBuffer(l, packets[i]);
-                packets[i] = NULL;
-            }
-        }
-        return;
-    }
-
-    lineRef(l);
-
-    bool alive = true;
     for (uint8_t i = 0; i < count; ++i)
     {
-        if (packets[i] == NULL)
+        if (packets[i] != NULL)
         {
-            continue;
+            discard ipmanipulatorSendUpstreamMaybeSegmented(t, l, packets[i]);
+            packets[i] = NULL;
         }
-
-        if (alive)
-        {
-            alive = ipmanipulatorSendUpstreamMaybeSegmented(t, l, packets[i]);
-        }
-        else
-        {
-            lineReuseBuffer(l, packets[i]);
-        }
-        packets[i] = NULL;
     }
-
-    lineUnref(l);
 }
 
 static void firstsnitrickSendOrderedNow(tunnel_t *t, ipmanipulator_ordered_output_t *outputs, uint32_t count)
@@ -191,27 +164,9 @@ static void firstsnitrickSendOrderedNow(tunnel_t *t, ipmanipulator_ordered_outpu
     {
         ipmanipulator_ordered_output_t *output = &outputs[i];
 
-        if (output->line == NULL || output->buf == NULL)
-        {
-            continue;
-        }
-
-        if (! lineIsOnCurrentWorker(output->line))
-        {
-            ipmanipulatorForwardCapturedPacketNormal(t, output->line, output->buf);
-        }
-        else if (lineIsAlive(output->line))
-        {
-            lineRef(output->line);
-            output->send(t, output->line, output->buf);
-            lineUnref(output->line);
-        }
-        else
-        {
-            lineReuseBuffer(output->line, output->buf);
-        }
-        output->line = NULL;
-        output->buf  = NULL;
+        ipmanipulator_captured_packet_t packet = {.line = output->line, .buf = output->buf, .route = output->route};
+        discard                         ipmanipulatorReplayPacket(t, &packet, output->send);
+        *output = (ipmanipulator_ordered_output_t) {0};
     }
 }
 
@@ -555,7 +510,7 @@ static void prepareFirstSniPacketForSend(tunnel_t *t, sbuf_t *packet)
     }
 }
 
-static void firstsnitrickSendCraftedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static bool firstsnitrickSendCraftedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     firstsnitrick_tcp_packet_info_t before = {0};
     discard                         firstsnitrickParseTcpPacketInfo(sbufGetRawPtr(buf), sbufGetLength(buf), &before);
@@ -583,7 +538,12 @@ static void firstsnitrickSendCraftedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
     }
 
-    ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
+    return ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
+}
+
+static void firstsnitrickReplayCraftedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard firstsnitrickSendCraftedPacket(t, l, buf);
 }
 
 static void firstsnitrickSendOriginalPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -716,8 +676,7 @@ static bool firstsnitrickMaybeDelayFlowPacket(tunnel_t *t, line_t *l, sbuf_t *bu
 
     if (send_current_after_batch)
     {
-        bool alive = ipmanipulatorDelayBatchSendUpstream(t, &release_batch);
-        if (alive && lineIsAlive(l))
+        if (ipmanipulatorDelayBatchSendUpstream(t, &release_batch))
         {
             firstsnitrickSendOriginalPacket(t, l, buf);
         }
@@ -766,14 +725,9 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
          (unsigned int) match.ip_total_len,
          (unsigned int) match.tls_record_len);
 
-    lineRef(l);
-
-    firstsnitrickSendCraftedPacket(t, l, fake_packet);
-
-    if (! lineIsAlive(l))
+    if (! firstsnitrickSendCraftedPacket(t, l, fake_packet))
     {
         reuseBuffer(buf);
-        lineUnref(l);
         return true;
     }
 
@@ -784,12 +738,10 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
             sbuf_t *barrier_packets[] = {buf};
             firstsnitrickStartDelayBarrier(
                 t, l, barrier_packets, 1, NULL, 0, now_ms + state->trick_first_sni_final_delay_ms, now_ms);
-            lineUnref(l);
             return true;
         }
 
         firstsnitrickSendOriginalPacket(t, l, buf);
-        lineUnref(l);
         return true;
     }
 
@@ -803,11 +755,9 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
                 break;
             }
 
-            firstsnitrickSendCraftedPacket(t, l, extra_packet);
-            if (! lineIsAlive(l))
+            if (! firstsnitrickSendCraftedPacket(t, l, extra_packet))
             {
                 reuseBuffer(buf);
-                lineUnref(l);
                 return true;
             }
         }
@@ -817,12 +767,10 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
             sbuf_t *barrier_packets[] = {buf};
             firstsnitrickStartDelayBarrier(
                 t, l, barrier_packets, 1, NULL, 0, now_ms + state->trick_first_sni_final_delay_ms, now_ms);
-            lineUnref(l);
             return true;
         }
 
         firstsnitrickSendOriginalPacket(t, l, buf);
-        lineUnref(l);
         return true;
     }
 
@@ -831,7 +779,6 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
     if (ordered_capacity > UINT32_MAX / sizeof(ipmanipulator_ordered_output_t))
     {
         firstsnitrickSendOriginalPacket(t, l, buf);
-        lineUnref(l);
         return true;
     }
 
@@ -850,7 +797,7 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
         ordered_outputs[ordered_count++] = (ipmanipulator_ordered_output_t) {
             .line   = l,
             .buf    = scheduled_packet,
-            .send   = firstsnitrickSendCraftedPacket,
+            .send   = firstsnitrickReplayCraftedPacket,
             .due_ms = now_ms + delay_ms,
         };
     }
@@ -861,7 +808,6 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
         t, l, barrier_packets, 1, ordered_outputs, ordered_count, now_ms + tail_delay_ms, now_ms);
     memoryFree(ordered_outputs);
 
-    lineUnref(l);
     return true;
 }
 

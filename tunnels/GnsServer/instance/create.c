@@ -9,7 +9,6 @@ tunnel_t *gnsserverTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = gnsserverTunnelUpStreamInit;
-    t->fnEstU     = gnsserverTunnelUpStreamEst;
     t->fnPayloadU = gnsserverTunnelUpStreamPayload;
     t->fnPauseU   = gnsserverTunnelUpStreamPause;
     t->fnResumeU  = gnsserverTunnelUpStreamResume;

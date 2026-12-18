@@ -18,7 +18,7 @@ that choice before admitting a line to pairing.
 
 The reverse-link transport/listener feeds `ReverseServer`, whose next node must be the `Bridge` connecting it to the local/user traffic branch: `ReverseServer -> Bridge`. No node may intervene between them. The companion client-side rule is `Bridge -> ReverseClient`, also with no intervening nodes.
 
-These are chain-design requirements that users must follow; the code does not automatically enforce either adjacency rule. One side carries `ReverseClient` reverse links, while the paired Bridge branch carries the real peer traffic to attach to those links.
+Both reverse nodes verify their required Bridge adjacency at startup. One side carries `ReverseClient` reverse links, while the paired Bridge branch carries the real peer traffic to attach to those links.
 
 
 ## Minimal practical example
@@ -216,8 +216,9 @@ because each link can move only once.
 
 Each half has one application FIFO with inclusive limits of **2 MiB of
 logical payload and 8 MiB of queue charge**, independent of the RAM profile.
-Waiting data and startup replay share this budget. Each activation or replay
-dispatch also limits cumulative nested input to 2 MiB and 1,024 deliveries.
+Waiting data and startup replay share this budget. During activation and each
+replay, `ReverseServer` also accepts at most 2 MiB and 1,024 additional deliveries
+per half. These totals carry across worker turns and reset when replay begins.
 Empty input consumes no entries. Handshake state and the separate activation
 prefix are outside the application budget.
 
@@ -230,7 +231,9 @@ Ready direct payloads do not acquire a backlog or inherit its size limit.
 
 Instead:
 
-- when a reverse-side line is initialized, it immediately reports downstream establishment to the previous side
+- both inlets start upstream and immediately report downstream establishment
+- the user Bridge selects this endpoint directly, while reverse links enter through PipeTunnel
+- after pairing both directions send downstream on the opposite line
 - actual useful forwarding starts only after the reverse handshake is validated and a peer is paired
 
 ### Splice Support

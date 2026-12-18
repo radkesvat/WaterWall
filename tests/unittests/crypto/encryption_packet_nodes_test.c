@@ -5,6 +5,8 @@
 #include "EncryptionClient/interface.h"
 #include "EncryptionCommon/packet.h"
 #include "EncryptionServer/interface.h"
+#include "fixtures/callback_trace.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_lines.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
@@ -171,67 +173,94 @@ static void testCallbacks(void)
                                 "\"kdf-iterations\":2}";
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 24);
-    packet_pool            = env.pool;
-    line_t        *line    = twfLineCreate(0);
-    line_t        *lines[] = {line};
-    tunnel_chain_t chain = {.workers_count = 1, .contains_packet_node = true, .finalized = true, .packet_lines = lines};
-    tunnel_t      *client = createNode(false, settings), *server = createNode(true, settings);
+    packet_pool      = env.pool;
+    tunnel_t *client = createNode(false, settings), *server = createNode(true, settings);
     require(client != NULL && server != NULL, "long-password packet constructors failed");
-    node_t    sink_node = {0};
-    tunnel_t *sink      = tunnelCreate(&sink_node, 0, 0);
-    require(sink != NULL, "sink allocation failed");
-    sink->fnPayloadU = recordPayload;
-    sink->fnPayloadD = recordPayload;
-    client->chain = server->chain = sink->chain = &chain;
-    client->prev = client->next = server->prev = server->next = sink;
+    twf_trace_t trace = {0};
+    tunnel_t   *cp = twfCreatePrevTunnel(&trace), *cn = twfCreateNextTunnel(&trace);
+    tunnel_t   *sp = twfCreatePrevTunnel(&trace), *sn = twfCreateNextTunnel(&trace);
+    cp->fnPayloadD = cn->fnPayloadU = sp->fnPayloadD = sn->fnPayloadU = recordPayload;
+    tunnelBind(cp, client);
+    tunnelBind(client, cn);
+    tunnelBind(sp, server);
+    tunnelBind(server, sn);
+    tunnel_t       *client_path[] = {cp, client, cn}, *server_path[] = {sp, server, sn};
+    tunnel_chain_t *cc = twfChainCreate(client_path, ARRAY_SIZE(client_path), true);
+    tunnel_chain_t *sc = twfChainCreate(server_path, ARRAY_SIZE(server_path), true);
+    line_t         *cl = tunnelchainGetWorkerPacketLine(cc, 0), *sl = tunnelchainGetWorkerPacketLine(sc, 0);
+    tunnelNextUpStreamInit(cp, cl);
+    tunnelPrevDownStreamInit(sn, sl);
+    tunnelNextUpStreamEst(sp, sl);
+    tunnelPrevDownStreamEst(cn, cl);
+    require(strcmp(trace.seq, "IiEe") == 0, "packet lifecycle startup lost a direction");
     for (unsigned direction = 0; direction < 2; ++direction)
     {
         sbuf_t *buf = packet();
         uint8_t original[96];
         memoryCopy(original, sbufGetRawPtr(buf), sizeof(original));
+        if (direction == 1)
+        {
+            /* Force replacement with a pending visible checksum repair. */
+            buf->data = buf->head;
+            sbufWrite(buf, original, sizeof(original));
+            sbufGetMutablePtr(buf)[10] ^= 0x80;
+            sbufSetRecalculateChecksum(buf, true);
+        }
         const unsigned before = deliveries;
         if (direction == 0)
-            tunnelUpStreamPayload(client, line, buf);
+            tunnelUpStreamPayload(client, cl, buf);
         else
-            tunnelDownStreamPayload(server, line, buf);
+            tunnelDownStreamPayload(server, sl, buf);
         buf = takeReceived();
         require(sbufGetLength(buf) == 136, "packet encode did not add exactly forty bytes");
         if (direction == 0)
-            tunnelUpStreamPayload(server, line, buf);
+            tunnelUpStreamPayload(server, sl, buf);
         else
-            tunnelDownStreamPayload(client, line, buf);
+            tunnelDownStreamPayload(client, cl, buf);
         buf = takeReceived();
         require(sbufGetLength(buf) == sizeof(original) && memoryEqual(sbufGetRawPtr(buf), original, sizeof(original)),
                 "node packet roundtrip changed data");
-        require(deliveries == before + 2 && lineIsAlive(line) && twfLineRefCount(line) == 1,
+        require(deliveries == before + 2 && lineIsAlive(cl) && lineIsAlive(sl) && twfLineRefCount(cl) == 1 &&
+                    twfLineRefCount(sl) == 1,
                 "packet callbacks changed line lifetime or delivery count");
-        lineReuseBuffer(line, buf);
+        lineReuseBuffer(direction == 0 ? sl : cl, buf);
     }
 
-    tunnelUpStreamPayload(client, line, packet());
+    tunnelUpStreamPayload(client, cl, packet());
     sbuf_t *buf = takeReceived();
     sbufGetMutablePtr(buf)[sbufGetLength(buf) - 1] ^= 1;
     sbufSetRecalculateChecksum(buf, true);
     const unsigned before = deliveries;
-    tunnelUpStreamPayload(server, line, buf);
-    require(received == NULL && deliveries == before && lineIsAlive(line) && twfLineRefCount(line) == 1,
+    tunnelUpStreamPayload(server, sl, buf);
+    require(received == NULL && deliveries == before && lineIsAlive(cl) && lineIsAlive(sl) &&
+                twfLineRefCount(cl) == 1 && twfLineRefCount(sl) == 1,
             "bad authentication forwarded or destroyed packet line");
     buf = packet();
     PUT_BE16(sbufGetMutablePtr(buf) + 6, 0x2000);
-    tunnelDownStreamPayload(server, line, buf);
-    require(received == NULL && deliveries == before && lineIsAlive(line), "fragment forwarded or closed packet line");
-    tunnelUpStreamPayload(client, line, packet());
-    tunnelDownStreamPayload(client, line, takeReceived());
-    require(received == NULL && deliveries == before + 1 && lineIsAlive(line),
+    tunnelDownStreamPayload(server, sl, buf);
+    require(received == NULL && deliveries == before && lineIsAlive(cl) && lineIsAlive(sl),
+            "fragment forwarded or closed packet line");
+    tunnelUpStreamPayload(client, cl, packet());
+    tunnelDownStreamPayload(client, cl, takeReceived());
+    require(received == NULL && deliveries == before + 1 && lineIsAlive(cl) && lineIsAlive(sl),
             "upload packet authenticated with download direction key");
     /* An authentication failure must not poison later independent packets. */
-    tunnelUpStreamPayload(client, line, packet());
-    tunnelUpStreamPayload(server, line, takeReceived());
-    lineReuseBuffer(line, takeReceived());
+    tunnelUpStreamPayload(client, cl, packet());
+    tunnelUpStreamPayload(server, sl, takeReceived());
+    lineReuseBuffer(sl, takeReceived());
+    tunnelNextUpStreamFinish(cp, cl);
+    tunnelPrevDownStreamFinish(sn, sl);
+    require(strcmp(trace.seq, "IiEeFf") == 0 && lineIsAlive(cl) && lineIsAlive(sl),
+            "packet Finish lost direction or destroyed a chain-owned line");
+    twfChainDestroy(cc);
+    twfChainDestroy(sc);
     destroyNode(client);
     destroyNode(server);
-    tunnelDestroy(sink);
-    twfLineDestroy(line);
+    tunnelDestroy(cp);
+    tunnelDestroy(cn);
+    tunnelDestroy(sp);
+    tunnelDestroy(sn);
+    twfRequireNoLeakedBuffers();
     twfWorkerEnvTeardown(&env);
 }
 

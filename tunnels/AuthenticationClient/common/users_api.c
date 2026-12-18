@@ -11,11 +11,18 @@ typedef enum authenticationclient_first_usage_push_result_e
 
 /* Table ownership pins this immutable membership identity. Ordinary refreshes
  * migrate the floor; removal and later recreation establish a new identity. */
-static bool authenticationclientHandleCurrentLocked(authenticationclient_tstate_t *ts, const user_handle_t *handle)
+static user_t *authenticationclientCurrentUserLocked(authenticationclient_tstate_t *ts, const user_handle_t *handle)
 {
     user_t *user = ts->users == NULL ? NULL : usersLookupByIdentifier(ts->users, handle->user_id);
     return user != NULL && handle->generation <= atomicLoadU64(&ts->users_generation) &&
-           handle->generation >= user->runtime.identity_generation_floor;
+                   handle->generation >= user->runtime.identity_generation_floor
+               ? user
+               : NULL;
+}
+
+static bool authenticationclientHandleCurrentLocked(authenticationclient_tstate_t *ts, const user_handle_t *handle)
+{
+    return authenticationclientCurrentUserLocked(ts, handle) != NULL;
 }
 
 void authenticationclientRegisterPolicyListener(tunnel_t *t, authenticationclient_policy_listener_t *listener)
@@ -980,6 +987,39 @@ user_bandwidth_result_t authenticationclientUserBandwidthPreview(tunnel_t *t, co
     if (authenticationclientHandleCurrentLocked(ts, handle) &&
         ! authenticationclientIdDetachedLocked(ts, handle->user_id))
         result = usersBandwidthPreviewByIdentifier(ts->users, handle->user_id, direction, ticket, bytes, datagram);
+    rwlockReadUnlock(&ts->users_lock);
+    return result;
+}
+
+user_delivery_decision_t authenticationclientUserReserveDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                 user_bandwidth_direction_t direction, uint64_t ticket,
+                                                                 uint64_t bytes, bool datagram, bool more,
+                                                                 user_delivery_grant_t *grant)
+{
+    assert(t != NULL && userHandleIsValid(handle));
+    authenticationclient_tstate_t *ts     = tunnelGetState(t);
+    user_delivery_decision_t       result = kUserDeliveryReject;
+    rwlockReadLock(&ts->users_lock);
+    user_t *user = authenticationclientCurrentUserLocked(ts, handle);
+    if (user != NULL && ! authenticationclientIdDetachedLocked(ts, handle->user_id))
+        result = userReserveDelivery(user, direction, ticket, bytes, datagram, more, grant);
+    rwlockReadUnlock(&ts->users_lock);
+    return result;
+}
+
+user_delivery_decision_t authenticationclientUserSettleDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                const user_delivery_grant_t *grant, bool deliver)
+{
+    assert(t != NULL && userHandleIsValid(handle));
+    authenticationclient_tstate_t *ts     = tunnelGetState(t);
+    user_delivery_decision_t       result = kUserDeliveryReject;
+    rwlockReadLock(&ts->users_lock);
+    user_t *user = authenticationclientCurrentUserLocked(ts, handle);
+    if (user != NULL)
+        result = userSettleDelivery(user,
+                                    grant,
+                                    deliver && ! authenticationclientIdDetachedLocked(ts, handle->user_id),
+                                    ts->traffic_multiplier);
     rwlockReadUnlock(&ts->users_lock);
     return result;
 }

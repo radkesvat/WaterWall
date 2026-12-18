@@ -20,9 +20,15 @@ The native fixtures are [socks5client_reply_input_test.c](socks5client_reply_inp
 [socks_est_flow_test.c](socks_est_flow_test.c). They also cover Init/Est reentry,
 repeatable TCP notifications, protocol-ready TCP backlog release through advisory
 Pause, reply-before-body ordering, UDP startup thresholds, overlapping control
-and relay pressure, and byte/charge refusal.
-TCP bypass coverage checks state destruction after setup, nested retirement,
-transparent later callbacks, and the exclusion of UDP association lines.
+and relay pressure, and byte and charge limits in the client's application FIFO.
+TCP payloads queued during server CONNECT Init or the client reply tail cross
+the transparent slot in order, even for large bursts and pipe-backed buffers.
+The shared [client](socks5client_lines.h) and [server](socks5server_lines.h)
+helpers install real flow handlers before indexing the mock endpoints. After
+negotiation, the direct TCP slot stays attached for transparent forwarding.
+The UDP application and each carrier stay active. Last-write tests queue 63,
+64 and 65 feedback events before Pause. The source hold lasts through a worker
+yield. Stop can cancel a pending application wake before relay output.
 The [socket fixture](../../../socks5_splice_integration.py) documents its exact CTest variants.
 
 The UDP flow test withholds relay Est through the first drain. The

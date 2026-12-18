@@ -4,7 +4,9 @@
 
 #include "DomainResolver/interface.h"
 
+#include "lwip/bridge_credit.h"
 #include "lwip/priv/tcp_priv.h"
+#include "net/udp_ingress.h"
 
 /*
  * ConnectionToPackets is the active-open inverse of PacketsToConnection.
@@ -22,8 +24,7 @@
  * Two line roles reach this tunnel and they are never interchangeable:
  *
  *   normal line  - borrowed from the preceding listener/adapter. This node
- *                  initializes and destroys only its own line state and never
- *                  calls lineDestroy().
+ *                  detaches the PCB and retires only its own slot.
  *   packet line  - owned by tunnel_chain_t, persistent, never destroyed here.
  *
  * Every callback that can observe both must classify with
@@ -431,9 +432,11 @@ struct ctp_lstate_s
 
     /*
      * Bytes copied out of lwIP but not yet returned with tcp_recved(). The
-     * paused count is a subset; queued owner tasks make up the remainder. Both
-     * move into the instance-owned closer during a re-entrant line finish.
+     * paused bytes and delivered bytes awaiting feedback are subsets.
+     * The independent closer settles the whole amount on carrier retirement.
      */
+    ww_lwip_bridge_credit_t feedback_credit;
+    udp_ingress_t          *udp_ingress;
     uint32_t rx_uncredited;
     uint32_t read_paused_len;
 
@@ -521,6 +524,7 @@ void ctpDestroyWorkerNetif(tunnel_t *t, wid_t wid);
 
 // ---------------------------------------------------------------------------
 // common/helpers.c - shared open/close/scheduling helpers
+void ctpReleaseCarrier(tunnel_t *t, line_t *l);
 // ---------------------------------------------------------------------------
 
 bool ctpSelectProtocol(tunnel_t *t, line_t *l, uint8_t *out_protocol);
@@ -541,6 +545,7 @@ void ctpCloseLineTask(tunnel_t *t, line_t *l);
  */
 bool ctpArmConnectDeadline(tunnel_t *t, line_t *l, ctp_lstate_t *ls);
 void ctpCancelConnectDeadline(ctp_lstate_t *ls);
+void ctpAwaitFeedback(ctp_lstate_t *ls);
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ctpEstablishedTask(tunnel_t *t, line_t *l);
 void ctpResumeWriteTask(tunnel_t *t, line_t *l);

@@ -7,12 +7,11 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 ## Overview
 
-`PacketSplitStream` takes one worker packet line from the left side and splits it into two persistent stream-facing lines:
-
-- an `up` line used only for sending packet payload upstream
-- a `down` line used only for receiving payload back from the right side
-
-Unlike `HalfDuplexClient`, this tunnel is packet-line anchored and does not do pairing or handshake restoration. It just keeps two worker-local split lines alive behind each packet line.
+`PacketSplitStream` initializes both named branches on the same worker packet line.
+It sends upstream payload to `up` and forwards returning payload to its previous
+neighbor. The `down` entry supplies the ordinary return branch. Both entries must
+accept packets. Any stream conversion and carrier ownership belong to a bridge
+in the branch. The split absorbs pressure and treats either Finish as fatal.
 
 ## Typical placement
 

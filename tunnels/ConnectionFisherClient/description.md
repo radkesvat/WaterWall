@@ -56,9 +56,9 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 ### What It Does
 
 - reads `settings.simultaneous-tries-perline`
-- creates up to that many child lines on every upstream `Init`; synchronous selection stops further attempts
-- sends upstream `Init` on every child line immediately
-- sends the `5`-byte client probe `FISH?` on every child line
+- creates and links all configured children before the first candidate `Init`
+- queues `Init` and then `FISH?` to the same receiver on each child
+- arms a five-second selection deadline and cancels it when a candidate wins
 - waits for the `5`-byte server reply `FISH!`
 - buffers upstream payload on the original line until one child is validated
 - keeps exactly one validated child and closes the rest
@@ -69,30 +69,34 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 - upstream `Init` on the original line allocates per-line bridge state and spawns the child lines
 - child lines are initialized before any buffered payload is released
-- the first eligible associated child transport emits downstream `Est` on the original line once, before probe validation
+- the first eligible child transport reports `Est` once on the main line, independently of selection
 - upstream payload received before selection is queued in a normal `buffer_queue_t`
 - once a winner is selected, the independent queued-payload drain preserves FIFO and honors child transport Pause
 
-The upstream application backlog is bounded to 2 MiB and 1,024 buffers and admits buffers transactionally.
-Its first retained payload publishes source Pause after FIFO ownership is settled.
-This hold combines with selected-child transport pressure; neither an unrelated
-child Resume nor selection alone releases it. It affects the application source,
-so FISH probes and replies can still complete.
-Selection and Resume release it as an independent producer: Pause stops the drain,
-and nested application input appends behind older retained bytes. Empty stream
-buffers need no retained entry. Main-side reply Pause is recorded before selection
-and applied to the chosen backend after its handshake, so it cannot stall FISH!.
-Temporary downstream ordering during selection also has a 2 MiB bound and keeps
-coalesced reply bytes before reentrant replies. Close settles all retained bytes
-and exact child/main references.
+The upstream application backlog allows 2 MiB of logical bytes and 8 MiB
+of queue charge. Its first retained payload pauses the application source.
+The selected child’s transport Pause adds a separate hold. Probes and replies
+can still complete. Reply pressure from the application side takes effect on
+the selected carrier after its handshake.
+
+The winner drains the FIFO from the worker loop. It waits for feedback from
+each preceding write, including the last one before releasing the application
+source. New input joins the tail. Empty staged TCP buffers consume no entry.
+
+On orderly main Finish, the winner takes the remaining FIFO and releases its
+main-line reference. It drains in order as transport permission allows, then
+receives one Finish. Winner loss, worker shutdown or 30 seconds from main
+Finish ends the drain. Without a validated winner, main Finish cancels setup.
+A malformed candidate reply ends the group. The client unlinks every affected
+candidate before notifying its peers.
 
 ### Finish And Safety Behavior
 
 - if the winner child closes, the original line is closed
 - if every child fails before a winner is chosen, the original line is closed
-- On orderly main Finish, the validated winner takes the admitted upstream FIFO. It honors transport Pause, hands off older bytes before Finish, and releases the borrowed main before its owner destroys it. Winner closure, worker shutdown or 30 seconds from main Finish ends the drain. Without a winner, main Finish aborts setup.
-- child-line close destroys child protocol state first, closes the next side of that child line, and only then decides whether the main line must also be closed
-- every child line holds a positive ref on the main line so child callbacks never dereference a freed main-line pointer
+- an associated child holds one main reference until it detaches
+- each local close requests cleanup in dispatch order
+- an earlier received Finish can take responsibility for the slot
 
 ### Important Composition Rule
 
@@ -113,8 +117,8 @@ marker retains at most four bytes, and the marker does not consume the applicati
 
 After setup and FIFO drain, the client releases its handshake streams and empty queue storage but
 keeps the main-to-selected-child mapping and endpoint flow control needed for payload, pressure and Finish.
-The server destroys and zeros its entire line state, then permanently bypasses itself after backend Init
-and replay settle. Ready payloads preserve their buffers without inspection, materialization or the startup
+The server releases its protocol state after backend Init and replay, then forwards transparently
+until Finish. Ready payloads preserve their buffers without inspection, materialization or the startup
 backlog limit. Server backend initialization still waits for the first application payload, so losing
 candidates create no backend connection. Neither node requests ordinary reads for the established TCP stream.
 

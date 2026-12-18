@@ -5,11 +5,18 @@
 void blackholeTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
     blackhole_tstate_t *state = tunnelGetState(t);
-    assert(t->prev != NULL);
+    /* A normal merge has a predecessor per line. Packet returns use
+     * the statically bound neighbor. */
+    assert(l->is_packet_line ? t->prev != NULL : tunnelNeighborIsAttached(t, l, false));
 
     if (state->mode == kBlackHoleModeActive)
     {
-        tunnelPrevDownStreamFinish(t, l);
+        /* PacketGenerator absorbs the packet-path close. A normal line
+         * retires this endpoint before notifying its previous participant. */
+        if (tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
+            tunnelPrevDownStreamFinish(t, l);
+        else
+            tunnelCloseFrom(t, l, NULL);
         return;
     }
 

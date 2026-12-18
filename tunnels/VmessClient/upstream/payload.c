@@ -14,6 +14,11 @@ void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     line_t               *next     = udp ? ls->carrier_line : l;
+    if (udp && ! lineCanStartWork(next, t))
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     vmessclient_lstate_t *next_ls = lineGetState(next, t);
     const size_t          envelope = packetaddr ? vmessPacketAddrHeaderSize(&next_ls->packet_target) : 0;
     if (udp && length > vmessBodyMaxPlaintext(ts->security, ts->options) - envelope)
@@ -37,6 +42,5 @@ void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         buf = encoded;
     }
-    if (vmessclientQueueInput(next_ls, &next_ls->pending_up, buf))
-        vmessclientTransmit(t, next);
+    vmessclientTransmit(t, next, buf);
 }

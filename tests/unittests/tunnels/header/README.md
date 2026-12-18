@@ -8,16 +8,34 @@ protocol bytes close the line. The line-mark case splits a 16-byte mark across t
 deliveries, checks that the next Init sees the complete mark with TCP, and verifies
 that only the trailing payload reaches the branch. The fixture also checks repeated
 Est and Pause/Resume, retirement after the initial FIFO drains, zeroed state and
-callback dispatch after bypass. The previous mock owns the normal line. HeaderServer
+transparent forwarding through the original hop. Cases with 63, 64 or 65
+earlier events exercise delayed Init and FIFO order on a separate line.
+A response and close during startup must also survive a worker yield. The previous mock owns the normal line. HeaderServer
 and the next mock borrow it, with a held reference for post-Finish observations.
+
+For a constant UDP port, a companion queues Init and two datagrams together
+or sends the second after replay. The receiver checks the configured port
+and each distinct address while the datagram is installed. The
+[VLESS loopback fixture](../../../vlessserver_splice_integration.py) also
+binds both requested and configured ports and checks the receiving socket
+in connection and packet balance modes.
 
 The [HeaderClient component cases](../easy/easy_nodes_splice_header.c) exercise
 source and destination protocol selection, inherited and configured marks,
 missing or invalid marks, and one-time insertion with ordinary and splice
 buffers. They check that callbacks from next Init can change the line metadata
-without changing the header already selected for transmission.
+without changing the header already selected for transmission. A second payload
+submitted while the first handoff is on the stack must stay unmodified. A
+short physical or advertised reservation must reject the first write locally.
 
 The [framed socket fixture](../../../framed_splice_integration.py) exercises
 constant, port, PROXY v1/v2 and paired HeaderClient/HeaderServer protocol modes
 through private network namespaces with real TCP peers, exact bidirectional bytes
 and enabled/disabled splice evidence.
+
+
+The same driver checks the ordinary `Template → LoggerTunnel` path and a second
+listener ending in active `BlackHole` in `waterwall.framed_observer_splice_{false,true}`.
+It compares both log files with the transmitted byte streams, checks that the
+active sink closes immediately and requires no successful splice calls even
+when splice is enabled globally. The observer path requires ordinary buffers.

@@ -6,7 +6,6 @@ WW_EXPORT node_t    nodeEnetServerGet(void);
 WW_EXPORT tunnel_t *enetserverTunnelCreate(node_t *node);
 
 void enetserverTunnelUpStreamInit(tunnel_t *t, line_t *line);
-void enetserverTunnelUpStreamEst(tunnel_t *t, line_t *line);
 void enetserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void enetserverTunnelUpStreamPause(tunnel_t *t, line_t *line);
 void enetserverTunnelUpStreamResume(tunnel_t *t, line_t *line);

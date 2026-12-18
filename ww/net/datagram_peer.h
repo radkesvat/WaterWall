@@ -22,6 +22,20 @@ static inline void datagramPeerStore(sbuf_t *buf, const sockaddr_u *source)
     buf->flags |= kSbufFlagDatagramPeer;
 }
 
+/* Transfer only the observed sender of this same reply to a fresh ordinary
+ * replacement. The caller owns both buffers and reserves the owner's padding. */
+static inline void datagramPeerCopy(const sbuf_t *source, sbuf_t *replacement)
+{
+    assert(source != replacement && ! sbufIsSplice(source) && ! sbufIsSplice(replacement));
+    assert((replacement->flags & kSbufFlagDatagramPeer) == 0);
+    if ((source->flags & kSbufFlagDatagramPeer) == 0)
+        return;
+    assert(sbufGetHeadroom(source) >= sizeof(datagram_peer_t) &&
+           sbufGetHeadroom(replacement) >= sizeof(datagram_peer_t));
+    memoryCopy(replacement->head, source->head, sizeof(datagram_peer_t));
+    replacement->flags |= kSbufFlagDatagramPeer;
+}
+
 static inline bool datagramPeerTake(sbuf_t *buf, address_context_t *out)
 {
     if ((buf->flags & kSbufFlagDatagramPeer) == 0)

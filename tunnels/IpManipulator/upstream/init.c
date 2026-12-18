@@ -5,11 +5,13 @@
 void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l)
 {
     ipmanipulator_tstate_t *ts = tunnelGetState(t);
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
+    if (UNLIKELY(! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l) || ! lineIsOnCurrentWorker(l)))
     {
-        LOGF("IpManipulator: next packet line died during upstream init");
+        LOGF("IpManipulator: upstream Init requires the current worker packet line");
         abortProgramNow(1);
     }
+
+    tunnelNextUpStreamInit(t, l);
 
     tunnel_t *helpers[] = {
         ts->trick_real_sni_upstream_tunnel,
@@ -29,7 +31,7 @@ void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l)
             already_initialized |= helpers[j] == helpers[i];
         }
 
-        if (! already_initialized)
+        if (! already_initialized && lineCanStartWork(l, t))
         {
             tunnelUpStreamInit(helpers[i], l);
         }

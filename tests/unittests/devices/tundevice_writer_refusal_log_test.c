@@ -11,6 +11,7 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
 #include "devices/tun/tun.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "loggers/network_logger.h"
 
@@ -26,6 +27,8 @@ typedef struct test_env_s
     test_worker_registry_t worker_registry;
 } test_env_t;
 
+static bool           device_up = true;
+static unsigned       reads;
 static unsigned int   refusal_warnings;
 static buffer_pool_t *tracked_pool;
 static sbuf_t        *tracked_buffer;
@@ -58,7 +61,7 @@ void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buf)
  * logging contract, not an OS-specific TUN implementation. */
 bool tundeviceIsUp(const tun_device_t *tdev)
 {
-    return tdev != NULL;
+    return device_up && tdev != NULL;
 }
 
 bool tundeviceWrite(tun_device_t *tdev, sbuf_t *buf)
@@ -83,11 +86,11 @@ static uint32_t checksumWords(const uint8_t *bytes, size_t length, uint32_t sum)
 
 static void testTrustedRepair(tunnel_t *tunnel, line_t *line, buffer_pool_t *pool)
 {
-    node_t node  = {0};
-    tunnel->node = &node;
+    node_t        *node  = tunnel->node;
+    const unsigned saved = node->flags;
     for (unsigned mode = 0; mode < 2; ++mode)
     {
-        node.flags = mode == 0 ? kNodeFlagTrustedPacketReceiveChecksumsActive : kNodeFlagTrustedPacketChecksumsActive;
+        node->flags = mode == 0 ? kNodeFlagTrustedPacketReceiveChecksumsActive : kNodeFlagTrustedPacketChecksumsActive;
         require(packettunnelTrustedReceiveChecksumsActive(tunnel), "trusted repair fixture did not activate trust");
         for (unsigned requested = 0; requested < 2; ++requested)
         {
@@ -97,7 +100,7 @@ static void testTrustedRepair(tunnel_t *tunnel, line_t *line, buffer_pool_t *poo
             memoryCopy(original, sbufGetRawPtr(buf), sizeof(original));
             sbufSetRecalculateChecksum(buf, requested == 0);
             const unsigned calls = write_calls;
-            tundeviceTunnelWritePayload(tunnel, line, buf);
+            tunnelNextUpStreamPayload(tunnel->prev, line, buf);
             require(write_calls == calls + 1, "trusted repair packet did not reach the writer");
             if (requested == 0)
             {
@@ -113,7 +116,7 @@ static void testTrustedRepair(tunnel_t *tunnel, line_t *line, buffer_pool_t *poo
                         "a previous marked packet changed the next unrequested packet's checksum bytes");
         }
     }
-    tunnel->node = NULL;
+    node->flags = saved;
 }
 
 static void fillValidIpv4(sbuf_t *buf)
@@ -192,6 +195,16 @@ static void envTeardown(test_env_t *env)
     masterpoolDestroy(env->splice_master);
 }
 
+static void receiveFromDevice(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    require(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
+            "TUN publication missed its chain packet line");
+    require(line->routing_context.peer_source_port == 0, "TUN read inherited stale UDP routing metadata");
+    ++reads;
+    line->routing_context.peer_source_port = 4015;
+    lineReuseBuffer(line, buf);
+}
+
 int main(void)
 {
     testCaseSet("tundevice_writer_refusal_log_test");
@@ -203,10 +216,20 @@ int main(void)
     loggerSetHandler(logger, countWarnings);
     setNetworkLogger(logger);
 
-    tunnel_t *tunnel = tunnelCreate(NULL, sizeof(tundevice_tstate_t), 0);
-    line_t   *line   = memoryAllocateZero(sizeof(*line));
-    require(tunnel != NULL && line != NULL, "failed to allocate tunnel wrapper fixture");
-    line->wid = 0;
+    node_t    node   = {.type = (char *) "TunDevice"};
+    tunnel_t *tunnel = packettunnelCreate(&node, sizeof(tundevice_tstate_t), 0);
+    tunnel_t *peer   = tunnelCreate(NULL, 0, 0);
+    require(tunnel != NULL && peer != NULL, "failed to allocate tunnel wrapper fixture");
+    peer->fnPayloadD = receiveFromDevice;
+    tunnelBind(peer, tunnel);
+    tunnel_t       *path[] = {peer, tunnel};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
+    line_t         *line   = tunnelchainGetWorkerPacketLine(chain, 0);
+    require(packettunnelConfigureLifecycleAnchor(
+                tunnel, "TunDevice", tundeviceTunnelWritePayload, kPacketLifecycleAnchorPublishDownstream) &&
+                packettunnelLifecycleAnchorBind(tunnel),
+            "TUN publication did not bind to previous");
+    line->routing_context.peer_source_port = 3107;
 
     int                 dummy_tun_device;
     tundevice_tstate_t *state = tunnelGetState(tunnel);
@@ -219,7 +242,7 @@ int main(void)
     tracked_reuse_count = 0;
 
     const unsigned int before = refusal_warnings;
-    tundeviceTunnelWritePayload(tunnel, line, buf);
+    tunnelNextUpStreamPayload(tunnel->prev, line, buf);
 
     require(write_calls == 1, "TunDevice wrapper did not attempt exactly one lower-layer write");
     require(refusal_warnings == before + 1, "a refused write should emit only the lower-layer warning");
@@ -228,7 +251,21 @@ int main(void)
     tracked_pool   = NULL;
     tracked_buffer = NULL;
     testTrustedRepair(tunnel, line, env.worker_pool);
-    memoryFree(line);
+    tracked_pool        = env.worker_pool;
+    tracked_reuse_count = 0;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        device_up      = i == 0;
+        tracked_buffer = bufferpoolGetSmallBuffer(env.worker_pool);
+        fillValidIpv4(tracked_buffer);
+        tundeviceOnIPPacketReceived(state->tdev, tunnel, tracked_buffer, 0);
+        require(tracked_reuse_count == i + 1 && reads == 1, "TUN callback crossed stop or lost a packet");
+        require(lineIsAlive(line) && line->routing_context.peer_source_port == 3107,
+                "TUN publication replaced the live packet route");
+    }
+    tracked_pool = NULL;
+    twfChainDestroy(chain);
+    tunnelDestroy(peer);
     tunnelDestroy(tunnel);
     networkloggerDestroy();
     envTeardown(&env);

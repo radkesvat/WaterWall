@@ -25,9 +25,9 @@ static void pqBatchSink(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     pqSink(t, l, buf);
     if (pqDeliveries == 1 && pqBatchAction == 1)
-        pqFinish(pqFixture->mux, pqFixture->child_l);
+        pqRequestChildClose(pqFixture);
     if (pqDeliveries == 1 && pqBatchAction == 2)
-        pqLoss(pqFixture->mux, pqFixture->parent_l, true);
+        closeFrameEndpoint(t, l);
 }
 
 static sbuf_t *pqLargeSplice(pq_fixture_t *f)
@@ -92,6 +92,7 @@ static void caseSpliceBatch(unsigned mode)
     lineRef(f.parent_l);
     lineRef(f.child_l);
     pqSend(f.mux, f.child_l, pqLargeSplice(&f));
+    muxTestSettle();
     if (mode == 0)
         twfRequire(pqDeliveries == 0 && bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
                    "paused batch was not fully retained");
@@ -100,6 +101,7 @@ static void caseSpliceBatch(unsigned mode)
                    "Pause during first frame failed to preserve admitted remainder");
     if (mode <= 1)
         pqParentResume(&f);
+    muxTestSettle();
     if (mode != 4)
     {
         frame_view_t   frames[8];

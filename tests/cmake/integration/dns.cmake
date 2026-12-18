@@ -49,6 +49,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
     set(resolver_command
       "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/domainresolver_transport_integration.py"
       "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${mode}")
+    if(mode MATCHES "^(native|direct)$" AND TARGET TcpUdpListener AND TARGET UdpConnector)
+      list(APPEND resolver_command "--check-fixed-udp")
+    endif()
     if(mode STREQUAL "ctp-pinned")
       # This variant assigns an additional address to loopback.
       add_waterwall_netns_test(${resolver_case} ${resolver_command})

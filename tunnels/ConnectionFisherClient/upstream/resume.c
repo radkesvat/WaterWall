@@ -1,21 +1,10 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void connectionfisherclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void connectionfisherclientTunnelUpStreamResume(tunnel_t *t, line_t *line)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->role == kConnectionFisherClientRoleMain)
-    {
-        ls->prev_paused = false;
-        if (ls->selected_child != NULL)
-            connectionfisherclientSetReplyPaused(t, ls->selected_child, false);
-        return;
-    }
-
-    if (ls->role == kConnectionFisherClientRoleChild)
-    {
-        tunnelNextUpStreamResume(t, l);
-    }
+    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
+    assert(ls->role == kConnectionFisherClientRoleMain);
+    ls->prev_paused = false;
+    if (ls->selected_child != NULL)
+        tunnelNextUpStreamResume(t, ls->selected_child);
 }

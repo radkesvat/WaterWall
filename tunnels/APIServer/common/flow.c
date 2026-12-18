@@ -8,11 +8,6 @@ enum
 
 static void sessionTimer(wtimer_t *timer);
 
-static bool stillLive(apiserver_lstate_t *ls, tunnel_t *t, line_t *line)
-{
-    return lineIsAlive(line) && ls->tunnel == t;
-}
-
 static const char *dispatchError(node_api_dispatch_status_t status)
 {
     switch (status)
@@ -117,10 +112,13 @@ bool apiserverArmTimer(apiserver_lstate_t *ls)
     return true;
 }
 
+/* Session cleanup cancels the timer and continuation on the owner.
+ * The return hop can still retire before its Finish reaches the gateway. */
 static void continueSession(void *userdata)
 {
     apiserver_lstate_t *ls = userdata;
-    apiserverProgress(ls->tunnel, ls->line);
+    if (tunnelNeighborIsAttached(ls->tunnel, ls->line, false))
+        apiserverProgress(ls->tunnel, ls->line);
 }
 
 static bool scheduleRunnableWork(apiserver_lstate_t *ls)
@@ -217,32 +215,32 @@ static bool pressure(apiserver_lstate_t *ls)
         tunnelPrevDownStreamPause(t, line);
     else
         tunnelPrevDownStreamResume(t, line);
-    return stillLive(ls, t, line);
+    return tunnelNeighborIsAttached(t, line, false);
 }
 
 void apiserverProgress(tunnel_t *t, line_t *line)
 {
     apiserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->processing || ls->quiesced)
+    if (ls->quiesced)
         return;
     /* This call services the pending turn. Any remaining work must yield to
      * a new snapshot, even if the old continuation was already captured. */
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(line)), &ls->continuation);
-    ls->processing = true;
-    lineRef(line);
     bool     good         = checkDeadlines(ls) && apiserverParseInput(ls);
     size_t   output_bytes = 0;
     unsigned responses    = 0;
-    while (good && responses < kApiTurnFrames)
+    /* A reversal transfers one chunk before Pause can be observed. An
+     * independent turn can spend its remaining quantum only while each
+     * handoff and all reverse feedback have settled on this line. */
+    while (good && responses < kApiTurnFrames && ! tunnelDispatchHasFeedback(line))
     {
         if (! ls->job && ! ls->output && ls->requests)
             good = startRequest(ls);
         if (! good || ! ls->output || ls->output_paused || output_bytes >= kApiTurnBytes)
             break;
         size_t n = ls->output_size - ls->output_offset;
-        if (n > kApiOutputChunk)
-            n = kApiOutputChunk;
+        n        = min(n, min((size_t) kApiOutputChunk, kApiTurnBytes - output_bytes));
         buffer_pool_fit_t fit;
         buffer_pool_t    *pool    = lineGetBufferPool(line);
         uint16_t          padding = bufferpoolGetLargeBufferPadding(pool);
@@ -259,8 +257,8 @@ void apiserverProgress(tunnel_t *t, line_t *line)
         /* Transfer ownership and retire this chunk's local reservation before reentry. */
         apiserverRelease(ls, fit.allocation_charge);
         tunnelPrevDownStreamPayload(t, line, out);
-        if (! stillLive(ls, t, line))
-            goto done;
+        if (! tunnelNeighborIsAttached(t, line, false))
+            return;
         if (ls->output_offset == ls->output_size)
         {
             bool close = ls->close_after_output;
@@ -277,22 +275,18 @@ void apiserverProgress(tunnel_t *t, line_t *line)
             if (close)
             {
                 apiserverCloseSession(t, line);
-                goto done;
+                return;
             }
         }
     }
     if (good)
     {
         if (! pressure(ls))
-            goto done;
+            return;
         good = apiserverArmTimer(ls) && scheduleRunnableWork(ls);
     }
     if (! good)
         apiserverCloseSession(t, line);
-    else
-        ls->processing = false;
-done:
-    lineUnref(line);
 }
 
 static void sessionTimer(wtimer_t *timer)
@@ -300,7 +294,7 @@ static void sessionTimer(wtimer_t *timer)
     apiserver_lstate_t *ls = weventGetUserdata(timer);
     assert(ls && ls->timer == timer);
     ls->timer = NULL; /* Due one-shot belongs to pending-event reclamation. */
-    apiserverProgress(ls->tunnel, ls->line);
+    continueSession(ls);
 }
 
 void apiserverComplete(void *context, uint64_t session, uint64_t request, const node_api_reply_t *reply)
@@ -312,7 +306,8 @@ void apiserverComplete(void *context, uint64_t session, uint64_t request, const 
     for (; ls; ls = ls->next)
         if (ls->session_token == session)
             break;
-    if (! ls || ls->request_token != request || ! ls->job || ls->quiesced)
+    if (! ls || ls->request_token != request || ! ls->job || ls->quiesced ||
+        ! tunnelNeighborIsAttached(t, ls->line, false))
         return;
     node_api_job_t *job = ls->job;
     ls->job             = NULL;
@@ -324,5 +319,6 @@ void apiserverComplete(void *context, uint64_t session, uint64_t request, const 
         apiserverCloseSession(t, line);
         return;
     }
+    /* Encoding the reply above cannot call out or replace the session. */
     apiserverProgress(t, line);
 }

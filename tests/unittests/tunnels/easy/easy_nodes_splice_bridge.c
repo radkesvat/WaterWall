@@ -1,61 +1,188 @@
 /*
- * Covers: easy nodes splice bridge; the explicit inputs, callbacks and expected results below define
- * this suite.
- * Setup: Auxiliary translation unit; linked into its owning suite with the same feature/seam
- * definitions. The suite driver owns initialization and teardown.
- * Cases: testBridgeAndBlackHoleSplice
- * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: both Bridge orientations on managed lines and worker packet lines.
+ * Checks: exact route, lifecycle, pressure and opaque ordinary/splice bytes.
  * CTest: waterwall.easy_nodes_splice_unit
  */
-#include "BlackHole/interface.h"
 #include "Bridge/structure.h"
 #include "easy_nodes_splice_fixture.h"
+#include "fixtures/managed_lines.h"
 
-void testBridgeAndBlackHoleSplice(bool splice)
+static struct
 {
-    easy_fixture_t f;
-    easySetup(&f, tunnelCreate(NULL, sizeof(bridge_tstate_t), 0));
-    tunnel_t *pair = tunnelCreate(NULL, sizeof(bridge_tstate_t), 0);
-    easyRequire(pair != NULL, "create paired Bridge");
-    ((bridge_tstate_t *) tunnelGetState(f.node))->pair_tun = pair;
-    ((bridge_tstate_t *) tunnelGetState(pair))->pair_tun   = f.node;
-    pair->prev                                             = f.prev;
-    pair->next                                             = f.next;
-    sbuf_t *buf                                            = easyPayload(splice);
-    easyExpect(&f, buf, "prebody", 7, 3);
-    bridgeTunnelUpStreamPayload(f.node, f.line, buf);
-    easyRequire(f.expected == NULL && f.downstream == 1 && f.upstream == 0,
-                "Bridge upstream must map to paired downstream");
-    buf = easyPayload(splice);
-    easyExpect(&f, buf, "prebody", 7, 3);
-    bridgeTunnelDownStreamPayload(pair, f.line, buf);
-    easyRequire(f.expected == NULL && f.upstream == 1, "Bridge downstream must map to paired upstream");
-    tunnelDestroy(pair);
-    easyTeardown(&f);
+    tunnel_t *source, *target;
+    line_t   *line;
+    sbuf_t   *expected;
+    bool      splice;
+    unsigned  established, paused, resumed, finished;
+} bridge;
 
-    for (unsigned active = 0; active < 2; ++active)
+static void bridgeReceive(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    easyRequire(t == bridge.target && line == bridge.line && buf == bridge.expected,
+                "Bridge changed the endpoint, line or buffer");
+    easyRequire(sbufIsSplice(buf) == bridge.splice && (! bridge.splice || sbufGetResidentPrefixLength(buf) == 3),
+                "Bridge changed splice representation");
+    uint8_t bytes[7];
+    easyRequire(sbufGetLength(buf) == sizeof(bytes), "Bridge changed payload length");
+    sbufReadRangeToMemory(buf, bytes, sizeof(bytes));
+    easyRequire(memoryEqual(bytes, "prebody", sizeof(bytes)), "Bridge changed payload bytes");
+    bridge.expected = NULL;
+    lineReuseBuffer(line, buf);
+}
+
+static void bridgeStart(tunnel_t *t, line_t *line)
+{
+    easyRequire(t == bridge.target && line == bridge.line, "Bridge Init used the wrong branch");
+    if (! line->is_packet_line)
+        tunnelPrevDownStreamEst(t, line);
+    else
+        ++bridge.established;
+}
+
+static void bridgeEst(tunnel_t *t, line_t *line)
+{
+    easyRequire(t == bridge.source && line == bridge.line, "Bridge Est missed the line creator");
+    ++bridge.established;
+}
+
+static void bridgePause(tunnel_t *t, line_t *line)
+{
+    easyRequire(t == bridge.target && line == bridge.line, "Bridge Pause changed route");
+    ++bridge.paused;
+}
+
+static void bridgeResume(tunnel_t *t, line_t *line)
+{
+    easyRequire(t == bridge.target && line == bridge.line, "Bridge Resume changed route");
+    ++bridge.resumed;
+}
+
+static void bridgeFinish(tunnel_t *t, line_t *line)
+{
+    easyRequire(t == bridge.target && line == bridge.line, "Bridge reflected or misrouted Finish");
+    ++bridge.finished;
+}
+
+static tunnel_t *fixtureBridge(void)
+{
+    static node_t node = {.type = (char *) "Bridge", .flags = kNodeFlagSupportsSplice};
+    tunnel_t     *t    = tunnelCreate(&node, sizeof(bridge_tstate_t), 0);
+    easyRequire(t != NULL, "create Bridge");
+    t->fnInitU    = bridgeTunnelUpStreamInit;
+    t->fnInitD    = bridgeTunnelDownStreamInit;
+    t->fnEstU     = bridgeTunnelUpStreamEst;
+    t->fnEstD     = bridgeTunnelDownStreamEst;
+    t->fnPayloadU = bridgeTunnelUpStreamPayload;
+    t->fnPayloadD = bridgeTunnelDownStreamPayload;
+    t->fnPauseU   = bridgeTunnelUpStreamPause;
+    t->fnPauseD   = bridgeTunnelDownStreamPause;
+    t->fnResumeU  = bridgeTunnelUpStreamResume;
+    t->fnResumeD  = bridgeTunnelDownStreamResume;
+    t->fnFinU     = bridgeTunnelUpStreamFinish;
+    t->fnFinD     = bridgeTunnelDownStreamFinish;
+    return t;
+}
+
+static void bridgeRoute(bool splice, bool packet, bool destination)
+{
+    memoryZero(&bridge, sizeof(bridge));
+    bridge.splice    = splice;
+    tunnel_t *source = tunnelCreate(NULL, 0, 0);
+    tunnel_t *target = tunnelCreate(NULL, 0, 0);
+    easyRequire(source != NULL && target != NULL, "create Bridge endpoints");
+    tunnel_t *a = fixtureBridge(), *b = fixtureBridge();
+    ((bridge_tstate_t *) tunnelGetState(a))->pair_tun = b;
+    ((bridge_tstate_t *) tunnelGetState(b))->pair_tun = a;
+    if (destination)
     {
-        node_t node             = nodeBlackHoleGet();
-        node.node_settings_json = cJSON_Parse(active ? "{\"mode\":\"active\"}" : "{\"mode\":\"passive\"}");
-        easySetup(&f, node.createHandle(&node));
-        f.node->next = NULL;
-        f.node->fnInitU(f.node, f.line);
-        if (active)
-            easyRequire(f.line == NULL && f.finishes == 1, "active sink must close during Init");
+        tunnelBind(a, source);
+        tunnelBind(b, target);
+    }
+    else
+    {
+        tunnelBind(source, a);
+        tunnelBind(target, b);
+    }
+    tunnel_t       *path[] = {source, a, b, target};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), packet);
+    source->fnEstD         = bridgeEst;
+    source->fnFinD         = bridgeFinish;
+    source->fnPayloadD     = bridgeReceive;
+    source->fnPayloadU     = bridgeReceive;
+    target->fnInitU        = bridgeStart;
+    target->fnInitD        = bridgeStart;
+    target->fnFinU         = bridgeFinish;
+    target->fnFinD         = bridgeFinish;
+    target->fnPayloadU     = bridgeReceive;
+    target->fnPayloadD     = bridgeReceive;
+    target->fnPauseU       = bridgePause;
+    target->fnPauseD       = bridgePause;
+    target->fnResumeU      = bridgeResume;
+    target->fnResumeD      = bridgeResume;
+    line_t *line           = packet ? tunnelchainGetWorkerPacketLine(chain, 0) : twfObservedLine(source);
+    bridge.source          = source;
+    bridge.target          = target;
+    bridge.line            = line;
+    if (! packet)
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    if (! destination)
+        tunnelNextUpStreamInit(source, line);
+    else if (packet)
+        tunnelPrevDownStreamInit(source, line);
+    else
+        tunnelSelectUpStreamInit(source, line, bridgeDestinationEntry(source));
+    easyRequire(bridge.established == 1, "Bridge failed to establish one route");
+
+    bridge.expected = easyPayload(splice);
+    if (packet && destination)
+    {
+        tunnelPrevDownStreamPause(source, line);
+        tunnelPrevDownStreamResume(source, line);
+        tunnelPrevDownStreamPayload(source, line, bridge.expected);
+    }
+    else
+    {
+        tunnelNextUpStreamPause(source, line);
+        tunnelNextUpStreamResume(source, line);
+        tunnelNextUpStreamPayload(source, line, bridge.expected);
+    }
+    easyRequire(bridge.expected == NULL && bridge.paused == 1 && bridge.resumed == 1, "Bridge lost body or pressure");
+    bridge.target   = source;
+    bridge.expected = easyPayload(splice);
+    if (packet && ! destination)
+        tunnelNextUpStreamPayload(target, line, bridge.expected);
+    else
+        tunnelPrevDownStreamPayload(target, line, bridge.expected);
+    easyRequire(bridge.expected == NULL, "Bridge lost the return path");
+
+    if (packet)
+    {
+        bridge.target = target;
+        if (destination)
+            tunnelPrevDownStreamFinish(source, line);
         else
-        {
-            easyRequire(f.established == 1, "passive sink must establish");
-            buf = easyPayload(splice);
-            easyWatch(buf);
-            f.node->fnPayloadU(f.node, f.line, buf);
-            easyRequireDisposed();
-            f.node->fnFinU(f.node, f.line);
-            easyRequire(lineIsAlive(f.line) && f.finishes == 0, "passive sink must borrow its line");
-        }
-        easyTeardown(&f);
-        cJSON_Delete(node.node_settings_json);
-        memoryFree(node.type);
+            tunnelNextUpStreamFinish(source, line);
+        easyRequire(lineIsAlive(line), "Bridge retired the worker packet line");
+    }
+    else
+    {
+        bridge.target = destination ? source : target;
+        tunnelCloseFrom(destination ? target : source, line, NULL);
+        twfReleaseObservedLine(line);
+    }
+    easyRequire(bridge.finished == 1, "Bridge missed or duplicated Finish");
+    twfChainDestroy(chain);
+    for (unsigned i = 0; i < ARRAY_SIZE(path); ++i)
+        tunnelDestroy(path[i]);
+}
+
+void testBridgeSplice(bool splice)
+{
+    bridgeRoute(splice, false, false);
+    bridgeRoute(splice, false, true);
+    if (! splice)
+    {
+        bridgeRoute(false, true, false);
+        bridgeRoute(false, true, true);
     }
 }

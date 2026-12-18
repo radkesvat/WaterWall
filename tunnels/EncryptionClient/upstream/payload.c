@@ -14,54 +14,33 @@ void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->pending_encode != NULL)
-    {
-        if (! bufferqueueTryPushBack(ls->pending_encode, &buf))
-        {
-            LOGW("EncryptionClient: nested plaintext backlog limit exceeded, closing line");
-            lineReuseBuffer(l, buf);
-            encryptionclientCloseLineBidirectional(t, l);
-        }
-        return;
-    }
-
+    assert(t->node->required_padding_left >= kEncryptionFramePrefixSize);
     if (plaintext_len > ts->max_frame_payload)
     {
-        buffer_pool_t            *pool = lineGetBufferPool(l);
-        encryption_stream_batch_t batch;
-        encryptionStreamBatchInit(&batch, buf);
-        ls->pending_encode = &batch.pending;
-        sbuf_t *frame_buf;
-        while ((frame_buf = encryptionStreamBatchTake(&batch, pool, ts->max_frame_payload)) != NULL)
+        buffer_pool_t *pool = lineGetBufferPool(l);
+        while (buf != NULL)
         {
-            if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame_buf) != kWCryptoOk)
+            sbuf_t *frame = encryptionStreamTakeChunk(&buf, pool, ts->max_frame_payload);
+            if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame) != kWCryptoOk)
             {
                 LOGW("EncryptionClient: failed to encrypt payload chunk, closing line");
-                bufferpoolReuseBuffer(pool, frame_buf);
-                ls->pending_encode = NULL;
-                encryptionStreamBatchDestroy(&batch, pool);
-                encryptionclientCloseLineBidirectional(t, l);
+                bufferpoolReuseBuffer(pool, frame);
+                if (buf != NULL)
+                    bufferpoolReuseBuffer(pool, buf);
+                tunnelCloseFrom(t, l, encryptionclientLinestateDestroy);
                 return;
             }
-
-            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame_buf) ||
-                ls->pending_encode != &batch.pending)
-            {
-                encryptionStreamBatchDestroy(&batch, pool);
-                return;
-            }
+            tunnelNextUpStreamPayload(t, l, frame);
         }
-
-        ls->pending_encode = NULL;
-        encryptionStreamBatchDestroy(&batch, pool);
         return;
     }
 
+    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
     if (encryptionEncodeFrame(ts->algorithm, ts->key, &buf) != kWCryptoOk)
     {
         LOGW("EncryptionClient: failed to encrypt payload, closing line");
         lineReuseBuffer(l, buf);
-        encryptionclientCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l, encryptionclientLinestateDestroy);
         return;
     }
 

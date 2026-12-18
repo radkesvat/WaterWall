@@ -17,14 +17,10 @@ void testerclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     if (! ls->response_complete)
     {
-        // This line is a normal line TesterClient created, so the verdict does not
-        // release us from the owner postcondition: requesting the shutdown only
-        // schedules worker 0's teardown, and every frame we return through keeps
-        // observing lineIsAlive(l). The owned-line helper closes it first.
-        testerclientFailOwnedLine(t, l, "received finish before full response verification", false);
+        testerclientReleaseStream(t, l);
+        testerclientFail(t, l, "received finish before full response verification");
         return;
     }
-
     testerclientMarkWorkerComplete(t, l);
-    testerclientCloseCompletedOwnedLine(t, l, false);
+    testerclientReleaseCompletedStream(t, l);
 }

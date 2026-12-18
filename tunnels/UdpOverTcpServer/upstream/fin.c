@@ -1,9 +1,7 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void udpovertcpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
-    udpovertcpserverLinestateDestroy(lineGetState(l, t));
+    udpovertcpserverLinestateDestroy(t, l);
     tunnelNextUpStreamFinish(t, l);
 }

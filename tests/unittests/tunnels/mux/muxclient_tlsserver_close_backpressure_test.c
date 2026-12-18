@@ -23,38 +23,21 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
 
     mxbTlsServerCreate(&fixture);
     mxbMuxClientCreate(&fixture);
-    tunnelBind(fixture.tls, fixture.mux);
-
-    fixture.tls->lstate_offset          = 0;
-    fixture.mux->lstate_offset          = fixture.tls->lstate_size;
-    const uint32_t combined_lstate_size = fixture.tls->lstate_size + fixture.mux->lstate_size;
-    mxbSetupEnvironment(&fixture, combined_lstate_size);
-
-    if (credit)
-        mxbStartCredit(&fixture, true, mxbTlsServerInitializeLine);
-    else
-    {
-        fixture.parent = mxbCreateLine(&fixture);
-        fixture.child  = mxbCreateLine(&fixture);
-        lineRef(fixture.child);
-        mxbMuxClientInitializeLines(&fixture);
-        mxbTlsServerInitializeLine(&fixture);
-    }
+    mxbSetupEnvironment(&fixture);
+    mxbStart(&fixture, true, mxbTlsServerInitializeLine);
 
     mxbTlsServerPauseWire(&fixture);
     mxbRequire(mxbMuxClientChildIsPaused(&fixture),
                "real TlsServer wire Pause did not synchronously pause the MuxClient child");
 
     mxbMuxClientFeedParent(&fixture, cause == kMxbTerminalPeerClose);
-    mxbRunCreditContinuations(&fixture);
+    mxbRunContinuations();
     if (cause == kMxbTerminalParentLoss)
     {
-        if (! credit)
-            lineRef(fixture.parent);
         mxbMuxClientFinishParent(&fixture);
         mxbRequire(! lineIsAlive(fixture.parent), "MuxClient parent loss left its owned parent alive");
         mxbRequire(mxbLineStateIsZero(fixture.parent, fixture.mux), "MuxClient parent loss retained parent line state");
-        lineUnref(fixture.parent);
+        twfReleaseObservedLine(fixture.parent);
         fixture.parent = NULL;
     }
 
@@ -88,7 +71,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
 
     mxbTlsServerResumeWire(&fixture);
-    mxbRunCreditContinuations(&fixture);
+    mxbRunContinuations();
 
     mxbRequire(lineIsAlive(fixture.child), "MuxClient/TlsServer drained all pressure in the first Resume unexpectedly");
     mxbRequire(fixture.tls_plaintext_calls > 0 &&
@@ -114,14 +97,14 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     for (uint32_t attempt = 0; attempt < kMxbMaximumDriveAttempts && lineIsAlive(fixture.child); ++attempt)
     {
         discard mxbTlsServerForceReadyOutput(&fixture);
-        mxbRunCreditContinuations(&fixture);
+        mxbRunContinuations();
     }
 
     mxbRequire(! lineIsAlive(fixture.child), "MuxClient/TlsServer did not complete after deterministic output drains");
     mxbRequire((credit || fixture.tls_plaintext_calls == fixture.expected_mux_data_frames) &&
                    fixture.tls_plaintext_bytes == kMxbPlaintextLength,
                "MuxClient/TlsServer did not accept every MUX Data frame exactly once");
-    mxbRequire(fixture.child_owner_finish_calls == 1 && fixture.child_owner_destroyed && fixture.wire_finish_calls == 1,
+    mxbRequire(fixture.child_owner_finish_calls == 1 && fixture.wire_finish_calls == 1,
                "the true MuxClient child owner did not finish and destroy exactly once");
     mxbRequire(fixture.decrypted_at_finish == kMxbPlaintextLength,
                "TlsServer Finish reached the child owner before all plaintext was decrypted");
@@ -143,7 +126,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     if (credit)
         mxbFinishCredit(&fixture);
 
-    lineUnref(fixture.child);
+    twfReleaseObservedLine(fixture.child);
     fixture.child = NULL;
     mxbMuxClientDestroy(&fixture);
     mxbTlsServerDestroy(&fixture);

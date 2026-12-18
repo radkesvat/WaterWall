@@ -14,6 +14,7 @@ typedef struct preconnectclient_worker_pool_s
     /* One owner-worker monotonic deadline for a delayed recovery trial. */
     wtimer_t           *retry_timer;
     local_idle_table_t *unused_spares;
+    tunnel_feedback_t   open_feedback; // One Init outcome per worker, never waits for remote Est.
     /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
     uint32_t connecting_count;
     uint32_t ready_count;
@@ -51,12 +52,12 @@ struct preconnectclient_spare_s
     buffer_queue_t  pending_payloads;
     buffer_budget_t pending_budget;
     bool            pending_pause : 1;
-    bool            handing_off : 1;
 };
 
 typedef struct preconnectclient_lstate_s
 {
     preconnectclient_spare_t *spare;
+    bool                      direct; /* Only during a direct Init before transparent handoff. */
 } preconnectclient_lstate_t;
 
 typedef enum preconnectclient_close_origin_e
@@ -103,7 +104,7 @@ void preconnectclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
-void preconnectclientLinestateDestroy(preconnectclient_lstate_t *ls);
+void preconnectclientLinestateDestroy(tunnel_t *t, line_t *l);
 
 void preconnectclientRefill(tunnel_t *t, wid_t wid);
 void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
@@ -114,5 +115,5 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application);
 void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare);
 void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclient_close_origin_e origin);
 
-/* A failed handoff can retire both lines and free the spare before returning. */
-bool preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);
+/* Replies queue until application Init returns. */
+void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);

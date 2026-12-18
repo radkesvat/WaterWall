@@ -1,7 +1,6 @@
 #pragma once
 
 #include "async_dns.h"
-#include "buffer_budget.h"
 #include "lifecycle.h"
 #include "threadsafe_generic_pool.h"
 #include "watomic.h"
@@ -25,13 +24,17 @@ typedef struct tunnel_dispatch_s
 {
     struct tunnel_dispatch_frame_s *active;
     struct tunnel_dispatch_entry_s *head, *tail;
+    struct tunnel_dispatch_entry_s *delivering;
+    struct list_head                feedback_ready;
     struct tunnel_hop_map_t        *hops;
     struct tunnel_transition_map_t *transitions;
+    struct tunnel_route_map_t      *routes; // Exceptional normal edges, retained through slot cleanup.
     struct line_s                  *aborts;
     wloop_deferred_t                wake;
-    buffer_budget_t                 budget;
     size_t                          count;
-    bool                            driving, stopping;
+    // A close triggered by a delivery can require another pass on the same exit.
+    unsigned remaining, decisions;
+    bool     driving, stopping, draining;
 } tunnel_dispatch_t;
 
 /**

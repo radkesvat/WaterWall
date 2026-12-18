@@ -8,4 +8,5 @@ void ptcTunnelDownStreamPause(tunnel_t *t, line_t *l)
     assert(lineIsAlive(l));
 
     ls->read_paused = true;
+    udpIngressDrop(&ls->udp_ingress, l);
 }

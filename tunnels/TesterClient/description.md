@@ -8,8 +8,8 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 ## Overview
 
 `TesterClient` is a synthetic chain-head test tunnel. It creates one test flow per worker, sends a deterministic
-request sequence into the chain, verifies the deterministic response sequence that comes back, and aborts the process on
-any mismatch or timeout.
+request sequence into the chain, verifies the deterministic response sequence that comes back, and requests shutdown with a
+failure status on a mismatch or timeout.
 
 It is meant for validating tunnel composition and payload integrity, not for production traffic.
 
@@ -209,7 +209,7 @@ Packet mode with synthetic IPv4 packets:
 ### Notes And Caveats
 
 - `TesterClient` is a synthetic validation tunnel, not a transport adapter.
-- the watchdog currently aborts the process if a worker line does not complete within `30000 ms`
+- the watchdog requests shutdown with a failure status if a worker exchange remains incomplete after `30000 ms`
 - `TesterClient` keeps one completion slot per worker and currently supports at most `254` chain workers
 - in `packet-ipv4` mode the documented chunk sizes include packet headers, so the verified synthetic payload body is
   `chunk-size - IPv4 header length` in raw mode, or `chunk-size - IPv4 header length - transport header length` when
@@ -229,7 +229,7 @@ Packet mode with synthetic IPv4 packets:
 - sends `11` fixed-size request chunks upstream by default
 - verifies `11` fixed-size response chunks coming back downstream by default
 - fails fast on any size, order, byte-pattern, or timeout mismatch
-- in normal stream mode, logs success after the full response is verified and exits the program once all workers complete
+- in stream mode, requests shutdown with exit code `0` after all workers verify their responses and all streams close
 - in `packet-mode`, reuses the worker packet line and never expects normal runtime `Finish`
 - optionally wraps packet-mode payloads in a synthetic IPv4 packet with configured source, destination, protocol, and TTL
 - optionally builds deterministic TCP, UDP, or ICMP headers inside the synthetic IPv4 packet
@@ -344,13 +344,25 @@ In packet mode:
 - each incoming packet payload must match exactly one expected response chunk
 - when `packet-ipv4` is enabled, that packet must be a complete non-fragmented IPv4 packet with the configured
   protocol and the expected source and destination addresses for that direction
-- extra packets, early packets, or wrong-size packets are treated as failure
+- each reply can arrive as soon as its request packet is submitted, including during a `Pause` on later requests
+- a reply for an unsent packet fails verification
+- extra packets and wrong-size packets fail verification
 - successful completion marks the worker packet line test as done without closing the packet line
 
 #### Finish behavior
 
-In stream mode, normal success does not depend on a FIN exchange. `TesterClient` succeeds as soon as it has verified the
-full response sequence for every worker and then terminates the program with exit code `0`.
+The client marks the request complete before handing off the final bytes,
+so a response to that delivery can arrive immediately. With
+`allow-early-response=true`, the client can verify a complete stream
+response while it still has request bytes to send. After all workers
+verify their responses, each worker closes its remaining stream once it
+sends the last request bytes. A peer `Finish` after verification also
+completes that stream, even if some request bytes remain unsent.
+
+The original `30000 ms` watchdog still applies while a request waits for
+`Resume`. An early response does not extend the deadline. A failed packet
+test stops sending and leaves the worker packet line available for cleanup
+at worker Stop.
 
 If downstream `Finish` does arrive before full response verification, it is treated as a failure. In packet mode,
 downstream `Finish` is also considered a bug because worker packet lines are runtime-persistent helper lines, not

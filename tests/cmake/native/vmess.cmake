@@ -27,7 +27,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessServer)
       "${CMAKE_SOURCE_DIR}/tunnels/VmessServer/include/VmessServer"
     LIBRARIES ww FallbackReplay)
   add_waterwall_unit_test(waterwall.vmess_replay_unit vmess_replay_test
-    "unit;tunnels;vmess;authentication;replay;concurrency")
+    "unit;tunnels;vmess;authentication;replay;concurrency;tsan")
 
   waterwall_add_native_executable(vmess_runtime_test SUPPORT SOURCES
     "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/vmess/vmess_runtime_test.c"
@@ -37,7 +37,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessServer)
     "-Wl,--wrap=vmessAuthIdCheck" "-Wl,--wrap=wloopPostEvent")
   target_link_libraries(vmess_runtime_test PRIVATE ww)
   add_waterwall_unit_test(waterwall.vmess_runtime_unit vmess_runtime_test
-    "unit;tunnels;vmess;authentication;framing;lifetime;reentry;ownership")
+    "unit;tunnels;vmess;authentication;framing;lifetime;reentry;ownership;concurrency;tsan")
 
   waterwall_add_native_executable(vmessserver_fallback_finish_lifetime_test SUPPORT SOURCES
     "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/vmess/vmessserver_fallback_finish_lifetime_test.c"

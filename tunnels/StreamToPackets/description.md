@@ -273,8 +273,10 @@ When an upstream data line finishes:
 - if it was the last active line of the current generation, the active source is cleared and queued return writes
   from that generation become stale
 
-Incoming stream lines are borrowed: `StreamToPackets` never destroys one, and it never finishes or destroys a worker
-packet line.
+`StreamToPackets` borrows incoming stream lines. On takeover, each evicted
+carrier's worker initiates a managed close toward the previous side. The
+dispatcher releases the normal line once its participants retire. The
+chain retains its worker packet lines.
 
 #### Sensitive mode heartbeat
 
@@ -293,10 +295,22 @@ fewer than 1,500 logical bytes when it needs more input. Oversized backing stora
 for that suffix is compacted; its allocation allowance is the larger of 128 KiB
 and one best-fit allocation for the suffix with the required padding.
 
-Input received during a packet callback waits behind the current delivery in a
-FIFO limited to 128 KiB of logical bytes, 2 MiB of accounted storage and 1,024
-entries, including the active nested delivery. Empty input retains nothing.
-Exceeding nested admission closes the affected borrowed stream through its owner.
+Large batches pause the stream reader while decoding continues on its own
+worker. A deferred batch may hold up to 16 MiB of logical bytes and 16 MiB
+of storage, including one extracted packet and its routing data. Additional
+reads wait in order. Those reads share 128 KiB of logical bytes and 2 MiB
+of storage, including the active nested read. Empty input retains nothing.
+Exceeding either limit closes only the affected carrier.
+
+A paused UDP listener drops arriving datagrams. For UDP sources, the bridge
+can therefore queue several small reads before it pauses the reader. It
+requests Pause at 64 KiB of queued input or 1 MiB of storage. Large active
+batches can still pause reads immediately. Other sources pause on the
+first queued read. The reader resumes when the parser drains.
+
+Each selected carrier can queue up to 2 MiB of return packet data and 8 MiB
+of buffer storage. The worker drops excess packets and rechecks ownership
+and pressure before sending.
 
 ### Node Metadata
 

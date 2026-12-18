@@ -1,7 +1,9 @@
 /* Both cross-worker pairing orders, setup replay barriers, opaque direct payload identity and transport-owner Finish.
  * Invoked explicitly before workers close admission, when enabled. CTest: waterwall.worker_context_helpers_unit; see
  * the driver for ordering and CLI. */
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "tunnel_dispatch.h"
 #include "worker_fixture.h"
 
 #ifdef WW_TEST_HALFDUPLEX_WORKERS
@@ -11,11 +13,11 @@ typedef struct half_worker_fixture_s
 {
     tunnel_t       *wrapper, *server, *prev, *next;
     tunnel_t       *peer_wrapper, *peer, *peer_prev;
-    tunnel_t       *transport_wrapper[2], *transport_prev[2];
+    tunnel_t       *transport_prev[2];
     tunnel_chain_t *chain;
     line_t         *halves[2], *main;
     sbuf_t         *expected;
-    atomic_uint     finishes, payloads, pauses, resumes;
+    atomic_uint     finishes, payloads, pauses, resumes, upload_pauses, upload_resumes;
     bool            download_first;
     bool            in_init;
 } half_worker_fixture_t;
@@ -41,13 +43,29 @@ static void halfWorkerFinish(tunnel_t *t, line_t *line)
 {
     require(t == hw.transport_prev[lineGetWID(line)], "HalfDuplex Finish used wrong ingress");
     require(lineIsOnCurrentWorker(line), "HalfDuplex transport finish on wrong worker");
-    lineDestroy(line);
+    require(! lineCanStartWork(line, t), "HalfDuplex transport admitted work during Finish");
     atomicAddExplicit(&hw.finishes, 1, memory_order_release);
 }
 static void halfWorkerEst(tunnel_t *t, line_t *line)
 {
     require(t == hw.transport_prev[lineGetWID(line)], "HalfDuplex Est used wrong ingress");
     require(lineIsOnCurrentWorker(line), "HalfDuplex Est on wrong worker");
+}
+static void halfUploadPause(tunnel_t *t, line_t *line)
+{
+    const unsigned upload = hw.download_first ? 1 : 0;
+    require(lineIsOnCurrentWorker(line) && t == hw.transport_prev[upload] && line == hw.halves[upload],
+            "HalfDuplex local startup hold used the wrong ingress");
+    atomicAddExplicit(&hw.upload_pauses, 1, memory_order_release);
+}
+static void halfUploadResume(tunnel_t *t, line_t *line)
+{
+    const unsigned upload = hw.download_first ? 1 : 0;
+    require(lineIsOnCurrentWorker(line) && t == hw.transport_prev[upload] && line == hw.halves[upload],
+            "HalfDuplex startup Resume used the wrong ingress");
+    require(atomicLoadExplicit(&hw.payloads, memory_order_acquire) == 2,
+            "HalfDuplex resumed the upload before replay completed");
+    atomicAddExplicit(&hw.upload_resumes, 1, memory_order_release);
 }
 static void halfWorkerInit(tunnel_t *t, line_t *line)
 {
@@ -56,9 +74,10 @@ static void halfWorkerInit(tunnel_t *t, line_t *line)
     hw.main                       = line;
     hw.in_init                    = true;
     halfduplexserver_lstate_t *ls = lineGetState(line, hw.server);
-    // The matched upload may be a PipeTunnel companion. Reenter its actual
-    // server callback on the pairing worker while next Init is still active.
-    halfduplexserverTunnelUpStreamPayload(ls->upload_tunnel, ls->upload_line, halfWorkerBytes("next", 4));
+    // A companion's uplink is local to this worker. Deliver through the
+    // selected server ingress, queued behind the service's Init.
+    tunnelUpStreamPayload(ls->upload_tunnel, ls->upload_line, halfWorkerBytes("next", 4));
+    require(atomicLoadRelaxed(&hw.payloads) == 0, "HalfDuplex upload nested in service Init");
     hw.in_init = false;
 }
 static void halfWorkerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -101,7 +120,7 @@ static void halfWorkerReleasePressure(worker_t *worker, void *arg1, void *arg2, 
 {
     discard arg2;
     discard arg3;
-    tunnelUpStreamResume(hw.transport_wrapper[worker->wid], hw.halves[worker->wid]);
+    tunnelNextUpStreamResume(hw.transport_prev[worker->wid], hw.halves[worker->wid]);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -109,18 +128,18 @@ static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg
     discard        arg2;
     discard        arg3;
     const unsigned index = worker->wid;
-    line_t        *line  = lineCreate(tunnelchainGetLinePools(hw.chain), worker->wid);
+    line_t        *line  = twfObservedLine(hw.transport_prev[index]);
     hw.halves[index]     = line;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelUpStreamInit(hw.transport_wrapper[index], line);
-    bool    download  = (index == 0) == hw.download_first;
+    tunnelNextUpStreamInit(hw.transport_prev[index], line);
+    bool download = (index == 0) == hw.download_first;
     if (download)
-        tunnelUpStreamPause(hw.transport_wrapper[index], line);
+        tunnelNextUpStreamPause(hw.transport_prev[index], line);
     uint8_t intro[21] = {0};
     intro[0]          = download ? kHLFDCmdDownload : kHLFDCmdUpload;
     intro[16]         = 73;
     memoryCopy(intro + 17, "body", 4);
-    tunnelUpStreamPayload(hw.transport_wrapper[index], line, halfWorkerBytes(intro, download ? 17 : 21));
+    tunnelNextUpStreamPayload(hw.transport_prev[index], line, halfWorkerBytes(intro, download ? 17 : 21));
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 static void halfWorkerSend(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -130,7 +149,7 @@ static void halfWorkerSend(worker_t *worker, void *arg1, void *arg2, void *arg3)
     discard  arg3;
     unsigned upload_index = hw.download_first ? 1 : 0;
     hw.expected           = halfWorkerBytes("body", 4);
-    tunnelUpStreamPayload(hw.transport_wrapper[upload_index], hw.halves[upload_index], hw.expected);
+    tunnelNextUpStreamPayload(hw.transport_prev[upload_index], hw.halves[upload_index], hw.expected);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 static void halfWorkerWait(atomic_uint *value, unsigned target)
@@ -142,9 +161,42 @@ static void halfWorkerWait(atomic_uint *value, unsigned target)
     }
     require(atomicLoadExplicit(value, memory_order_acquire) == target, "HalfDuplex cross-worker callback missing");
 }
+/* Keep a backlog on the first half while the other worker's PipeTunnel
+ * Init and replayed intro arrive. The companion must still queue its Est. */
+enum
+{
+    kHalfWorkerBacklog = 4097
+};
+
+static void halfFillDuringSetup(tunnel_t *t, line_t *line)
+{
+    for (unsigned i = 0; i < kHalfWorkerBacklog + kTunnelDispatchQuantum; ++i)
+        tunnelDownStreamEst(t, line);
+}
+
+static void halfTeardown(void)
+{
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        require(! lineIsAlive(hw.halves[i]) && atomicLoadU32Relaxed(&hw.halves[i]->refc) == 1,
+                "HalfDuplex worker still owns a finished transport");
+        lineUnref(hw.halves[i]);
+    }
+    require(masterpoolGetCheckedOut(hw.chain->masterpool_line_pool) == 0, "HalfDuplex worker lines leaked");
+    twfChainDestroy(hw.chain);
+    pipetunnelDestroy(hw.wrapper, testShutdownContext());
+    if (hw.peer_wrapper != NULL)
+    {
+        pipetunnelDestroy(hw.peer_wrapper, testShutdownContext());
+        tunnelDestroy(hw.peer_prev);
+    }
+    tunnelDestroy(hw.prev);
+    tunnelDestroy(hw.next);
+}
+
 void testHalfDuplexWorkers(void)
 {
-    for (unsigned mode = 0; mode < 3; ++mode)
+    for (unsigned mode = 0; mode < 4; ++mode)
         for (unsigned order = 0; order < 2; ++order)
         {
             memoryZero(&hw, sizeof(hw));
@@ -152,8 +204,10 @@ void testHalfDuplexWorkers(void)
             atomic_init(&hw.payloads, 0);
             atomic_init(&hw.pauses, 0);
             atomic_init(&hw.resumes, 0);
+            atomic_init(&hw.upload_pauses, 0);
+            atomic_init(&hw.upload_resumes, 0);
             hw.download_first  = order != 0;
-            node_t server_node = {.next = (char *) "application"};
+            node_t server_node = {.type = (char *) "HalfDuplexServer", .next = (char *) "application"};
             hw.wrapper         = halfduplexserverTunnelCreate(&server_node);
             require(hw.wrapper != NULL, "HalfDuplex wrapper creation failed");
             hw.server = *(tunnel_t **) tunnelGetState(hw.wrapper);
@@ -162,41 +216,38 @@ void testHalfDuplexWorkers(void)
             tunnelBind(hw.prev, hw.wrapper);
             tunnelBind(hw.wrapper, hw.server);
             tunnelBind(hw.server, hw.next);
-            hw.wrapper->lstate_offset     = 0;
-            hw.server->lstate_offset      = hw.wrapper->lstate_size;
-            hw.prev->fnEstD               = halfWorkerEst;
-            hw.prev->fnFinD               = halfWorkerFinish;
-            hw.prev->fnPayloadD           = halfWorkerPayload;
-            hw.next->fnInitU              = halfWorkerInit;
-            hw.next->fnPauseU             = halfWorkerPause;
-            hw.next->fnResumeU            = halfWorkerResume;
-            hw.next->fnPayloadU           = halfWorkerPayload;
-            hw.chain                      = tunnelchainCreate(getWorkersCount());
-            hw.chain->sum_line_state_size = hw.wrapper->lstate_size + hw.server->lstate_size;
-            hw.wrapper->chain = hw.server->chain = hw.chain;
-            hw.transport_wrapper[0] = hw.transport_wrapper[1] = hw.wrapper;
+            hw.prev->fnPauseD    = halfUploadPause;
+            hw.prev->fnResumeD   = halfUploadResume;
+            hw.prev->fnEstD      = halfWorkerEst;
+            hw.prev->fnFinD      = halfWorkerFinish;
+            hw.prev->fnPayloadD  = halfWorkerPayload;
+            hw.next->fnInitU     = halfWorkerInit;
+            hw.next->fnPauseU    = halfWorkerPause;
+            hw.next->fnResumeU   = halfWorkerResume;
+            hw.next->fnPayloadU  = halfWorkerPayload;
             hw.transport_prev[0] = hw.transport_prev[1] = hw.prev;
-            if (mode != 0)
+            const bool backlog                          = mode == 3;
+            if (backlog)
+                hw.prev->fnPauseU = halfFillDuringSetup;
+            else if (mode != 0)
             {
                 hw.peer_wrapper = halfduplexserverTunnelCreate(&server_node);
                 require(hw.peer_wrapper != NULL, "HalfDuplex peer wrapper creation failed");
                 hw.peer = *(tunnel_t **) tunnelGetState(hw.peer_wrapper);
                 ((halfduplexserver_tstate_t *) tunnelGetState(hw.peer))->owner = hw.server;
                 hw.peer_prev                                                   = tunnelCreate(NULL, 0, 0);
+                hw.peer_prev->fnPauseD                                         = halfUploadPause;
+                hw.peer_prev->fnResumeD                                        = halfUploadResume;
                 hw.peer_prev->fnEstD                                           = halfWorkerEst;
                 hw.peer_prev->fnFinD                                           = halfWorkerFinish;
                 hw.peer_prev->fnPayloadD                                       = halfWorkerPayload;
                 tunnelBind(hw.peer_prev, hw.peer_wrapper);
                 tunnelBind(hw.peer_wrapper, hw.peer);
-                hw.peer_wrapper->lstate_offset = hw.chain->sum_line_state_size;
-                hw.peer->lstate_offset         = hw.peer_wrapper->lstate_offset + hw.peer_wrapper->lstate_size;
-                hw.chain->sum_line_state_size += hw.peer_wrapper->lstate_size + hw.peer->lstate_size;
-                hw.peer_wrapper->chain = hw.peer->chain = hw.chain;
-                hw.transport_wrapper[mode - 1]          = hw.peer_wrapper;
-                hw.transport_prev[mode - 1]             = hw.peer_prev;
+                hw.transport_prev[mode - 1] = hw.peer_prev;
                 hw.peer_wrapper->onStart(hw.peer_wrapper);
             }
-            tunnelchainFinalize(hw.chain);
+            tunnel_t *path[] = {hw.prev, hw.wrapper, hw.server, hw.next, hw.peer_prev, hw.peer_wrapper, hw.peer};
+            hw.chain = twfChainCreateForWorkers(path, hw.peer == NULL ? 4 : ARRAY_SIZE(path), false, getWorkersCount());
             hw.wrapper->onStart(hw.wrapper);
             atomic_bool done;
             atomic_init(&done, false);
@@ -206,7 +257,16 @@ void testHalfDuplexWorkers(void)
                         1, (WorkerMessageCallback) halfWorkerCreate, NULL, &done, NULL, NULL),
                     "second-half submission failed");
             waitForAtomicBool(&done, "second half not created");
+            if (backlog)
+            {
+                tunnelUpStreamPause(hw.prev, hw.halves[0]);
+                require(linePendingDispatchCount(hw.halves[0]) == kHalfWorkerBacklog &&
+                            wloopDeferPending(&getWorker(0)->dispatch.wake),
+                        "destination setup did not leave the expected backlog");
+            }
             halfWorkerWait(&hw.payloads, 2);
+            halfWorkerWait(&hw.upload_pauses, 1);
+            halfWorkerWait(&hw.upload_resumes, 1);
             halfWorkerWait(&hw.pauses, 1);
             atomicStoreExplicit(&done, false, memory_order_release);
             if (hw.download_first)
@@ -231,9 +291,9 @@ void testHalfDuplexWorkers(void)
                 halfWorkerSend(getWorker(0), &done, NULL, NULL);
             halfWorkerWait(&hw.payloads, 3);
             hw.expected = halfWorkerBytes("body", 4);
-            halfduplexserverTunnelDownStreamPayload(hw.server, hw.main, hw.expected);
+            tunnelPrevDownStreamPayload(hw.next, hw.main, hw.expected);
             halfWorkerWait(&hw.payloads, 4);
-            halfduplexserverTunnelDownStreamFinish(hw.server, hw.main);
+            tunnelCloseFrom(hw.next, hw.main, NULL);
             halfWorkerWait(&hw.finishes, 2);
             atomicStoreExplicit(&done, false, memory_order_release);
             require(sendWorkerMessageForceQueueWithCleanup(
@@ -241,16 +301,7 @@ void testHalfDuplexWorkers(void)
                     "cleanup barrier failed");
             waitForAtomicBool(&done, "cleanup barrier missing");
             discard wloopProcessEvents(getWorkerLoop(0), 0);
-            require(masterpoolGetCheckedOut(hw.chain->masterpool_line_pool) == 0, "HalfDuplex worker lines leaked");
-            tunnelchainDestroy(hw.chain);
-            pipetunnelDestroy(hw.wrapper, testShutdownContext());
-            if (hw.peer_wrapper != NULL)
-            {
-                pipetunnelDestroy(hw.peer_wrapper, testShutdownContext());
-                tunnelDestroy(hw.peer_prev);
-            }
-            tunnelDestroy(hw.prev);
-            tunnelDestroy(hw.next);
+            halfTeardown();
         }
 }
 #endif

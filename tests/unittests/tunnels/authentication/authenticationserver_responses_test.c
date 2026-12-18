@@ -4,8 +4,11 @@
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
+#include "wloop_internal.h"
 
 static const char *parse_watch;
 static unsigned    parse_calls;
@@ -109,7 +112,7 @@ cJSON_bool __wrap_cJSON_PrintPreallocated(cJSON *json, char *buffer, const int l
 }
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
+static tunnel_chain_t  *chain;
 static tunnel_t        *server, *owner;
 static line_t          *line;
 static unsigned         closes, callbacks, depth, maximum_depth;
@@ -136,6 +139,26 @@ sbuf_t *__wrap_sbufCreateWithPadding(size_t size, uint16_t padding)
     return __real_sbufCreateWithPadding(size, padding);
 }
 
+static void drainOutput(void)
+{
+    twfRequire(depth == 0, "cannot drive the loop inside an output callback");
+    authenticationserver_lstate_t *ls = lineGetState(line, server);
+    for (unsigned i = 0;
+         lineIsAlive(line) && (wloopDeferPending(&ls->response_wake) || linePendingDispatchCount(line) != 0);
+         ++i)
+    {
+        twfRequire(i < 64, "response delivery did not settle");
+        discard wloopProcessEvents(env.loop, 0);
+    }
+}
+
+static void submitInput(sbuf_t *b)
+{
+    tunnelNextUpStreamPayload(owner, line, b);
+    if (depth == 0)
+        drainOutput();
+}
+
 static void request(uint32_t id)
 {
     sbuf_t *b = bufferpoolGetBestFit(env.pool, 77, 64);
@@ -145,14 +168,20 @@ static void request(uint32_t id)
     memoryCopy(sbufGetMutablePtr(b), &body, 4);
     sbufGetMutablePtr(b)[68] = kAuthenticationServerRequestTypePing;
     memoryCopy(sbufGetMutablePtr(b) + 69, &correlation, 4);
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
+}
+
+static void ready(tunnel_t *t, line_t *l)
+{
+    discard t;
+    lineMarkEstablished(l);
 }
 
 static void finished(tunnel_t *t, line_t *l)
 {
     discard t;
     ++closes;
-    lineDestroy(l);
+    discard l;
 }
 
 static void output(tunnel_t *t, line_t *l, sbuf_t *b)
@@ -189,14 +218,13 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     if (close_once)
     {
         close_once = false;
-        tunnelUpStreamFin(server, l);
         ++closes;
-        lineDestroy(l);
+        tunnelCloseFrom(t, l, NULL);
     }
     --depth;
 }
 
-static authenticationserver_lstate_t *setup(void)
+static authenticationserver_lstate_t *setupPath(tunnel_t *middle)
 {
     closes = callbacks = depth = maximum_depth = 0;
     pause_once = close_once = nested_request = false;
@@ -213,30 +241,41 @@ static authenticationserver_lstate_t *setup(void)
     server->fnPauseU   = authenticationserverTunnelUpStreamPause;
     server->fnResumeU  = authenticationserverTunnelUpStreamResume;
     server->fnFinU     = authenticationserverTunnelUpStreamFinish;
-    tunnelBind(owner, server);
+    server->fnInitU    = authenticationserverTunnelUpStreamInit;
+    owner->fnEstD      = ready;
+    if (middle)
+    {
+        tunnelBind(owner, middle);
+        tunnelBind(middle, server);
+        chain = twfChainCreate((tunnel_t *[]) {owner, middle, server}, 3, false);
+    }
+    else
+    {
+        tunnelBind(owner, server);
+        chain = twfChainCreate((tunnel_t *[]) {owner, server}, 2, false);
+    }
     authenticationserver_tstate_t *ts = tunnelGetState(server);
     rwlockinit(&ts->state_lock);
     authenticationserverInitializeAccountingClock(ts);
     authenticationserverInitializeExportLimit(ts);
     twfRequire(usersCreate(&ts->store.users), "users construction failed");
-    twfLinePoolSetup(&lines, server->lstate_size, 4);
-    line = twfLinePoolCreateLine(&lines);
-    lineRef(line);
-    authenticationserver_lstate_t *ls = lineGetState(line, server);
-    authenticationserverLinestateInitialize(ls, env.pool);
-    return ls;
+    line = twfObservedLine(owner);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(owner, line);
+    return lineGetState(line, server);
+}
+
+static authenticationserver_lstate_t *setup(void)
+{
+    return setupPath(NULL);
 }
 
 static void teardown(void)
 {
     if (lineIsAlive(line))
-    {
-        tunnelUpStreamFin(server, line);
-        lineDestroy(line);
-    }
-    twfRequireLineStateZeroed(line, server, "response state survived Finish");
-    lineUnref(line);
-    twfLinePoolTeardown(&lines);
+        tunnelCloseFrom(owner, line, NULL);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     authenticationserver_tstate_t *ts = tunnelGetState(server);
     twfRequire(atomicLoadU64Relaxed(&ts->response_charge) == 0, "aggregate response charge survived Finish");
     authenticationserverSessionsDestroy(ts);
@@ -298,7 +337,7 @@ static void testPreauthBounds(void)
             sbuf_t *b = sbufCreateWithPadding(2U * 1024U * 1024U, 64);
             sbufSetLength(b, n);
             memoryCopy(sbufGetMutablePtr(b), header + (part == 0 ? 0 : split), n);
-            tunnelUpStreamPayload(server, line, b);
+            submitInput(b);
             if (part == 0 && split < 68)
                 twfRequire(lineIsAlive(line) && bufferstreamGetCharge(&ls->read_stream) <= 128U * 1024U,
                            "unvalidated prefix retained oversized carrier allocation");
@@ -316,7 +355,7 @@ static void testPreauthBounds(void)
         sbuf_t *b = bufferpoolGetBestFit(env.pool, 1, 64);
         sbufSetLength(b, 1);
         *sbufGetMutablePtr(b) = header[i];
-        tunnelUpStreamPayload(server, line, b);
+        submitInput(b);
         twfRequire(lineIsAlive(line) && bufferstreamGetCharge(&ls->read_stream) <= 128U * 1024U &&
                        bufferstreamGetEntryCount(&ls->read_stream) <= 64,
                    "tiny unauthenticated fragments exceeded retained bounds");
@@ -333,7 +372,7 @@ static void testFrameCount(void)
         /* A valid first Authenticate must not execute when frame 65 is present. */
         const char auth[] = "{\"name\":\"edge\",\"secret\":\"secret\"}";
         sbuf_t    *b      = envelope(kAuthenticationServerRequestTypeAuthenticate, auth, sizeof(auth) - 1U, frames);
-        tunnelUpStreamPayload(server, line, b);
+        submitInput(b);
         authenticationserver_tstate_t *ts = tunnelGetState(server);
         if (frames == 65)
             twfRequire(! lineIsAlive(line) && callbacks == 0 && ts->sessions_count == 0,
@@ -372,8 +411,7 @@ static void testAuthenticateValidation(void)
         authenticationserver_lstate_t *ls = setup();
         configureCredentials();
         tunnelUpStreamPause(server, line);
-        tunnelUpStreamPayload(
-            server, line, envelope(kAuthenticationServerRequestTypeAuthenticate, invalid[i], strlen(invalid[i]), 1));
+        submitInput(envelope(kAuthenticationServerRequestTypeAuthenticate, invalid[i], strlen(invalid[i]), 1));
         authenticationserver_tstate_t *ts = tunnelGetState(server);
         twfRequire(lineIsAlive(line) && ls->reject_further_input && callbacks == 0 && ts->sessions_count == 0 &&
                        bufferbudgetGetUsage(&ls->response_budget).charge != 0,
@@ -381,6 +419,7 @@ static void testAuthenticateValidation(void)
         if (i == 0)
             nested_after_auth = true;
         tunnelUpStreamResume(server, line);
+        drainOutput();
         twfRequire(received_length > 29 && received[20] == kAuthenticationServerResponseTypeError,
                    "paused authentication error lost its correlated reply");
         if (i != 0)
@@ -414,7 +453,7 @@ static void testGeometricConstruction(void)
     growth_allocations = 0;
     growth_bytes       = 0;
     count_growth       = true;
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
     count_growth = false;
     twfRequire(lineIsAlive(line) && received_length > 64U * 12000U, "large bounded multi-frame response was lost");
     twfRequire(growth_allocations > 0 && growth_allocations <= 7 && growth_bytes < received_length * 4U,
@@ -438,7 +477,7 @@ static void testSessionAtEnvelopeEntry(void)
     memoryCopy(p + previous + 1U, &id, 4);
     memoryCopy(p + previous + 5U, &size, 4);
     memoryCopy(p + previous + 9U, "ping", 4);
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
     const size_t sibling = 20U + 9U + 128U;
     const char   error[] = "authentication-required";
     twfRequire(lineIsAlive(line) && received[20] == kAuthenticationServerResponseTypeSession &&
@@ -461,13 +500,13 @@ static void testSessionAtEnvelopeEntry(void)
     b = bufferpoolGetBestFit(env.pool, sizeof(header), 64);
     sbufSetLength(b, sizeof(header));
     memoryCopy(sbufGetMutablePtr(b), header, sizeof(header));
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
     twfRequire(lineIsAlive(line) && callbacks == 0, "valid token could not authorize a fragmented ordinary message");
     authenticationserverSessionsDestroy(tunnelGetState(server));
     b = bufferpoolGetBestFit(env.pool, 16385, 64);
     sbufSetLength(b, 16385);
     memoryZero(sbufGetMutablePtr(b), 16385);
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
     twfRequire(! lineIsAlive(line) && callbacks == 0,
                "large message executed after its token was replaced during reception");
     teardown();
@@ -522,6 +561,32 @@ static void testTinyRequestsAndBounds(void)
     teardown();
 }
 
+static void testResumeWake(bool refuse)
+{
+    authenticationserver_lstate_t *ls = setup();
+    tunnelNextUpStreamPause(owner, line);
+    request(1);
+    twfRequire(bufferqueueGetEntryCount(&ls->response_queue) == 1, "paused response disappeared");
+    if (refuse)
+    {
+        discard wloopCloseNormalAdmission(env.loop);
+        wloopBeginQuiesce(env.loop);
+    }
+    tunnelNextUpStreamResume(owner, line);
+    if (refuse)
+    {
+        twfRequire(! lineIsAlive(line) && callbacks == 0 && closes == 1, "refused response wake left an open endpoint");
+    }
+    else
+    {
+        twfRequire(wloopDeferPending(&ls->response_wake), "Resume did not defer the queued reply");
+        tunnelCloseFrom(owner, line, NULL);
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(! lineIsAlive(line) && callbacks == 0 && closes == 0, "Finish did not cancel the response wake");
+    }
+    teardown();
+}
+
 static void testMaximumAndReentry(bool paused, bool finish)
 {
     authenticationserver_lstate_t *ls = setup();
@@ -546,6 +611,7 @@ static void testMaximumAndReentry(bool paused, bool finish)
                "drain returned the wrong lifetime result");
     if (paused)
         tunnelUpStreamResume(server, line);
+    drainOutput();
     if (! finish)
     {
         twfRequire(received_length > length, "nested response disappeared");
@@ -562,21 +628,34 @@ static void testMaximumAndReentry(bool paused, bool finish)
     teardown();
 }
 
+static void ignorePause(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
+}
+
+static void closeBehindPauses(tunnel_t *t, line_t *l)
+{
+    for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
+        tunnelPrevDownStreamPause(t, l);
+    tunnelCloseFrom(t, l, NULL);
+}
+
 static void closeEndpointDuringResponse(tunnel_t *transport, line_t *l, sbuf_t *buf)
 {
     twfRequire(l == line && ++callbacks == 1, "transport received output after closing the endpoint");
     lineReuseBuffer(l, buf);
-    tunnelNextUpStreamFinish(transport, l);
+    tunnelUpStreamPause(transport, l);
 }
 
 static void testEndpointRetiresBeforeOwnerFinish(void)
 {
-    authenticationserver_lstate_t *ls        = setup();
-    tunnel_t                      *transport = tunnelCreate(NULL, 0, 0);
+    tunnel_t *transport = tunnelCreate(NULL, 0, 0);
     twfRequire(transport != NULL, "could not construct borrowed response transport");
     transport->fnPayloadD = closeEndpointDuringResponse;
-    tunnelBind(owner, transport);
-    tunnelBind(transport, server);
+    transport->fnPauseU               = closeBehindPauses;
+    authenticationserver_lstate_t *ls = setupPath(transport);
+    owner->fnPauseD                   = ignorePause;
 
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -586,16 +665,13 @@ static void testEndpointRetiresBeforeOwnerFinish(void)
         twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "could not queue test response");
     }
     const bool drained = authenticationserverFlushResponses(server, line, ls);
-    twfRequire(! drained && lineIsAlive(line) && callbacks == 1 && closes == 0,
-               "response drain continued after the endpoint retired on a live borrowed line");
+    twfRequire(! drained && lineIsAlive(line) && ! lineTunnelIsAttached(line, server) && callbacks == 1 && closes == 0,
+               "endpoint continued after its transport closed");
+    drainOutput();
+    twfRequire(! lineIsAlive(line) && callbacks == 1 && closes == 1, "delayed Finish did not retire the owner");
     twfRequireLineStateZeroed(line, server, "retired endpoint kept response state");
-
-    /* A draining transport notifies its creator only after completing local output. */
-    tunnelPrevDownStreamFinish(transport, line);
-    twfRequire(! lineIsAlive(line) && closes == 1, "the creator did not settle the delayed Finish");
-    tunnelBind(owner, server);
-    tunnelDestroy(transport);
     teardown();
+    tunnelDestroy(transport);
 }
 
 static cJSON *producerResponse(uint8_t operation, const void *data, uint32_t size, const char *error)
@@ -607,7 +683,7 @@ static cJSON *producerResponse(uint8_t operation, const void *data, uint32_t siz
     authenticationserver_tstate_t *ts = tunnelGetState(server);
     if (ts->sessions_count != 0)
         memoryCopy(sbufGetMutablePtr(b) + 4, ts->sessions[0]->token, 64);
-    tunnelUpStreamPayload(server, line, b);
+    submitInput(b);
     twfRequire(lineIsAlive(line) && received_length >= 29, "producer page did not respond");
     const uint32_t length = received_length - 29;
     if (error != NULL)
@@ -654,8 +730,7 @@ static void producerSession(void)
 {
     configureCredentials();
     static const char auth[] = "{\"name\":\"edge\",\"secret\":\"secret\"}";
-    tunnelUpStreamPayload(
-        server, line, envelope(kAuthenticationServerRequestTypeAuthenticate, auth, sizeof(auth) - 1, 1));
+    submitInput(envelope(kAuthenticationServerRequestTypeAuthenticate, auth, sizeof(auth) - 1, 1));
     twfRequire(((authenticationserver_tstate_t *) tunnelGetState(server))->sessions_count == 1, "producer auth failed");
 }
 
@@ -1145,7 +1220,7 @@ static void testCombinedResponseOverflow(void)
     memoryFree(received);
     received        = NULL;
     received_length = 0;
-    tunnelUpStreamPayload(server, line, input);
+    submitInput(input);
     twfRequire(lineIsAlive(line) && ! usersLookupByIdentifier(&ts->store.users, 1)->enabled,
                "aggregate response failure lost committed mutation or closed line");
     offset = kAuthenticationServerResponseEnvelopeHeaderSize;
@@ -1238,8 +1313,7 @@ static void testOwnedProducerSecretWiping(void)
         const char    *auth =
             rejected ? "{\"name\":\"edge\",\"secret\":\"wrong\"}" : "{\"name\":\"edge\",\"secret\":\"secret\"}";
         inspect_auth_secret = true;
-        tunnelUpStreamPayload(
-            server, line, envelope(kAuthenticationServerRequestTypeAuthenticate, auth, strlen(auth), 1));
+        submitInput(envelope(kAuthenticationServerRequestTypeAuthenticate, auth, strlen(auth), 1));
         inspect_auth_secret = false;
         twfRequire(decoded_watch == NULL && decoded_wiped == old_decoded + 1,
                    "decoded auth secret did not reach wiped release");
@@ -1281,6 +1355,8 @@ int main(void)
     testMaximumAndReentry(false, false);
     testMaximumAndReentry(true, false);
     testMaximumAndReentry(false, true);
+    testResumeWake(true);
+    testResumeWake(false);
     testEndpointRetiresBeforeOwnerFinish();
     testPreauthBounds();
     testFrameCount();

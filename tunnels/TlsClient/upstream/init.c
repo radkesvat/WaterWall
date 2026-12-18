@@ -9,7 +9,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, dest, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     addresscontextSetTransportOffer(dest, transport);
@@ -29,7 +29,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         // there is no SSL object to print a state for, and the line state is already released and zeroed;
         // the next tunnel never received Init for this line, so only the downstream side may be closed here
         LOGW("TlsClient: upstream init failed: boringssl line state could not be allocated");
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
 
@@ -60,10 +60,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         goto failed_before_next_init;
     }
 
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-    {
-        return;
-    }
+    tunnelNextUpStreamInit(t, l);
 
     tlsclientLogSSLState(ls);
     int            n      = SSL_connect(ls->ssl);
@@ -81,7 +78,6 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
             goto failed;
         }
 
-        // the line is not touched after this forward, so no reference/lineIsAlive recheck is needed
         tunnelNextUpStreamPayload(t, l, buf);
         return;
     }
@@ -109,8 +105,5 @@ failed_before_next_init:
     LOGW("TlsClient: failed to configure the TLS connection");
     tlsclientLogSSLState(ls);
 
-    tlsclientLinestateDestroy(ls);
-    // the next tunnel never received Init for this line, so only the
-    // downstream side may be closed here
-    tunnelPrevDownStreamFinish(t, l);
+    tlsclientCloseLineBidirectional(t, l);
 }

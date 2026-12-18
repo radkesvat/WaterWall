@@ -2,6 +2,12 @@
  * buffer-disposal observer belongs to this executable. CTest: waterwall.worker_context_helpers_unit; see the driver for
  * ordering and CLI. */
 #include "worker_fixture.h"
+#ifdef WW_TEST_HTTP_SPLIT_WORKERS
+#include "HttpServer/structure.h"
+#endif
+#ifdef WW_TEST_CONNECTIONSTRIPE_WORKERS
+#include "ConnectionStripeCommon/stripe.h"
+#endif
 
 #define watchBufferDisposal watchWorkerBufferDisposalLocal
 #include "fixtures/failure/buffer_disposal_probe.h"
@@ -46,8 +52,17 @@ void initTestGlobalState(void)
     /* This thread pumps worker 0 directly instead of entering wloopRun(). */
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     require(getWorkersCount() == init_data.workers_count, "runtime did not preserve the configured worker count");
+#ifdef WW_TEST_CONNECTIONSTRIPE_WORKERS
+    /* Both the Stripe child and its wrapper contribute the descriptor's
+     * padding. Set the largest chain requirement before any buffer checkout. */
+    globalstateUpdateAllocationPadding(2 * kStripeHeaderSize);
+#endif
+#ifdef WW_TEST_HTTP_SPLIT_WORKERS
+    globalstateUpdateAllocationPadding(2 * kHttpServerRequiredPaddingLeft);
+#endif
 #if WW_HAVE_SPLICE
-    require(sbufSplicePoolInitialize(UINT64_C(32) * SPLICE_PAYLOAD_LIMIT, SPLICE_PAYLOAD_LIMIT, 32, 0),
+    const uint16_t padding = bufferpoolGetLargeBufferPadding(getWorkerBufferPool(0));
+    require(sbufSplicePoolInitialize(UINT64_C(32) * SPLICE_PAYLOAD_LIMIT, SPLICE_PAYLOAD_LIMIT, 32, padding),
             "failed to create worker-context splice inventory");
 #endif
 }

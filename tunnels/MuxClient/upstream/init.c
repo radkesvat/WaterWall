@@ -8,30 +8,21 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, child_l);
+        tunnelCloseFrom(t, child_l, NULL);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     muxclient_lstate_t *child_ls = lineGetState(child_l, t);
-    // Selection can close/refill a parent and re-enter the source. Publish the
-    // borrowed child's state before those callbacks, even before it has a CID.
+    // The Init frame protects this borrowed child. Publish its state before
+    // parent selection can submit companion calls, even before it has a CID.
     muxclientLinestateInitialize(t, child_ls, child_l, true, 0);
-    lineRef(child_l);
-    line_t             *parent_l = muxclientGetParentLineForNewChild(t, child_l);
-    if (! lineIsAlive(child_l) || child_ls->l == NULL)
-    {
-        lineUnref(child_l);
-        return;
-    }
+    line_t             *parent_l  = muxclientGetParentLineForNewChild(t, child_l);
     muxclient_lstate_t *parent_ls = parent_l != NULL ? lineGetState(parent_l, t) : NULL;
-    // A synchronous handshake can admit another child during parent creation.
-    if (parent_ls == NULL ||
+    if (parent_ls == NULL || ! lineCanStartWork(parent_l, t) ||
         (parent_ls->parent_state->credit != NULL && ! muxCreditCanAttach(parent_ls->parent_state->credit)))
     {
-        muxclientLinestateDestroy(child_ls);
-        tunnelPrevDownStreamFinish(t, child_l);
-        lineUnref(child_l);
+        tunnelCloseFrom(t, child_l, muxclientReleaseChild);
         return;
     }
     assert(parent_ls->connection_id < kMuxCidMax);
@@ -43,15 +34,17 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
     parent_ls->connection_id = new_cid;
 
     child_ls->child_flow.source_starting = true;
-    lineRef(parent_l);
-    // A Pause received during selection must be visible to a synchronous
-    // reply to the first DATA sent by the Est callback.
-    if (child_ls->paused && parent_ls->parent_state->credit != NULL)
-        muxCreditSetPaused(parent_ls->parent_state->credit, new_cid, true);
-    if (lineIsAlive(parent_l) && lineIsAlive(child_l) && child_ls->parent == parent_ls)
-        tunnelPrevDownStreamEst(t, child_l);
-    if (lineIsAlive(child_l))
-        muxclientChildSourceStarted(t, child_l);
-    lineUnref(child_l);
-    lineUnref(parent_l);
+    // Est reverses direction. The child's first Pause or write must wait for Init to return.
+    tunnelPrevDownStreamEst(t, child_l);
+    if (parent_ls->parent_state->credit != NULL)
+    {
+        // Credit startup independently gates staging before negotiation.
+        muxclientChildSourceStarted(child_ls);
+        return;
+    }
+    /* Register before the source chooses its first read. Est can publish
+     * Data on this child and Resume on the carrier in the same turn. */
+    const bool waiting =
+        tunnelAfterLinkedFeedback(child_l, parent_l, &child_ls->startup, muxclientChildSourceStarted, child_ls);
+    discard waiting; // Quiescence leaves production held until owner drain.
 }

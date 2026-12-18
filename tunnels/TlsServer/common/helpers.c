@@ -186,6 +186,8 @@ static void tlsserverHandshakeDeadlineTimerCallback(wtimer_t *timer)
            ls->ssl != NULL && ls->line != NULL && ls->tunnel != NULL && lineIsAlive(ls->line));
 
     ls->handshake_deadline_timer = NULL;
+    if (! lineCanStartWork(ls->line, ls->tunnel))
+        return;
 
     const tlsserver_tstate_t *ts = tunnelGetState(ls->tunnel);
     LOGW("TlsServer: closing connection: TLS handshake deadline expired (handshake_timeout_ms=%u)",

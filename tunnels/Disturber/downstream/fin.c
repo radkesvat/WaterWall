@@ -8,13 +8,12 @@ void disturberTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     {
         /* A packet line is persistent, but Disturber is a transparent middle
          * transform: settle retained bytes and propagate the directional close. */
-        disturberPacketLineFinish(t, l, kDisturberPayloadDirectionDownstream);
+        disturberPacketLineFinish(t, l);
         tunnelPrevDownStreamFinish(t, l);
         return;
     }
 
-    disturber_lstate_t *ls = lineGetState(l, t);
-    disturberLinestateDestroy(l, ls);
+    disturberLinestateDestroy(t, l);
 
     tunnelPrevDownStreamFinish(t, l);
 }

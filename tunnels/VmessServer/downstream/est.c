@@ -15,17 +15,6 @@ void vmessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->line_kind == kVmessServerLineKindClient &&
-        (ls->phase == kVmessServerPhaseUdpConnecting || ls->phase == kVmessServerPhaseUdpEstablished))
-    {
-        return;
-    }
-
-    if (ls->phase == kVmessServerPhaseFallback)
-    {
-        tunnelPrevDownStreamEst(t, l);
-        return;
-    }
-
-    vmessserverOnSelectedEstablished(t, l, ls);
+    assert(ls->phase == kVmessServerPhaseFallback);
+    tunnelPrevDownStreamEst(t, l);
 }

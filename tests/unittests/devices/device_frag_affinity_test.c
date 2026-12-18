@@ -149,7 +149,7 @@ static device_frag_affinity_action_t offer(device_frag_affinity_table_t *table, 
     if (parsed == kDeviceFragParseNotFragment)
         return kDeviceFragAffinityNotFragment;
     device_frag_discard_t diagnostic = {0};
-    return deviceFragOfferLocked(table, &view, parsed, buf, result, now, &diagnostic);
+    return deviceFragOfferLocked(table, &view, parsed, buf, result, now, &diagnostic, NULL, NULL);
 }
 static void testCompletion(void)
 {

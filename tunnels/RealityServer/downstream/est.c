@@ -1,11 +1,9 @@
 #include "structure.h"
 
-void realityserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void realityserverTunnelDownStreamEst(tunnel_t *t, line_t *source)
 {
-    realityserver_lstate_t *ls = lineGetState(l, t);
-    if (! realityserverDownstreamIsOpen(ls))
-    {
+    line_t *l = realityserverFrontend(t, source);
+    if (l == NULL)
         return;
-    }
     tunnelPrevDownStreamEst(t, l);
 }

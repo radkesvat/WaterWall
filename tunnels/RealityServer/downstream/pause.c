@@ -1,13 +1,12 @@
 #include "structure.h"
 
-void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *source)
 {
+    line_t *l = realityserverFrontend(t, source);
+    if (l == NULL)
+        return;
     realityserver_lstate_t *ls           = lineGetState(l, t);
     const bool              is_protected = ls->mode == kRealityServerModeAuthorized;
-    if (! realityserverDownstreamIsOpen(ls))
-    {
-        return;
-    }
     if (is_protected)
         ls->protected_read_paused = true;
     ls->frontend_read_paused = true;

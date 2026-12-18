@@ -3,10 +3,12 @@
 #include "AuthenticationClient/structure.h"
 #include "api/node_api.h"
 #include "authentication_sync_peer.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 #include <math.h>
 #include <pthread.h>
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
@@ -53,9 +55,9 @@ static worker_t                   workers[2];
 static buffer_pool_t             *pools[2];
 static wloop_t                   *loops[2];
 static threadsafe_generic_pool_t *wios[2];
-static master_pool_t             *ordinary[2][3], *line_master, *message_master, *wio_master;
+static master_pool_t             *ordinary[2][3], *message_master, *wio_master;
 static tunnel_chain_t            *chain;
-static tunnel_t                  *clients[2], *transport, *server;
+static tunnel_t                  *clients[2], *endpoints[2], *transport, *server;
 static unsigned                   drop_before, drop_ack, corrupt_ack, drop_auth, pushes, pulls;
 static uint32_t                   last_correlation;
 static uint64_t                   captured_sequence;
@@ -106,25 +108,17 @@ static void disconnect(unsigned i)
     line_t *l = state(i)->control_line;
     if (l == NULL)
         return;
-    lineRef(l);
-    tunnelUpStreamFin(server, l);
-    tunnelDownStreamFin(clients[i], l);
-    require(! lineIsAlive(l), "disconnect left the client's owned line alive");
-    lineUnref(l);
+    tunnelCloseFrom(transport, l, NULL);
 }
 static void serverFinished(tunnel_t *t, line_t *l)
 {
-    discard t;
-    int     i = owner(l);
-    require(i >= 0, "server returned Finish to an unknown control line");
-    tunnelDownStreamFin(clients[i], l);
+    if (owner(l) >= 0)
+        tunnelPrevDownStreamFinish(t, l);
 }
 static void established(tunnel_t *t, line_t *l)
 {
-    discard t;
-    int     i = owner(l);
-    if (i >= 0)
-        tunnelDownStreamEst(clients[i], l);
+    if (owner(l) >= 0)
+        tunnelPrevDownStreamEst(t, l);
 }
 static sbuf_t *faultClockMetadata(sbuf_t *b)
 {
@@ -297,9 +291,9 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         (last_response == kAuthenticationClientResponseTypeOk && pause_before_ack))
     {
         pause_before_session = pause_before_ack = false;
-        authenticationclientTunnelDownStreamPause(clients[i], l);
+        tunnelPrevDownStreamPause(t, l);
     }
-    tunnelDownStreamPayload(clients[i], l, b);
+    tunnelPrevDownStreamPayload(t, l, b);
     in_server = previous_clock;
 }
 static void serverPayload(line_t *l, sbuf_t *b)
@@ -394,10 +388,23 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
  * deliberately held requests to each test. Yield-specific cases disable this. */
 static void drainPageProgress(void)
 {
-    if (! drive_page_progress)
+    /* Distributed policy edits are injected between real worker turns. */
+    if (stream_fixture)
         return;
     for (unsigned turn = 0; turn < 1024; ++turn)
     {
+        bool pending = false;
+        for (unsigned i = 0; i < 2; ++i)
+            if (clients[i] != NULL && state(i)->control_line != NULL &&
+                authTestPeerOutputPending(server, state(i)->control_line))
+                pending = true;
+        if (pending)
+        {
+            discard wloopProcessEvents(loops[0], 0);
+            continue;
+        }
+        if (! drive_page_progress)
+            return;
         uint64_t due = UINT64_MAX;
         for (unsigned i = 0; i < 2; ++i)
             if (clients[i] != NULL && state(i)->staging.active && state(i)->progress_timer != NULL)
@@ -483,7 +490,7 @@ static void setup(unsigned users)
         workers[i].wid = i;
         workers[i].buffer_pool = pools[i];
         workers[i].wios_pool   = wios[i];
-        loops[i]               = wloopCreate(WLOOP_FLAG_AUTO_FREE, pools[i], i);
+        loops[i]               = wloopCreateWorker(WLOOP_FLAG_AUTO_FREE, pools[i], i);
         workers[i].loop        = loops[i];
         loops[i]->status       = WLOOP_STATUS_RUNNING;
         mutexInit(&workers[i].control_mutex);
@@ -498,25 +505,27 @@ static void setup(unsigned users)
     transport->fnPayloadD      = output;
     transport->fnEstD          = established;
     transport->fnFinD          = serverFinished;
-    const uint32_t client_size = tunnelGetCorrectAlignedLineStateSize(sizeof(authenticationclient_lstate_t));
     in_server                  = true;
-    server                     = authTestPeerCreate(client_size);
+    server                     = authTestPeerCreate();
     in_server                  = false;
     authTestPeerPopulate(server, users);
     tunnelBind(transport, server);
-    chain       = memoryCalloc(1, sizeof(*chain) + 2 * sizeof(generic_pool_t *));
-    line_master = masterpoolCreateWithCapacity(16);
     for (unsigned i = 0; i < 2; ++i)
-        chain->line_pools[i] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-            line_master, sizeof(line_t) + client_size + authTestPeerLineSize() + 4096, 8);
+    {
+        endpoints[i] = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
+        require(endpoints[i] != NULL, "client creation failed");
+        tunnelBindUp(endpoints[i], transport);
+    }
+    chain = twfChainCreateForWorkers((tunnel_t *[]) {endpoints[0], endpoints[1], transport, server}, 4, false, 2);
 }
 static void startWithMultiplier(unsigned i, uint32_t multiplier)
 {
-    tunnel_t *t = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
-    require(t != NULL, "client creation failed");
+    tunnel_t *t = endpoints[i];
+    require(t != NULL && clients[i] == NULL, "duplicate client startup");
+    endpoints[i]                      = NULL;
     clients[i]                        = t;
-    t->chain                          = chain;
-    t->next                           = transport;
+    t->fnPauseD                       = authenticationclientTunnelDownStreamPause;
+    t->fnResumeD                      = authenticationclientTunnelDownStreamResume;
     t->fnFinD                         = authenticationclientTunnelDownStreamFinish;
     t->fnEstD                         = authenticationclientTunnelDownStreamEst;
     t->fnPayloadD                     = authenticationclientTunnelDownStreamPayload;
@@ -563,6 +572,10 @@ static void teardown(void)
         }
     workerMessagesCloseAdmission(&workers[0]);
     workerMessagesCleanupPending(&workers[0]);
+    twfChainDestroy(chain);
+    for (unsigned i = 0; i < 2; ++i)
+        if (endpoints[i] != NULL)
+            tunnelDestroy(endpoints[i]);
     for (unsigned i = 0; i < 2; ++i)
         if (clients[i] != NULL)
             authenticationclientTunnelDestroy(clients[i], wwLifecycleProcessShutdown());
@@ -574,7 +587,6 @@ static void teardown(void)
         workerMessagesDestroy(&workers[i]);
         wloopDestroy(&loops[i]);
         mutexDestroy(&workers[i].control_mutex);
-        genericpoolDestroy(chain->line_pools[i]);
         threadsafegenericpoolDestroy(wios[i]);
         bufferpoolDestroy(pools[i]);
         for (unsigned j = 0; j < 3; ++j)
@@ -583,13 +595,10 @@ static void teardown(void)
             masterpoolDestroy(ordinary[i][j]);
         }
     }
-    masterpoolMakeEmpty(line_master);
     masterpoolMakeEmpty(message_master);
     masterpoolMakeEmpty(wio_master);
-    masterpoolDestroy(line_master);
     masterpoolDestroy(message_master);
     masterpoolDestroy(wio_master);
-    memoryFree(chain);
     testWorkerUnbindWID();
     GSTATE.flag_initialized    = false;
     GSTATE.workers             = NULL;
@@ -783,7 +792,7 @@ static void testRequiredPullBeforeQueuedPush(void)
             "reconnect pull was not held by write pressure");
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    authenticationclientTunnelDownStreamResume(clients[0], state(0)->control_line);
+    tunnelPrevDownStreamResume(transport, state(0)->control_line);
     require(pushes == 0 && state(0)->pull_in_flight, "queued push bypassed reconnect refresh");
     deliverHeldRequest();
     require(pushes == 0 && state(0)->progress_timer != NULL, "catch-up did not yield after capture");
@@ -798,7 +807,7 @@ static void testRequiredPullBeforeQueuedPush(void)
     traffic(0, 7);
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    authenticationclientTunnelDownStreamResume(clients[0], state(0)->control_line);
+    tunnelPrevDownStreamResume(transport, state(0)->control_line);
     require(pushes == 2 && state(0)->pull_in_flight, "queued push bypassed post-ACK refresh");
     deliverHeldRequest();
     require(pushes == 3 && authTestPeerStats(server, 42).traffic.u == 22 && local(0, true) == 22,
@@ -896,7 +905,7 @@ static void rawBatch(line_t *l, const uint8_t token[64], const char *text)
 static void initRawServerLine(line_t *line)
 {
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelUpStreamInit(server, line);
+    tunnelNextUpStreamInit(transport, line);
 }
 
 static void testStaleFullObjectRejected(void)
@@ -915,7 +924,7 @@ static void testStaleFullObjectRejected(void)
     uint8_t token[64];
     char    epoch[65];
     authTestPeerCredentials(server, 0, token, epoch);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
     char *before  = authTestPeerSnapshot(server);
     char *request = cJSON_PrintUnformatted(stale);
@@ -927,8 +936,7 @@ static void testStaleFullObjectRejected(void)
     cJSON_free(after);
     cJSON_free(request);
     cJSON_Delete(stale);
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 static uint64_t jsonUnsigned(const cJSON *object, const char *key)
@@ -1043,7 +1051,7 @@ static void testApiProtocolPatchOrdering(void)
     uint8_t token[64];
     char    epoch[65], stale[49];
     authTestPeerCredentials(server, 0, token, epoch);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
     serverEditToken(stale);
     expectPatch(line, token, "{\"id\":42,\"name\":\"producer-name\"}", true);
@@ -1072,8 +1080,7 @@ static void testApiProtocolPatchOrdering(void)
     require(authTestPeerStats(server, 42).traffic.u == 110 && authTestPeerFirstUse(server) == first_use &&
                 sequence == 1 && authTestPeerSequence(server, 0) == sequence,
             "statistics-only edit-token reuse changed newer usage or producer accounting");
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 
@@ -1137,7 +1144,7 @@ static void testApiProtocolCreationOrdering(void)
     char    epoch[65], old_token[49];
     authTestPeerCredentials(server, 0, token, epoch);
     serverEditToken(old_token);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
 
     const char first[] = "{\"id\":\"99\",\"password\":\"api-created-secret\",\"config\":{\"name\":\"created\"}}";
@@ -1174,8 +1181,7 @@ static void testApiProtocolCreationOrdering(void)
                 authTestPeerStats(server, 42).traffic.u == 110 && authTestPeerFirstUse(server) == first_use,
             "stats-only work prevented creation or creation changed producer accounting");
     cJSON_Delete(ack);
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 
@@ -1249,7 +1255,7 @@ static void testConfigRevisionExhaustion(void)
         uint8_t token[64];
         char    epoch[65];
         authTestPeerCredentials(server, 0, token, epoch);
-        line_t *line = lineCreate(chain->line_pools, 0);
+        line_t *line = lineCreateForTunnel(transport, 0);
         initRawServerLine(line);
         authTestPeerSetConfigRevision(server, UINT64_MAX - 1);
         if (api_last)
@@ -1271,8 +1277,7 @@ static void testConfigRevisionExhaustion(void)
                 "protocol add mutated accounts or revision after exhaustion");
         cJSON_free(before);
         cJSON_free(after);
-        tunnelUpStreamFin(server, line);
-        lineDestroy(line);
+        tunnelCloseFrom(transport, line, NULL);
         teardown();
     }
 }
@@ -1569,7 +1574,7 @@ static void testConfigPatches(void)
     uint8_t token[64];
     char    epoch[65];
     authTestPeerCredentials(server, 0, token, epoch);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
 
     expectPatch(line, token, " \r\n{\"id\":42,\"name\":\"Alice\"}\t ", true);
@@ -1701,8 +1706,7 @@ static void testConfigPatches(void)
     authTestPeerPermissions(server, 0, false, true);
     expectPatch(line, token, "{\"id\":42,\"name\":\"denied\"}", false);
     require(stringCompare(raw_body[0], "user-write-not-allowed") == 0, "stats permission permitted configuration edit");
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 
@@ -1719,7 +1723,7 @@ static void testEditDuringAccounting(void)
     uint8_t token[64];
     char    epoch[65];
     authTestPeerCredentials(server, 0, token, epoch);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
     user_ip_key_t ip = {.type = 4, .bytes = {192, 0, 2, 1}};
     require(usersTryAdmitConnectionByIdentifier(state(0)->users, 42, &ip, getTimeOfDayMS()) == kUserAdmissionOk,
@@ -1758,8 +1762,7 @@ static void testEditDuringAccounting(void)
             "patch refresh lost identity, creation metadata or active state");
     usersReleaseConnectionByIdentifier(state(0)->users, 42, &ip);
     require(user->runtime.active_cons_out == 0, "post-refresh reservation did not release");
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 
@@ -1771,7 +1774,7 @@ static void testStrictTrafficBatches(void)
     uint8_t token[64];
     char    epoch[65], text[1024];
     authTestPeerCredentials(server, 0, token, epoch);
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
     const char *formats[] = {
         "{\"epoch\":\"%s\",\"sequence\":1,\"users\":[{\"up\":1,\"down\":0,\"first-usage-at-ms\":1}]}",
@@ -1893,8 +1896,7 @@ static void testStrictTrafficBatches(void)
     cJSON_Delete(reported);
     cJSON_free(before);
     cJSON_free(after);
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
 }
 
@@ -1983,8 +1985,7 @@ static void *concurrentBatches(void *argument)
         rawBatch(context->line, context->token, text);
         require(raw_response[context->wid] == 0, "concurrent real batch failed");
     }
-    tunnelUpStreamFin(server, context->line);
-    lineDestroy(context->line);
+    tunnelCloseFrom(transport, context->line, NULL);
     testWorkerUnbindWID();
     return NULL;
 }
@@ -2000,7 +2001,7 @@ static void testConcurrentAndSubsets(void)
         testWorkerBindWID((wid_t) i);
         contexts[i] = (concurrent_t) {.wid = i, .first = 1};
         authTestPeerCredentials(server, i, contexts[i].token, contexts[i].epoch);
-        contexts[i].line = lineCreate(chain->line_pools, (wid_t) i);
+        contexts[i].line = lineCreateForTunnel(transport, (wid_t) i);
         initRawServerLine(contexts[i].line);
         bufferpoolResetThreadOwnership(pools[i]);
 #if POOL_THREAD_CHECK
@@ -2052,7 +2053,7 @@ static void testConcurrentAndSubsets(void)
     discard userAccountTraffic(usersLookupByIdentifier(state(0)->users, 42 + 4096), 1, 0, 0, NULL);
     /* Another producer changes the aggregate while this pass owes relative
      * amounts. No full second-client pull is needed for the raw producer. */
-    line_t *other = lineCreate(chain->line_pools, 0);
+    line_t *other = lineCreateForTunnel(transport, 0);
     initRawServerLine(other);
     uint8_t    token[64] = {0};
     const char enroll[]  = "{\"name\":\"edge-b\",\"secret\":\"secret\"}";
@@ -2065,8 +2066,7 @@ static void testConcurrentAndSubsets(void)
              epoch);
     rawBatch(other, token, text);
     require(raw_response[0] == 0, "other producer contribution");
-    tunnelUpStreamFin(server, other);
-    lineDestroy(other);
+    tunnelCloseFrom(transport, other, NULL);
     deliverHeldRequest();
     require(usersLookupByIdentifier(state(0)->users, 42)->client_time.observation_acked &&
                 ! usersLookupByIdentifier(state(0)->users, 42 + 4096)->client_time.observation_acked,
@@ -2459,7 +2459,7 @@ static void testFreshEpochFailurePreservesSession(void)
     char    epoch[65], current_epoch[65];
     authTestPeerCredentials(server, 0, token, epoch);
     char   *before = authTestPeerSnapshot(server);
-    line_t *line   = lineCreate(chain->line_pools, 0);
+    line_t *line   = lineCreateForTunnel(transport, 0);
     initRawServerLine(line);
     static const char enroll[]        = "{\"name\":\"edge-a\",\"secret\":\"secret\"}";
     const uint8_t     empty_token[64] = {0};
@@ -2478,8 +2478,7 @@ static void testFreshEpochFailurePreservesSession(void)
             "epoch creation failure replaced a session, epoch or accounting checkpoint");
     cJSON_free(before);
     cJSON_free(after);
-    tunnelUpStreamFin(server, line);
-    lineDestroy(line);
+    tunnelCloseFrom(transport, line, NULL);
     teardown();
     testCaseSet("authentication sync loss and continuity");
 }
@@ -2561,7 +2560,7 @@ static void setupSaturatedCatchup(uint64_t other_download)
     discard userAccountTraffic(usersLookupByIdentifier(state(0)->users, 42), 5, 7, 0, NULL);
     pump(10);
     require(state(0)->catchup_entries_count == 1, "saturation capture fixture");
-    line_t *other = lineCreate(chain->line_pools, 0);
+    line_t *other = lineCreateForTunnel(transport, 0);
     initRawServerLine(other);
     uint8_t    token[64] = {0};
     const char enroll[]  = "{\"name\":\"edge-b\",\"secret\":\"secret\"}";
@@ -2577,8 +2576,7 @@ static void setupSaturatedCatchup(uint64_t other_download)
              other_download);
     rawBatch(other, token, text);
     require(raw_response[0] == 0, "saturating other producer report");
-    tunnelUpStreamFin(server, other);
-    lineDestroy(other);
+    tunnelCloseFrom(transport, other, NULL);
     /* A normal pull between capture and its scheduled batch rebases both
      * visible counters to MAX; the captured relative debt must still settle. */
     authenticationclientRequestPull(clients[0]);
@@ -2901,7 +2899,7 @@ static void testControllerBandwidth(void)
     setup(1);
     start(0);
     disconnect(0);
-    authTestControllerBandwidthCases(clients[0], chain, pump);
+    authTestControllerBandwidthCases(clients[0], pump);
     teardown();
     const uint32_t multipliers[] = {500, 2000};
     for (size_t i = 0; i < sizeof(multipliers) / sizeof(multipliers[0]); ++i)
@@ -2909,7 +2907,7 @@ static void testControllerBandwidth(void)
         setup(1);
         startWithMultiplier(0, multipliers[i]);
         disconnect(0);
-        authTestControllerMultiplierCases(clients[0], chain, pump, multipliers[i]);
+        authTestControllerMultiplierCases(clients[0], pump, multipliers[i]);
         teardown();
     }
 }
@@ -2925,7 +2923,7 @@ static void testOfflineControllerExpiry(void)
         authTestPeerSetUser(server, 42, &update);
         start(0);
         tunnel_t *controller = authTestControllerCreate(clients[0]);
-        line_t   *line       = authTestControllerOpen(controller, chain);
+        line_t   *line       = authTestControllerOpen(controller);
         require(lineIsAlive(line), "controller did not admit loaded account");
         disconnect(0);
         if (idle == 2)
@@ -3595,7 +3593,7 @@ static void testStatsRefusalRecovery(void)
         pump(30000);
         require(ts->authenticated && ts->stats_push_refused && ts->pending_batch != NULL && ts->write_paused,
                 "successful Session cleared refusal before its matching ACK");
-        authenticationclientTunnelDownStreamResume(clients[0], ts->control_line);
+        tunnelPrevDownStreamResume(transport, ts->control_line);
         for (unsigned i = 0; i < 4; ++i)
             pump(1);
         require(! ts->stats_push_refused && ts->pending_batch == NULL && ts->next_batch_sequence == sequence + 2 &&
@@ -3630,12 +3628,12 @@ static void testFirstUseDuringPausedCatchup(void)
     authenticationclient_tstate_t *ts = state(0);
     require(ts->catchup_entries_count == 1 && ts->progress_timer != NULL && pushes == 0,
             "reconnect did not yield after capturing the first account");
-    authenticationclientTunnelDownStreamPause(clients[0], ts->control_line);
+    tunnelPrevDownStreamPause(transport, ts->control_line);
     user_handle_t other = {.generation = atomicLoadU64(&ts->users_generation), .user_id = 43};
     require(authenticationclientUserAddTraffic(clients[0], &other, 7, 0), "second account first use failed");
     pump(1);
     require(pushes == 0 && ts->push_requested, "paused first use was not retained");
-    authenticationclientTunnelDownStreamResume(clients[0], ts->control_line);
+    tunnelPrevDownStreamResume(transport, ts->control_line);
     for (unsigned i = 0; i < 4; ++i)
         pump(1);
     require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 10 &&
@@ -3702,7 +3700,7 @@ static void testSynchronousPagesYield(void)
     for (unsigned i = 0; i < 8; ++i)
     {
         authenticationclientResumeSync(clients[0]);
-        authenticationclientTunnelDownStreamResume(clients[0], ts->control_line);
+        tunnelPrevDownStreamResume(transport, ts->control_line);
     }
     authenticationclientRequestPull(clients[0]);
     require(page_requests == 1 && ts->pull_requested && ts->staging.position == 128,

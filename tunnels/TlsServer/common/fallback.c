@@ -10,21 +10,15 @@ bool tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
     }
 
     ls->protected_init_sent = true;
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-    {
+    tunnelNextUpStreamInit(t, l);
+    if (! tunnelNeighborIsAttached(t, l, true))
         return false;
-    }
-    /* Init can cancel a pending Pause or close this borrowed line. */
-    ls = lineGetState(l, t);
-    if (ls->tunnel == t && ls->pending_branch_pause && ! ls->upstream_finished)
+    if (ls->pending_branch_pause && ! ls->upstream_finished)
     {
         ls->pending_branch_pause = false;
-        if (! lineCallWithRef(l, tunnelNextUpStreamPause, t))
-        {
-            return false;
-        }
+        tunnelNextUpStreamPause(t, l);
     }
-    return ls->tunnel == t && ! ls->resources_released;
+    return true;
 }
 
 static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
@@ -83,24 +77,14 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 
     /* Publish the selected branch and transcript before Init can admit later bytes. */
     ls->fallback_mode = true;
-    if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
-    {
+    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    if (! tunnelNeighborIsAttached(t, l, true))
         return false;
-    }
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-    {
-        return false;
-    }
-    /* Init has completed; a close during replayed Pause must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
     if (ls->pending_branch_pause)
     {
         ls->pending_branch_pause = false;
-        if (! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
-        {
-            return false;
-        }
+        tunnelUpStreamPause(ts->fallback_tunnel, l);
     }
     return tlsserverFallbackResult(
         t, l, fallbackReplayInitDone(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
@@ -108,20 +92,7 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 
 void tlsserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    tlsserver_tstate_t *ts       = tunnelGetState(t);
-    tunnel_t           *fallback = ts->fallback_tunnel;
-
-    lineRef(l);
-    /* Close the returning callback direction before the final reentrant replay. */
-    ls->fallback_close_draining = true;
-    bool send_finish;
-    if (fallbackReplayCloseFromPrev(&ls->fallback, l, &send_finish) != kFallbackReplayGone)
-    {
-        tlsserverLinestateDestroy(ls);
-        if (send_finish)
-        {
-            tunnelUpStreamFin(fallback, l);
-        }
-    }
-    lineUnref(l);
+    fallbackReplayCloseFromPrev(&ls->fallback, l);
+    tlsserverLinestateDestroy(ls);
+    tunnelNextUpStreamFinish(t, l);
 }

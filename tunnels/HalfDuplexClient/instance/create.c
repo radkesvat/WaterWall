@@ -51,7 +51,8 @@ static bool halfduplexclientReadPaths(node_t *node, halfduplexclient_tstate_t *t
 tunnel_t *halfduplexclientTunnelCreate(node_t *node)
 {
     assert(node != NULL);
-    tunnel_t *t = tunnelCreate(node, kTunnelStateSize + getWorkersCount() * sizeof(close_drain_t *), kLineStateSize);
+    tunnel_t *t =
+        tunnelCreate(node, kTunnelStateSize + getWorkersCount() * sizeof(halfduplexclient_pair_t *), kLineStateSize);
     if (! t)
     {
         return NULL;

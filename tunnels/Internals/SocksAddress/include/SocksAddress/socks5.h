@@ -33,13 +33,6 @@ static inline sbuf_t *socks5ReadPrefix(line_t *l, buffer_stream_t *stream, size_
     return prefix;
 }
 
-/* The active input and the reentrant FIFO share one limit. Subtract checked
- * amounts so even an oversized parser tail cannot overflow the comparison. */
-static inline bool socks5ExceedsPendingLimit(size_t limit, size_t active, size_t queued, size_t incoming)
-{
-    return active > limit || queued > limit - active || incoming > limit - active - queued;
-}
-
 /* WaterWall adapters for the independent wire codec. The caller chooses
  * which endpoint to publish and whether it needs local DNS resolution. */
 static inline bool socks5AddressFromContext(const address_context_t *ctx, socks_address_t *out)
@@ -70,9 +63,16 @@ static inline bool socks5AddressFromContext(const address_context_t *ctx, socks_
     return true;
 }
 
+/* The wire codec is byte-counted. Only publish names that DNS and
+ * address contexts can represent without truncation. */
+static inline bool socks5AddressCanRoute(const socks_address_t *value)
+{
+    return value->kind != kSocksAddressDomain || memchr(value->bytes, 0, value->length) == NULL;
+}
+
 static inline void socks5AddressToContext(const socks_address_t *value, address_context_t *out)
 {
-    assert(socksAddressEncodedLength(value) != 0);
+    assert(socksAddressEncodedLength(value) != 0 && socks5AddressCanRoute(value));
     if (value->kind == kSocksAddressDomain)
     {
         addresscontextDomainSet(out, (const char *) value->bytes, (uint8_t) value->length);
@@ -117,7 +117,7 @@ static inline socks5_datagram_result_t socks5DecodeDatagram(const uint8_t *wire,
 
 /* Both UDP directions use RSV, FRAG and the same address field.
  * The caller still owns *buf_io on refusal. */
-static inline bool socks5WrapUdpPayload(line_t *l, sbuf_t **buf_io, const address_context_t *target)
+static inline bool socks5WrapUdpPayload(tunnel_t *t, line_t *l, sbuf_t **buf_io, const address_context_t *target)
 {
     socks_address_t address;
     if (! socks5AddressFromContext(target, &address))
@@ -125,6 +125,8 @@ static inline bool socks5WrapUdpPayload(line_t *l, sbuf_t **buf_io, const addres
 
     const size_t   address_len = socksAddressEncodedLength(&address);
     const uint16_t header_len  = (uint16_t) (3 + address_len);
+    if (address_len == 0 || header_len > t->node->required_padding_left)
+        return false;
     buffer_pool_t *pool        = lineGetBufferPool(l);
     sbuf_t        *buf         = sbufTryEnsureOrdinary(pool, *buf_io);
     if (buf == NULL)

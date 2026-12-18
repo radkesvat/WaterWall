@@ -13,11 +13,10 @@ void wireguardclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     discard context;
 
     wireguardclient_tstate_t *state = tunnelGetState(t);
-    if (wid == 0 && state->timer != NULL)
-    {
-        wtimerDelete(state->timer);
-        state->timer = NULL;
-    }
+    if (wid != 0)
+        return;
+    tunnelCancelFeedback(&state->feedback);
+    wtimerDeleteAndClear(&state->timer);
 }
 
 void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -28,13 +27,6 @@ void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     if (wid != 0)
         return;
     wireguardclientDiscardPending(state);
-    if (state->carrier == NULL)
-        return;
-    line_t *line   = state->carrier;
-    state->carrier = NULL;
-    memoryZeroAligned32(lineGetState(line, t), t->lstate_size);
-    lineRef(line);
-    tunnelNextUpStreamFinish(t, line);
-    lineDestroy(line);
-    lineUnref(line);
+    if (state->carrier != NULL)
+        tunnelCloseFrom(t, state->carrier, wireguardclientRetireCarrier);
 }

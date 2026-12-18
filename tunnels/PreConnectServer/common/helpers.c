@@ -24,73 +24,20 @@ void preconnectserverOnWaitExpire(local_idle_item_t *item)
     tunnel_t                  *t  = ls->t;
     line_t                    *l  = ls->l;
     assert(ls->idle_handle == item);
-    assert(ls->phase == kPreConnectServerPhaseWaiting);
+    assert(! ls->gate.opened);
 
-    ls->idle_handle = NULL;
-
-    /* Worker Stop also drains waiting lines through this callback. */
     if (item->expiring)
     {
         preconnectserver_tstate_t *ts = tunnelGetState(t);
         LOGD("PreConnectServer: closing a line that sent no bytes within %u ms", ts->initial_idle_timeout_ms);
+        /* A natural expiry still owns its map key. Retire it before
+         * notifications can return this line to the pool. */
+        preconnectserverDetachIdleItem(ls);
     }
-    preconnectserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-}
-
-void preconnectserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
-{
-    preconnectserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kPreConnectServerPhaseNone)
+    else
     {
-        return;
+        /* Worker Stop already detached the item. */
+        ls->idle_handle = NULL;
     }
-
-    const bool close_next = ls->phase == kPreConnectServerPhaseOpening;
-    preconnectserverDetachIdleItem(ls);
-    preconnectserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-}
-
-void preconnectserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
-{
-    preconnectserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kPreConnectServerPhaseNone)
-    {
-        return;
-    }
-
-    preconnectserverDetachIdleItem(ls);
-    preconnectserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-}
-
-void preconnectserverCloseLineFromRefusal(tunnel_t *t, line_t *l)
-{
-    lineRef(l);
-
-    preconnectserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kPreConnectServerPhaseNone)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    const bool close_next = ls->phase == kPreConnectServerPhaseOpening;
-    preconnectserverDetachIdleItem(ls);
-    preconnectserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-    if (lineIsAlive(l))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-    lineUnref(l);
+    tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
 }

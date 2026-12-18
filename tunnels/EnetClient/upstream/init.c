@@ -4,7 +4,7 @@ void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
 {
     if (! enetEndpointPrepareInit(t, application))
     {
-        tunnelPrevDownStreamFinish(t, application);
+        tunnelCloseFrom(t, application, NULL);
         return;
     }
 
@@ -38,8 +38,7 @@ void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
     if (! enetEndpointStartClient(t, application, carrier))
     {
         /* No association was published and no outward callback ran. */
-        lineDestroy(carrier);
-        tunnelPrevDownStreamFinish(t, application);
+        tunnelCloseFrom(t, carrier, NULL);
+        tunnelCloseFrom(t, application, NULL);
     }
-    /* Successful attachment may already have closed either line through reentrant Init. */
 }

@@ -333,6 +333,89 @@ static void testFrameReaderAvailableWidth(void)
 #endif
 }
 
+/* The first byte is already in the header cache. The older allocation has
+ * no tail space, and the large pool tier prevents a beneficial compaction.
+ * This isolates raw charge equality from the separate compaction cases. */
+static void testFrameReaderLimits(buffer_pool_t *pool)
+{
+    static const struct
+    {
+        unsigned header;
+        size_t   bytes, charge;
+    } limits[] = {
+        {2, 2 * 1024 * 1024, 4 * 1024 * 1024},
+        {5, 8 * 1024 * 1024, 16 * 1024 * 1024},
+        {19, 2162705, 4325410},
+        {24, 131077, 131077},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(limits); ++i)
+        for (unsigned charge = 0; charge < 2; ++charge)
+            for (int step = -1; step <= 1; ++step)
+            {
+                testCaseSet("frame reader: cached byte plus two submissions immediately around each stream limit");
+                splice_frame_reader_t reader;
+                spliceframereaderInit(&reader, pool, limits[i].header, limits[i].bytes, limits[i].charge, false);
+                require(spliceframereaderAdmit(&reader, streamTestBytes(pool, "h", 1)) == kSpliceFrameDrain,
+                        "first header byte did not start a batch");
+                sbuf_t *first, *second;
+                if (charge)
+                {
+                    /* A pipe can move the cost one byte. Ordinary charge is
+                     * always aligned, so use the closest representable values. */
+                    const size_t rounded = limits[i].charge & ~(size_t) (kCpuLineCacheSize - 1);
+                    first                = sbufCreateWithPadding(rounded - kCpuLineCacheSize - 256, 64);
+                    sbufSetLength(first, sbufGetWritableCapacity(first));
+                    sbufShiftRight(first, sbufGetLength(first) - MEDIUM_BUFFER_SIZE_RAM_HIGH - limits[i].header);
+#if WW_HAVE_SPLICE
+                    const uint8_t tail[2 * kCpuLineCacheSize] = {0};
+                    const size_t  count = kCpuLineCacheSize + limits[i].charge - rounded - 1U + (unsigned) (step + 1);
+                    second              = frameReaderInput(pool, tail, (uint32_t) count, true);
+                    require(sbufGetQueueCharge(first) + sbufGetQueueCharge(second) ==
+                                limits[i].charge - 1 + (unsigned) (step + 1),
+                            "pipe charge fixture geometry changed");
+#else
+                    const size_t nearest = limits[i].charge & ~(size_t) 31;
+                    second               = sbufCreateWithPadding(kCpuLineCacheSize,
+                                                   (uint16_t) (32 + nearest - rounded + (unsigned) (step + 1) * 32));
+                    sbufSetLength(second, 1);
+                    require(sbufGetQueueCharge(first) + sbufGetQueueCharge(second) ==
+                                nearest - 32 + (unsigned) (step + 1) * 32,
+                            "ordinary charge fixture geometry changed");
+#endif
+                }
+                else
+                {
+                    first  = sbufCreateWithPadding(limits[i].bytes - 1025, 64);
+                    second = sbufCreateWithPadding(1025, 64);
+                    sbufSetLength(first, limits[i].bytes - 1025);
+                    sbufSetLength(second, (size_t) (1024 + step));
+                }
+                memoryZero(sbufGetMutablePtr(first), sbufGetLength(first));
+                if (! sbufIsSplice(second))
+                    memoryZero(sbufGetMutablePtr(second), sbufGetLength(second));
+                const size_t first_bytes = sbufGetLength(first);
+                require(spliceframereaderAdmit(&reader, first) == kSpliceFrameQueued, "prefix refused");
+                /* When both limits are equal, at byte equality the allocation
+                 * overhead necessarily exceeds the charge limit.
+                 * One additional byte must still hit the earlier byte check. */
+                const bool                 equal_limits = limits[i].bytes == limits[i].charge;
+                const splice_frame_admit_t expected     = step > 0 && ! charge ? kSpliceFrameByteLimit
+                                                          : step > 0 || (! charge && equal_limits) ? kSpliceFrameChargeLimit
+                                                                                                   : kSpliceFrameQueued;
+                require(spliceframereaderAdmit(&reader, second) == expected, "reader crossed the wrong boundary");
+                if (expected == kSpliceFrameByteLimit)
+                    require(spliceframereaderLength(&reader) == 1 + first_bytes, "byte refusal consumed older data");
+                else if (expected == kSpliceFrameQueued)
+                {
+                    require(spliceframereaderAdmit(&reader, streamTestBytes(pool, "", 0)) == kSpliceFrameEmpty,
+                            "empty input unexpectedly occupied the reader");
+                    require(spliceframereaderCharge(&reader) <= limits[i].charge,
+                            "direct reader exceeded its storage limit");
+                }
+                spliceframereaderDestroy(&reader);
+            }
+}
+
 static void testSpliceFrameReader(void)
 {
     pool_fixture_t fixture = poolFixtureCreate(kTestLargeBufferSize, kTestSmallBufferSize, 64, 64);
@@ -344,5 +427,8 @@ static void testSpliceFrameReader(void)
     testFrameReaderIncrementalNested(fixture.pool);
     testFrameReaderIncrementalRetirement(fixture.pool);
     testFrameReaderAvailableWidth();
+    poolFixtureDestroy(&fixture);
+    fixture = poolFixtureCreate(16U * 1024U * 1024U + 4096, kTestSmallBufferSize, 64, 64);
+    testFrameReaderLimits(fixture.pool);
     poolFixtureDestroy(&fixture);
 }

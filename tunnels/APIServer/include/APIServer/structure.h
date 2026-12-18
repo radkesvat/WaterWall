@@ -90,7 +90,6 @@ typedef struct apiserver_lstate_s
     size_t                      output_offset;
     bool                        output_paused : 1;
     bool                        input_paused : 1;
-    bool                        processing : 1;
     bool                        close_after_output : 1;
     bool                        quiesced : 1;
     bool                        authenticated : 1;

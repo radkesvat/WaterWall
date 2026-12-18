@@ -290,11 +290,14 @@ static void testFailedWriteAndTerminalPop(void)
     bufferpoolReuseBuffer(env.pool, buf);
     twfRequire(awqAfterWrite(&q, -1, 1, 0) == kAwqWriteFailed && ! awqTakeResume(&q),
                "failed socket write was classified as a successful drain");
-    requireUsage(&q, 0, charge, 1);
+    // A terminal socket can already report zero pending bytes. Only
+    // destruction settles the failed reservation, including its byte cost.
+    requireUsage(&q, 1, charge, 1);
+    // Exercise the standalone queue. The adapters drop later input once WIO is terminal.
     buf = ordinary(32, "B", 1);
     twfRequire(awqIsBlocked(&q) && awqAdmit(&q, env.pool, &buf) == kAwqQueued && buf == NULL,
-               "payload before asynchronous close reused the occupied active reservation");
-    requireUsage(&q, 1, charge * 2, 2);
+               "queue reused the failed write's active reservation");
+    requireUsage(&q, 2, charge * 2, 2);
     awqDestroy(&q);
     requireUsage(&q, 0, 0, 0);
 

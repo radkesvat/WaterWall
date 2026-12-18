@@ -1,5 +1,7 @@
 #include "structure.h"
 
+#include "routed_payload.h"
+
 #include "loggers/network_logger.h"
 #include "port_registry.h"
 
@@ -262,11 +264,11 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
     pbuf_copy_partial(p, sbufGetMutablePtr(buf), p->tot_len, 0);
     pbuf_free(p);
 
-    if (lineIsAlive(l))
+    if (lineCanStartWork(l, ls->tunnel))
     {
         /* UDP is intentionally lossy when the worker queue refuses admission. */
         const line_task_submit_result_e result =
-            lineScheduleTaskWithBuf(l, ctpDeliverPayloadTask, ls->tunnel, buf, NULL);
+            lineScheduleRoutedTaskWithBuf(l, ctpDeliverPayloadTask, 0, ls->tunnel, buf, NULL);
         discard result;
     }
     else

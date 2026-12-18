@@ -2,48 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line, bool current_is_download)
-{
-    halfduplexserver_lstate_t *current_ls = lineGetState(current_line, t);
-    tunnel_t *const            owner      = halfduplexserverOwner(t);
-    tunnel_t *const sibling_tunnel = current_is_download ? current_ls->upload_tunnel : current_ls->download_tunnel;
-    line_t *const              main_line    = current_ls->main_line;
-    line_t *const              sibling_line = current_is_download ? current_ls->upload_line : current_ls->download_line;
-
-    lineRef(current_line);
-    if (main_line != NULL)
-    {
-        lineRef(main_line);
-        halfduplexserver_lstate_t *main_ls = lineGetState(main_line, owner);
-        halfduplexserverLinestateDestroy(main_ls);
-    }
-    if (sibling_line != NULL)
-    {
-        lineRef(sibling_line);
-        halfduplexserverDetachTransport(sibling_tunnel, sibling_line);
-    }
-
-    /* No direct-pair state may be read after the first cross-line callback. */
-    halfduplexserverLinestateDestroy(current_ls);
-
-    if (main_line != NULL)
-    {
-        tunnelNextUpStreamFinish(owner, main_line);
-        lineDestroy(main_line);
-    }
-
-    if (sibling_line != NULL)
-    {
-        halfduplexserverScheduleTransportFinish(sibling_tunnel, sibling_line, false);
-        lineUnref(sibling_line);
-    }
-    if (main_line != NULL)
-    {
-        lineUnref(main_line);
-    }
-    lineUnref(current_line);
-}
-
 void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
     halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
@@ -84,6 +42,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     }
     break;
 
+    case kCsTransportMigrated:
     case kCsTransportFinishPending:
         halfduplexserverLinestateDestroy(ls);
         break;
@@ -94,7 +53,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         halfduplexserver_lstate_t *service = main != NULL ? lineGetState(main, owner) : NULL;
         if (service != NULL && closeDrainIsActive(&service->close_drain))
         {
-            const bool release       = ls->transport_paused && ! service->startup_initializing;
+            const bool release       = ls->transport_paused;
             service->download_line   = NULL;
             service->download_tunnel = NULL;
             halfduplexserverLinestateDestroy(ls);
@@ -102,7 +61,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
                 tunnelNextUpStreamResume(owner, main);
         }
         else
-            halfduplexserverAbortDirectTransportPair(t, l, true);
+            halfduplexserverCloseGroup(t, main, l, NULL);
     }
     break;
 
@@ -121,9 +80,17 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         service->upload_line                = NULL;
         service->upload_tunnel              = NULL;
         service->source_paused              = false;
+        // A wake waiting on this upload must move to the surviving service.
+        tunnelCancelFeedback(&service->startup_feedback);
         halfduplexserverBeginServiceClose(owner, main, 0);
         halfduplexserverLinestateDestroy(ls);
-        halfduplexserverStartUploadCloseDrain(owner, main);
+        /* A service on a secondary branch has a different owning tunnel.
+         * Its next owner turn also orders any outstanding Init and bytes. */
+        if (owner == t && service->startup_initial == NULL &&
+            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDispatchHasFeedback(main))
+            halfduplexserverCloseGroup(t, main, NULL, NULL);
+        else
+            halfduplexserverScheduleStartup(owner, main);
     }
     break;
 

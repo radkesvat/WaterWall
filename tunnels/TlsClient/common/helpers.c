@@ -2,22 +2,14 @@
 
 #include "loggers/network_logger.h"
 
+void tlsclientCleanup(tunnel_t *t, line_t *l)
+{
+    tlsclientLinestateDestroy(lineGetState(l, t));
+}
+
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
-    lineRef(l);
-
-    tlsclient_lstate_t *ls = lineGetState(l, t);
-    tlsclientLinestateDestroy(ls);
-
-    tunnelNextUpStreamFinish(t, l);
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
-    }
-
-    tunnelPrevDownStreamFinish(t, l);
-    lineUnref(l);
+    tunnelCloseFrom(t, l, tlsclientCleanup);
 }
 
 bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf)

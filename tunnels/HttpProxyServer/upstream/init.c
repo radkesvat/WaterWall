@@ -4,6 +4,8 @@
 static void timeout(wtimer_t *timer)
 {
     hps_session_t *s = weventGetUserdata(timer);
+    if (! hpsIsActive(s))
+        return;
     hpsRetain(s);
     const hps_direction_state_t *up    = &s->directions[kHpsUpstream];
     const hps_direction_state_t *down  = &s->directions[kHpsDownstream];
@@ -34,7 +36,7 @@ static void timeout(wtimer_t *timer)
     else if (now - s->progress_at >= hpsSettings(s)->idle_timeout)
     {
         if (s->phase == kHpsRequest && ! up->input)
-            hpsClose(s, false);
+            hpsClose(s);
         else
         {
             LOGW("HttpProxyServer: closing exchange: idle deadline expired (elapsed_ms=%" PRIu64 ", timeout_ms=%u)",
@@ -57,22 +59,20 @@ void httpproxyserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     hps_tstate_t *ts = tunnelGetState(t);
     hps_lstate_t *ls = lineGetState(l, t);
-    *ls              = (hps_lstate_t) {.line = l};
-    hps_session_t *s = memoryAllocateZero(sizeof(*s));
     if (ts->workers[lineGetWID(l)].quiescing)
     {
-        memoryFree(s);
-        hpsClearLineState(l, t);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
+    hps_session_t *s = memoryAllocateZero(sizeof(*s));
+    ls->line         = l;
     s->t           = t;
     s->client      = l;
     s->references  = 1;
@@ -83,7 +83,7 @@ void httpproxyserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     uint32_t interval = min(1000, min(ts->header_timeout, min(ts->connect_timeout, ts->idle_timeout)));
     s->timer          = wtimerAdd(getWorkerLoop(lineGetWID(l)), timeout, interval, INFINITE);
     if (! s->timer)
-        hpsClose(s, false);
+        hpsClose(s);
     else
     {
         hps_worker_t *w = &ts->workers[lineGetWID(l)];

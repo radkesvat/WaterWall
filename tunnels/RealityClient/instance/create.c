@@ -5,13 +5,11 @@
 static void configureTunnelCallbacks(tunnel_t *t)
 {
     t->fnInitU    = &realityclientTunnelUpStreamInit;
-    t->fnEstU     = &realityclientTunnelUpStreamEst;
     t->fnFinU     = &realityclientTunnelUpStreamFinish;
     t->fnPayloadU = &realityclientTunnelUpStreamPayload;
     t->fnPauseU   = &realityclientTunnelUpStreamPause;
     t->fnResumeU  = &realityclientTunnelUpStreamResume;
 
-    t->fnInitD    = &realityclientTunnelDownStreamInit;
     t->fnEstD     = &realityclientTunnelDownStreamEst;
     t->fnFinD     = &realityclientTunnelDownStreamFinish;
     t->fnPayloadD = &realityclientTunnelDownStreamPayload;

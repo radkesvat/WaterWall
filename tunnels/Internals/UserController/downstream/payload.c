@@ -6,7 +6,7 @@ void usercontrollerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
 
-    if (ls->phase != kUserControllerOpen)
+    if (l->is_packet_line && ls->phase != kUserControllerOpen)
     {
         lineReuseBuffer(l, buf);
         return;

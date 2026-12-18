@@ -1,15 +1,18 @@
 /*
- * Real MuxClient and MuxServer sharing one synchronous carrier. The source owns
+ * Real MuxClient and MuxServer sharing one managed carrier. The source owns
  * each application line, the client owns the parent and the server owns each
  * service line. Observation references preserve allocations for death checks.
  * CTest: waterwall.mux_credit_pair_unit
  */
 #include "MuxClient/interface.h"
+#include "MuxClient/structure.h"
 #include "MuxCommon/credit/ledger.h"
 #include "MuxCommon/mux_wire.h"
 #include "MuxServer/interface.h"
+#include "wloop_internal.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 
 enum
@@ -34,9 +37,10 @@ typedef struct pair_s
     tunnel_chain_t  *chain;
     tunnel_t        *source, *client, *wire, *server, *sink;
     line_t          *parent;
+    sbuf_t          *held_wire;
     stream_t         streams[kSlots + 1], *opening;
     unsigned         parents, services, up_writes, down_writes, splice_writes;
-    bool             pause_start;
+    bool             pause_start, pause_write;
 } pair_t;
 
 static pair_t *pair;
@@ -91,6 +95,19 @@ static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
     *received += n;
     twfRequire(*received <= (up ? s->sent_up : s->sent_down), "duplicated child bytes");
     lineReuseBuffer(line, buf);
+    if (up && pair->held_wire != NULL)
+    {
+        /* A service receives the first byte of a split DATA. Its reply
+         * exceeds the staging reservation. The wire dispatches the last
+         * byte behind that refusal, before the next deferred pump. */
+        sbuf_t *suffix  = pair->held_wire;
+        pair->held_wire = NULL;
+        twfRequire(sbufGetLength(suffix) == 1, "unexpected pending carrier input");
+        sendBytes(s, false, kParentLimit);
+        tunnelUpStreamPayload(pair->wire, pair->parent, suffix);
+        twfRequire(linePendingDispatchCount(line) && linePendingDispatchCount(pair->parent),
+                   "crossed reply and carrier suffix did not queue");
+    }
 }
 
 static void applicationEst(tunnel_t *source, line_t *line)
@@ -134,12 +151,11 @@ static void applicationFinish(tunnel_t *source, line_t *line)
     discard source;
     twfRequire(lookup(line)->app == line, "Finish did not reach the application owner");
     twfRequireLineStateZeroed(line, pair->client, "application state survived owner-facing Finish");
-    lineDestroy(line);
 }
 
 static void finishService(stream_t *s)
 {
-    tunnelPrevDownStreamFinish(pair->sink, s->service);
+    tunnelCloseFrom(pair->sink, s->service, NULL);
     twfRequire(! lineIsAlive(s->service), "MuxServer deferred exact-line death behind carrier output");
     twfRequireLineStateZeroed(s->service, pair->server, "MuxServer retained the finished service slot");
 }
@@ -156,7 +172,7 @@ static void serviceInit(tunnel_t *sink, line_t *line)
     if (lineIsAlive(line) && s->on_init)
         sendBytes(s, false, s->on_init);
     if (lineIsAlive(line) && s->finish_in_init)
-        finishService(s);
+        tunnelCloseFrom(sink, line, NULL);
 }
 
 static void serviceFinish(tunnel_t *sink, line_t *line)
@@ -181,6 +197,11 @@ static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
 {
     ++pair->up_writes;
     pair->splice_writes += sbufIsSplice(buf);
+    if (pair->pause_write)
+    {
+        pair->pause_write = false;
+        tunnelPrevDownStreamPause(wire, line);
+    }
     tunnelNextUpStreamPayload(wire, line, buf);
 }
 
@@ -274,8 +295,7 @@ static void setup(pair_t *f)
 static void openApplication(stream_t *s)
 {
     pair->opening = s;
-    s->app        = lineCreate(pair->chain->line_pools, 0);
-    lineRef(s->app);
+    s->app        = twfObservedLine(pair->source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(s->app), IP_PROTO_TCP);
     tunnelNextUpStreamInit(pair->source, s->app);
 }
@@ -383,6 +403,201 @@ static void nestedStartupAndClose(void)
     teardown();
 }
 
+static void checkFreshProducer(bool release_due)
+{
+    pair_t f;
+    setup(&f);
+    stream_t *s = &f.streams[0];
+    openApplication(s);
+    settle();
+    sendBytes(s, true, 3);
+    settle();
+    checkStream(s);
+
+    /* A UDP source can receive its reply and immediately submit a burst
+     * before a deferred credit wake gets another turn. It discards new
+     * datagrams on Pause. Queueing the previous handoff alone is no hold. */
+    sendBytes(s, false, 2);
+    twfRequire(s->received_down == 2, "reply did not reach the application");
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        /* A fresh read can arrive after the 1 ms feedback deadline and
+         * before the deadline callback. No event loop runs in this burst. */
+        if (release_due)
+            f.env.loop->cur_hrtime += 1000;
+        const unsigned before = f.up_writes;
+        sendBytes(s, true, 11 + i);
+        twfRequire(! s->app_paused && f.up_writes > before, "fresh producer stalled behind a delivered reply");
+    }
+    settle();
+    checkStream(s);
+    f.pause_write = true;
+    sendBytes(s, true, 7);
+    settle();
+    twfRequire(s->app_paused, "queued transport Pause missed its writer");
+    tunnelPrevDownStreamResume(f.wire, f.parent);
+    settle();
+    twfRequire(! s->app_paused, "transport Resume stranded an empty writer");
+    checkStream(s);
+    teardown();
+}
+
+static void freshProducerAfterReply(void)
+{
+    checkFreshProducer(false);
+    checkFreshProducer(true);
+}
+
+static void holdFinalData(tunnel_t *wire, line_t *line, sbuf_t *buf)
+{
+    twfRequire(wire == pair->wire && line == pair->parent && ! pair->held_wire && ! sbufIsSplice(buf) &&
+                   sbufGetLength(buf) > kMuxFrameLength && sbufGetRawPtr(buf)[3] == kMuxFlagData,
+               "expected one final encoded DATA frame");
+    pair->held_wire = buf;
+}
+
+static void closeAfterFinalData(tunnel_t *wire, line_t *line)
+{
+    /* A reverse callback hands off the last accepted bytes and then
+     * loses its socket. Both forward events must enter the worker FIFO. */
+    sbuf_t *buf     = pair->held_wire;
+    pair->held_wire = NULL;
+    tunnelNextUpStreamPayload(wire, line, buf);
+    twfRequire(linePendingDispatchCount(line) != 0, "last DATA was not queued");
+    tunnelCloseFrom(wire, line, NULL);
+}
+
+static void checkFinalCarrierData(bool coalesced, bool reset)
+{
+    pair_t f;
+    setup(&f);
+    stream_t *s = &f.streams[0];
+    openApplication(s);
+    settle();
+    sendBytes(s, true, 3);
+    settle();
+    checkStream(s);
+    f.wire->fnPayloadU   = holdFinalData;
+    f.wire->fnPauseD     = closeAfterFinalData;
+    const unsigned bytes = coalesced ? 257 : 11;
+    sendBytes(s, true, bytes);
+    twfRequire(f.held_wire && s->received_up == 3, "missing final carrier data");
+    if (coalesced)
+    {
+        /* Credit accounts for bytes. Reframe the same accepted bytes to
+         * span the pump quantum without changing either wire ledger. */
+        const uint8_t *raw = sbufGetRawPtr(f.held_wire);
+        mux_frame_t    data;
+        muxDecodeFrameHeader(raw, &data);
+        twfRequire(data.length == bytes, "carrier changed the admitted frame size");
+        sbuf_t           *batch = bufferpoolGetBestFit(f.env.pool, bytes * (kMuxFrameLength + 1) + kMuxFrameLength, 32);
+        mux_wire_header_t header;
+        muxSetMuxFrameHeader(&header, 1, data.cid, kMuxFlagData);
+        for (unsigned i = 0; i < bytes; ++i)
+        {
+            uint8_t *frame = sbufAppendSpaceInPlace(batch, kMuxFrameLength + 1);
+            memoryCopy(frame, &header, kMuxFrameLength);
+            frame[kMuxFrameLength] = raw[kMuxFrameLength + i];
+        }
+        muxSetMuxFrameHeader(&header, 0, data.cid, reset ? kMuxFlagReset : kMuxFlagClose);
+        memoryCopy(sbufAppendSpaceInPlace(batch, kMuxFrameLength), &header, kMuxFrameLength);
+        lineReuseBuffer(f.parent, f.held_wire);
+        f.held_wire = batch;
+    }
+    tunnelPrevDownStreamPause(f.server, f.parent);
+    settle();
+    /* The first handoff transfers before Reset, which cancels only
+     * the packed suffix. Close must preserve the whole batch. */
+    twfRequire(! f.held_wire && s->received_up == (reset ? 4 : s->sent_up),
+               "carrier Finish overtook complete queued DATA");
+    twfRequire(! lineIsAlive(s->service) && ! lineIsAlive(s->app) && ! lineIsAlive(f.parent),
+               "final DATA retained the carrier or a child");
+    teardown();
+}
+
+static void queuedFinalDataBeforeCarrierFinish(void)
+{
+    checkFinalCarrierData(false, false);
+    checkFinalCarrierData(true, false);
+    checkFinalCarrierData(true, true);
+}
+
+static void returnDataDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
+{
+    lineReuseBuffer(parent, buf);
+    sbuf_t *final   = pair->held_wire;
+    pair->held_wire = NULL;
+    tunnelPrevDownStreamPayload(wire, parent, final);
+    tunnelCloseFrom(wire, parent, NULL);
+}
+
+static void finalReplyInsidePump(void)
+{
+    pair_t f;
+    setup(&f);
+    stream_t *s = &f.streams[0];
+    openApplication(s);
+    settle();
+    sendBytes(s, true, 3);
+    settle();
+    f.wire->fnPayloadD = holdFinalData;
+    sendBytes(s, false, 11);
+    twfRequire(f.held_wire && ! s->received_down, "reply missing before carrier handoff");
+    /* A pump running from its own wake receives a reverse DATA callback
+     * followed by Finish before its direct carrier write returns. */
+    f.wire->fnPayloadU                  = returnDataDuringWrite;
+    muxclient_lstate_t *child           = lineGetState(s->app, f.client);
+    sbuf_t             *trigger         = bufferpoolGetSmallBuffer(f.env.pool);
+    *sbufAppendSpaceInPlace(trigger, 1) = 0;
+    muxCreditSend(child->parent->parent_state->credit, child->connection_id, trigger);
+    settle();
+    twfRequire(! f.held_wire && s->received_down == s->sent_down && ! lineIsAlive(s->app) &&
+                   ! lineIsAlive(s->service) && ! lineIsAlive(f.parent),
+               "carrier loss inside the pump overtook its reply");
+    teardown();
+}
+
+static void crossedResetDuringDelivery(void)
+{
+    pair_t f;
+    setupPair(&f, false, true);
+    stream_t *s = &f.streams[0];
+    openApplication(s);
+    settle();
+    sendBytes(s, true, 3);
+    settle();
+    checkStream(s);
+
+    /* Split an actual post-Open DATA so both credit ledgers account for
+     * exactly the same bytes. Only the prefix can reach the service. */
+    f.wire->fnPayloadU = holdFinalData;
+    sendBytes(s, true, 2);
+    f.wire->fnPayloadU = wireUp;
+    sbuf_t *prefix     = f.held_wire;
+    twfRequire(prefix && sbufGetLength(prefix) == kMuxFrameLength + 2, "missing two-byte DATA");
+    f.held_wire = bufferpoolGetSmallBuffer(f.env.pool);
+    sbufSetLength(f.held_wire, 1);
+    sbufWrite(f.held_wire, sbufGetRawPtr(prefix) + kMuxFrameLength + 1, 1);
+    sbufReduceLength(prefix, 1);
+    tunnelNextUpStreamPayload(f.wire, f.parent, prefix);
+    settle();
+    twfRequire(! f.held_wire && s->received_up == 4 && s->sent_down == kParentLimit && ! s->received_down,
+               "reset lost its delivered prefix or forwarded canceled data");
+    twfRequire(! lineIsAlive(s->service) && ! lineIsAlive(s->app), "reset retained an application or service");
+    twfRequire(lineCanStartWork(f.parent, f.client) && lineCanStartWork(f.parent, f.server),
+               "crossed reset corrupted parent credit");
+    muxclient_lstate_t *carrier = lineGetState(f.parent, f.client);
+    twfRequire(muxCreditCount(carrier->parent_state->credit) == 0, "reset did not settle the wire session");
+    stream_t *sibling = &f.streams[1];
+    sibling->on_est   = 7;
+    openApplication(sibling);
+    settle();
+    twfRequire(f.parents == 1 && f.services == 2 && sibling->received_up == 7,
+               "crossed reset prevented a sibling from using the same parent");
+    checkStream(sibling);
+    teardown();
+}
+
 static void scarceOpeningCredit(void)
 {
     pair_t f;
@@ -396,6 +611,7 @@ static void scarceOpeningCredit(void)
 
     blocked->pause_in_init = true;
     openApplication(blocked);
+    settle();                                  // Exchange prefaces before suppressing server feedback.
     tunnelNextUpStreamPause(f.wire, f.parent); // Withhold FlowPause and RELEASE.
     sendBytes(blocked, true, offer.child - 8);
     settle();
@@ -442,10 +658,12 @@ static void independentSenderWindows(void)
     setupPair(&f, true, false);
     stream_t *s = &f.streams[0];
     openApplication(s);
+    settle();
     // Withhold the server's Release. An adaptive sender must still accept
     // a fixed peer's entire upload up to its advertised hard limit.
     tunnelNextUpStreamPause(f.wire, f.parent);
     sendBytes(s, true, 5U << 20);
+    settle();
     checkStream(s);
     twfRequire(! s->app_paused, "server imposed its local target on the fixed client");
     tunnelNextUpStreamResume(f.wire, f.parent);
@@ -455,12 +673,14 @@ static void independentSenderWindows(void)
     // first Release, then has enough room for a second uninterrupted burst.
     tunnelPrevDownStreamPause(f.wire, f.parent);
     sendBytes(s, false, 5U << 20);
+    settle();
     twfRequire(s->received_down == (4U << 20) && s->service_paused, "server ignored its adaptive target");
     tunnelPrevDownStreamResume(f.wire, f.parent);
     settle();
     checkStream(s);
     tunnelPrevDownStreamPause(f.wire, f.parent);
     sendBytes(s, false, 5U << 20);
+    settle();
     checkStream(s);
     twfRequire(! s->service_paused, "server failed to grow on a coalesced Release");
     tunnelPrevDownStreamResume(f.wire, f.parent);
@@ -480,9 +700,9 @@ static void replaceParent(bool budgeted)
     tunnelPrevDownStreamPause(f.wire, f.parent);
     tunnelNextUpStreamPause(f.source, old->app);
     sendBytes(old, false, 333);
+    settle();
     twfRequire(! old->received_down, "paused destination unexpectedly received a payload");
-    tunnelNextUpStreamFinish(f.wire, f.parent);
-    tunnelPrevDownStreamFinish(f.wire, f.parent);
+    tunnelCloseFrom(f.wire, f.parent, NULL);
     twfRequire(! lineIsAlive(f.parent) && lineIsAlive(old->app), "detachment deferred parent loss or discarded input");
     twfRequireOwnedLineReclaimed(f.parent, "lost parent");
     f.parent = NULL;
@@ -523,13 +743,13 @@ static void parentLossAndReplacement(void)
 static void loseCarrierDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
 {
     lineReuseBuffer(parent, buf);
-    tunnelNextUpStreamFinish(wire, parent);
-    tunnelPrevDownStreamFinish(wire, parent);
-    twfRequire(! lineIsAlive(parent), "carrier survived both Finish calls");
+    tunnelCloseFrom(wire, parent, NULL);
+    twfRequire(! lineCanStartWork(parent, wire), "retired carrier admitted another write");
     // The active pump still owns the unsent suffix despite logical death.
     stream_t *early = &pair->streams[1];
     openApplication(early);
-    twfRequire(! lineIsAlive(early->app) && pair->parents == 1, "reused staging capacity inside a carrier write");
+    twfRequire(! lineTunnelIsAttached(early->app, pair->client) && pair->parents == 1,
+               "a second application entered an active carrier callback");
 }
 
 static void reentrantBudgetRelease(void)
@@ -539,7 +759,16 @@ static void reentrantBudgetRelease(void)
     openApplication(&f.streams[0]);
     settle();
     f.wire->fnPayloadU = loseCarrierDuringWrite;
-    sendBytes(&f.streams[0], true, kMuxMaxDataFrameLength + 1U);
+    /* Start the pump at an idle boundary. The first handoff can take down
+     * the carrier while this independent credit record still owns a suffix.
+     * Starting from an application frame would queue the wire callback
+     * until after the pump returned. */
+    muxclient_lstate_t *child  = lineGetState(f.streams[0].app, f.client);
+    sbuf_t             *staged = bufferpoolGetBestFit(f.env.pool, kMuxMaxDataFrameLength + 1U, 32);
+    sbufSetLength(staged, kMuxMaxDataFrameLength + 1U);
+    memoryZero(sbufGetMutablePtr(staged), sbufGetLength(staged));
+    muxCreditSend(child->parent->parent_state->credit, child->connection_id, staged);
+    twfRequire(! lineIsAlive(f.streams[1].app) && f.parents == 1, "reused staging capacity inside a carrier write");
     twfRequire(! lineIsAlive(f.parent) && ! lineIsAlive(f.streams[0].app), "inline parent loss left lines alive");
     twfRequireOwnedLineReclaimed(f.parent, "carrier lost inside a write");
     f.parent            = NULL;
@@ -609,6 +838,10 @@ static void spliceAndStagedSuffix(void)
 int main(void)
 {
     TEST_RUN_CASE(nestedStartupAndClose);
+    TEST_RUN_CASE(freshProducerAfterReply);
+    TEST_RUN_CASE(crossedResetDuringDelivery);
+    TEST_RUN_CASE(queuedFinalDataBeforeCarrierFinish);
+    TEST_RUN_CASE(finalReplyInsidePump);
     TEST_RUN_CASE(scarceOpeningCredit);
     TEST_RUN_CASE(independentSenderWindows);
     TEST_RUN_CASE(parentLossAndReplacement);

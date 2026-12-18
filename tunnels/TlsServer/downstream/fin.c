@@ -4,11 +4,6 @@ void tlsserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
-    if (fallbackReplayAbsorbBranchFinish(&ls->fallback))
-    {
-        return;
-    }
-
     if (ls->fallback_mode)
     {
         tlsserverLinestateDestroy(ls);
@@ -16,5 +11,5 @@ void tlsserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
-    tlsserverFinishTlsOutput(t, l);
+    tlsserverFinishTlsOutput(t, l, false);
 }

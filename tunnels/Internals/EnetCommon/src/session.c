@@ -499,7 +499,6 @@ void enetSessionInput(enet_session_t *s, sbuf_t *packet)
 
 void enetSessionAppFinish(enet_session_t *s)
 {
-    enetSessionRetain(s);
     if (s->quiesced)
     {
         enetSessionAbort(s, kEnetSessionAborted);
@@ -511,31 +510,26 @@ void enetSessionAppFinish(enet_session_t *s)
         s->close_deadline = sessionDeadline(sessionNow(s), s->config.settings.close_drain_timeout_ms);
         sessionDrive(s);
     }
-    enetSessionRelease(s);
 }
 
 void enetSessionStart(enet_session_t *s)
 {
-    enetSessionRetain(s);
     if (! s->dead && ! s->quiesced && ! s->started)
     {
         s->started     = true;
         s->service_due = true; /* a client sends its connect request now */
         sessionDrive(s);
     }
-    enetSessionRelease(s);
 }
 
 void enetSessionTick(enet_session_t *s, uint64_t now)
 {
-    enetSessionRetain(s);
     s->current_now = now;
     if (! s->dead && ! s->quiesced && s->started)
     {
         s->service_due = true;
         sessionDrive(s);
     }
-    enetSessionRelease(s);
 }
 
 void enetSessionQuiesce(enet_session_t *s)

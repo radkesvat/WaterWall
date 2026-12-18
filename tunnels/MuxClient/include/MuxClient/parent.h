@@ -5,7 +5,7 @@
 /* Each caller owns a physical parent reference across callbacks. */
 static inline muxclient_lstate_t *muxclientOutputParent(tunnel_t *t, line_t *parent_l)
 {
-    if (UNLIKELY(! lineIsAlive(parent_l)))
+    if (UNLIKELY(! lineCanStartWork(parent_l, t)))
         return NULL;
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
     if (UNLIKELY(parent->parent_state == NULL || parent->parent_finishing))
@@ -27,7 +27,8 @@ static inline bool muxclientLocalReleaseReady(tunnel_t *t, line_t *parent_l)
     muxclient_lstate_t  *parent = lineGetState(parent_l, t);
     muxclient_tstate_t  *ts     = tunnelGetState(t);
     mux_parent_output_t *output = &parent->parent_state->output;
-    return ! output->transport_paused && output->charge <= ts->parent_write_resume_threshold;
+    return tunnelDispatchCanStartBatch(parent_l) && ! output->transport_paused &&
+           output->charge <= ts->parent_write_resume_threshold;
 }
 
 static inline bool muxclientParentShouldCloseWhenIdle(muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls)

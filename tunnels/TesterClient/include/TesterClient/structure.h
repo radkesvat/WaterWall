@@ -69,19 +69,23 @@ typedef struct testerclient_tstate_s
 
 typedef struct testerclient_lstate_s
 {
+    tunnel_feedback_t feedback;
     buffer_stream_t read_stream;
 
     uint8_t  request_tx_index;
     uint8_t  response_rx_index;
     uint8_t  flow_id;
     uint32_t request_tx_offset;
+    uint32_t split_payloads_sent;
     uint32_t packet_stateless_response_mask;
 
+    bool terminal_failure;
     bool request_ready;
     bool request_paused;
     bool request_send_scheduled;
     bool request_complete;
     bool response_complete;
+    bool close_after_request;
 } testerclient_lstate_t;
 
 enum
@@ -116,7 +120,7 @@ void testerclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void     testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *pool);
 void     testerclientLinestateDestroy(testerclient_lstate_t *ls);
 void     testerclientFail(tunnel_t *t, line_t *l, const char *reason);
-void     testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool send_upstream_finish);
+void     testerclientReleaseStream(tunnel_t *t, line_t *l);
 uint8_t  testerclientGetChunkCount(tunnel_t *t);
 uint32_t testerclientGetChunkSize(tunnel_t *t, uint8_t index);
 uint64_t testerclientGetRemainingBytes(tunnel_t *t, uint8_t index);
@@ -128,7 +132,7 @@ bool     testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t ch
 void     testerclientRequestSendTask(tunnel_t *t, line_t *l);
 void     testerclientWatchdogTask(tunnel_t *t, line_t *l);
 void     testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l);
-void     testerclientCloseCompletedOwnedLine(tunnel_t *t, line_t *l, bool send_upstream_finish);
+void     testerclientReleaseCompletedStream(tunnel_t *t, line_t *l);
 /* Returns false after a scheduling refusal has settled the request. */
 bool     testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate_t *ls);
 void     testerclientMarkWorkerComplete(tunnel_t *t, line_t *l);

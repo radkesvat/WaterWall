@@ -22,7 +22,8 @@ static bool connectionfisherclientLoadTries(connectionfisherclient_tstate_t *ts,
 tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node,
-                               sizeof(connectionfisherclient_tstate_t) + getWorkersCount() * sizeof(close_drain_t *),
+                               sizeof(connectionfisherclient_tstate_t) +
+                                   getWorkersCount() * sizeof(connectionfisherclient_worker_t),
                                sizeof(connectionfisherclient_lstate_t));
     if (! t)
     {

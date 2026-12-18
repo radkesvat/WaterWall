@@ -2967,27 +2967,58 @@ static user_delivery_decision_t userChargeDeliveryLocked(User *user, user_bandwi
     return userTrafficReachedLocked(user) ? kUserDeliveryForwardClose : kUserDeliveryForward;
 }
 
-user_delivery_decision_t userCommitFinalDelivery(User *user, user_bandwidth_direction_t direction, uint64_t bytes,
-                                                 uint32_t multiplier)
+user_delivery_decision_t userSettleDelivery(User *user, const user_delivery_grant_t *grant, bool deliver,
+                                            uint32_t multiplier)
 {
-    assert(userObjectIsInitialized(user) && direction <= kUserBandwidthDownload &&
-           bytes <= kUserBandwidthStreamQuantum && multiplier != 0 && multiplier <= kUserTrafficMultiplierMax);
+    assert(userObjectIsInitialized(user) && grant->direction <= kUserBandwidthDownload && multiplier != 0 &&
+           multiplier <= kUserTrafficMultiplierMax);
     rwlockWriteLock(&user->lock);
     rwlockWriteLock(&user->stats_lock);
     uint64_t                 now    = userDeliveryClockLocked(user);
     user_delivery_decision_t result = kUserDeliveryReject;
-    if (userEligibilityLocked(user, user->client_view_expiry_valid ? now : getTimeOfDayMS()) == kUserAdmissionOk)
-        result = userChargeDeliveryLocked(user, direction, bytes, multiplier);
+    if (deliver &&
+        userEligibilityLocked(user, user->client_view_expiry_valid ? now : getTimeOfDayMS()) == kUserAdmissionOk)
+        result = userChargeDeliveryLocked(user, grant->direction, grant->bytes, multiplier);
+    else if (grant->limited)
+    {
+        /* Return unused credit to this membership only. A retired oversized
+         * turn must never donate its extra capacity to the next waiter. */
+        userBandwidthReconcileLocked(user, now);
+        user_bandwidth_state_t *state = &user->runtime.bandwidth[grant->direction];
+        if (state->rate != 0)
+        {
+            const uint64_t ordinary = userBandwidthCapacity(state->rate);
+            const uint64_t cap      = state->oversized_ticket != 0 ? state->oversized_capacity : ordinary;
+            ratebucketRefill(&state->bucket, state->rate, cap, 1, now);
+            if (state->bucket.credit < ordinary)
+            {
+                state->bucket.credit += min(grant->bytes, ordinary - state->bucket.credit);
+                ratebucketClamp(&state->bucket, cap);
+            }
+        }
+    }
     rwlockWriteUnlock(&user->stats_lock);
     rwlockWriteUnlock(&user->lock);
     return result;
 }
 
-user_delivery_decision_t userCommitDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
-                                            uint64_t bytes, bool datagram, bool more, uint32_t multiplier)
+user_delivery_decision_t userCommitFinalDelivery(User *user, user_bandwidth_direction_t direction, uint64_t bytes,
+                                                 uint32_t multiplier)
 {
-    assert(userObjectIsInitialized(user) && direction <= kUserBandwidthDownload && multiplier != 0 &&
-           multiplier <= kUserTrafficMultiplierMax);
+    assert(bytes <= kUserBandwidthStreamQuantum);
+    const user_delivery_grant_t grant = {.bytes = bytes, .direction = direction};
+    return userSettleDelivery(user, &grant, true, multiplier);
+}
+
+/* Both operations arbitrate the original fair turn under the same locks.
+ * A reservation withholds exactly the grant while the recipient is pending.
+ * A synchronous account caller still commits atomically in this section. */
+static user_delivery_decision_t userGrantDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
+                                                  uint64_t bytes, bool datagram, bool more, uint32_t multiplier,
+                                                  user_delivery_grant_t *grant)
+{
+    assert(userObjectIsInitialized(user) && direction <= kUserBandwidthDownload &&
+           (grant != NULL || (multiplier != 0 && multiplier <= kUserTrafficMultiplierMax)));
     rwlockWriteLock(&user->lock);
     rwlockWriteLock(&user->stats_lock);
     uint64_t                now     = userDeliveryClockLocked(user);
@@ -3014,9 +3045,25 @@ user_delivery_decision_t userCommitDelivery(User *user, user_bandwidth_direction
             userBandwidthUnlink(state, waiter);
             userBandwidthAppend(state, waiter);
         }
-        result = userChargeDeliveryLocked(user, direction, bytes, multiplier);
+        if (grant != NULL)
+            *grant = (user_delivery_grant_t) {.bytes = bytes, .direction = direction, .limited = state->rate != 0};
+        else
+            result = userChargeDeliveryLocked(user, direction, bytes, multiplier);
     }
     rwlockWriteUnlock(&user->stats_lock);
     rwlockWriteUnlock(&user->lock);
     return result;
+}
+
+user_delivery_decision_t userReserveDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
+                                             uint64_t bytes, bool datagram, bool more, user_delivery_grant_t *grant)
+{
+    assert(grant != NULL);
+    return userGrantDelivery(user, direction, ticket, bytes, datagram, more, 0, grant);
+}
+
+user_delivery_decision_t userCommitDelivery(User *user, user_bandwidth_direction_t direction, uint64_t ticket,
+                                            uint64_t bytes, bool datagram, bool more, uint32_t multiplier)
+{
+    return userGrantDelivery(user, direction, ticket, bytes, datagram, more, multiplier, NULL);
 }

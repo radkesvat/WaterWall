@@ -2,6 +2,7 @@
 
 #include "loggers/network_logger.h"
 #include "recovery_packet.h"
+#include "routed_payload.h"
 
 /*
  * One emitted IPv4 packet on its way from lwIP to the chain's packet side.
@@ -12,10 +13,16 @@
  * worker is the caller, so the boundary holds unconditionally. The same buffer
  * transfers onward; no lwIP storage escapes, and cancellation needs no pool.
  */
-static void ctpEmitPacketDestroy(sbuf_t *buf, ctp_handoff_budget_t *budget, bool recovery)
+typedef struct ctp_output_route_s
 {
-    const size_t charge = sbufGetAllocationCharge(buf);
-    sbufDestroy(buf);
+    tunnel_t         *tunnel;
+    routing_context_t route;
+    size_t            charge;
+    bool              recovery;
+} ctp_output_route_t;
+
+static void ctpReleaseOutput(ctp_handoff_budget_t *budget, bool recovery, size_t charge)
+{
     if (recovery)
         ctpHandoffReleaseRecovery(budget, charge);
     else
@@ -26,43 +33,42 @@ static void ctpEmitPacketCleanup(void *arg1, void *arg2, void *arg3, worker_mess
 {
     discard reason;
     discard arg1;
-    ctpEmitPacketDestroy(arg2, arg3, false);
+    const size_t charge = sbufGetAllocationCharge(arg2);
+    sbufDestroy(arg2);
+    ctpReleaseOutput(arg3, false, charge);
 }
 
 static void ctpEmitRecoveryPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard reason;
     discard arg1;
-    ctpEmitPacketDestroy(arg2, arg3, true);
+    const size_t charge = sbufGetAllocationCharge(arg2);
+    sbufDestroy(arg2);
+    ctpReleaseOutput(arg3, true, charge);
 }
 
-static void ctpEmitPacketOnWorkerClass(worker_t *worker, void *arg1, void *arg2, void *arg3, bool recovery)
+static void ctpEmitRoutedPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
-    tunnel_t             *t      = arg1;
-    sbuf_t               *buf    = arg2;
-    ctp_handoff_budget_t *budget = arg3;
+    discard             reason;
+    ctp_output_route_t *output = arg1;
+    routingcontextReset(&output->route);
+    sbufDestroy(arg2);
+    ctpReleaseOutput(arg3, output->recovery, output->charge);
+    memoryFree(output);
+}
 
-    // The message was delivered to exactly one worker; take the packet line from
-    // that worker instead of re-reading thread-local state.
+static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *buf, ctp_handoff_budget_t *budget,
+                                       bool recovery, size_t charge, routing_context_t *route)
+{
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
-
-    // A packet queued before onQuiesceRequest() can still arrive after local
-    // admission has closed. Do not extend it into a neighbouring callback.
     if (UNLIKELY(packet_line == NULL || ctpTunnelIsStopping(t)))
     {
-        ctpEmitPacketDestroy(buf, budget, recovery);
+        sbufDestroy(buf);
+        ctpReleaseOutput(budget, recovery, charge);
         return;
     }
 
-    if (recovery)
-        ctpHandoffReleaseRecovery(budget, sbufGetAllocationCharge(buf));
-    else
-        ctpHandoffRelease(budget, sbufGetAllocationCharge(buf));
-
-    /*
-     * Hold admission across the callback. Shutdown
-     * closes this gate and waits for admitted callbacks before stopping next.
-     */
+    ctpReleaseOutput(budget, recovery, charge);
     if (UNLIKELY(! ctpNextGateEnter(t)))
     {
         bufferpoolReuseBuffer(lineGetBufferPool(packet_line), buf);
@@ -73,7 +79,7 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, void *arg1, void *arg2,
     lineRef(packet_line);
 #endif
 
-    tunnelNextUpStreamPayload(t, packet_line, buf);
+    lineDeliverPayloadSnapshot(packet_line, tunnelNextUpStreamPayload, t, buf, route);
 
 #ifdef DEBUG
     if (! lineIsAlive(packet_line))
@@ -81,23 +87,30 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, void *arg1, void *arg2,
         LOGF("ConnectionToPackets: packet line died during runtime, packet tunnel contract was violated");
         abortProgramNow(1);
     }
-
     lineUnref(packet_line);
 #endif
 
     ctpNextGateLeave(t);
 }
 
-/* The immutable callback pair carries the reservation class without adding a
- * message allocation or attaching allocator metadata to the published sbuf. */
+/* The default route keeps only the original sbuf and the budget pointer.
+ * An explicit route also owns its names and the reservation class. */
 static void ctpEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
-    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, false);
+    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, false, sbufGetAllocationCharge(arg2), NULL);
 }
 
 static void ctpEmitRecoveryPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
-    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, true);
+    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, true, sbufGetAllocationCharge(arg2), NULL);
+}
+
+static void ctpEmitRoutedPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    ctp_output_route_t *output = arg1;
+    ctpEmitPacketOnWorkerClass(worker, output->tunnel, arg2, arg3, output->recovery, output->charge, &output->route);
+    routingcontextReset(&output->route);
+    memoryFree(output);
 }
 
 /*
@@ -200,6 +213,13 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
         LOGF("ConnectionToPackets: output packet buffer geometry is unrepresentable");
         abortProgramNow(1);
     }
+    const routing_context_t *route = &owner_packet_line->routing_context;
+    const size_t             extra = lineHasPacketRoute(owner_packet_line)
+                                         ? sizeof(ctp_output_route_t) - sizeof(*route) + routingcontextSnapshotCharge(route)
+                                         : 0;
+    if (extra > SIZE_MAX - charge)
+        return ERR_MEM;
+    charge += extra;
     uint8_t    control[kWwLwipRecoveryPacketMax];
     const bool recovery_eligible = p->tot_len <= sizeof(control) && pbufLargeCopyToPtr(p, control) == p->tot_len &&
                                    wwLwipPacketIsRecovery(control, p->tot_len, false);
@@ -210,22 +230,28 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
      * several KiB even for a queued ACK. This replaces the old message allocation
      * while keeping all onward padding and avoiding a second payload copy. */
     sbuf_t *buf = sbufCreateWithPadding(p->tot_len, padding);
-    assert(sbufGetAllocationCharge(buf) == charge);
+    assert(sbufGetAllocationCharge(buf) == charge - extra);
     sbufSetLength(buf, p->tot_len);
     pbufLargeCopyToPtr(p, sbufGetMutablePtr(buf));
 
     const wid_t packet_wid = ctpSelectPacketWorkerLocked(ctx, sbufGetMutablePtr(buf), sbufGetLength(buf));
 
-    if (sendWorkerMessageForceQueueWithCleanup(
-            packet_wid,
-            (WorkerMessageCallback) (recovery_reserved ? ctpEmitRecoveryPacketOnWorker : ctpEmitPacketOnWorker),
-            recovery_reserved ? ctpEmitRecoveryPacketCleanup : ctpEmitPacketCleanup,
-            ctx->tunnel,
-            buf,
-            ts->handoff_budget) != kWorkerMessageSubmitAccepted)
+    WorkerMessageCallback callback =
+        (WorkerMessageCallback) (recovery_reserved ? ctpEmitRecoveryPacketOnWorker : ctpEmitPacketOnWorker);
+    WorkerMessageCleanupCallback cleanup = recovery_reserved ? ctpEmitRecoveryPacketCleanup : ctpEmitPacketCleanup;
+    void                        *context = t;
+    if (extra != 0)
     {
-        return ERR_MEM;
+        ctp_output_route_t *output = memoryAllocate(sizeof(*output));
+        *output                    = (ctp_output_route_t) {
+                               .tunnel = t, .route = routingcontextSnapshot(route), .charge = charge, .recovery = recovery_reserved};
+        context  = output;
+        callback = (WorkerMessageCallback) ctpEmitRoutedPacketOnWorker;
+        cleanup  = ctpEmitRoutedPacketCleanup;
     }
+    if (sendWorkerMessageForceQueueWithCleanup(packet_wid, callback, cleanup, context, buf, ts->handoff_budget) !=
+        kWorkerMessageSubmitAccepted)
+        return ERR_MEM;
 
     return ERR_OK;
 }

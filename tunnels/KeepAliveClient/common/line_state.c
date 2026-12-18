@@ -4,25 +4,16 @@
 
 void keepaliveclientLinestateInitialize(keepaliveclient_lstate_t *ls, line_t *l, bool splice_output)
 {
-    *ls = (keepaliveclient_lstate_t) {
-        .pool = lineGetBufferPool(l),
-        .line = l,
-    };
-    spliceframereaderInit(&ls->reader,
-                          ls->pool,
-                          kKeepAliveFramePrefixSize,
-                          kKeepAliveMaxReentryBytes,
-                          kKeepAliveReadChargeLimit,
-                          splice_output);
-    bufferqueueInitEmpty(&ls->write_reentry);
+    *ls = (keepaliveclient_lstate_t) {.line = l};
+    spliceframereaderInit(
+        &ls->input, lineGetBufferPool(l), kKeepAliveFramePrefixSize, 0, kKeepAliveReadChargeLimit, splice_output);
 }
 
-void keepaliveclientLinestateDestroy(keepaliveclient_lstate_t *ls)
+void keepaliveclientLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    keepaliveclient_lstate_t *ls = lineGetState(l, t);
+    keepaliveclientUntrackLine(t, l);
     assert(ls->ping_item == NULL && ls->pong_deadline_item == NULL);
-    if (ls->write_active != NULL)
-        bufferpoolReuseBuffer(ls->pool, ls->write_active);
-    bufferqueueDestroy(&ls->write_reentry);
-    spliceframereaderDestroy(&ls->reader);
+    spliceframereaderDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));
 }

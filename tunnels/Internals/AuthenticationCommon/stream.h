@@ -2,12 +2,11 @@
 
 #include "wwapi.h"
 
-/* Receive limits apply to retained, incomplete input and to nested deliveries.
- * A synchronous delivery can contain several complete protocol messages. */
+/* Only an incomplete suffix is retained. One delivery can contain several
+ * complete messages, and a response always reverses through dispatch. */
 enum
 {
-    kAuthenticationStreamChargeLimit     = 32U * 1024U * 1024U,
-    kAuthenticationStreamReentryHeadroom = 2U * 1024U * 1024U
+    kAuthenticationStreamChargeLimit = 32U * 1024U * 1024U
 };
 
 /* Copy once instead of repeatedly growing/merging a fragmented large message.
@@ -25,40 +24,6 @@ static inline sbuf_t *authenticationStreamReadExact(buffer_stream_t *stream, uin
     if (bufferstreamGetHeadLength(stream) >= bytes)
         return bufferstreamReadExact(stream, bytes);
     return authenticationStreamCopyExact(stream, bytes);
-}
-
-/* Nested callbacks cannot drain recursively. Compact before refusing fragmented
- * storage, while keeping the older unread suffix ahead of the new delivery.
- * On refusal the caller still owns input; on success the stream owns its bytes. */
-static inline bool authenticationStreamPushNestedBounded(buffer_stream_t *stream, sbuf_t *input, size_t limit,
-                                                         size_t charge_limit)
-{
-    const size_t buffered = bufferstreamGetLength(stream);
-    const size_t incoming = sbufGetLength(input);
-    if (buffered > limit || incoming > limit - buffered)
-        return false;
-
-    const size_t charge = bufferstreamGetCharge(stream);
-    if (charge <= charge_limit && sbufGetAllocationCharge(input) <= charge_limit - charge)
-    {
-        bufferstreamPush(stream, input);
-        return true;
-    }
-
-    const uint32_t bytes   = (uint32_t) (buffered + incoming);
-    sbuf_t        *compact = bufferpoolGetBestFit(stream->pool, bytes, bufferpoolGetSmallBufferPadding(stream->pool));
-    bufferstreamMoveExactBytesTo(stream, compact, buffered);
-    sbufConcatNoCheck(compact, input);
-    bufferpoolReuseBuffer(stream->pool, input);
-    bufferstreamPush(stream, compact);
-    assert(bufferstreamGetCharge(stream) <= charge_limit);
-    return true;
-}
-
-static inline bool authenticationStreamPushNested(buffer_stream_t *stream, sbuf_t *input, uint32_t max_message)
-{
-    return authenticationStreamPushNestedBounded(
-        stream, input, (size_t) max_message + kAuthenticationStreamReentryHeadroom, kAuthenticationStreamChargeLimit);
 }
 
 /* Parsing consumed every complete message, so only one incomplete message can

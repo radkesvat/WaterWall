@@ -71,5 +71,8 @@ void muxCreditDetach(mux_credit_parent_t *credit, mux_cid_t cid, bool reset);
 void muxCreditStart(mux_credit_parent_t *credit);
 void muxCreditPump(mux_credit_parent_t *credit);
 void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
+/* On received carrier Finish, after closing admission but before
+ * detaching any child. Transfer complete residual input to live CIDs. */
+void muxCreditFinishInput(mux_credit_parent_t *credit);
 void muxCreditSend(mux_credit_parent_t *credit, mux_cid_t cid, sbuf_t *buf);
 void muxCreditSetPaused(mux_credit_parent_t *credit, mux_cid_t cid, bool paused);

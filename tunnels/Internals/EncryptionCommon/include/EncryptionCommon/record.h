@@ -37,25 +37,9 @@ typedef enum encryption_frame_result_e
  * line callbacks. The caller owns direction, line lifetime and failure cleanup.
  * Pool access requires the owning worker. */
 
-/* The outer multi-record write owns this batch until it returns, even if Finish
- * clears the borrowed line's pointer to pending during delivery. */
-typedef struct encryption_stream_batch_s
-{
-    buffer_queue_t              pending;
-    buffer_budget_t             budget;
-    buffer_budget_reservation_t active_cost;
-    sbuf_t                     *active;
-} encryption_stream_batch_t;
-
-/* Takes the direct input. Only nested plaintext goes through the bounded FIFO. */
-void encryptionStreamBatchInit(encryption_stream_batch_t *batch, sbuf_t *input);
-/* Transfers one plaintext chunk ready for encoding, or NULL when drained. */
-sbuf_t *encryptionStreamBatchTake(encryption_stream_batch_t *batch, buffer_pool_t *pool, uint32_t max_payload);
-void    encryptionStreamBatchDestroy(encryption_stream_batch_t *batch, buffer_pool_t *pool);
-
-/* Preserve the nodes' small/large/dedicated frame allocation policy. The pool
- * must advertise at least kEncryptionFramePrefixSize bytes of left padding. */
-sbuf_t *encryptionAllocFrameBuffer(buffer_pool_t *pool, uint32_t frame_length);
+/* Copy one nonempty chunk and release a consumed input, leaving any suffix
+ * with the caller. The pool must advertise the frame's prepend allowance. */
+sbuf_t *encryptionStreamTakeChunk(sbuf_t **input, buffer_pool_t *pool, uint32_t max_payload);
 
 /* Encode the entire owned plaintext in place, growing tail storage if needed.
  * Requires plaintext length <= kEncryptionHardMaxFramePayload and the advertised

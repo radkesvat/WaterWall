@@ -209,6 +209,8 @@ hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d)
         return kHpsStepBlocked;
     if (! dir->input)
         return kHpsStepNeedInput;
+    if (s->child_initializing || ! hpsCanDrain(s))
+        return kHpsStepBlocked;
     size_t used;
     bool   emit;
     assert(b->kind != kHpsBodyChunked || dir->trailer != NULL);
@@ -248,9 +250,6 @@ static bool canRelaySplice(hps_session_t *s, hps_direction_t d)
     if ((s->phase != kHpsRelay && s->phase != kHpsFallback) || dir->paused || dir->input || dir->output ||
         dir->deferred || dir->incoming || s->pumping || s->child_initializing)
         return false;
-    const hps_direction_state_t *opposite = &s->directions[d == kHpsUpstream ? kHpsDownstream : kHpsUpstream];
-    if (dir->receiving != 1 || opposite->receiving != 0)
-        return false;
     if (s->phase == kHpsRelay && (! s->final_committed || s->directions[kHpsDownstream].output))
         return false; /* CONNECT success must already have been handed off. */
     if (! s->child)
@@ -258,8 +257,9 @@ static bool canRelaySplice(hps_session_t *s, hps_direction_t d)
     return d != kHpsUpstream || ! s->upload_stopped;
 }
 
-/* Takes buf on every path. The callback holds the session and exact-line
- * references, and publishes its receive counter across this admission. */
+/* Only the client or its attached child can enter admission. They use
+ * different normal lines. The pump may consume or discard this delivery's
+ * suffix, but another flow cannot append to it until this handler returns. */
 void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t d)
 {
     hps_direction_state_t *dir = &s->directions[d];
@@ -273,7 +273,7 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
     if (sbufIsSplice(buf))
     {
         const uint64_t length = sbufGetLength(buf);
-        if (! hpsIsActive(s) || (d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError)
+        if ((d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError)
         {
             lineReuseBuffer(l, buf);
             return;
@@ -292,11 +292,8 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
         }
         if (canRelaySplice(s, d))
         {
-            s->pumping = true;
-            /* Delivery consumes buf even if reentry closes either line. Nested
-             * input materializes behind this dispatch; the callback pumps next. */
+            /* The other line owns the queued stream write. */
             hpsDeliverPayload(s, d, buf);
-            s->pumping = false;
             return;
         }
         /* Every session slot is ordinary. The complete conversion is a bounded
@@ -317,36 +314,12 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
         buf = ordinary;
     }
     assert(! sbufIsSplice(buf));
-    if (dir->incoming)
-    {
-        /* The outer callback still owns older bytes. Append after them, not to
-         * the deferred slot which its pump could consume ahead of that suffix.
-         * Nested input shares the existing D allowance; it gets no new budget. */
-        const uint64_t length = (uint64_t) sbufGetLength(dir->incoming) + sbufGetLength(buf);
-        const uint64_t older  = dir->deferred ? sbufGetLength(dir->deferred) : 0;
-        sbuf_t        *merged = length + older <= allowance ? hpsMakeBuffer(s, (size_t) length) : NULL;
-        if (! merged || ! remainderAllocationFits(s, merged))
-        {
-            if (merged)
-                lineReuseBuffer(l, merged);
-            lineReuseBuffer(l, buf);
-            hpsFail(s, 503);
-        }
-        else
-        {
-            sbufMoveTo(merged, dir->incoming, sbufGetLength(dir->incoming));
-            sbufMoveTo(merged, buf, sbufGetLength(buf));
-            hpsDiscardBuffer(s, &dir->incoming);
-            lineReuseBuffer(l, buf);
-            dir->incoming = merged;
-        }
-        return;
-    }
+    assert(dir->incoming == NULL);
     dir->incoming        = buf;
     const bool oversized = (uint64_t) sbufGetLength(buf) > allowance + hpsSettings(s)->max_pending;
     /* Preserve streaming of larger callbacks when their prefix can make immediate
      * progress. Only the retained remainder consumes delivery headroom. */
-    while (hpsIsActive(s) && dir->incoming && ! oversized && sbufGetLength(dir->incoming) > allowance &&
+    while (s->phase != kHpsClosed && dir->incoming && ! oversized && sbufGetLength(dir->incoming) > allowance &&
            ! dir->deferred && ! dir->paused && s->phase != kHpsError &&
            ! (d == kHpsUpstream &&
               (s->upload_stopped || s->phase == kHpsConnect ||
@@ -364,10 +337,10 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
     buf           = dir->incoming;
     dir->incoming = NULL;
     if (! buf)
-        return; /* Reentrant close or an early final response settled it. */
+        return; /* The session pump settled the active suffix. */
     const uint64_t length = sbufGetLength(buf);
     const uint64_t older  = dir->deferred ? sbufGetLength(dir->deferred) : 0;
-    if (! hpsIsActive(s) || (d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError)
+    if (s->phase == kHpsClosed || (d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError)
         lineReuseBuffer(l, buf);
     else if (oversized || length + older > allowance)
     {

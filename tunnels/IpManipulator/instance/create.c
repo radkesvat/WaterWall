@@ -291,6 +291,22 @@ static bool initializeStatefulTrickTables(tunnel_t *t)
            (! state->trick_smuggle_fin || smugglefintrickInitializeState(t));
 }
 
+/* Retire this worker's publication before forwarding. The packet line
+ * itself stays live, including while delayed outputs and handoffs settle. */
+static void ipmanipulatorFinishUp(tunnel_t *t, line_t *packet)
+{
+    assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet));
+    tunnelBypassLine(t, packet);
+    tunnelNextUpStreamFinish(t, packet);
+}
+
+static void ipmanipulatorFinishDown(tunnel_t *t, line_t *packet)
+{
+    assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet));
+    tunnelBypassLine(t, packet);
+    tunnelPrevDownStreamFinish(t, packet);
+}
+
 tunnel_t *ipmanipulatorCreate(node_t *node)
 {
     tunnel_t *t = packettunnelCreate(node, sizeof(ipmanipulator_tstate_t), 0);
@@ -300,6 +316,8 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
     }
 
     t->fnInitU          = &ipmanipulatorUpStreamInit;
+    t->fnFinU           = &ipmanipulatorFinishUp;
+    t->fnFinD           = &ipmanipulatorFinishDown;
     t->fnPayloadU       = &ipmanipulatorUpStreamPayload;
     t->fnPayloadD       = &ipmanipulatorDownStreamPayload;
     t->onChain          = &ipmanipulatorOnChain;

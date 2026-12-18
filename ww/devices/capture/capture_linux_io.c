@@ -3,6 +3,7 @@
 #include "devices/device_flow_affinity.h"
 #include "global_state.h"
 #include "loggers/internal_logger.h"
+#include "wevent.h"
 #include "worker_messages.h"
 #include "wproc.h"
 #include "wtime.h"
@@ -647,12 +648,9 @@ static void captureReaderRun(capture_worker_reader_t *lane, worker_t *worker)
     bool              failed = false;
     if (lane->io == NULL)
     {
-        const int fd = device->queues[lane->wid].fd;
-        wio_t    *io = wioGet(worker->loop, fd);
-        if (io == NULL || wioGetFD(io) != fd)
+        wio_t *io = wioGetBorrowed(worker->loop, device->queues[lane->wid].fd);
+        if (io == NULL)
         {
-            if (io != NULL)
-                wioReleaseNoClose(io);
             failed = true;
         }
         else

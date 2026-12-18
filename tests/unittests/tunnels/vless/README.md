@@ -25,3 +25,11 @@ configuration and cancellation, pre-Est input, UDP batches that finish through
 Pause and exact retention limits. Socket cases check later TCP splice traffic
 after the deliberately materialized first request, timer fallback and shutdown
 while waiting. The client/server source comments give the native selections.
+
+The native clients and servers use pooled normal lines with a separate
+observation reference. `testQueuedCarrierStartup` checks Init and request
+ordering both across one worker turn and behind 4,097 queued events.
+`testPressure` and the server's `testUdpEmptyFrames` pass 4,097 datagrams
+through a single carrier read. They also stop during a pending parser
+wakeup and close a receiver on the first or next turn. A lost backend
+can be replaced for later frames without inheriting earlier submissions.

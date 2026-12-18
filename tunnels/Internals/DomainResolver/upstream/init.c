@@ -31,5 +31,5 @@ void domainresolverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    domainresolverOpenPath(t, l);
+    domainresolverOpenPath(t, l, false);
 }

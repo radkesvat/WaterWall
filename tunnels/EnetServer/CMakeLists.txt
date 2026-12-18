@@ -4,7 +4,6 @@ add_library(EnetServer STATIC
   common/output.c
   common/service.c
   upstream/init.c
-  upstream/est.c
   upstream/payload.c
   upstream/pause.c
   upstream/resume.c

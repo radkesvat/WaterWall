@@ -22,11 +22,7 @@ typedef struct keepaliveclient_tstate_s
 
 struct keepaliveclient_lstate_s
 {
-    splice_frame_reader_t reader;
-    buffer_pool_t        *pool;
-    buffer_queue_t        write_reentry;
-    sbuf_t               *write_active;
-    bool                  write_draining;
+    splice_frame_reader_t input;
     bool                  established;
     bool                  awaiting_pong;
     uint64_t              next_ping_at_ms;
@@ -45,8 +41,6 @@ enum
     kKeepAliveMaxPayloadChunkSize = 1024U * 1024U,
     kKeepAliveMaxFrameBodyLength  = kKeepAliveMaxPayloadChunkSize + kKeepAliveFrameTypeSize,
     kKeepAliveReadChargeLimit     = 16U * 1024U * 1024U,
-    kKeepAliveMaxReentryBytes     = 8U * 1024U * 1024U,
-    kKeepAliveMaxReentryCharge    = 16U * 1024U * 1024U,
     kKeepAliveFrameKindNormal     = 1,
     kKeepAliveFrameKindPing       = 2,
     kKeepAliveFrameKindPong       = 3,
@@ -72,15 +66,10 @@ void keepaliveclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
 
 void keepaliveclientLinestateInitialize(keepaliveclient_lstate_t *ls, line_t *l, bool splice_output);
-void keepaliveclientLinestateDestroy(keepaliveclient_lstate_t *ls);
+void keepaliveclientLinestateDestroy(tunnel_t *t, line_t *l);
 
 void keepaliveclientTrackLine(tunnel_t *t, line_t *l);
 void keepaliveclientUntrackLine(tunnel_t *t, line_t *l);
 
-bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l);
 void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l);
-
-void keepaliveclientCloseLineFromUpstream(tunnel_t *t, line_t *l);
-void keepaliveclientCloseLineFromDownstream(tunnel_t *t, line_t *l);
-void keepaliveclientCloseLineFromProtocolError(tunnel_t *t, line_t *l);

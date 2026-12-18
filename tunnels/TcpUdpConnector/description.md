@@ -223,25 +223,18 @@ needs a decoder to recover the original datagram boundaries before the UDP child
 
 - creates one internal `TcpConnector`
 - creates one internal `UdpConnector`
-- passes the same `settings` object to both child connectors
-- selects the child connector during upstream `Init`
-- remembers the selected child connector in this node's per-line state
-- forwards upstream `Payload`, `Pause`, `Resume`, `Est`, and `Finish` to that selected child
-- forwards downstream callbacks from either child connector back to the previous node
-- includes both child connectors in the chain so their line states and lifecycle callbacks are handled normally
+- supplies shared connector settings and one DNS provider to both children
+- resolves each child's private preparation entry during chain construction
 
 ### Lifecycle And Direction Rules
 
-The internal child connectors are the real socket adapters:
+During upstream Init the wrapper commits one transport and sends Init
+through the selected entry. An invalid offer closes only the wrapper's
+slot before either child starts. Payload, Pause, Resume and Finish
+continue through that entry. Est and replies travel downstream.
 
-- the previous node sends upstream `Init` into `TcpUdpConnector`
-- `TcpUdpConnector` selects and initializes one child connector
-- later upstream callbacks are forwarded to that same child connector
-- downstream callbacks from the child connector enter `TcpUdpConnector`
-- `TcpUdpConnector` forwards downstream callbacks with `tunnelPrevDownStream*`
-
-`TcpUdpConnector` has only a small selected-child line state. It clears that state before forwarding downstream `Finish`
-or before forwarding upstream `Finish` into the selected child. It never calls `lineDestroy()`.
+The wrapper borrows the application line and clears its selection on
+Finish. Custom DNS transport lines have independent ownership.
 
 ### Node Metadata
 

@@ -414,6 +414,106 @@ static void testOwnerCanRetryDirectStepWakePreparation(env_t *env)
     require(countOpenDescriptors() == descriptors_before, "retried wake preparation leaked descriptors");
 }
 
+static void releasePendingWatcher(wio_t *io)
+{
+    const int fd    = wioGetFD(io);
+    wloop_t  *loop  = io->loop;
+    wevent_t  stale = wioMakeDeferredEvent(io, NULL);
+    stale.loop      = loop;
+    require(io->pending && wioGet(loop, fd) == NULL, "pending borrowed watcher admitted a second owner");
+    wClose(loop, fd);
+    require(wioIsOpened(io), "ordinary descriptor cleanup retired a borrowed watcher");
+    wioReleaseNoClose(io);
+    require(! wioExists(loop, fd) && fcntl(fd, F_GETFD) != -1, "watcher release kept its slot or closed the fd");
+    wio_t *replacement = wioGetBorrowed(loop, fd);
+    require(replacement != NULL && replacement != io && wioResolveDeferredEvent(&stale) == NULL,
+            "the prior pending node or generation reached a replacement watcher");
+    char byte;
+    require(read(fd, &byte, 1) == 1 && byte == 'b', "borrowed descriptor lost its data");
+    wioSetContext(replacement, loop);
+}
+
+static void testPendingWatcherRelease(env_t *env)
+{
+    const int     descriptors_before = countOpenDescriptors();
+    const size_t  checked_out        = masterpoolGetCheckedOut(env->wio_master);
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    int fds[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "could not create borrowed socketpair");
+    wio_t *watcher = wioGetBorrowed(runner.loop, fds[0]);
+    require(watcher && wioAdd(watcher, releasePendingWatcher, WW_READ) == 0 && write(fds[1], "b", 1) == 1 &&
+                wloopProcessEvents(runner.loop, 0) > 0,
+            "missing borrowed watcher callback");
+    require(wioExists(runner.loop, fds[0]) && wioGetContext(runner.loop->ios.ptr[fds[0]]) == runner.loop,
+            "old pending release removed the replacement");
+    runnerDestroy(&runner);
+    require(fcntl(fds[0], F_GETFD) != -1, "loop destruction closed an external descriptor");
+    close(fds[0]);
+    close(fds[1]);
+    require(masterpoolGetCheckedOut(env->wio_master) == checked_out && countOpenDescriptors() == descriptors_before,
+            "pending watcher leaked a wrapper or descriptor");
+}
+
+typedef struct
+{
+    wio_t   *first, *second;
+    unsigned controls, notifications;
+    bool     notifying;
+} close_obligation_t;
+
+static void observeCloseObligation(wio_t *io)
+{
+    close_obligation_t *trace = wioGetContext(io);
+    require(trace->controls == 2 && ! trace->notifying && ! wloopCurrentThreadInNormalCallback(io->loop),
+            "close interrupted a control batch or nested a callback");
+    trace->notifying = true;
+    if (trace->notifications++ == 0)
+    {
+        require(io == trace->first, "wrong first terminal WIO");
+        wioFree(trace->second);
+    }
+    else
+        require(io == trace->second && trace->notifications == 2, "wrong cascaded terminal WIO");
+    trace->notifying = false;
+}
+
+static void closeInControl(wevent_t *ev)
+{
+    close_obligation_t *trace = weventGetUserdata(ev);
+    require(! wloopCurrentThreadInNormalCallback(ev->loop), "control retained normal authority");
+    if (trace->controls++ == 0)
+        wioFree(trace->first);
+    require(trace->notifications == 0, "close interrupted a control callback");
+}
+
+static void postCloseObligation(wloop_t *loop, close_obligation_t *trace)
+{
+    int fds[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "could not create control socketpair");
+    trace->first  = wioGet(loop, fds[0]);
+    trace->second = wioGet(loop, fds[1]);
+    require(trace->first && trace->second, "missing control sockets");
+    wioSetCallBackClose(trace->first, observeCloseObligation);
+    wioSetCallBackClose(trace->second, observeCloseObligation);
+    wioSetContext(trace->first, trace);
+    wioSetContext(trace->second, trace);
+    wevent_t event = {.cb = closeInControl, .userdata = trace};
+    require(wloopPostControlEvent(loop, &event) && wloopPostControlEvent(loop, &event), "control post failed");
+}
+
+static void testUnpolledControlClose(env_t *env)
+{
+    const int     descriptors_before = countOpenDescriptors();
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    close_obligation_t trace = {0};
+    postCloseObligation(runner.loop, &trace);
+    runnerDestroy(&runner);
+    require(trace.notifications == 2 && countOpenDescriptors() == descriptors_before,
+            "destruction lost mandatory close obligations");
+}
+
 static void closeWakeReaderDuringDispatch(wevent_t *event)
 {
     wloop_t *loop = event->loop;
@@ -430,10 +530,13 @@ static void testClosingWakeReaderInvalidatesWriter(env_t *env)
     require(wloopPrepareWakeup(runner.loop), "could not prepare wake dispatch");
     const int read_fd  = runner.loop->eventfds[0];
     const int write_fd = runner.loop->eventfds[1];
+    close_obligation_t trace    = {0};
+    postCloseObligation(runner.loop, &trace);
     postEvent(runner.loop, closeWakeReaderDuringDispatch, NULL, 0);
     runnerStart(&runner);
     require(waitForFlag(&runner.finished, 2000), "the owner kept polling after losing the wake reader");
     runnerJoin(&runner);
+    require(trace.notifications == 2, "backend failure lost the control batch close obligations");
     require(runner.result == kWLoopRunErrorBackend, "permanent wake loss did not report a backend failure");
     require(fcntl(read_fd, F_GETFD) == -1 && errno == EBADF && fcntl(write_fd, F_GETFD) == -1 && errno == EBADF,
             "closing the wake reader retained a descriptor");
@@ -857,6 +960,8 @@ int main(void)
     testPostingCannotPrepareWakeAfterRunFailure(&env);
     testTimerOnlyDirectStepWithBufferPool(&env);
     testOwnerCanRetryDirectStepWakePreparation(&env);
+    testPendingWatcherRelease(&env);
+    testUnpolledControlClose(&env);
     testClosingWakeReaderInvalidatesWriter(&env);
     testStopPublicationAfterWakeFailure(&env);
     testManyPostsBeforeRun(&env);

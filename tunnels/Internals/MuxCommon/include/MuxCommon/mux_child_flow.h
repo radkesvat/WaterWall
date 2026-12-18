@@ -38,9 +38,8 @@ typedef enum mux_orientation_e
 
 /* Caller supplies a live child and its owner-worker quiescence state. Startup
  * and quiescence leave the notification latch unchanged. A transition publishes
- * the latch before dispatch and retains the child across one Pause/Resume.
- * Nested changes remain authoritative; no flow/state access follows dispatch.
+ * the latch before dispatch. No flow or child access follows the notification.
  * Orientation selects notification direction only, never lifecycle ownership.
- * Callers that continue using a separate parent must retain/check it themselves. */
+ * Callers that continue using a separate line must retain and check it themselves. */
 void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open, bool quiescing,
                       mux_orientation_t orientation);

@@ -5,7 +5,7 @@
  */
 #include "DomainResolver/structure.h"
 
-#include "fixtures/worker_registry_fixture.h"
+#include "fixtures/single_worker.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -23,6 +23,7 @@ static void destroyUserState(tunnel_t *resolver, tunnel_t *owner, line_t *line, 
 int main(void)
 {
     testCaseSet("domainresolver_line_layout_test");
+    twfRuntimeSetup();
     node_t    node     = {.type = (char *) "DomainResolver"};
     tunnel_t *resolver = tunnelCreate(&node, sizeof(domainresolver_tstate_t), sizeof(domainresolver_lstate_t));
     require(resolver != NULL, "failed to create resolver layout fixture");
@@ -33,22 +34,22 @@ int main(void)
             "embedded user state has the wrong offset");
     require(resolver->lstate_size == ts->user_lstate_offset + 32, "resolver reservation differs from embedded layout");
 
-    // Place the resolver between two ordinary slots, starting inside a cache line.
-    resolver->lstate_offset  = 32;
+    /* The resolver creates only its own slot. Two real neighboring
+     * reservations expose a write past either end, even in Release. */
+    tunnel_t *before = tunnelCreate(NULL, 0, 32);
+    tunnel_t *after  = tunnelCreate(NULL, 0, 32);
+    require(before != NULL && after != NULL, "failed to create layout sentinels");
+    tunnelBind(before, resolver);
+    tunnelBind(resolver, after);
+    tunnel_t       *path[]    = {before, resolver, after};
+    tunnel_chain_t *chain     = twfChainCreate(path, ARRAY_SIZE(path), false);
     const uint32_t following = resolver->lstate_offset + resolver->lstate_size;
-    uint32_t       item_size;
+    require(resolver->lstate_offset == 32 && after->lstate_offset == following,
+            "resolver did not receive the expected adjacent reservations");
+    uint32_t item_size;
     require(tunnelchainTryComputeLineItemSize(following + 32, &item_size), "resolver line item overflowed");
-    master_pool_t *master = masterpoolCreateWithCapacity(4);
-    require(master != NULL, "failed to create resolver master pool");
-    generic_pool_t *pools[] = {genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(master, item_size, 2)};
-    require(pools[0] != NULL, "failed to create resolver line pool");
-    // The resolver owns this isolated slot, as on a shared DNS transport.
-    test_worker_registry_t registry = {0};
-    GSTATE.workers_count            = 1;
-    testWorkerRegistryInstall(&registry);
-    testWorkerBindWID(0);
-    line_t *line = lineCreate(pools, 0);
-    lineRegisterCreator(line, resolver);
+    require(genericpoolGetItemSize(chain->line_pools[0]) == item_size, "finalized line has the wrong reservation");
+    line_t  *line   = twfObservedLine(resolver);
     uint8_t *states = line->tunnels_line_state;
     memorySet(states, 0xA5, 32);
     memorySet(states + following, 0xA5, 32);
@@ -63,7 +64,6 @@ int main(void)
         require(((uint8_t *) user)[i] == 0, "resolver initialization did not clear embedded user state");
     }
     *(uint8_t *) user = 0x5A;
-    lineRef(line);
     tunnelCloseFrom(resolver, line, domainresolverLinestateDestroy);
     require(user_destroyed, "resolver did not invoke embedded-state destruction");
     for (size_t i = 0; i < following + 32; ++i)
@@ -74,13 +74,12 @@ int main(void)
     memoryZeroAligned32(states, 32);
     memoryZeroAligned32(states + following, 32);
     require(! lineIsAlive(line) && ! lineTunnelIsAttached(line, resolver), "creator survived slot cleanup");
-    lineUnref(line);
-    require(masterpoolGetCheckedOut(master) == 0, "resolver line was not reclaimed");
-    testWorkerUnbindWID();
-    testWorkerRegistryRestore(&registry);
-    genericpoolDestroy(pools[0]);
-    masterpoolMakeEmpty(master);
-    masterpoolDestroy(master);
+    twfReleaseObservedLine(line);
+    require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "resolver line was not reclaimed");
+    twfChainDestroy(chain);
+    tunnelDestroy(after);
     tunnelDestroy(resolver);
+    tunnelDestroy(before);
+    twfRuntimeTeardown();
     return 0;
 }

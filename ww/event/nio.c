@@ -2,13 +2,11 @@
 #include "splice_buffer.h"
 #include "udp_send.h"
 #include "wloop_internal.h"
-#include "worker.h"
 #ifndef EVENT_IOCP
 #include "loggers/internal_logger.h"
 #include "werr.h"
 #include "wevent.h"
 #include "wsocket.h"
-#include "wthread.h"
 #ifdef OS_WIN
 #include "udp_pktinfo_win.h"
 #else
@@ -17,69 +15,6 @@
 #if WW_HAVE_SPLICE || defined(OS_LINUX)
 #include <sys/ioctl.h>
 #endif
-
-static void __connect_timeout_cb(wtimer_t *timer)
-{
-    wio_t *io = (wio_t *) timer->privdata;
-    if (io)
-    {
-        char localaddrstr[SOCKADDR_STRLEN] = {0};
-        char peeraddrstr[SOCKADDR_STRLEN]  = {0};
-        wlogw("closing connection: connect timeout (fd=%d, timeout_ms=%d) [%s] <=> [%s]",
-              wioGetFD(io),
-              io->connect_timeout ? io->connect_timeout : WIO_DEFAULT_CONNECT_TIMEOUT,
-              SOCKADDR_STR(io->localaddr, localaddrstr),
-              SOCKADDR_STR(io->peeraddr, peeraddrstr));
-        io->error = ETIMEDOUT;
-        wioClose(io);
-    }
-}
-
-static void __close_timeout_cb(wtimer_t *timer)
-{
-    wio_t *io = (wio_t *) timer->privdata;
-    if (io)
-    {
-        char localaddrstr[SOCKADDR_STRLEN] = {0};
-        char peeraddrstr[SOCKADDR_STRLEN]  = {0};
-        wlogw("forcing socket close: output drain timeout (fd=%d, queued_bytes=%u, timeout_ms=%d) [%s] <=> [%s]",
-              wioGetFD(io),
-              io->write_bufsize,
-              io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT,
-              SOCKADDR_STR(io->localaddr, localaddrstr),
-              SOCKADDR_STR(io->peeraddr, peeraddrstr));
-        io->error = ETIMEDOUT;
-        wioClose(io);
-    }
-}
-
-static void __close_pending_cb(wevent_t *ev)
-{
-    int fd = (int) (uintptr_t) weventGetUserdata(ev);
-
-    if (fd < (int) ev->loop->ios.maxsize)
-    {
-
-        if (ev->loop->ios.ptr[fd] && ev->loop->ios.ptr[fd]->pending)
-        {
-            LOGF("__close_pending_cb: pending io fd=%d !\n", fd);
-            abortProgramNow(1);
-        }
-    }
-
-    closesocket(fd);
-}
-
-static void __accept_cb(wio_t *io)
-{
-    wioAcceptCallBack(io);
-}
-
-static void __connect_cb(wio_t *io)
-{
-    wioDelConnectTimer(io);
-    wioConnectCallBack(io);
-}
 
 static void __read_cb(wio_t *io, sbuf_t *buf)
 {
@@ -95,25 +30,13 @@ static void __write_cb(wio_t *io)
     discard wloopInvokeWriteCallback(io, io->write_cb);
 }
 
-static void __close_cb(wio_t *io)
-{
-    // printd("close fd=%d\n", wioGetFD(io));
-    wioDelConnectTimer(io);
-    wioDelCloseTimer(io);
-    wioDelReadTimer(io);
-    wioDelWriteTimer(io);
-    wioDelKeepaliveTimer(io);
-    wioDelHeartBeatTimer(io);
-    wioCloseCallBack(io);
-}
-
 static void nio_accept(wio_t *io)
 {
     // printd("nio_accept listenfd=%d\n", wioGetFD(io));
     int       connfd = 0, err = 0, accept_cnt = 0;
     socklen_t addrlen;
     wio_t    *connio = NULL;
-    while (accept_cnt++ < 16)
+    while (accept_cnt++ < 16 && (io->events & WW_READ) != 0)
     {
         addrlen = sizeof(sockaddr_u);
         connfd  = socketToFd(accept(wioGetFD(io), io->peeraddr, &addrlen));
@@ -140,14 +63,14 @@ static void nio_accept(wio_t *io)
                 // No event io took ownership of the accepted socket.
                 closesocket(connfd);
             }
-            // A closed event io already released the socket.
+            // A terminal WIO owns descriptor release.
             continue;
         }
         // NOTE: inherit from listenio
         connio->accept_cb = io->accept_cb;
         connio->userdata  = io->userdata;
 
-        __accept_cb(connio);
+        wioAcceptCallBack(connio);
     }
     return;
 
@@ -156,8 +79,6 @@ accept_error:
           wioGetFD(io),
           io->error,
           socketStrError(io->error));
-    // NOTE: Don't close listen fd automatically anyway.
-    // wioClose(io);
 }
 
 static void nio_connect(wio_t *io)
@@ -175,7 +96,7 @@ static void nio_connect(wio_t *io)
         addrlen = sizeof(sockaddr_u);
         getsockname(wioGetFD(io), io->localaddr, &addrlen);
 
-        __connect_cb(io);
+        wioConnectCallBack(io);
 
         return;
     }
@@ -632,7 +553,7 @@ static void nio_read(wio_t *io)
         buf->capacity = (uint32_t) sbufGetInitialHeadroom(buf) + (uint32_t) moved;
         sbufSetLength(buf, moved);
         __read_cb(io, buf);
-        // Ownership transferred; the callback may free both buf and io.
+        // Ownership transferred. The callback may have retired the source.
         return;
     }
 read_ordinary:
@@ -679,7 +600,10 @@ read_ordinary:
     if (UNLIKELY(nread == 0 && (io->io_type & WIO_TYPE_SOCK_DGRAM) == 0))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        wioHandleReadEOF(io);
+        if (control_io)
+            wioClose(io);
+        else
+            wioHandleReadEOF(io);
         return;
     }
     // printf("%d \n",nread);
@@ -691,7 +615,7 @@ read_ordinary:
     // user consumed buffer
     return;
 read_error:
-    if (io->io_type & WIO_TYPE_SOCK_STREAM)
+    if (control_io || (io->io_type & WIO_TYPE_SOCK_STREAM))
     {
         wioClose(io);
     }
@@ -710,7 +634,6 @@ write:
 
         if (io->close)
         {
-            io->close = 0;
             wioClose(io);
         }
         return;
@@ -750,7 +673,8 @@ write:
     }
     if (nwrite == 0)
     {
-        goto disconnect;
+        io->error = EPIPE;
+        goto write_error;
     }
     if (nwrite == len)
     {
@@ -773,7 +697,6 @@ write:
 
     return;
 write_error:
-disconnect:
 
     if (io->io_type & WIO_TYPE_SOCK_STREAM)
     {
@@ -783,6 +706,7 @@ disconnect:
 
 static void wio_handle_events(wio_t *io)
 {
+    assert(io->pending && wloopCurrentThreadInNormalCallback(io->loop));
     if ((io->events & WW_READ) && (io->revents & WW_READ))
     {
         if (io->accept)
@@ -795,7 +719,8 @@ static void wio_handle_events(wio_t *io)
         }
     }
 
-    if ((io->events & WW_WRITE) && (io->revents & WW_WRITE))
+    // A read callback can retire the socket before its write-ready side.
+    if (! io->closed && (io->events & WW_WRITE) && (io->revents & WW_WRITE))
     {
         // NOTE: del WW_WRITE, if write_queue empty
         //
@@ -823,6 +748,8 @@ static void wio_handle_events(wio_t *io)
 
 int wioAccept(wio_t *io)
 {
+    if (io->closed || io->close)
+        return -1;
     io->accept    = 1;
     int add_error = wioAdd(io, wio_handle_events, WW_READ);
     if (UNLIKELY(add_error != 0))
@@ -835,6 +762,8 @@ int wioAccept(wio_t *io)
 
 int wioConnect(wio_t *io)
 {
+    if (io->closed || io->close)
+        return -1;
     if (! io->loop->normal_admission_open)
     {
         io->error = ECANCELED;
@@ -849,12 +778,7 @@ int wioConnect(wio_t *io)
     if (ret < 0 && socketERRNO() != EINPROGRESS)
     {
 #endif
-        // printError("connect");
-        io->error = socketERRNO();
-        if (UNLIKELY(wioCloseAsync(io) != 0))
-        {
-            wioClose(io);
-        }
+        wioCloseWithError(io, socketERRNO());
         return ret;
     }
     if (ret == 0)
@@ -862,13 +786,13 @@ int wioConnect(wio_t *io)
         // connect ok
         if (UNLIKELY(nio_connect_async(io) != 0))
         {
-            wioClose(io);
+            wioCloseWithError(io, ECANCELED);
             return -1;
         }
         return 0;
     }
     int timeout       = io->connect_timeout ? io->connect_timeout : WIO_DEFAULT_CONNECT_TIMEOUT;
-    io->connect_timer = wtimerAdd(io->loop, __connect_timeout_cb, (uint32_t) timeout, 1);
+    io->connect_timer = wtimerAdd(io->loop, wioConnectTimeout, (uint32_t) timeout, 1);
     if (UNLIKELY(io->connect_timer == NULL))
     {
         io->error = ECANCELED;
@@ -881,7 +805,6 @@ int wioConnect(wio_t *io)
     if (UNLIKELY(add_error != 0))
     {
         io->connect = 0;
-        wioDelConnectTimer(io);
         wioClose(io);
     }
     return add_error;
@@ -889,12 +812,9 @@ int wioConnect(wio_t *io)
 
 int wioRead(wio_t *io)
 {
-    io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
-    if (io->closed)
-    {
-        wloge("wioRead called but fd[%d] already closed!", wioGetFD(io));
+    if (io->closed || io->close)
         return -1;
-    }
+    io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     assert(io->loop->bufpool != NULL);
     int add_error = wioAdd(io, wio_handle_events, WW_READ);
     if (UNLIKELY(add_error != 0))
@@ -932,37 +852,8 @@ static bool nio_sendto_error_is_transient(int err)
     return false;
 }
 
-int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr)
+int wioBackendWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
 {
-    return wioWriteDatagramFrom(io, buf, peer_addr, NULL);
-}
-
-int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
-{
-    assert(local_addr == NULL || io->io_type == WIO_TYPE_UDP);
-    if (io->closed)
-    {
-        wloge("wioWriteDatagram called but fd[%d] already closed!", wioGetFD(io));
-        io->error = EBADF;
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-    if (((io->io_type & WIO_TYPE_SOCK_DGRAM) | (io->io_type & WIO_TYPE_SOCK_RAW)) == 0)
-    {
-        wloge("wioWriteDatagram called on non-datagram fd[%d]!", wioGetFD(io));
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        io->error = EINVAL;
-        return -1;
-    }
-    // Datagram writes never enter the stream write_queue.
-    assert(write_queue_empty(&io->write_queue));
-
-    if (! io->loop->normal_admission_open)
-    {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-
     if (sbufIsSplice(buf) && io->io_type != WIO_TYPE_UDP)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
@@ -989,8 +880,7 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     {
         io->error = result.error;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        wioClose(io);
-        return -1;
+        return wioFailWrite(io, -1);
     }
     if (nwrite < 0)
     {
@@ -1014,50 +904,13 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     return nwrite;
 }
 
-int wioWrite(wio_t *io, sbuf_t *buf)
+int wioBackendWriteStream(wio_t *io, sbuf_t *buf, bool more_after)
 {
-    return wioWriteWithHint(io, buf, false);
-}
-
-int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
-{
-    const bool splice_buffer = sbufIsSplice(buf);
-    if (splice_buffer)
-    {
-#if WW_HAVE_SPLICE
-        if (UNLIKELY(io->io_type != WIO_TYPE_TCP && io->io_type != WIO_TYPE_UDP))
-        {
-            LOGF("wioWrite: splice buffers require a TCP or UDP destination");
-            abortProgramNow(1);
-        }
-#else
-        LOGF("wioWrite: splice is unsupported on this build");
-        abortProgramNow(1);
-#endif
-    }
-    if (io->closed)
-    {
-        wloge("wioWrite called but fd[%d] already closed!", wioGetFD(io));
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-    if ((io->io_type & WIO_TYPE_SOCK_DGRAM) || (io->io_type & WIO_TYPE_SOCK_RAW))
-    {
-        // Snapshot the default peer so a read arriving between this call and the
-        // send cannot redirect the datagram; datagrams never use write_queue.
-        sockaddr_u peer_addr = *io->peeraddr_u;
-        return wioWriteDatagram(io, buf, &peer_addr);
-    }
-    int        nwrite = 0, err = 0, add_error = 0;
-    int        len             = (int) sbufGetLength(buf);
-    if (! io->loop->normal_admission_open)
-    {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return -1;
-    }
-
+    int nwrite = 0, err = 0, add_error = 0;
+    int len = (int) sbufGetLength(buf);
     if (len == 0)
     {
+        const bool splice_buffer = sbufIsSplice(buf);
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         // Preserve the splice completion notification; an empty ordinary stream
         // write adds no output and must not enter the send or queue paths.
@@ -1096,7 +949,8 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
         }
         if (nwrite == 0)
         {
-            goto disconnect;
+            io->error = EPIPE;
+            goto write_error;
         }
         if (nwrite == len)
         {
@@ -1119,7 +973,7 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
 
     if (nwrite < len)
     {
-        if (io->write_bufsize + (uint32_t) len - (uint32_t) nwrite > io->max_write_bufsize)
+        if (sbufGetLength(buf) > io->max_write_bufsize - min(io->write_bufsize, io->max_write_bufsize))
         {
             wloge("closing socket: write queue limit exceeded (fd=%d, queued_bytes=%u, incoming_bytes=%zu, "
                   "limit_bytes=%u)",
@@ -1158,68 +1012,10 @@ write_done:
     }
     return nwrite;
 write_error:
-disconnect:
 
-    /* NOTE:
-     * We usually free resources in wclose_cb,
-     * if wio_close_sync, we have to be very careful to avoid using freed resources.
-     * But if wioCloseAsync, we do not have to worry about this.
-     */
     bufferpoolReuseBuffer(io->loop->bufpool, buf);
     if (io->io_type & WIO_TYPE_SOCK_STREAM)
-    {
-        wioCloseAsync(io);
-    }
+        return wioFailWrite(io, nwrite);
     return nwrite < 0 ? nwrite : -1;
-}
-
-// This must only be called from the same thread that created the loop
-int wioClose(wio_t *io)
-{
-    // if (io->destroy == 0 && getTID() != io->loop->tid) {
-    //     return wioCloseAsync(io); /*  tid lost its meaning, its now ww tid */
-    // }
-
-    if (io->closed)
-    {
-
-        return 0;
-    }
-    if (! write_queue_empty(&io->write_queue) && io->error == 0 && io->close == 0 && io->destroy == 0 &&
-        ! io->peer_write_shutdown)
-    {
-        io->close = 1;
-
-        wlogd("write_queue not empty, close later.");
-        int timeout_ms  = io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT;
-        io->close_timer = wtimerAdd(io->loop, __close_timeout_cb, (uint32_t) timeout_ms, 1);
-        if (UNLIKELY(io->close_timer == NULL))
-        {
-            io->close = 0;
-            io->error = ECANCELED;
-        }
-        else
-        {
-            io->close_timer->privdata = io;
-            return 0;
-        }
-    }
-    // bool has_pending = io->pending;
-
-    const bool freeing    = io->destroy;
-    io->close_in_progress = 1;
-    io->closed = 1;
-    // wloop_t *loop = io->loop;
-
-    wioDone(io);
-    __close_cb(io);
-    wioReleaseFD(io, false);
-    io->close_in_progress = 0;
-    if (io->destroy && ! freeing)
-    {
-        wioFinalizeNow(io);
-    }
-
-    return 0;
 }
 #endif

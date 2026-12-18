@@ -9,8 +9,10 @@
 #include "SpeedLimit/interface.h"
 #include "SpeedLimit/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 #include "loggers/internal_logger.h"
+#include "tunnel_dispatch.h"
 
 #include <unistd.h>
 
@@ -22,7 +24,7 @@ enum
 };
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
+static tunnel_chain_t  *chain;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static line_t          *line;
@@ -31,9 +33,12 @@ static size_t           received_length, materialized;
 static unsigned         payloads, pauses, resumes, finishes;
 static bool upstream, measuring, expect_splice, expect_ordinary, pause_output, close_output, close_resume, inject_input;
 static bool    finish_source_on_pause, inside_payload, nested_finish;
+static unsigned final_writes;
+static bool     probe_final_reentry;
 static size_t  bytes_at_finish;
 static sbuf_t *expected_identity;
 static bool    independent_sources;
+static unsigned feedback_count;
 
 static char admission_log[4096];
 static void captureAdmissionLog(int level, const char *bytes, int length)
@@ -111,25 +116,25 @@ static sbuf_t *input(const void *data, uint32_t length, bool splice, uint32_t pr
 static void submit(sbuf_t *buf)
 {
     if (upstream)
-        node->fnPayloadU(node, line, buf);
+        tunnelUpStreamPayload(node, line, buf);
     else
-        node->fnPayloadD(node, line, buf);
+        tunnelDownStreamPayload(node, line, buf);
 }
 
 static void pauseConsumer(void)
 {
     if (upstream)
-        node->fnPauseD(node, line);
+        tunnelDownStreamPause(node, line);
     else
-        node->fnPauseU(node, line);
+        tunnelUpStreamPause(node, line);
 }
 
 static void resumeConsumer(void)
 {
     if (upstream)
-        node->fnResumeD(node, line);
+        tunnelDownStreamResume(node, line);
     else
-        node->fnResumeU(node, line);
+        tunnelUpStreamResume(node, line);
 }
 
 static void finish(tunnel_t *t, line_t *l)
@@ -137,25 +142,14 @@ static void finish(tunnel_t *t, line_t *l)
     bytes_at_finish = received_length;
     nested_finish   = inside_payload;
     ++finishes;
-    if (t == prev)
-        lineDestroy(l);
+    discard t;
+    twfRequire(lineIsAlive(l), "retired endpoint received Finish");
 }
 
 static void init(tunnel_t *t, line_t *l)
 {
     discard t;
     twfRequire(l == line, "SpeedLimit must forward Init on the original line");
-}
-
-static void closeFrom(tunnel_t *t, line_t *l)
-{
-    if (t == prev)
-    {
-        tunnelNextUpStreamFinish(t, l);
-        lineDestroy(l);
-    }
-    else
-        tunnelPrevDownStreamFinish(t, l);
 }
 
 static void pauseSource(tunnel_t *t, line_t *l)
@@ -166,7 +160,7 @@ static void pauseSource(tunnel_t *t, line_t *l)
         finish_source_on_pause = false;
         /* The producer can still hand off already admitted input on Pause. */
         submit(ordinary("BCD", 3));
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
     }
 }
 
@@ -174,19 +168,29 @@ static void resumeSource(tunnel_t *t, line_t *l)
 {
     ++resumes;
     if (close_resume)
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
 }
 
 static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const bool previous = inside_payload;
     inside_payload      = true;
-    if (state()->close_phase == kSpeedLimitFlushing)
+    if (! l->is_packet_line && lineTunnelIsAttached(l, node) && ! lineCanStartWork(l, node))
     {
         traffic_shaper_t    *discarded = upstream ? &state()->down : &state()->up;
         buffer_budget_cost_t usage     = bufferbudgetGetUsage(discarded->budget);
         twfRequire(trafficshaperPending(discarded) == 0 && usage.bytes == 0 && usage.charge == 0,
                    "output to the finished source survived into final handoff");
+        twfRequire(state()->up.stopped && state()->down.stopped, "final handoff raced an active timer");
+        ++final_writes;
+        if (probe_final_reentry)
+        {
+            probe_final_reentry = false;
+            const size_t before = linePendingDispatchCount(l);
+            submit(ordinary("X", 1));
+            twfRequire(linePendingDispatchCount(l) == before + 1,
+                       "new input reentered the limiter during its final drain");
+        }
     }
     twfRequire(t == (upstream ? next : prev), "limiter changed callback direction");
     twfRequire(! expected_identity || buf == expected_identity, "whole-buffer forwarding replaced input");
@@ -209,17 +213,27 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         inject_input = false;
         submit(input("B", 1, WW_HAVE_SPLICE, 0));
     }
+    if (feedback_count != 0)
+    {
+        for (unsigned i = 1; i < feedback_count; ++i)
+            resumeConsumer();
+        pauseConsumer();
+        twfRequire(! (upstream ? state()->up.externally_paused : state()->down.externally_paused),
+                   "reversed pressure entered the active receiver");
+    }
     if (pause_output)
         pauseConsumer();
     if (close_output)
-        closeFrom(t, l);
+        tunnelCloseFrom(t, l, NULL);
     inside_payload = previous;
 }
 
 static void setupWithProtocols(bool up, const char *work_mode, const char *limit_mode, uint8_t source,
-                               uint8_t destination)
+                               uint8_t destination, bool packet)
 {
     finish_source_on_pause = inside_payload = nested_finish   = false;
+    final_writes                                              = 0;
+    feedback_count                                            = 0;
     bytes_at_finish                                           = 0;
     upstream                                                  = up;
     received_length = materialized = 0;
@@ -246,26 +260,27 @@ static void setupWithProtocols(bool up, const char *work_mode, const char *limit
     prev->fnResumeD = next->fnResumeU = resumeSource;
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    twfLinePoolSetup(&lines, node->lstate_size, 4);
-    line = twfLinePoolCreateLine(&lines);
-    lineRef(line);
+    tunnel_t *path[]       = {prev, node, next};
+    chain                  = twfChainCreate(path, ARRAY_SIZE(path), packet);
+    chain->supports_splice = WW_HAVE_SPLICE && ! packet;
+    line                   = twfObservedLine(prev);
     if (source != 0)
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source);
     if (destination != 0)
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), destination);
-    node->fnInitU(node, line);
+    tunnelNextUpStreamInit(prev, line);
 }
 
 static void setup(bool up, const char *work_mode, const char *limit_mode)
 {
-    setupWithProtocols(up, work_mode, limit_mode, 0, IP_PROTO_TCP);
+    setupWithProtocols(up, work_mode, limit_mode, 0, IP_PROTO_TCP, false);
 }
 
 static void tokens(uint32_t bytes)
 {
     speedlimit_tstate_t *ts    = tunnelGetState(node);
     uint64_t             units = (uint64_t) bytes * kSpeedLimitUnitsPerByte;
-    uint64_t             now   = wloopNowMS(env.loop);
+    uint64_t             now   = wloopNowMonotonicMS(env.loop);
     state()->line_bucket  = (speedlimit_bucket_t) {.tokens_units = units, .last_refill_ms = now, .has_clock = true};
     ts->worker_buckets[0] = (speedlimit_bucket_t) {.tokens_units   = units,
                                                    .last_refill_ms = now,
@@ -279,10 +294,7 @@ static void tick(void)
 {
     wtimer_t *pending = timer();
     twfRequire(pending != NULL, "missing drain timer");
-    if (upstream)
-        speedlimitUpstreamDrainTimerCallback(pending);
-    else
-        speedlimitDownstreamDrainTimerCallback(pending);
+    trafficshaperTimerCallback(pending);
     /* Direct invocation leaves event-loop dispatch/reclamation to the fixture. */
     weventSetUserData(pending, NULL);
     wtimerDelete(pending);
@@ -291,14 +303,11 @@ static void tick(void)
 static void teardown(void)
 {
     if (lineIsAlive(line))
-    {
-        node->fnFinU(node, line);
-        lineDestroy(line);
-    }
+        tunnelCloseFrom(prev, line, NULL);
     twfRequireLineStateZeroed(line, node, "limiter retained queues/timers after Finish");
     twfRequire(twfLineRefCount(line) == 1, "limiter leaked a line reference");
-    lineUnref(line);
-    twfLinePoolTeardown(&lines);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(node);
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -677,8 +686,9 @@ static void testQuiesce(bool up)
 
 static void testFinishDrain(bool up, bool receiver_closes)
 {
+    twfSetCase("SpeedLimit queues input addressed to the limiter during its final drain");
     /* UdpOverTcpClient frames datagrams for TCP but preserves the UDP source. */
-    setupWithProtocols(up, "pause", "per-line", IP_PROTO_UDP, IP_PROTO_TCP);
+    setupWithProtocols(up, "pause", "per-line", IP_PROTO_UDP, IP_PROTO_TCP, false);
     tokens(0);
     pauseConsumer();
     submit(input("AB", 2, WW_HAVE_SPLICE, 1));
@@ -692,8 +702,10 @@ static void testFinishDrain(bool up, bool receiver_closes)
     unsigned pauses_before = pauses;
     pause_output           = true;
     close_output           = receiver_closes;
-    closeFrom(up ? prev : next, line);
+    probe_final_reentry    = true;
+    tunnelCloseFrom(up ? prev : next, line, NULL);
     size_t expected = receiver_closes ? 2 : 8;
+    twfRequireEqualU32(final_writes, receiver_closes ? 1 : 2, "wrong final drain callback count");
     twfRequire(received_length == expected && memoryCompare(received, "ABCDEFGH", expected) == 0,
                "Finish did not synchronously deliver the accepted bytes in order to the live receiver");
     twfRequire(! lineIsAlive(line) && pauses == pauses_before && resumes == 0 &&
@@ -712,23 +724,23 @@ static void testSourceFinishDuringPayload(bool up)
     finish_source_on_pause = true;
     submit(ordinary("A", 1));
     twfRequire(! lineIsAlive(line) && received_length == 4 && memoryCompare(received, "ABCD", 4) == 0 && pauses == 1 &&
-                   finishes == 1 && bytes_at_finish == 4 && nested_finish,
-               "nested source Finish must hand off the retained suffix before finishing the original line");
+                   finishes == 1 && bytes_at_finish == 4 && ! nested_finish,
+               "queued source Finish overtook the suffix or reentered the original payload");
     teardown();
 }
 
 static void testDatagramFinish(void)
 {
     /* UdpOverTcpServer decodes TCP-framed input to datagrams. */
-    setupWithProtocols(true, "pause", "per-line", IP_PROTO_TCP, IP_PROTO_UDP);
+    setupWithProtocols(true, "pause", "per-line", IP_PROTO_TCP, IP_PROTO_UDP, false);
     twfRequire(! lineIsAlive(line) && finishes == 1, "normal UDP line entered the stream shaper");
     teardown();
 
-    setupWithProtocols(true, "drop", "per-line", IP_PROTO_TCP, IP_PROTO_UDP);
+    setupWithProtocols(true, "drop", "per-line", IP_PROTO_TCP, IP_PROTO_UDP, false);
     tokens(0);
     pauseConsumer();
     submit(ordinary("ABCDEFGH", 8));
-    closeFrom(prev, line);
+    tunnelCloseFrom(prev, line, NULL);
     twfRequire(finishes == 1 && received_length == 0, "UDP Finish acquired stream drain semantics");
     teardown();
 }
@@ -741,26 +753,64 @@ static void packetInit(tunnel_t *t, line_t *packet)
 
 static void testWorkerPacketStop(void)
 {
-    setup(true, "pause", "per-line");
-    tunnel_chain_t *chain       = tunnelchainCreate(1);
-    chain->sum_line_state_size  = node->lstate_size;
-    chain->sum_padding_left     = kPadding;
-    chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
-    node->chain    = chain;
+    setupWithProtocols(true, "pause", "per-line", 0, IP_PROTO_TCP, true);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     next->fnInitU  = packetInit;
-    node->fnInitU(node, packet);
-    node->fnPauseD(node, packet);
-    node->fnPayloadU(node, packet, ordinary("queued", 6));
+    tunnelNextUpStreamInit(prev, packet);
+    tunnelPrevDownStreamPause(next, packet);
+    tunnelNextUpStreamPayload(prev, packet, ordinary("queued", 6));
     speedlimit_lstate_t *packet_state = lineGetState(packet, node);
     twfRequire(trafficshaperPending(&packet_state->up) == 1, "packet output was not retained");
     speedlimitTunnelWorkerQuiesce(node, 0, NULL);
     speedlimitTunnelWorkerStop(node, 0, NULL);
     twfRequireLineStateZeroed(packet, node, "worker stop must release the packet state");
-    twfRequire(lineIsAlive(packet) && finishes == 0, "worker stop must preserve the packet and borrowed normal lines");
-    tunnelchainDestroy(chain);
-    node->chain = NULL;
+    twfRequire(lineIsAlive(packet) && finishes == 0 && lineCanStartWork(line, node),
+               "worker stop must preserve the packet and borrowed normal lines");
+    teardown();
+}
+
+static void testReleaseAcrossYield(bool up, unsigned count)
+{
+    twfSetCase("SpeedLimit does not release a producer ahead of final-write feedback");
+    setup(up, "pause", "per-line");
+    tokens(0);
+    submit(ordinary("Z", 1));
+    tokens(1);
+    feedback_count = count;
+    tick();
+    traffic_shaper_t *shaper = up ? &state()->up : &state()->down;
+    twfRequire(payloads == 1 && pauses == 1 && resumes == 0 && shaper->locally_paused,
+               "final write lost its local hold");
+    if (count > kTunnelDispatchQuantum)
+    {
+        twfRequire(! shaper->externally_paused && linePendingDispatchCount(line) == 1,
+                   "final Pause did not wait for the next turn");
+        tick();
+        twfRequire(shaper->locally_paused && resumes == 0 && timer() != NULL,
+                   "empty release tick overtook older feedback");
+        discard wloopProcessEvents(env.loop, 0);
+    }
+    twfRequire(shaper->externally_paused && resumes == 0, "last Pause lost before release");
+    if (timer() != NULL)
+        tick();
+    twfRequire(resumes == 0 && ! shaper->locally_paused, "external Pause lost on local release");
+    resumeConsumer();
+    resumeConsumer();
+    twfRequire(resumes == 1 && timer() == NULL, "producer failed to resume exactly once without fresh input");
+    teardown();
+}
+
+static void testClockDomain(void)
+{
+    twfSetCase("SpeedLimit token credit tracks elapsed time through a wall-clock correction");
+    setup(true, "pause", "per-line");
+    tokens(0);
+    const uint64_t wall = env.loop->cur_time_ms;
+    env.loop->cur_time_ms += 60000;
+    twfRequire(speedlimitPeekAvailableUnits(node, line) == 0, "wall-clock jump manufactured token credit");
+    env.loop->cur_time_ms = wall;
+    env.loop->cur_hrtime += 1000U * kSpeedLimitDefaultTickMs;
+    twfRequire(speedlimitPeekAvailableUnits(node, line) != 0, "monotonic recharge interval earned no credit");
     teardown();
 }
 
@@ -771,6 +821,7 @@ int main(void)
     loggerSetHandler(logger, captureAdmissionLog);
     testDatagramFinish();
     testWorkerPacketStop();
+    testClockDomain();
     testSharedRateArithmetic();
     testRateSettings();
     testRetryRounding();
@@ -779,6 +830,8 @@ int main(void)
         testFinishDrain(up, false);
         testFinishDrain(up, true);
         testSourceFinishDuringPayload(up);
+        for (unsigned count = kTunnelDispatchQuantum - 1; count <= kTunnelDispatchQuantum + 1; ++count)
+            testReleaseAcrossYield(up, count);
         testQuiesce(up);
         testResetRefusal(up, false);
         testResetRefusal(up, true);

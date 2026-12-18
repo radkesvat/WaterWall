@@ -10,26 +10,8 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->kind == kSocks5ServerLineKindControlTcp)
     {
-        if (sbufGetLength(buf) == 0)
-        {
-            lineReuseBuffer(l, buf);
-            return;
-        }
-
-        if (ls->phase == kSocks5ServerPhaseTcpEstablished && ! ls->control_draining &&
-            bufferqueueGetEntryCount(&ls->pending_down) == 0)
-        {
-            tunnelPrevDownStreamPayload(t, l, buf);
-            return;
-        }
-
-        if (ls->phase == kSocks5ServerPhaseConnectStarting || ls->phase == kSocks5ServerPhaseTcpEstablished)
-        {
-            if (LIKELY(socks5serverQueueControl(t, l, buf, false)))
-                discard socks5serverDrainControl(t, l);
-            return;
-        }
-
+        /* Successful CONNECT has already handed off to the defaults.
+         * A refused Init may still have queued a reply before its Finish. */
         lineReuseBuffer(l, buf);
         return;
     }
@@ -43,9 +25,8 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
 
         line_t *client_l = ls->client_line;
-        bool    client_alive;
 
-        if (client_l == NULL || ! ls->client_line_ref_held || ! lineIsAlive(client_l))
+        if (client_l == NULL || ! ls->client_line_ref_held || ! lineCanStartWork(client_l, t))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
@@ -69,31 +50,14 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         address_context_t        sender = {0};
         const address_context_t *source =
             datagramPeerTake(buf, &sender) ? &sender : lineGetDestinationAddressContext(l);
-        if (! socks5WrapUdpPayload(l, &buf, source))
+        if (! socks5WrapUdpPayload(t, l, &buf, source))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
             return;
         }
 
-        /* The client callback can synchronously finish client_l. Its nested
-         * Socks5Server close drains every registered UDP remote, including
-         * this exact line. Keep the remote allocation present until the
-         * outer frame can observe whether that owner path already closed it. */
-        lineRef(l);
-        client_alive = lineCallWithRefWithBuf(client_l, tunnelPrevDownStreamPayload, t, buf);
-
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-
-        if (! client_alive)
-        {
-            socks5serverCloseUdpRemoteLine(t, l);
-        }
-        lineUnref(l);
+        tunnelPrevDownStreamPayload(t, client_l, buf);
         return;
     }
 

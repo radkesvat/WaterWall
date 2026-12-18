@@ -183,10 +183,10 @@ configuration error.
   Delay applied to upstream payloads sent to the fallback branch.
   Default: `7`
 
-  The fallback branch still receives `Init` immediately. Only payload is delayed. This small delay exists to reduce
+  The server submits `Init` before replay. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly an invalid probe is handed to fallback.
-  Set to `0` to disable the intentional delay. Accepted input then forwards synchronously, including completion after
-  Pause. Temporary Init/reentry storage preserves order; it does not create an independent delayed drain.
+  Set to `0` to disable the intentional delay. The server then submits accepted input without delay, even after
+  Pause. The worker delivers later input after the initial replay.
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -422,16 +422,16 @@ When fallback is configured, unauthenticated traffic that does not look like a v
 fallback branch with the original buffered bytes preserved. `TrojanServer` does not send a Trojan-specific error before
 doing this.
 
-The fallback branch receives `Init` immediately. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, accepted payload forwards synchronously, including completion under Pause. Branch Init and reentry preserve
-FIFO before newer input. The delayed FIFO is bounded to 2 MiB of logical bytes and 8 MiB of queue charge
+The server submits `Init` before replay. During normal live operation, nonzero delay uses the configured delay
+and jitter. At delay zero, the server submits accepted input without delay, even under Pause. Branch Init and replay
+precede newer input. The delayed FIFO is bounded to 2 MiB of logical bytes and 8 MiB of queue charge
 per line. Before refusing ordinary input on charge pressure, it coalesces the batch into
 best-fit storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from
 fallback are not intentionally delayed.
 
 Pause/Resume are forwarded transparently on the selected fallback path, including repeats. A due delayed batch does not
-wait for Resume. An upstream `Finish` flushes accepted queued bytes synchronously in FIFO order before fallback `Finish`,
-including when the branch has requested Pause; a branch still inside Init discards the batch instead. Delay and jitter are
+wait for Resume. On upstream `Finish`, the server submits at most one final FIFO batch before fallback `Finish`,
+including when the branch has requested Pause. A branch still inside Init discards the local batch. Delay and jitter are
 only mitigations; they do not prove timing indistinguishability. Measure the deployment path and choose values that match
 the service being impersonated.
 
@@ -507,16 +507,13 @@ multiple disconnected clients; they are not global reservations.
 
 ### Internal Lines And Lifecycle
 
-`TrojanServer` uses normal Waterwall line rules:
-
-- the client-facing Trojan stream line is created by the previous adapter, usually `TcpListener`
-- `TrojanServer` does not destroy that client line
-- internal UDP backend lines are created by `TrojanServer`
-- because `TrojanServer` creates those backend lines, it is responsible for finishing and destroying them
-- local line state is destroyed before propagating real Waterwall finish callbacks
-- pause/resume callbacks are not reflected toward a side that has already finished
-
-The tunnel is not a packet tunnel and does not use packet-line semantics.
+The server forwards received Finish in the same direction along the
+selected TCP or fallback path. The previous adapter owns the client
+stream. On UDP client closure, the server detaches the entire backend
+map before requesting closure of each line. On orderly client Finish,
+each live backend can still receive datagrams submitted before closure.
+No replies go to the detached client. Protocol rejection or forced cleanup
+cancels the batch. Each backend releases its own resources when it retires.
 
 ### Buffer And Padding Notes
 
@@ -541,76 +538,68 @@ without another credential lookup. Invalid bytes arriving after credential
 admission close the main flow. In authenticated modes, credentials and database
 handles are recorded before main branch Init.
 
-TCP bodies remain opaque after the request. Initial parsing, branch Init and
-reentrant input retain an authoritative FIFO so older accepted bytes cannot be
-overtaken. Valid input forwards after onward Init without waiting for transport
-Est or Resume. Once normal TCP branch Init has returned, retained input has drained
-and any pre-Init Pause has been relayed, TrojanServer destroys and zeros its
-line state, then permanently bypasses itself for that line. Later callbacks,
-including Finish, follow the normal next/prev path directly. Authentication
-credentials remain on `line_t`; bypass does not wait for Est. TCP and fallback
-Est notifications forward promptly, including repeats and callbacks from inside Init.
-Pause/Resume also forward every notification on initialized TCP and fallback paths.
-Before branch selection, only the latest upstream pause state is retained for the
-selected branch's Init; a Resume cancels that deferred Pause.
+TCP bodies remain opaque after the request. The worker delivers later
+input after the initial body. The server submits
+valid input after Init without waiting for Est or Resume. It remembers
+the latest Pause or Resume before branch selection. On initialized TCP
+and fallback paths it relays every notification, including repeats.
+After passing on the pending pressure and draining earlier input on
+normal TCP, the server releases its protocol state. It stays attached
+to forward events transparently until Finish. Published credentials
+remain on the line. UDP and fallback keep their protocol state.
 
-UDP associations and fallback keep TrojanServer active: they still need its
-framing, owned backend cleanup, branch selection or delayed replay.
+The server submits Init to the selected fallback branch before replaying
+the inspected prefix and untouched input tail exactly once, ahead of
+newer input. At zero delay, the server submits the saved bytes in one
+batch. The worker delivers input submitted during Init or Pause separately
+afterward. The delay and jitter apply only to payloads. A delayed
+batch uses one buffer and one Payload callback. Mixed or pipe-backed
+assembly uses exact movement and can fall back to ordinary storage under
+pipe pressure. Due batches and the final batch on source Finish need no
+Resume. A branch still inside Init discards the pending replay.
 
-Fallback replays the inspected resident prefix and untouched input tail exactly
-once before newer input. Init remains immediate, with the configured payload
-delay and jitter. A delayed batch is one buffer and one Payload callback; mixed
-or pipe-backed assembly uses exact movement, with complete ordinary fallback on
-pipe pressure. Due delayed batches do not wait for Resume. On source Finish, an
-initialized branch receives at most one final batch synchronously, even after Pause.
-A branch still inside Init discards the pending replay. No final callback reflects
-toward the finished side.
+Fallback can submit a local reply without Est and immediately follow it
+with Finish. These reverse callbacks queue in order. Even after Pause
+the client receives an admitted reply before Finish. Replies to the
+final batch after the source has finished stop at the retired slot.
 
-A fallback may generate a local response without outbound `Est`, including a
-response immediately followed by `Finish` inside its Init or Payload callback.
-Replies are forwarded synchronously even if Pause was received, so an admitted
-response reaches the client before Finish. Source-Finish cleanup still absorbs
-replies from the final fallback batch instead of reflecting them.
+UDP reads the 11-byte IPv4, 23-byte IPv6 or `8 + domain_length` header
+and extracts exactly one body, including an empty datagram. The server
+owns a normal backend line per destination on the client worker. It
+registers that line with its destination and the client's identities
+before submitting Init, current receiver pressure and the first body.
 
-UDP reads only each 11-byte IPv4, 23-byte IPv6 or `8 + domain_length` header, then
-extracts exactly one body, including empty datagrams. Every backend is an owned
-normal line on the client worker. It inherits the client's available identity
-and is initialized only after its association membership and destination are ready.
-TrojanServer borrows the client line and destroys only its own backends.
+Each paused backend contributes once to stopping new input from the
+carrier. The source resumes when all contributions clear. Client
+pressure on replies reaches every backend, including later additions.
+The decoder submits up to 64 datagrams per pass, preserving FIFO even
+after Pause. The bounded reader holds the remaining wire bytes until
+earlier deliveries settle. Later input follows the unread suffix.
 
-UDP input pressure is association-wide: each paused backend contributes once to
-stopping new carrier-source work. Resume occurs only after all contributions clear.
-The currently admitted input still completes every complete datagram in FIFO order,
-including more than 1,024 tiny or empty datagrams. Nested input is serialized behind
-older bytes; only an incomplete suffix remains after the dispatch. Client reply
-Pause propagates to every initialized backend source, including newly created
-backends. Callback-driven close stops processing and releases local ownership.
-
-Backend replies are framed and forwarded inline, before or after backend Est and
-under Pause, with no decoded-output queue or Est waiter. The first backend transport
-Est maps once to the client association; later backend Est does not repeat it.
-Receivers own finite in-flight headroom and their hard-limit close policy. If a
-selected backend closes during Init, permission notification or current delivery,
-the carrier association closes so an admitted datagram is not silently discarded.
-Backend-local errors outside decoding retain their local scope.
+The first backend Est maps once to the client association. Framed
+replies may precede Est or follow Pause. Each receiver enforces its
+own capacity. If the selected backend closes before or during a current
+datagram delivery, including during Init or a pressure notification,
+the carrier closes. Independent backend loss removes only that destination.
+A later datagram can create a replacement.
 
 | Retained work | Fixed limit |
 | --- | --- |
 | Initial/UDP wire input, including active head and cached headers | 2,162,950 bytes (2 MiB plus a 65,798-byte maximum frame) |
-| Temporary TCP Init/reentry ordering | 2 MiB logical bytes and 8 MiB queue charge |
+| Initial TCP body after header removal | 2 MiB logical bytes and 8 MiB queue charge |
 | Delayed fallback backlog | 2 MiB logical bytes and 8 MiB queue charge |
-| Zero-delay temporary replay ordering | 2 MiB logical bytes and 8 MiB queue charge |
+| Initial fallback replay at zero delay | 2 MiB logical bytes and 8 MiB queue charge |
 | Initial header cache | 320 actual bytes |
 | Incoming UDP body | 65,535 bytes |
 | Backend reply body | 65,535 bytes |
 
 Initial assembly permits a partial request followed by a full 2 MiB delivery.
 Consumed headers are removed before applying the selected path's body budget.
-Input fragmentation and synchronously consumed output have no 1,024-record cap.
-Incomplete UDP bodies and nested UDP input compact when retained buffer charge
-exceeds 8 MiB, including the active head. This
-preserves legal fragmented datagrams and byte order without changing the body
-limit. Complete datagrams continue through the existing extraction path.
+Fragments and admitted datagrams have no 1,024-record cap. Before yielding,
+waiting for more bytes or storing input while a wakeup is pending, the server compacts
+retained UDP input if its charge exceeds 8 MiB, including the active head.
+Compaction preserves byte order and the full datagram body limit.
+
 Equality passes; retained-state overflow closes the affected association. Direct
 opaque paths have no queue merely to impose a byte limit. These logical limits
 are independent of RAM profile, buffer geometry and pipe capacity.

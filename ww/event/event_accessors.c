@@ -7,7 +7,10 @@ void weventSetID(void *event, uint64_t id)
 
 void weventSetCallBack(void *event, wevent_cb callback)
 {
-    ((wevent_t *) event)->cb = callback;
+    wevent_t *ev = event;
+    if (callback != NULL && ev->event_type == WEVENT_TYPE_IO && ((wio_t *) ev)->closed)
+        return;
+    ev->cb = callback;
 }
 
 void weventSetPriority(void *event, int priority)
@@ -18,7 +21,12 @@ void weventSetPriority(void *event, int priority)
 
 void weventSetUserData(void *event, void *userdata)
 {
-    ((wevent_t *) event)->userdata = userdata;
+    wevent_t *ev = event;
+    // A pending close still belongs to the original consumer. Permit explicit
+    // detach, but never notify a replacement through the old registration.
+    if (userdata != NULL && ev->event_type == WEVENT_TYPE_IO && ((wio_t *) ev)->closed)
+        return;
+    ev->userdata = userdata;
 }
 
 wloop_t *weventGetLoop(const void *event)

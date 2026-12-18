@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import select
 import socket
 import struct
 import subprocess
@@ -55,6 +56,7 @@ class DnsFixture:
         self.spoof = spoof
         self.counts = {"udp": 0, "tcp": 0}
         self.names = {}
+        self.query_types = {}
         self.sources = {}
         self.tcp_prefixes = []
         self.lock = threading.Lock()
@@ -84,6 +86,7 @@ class DnsFixture:
         with self.lock:
             self.counts[network] += 1
             count = self.names[name, network] = self.names.get((name, network), 0) + 1
+            self.query_types.setdefault(name, set()).add(question[-4:-2])
             self.sources.setdefault((name, network), set()).add(peer[0])
         if name.startswith("pending") or name.startswith("timeout"):
             return None
@@ -231,17 +234,74 @@ def complete_roundtrip(peer, name):
     require(exact(peer, len(body)) == body, f"echo mismatch for {name}")
 
 
+def udp_relay(control):
+    control.sendall(b"\x05\x01\x00")
+    require(exact(control, 2) == b"\x05\x00")
+    control.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+    reply = exact(control, 10)
+    assert reply[:4] == b"\x05\x00\x00\x01", "UDP association failed"
+    return (socket.inet_ntoa(reply[4:8]), struct.unpack(">H", reply[8:10])[0])
+
+
+def fixed_udp_nodes(mode, endpoint):
+    """The SOCKS request gives a different endpoint from the one selected during Router replay."""
+    policy = {"resolve": True, "mode": mode, "strategy": "only-ipv4"}
+    if mode == "direct":
+        policy["servers"] = [endpoint]
+    return [
+        node("udp-in", "TcpUdpListener", {"address": HOST, "port": APP + 20}, "udp-socks"),
+        node("udp-socks", "Socks5Server", {"no-auth": True, "connect": False, "udp": True,
+                                           "ipv4": HOST}, "udp-router"),
+        node("udp-router", "Router", {"rules": [
+            {"network": "udp", "protocol": "http1", "destination-port": APP + 23, "target": "udp-wait"},
+            {"network": "udp", "protocol": "http1", "target": "udp-name"}]}, "udp-numeric"),
+        node("udp-numeric", "UdpConnector", {"address": HOST, "port": SERVICE}),
+        node("udp-name", "UdpConnector", {"address": "fixed-udp.test", "port": SERVICE, "dns-behaviour": policy}),
+        node("udp-wait", "UdpConnector", {"address": "pending-udp.test", "port": SERVICE, "dns-behaviour": policy}),
+    ]
+
+
+def check_fixed_udp(process, dns):
+    """Force a payload-dependent route for numeric, resolved and canceled fixed peers."""
+    with connect_when_ready(process, (HOST, APP + 20), deadline=time.monotonic() + 8,
+                            failure=lambda: AssertionError("fixed UDP runtime exited")) as control, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as backend, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        control.settimeout(5)
+        client.settimeout(5)
+        backend.bind((HOST, SERVICE))
+        relay = udp_relay(control)
+        http = b"GET / HTTP/1.1\r\nHost: route.test\r\n\r\n"
+        for index, first in enumerate((b"\x00numeric", http, http)):
+            port = APP + 21 + index
+            target = b"\x00\x00\x00\x01" + socket.inet_aton(DIRECT_SOURCE) + struct.pack(">H", port)
+            sender = b"\x00\x00\x00\x01" + socket.inet_aton(HOST) + struct.pack(">H", SERVICE)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as requested:
+                requested.bind((DIRECT_SOURCE, port))
+                for body in (first, b"later"):
+                    client.sendto(target + body, relay)
+                    if index == 2:
+                        wait_query(dns, "pending-udp.test")
+                        return  # Cancel while this destination is still awaiting its answer.
+                    ready, _, _ = select.select([backend, requested], [], [], 5)
+                    require(ready == [backend], f"fixed datagram used the wrong recipient for {body!r}")
+                    data, peer = backend.recvfrom(1024)
+                    require(data == body, "fixed datagram payload changed")
+                    backend.sendto(body, peer)
+                    received, _ = client.recvfrom(1024)
+                    require(received == sender + body, f"wrong sender in SOCKS reply: {received!r}")
+                if index == 1:
+                    require(("fixed-udp.test", "udp") in dns.names, "configured DNS policy did not resolve the peer")
+                    require(dns.query_types["fixed-udp.test"] == {b"\x00\x01"},
+                            "delayed lookup lost the selected IPv4-only policy")
+
+
 def udp_application(process, name, numeric=False):
     """A SOCKS UDP application uses the combined owner's UDP child/provider."""
     with connect_when_ready(process, (HOST, APP), deadline=time.monotonic() + 8,
                             failure=lambda: AssertionError("UDP application runtime exited")) as control:
         control.settimeout(5)
-        control.sendall(b"\x05\x01\x00")
-        require(exact(control, 2) == b"\x05\x00")
-        control.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
-        reply = exact(control, 10)
-        assert reply[:4] == b"\x05\x00\x00\x01", "UDP association failed"
-        relay = (socket.inet_ntoa(reply[4:8]), struct.unpack(">H", reply[8:10])[0])
+        relay = udp_relay(control)
         address = b"\x01" + socket.inet_aton(name) if numeric else b"\x03" + bytes([len(name)]) + name.encode()
         header = b"\x00\x00\x00" + address + struct.pack(">H", SERVICE)
         body = b"combined provider UDP application"
@@ -307,7 +367,13 @@ def config(mode, endpoint):
     elif mode in ("chain", "chain-sniff", "pinned", "rejected"):
         settings["dns-next"] = "dns-out"
         nodes += [node("dns-out", "BlackHole", {"mode": "active"}) if mode == "rejected" else connector("dns-out")]
-        if mode == "pinned":
+        if mode == "rejected":
+            # Compare a command refused during next Init with a DNS route
+            # refused on its own worker turn after the stream was admitted.
+            nodes += [node("reject-in", "TcpListener", {"address": HOST, "port": APP + 10}, "reject-socks"),
+                      node("reject-socks", "Socks5Server", {"no-auth": True, "connect": True}, "reject-out"),
+                      node("reject-out", "BlackHole", {"mode": "active"})]
+        elif mode == "pinned":
             nodes[-1]["settings"].update({"address": HOST, "port": NATIVE})
         elif mode == "chain-sniff":
             settings["dns-next"] = "dns-router"
@@ -538,7 +604,8 @@ def run_tcp_dispatch(binary, splice):
 
 
 def main():
-    binary, mode = sys.argv[1:]
+    binary, mode = sys.argv[1:3]
+    fixed_udp = "--check-fixed-udp" in sys.argv[3:]
     if mode.startswith("tcp-dispatch-"):
         return run_tcp_dispatch(binary, mode == "tcp-dispatch-splice")
     if mode.startswith("udp-balancing-"):
@@ -572,7 +639,8 @@ def main():
         echo.bind((HOST, SERVICE))
         echo.listen()
         direct_sources, vpn_sources = [], []
-        DnsFixture.start(serve_echo, echo, direct_sources)
+        if mode != "rejected":
+            DnsFixture.start(serve_echo, echo, direct_sources)
         if embedded and consumer == "combined":
             udp_echo = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             udp_echo.bind((HOST, SERVICE))
@@ -604,6 +672,8 @@ def main():
             nodes = embedded_config(consumer, mode, endpoint)
         else:
             nodes = config("direct" if mode == "isolation" else mode, endpoint)
+        if fixed_udp:
+            nodes += fixed_udp_nodes(mode, endpoint)
         if mode == "isolation":
             second = DnsFixture(stack, HOST, DNS + 4, answer="127.0.0.2")
             echo2 = stack.enter_context(socket.socket())
@@ -626,6 +696,8 @@ def main():
             for name in ("server.crt", "server.key"):
                 shutil.copyfile(Path(__file__).parent / "speedtests/_shared" / name, root / name)
         with Process([binary], cwd=root, log_path=root / "stdout.log", cleanup_signal=signal.SIGTERM) as process:
+            if fixed_udp:
+                check_fixed_udp(process, native if mode == "native" else fixture)
             if embedded and mode == "disabled":
                 roundtrip(process, HOST, numeric=True)
                 with request(process, "disabled.test") as peer:
@@ -646,15 +718,36 @@ def main():
                 print(f"{consumer}: disabled lookup preserved numeric destinations and made no DNS queries")
                 return 0
             if mode == "rejected":
+                with request(process, "refused.test", APP + 10) as peer:
+                    require(exact(peer, 10) == b"\x05\x01\x00\x01" + bytes(6),
+                            "synchronous route rejection did not return one SOCKS failure")
+                    require(peer.recv(1) == b"", "synchronous refusal kept the application open")
                 with request(process, "blocked.test") as peer:
+                    # SOCKS reports stream admission. The queued DNS lookup
+                    # must then fail closed without a second command reply.
+                    require(exact(peer, 10) == b"\x05\x00\x00\x01" + bytes(6),
+                            "CONNECT admission did not precede the queued DNS lookup")
                     try:
-                        reply = peer.recv(10)
+                        peer.sendall(b"unresolved target must not be delivered")
+                    except (ConnectionResetError, BrokenPipeError):
+                        pass
+                    try:
+                        require(peer.recv(1) == b"", "rejected DNS route returned bytes or a second reply")
                     except ConnectionResetError:
-                        reply = b""
-                    assert len(reply) < 2 or reply[:2] != b"\x05\x00", "rejected route resolved"
-                assert fixture.counts == native.counts == {"udp": 0, "tcp": 0}, "route rejection escaped"
+                        pass
                 process.send_signal(signal.SIGTERM)
                 require(process.wait(timeout=8) == 128 + signal.SIGTERM)
+                require(fixture.counts == native.counts == {"udp": 0, "tcp": 0}, "route rejection escaped")
+                # No service thread consumes the listener backlog in this case.
+                # Check it after shutdown so a late connect cannot escape.
+                echo.setblocking(False)
+                try:
+                    unexpected, _ = echo.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    unexpected.close()
+                    raise AssertionError("rejected DNS route reached the application service")
                 return 0
             roundtrip(process, "udp.test")
             roundtrip(process, "tcp.test")

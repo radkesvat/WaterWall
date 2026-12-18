@@ -77,12 +77,18 @@ void streamtopacketsForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
         lineReuseBuffer(packet_line, packet);
         return;
     }
-    tunnelNextUpStreamPayload(t, packet_line, packet);
+    const streamtopackets_lstate_t *ls = lineGetState(stream_line, t);
+    assert(tunnelDispatchCanStartBatch(packet_line));
+    lineDeliverRoutedPayload(packet_line,
+                             tunnelNextUpStreamPayload,
+                             t,
+                             packet,
+                             ipv4streamInputCopyRoute(ls->read_input.active.packet_route));
 }
 
 // Builds and sends a heartbeat pong. The on-wire format is a raw concatenation of IPv4 packets, so
 // the pong is itself a fully valid IPv4 packet tagged with kHeartbeatProtocol and a 0xDD payload.
-bool streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
+void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
 {
     buffer_pool_t *pool = lineGetBufferPool(stream_line);
     sbuf_t        *buf  = bufferpoolGetBestFit(pool, kHeartbeatPacketSize, bufferpoolGetLargeBufferPadding(pool));
@@ -102,6 +108,13 @@ bool streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
 
     memorySet(raw + IP_HLEN, kSensitivePongByte, kSensitivePayloadSize);
 
-    tunnelPrevDownStreamPayload(t, stream_line, buf);
-    return lineIsAlive(stream_line);
+    const streamtopackets_lstate_t *ls = lineGetState(stream_line, t);
+    assert(tunnelDispatchCanStartBatch(stream_line));
+    if (streamtopacketsPublishedGeneration(tunnelGetState(t)) != ls->source_generation)
+    {
+        lineReuseBuffer(stream_line, buf);
+        return;
+    }
+    lineDeliverRoutedPayload(
+        stream_line, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(ls->read_input.active.reply_route));
 }

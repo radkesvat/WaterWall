@@ -16,18 +16,7 @@ static bool ptcReceiveCreditFailureLocked(ptc_lstate_t *ls, const char *reason)
     ls->rx_uncredited   = 0;
     ls->read_paused_len = 0;
 
-    if (lineIsAlive(ls->line))
-    {
-        const line_task_submit_result_e result = lineScheduleTask(ls->line, ptcCloseLineTask, ls->tunnel, NULL);
-        if (result == kLineTaskSubmitRejectedSettled)
-        {
-            discard ptcRequiredControlRefusedLocked(ls, "receive-credit failure close");
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitAcceptedAsync);
-        }
-    }
+    discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "receive-credit failure close");
     return false;
 }
 

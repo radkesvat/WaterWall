@@ -71,21 +71,20 @@ void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
     memoryZeroAligned32(ts, tunnelGetCorrectAlignedStateSize(sizeof(*ts)));
 }
 
-static bool socks5serverControlHasUpstreamPeer(const socks5server_lstate_t *ls)
+void socks5serverCleanup(tunnel_t *t, line_t *line)
 {
-    return ls->next_initialized;
-}
+    socks5server_lstate_t *ls = lineGetState(line, t);
+    if (ls->kind == kSocks5ServerLineKindControlTcp)
+    {
+        udplistener_dynamic_endpoint_handle_t handle = socks5serverDetachUdpAssociation(t, ls);
+        socks5server_tstate_t                *ts     = tunnelGetState(t);
+        if (udplistenerDynamicEndpointHandleIsValid(handle) && ts->dynamic_provider.close != NULL)
+            ts->dynamic_provider.close(ts->dynamic_provider.instance, handle);
+    }
+    else if (ls->kind == kSocks5ServerLineKindUdpRemote)
+        socks5serverDetachRemoteFromClient(ls);
 
-static void socks5serverMarkControlFinishedSide(socks5server_lstate_t *ls, socks5server_close_origin_t origin)
-{
-    if (origin == kSocks5ServerCloseFromPrev)
-    {
-        ls->prev_finished = true;
-    }
-    else if (origin == kSocks5ServerCloseFromNext)
-    {
-        ls->next_finished = true;
-    }
+    socks5serverLinestateDestroy(ls);
 }
 
 void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_origin_t origin, int reply_code,
@@ -93,57 +92,30 @@ void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_ori
 {
     socks5serverRequireCurrentLineWorker(l, "control close");
     socks5server_lstate_t *ls = lineGetState(l, t);
-
     assert(origin != kSocks5ServerCloseInternal || ls->phase != kSocks5ServerPhaseClosing);
+    const bool opened = ls->next_initialized;
+    assert(origin != kSocks5ServerCloseFromNext || opened);
 
-    bool has_peer = socks5serverControlHasUpstreamPeer(ls);
-    assert(origin != kSocks5ServerCloseFromNext || has_peer);
-
-    bool connect_starting = ls->phase == kSocks5ServerPhaseConnectStarting;
-    bool close_next       = origin != kSocks5ServerCloseFromNext && has_peer;
-    bool close_prev       = origin != kSocks5ServerCloseFromPrev;
-    bool send_reply = close_prev && reply_code >= 0 && ! ls->connect_reply_sent && (connect_starting || ! has_peer);
-
-    socks5serverMarkControlFinishedSide(ls, origin);
-
+    const bool reply_due = origin != kSocks5ServerCloseFromPrev && reply_code >= 0 && ! ls->connect_reply_sent &&
+                           (ls->phase == kSocks5ServerPhaseConnectStarting || ! opened);
     ls->phase = kSocks5ServerPhaseClosing;
-    lineRef(l);
-
-    udplistener_dynamic_endpoint_handle_t handle = socks5serverDetachUdpAssociation(t, ls);
-
-    if (send_reply || final_reply != NULL)
+    if (reply_due || final_reply != NULL)
     {
         sbuf_t *reply =
             final_reply != NULL ? final_reply : socks5serverCreateCommandReply(l, (uint8_t) reply_code, NULL);
         ls->connect_reply_sent = true;
         tunnelPrevDownStreamPayload(t, l, reply);
-        if (! lineIsAlive(l) || ls->kind != kSocks5ServerLineKindControlTcp)
-            goto done;
     }
-
-    bool send_next_finish = close_next && ! ls->next_finished;
-    bool send_prev_finish = close_prev && ! ls->prev_finished;
-
-    socks5serverLinestateDestroy(ls);
-
-    if (send_next_finish)
+    if (origin == kSocks5ServerCloseInternal)
     {
-        tunnelNextUpStreamFinish(t, l);
+        tunnelCloseFrom(t, l, socks5serverCleanup);
+        return;
     }
-
-    if (send_prev_finish && lineIsAlive(l))
-    {
+    socks5serverCleanup(t, l);
+    if (origin == kSocks5ServerCloseFromNext)
         tunnelPrevDownStreamFinish(t, l);
-    }
-
-done:
-    lineUnref(l);
-
-    /* A UDP control line has no next peer. Close its relay endpoint after
-     * settling the exact control line and any owed prev notification. */
-    socks5server_tstate_t *ts = tunnelGetState(t);
-    if (udplistenerDynamicEndpointHandleIsValid(handle) && ts->dynamic_provider.close != NULL)
-        ts->dynamic_provider.close(ts->dynamic_provider.instance, handle);
+    else if (opened)
+        tunnelNextUpStreamFinish(t, l);
 }
 
 void socks5serverCloseControlLineFromUpstream(tunnel_t *t, line_t *l)
@@ -194,14 +166,9 @@ static line_t **socks5serverDetachUdpRemotes(tunnel_t *t, socks5server_lstate_t 
         remote_ls->client_line_ref_held = false;
         remote_ls->phase                = kSocks5ServerPhaseClosing;
     }
+    socks5server_remote_map_t_drop(&client_ls->udp_remote_lines);
+    client_ls->udp_remote_lines = socks5server_remote_map_t_init();
     return remotes;
-}
-
-static void socks5serverFinishUdpRemote(tunnel_t *t, line_t *remote)
-{
-    socks5serverLinestateDestroy(lineGetState(remote, t));
-    tunnelNextUpStreamFinish(t, remote);
-    lineDestroy(remote);
 }
 
 static void socks5serverFinishDetachedUdpRemotes(tunnel_t *t, line_t **remotes, size_t count)
@@ -209,8 +176,8 @@ static void socks5serverFinishDetachedUdpRemotes(tunnel_t *t, line_t **remotes, 
     for (size_t i = 0; i < count; ++i)
     {
         line_t *remote = remotes[i];
-        if (lineIsAlive(remote))
-            socks5serverFinishUdpRemote(t, remote);
+        if (lineCanStartWork(remote, t))
+            tunnelCloseFrom(t, remote, socks5serverCleanup);
         lineUnref(remote);
     }
     memoryFree(remotes);
@@ -226,8 +193,7 @@ void socks5serverRejectUdpClientLine(tunnel_t *t, line_t *client_l)
 
     size_t   count;
     line_t **remotes = socks5serverDetachUdpRemotes(t, client_ls, &count);
-    socks5serverLinestateDestroy(client_ls);
-    socks5serverLinestateInitialize(client_ls, t, client_l, kSocks5ServerLineKindRejected);
+    client_ls->kind  = kSocks5ServerLineKindRejected;
     socks5serverFinishDetachedUdpRemotes(t, remotes, count);
 }
 
@@ -238,12 +204,13 @@ static void socks5serverCloseUdpClientLineInternal(tunnel_t *t, line_t *client_l
     socks5server_lstate_t *client_ls = lineGetState(client_l, t);
     size_t                 count;
     line_t               **remotes = socks5serverDetachUdpRemotes(t, client_ls, &count);
-    socks5serverLinestateDestroy(client_ls);
-
-    /* The client never initialized next, and provider-originated Finish
-     * already closed prev. For a local close, settle prev before the remotes. */
+    client_ls->kind                = kSocks5ServerLineKindRejected;
+    /* Close the exact client first. Its detached remote snapshot keeps
+     * independent Finish callbacks safe until the last release. */
     if (close_prev)
-        tunnelPrevDownStreamFinish(t, client_l);
+        tunnelCloseFrom(t, client_l, socks5serverCleanup);
+    else
+        socks5serverCleanup(t, client_l);
     socks5serverFinishDetachedUdpRemotes(t, remotes, count);
 }
 
@@ -262,8 +229,7 @@ void socks5serverCloseUdpRemoteLine(tunnel_t *t, line_t *remote_l)
     socks5serverRequireCurrentLineWorker(remote_l, "UDP remote close");
     socks5server_lstate_t *remote_ls = lineGetState(remote_l, t);
 
-    lineRef(remote_l);
+    remote_ls->phase = kSocks5ServerPhaseClosing;
     socks5serverDetachRemoteFromClient(remote_ls);
-    socks5serverFinishUdpRemote(t, remote_l);
-    lineUnref(remote_l);
+    tunnelCloseFrom(t, remote_l, socks5serverCleanup);
 }

@@ -18,7 +18,9 @@ waterwall.framed_v2_splice_true. Limiter variants:
 waterwall.framed_softiplimiter_{vless,trojan}_splice_{false,true} and
 waterwall.framed_speedlimit_{line,worker,all}_splice_{false,true}; identity replay,
 token-limited TCP integrity, pipe-to-pipe splitting and endpoint splice policy.
-ConnectionFisher: waterwall.framed_connectionfisher_splice_{false,true}; winner relay and setup retirement."""
+ConnectionFisher: waterwall.framed_connectionfisher_splice_{false,true}; winner relay and setup retirement.
+waterwall.framed_observer_splice_{false,true} checks the normal Template and LoggerTunnel
+relay path, split file output and active BlackHole rejection. Both relays require ordinary reads."""
 import concurrent.futures
 import json
 from pathlib import Path
@@ -114,6 +116,14 @@ def run(binary, mode, enabled):
                   "next": "backend", "settings": settings}, connector_node("backend", BACKEND_PORT)]
         prefix = (b"\0" + bytes(range(16)) if mode == "softiplimiter_vless" else
                   bytes(range(28)).hex().encode() + b"\r\n" if softiplimiter else b"")
+    elif mode == "observer":
+        nodes = [listener_node("app", APP_PORT, "relay"),
+                 {"name": "relay", "type": "Template", "next": "trace"},
+                 {"name": "trace", "type": "LoggerTunnel", "settings": {"mode": "file"},
+                  "next": "backend"}, connector_node("backend", BACKEND_PORT),
+                 listener_node("peer", PEER_PORT, "sink"),
+                 {"name": "sink", "type": "BlackHole", "settings": {"mode": "active"}}]
+        prefix = b""
     elif mode == "connectionfisher":
         nodes = [listener_node("app", APP_PORT, "client"),
                  {"name": "client", "type": "ConnectionFisherClient", "next": "carrier",
@@ -227,6 +237,12 @@ def run(binary, mode, enabled):
                         require(exact(client, 25) == b"watchdog replies received", "timely pong stopped watchdog pings")
                     client.shutdown(socket.SHUT_RDWR)
                     future.result(timeout=20)
+                if mode == "observer":
+                    with socket.create_connection((HOST, PEER_PORT), timeout=3) as rejected:
+                        require(rejected.recv(1) == b"", "active sink did not close during Init")
+                    require((root / "trace-up.txt").read_bytes() == early + data, "upstream log changed")
+                    require((root / "trace-down.txt").read_bytes() == early[::-1] + data[::-1],
+                            "downstream log changed")
                 process.send_signal(signal.SIGTERM)
                 require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean framed shutdown")
                 calls = list(successful_calls((root / "splice.log").read_text()))
@@ -239,13 +255,13 @@ def run(binary, mode, enabled):
                             outputs.add("up")
                         if endpoints.startswith(f"{HOST}:{APP_PORT}->"):
                             outputs.add("down")
-                if enabled:
+                if enabled and mode != "observer":
                     assert outputs == {"up", "down"}, f"missing endpoint splice outputs: {outputs}"
                     if speedlimit:
                         assert any(re.match(r"splice\(\d+<pipe:\[\d+\]>, NULL, \d+<pipe:", call)
                                    for call in calls), "throttling never split a private pipe"
                 else:
-                    assert not calls, "disabled chain used successful splice I/O"
+                    assert not calls, "disabled or ineligible chain used successful splice I/O"
 
 
 if __name__ == "__main__":

@@ -1,26 +1,46 @@
 #pragma once
 
-#include "buffer_queue.h"
+#include "buffer_budget.h"
 #include "buffer_stream.h"
+#include "routed_payload.h"
+#include "wloop.h"
 
 enum
 {
     kIpv4StreamNestedBytes      = 128U * 1024U,
     kIpv4StreamNestedCharge     = 2U * 1024U * 1024U,
-
-    kIpv4StreamIncompleteCharge = 128U * 1024U
+    kIpv4StreamIncompleteCharge = 128U * 1024U,
+    kIpv4StreamDeferredBytes    = 16U * 1024U * 1024U,
+    kIpv4StreamDeferredCharge   = 16U * 1024U * 1024U,
+    kIpv4StreamTurnPackets      = 64
 };
 
-/* Stable, owner-worker storage. The current outer delivery is processed
- * synchronously; only additional nested deliveries use this bounded FIFO.
- * A popped nested delivery keeps its reservation until its complete packets
- * have been consumed. No tunnel callbacks or line lifetime decisions occur here. */
+/* A complete input can outlive its delivery frame. Preserve each read's
+ * independent packet route and, for heartbeat replies, its carrier route. */
+typedef struct ipv4stream_batch_s
+{
+    struct ipv4stream_batch_s *next;
+    sbuf_t                    *buf;
+    routing_context_t         *packet_route;
+    routing_context_t         *reply_route;
+    buffer_budget_cost_t       cost;
+} ipv4stream_batch_t;
+
+/* The node owns execution and pressure. A deferred callback lives in the
+ * parser slot and is canceled before its carrier detaches. The popped nested
+ * batch keeps its charge until its last complete packet has been handed off. */
 typedef struct ipv4stream_input_s
 {
-    buffer_queue_t              pending;
-    buffer_budget_t             budget;
-    buffer_budget_reservation_t active;
-    bool                        draining;
+    ipv4stream_batch_t *head;
+    ipv4stream_batch_t *tail;
+    ipv4stream_batch_t  active;
+    buffer_budget_t     budget;
+    wloop_deferred_t    wake;
+    tunnel_t           *owner;
+    line_t             *carrier;
+    sbuf_t             *ready;
+    bool                draining;
+    bool                paused;
 } ipv4stream_input_t;
 
 typedef enum ipv4stream_input_result_e
@@ -35,11 +55,17 @@ void ipv4streamInputInit(ipv4stream_input_t *input);
 void ipv4streamInputDestroy(ipv4stream_input_t *input);
 void ipv4streamInputReset(ipv4stream_input_t *input);
 
-/* Takes buf except on Rejected. Empty input is recycled. Drain begins the
- * caller-owned extraction loop; Queued must return to the existing drain. */
-ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer_stream_t *stream, sbuf_t *buf);
+/* Takes buf except on Rejected. A queued delivery follows every earlier
+ * byte including the current batch's incomplete suffix. */
+ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer_stream_t *stream, sbuf_t *buf,
+                                               line_t *packet_line, line_t *reply_line);
+void                      ipv4streamInputAdvance(ipv4stream_input_t *input, buffer_stream_t *stream);
 
-/* Call only after extraction needs more bytes, and after validating all callback
- * lifetime/association changes. Compacts incomplete storage and advances one
- * queued delivery. False finishes the drain and clears draining. */
-bool ipv4streamInputAdvance(ipv4stream_input_t *input, buffer_stream_t *stream);
+/* Retain a large batch in place instead of expanding it into thousands of
+ * worker dispatch records. A false result leaves all storage in the parser
+ * for the node's carrier-close path. After the last packet the same wake
+ * can wait to release a reader hold. The next read becomes a new active
+ * batch and assumes responsibility for that release. */
+bool ipv4streamInputDefer(ipv4stream_input_t *input, buffer_stream_t *stream, tunnel_t *owner, line_t *carrier,
+                          WLoopDeferredFn run);
+routing_context_t *ipv4streamInputCopyRoute(const routing_context_t *route);

@@ -93,8 +93,9 @@ whichever is smaller. Divide `1572864` by `send-mtu`, round down and cap at
 1024. With FEC, multiply by the data fraction of a complete block, round down
 again and keep at least one segment. At MTU 1500 the default is 1024 without
 FEC, 787 with 10+3 and 682 with 4+2. Explicit `kcp-send-window` values
-override this estimate. Very large bursts can fill a direct pair's 2 MiB
-nested-input queue and close the session.
+override this estimate. Large bursts can increase memory use while datagrams
+wait for delivery. Once the worker delivers input, KCP closes the affected
+line if its internal queue exceeds 2 MiB of payload or 8 MiB of buffer charge.
 
 Estimate the window in each direction from the target payload rate and the
 round-trip time (RTT). At 100 Mbit/s and 50 ms, the sender needs about
@@ -129,7 +130,7 @@ input triggers a flush during ACK-only retention.
 - `KcpServer` is intended to be paired with `KcpClient`.
 - FEC must be enabled on both peers with matching shard settings.
 - The previous node should preserve packet boundaries.
-- `DownStreamInit` is disabled; service lines are created through the upstream handshake.
+- Service Init travels upstream after a matching CONFIRM. Each service reports readiness downstream to its carrier.
 - Worker shutdown cancels timers and drains every owned service/session immediately.
 
 ## Implementation details
@@ -151,7 +152,7 @@ This node expects the previous side of the chain to provide packet-preserving tr
 
 Incoming Init initializes the borrowed UDP carrier only. A HELLO, CHALLENGE,
 CONFIRM, READY exchange with independent 128-bit nonces establishes each session.
-The service branch receives Init exactly once after a matching CONFIRM. Each
+The server submits one service Init after a matching CONFIRM. Each
 session owns a distinct service line while its KCP/FEC state survives separately
 from that line.
 
@@ -172,12 +173,11 @@ session/service identities while old sessions can continue acknowledging retries
 This per-carrier cap is not a process-wide KCP/FEC heap budget.
 
 Incoming KCP records carry a one-byte internal frame flag. Replies are chunked,
-framed and sent through KCP toward the previous side. Carrier Est is remembered
-and delivered once to each live service whose Init has begun. Each service
-also relays its first Est to the carrier. These callbacks report transport
-readiness independently of KCP handshake progress. KCP/FEC callbacks stage
-output before neighboring tunnels run, and nested input is serialized with
-finite byte/allocation-charge admission.
+framed and sent through KCP toward the previous side. Each service
+reports its first Est downstream to the carrier. Service data can follow a
+queued Init and does not wait for Est. KCP/FEC callbacks stage
+output before neighboring tunnels run. KCP processes any input held in its
+internal queue in order.
 
 #### Internal frame flags
 
@@ -271,8 +271,8 @@ during the handshake. Allow time for data ACKs, any retransmissions and the
 CLOSE exchange. An idle session with no KCP work sleeps until a keepalive,
 receive timeout or new input.
 
-Service Finish detaches and destroys the owned service line immediately while
-its independent session keeps accepted output. From that first closing event,
+On service Finish, the server detaches the service and clears its state.
+The independent session keeps accepted output. From that first closing event,
 the session has one fixed negotiated interval D to acknowledge earlier data,
 then enqueue CLOSE once and wait for KCP acknowledgment of CLOSE itself. A flush
 alone never confirms close. Timeout settles sending as unconfirmed.
@@ -307,9 +307,9 @@ operation, carrier Pause/Resume notifications, including repeats, are relayed to
 a service only when its local KCP hold is absent. Local pressure transitions
 notify that service only while the carrier is not paused; neither reason can
 release the other's hold.
-After Init, if either hold remains and the service has yet to receive Pause,
-the server delivers it. When notifying multiple services, the server rechecks
-each service's current holds before calling it.
+If either hold is active when the server submits service Init, it submits
+the missing Pause next. Each service receives the shared signals in order.
+A Resume submitted during Init follows any earlier Pause.
 
 In the other direction, each service's latest Pause/Resume controls its own
 hold on carrier reads. Repeated Pause leaves a single hold for that service,

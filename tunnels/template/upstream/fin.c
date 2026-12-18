@@ -4,8 +4,8 @@
 
 void templateTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
-    /* This template borrows l. Retire any local state before forwarding and
-     * settle this direction synchronously; never reflect or queue its Finish.
-     * Only the actual creator destroys the exact normal line. */
+    /* A received Finish owns this slot's cleanup. A local error elsewhere
+     * would use tunnelCloseFrom(t, l, templateLinestateDestroy) instead. */
+    templateLinestateDestroy(t, l);
     tunnelNextUpStreamFinish(t, l);
 }

@@ -94,6 +94,8 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     uint64_t                       now_ms                                       = wloopNowMonotonicMS(getWorkerLoop(0));
 
     mutexLock(&ts->control_mutex);
+    /* Worker 0 clears write_admitted and the control line together on
+     * both local close and received Finish, before scheduling a retry. */
     if (UNLIKELY(! authenticationclientRequestMayBeSentLocked(ts, request_type)))
     {
         if (ts->verbose)
@@ -166,7 +168,7 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     if (brotli)
         authenticationCodecEncode(message, kAuthenticationClientRequestEnvelopeHeaderSize, ts->compression_min_bytes);
     tunnelNextUpStreamPayload(t, line, message);
-    bool alive = lineIsAlive(line);
+    bool alive = lineCanStartWork(line, t);
     if (UNLIKELY(! alive) && ts->verbose)
     {
         LOGD("AuthenticationClient: control line closed while sending %s request correlation-id=%u",
@@ -296,15 +298,12 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
 bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authenticationclient_lstate_t *ls)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    assert(! ls->processing_responses);
-    ls->processing_responses = true;
 
     while (true)
     {
         uint32_t message_body_len = 0;
         if (! authenticationclientReadMessageHeader(ls, &message_body_len))
         {
-            ls->processing_responses = false;
             return true;
         }
 
@@ -333,7 +332,6 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
         const size_t message_len = (size_t) kAuthenticationClientMessageHeaderSize + (size_t) message_body_len;
         if (bufferstreamGetLength(&ls->read_stream) < message_len)
         {
-            ls->processing_responses = false;
             return true;
         }
 
@@ -380,27 +378,24 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
             const uint32_t response_data_len = GET_BE32(frame + 1 + kAuthenticationClientCorrelationIdSize);
             const uint8_t *response_data     = frame + kAuthenticationClientResponseHeaderSize;
 
-            authenticationclientHandleResponseFrame(t,
-                                                    l,
-                                                    response_type,
-                                                    correlation_id,
-                                                    response_data,
-                                                    response_data_len,
-                                                    config_revision,
-                                                    stats_revision,
-                                                    received_at_ms);
-
-            const uint32_t consumed = kAuthenticationClientResponseHeaderSize + response_data_len;
-            offset += consumed;
-            remaining -= consumed;
-
-            if (UNLIKELY(! lineIsAlive(l)))
+            if (! authenticationclientHandleResponseFrame(t,
+                                                          l,
+                                                          response_type,
+                                                          correlation_id,
+                                                          response_data,
+                                                          response_data_len,
+                                                          config_revision,
+                                                          stats_revision,
+                                                          received_at_ms))
             {
                 if (compressed)
                     memorySecureZero(sbufGetMutablePtr(payload), sbufGetLength(payload));
                 bufferpoolReuseBuffer(pool, payload);
                 return false;
             }
+            const uint32_t consumed = kAuthenticationClientResponseHeaderSize + response_data_len;
+            offset += consumed;
+            remaining -= consumed;
         }
 
         if (compressed)

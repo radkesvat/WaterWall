@@ -41,16 +41,22 @@ void packetsplitstreamTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
     tunnelBindDown(t, state->up_tunnel);
     tunnelBind(t, state->down_tunnel);
     tunnelchainInsert(chain, t);
+    if (startupFailurePending())
+        return;
 
     if (state->down_tunnel->chain != NULL)
     {
-        tunnelchainCombine(state->down_tunnel->chain, chain);
+        if (state->down_tunnel->chain != chain)
+            tunnelchainCombine(state->down_tunnel->chain, chain);
     }
     else
     {
         state->down_tunnel->onChain(state->down_tunnel, chain);
     }
+    if (startupFailurePending())
+        return;
 
+    // A successful merge may have consumed the original chain.
     chain = tunnelGetChain(t);
 
     if (state->up_tunnel->chain != NULL)
@@ -64,6 +70,8 @@ void packetsplitstreamTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
     {
         state->up_tunnel->onChain(state->up_tunnel, chain);
     }
+    if (startupFailurePending())
+        return;
 
     // Each branch may insert internal tunnels in front of itself while chaining;
     // drive the branch entries bound directly below us, not the raw instances.

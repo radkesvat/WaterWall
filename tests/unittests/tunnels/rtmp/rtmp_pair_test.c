@@ -432,6 +432,36 @@ static void testProfileMismatch(void)
     requireNegotiationRejected("waterwall", "tunnel", kNegotiationFailedResult);
 }
 
+static void testQueuedInput(void)
+{
+    static const uint8_t bytes[] = {'A', 'B'};
+    openPair("waterwall", "tunnel", 256 * 1024);
+    pair.accept_publication = true;
+    pump(4096);
+    expectOutput(kServer, bytes, 2);
+    rtmp_session_t *client = pair.peers[kClient];
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(client, bytes + i, 1), "queue application byte");
+        pump(4096);
+        TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, pair.received[kServer], i + 1, "queued plaintext was not delivered");
+    }
+    requireComplete();
+    closePair();
+
+    openPair("waterwall", "tunnel", 256 * 1024);
+    const uint8_t   version = 3;
+    rtmp_session_t *server  = pair.peers[kServer];
+    bool            progress;
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 rtmpSessionQueueCarrier(server, &version, 1) && rtmpSessionPendingRx(server) == 1,
+                 "queued carrier byte was not charged");
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 rtmpSessionStep(server, 0, &progress) && progress && rtmpSessionPendingRx(server) == 0,
+                 "queued carrier byte was not decoded");
+    closePair();
+}
+
 static void testSessionAdmission(void)
 {
     const uint8_t byte = 0xff;
@@ -481,5 +511,6 @@ int main(void)
     TEST_RUN_CASE(testDecodedEntryLimit);
     TEST_RUN_CASE(testProfileMismatch);
     TEST_RUN_CASE(testSessionAdmission);
+    TEST_RUN_CASE(testQueuedInput);
     return 0;
 }

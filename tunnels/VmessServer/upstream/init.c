@@ -7,7 +7,7 @@ void vmessserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, line);
+        tunnelCloseFrom(t, line, NULL);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);

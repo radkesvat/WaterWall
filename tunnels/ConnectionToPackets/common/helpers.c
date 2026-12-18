@@ -176,7 +176,9 @@ void ctpDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
             return;
         }
 
-        ctpCloseLineTowardPrevWithoutDrain(t, line);
+        // The registry holds an allocation while another close can retire the borrower.
+        if (lineCanStartWork(line, t))
+            ctpCloseLineTowardPrevWithoutDrain(t, line);
         /* Release the terminal registry's preallocated handoff reference. */
         lineUnref(line);
     }
@@ -376,31 +378,8 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
     return false;
 }
 
-/*
- * A network-originated close: reset, refusal, timeout, remote FIN, or a fatal
- * lwIP error. This node borrows the line, so it destroys only its own state and
- * reports the close toward prev, which owns the line and destroys it.
- */
-static void ctpCloseLineTowardPrevInternal(tunnel_t *t, line_t *l, bool graceful)
+static void ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
-    lineRef(l);
-
-    ctp_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->tunnel == NULL)
-    {
-        // Another close path already ran for this line.
-        lineUnref(l);
-        return;
-    }
-
-    const bool callback_admitted = ctpPrevGateEnter(t);
-
     if (ls->engine != NULL)
     {
         ww_lwip_engine_t *previous;
@@ -410,29 +389,35 @@ static void ctpCloseLineTowardPrevInternal(tunnel_t *t, line_t *l, bool graceful
         discard ctpDetachFlowLocked(t, ls, graceful);
         wwLwipEngineLeave(ls->engine, previous);
     }
-    if (! callback_admitted && ctpTunnelIsStopping(t))
+}
+
+void ctpReleaseCarrier(tunnel_t *t, line_t *l)
+{
+    ctp_lstate_t *ls = lineGetState(l, t);
+    ctpDetachCarrier(t, ls, true);
+    ctpLinestateDestroy(ls);
+}
+
+static void ctpResetCarrier(tunnel_t *t, line_t *l)
+{
+    ctp_lstate_t *ls = lineGetState(l, t);
+    ctpDetachCarrier(t, ls, false);
+    ctpLinestateDestroy(ls);
+}
+
+static void ctpCloseLineTowardPrevInternal(tunnel_t *t, line_t *l, bool graceful)
+{
+    if (! ctpPrevGateEnter(t))
     {
-        /* The true source may drain later in this worker's node order. Keep
-         * its borrowed line state, buffers and reference until source Finish. */
+        // A source can stop after its borrower. Detach the network side
+        // now and leave this slot, its queue and its hold for source Finish.
+        ctp_lstate_t *ls = lineGetState(l, t);
+        ctpDetachCarrier(t, ls, false);
         ctpCancelConnectDeadline(ls);
-        lineUnref(l);
         return;
     }
-
-    /*
-     * Reaching here with live state is itself the proof that prev has not
-     * finished this line: its Finish handler destroys this state, and the guard
-     * above turns any later close path into a no-op. So no directional-close
-     * flag is needed to know the report is still allowed.
-     */
-    ctpLinestateDestroy(ls);
-    if (callback_admitted)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-        ctpPrevGateLeave(t);
-    }
-
-    lineUnref(l);
+    tunnelCloseFrom(t, l, graceful ? ctpReleaseCarrier : ctpResetCarrier);
+    ctpPrevGateLeave(t);
 }
 
 void ctpCloseLineTowardPrev(tunnel_t *t, line_t *l)
@@ -484,7 +469,7 @@ static void ctpConnectDeadlineTimerCallback(wtimer_t *timer)
 
     // Not gated on stopping: this is a close path, and prev still owns a
     // borrowed line it needs to be told about.
-    if (t != NULL && ! ls->connected && lineIsAlive(l))
+    if (! ls->connected && lineCanStartWork(l, t))
     {
         LOGD("ConnectionToPackets: active TCP open timed out before the handshake completed");
 
@@ -551,26 +536,83 @@ void ctpCancelConnectDeadline(ctp_lstate_t *ls)
 // Owner-worker delivery
 // ---------------------------------------------------------------------------
 
+static void ctpSettleFeedback(void *userdata)
+{
+    ctp_lstate_t  *ls                 = userdata;
+    tunnel_t      *t                  = ls->tunnel;
+    const uint32_t received           = ls->feedback_credit.pending;
+    const bool     resume             = ls->feedback_credit.resume_writer;
+    ls->feedback_credit.pending       = 0;
+    ls->feedback_credit.resume_writer = false;
+    if (ls->tcp_pcb == NULL || ctpTunnelIsStopping(t))
+        return;
+
+    // A Resume can be followed by another Pause in the same wake.
+    // Combine its held subset with newly delivered bytes only after both settle.
+    const bool update_window = ! ls->read_paused && ls->read_paused_len != 0;
+    if (received != 0 || update_window)
+    {
+        ww_lwip_engine_t *previous;
+        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+        assert(entered);
+        discard entered;
+        assert(received <= UINT32_MAX - ls->read_paused_len);
+        ls->read_paused_len += received;
+        if (! ls->read_paused)
+        {
+            ctpTcpReturnReceiveCreditLocked(ls, ls->read_paused_len);
+            ls->read_paused_len = 0;
+            if (update_window)
+                tcp_output(ls->tcp_pcb);
+        }
+        wwLwipEngineLeave(ls->engine, previous);
+        if (update_window)
+        {
+            const bool terminal = ls->terminal_pending;
+            ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(ls->line));
+            if (terminal)
+                return;
+        }
+    }
+    if (resume && ! ls->write_blocked && ls->write_paused && ctpPrevGateEnter(t))
+    {
+        ls->write_paused = false;
+        tunnelPrevDownStreamResume(t, ls->line);
+        ctpPrevGateLeave(t);
+    }
+}
+
+void ctpAwaitFeedback(ctp_lstate_t *ls)
+{
+    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, ls->read_paused_len, ctpSettleFeedback, ls);
+}
+
+static void ctpDeliverHeldDatagram(void *userdata)
+{
+    ctp_lstate_t *ls = userdata;
+    tunnel_t     *t  = ls->tunnel;
+    if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
+    {
+        udpIngressDrop(&ls->udp_ingress, ls->line);
+        return;
+    }
+    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownStreamPayload, ctpDeliverHeldDatagram, ls);
+    ctpPrevGateLeave(t);
+}
+
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    /*
-     * Workers keep draining their queues after onStop() has run, so a task
-     * queued before the stop can still arrive here. Neighbors on both sides may
-     * already have stopped by then, and calling into one of them is a
-     * composability violation even when the particular neighbor happens to
-     * tolerate it. Close paths stay live below - a borrowed line still has to be
-     * releasable by its owner - but data and lifecycle events do not.
-     */
+    // A task admitted before the stop request can meet a closed delivery
+    // gate. Keep the borrowed slot available for the source's Finish.
     if (ls->tunnel == NULL || ctpTunnelIsStopping(t))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    const bool     is_tcp   = (ls->kind == (uint8_t) kCtpLineKindTcp);
-    const uint32_t received = sbufGetLength(buf);
+    const bool is_tcp = ls->kind == kCtpLineKindTcp;
 
     if (ls->read_paused && ! is_tcp)
     {
@@ -584,46 +626,15 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    const bool alive = lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf);
+    if (is_tcp)
+    {
+        wwLwipBridgeRecordCredit(&ls->feedback_credit, sbufGetLength(buf));
+        tunnelPrevDownStreamPayload(t, l, buf);
+        ctpAwaitFeedback(ls);
+    }
+    else if (! udpIngressDefer(&ls->udp_ingress, l, buf, ctpDeliverHeldDatagram, ls))
+        tunnelPrevDownStreamPayload(t, l, buf);
     ctpPrevGateLeave(t);
-    if (! alive)
-    {
-        return;
-    }
-
-    if (! is_tcp)
-    {
-        return;
-    }
-
-    // prev may have paused re-entrantly, or closed the line and taken this state
-    // with it, so the receive credit is re-read rather than remembered.
-    ls = lineGetState(l, t);
-
-    if (ls->tunnel == NULL)
-    {
-        return;
-    }
-
-    ww_lwip_engine_t *previous;
-    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-    assert(entered);
-    discard entered;
-    // Stop clears this pointer on the same owner, so rechecking here is what
-    // keeps a task that raced it from crediting a released pcb.
-    if (ls->tcp_pcb != NULL && ! ctpTunnelIsStopping(t))
-    {
-        if (ls->read_paused)
-        {
-            assert(received <= UINT32_MAX - ls->read_paused_len);
-            ls->read_paused_len += received;
-        }
-        else
-        {
-            ctpTcpReturnReceiveCreditLocked(ls, received);
-        }
-    }
-    wwLwipEngineLeave(ls->engine, previous);
 }
 
 void ctpEstablishedTask(tunnel_t *t, line_t *l)
@@ -665,13 +676,9 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
     {
         return;
     }
-    const bool alive = lineCallWithRef(l, tunnelPrevDownStreamEst, t);
+    tunnelPrevDownStreamEst(t, l);
     ctpPrevGateLeave(t);
-    if (! alive)
-    {
-        return;
-    }
-
+    // The task keeps the allocation. A direct Finish clears the association.
     ctpApplyWriteBackpressure(t, l);
 }
 
@@ -728,8 +735,8 @@ void ctpResumeWriteTask(tunnel_t *t, line_t *l)
 }
 
 /*
- * Publishes the current send-window state toward prev. The caller must treat the
- * line as possibly destroyed afterwards: both branches call into prev.
+ * Publish Pause immediately. A release must wait until queued replies
+ * have had their opportunity to consume the new send capacity.
  */
 void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
 {
@@ -745,7 +752,7 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
         ls->write_paused = true;
         if (ctpPrevGateEnter(t))
         {
-            discard lineCallWithRef(l, tunnelPrevDownStreamPause, t);
+            tunnelPrevDownStreamPause(t, l);
             ctpPrevGateLeave(t);
         }
         return;
@@ -753,12 +760,9 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
 
     if (! ls->write_blocked && ls->write_paused)
     {
-        ls->write_paused = false;
-        if (ctpPrevGateEnter(t))
-        {
-            discard lineCallWithRef(l, tunnelPrevDownStreamResume, t);
-            ctpPrevGateLeave(t);
-        }
+        // An Est reply can fill the window again before a pending Resume.
+        ls->feedback_credit.resume_writer = true;
+        ctpAwaitFeedback(ls);
     }
 }
 
@@ -772,6 +776,8 @@ void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
     for (ctp_lstate_t *ls = ts->active_lines[wid]; ls != NULL; ls = ls->active_next)
     {
         ctpCancelConnectDeadline(ls);
+        udpIngressDrop(&ls->udp_ingress, ls->line);
+        wwLwipBridgeCancelCredit(&ls->feedback_credit);
         if (ls->engine != NULL)
         {
             ww_lwip_engine_t *previous;

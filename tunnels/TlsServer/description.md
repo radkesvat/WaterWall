@@ -376,8 +376,8 @@ protected `next` branch, and continues the normal TLS handshake.
 
 If the first bytes are clearly not TLS, `TlsServer` releases its TLS state and initializes the fallback node. With a
 nonzero configured delay, it sends the saved bytes and later live upstream batches after that delay and jitter. At delay
-zero, an initialized fallback with no older FIFO batch or scheduled drain receives payload inline, including during
-Pause. Retained bytes drain in FIFO order without waiting for Resume; later input cannot overtake them. From that point onward,
+zero, the server submits the saved bytes in one batch after branch Init, even during Pause. The worker delivers
+input submitted during Init or Pause separately afterward, in order and without waiting for Resume. From that point onward,
 payloads in both directions are passed through the fallback branch without TLS encryption or decryption.
 
 If the first bytes look like a TLS handshake record (`16 03`), OpenSSL parses the ClientHello. With `sni` configured, mismatched or absent SNI suspends the handshake and selects fallback before TLS output. Malformed ClientHello/SNI input rejected before routing stays on the TLS error path. After an SNI fallback selection, the fallback server owns TLS negotiation and its errors.
@@ -385,10 +385,16 @@ If the first bytes look like a TLS handshake record (`16 03`), OpenSSL parses th
 The fallback delay is applied only to upstream payloads during normal live operation, and delayed bytes stay in a FIFO
 bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line. On charge pressure,
 the delayed batch first coalesces into best-fit storage if that fits the limits, keeping byte order and its
-scheduled delay. Downstream responses from fallback are not intentionally delayed. An upstream `Finish` does not
-keep the remaining intentional delay alive: accepted queued bytes are synchronously flushed in FIFO order before fallback
-`Finish`, including during advisory Pause. A close while fallback Init is still running discards the batch.
-Fallback routing remains active because it selects a branch outside the ordinary `next` path. Before selecting a branch,
+scheduled delay.
+
+Fallback delay applies to live upstream payloads. Responses have no intentional delay.
+On upstream `Finish`, an initialized fallback receives queued bytes in FIFO order before
+its own `Finish`, even during advisory Pause. A refusal during fallback `Init` discards
+the retained batch. A source closing in response to a queued `Est` can follow a
+successful `Init` and an already submitted batch. Fallback routing stays active on
+the selected branch.
+
+Before selecting a branch,
 the latest receiver Pause is retained only for replay after that branch's Init; Resume cancels it. Once initialized,
 the fallback branch receives every Pause and Resume. The protected branch combines received pressure with local
 record-shaping pressure; these notifications do not gate ready output.
@@ -509,6 +515,7 @@ including when a wire callback supplies another TLS record during delivery.
 
 Backend plaintext waits in order during the handshake or behind an active write. Each line can retain
 up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+The node applies these limits to plaintext submitted during another write when the worker delivers it.
 Exceeding either limit closes the connection. When TLS is ready and the queue is empty, the server can
 process a larger direct payload synchronously. It encrypts in bounded chunks and drains the write BIO
 between chunks, so the complete encrypted payload need not fit in the BIO.
@@ -529,16 +536,18 @@ accepted ciphertext in order without waiting for any remaining delay or Resume.
   finishes encrypting accepted backend plaintext in order and sends an unpadded `close_notify`. This also
   applies if the backend finishes during delivery of the final handshake flight. An incomplete handshake
   discards pending plaintext.
-- **Peer `close_notify`.** The server finishes the initialized backend once and discards undelivered
-  application data. It sends its reciprocal `close_notify` after the accepted ciphertext.
+- **Peer `close_notify`.** The server discards unsent plaintext, submits the accepted
+  ciphertext and its reciprocal `close_notify`, then requests close for both open sides.
 
-The server releases TLS state and delivers downstream `Finish` before returning, without waiting for a peer
-acknowledgement, TCP delivery or an idle timeout. No further callbacks go to the finished branch.
+The last ciphertext precedes wire `Finish` even if either delivery is queued.
+The server releases TLS state without waiting for a peer acknowledgement, TCP delivery
+or an idle timeout. No further callbacks go to the finished branch.
 
 Raw upstream `Finish` instead cancels pending output and destroys TLS state without sending an alert or reflecting
 callbacks toward the finished wire side. Raw fallback continues to relay the selected service's bytes and closure.
 
-Fatal TLS failures still close the line in both directions.
+Fatal TLS failures release local resources and close the initialized path.
+After fallback selection, closure follows that same branch.
 
 ### Node Metadata
 

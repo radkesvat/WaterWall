@@ -6,15 +6,11 @@ void quicForwardApplicationFlow(quic_context_t *context, bool paused)
 {
     const quic_tstate_t *state  = tunnelGetState(context->tunnel);
     LineTaskFnNoBuf      signal = paused ? state->output->application_pause : state->output->application_resume;
-    discard              lineCallWithRef(context->application_line, signal, context->tunnel);
+    signal(context->tunnel, context->application_line);
 }
 
-void quicUpdateApplicationPressure(quic_context_t *context)
+static bool needsApplicationPressure(quic_context_t *context)
 {
-    if (context->application_line == NULL)
-    {
-        return;
-    }
     quic_tstate_t    *state = tunnelGetState(context->tunnel);
     ww_quic_storage_t storage;
     ww_quic_engine_storage(context->engine, &storage);
@@ -25,22 +21,45 @@ void quicUpdateApplicationPressure(quic_context_t *context)
     size_t               charge_limit = (size_t) state->max_bytes * 2;
     /* A small socket read can retain a large pool allocation. Apply pressure
      * to every hard admission dimension before the next read can exhaust it. */
-    bool pause =
-        ! context->pressure && (bytes > (size_t) state->max_bytes * 3 / 4 ||
-                                entries > (size_t) state->max_buffers * 3 / 4 || charge > charge_limit * 3 / 4);
-    bool resume = context->pressure && bytes * 2 < state->max_bytes && entries * 2 < state->max_buffers &&
-                  charge * 2 < charge_limit;
-    if (! pause && ! resume)
+    if (context->pressure)
+        return bytes * 2 >= state->max_bytes || entries * 2 >= state->max_buffers || charge * 2 >= charge_limit;
+    return bytes > (size_t) state->max_bytes * 3 / 4 || entries > (size_t) state->max_buffers * 3 / 4 ||
+           charge > charge_limit * 3 / 4;
+}
+
+static void releaseApplicationPressure(void *userdata)
+{
+    quic_context_t *context = userdata;
+    assert(context->attached && context->pressure && context->application_line != NULL &&
+           context->carrier_line != NULL);
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
+    if (atomicLoadRelaxed(&state->stopping) || needsApplicationPressure(context))
+        return;
+    context->pressure = false;
+    if (! context->carrier_paused)
+        quicForwardApplicationFlow(context, false);
+}
+
+void quicUpdateApplicationPressure(quic_context_t *context)
+{
+    if (context->application_line == NULL || context->pressure == needsApplicationPressure(context))
+        return;
+    if (context->pressure)
     {
+        /* An ACK can lower the ledger while a carrier Pause or additional
+         * application data still awaits delivery. Keep the hold until both
+         * lines settle. Shutdown and detachment cancel without resuming. */
+        const bool waiting = tunnelAfterLinkedFeedback(context->application_line,
+                                                       context->carrier_line,
+                                                       &context->release_pressure,
+                                                       releaseApplicationPressure,
+                                                       context);
+        discard    waiting;
         return;
     }
-    context->pressure = pause;
-    if (context->carrier_paused)
-    {
-        /* The carrier's Pause already holds the application, and its Resume releases it. */
-        return;
-    }
-    quicForwardApplicationFlow(context, pause);
+    context->pressure = true;
+    if (! context->carrier_paused)
+        quicForwardApplicationFlow(context, true);
 }
 
 static bool quicDeliverEvent(quic_context_t *context)
@@ -75,7 +94,7 @@ static bool quicDeliverEvent(quic_context_t *context)
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     bool           wire  = event.type == WW_QUIC_EVENT_DATAGRAM;
     line_t        *line  = wire ? context->carrier_line : context->application_line;
-    if (line == NULL)
+    if (line == NULL || ! lineCanStartWork(line, context->tunnel))
     {
         /* Output toward a side that already finished has no reader. */
         ww_quic_engine_consume(context->engine);
@@ -133,7 +152,7 @@ static bool quicDeliverEvent(quic_context_t *context)
     memoryCopy(sbufGetMutablePtr(buffer), staged, length);
     sbufSetLength(buffer, length);
     LineTaskFnWithBuf deliver = wire ? state->output->wire_payload : state->output->application_payload;
-    discard           lineCallWithRefWithBuf(line, deliver, context->tunnel, buffer);
+    deliver(context->tunnel, line, buffer);
     return true;
 }
 
@@ -214,7 +233,8 @@ static bool quicDrainExpired(quic_context_t *context)
     return false;
 }
 
-static void quicAdvanceClose(quic_context_t *context)
+/* Return true when closing staged output after this pump's delivery loop. */
+static bool quicAdvanceClose(quic_context_t *context)
 {
     ww_quic_event_t pending;
     if (ww_quic_engine_closing(context->engine))
@@ -225,31 +245,33 @@ static void quicAdvanceClose(quic_context_t *context)
             quicPeerFinish(context);
         /* Protocol closing/draining has its own fixed, bounded deadline. */
         context->draining = false;
-        return;
+        return false;
     }
-    if (! context->draining)
-        return;
-    if (quicDrainExpired(context))
-        return;
+    if (! context->draining || quicDrainExpired(context))
+        return false;
+    bool staged = false;
     if (! context->fin_sent && context->active_application == NULL &&
         bufferqueueGetEntryCount(&context->application) == 0 && ww_quic_engine_ready(context->engine))
     {
         context->fin_sent = ww_quic_engine_finish(context->engine);
-        if (context->fin_sent)
-            ++context->work_generation; // Deliver newly staged FIN without waiting for an unrelated alarm.
+        staged            = context->fin_sent;
     }
     if (context->fin_sent && ww_quic_engine_finish_acked(context->engine) &&
         ww_quic_engine_peer_finished(context->engine) && ! ww_quic_engine_peek(context->engine, &pending))
     {
         context->draining = false;
         ww_quic_engine_begin_close(context->engine);
-        ++context->work_generation;
+        staged = true;
     }
+    return staged;
 }
 
 void quicPump(quic_context_t *context)
 {
     assert(context->driving && context->attached);
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
+    if (state->workers[context->wid].quiescing)
+        return;
     /* A timer or synchronous input can service the backlog before its queued turn. */
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
@@ -285,15 +307,10 @@ void quicPump(quic_context_t *context)
         }
         break;
     }
-    uint64_t generation = context->work_generation;
-    /* Retirement clears the application slot, so pressure has nothing to signal. */
+    if (! context->attached)
+        return;
     quicUpdateApplicationPressure(context);
+    const bool staged = quicAdvanceClose(context);
     if (context->attached)
-    {
-        quicAdvanceClose(context);
-    }
-    if (context->attached)
-    {
-        quicScheduleWakeups(context, work == kQuicPumpWork || generation != context->work_generation);
-    }
+        quicScheduleWakeups(context, work == kQuicPumpWork || staged);
 }

@@ -461,6 +461,8 @@ static void caseDefaultBidirectionalFlight(bool fec, unsigned mtu)
     const size_t size = 3U * 1024 * 1024;
     sendBytes(ep, 0, size);
     sendBytes(ep, 1, size);
+    require(wloopDeferPending(&getWorker(0)->dispatch.wake) && lineIsAlive(ep->app) && lineIsAlive(ep->service),
+            "large simultaneous submissions did not leave an admitted worker backlog");
     pump(1000);
     require(lineIsAlive(ep->app) && lineIsAlive(ep->service) && ep->received[0] == size + 1 &&
                 ep->received[1] == size + 1,

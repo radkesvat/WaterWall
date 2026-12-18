@@ -1,27 +1,14 @@
-#include "structure.h"
+#include "../common/transport.h"
 
 #include "loggers/network_logger.h"
 
-static void failAndCloseD(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
+/* Every parser consumes its slice. The receive owner releases the unread
+ * suffix and closes on false, before any further use of the line state. */
+static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
 {
-    if (lineIsAlive(l))
-    {
-        httpclientTransportCloseBothDirections(t, l, ls);
-    }
-}
-
-static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    httpclient_lstate_t *ls = lineGetState(l, t);
-    httpclient_tstate_t *ts = tunnelGetState(t);
-
+    const httpclient_tstate_t *ts = tunnelGetState(t);
     if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
-    {
-        httpclientSplitProcessDownStreamPayload(t, l, buf);
-        return;
-    }
-
-    lineRef(l);
+        return httpclientSplitProcessDownStreamPayload(t, l, buf);
 
     if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->response_complete)
     {
@@ -31,114 +18,42 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             ls->h1_trailing_bytes_logged = true;
         }
         lineReuseBuffer(l, buf);
-        lineUnref(l);
-        return;
+        return true;
     }
 
+    /* The owned carrier drains an HTTP/2 Close reply under its original deadline. */
     if (ls->runtime_proto == kHttpClientRuntimeHttp2)
-    {
-        if (! httpclientTransportFeedHttp2Input(t, l, ls, buf))
-        {
-            failAndCloseD(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        /* The owned carrier drains a Close reply under its original deadline. */
-        lineUnref(l);
-        return;
-    }
+        return httpclientTransportFeedHttp2Input(t, l, ls, buf);
 
     if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
     {
-        if (ls->prev_finished)
+        /* Only a later slice of this same receive can arrive before
+         * transparency. The last slice can still own a large allocation. */
+        assert(bufferstreamIsEmpty(&ls->in_stream) && sbufGetLength(buf) <= kHttpReceiveSliceBytes);
+        if (sbufGetAllocationCharge(buf) > kHttpClientHttp1NestedMaxCharge)
         {
             lineReuseBuffer(l, buf);
-            lineUnref(l);
-            return;
+            LOGW("HttpClient: custom upgrade input limit exceeded");
+            return false;
         }
-
-        if (! httpclientTransportQueueRawInput(t, l, buf, false))
-        {
-            failAndCloseD(t, l, ls);
-        }
-        lineUnref(l);
-        return;
-    }
-
-    if (ts->websocket_enabled && ls->websocket_active)
-    {
-        bufferstreamPush(&ls->in_stream, buf);
-        if (! httpclientTransportDrainWebSocketDown(t, l, ls))
-        {
-            failAndCloseD(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        if (ls->websocket_close_received)
-        {
-            httpclientTransportCloseBothDirections(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        lineUnref(l);
-        return;
+        return httpclientForwardDownstreamPayload(t, l, ls, buf);
     }
 
     bufferstreamPush(&ls->in_stream, buf);
+    if (ts->websocket_enabled && ls->websocket_active)
+        return httpclientTransportDrainWebSocketDown(t, l, ls) && ! ls->websocket_close_received;
 
     if (! httpclientTransportHandleHttp1ResponseHeaderPhase(t, l, ls))
-    {
-        failAndCloseD(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    if (! tunnelIsActiveForLine(t, l))
-    {
-        lineUnref(l);
-        return;
-    }
-
+        return false;
     if (ls->runtime_proto == kHttpClientRuntimeHttp2)
-    {
-        if (! bufferstreamIsEmpty(&ls->in_stream))
-        {
-            sbuf_t *leftover = bufferstreamFullRead(&ls->in_stream);
-            if (! httpclientTransportFeedHttp2Input(t, l, ls, leftover))
-            {
-                failAndCloseD(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-        }
+        return bufferstreamIsEmpty(&ls->in_stream) ||
+               httpclientTransportFeedHttp2Input(t, l, ls, bufferstreamFullRead(&ls->in_stream));
 
-        lineUnref(l);
-        return;
-    }
-
-    if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->h1_headers_parsed)
-    {
-        if (! httpclientTransportDrainHttp1Body(t, l, ls))
-        {
-            failAndCloseD(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-    }
-
-    /*
-     * response_complete is an HTTP framing boundary, not a Waterwall half-close.
-     * Keep the line open until the transport delivers downstream Finish.
-     */
-
-    if (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received)
-    {
-        httpclientTransportCloseBothDirections(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    lineUnref(l);
+    /* Completing an HTTP response leaves the transport open until Finish. */
+    if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->h1_headers_parsed &&
+        ! httpclientTransportDrainHttp1Body(t, l, ls))
+        return false;
+    return ! (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received);
 }
 
 static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
@@ -152,42 +67,20 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->split_retiring)
+    if (ls->split_retiring || ls->next_finished)
     {
         lineReuseBuffer(l, buf);
         return;
     }
-    lineRef(l);
-    const http_receive_result_t admitted = httpReceiveAdmit(&ls->receive, lineGetBufferPool(l), buf);
-    if (admitted == kHttpReceiveRejected)
+    if (sbufGetLength(buf) == 0)
     {
-        const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->receive.budget);
-        const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->receive.budget);
-        const size_t               incoming_bytes  = sbufGetLength(buf);
-        const size_t               incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("HttpClient: closing connection: nested receive refused: %s "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-             incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-             : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                              : "queue admission failed",
-             usage.bytes,
-             incoming_bytes,
-             limits.bytes,
-             usage.charge,
-             incoming_charge,
-             limits.charge);
         lineReuseBuffer(l, buf);
-        rejectInput(t, l, ls);
-    }
-    if (admitted != kHttpReceiveDrain)
-    {
-        lineUnref(l);
         return;
     }
+    buffer_pool_t          *pool   = lineGetBufferPool(l);
 
     /* A WebSocket handshake and peer Close may share one delivery across
-     * several receive slices. Keep nested writes behind the startup queue
+     * several receive slices. Keep uploads behind the startup queue
      * until all of that input has been decoded. */
     const httpclient_tstate_t *ts                = tunnelGetState(t);
     const bool                 opening_websocket = ts->websocket_enabled && ! ls->websocket_active;
@@ -197,13 +90,14 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         ls->pending_up_draining = true;
     }
 
-    sbuf_t *slice;
-    while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
+    while (buf != NULL)
     {
-        processPayload(t, l, slice);
-        if (! lineIsAlive(l) || ls->line == NULL || ls->split_retiring)
+        sbuf_t *slice = httpReceiveTakeSlice(&buf, pool);
+        if (! processPayload(t, l, ls, slice))
         {
-            lineUnref(l);
+            if (buf != NULL)
+                bufferpoolReuseBuffer(pool, buf);
+            rejectInput(t, l, ls);
             return;
         }
         size_t limit = kHttpReceiveStreamBytes;
@@ -216,8 +110,9 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  limit,
                  bufferstreamGetCharge(&ls->in_stream),
                  (unsigned) kHttpReceiveStreamCharge);
+            if (buf != NULL)
+                bufferpoolReuseBuffer(pool, buf);
             rejectInput(t, l, ls);
-            lineUnref(l);
             return;
         }
     }
@@ -226,15 +121,17 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         ls->pending_up_draining = false;
         if (ls->websocket_active && ! httpclientTransportFlushPendingUp(t, l, ls))
         {
-            failAndCloseD(t, l, ls);
-            lineUnref(l);
+            httpclientTransportCloseBothDirections(t, l, ls);
             return;
         }
     }
-    else if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw && ! httpclientTransportFinishCustomUpgrade(t, l, ls) &&
-             lineIsAlive(l) && ls->line != NULL)
-        rejectInput(t, l, ls);
-    if (lineIsAlive(l) && ls->line != NULL)
-        httpclientProgressClose(t, l, ls);
-    lineUnref(l);
+    else if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
+    {
+        assert(ls->session == NULL && contextqueueLen(&ls->events_down) == 0);
+        assert(bufferstreamIsEmpty(&ls->in_stream) && bufferqueueGetEntryCount(&ls->pending_up) == 0);
+        assert(! ls->prev_finished && ! ls->next_finished);
+        tunnelMakeTransparent(t, l, httpclientCleanupLine);
+        return;
+    }
+    httpclientProgressClose(t, l, ls);
 }

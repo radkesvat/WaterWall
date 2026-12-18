@@ -38,11 +38,12 @@ static void __widle_del(widle_t *idle);
 static void __wtimer_del(wtimer_t *timer);
 static void wtimerQuiesce(wtimer_t *timer);
 static void wtimerFreeAllocation(wtimer_t *timer);
-static void wioReleaseNoCloseNow(wio_t *io);
-static void eventFDCloseCB(wio_t *io);
 
 static thread_local wloop_t *normal_callback_loop;
 static thread_local unsigned callback_root_depth;
+static thread_local unsigned operation_depth;
+static thread_local bool     servicing_boundary;
+static thread_local wloop_t *notifying_loop;
 static thread_local bool     processing_events;
 
 static wloop_status_e wloopLoadStatus(const wloop_t *loop)
@@ -60,35 +61,101 @@ bool wloopCurrentThreadInNormalCallback(wloop_t *loop)
     return loop != NULL && normal_callback_loop == loop;
 }
 
-bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
+static bool wloopInsideOperation(void)
 {
-    assert(loop != NULL && cb != NULL);
+    return callback_root_depth != 0 || operation_depth != 0 || servicing_boundary;
+}
 
-    if (! loop->normal_admission_open)
+static bool wloopHasBoundaryWork(const wloop_t *loop)
+{
+    return loop->closing_head != NULL || loop->on_boundary != NULL;
+}
+
+bool wloopClosePending(const wloop_t *loop)
+{
+    return loop != NULL && (loop->closing_head != NULL || notifying_loop == loop);
+}
+
+static void wloopServiceBoundary(wloop_t *loop, bool normal)
+{
+    if (wloopInsideOperation() || loop == NULL || ! wloopHasBoundaryWork(loop))
+        return;
+
+    servicing_boundary  = true;
+    bool     first_pass = true;
+    unsigned passes     = 0;
+    do
     {
-        return false;
-    }
+        if (loop->closing_head != NULL)
+        {
+            notifying_loop = loop;
+            wioSettleCloseBatch(loop);
+            notifying_loop = NULL;
+        }
+        if (normal && loop->on_boundary != NULL)
+        {
+            void (*service)(wloop_t *, bool) = loop->on_boundary;
+            loop->on_boundary                = NULL;
+            service(loop, first_pass);
+            first_pass = false;
+        }
+        /* Take one more snapshot for closes requested by the first
+         * notifications or deliveries. Both passes share the same quantum.
+         * Do not let a chain of closes extend a poll turn indefinitely.
+         * Exclusive startup and teardown may never enter the poller again. */
+        ++passes;
+    } while (loop->closing_head != NULL && (passes < 2 || ! processing_events || ! loop->normal_admission_open));
+    servicing_boundary = false;
+}
 
+void wloopRequestBoundary(wloop_t *loop)
+{
+    wloopServiceBoundary(loop, true);
+}
+
+void wloopEnterOperation(void)
+{
+    ++operation_depth;
+}
+
+static void wloopExitOperation(wloop_t *loop, bool normal)
+{
+    assert(operation_depth != 0);
+    --operation_depth;
+    wloopServiceBoundary(loop, normal);
+}
+
+void wloopLeaveOperation(wloop_t *loop)
+{
+    wloopExitOperation(loop, true);
+}
+
+static void wloopInvokeCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context, bool normal)
+{
     wloop_t *previous_loop = normal_callback_loop;
-    normal_callback_loop   = loop;
+    normal_callback_loop   = normal ? loop : NULL;
     ++callback_root_depth;
     cb(context);
     --callback_root_depth;
     normal_callback_loop = previous_loop;
+    /* No event or WIO dereference here. The callback may have moved or
+     * retired it. Nested invocations never service a different loop. */
+    wloopServiceBoundary(loop, normal);
+}
+
+bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
+{
+    assert(loop != NULL && cb != NULL);
+    if (! loop->normal_admission_open)
+        return false;
+    wloopInvokeCallback(loop, cb, context, true);
     return true;
 }
 
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
 {
     assert(loop != NULL && cb != NULL);
-    discard loop;
-
-    wloop_t *previous_loop = normal_callback_loop;
-    normal_callback_loop   = NULL;
-    ++callback_root_depth;
-    cb(context);
-    --callback_root_depth;
-    normal_callback_loop = previous_loop;
+    wloopInvokeCallback(loop, cb, context, false);
 }
 
 static void wloopEventCallbackRoot(void *context)
@@ -249,13 +316,6 @@ static bool     s_wloop_test_reject_next_wake_registration;
 static uint64_t s_wloop_test_wake_write_attempts;
 #endif
 
-typedef struct wio_release_no_close_msg_s
-{
-    wio_t   *io;
-    uint32_t id;
-    bool     detached;
-} wio_release_no_close_msg_t;
-
 static void wloopRefreshCachedTime(wloop_t *loop)
 {
     uint64_t elapsed_us = loop->cur_hrtime - loop->start_hrtime;
@@ -407,15 +467,10 @@ static void wloopReleasePending(wevent_t *event, bool callback_suppressed)
         return;
     }
 #ifdef EVENT_IOCP
-    if (event->event_type == WEVENT_TYPE_IO)
+    if (callback_suppressed && event->event_type == WEVENT_TYPE_IO)
     {
-        wio_t *io                 = (wio_t *) event;
-        io->iocp_pending_dispatch = 0;
-        if (callback_suppressed)
-        {
-            wioIocpRetireCompletedWithoutCallbacks(io);
-            return;
-        }
+        wioIocpRetireCompletedWithoutCallbacks((wio_t *) event);
+        return;
     }
 #endif
     if (event->destroy)
@@ -426,19 +481,11 @@ static void wloopReleasePending(wevent_t *event, bool callback_suppressed)
             wtimerFreeAllocation((wtimer_t *) event);
             return;
         }
-#ifdef EVENT_IOCP
-        if (event->event_type == WEVENT_TYPE_IO && ((wio_t *) event)->iocp_deferred_finalize)
-        {
-            wioIocpFinalizeDeferred((wio_t *) event);
-            return;
-        }
-#else
         if (event->event_type == WEVENT_TYPE_IO)
         {
-            wioFinalizeNow((wio_t *) event);
+            wioTryFinalize((wio_t *) event);
             return;
         }
-#endif
         EVENT_DEL(event);
     }
 }
@@ -517,7 +564,7 @@ static int wloopProcessEventsIteration(wloop_t *loop, int timeout_ms, bool idle_
     // list; new work cannot extend the current snapshot.
     if (list_empty(&loop->deferred_ready))
         list_splice_init(&loop->deferred, &loop->deferred_ready);
-    if (! list_empty(&loop->deferred_ready))
+    if (! list_empty(&loop->deferred_ready) || wloopHasBoundaryWork(loop))
         timeout_ms = 0;
     // ios -> timers -> idles
     int nios, ntimers, nidles;
@@ -571,6 +618,8 @@ static int wloopProcessEventsIteration(wloop_t *loop, int timeout_ms, bool idle_
     if (paused || wloopLoadStatus(loop) == WLOOP_STATUS_STOP)
         return 0;
 
+    /* A nested callback from another loop may have left owner work here. */
+    wloopRequestBoundary(loop);
     if (loop->ntimers)
     {
         ntimers = wloopProcessTimers(loop);
@@ -606,10 +655,12 @@ static int wloopProcessEventsIteration(wloop_t *loop, int timeout_ms, bool idle_
 
 static int wloopProcessEventsOnOwner(wloop_t *loop, int timeout_ms, bool idle_exit)
 {
-    assert(! processing_events && callback_root_depth == 0);
+    assert(! processing_events && ! wloopInsideOperation());
     processing_events = true;
     int result        = wloopProcessEventsIteration(loop, timeout_ms, idle_exit);
     processing_events = false;
+    if (result < 0 || ! loop->normal_admission_open)
+        wloopServiceBoundary(loop, false);
     return result;
 }
 
@@ -661,6 +712,7 @@ static void eventFDReadCB(wio_t *io, sbuf_t *buf)
 
 void wloopDispatchWakeup(wloop_t *loop)
 {
+    wloopEnterOperation();
     mutexLock(&loop->custom_events_mutex);
     // Clearing this before taking the bounded snapshot lets a concurrent or
     // recursive post arm the next wake without extending the current batch.
@@ -730,6 +782,7 @@ void wloopDispatchWakeup(wloop_t *loop)
             }
         }
     }
+    wloopExitOperation(loop, normal_batch_count != 0);
 }
 
 bool wloopIOIsControl(const wio_t *io)
@@ -910,7 +963,7 @@ static bool wloopPrepareWakeupLocked(wloop_t *loop)
         return false;
     }
 
-    io->read_cb = eventFDReadCB;
+    wioSetCallBackRead(io, eventFDReadCB);
     if (UNLIKELY(wioRead(io) != 0))
     {
         // The backend closed the read side. Its WIO remains in the loop's inventory.
@@ -918,7 +971,6 @@ static bool wloopPrepareWakeupLocked(wloop_t *loop)
         wloopCloseUnregisteredEventFDS(loop);
         return false;
     }
-    io->close_cb                 = eventFDCloseCB;
     io->priority = WEVENT_HIGH_PRIORITY;
     loop->wake_reader_registered = true;
     ++loop->intern_nevents;
@@ -935,9 +987,12 @@ bool wloopPrepareWakeup(wloop_t *loop)
     return ready;
 }
 
-static void eventFDCloseCB(wio_t *io)
+/* Terminal publication must revoke the writer under the same lock as
+ * posting. The WIO still owns the reader through its eventual release. */
+void wloopRetireWakeReader(wio_t *io)
 {
     wloop_t *loop = io->loop;
+    assert(loop->wake_reader_registered);
     mutexLock(&loop->custom_events_mutex);
     assert(wloopIOIsControl(io));
     // The closing WIO owns the read descriptor.
@@ -1062,7 +1117,7 @@ static bool wloopPrepareDispatchLocked(wloop_t *loop)
 
 int wloopProcessEvents(wloop_t *loop, int timeout_ms)
 {
-    if (processing_events || callback_root_depth != 0)
+    if (processing_events || wloopInsideOperation())
         return kWLoopRunErrorAlreadyRunning;
     atomicStoreExplicit(&loop->deferred_owner_tid, getTID(), memory_order_relaxed);
     // A standalone timer loop can dispatch without a wake channel. If a
@@ -1079,8 +1134,13 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
     mutexUnlock(&loop->custom_events_mutex);
 
     if (UNLIKELY(! ready))
+    {
+        wloopServiceBoundary(loop, false);
         return kWLoopRunErrorWakeupInit;
+    }
     const int result = wloopProcessEventsOnOwner(loop, timeout_ms, false);
+    if (loop->closing_head != NULL)
+        wloopServiceBoundary(loop, false);
     if (start_step)
         wloopStoreStatus(loop, WLOOP_STATUS_STOP);
     return result;
@@ -1249,72 +1309,47 @@ static bool wloopDrainNativeIocp(wloop_t *loop)
 }
 #endif
 
+/* Also used by standalone destruction and rollback, which need not have
+ * reached a normal turn. Settle control ownership before freeing its targets. */
+static void wloopSettlePendingWork(wloop_t *loop)
+{
+    assert(! loop->normal_admission_open);
+    wloopDiscardDeferred(loop);
+    wloopCancelPendings(loop);
+
+    wloopEnterOperation();
+    mutexLock(&loop->custom_events_mutex);
+    loop->control_admission_open = false;
+    while (! event_queue_empty(&loop->control_events))
+    {
+        wevent_t ev = *event_queue_front(&loop->control_events);
+        event_queue_pop_front(&loop->control_events);
+        mutexUnlock(&loop->custom_events_mutex);
+        if (ev.cb)
+        {
+            wloopRunControlEventCallback(loop, &ev);
+        }
+        mutexLock(&loop->custom_events_mutex);
+    }
+    while (! event_queue_empty(&loop->custom_events))
+    {
+        event_queue_pop_front(&loop->custom_events);
+    }
+    loop->wakeup_pending = false;
+    mutexUnlock(&loop->custom_events_mutex);
+    wloopExitOperation(loop, false);
+}
+
 static bool wloopCleanup(wloop_t *loop)
 {
-    wloopDiscardDeferred(loop);
-    // pendings
-    printd("cleanup pendings...\n");
-    for (int i = 0; i < WEVENT_PRIORITY_SIZE; ++i)
-    {
-        /*
-         * Pending membership is a lifetime reference. Shutdown suppresses these
-         * callbacks, but a due one-shot timer has already left its heap and must
-         * be moved onto the quiesced reclamation list before the pending array is
-         * discarded. Destroyed NIOs detached from ios are reclaimed here; live
-         * non-timer cleanup remains owned by the collections below.
-         */
-        wevent_t *cur = loop->pendings[i];
-        while (cur != NULL)
-        {
-            wevent_t *next = cur->pending_next;
-            if (cur->pending && cur->loop == loop)
-            {
-                if ((cur->event_type & WEVENT_TYPE_TIMER) != 0)
-                {
-                    wloopReleasePending(cur, true);
-                }
-#ifndef EVENT_IOCP
-                else if (cur->event_type == WEVENT_TYPE_IO)
-                {
-                    wloopReleasePending(cur, true);
-                }
-#endif
-#ifdef EVENT_IOCP
-                else
-                {
-                    cur->pending = 0;
-                }
-                if (cur->event_type == WEVENT_TYPE_IO)
-                {
-                    wio_t *io                 = (wio_t *) cur;
-                    io->iocp_pending_dispatch = 0;
-                    wioIocpRetireCompletedWithoutCallbacks(io);
-                }
-#endif
-            }
-            cur = next;
-        }
-        loop->pendings[i] = NULL;
-    }
-    loop->npendings = 0;
+    wloopSettlePendingWork(loop);
+    loop->on_boundary = NULL;
 
     // ios
     printd("cleanup ios...\n");
     for (size_t i = 0; i < loop->ios.maxsize; ++i)
-    {
-        wio_t *io = loop->ios.ptr[i];
-        if (io)
-        {
-            if (io->release_no_close)
-            {
-                wioReleaseNoCloseNow(io);
-            }
-            else
-            {
-                wioFree(io);
-            }
-        }
-    }
+        wioFree(loop->ios.ptr[i]);
+    assert(loop->closing_head == NULL && loop->closing_tail == NULL);
 #ifdef EVENT_IOCP
     // Native IOCP: wioFree above only requested cancellation for ios with
     // outstanding records (they were detached and deferred). Drain their kernel
@@ -1387,28 +1422,7 @@ void wloopQuiesceNormalWork(wloop_t *loop)
     assert(currentThreadOwnsWorker((wid_t) loop->wid));
     wloopBeginQuiesce(loop);
 
-    wloopDiscardDeferred(loop);
-    wloopCancelPendings(loop);
-
-    mutexLock(&loop->custom_events_mutex);
-    loop->control_admission_open = false;
-    while (! event_queue_empty(&loop->control_events))
-    {
-        wevent_t ev = *event_queue_front(&loop->control_events);
-        event_queue_pop_front(&loop->control_events);
-        mutexUnlock(&loop->custom_events_mutex);
-        if (ev.cb)
-        {
-            wloopRunControlEventCallback(loop, &ev);
-        }
-        mutexLock(&loop->custom_events_mutex);
-    }
-    while (! event_queue_empty(&loop->custom_events))
-    {
-        event_queue_pop_front(&loop->custom_events);
-    }
-    loop->wakeup_pending = false;
-    mutexUnlock(&loop->custom_events_mutex);
+    wloopSettlePendingWork(loop);
 
     while (! list_empty(&loop->idles))
     {
@@ -1478,7 +1492,7 @@ wloop_run_result_e wloopRun(wloop_t *loop)
 {
     if (loop == NULL)
         return kWLoopRunErrorNull;
-    if (processing_events || callback_root_depth != 0)
+    if (processing_events || wloopInsideOperation())
         return kWLoopRunErrorAlreadyRunning;
 
     mutexLock(&loop->custom_events_mutex);
@@ -1516,7 +1530,8 @@ wloop_run_result_e wloopRun(wloop_t *loop)
     {
         ++loop->loop_cnt;
         bool idle_exit = false;
-        if ((loop->flags & WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS) && loop->nactives <= loop->intern_nevents)
+        if ((loop->flags & WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS) && loop->nactives <= loop->intern_nevents &&
+            ! wloopHasBoundaryWork(loop))
         {
             // Posted cleanup and custom work do not contribute to nactives.
             mutexLock(&loop->custom_events_mutex);
@@ -1541,6 +1556,7 @@ wloop_run_result_e wloopRun(wloop_t *loop)
     }
 
 exit_loop:
+    wloopServiceBoundary(loop, false);
     wloopStoreStatus(loop, WLOOP_STATUS_STOP);
     loop->end_hrtime = getHRTimeUs();
 
@@ -2088,26 +2104,38 @@ static inline wio_t *__wio_get(wloop_t *loop, int fd)
     return loop->ios.ptr[fd];
 }
 
-static wio_t *wioGetInternal(wloop_t *loop, int fd, bool for_cleanup)
+typedef enum wio_get_mode_e
+{
+    kWioAdopt,
+    kWioBorrow,
+    kWioCleanup
+} wio_get_mode_t;
+
+static wio_t *wioGetInternal(wloop_t *loop, int fd, wio_get_mode_t mode)
 {
     if (UNLIKELY(fd < 0 || fd > WIO_MAX_FD))
     {
         return NULL;
     }
     wio_t *io = __wio_get(loop, fd);
+    if (io != NULL && ! io->closed)
+    {
+        // A readiness watcher belongs exclusively to its external owner.
+        return io->borrowed || mode == kWioBorrow ? NULL : io;
+    }
     // Cleanup may adopt a fresh or reused descriptor without normal admission.
     // Ordinary refusal leaves that descriptor caller-owned.
-    if (! for_cleanup && ! loop->normal_admission_open && (io == NULL || io->closed))
+    if (mode != kWioCleanup && ! loop->normal_admission_open)
         return NULL;
-    if (io != NULL && io->closed && io->fd >= 0)
+    if (io != NULL && io->fd >= 0)
     {
         // The close callback still has access to this descriptor; do not reopen its wrapper mid-close.
         return NULL;
     }
 #ifdef EVENT_IOCP
-    if (io != NULL && io->closed)
+    if (io != NULL)
 #else
-    if (io != NULL && io->closed && io->pending)
+    if (io != NULL && io->pending)
 #endif
     {
         /*
@@ -2117,33 +2145,39 @@ static wio_t *wioGetInternal(wloop_t *loop, int fd, bool for_cleanup)
          * Retire that allocation on its original loop and give the reused fd a
          * fresh WIO. IOCP also retires closed objects with native operation roots.
          */
-        wio_t *closed_io = io;
-        wioFree(closed_io);
-        if (loop->ios.ptr[fd] == closed_io)
-        {
-            loop->ios.ptr[fd] = NULL;
-        }
+        wioFree(io);
+        assert(loop->ios.ptr[fd] == NULL);
         io = NULL;
     }
     if (io == NULL)
     {
         io = threadsafegenericpoolGetItem(getWorkerWiosPool(loop->wid));
         memoryZero(io, sizeof(wio_t));
-        wioInit(io);
         io->event_type    = WEVENT_TYPE_IO;
         io->loop          = loop;
         io->io_slot       = fd;
         loop->ios.ptr[fd] = io;
     }
-    if (io->fd < 0)
+    io->fd           = fd;
+    io->borrowed     = mode == kWioBorrow;
+    const bool ready = wioReady(io);
+    if (mode == kWioCleanup && ! loop->control_admission_open)
     {
-        io->fd = fd;
+        // Only wClose requested this new wrapper. A teardown callback can
+        // adopt a lower descriptor after the loop's final sweep passed it.
+        wioFree(io);
+        return NULL;
     }
-    assert(wioGetFD(io) == fd);
-
-    if (! io->ready)
+    if (! ready)
     {
-        wioReady(io);
+        // A blocking socket must never be published. Return an owned socket
+        // terminal, but drop only the failed watcher for external descriptors.
+        if (io->borrowed)
+        {
+            wioReleaseNoClose(io);
+            return NULL;
+        }
+        wioClose(io);
     }
 
     return io;
@@ -2151,12 +2185,17 @@ static wio_t *wioGetInternal(wloop_t *loop, int fd, bool for_cleanup)
 
 wio_t *wioGet(wloop_t *loop, int fd)
 {
-    return wioGetInternal(loop, fd, false);
+    return wioGetInternal(loop, fd, kWioAdopt);
+}
+
+wio_t *wioGetBorrowed(wloop_t *loop, int fd)
+{
+    return wioGetInternal(loop, fd, kWioBorrow);
 }
 
 static void wioRequireTransferable(const wio_t *io)
 {
-    if (UNLIKELY(io->closed || io->events != 0 || io->pending))
+    if (UNLIKELY(io->closed || io->close || io->events != 0 || io->pending))
     {
         LOGF("Cannot transfer WIO fd=%d during close, with active I/O interest, or with pending dispatch", io->fd);
         abortProgramNow(1);
@@ -2219,7 +2258,11 @@ void wioAttach(wloop_t *loop, wio_t *io)
     wio_t *preio = __wio_get(loop, fd);
     if (preio != NULL && preio != io)
     {
-        assert(preio->closed);
+        if (UNLIKELY(! preio->closed || preio->fd >= 0))
+        {
+            LOGF("Cannot attach fd=%d over an owned descriptor", fd);
+            abortProgramNow(1);
+        }
         wioFree(preio);
     }
 
@@ -2228,159 +2271,24 @@ void wioAttach(wloop_t *loop, wio_t *io)
     loop->ios.ptr[fd] = io;
 }
 
-static void wioReleaseNoCloseNow(wio_t *io)
-{
-    if (io == NULL || io->destroy)
-    {
-        return;
-    }
-
-    wloop_t *loop = io->loop;
-    int      fd   = io->io_slot;
-
-#ifdef EVENT_IOCP
-    /*
-     * Releasing the wrapper without closing its socket is still a native-IOCP
-     * finalization. Detach before cancellation and keep a stack reference until
-     * timers, queued completions, and write buffers have been retired.
-     */
-    io->destroy                = 1;
-    io->closed                 = 1;
-    io->iocp_deferred_finalize = 1;
-    io->iocp_close_in_progress = 1;
-    if (loop != NULL && fd >= 0 && fd < (int) loop->ios.maxsize && loop->ios.ptr[fd] == io)
-    {
-        loop->ios.ptr[fd] = NULL;
-    }
-    wioIocpCancel(io, WW_RDWR, WOVERLAPPED_CANCEL_STOP);
-#endif
-
-    if (io->events != 0)
-    {
-        wioDel(io, WW_RDWR);
-    }
-
-#ifndef EVENT_IOCP
-    if (loop != NULL && fd >= 0 && fd < (int) loop->ios.maxsize && loop->ios.ptr[fd] == io)
-    {
-        loop->ios.ptr[fd] = NULL;
-    }
-#endif
-
-    wioDelConnectTimer(io);
-    wioDelCloseTimer(io);
-    wioDelReadTimer(io);
-    wioDelWriteTimer(io);
-    wioDelKeepaliveTimer(io);
-    wioDelHeartBeatTimer(io);
-    wioDone(io);
-    wioReleaseFD(io, true);
-
-    io->release_no_close = 0;
-#ifdef EVENT_IOCP
-    wioIocpRetireCompletedWithoutCallbacks(io);
-    io->iocp_close_in_progress = 0;
-    wioIocpFinalizeDeferred(io);
-#else
-    io->destroy = 1;
-    if (! io->close_in_progress)
-    {
-        wioFinalizeNow(io);
-    }
-#endif
-}
-
-static void wioReleaseNoCloseMessageRun(void *worker_arg, void *arg1, void *arg2, void *arg3)
-{
-    discard worker_arg;
-    discard arg2;
-    discard arg3;
-
-    wio_release_no_close_msg_t *msg = arg1;
-    if (msg->detached && msg->io != NULL && msg->io->id == msg->id)
-    {
-        wioReleaseNoCloseNow(msg->io);
-    }
-    memoryFree(msg);
-}
-
-static void wioReleaseNoCloseMessageCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
-{
-    discard reason;
-    discard arg2;
-    discard arg3;
-
-    wio_release_no_close_msg_t *msg = arg1;
-    if (msg->io != NULL && msg->io->id == msg->id)
-    {
-        if (msg->detached)
-        {
-            wioReleaseNoCloseNow(msg->io);
-        }
-        else
-        {
-            msg->io->release_no_close = 1;
-        }
-    }
-    memoryFree(msg);
-}
-
 void wioReleaseNoClose(wio_t *io)
 {
-    if (io == NULL)
-    {
+    if (io == NULL || io->closed || io->close)
         return;
-    }
 
-    wloop_t *loop        = io->loop;
-    int      fd          = io->io_slot;
-    bool     was_pending = io->pending;
+    assert(currentThreadOwnsWorker((wid_t) io->loop->wid));
+    assert(io->io_slot >= 0 && io->io_slot < (int) io->loop->ios.maxsize && io->loop->ios.ptr[io->io_slot] == io);
 
-    assert(loop != NULL);
-    assert(currentThreadOwnsWorker((wid_t) loop->wid));
-
-    if (io->events != 0)
-    {
-        wioDel(io, WW_RDWR);
-    }
-
-    if (was_pending)
-    {
-        /*
-         * Removing read/write interest makes the loop skip callbacks it has not
-         * entered yet, but wloopProcessPendings() may still hold this wio_t in a local
-         * cur/next pointer. Defer returning the object to the pool until a later
-         * worker message; worker-message cleanup releases it if shutdown drops
-         * the deferred message before it runs.
-         */
-        /*
-         * wioClose doesnt have to do this because it only has to close the socket, it is not actually freeing a wio_t,
-         * so no use-after-free issue. But wioReleaseNoClose will free the wio_t, so we need to defer it to avoid
-         * use-after-free issue.
-         */
-        wio_release_no_close_msg_t *msg = memoryAllocate(sizeof(*msg));
-        *msg                            = (wio_release_no_close_msg_t) {.io = io, .id = io->id};
-
-        if (sendWorkerMessageForceQueueWithCleanup(
-                (wid_t) loop->wid, wioReleaseNoCloseMessageRun, wioReleaseNoCloseMessageCleanup, msg, NULL, NULL) ==
-            kWorkerMessageSubmitAccepted)
-        {
-            msg->detached = true;
-            if (loop != NULL && fd >= 0 && fd < (int) loop->ios.maxsize && loop->ios.ptr[fd] == io)
-            {
-                loop->ios.ptr[fd] = NULL;
-            }
-            return;
-        }
-
-        return;
-    }
-
-    if (loop != NULL && fd >= 0 && fd < (int) loop->ios.maxsize && loop->ios.ptr[fd] == io)
-    {
-        loop->ios.ptr[fd] = NULL;
-    }
-    wioReleaseNoCloseNow(io);
+    /* Readiness backends need the table entry through wioDone. Detach it
+     * in wioTryFinalize before returning the descriptor to its owner.
+     * Pending dispatch and native records already pin the allocation. */
+    io->borrowed = 1;
+    io->closed   = 1;
+    wioDone(io);
+    wioCancelTimers(io);
+    wioReleaseFD(io);
+    io->destroy = 1;
+    wioTryFinalize(io);
 }
 
 bool wioExists(wloop_t *loop, int fd)
@@ -2395,7 +2303,7 @@ bool wioExists(wloop_t *loop, int fd)
 int wioAdd(wio_t *io, wio_cb cb, int events)
 {
     printd("wioAdd fd=%d io->events=%d events=%d\n", wioGetFD(io), io->events, events);
-    if (io->fd < 0)
+    if (io->fd < 0 || io->closed)
     {
         return -1;
     }
@@ -2413,10 +2321,7 @@ int wioAdd(wio_t *io, wio_cb cb, int events)
     {
         return -1;
     }
-    if (! io->ready)
-    {
-        wioReady(io);
-    }
+    assert(io->ready);
 
     const int new_events = events & ~io->events;
     if (new_events != 0)
@@ -2458,16 +2363,7 @@ int wioDel(wio_t *io, int events)
     if (io->events & events)
     {
         // printDebug("wioDel: fd=%x on loop wid %d, real wid %d\n", wioGetFD(io), io->loop->wid, getWID());
-#ifdef EVENT_IOCP
-        /*
-         * wioFree detaches the descriptor-table entry before closing. Native
-         * cancellation must therefore use the caller's object directly rather
-         * than looking it up again by a potentially reused numeric descriptor.
-         */
-        wioIocpCancel(io, events, WOVERLAPPED_CANCEL_STOP);
-#else
         iowatcherDelEvent(io->loop, wioGetFD(io), events & io->events);
-#endif
         io->events &= ~events;
     }
     if (io->events == 0)
@@ -2532,7 +2428,7 @@ int wioCloseAsync(wio_t *io)
 wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb)
 {
     wio_t *io = wioGet(loop, fd);
-    if (io == NULL)
+    if (io == NULL || wioIsClosed(io))
         return NULL;
     if (read_cb)
     {
@@ -2546,7 +2442,7 @@ wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb)
 wio_t *wWrite(wloop_t *loop, int fd, sbuf_t *buf, wwrite_cb write_cb)
 {
     wio_t *io = wioGet(loop, fd);
-    if (io == NULL)
+    if (io == NULL || wioIsClosed(io))
     {
         bufferpoolReuseBuffer(loop->bufpool, buf);
         return NULL;
@@ -2596,7 +2492,7 @@ wio_t *wconnect(wloop_t *loop, int connfd, wconnect_cb connect_cb)
 
 void wClose(wloop_t *loop, int fd)
 {
-    wio_t *io = wioGetInternal(loop, fd, true);
+    wio_t *io = wioGetInternal(loop, fd, kWioCleanup);
     if (io == NULL)
         return;
     wioClose(io);

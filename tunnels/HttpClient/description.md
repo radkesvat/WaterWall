@@ -375,10 +375,11 @@ With `http1-mode = "split"`, `HttpClient` creates two upstream transport lines f
 
 Both connections inherit the application's source address, peer port, listener
 port and user entries. Each starts with its own TCP destination and no line mark.
-`HttpClient` sends the upload header and then the download header before
-releasing queued upload data. The two connections can still arrive at the
-server in either order. An early application Pause applies to the download
-unless a later Resume cancels it.
+`HttpClient` prepares both connections and checks for early closure before
+sending the upload header, download header and queued upload data in order.
+The connections can arrive at the server in either order. Application
+Pause and Resume control the download. Waiting upload data can pause
+the application until the queue drains and transport pressure clears.
 
 For each main line, `HttpClient` generates a fresh 128-bit CSPRNG pairing identifier from two `fastRand64()` values (16 bytes from the thread's ChaCha20 stream), formatted as exactly 32 lowercase hexadecimal characters.
 
@@ -443,7 +444,7 @@ With `http-version: "both"` and `upgrade: true`, an accepted upgrade determines 
 
 - if the server accepts `h2c`, Waterwall cancels the original upgraded stream `1`, opens one fresh HTTP/2 tunnel stream, and flushes any payload buffered while waiting for `101` on that tunnel stream
 - if a custom `upgrade-protocol` is accepted with `101`, the tunnel switches to raw bidirectional byte forwarding after the HTTP headers
-- after the custom-upgrade opening request and retained input in both directions settle, the tunnel destroys its line state and permanently bypasses itself; reentrant input stays in FIFO order until then
+- after the custom-upgrade opening request and retained bytes in both directions are submitted, the tunnel clears HTTP state and stays attached as a transparent forwarder. The worker delivers queued input in order after the last receive slice. Each raw slice following the opening slice of that receive can retain up to 2 MiB of storage
 
 The implementation uses `required_padding_left = 16` so HTTP/1.1 chunks and small tunnel frames can prepend protocol bytes efficiently with `sbufShiftLeft()` when possible. HTTP/2 DATA is emitted through nghttp2, not hand-packed into caller buffers.
 

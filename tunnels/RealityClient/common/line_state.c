@@ -13,14 +13,11 @@ void realityclientLinestateInitialize(realityclient_lstate_t *ls, buffer_pool_t 
 
 void realityclientLinestateDestroy(realityclient_lstate_t *ls)
 {
-    if (ls->pending_active != NULL)
-    {
-        bufferpoolReuseBuffer(ls->read_stream.pool, ls->pending_active);
-    }
+    if (wloopDeferPending(&ls->producer_wake))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->producer_wake);
     bufferstreamDestroy(&ls->read_stream);
     bufferstreamDestroy(&ls->handoff_stream);
     bufferqueueDestroy(&ls->pending_up);
-    bufferbudgetReservationRelease(&ls->pending_reservation);
     bufferbudgetAssertEmpty(&ls->pending_budget);
     lineZeroState(ls, sizeof(*ls));
 }

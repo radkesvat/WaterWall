@@ -204,6 +204,9 @@ when efficient batching matters more than isolated write latency.
   bytes, including one to three framing bytes per message. That gives
   1,600,000 bytes at `send-mtu=228` and 19,200,000 at `send-mtu=1328` or
   higher. The budget limits memory independently of the packet count.
+- If the application writes before native startup, the client accepts the
+  first write and pauses its producer. Resume waits for startup input to
+  drain and for both carrier and native send limits to permit more data.
 - `GnsClient` pauses the previous node when outstanding bytes exceed
   `send-buffer-limit` or outstanding messages reach 4,096. This includes
   queued data and data awaiting acknowledgement. It releases that hold once
@@ -245,11 +248,14 @@ when efficient batching matters more than isolated write latency.
   carrier immediately. During normal operation it delivers any complete
   messages already available to the attached application in order before
   sending Finish to the previous node.
-- The handshake starts once carrier Init returns and the carrier accepts
-  writes. If it returns paused, Resume starts the handshake even when the
-  application has finished and queued bytes still need delivery. Waiting
-  for Resume counts toward `timeout-initial-ms`. Once started, GNS retries
-  unanswered connection requests every half second until the deadline.
+- After submitting carrier Init, the client checks the carrier on its
+  worker's next available turn. The handshake starts when the carrier
+  accepts writes. If paused, Resume allows startup even when the application
+  has finished and queued bytes still need delivery. A carrier `Est`
+  reports readiness to the application once. Startup can proceed without
+  it. Waiting for Resume counts toward `timeout-initial-ms`. Once started,
+  GNS retries unanswered connection requests every half second until the
+  deadline.
 - At shutdown every connection ends without waiting for a drain.
 
 ## Troubleshooting

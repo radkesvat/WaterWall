@@ -94,14 +94,14 @@ static void udpconnectorSeedPacketDestinationCache(udpconnector_tstate_t *ts, ud
     assert(ls->packet_initial_destination_index < ls->packet_destinations_count);
     udpconnector_packet_destination_t *cache = &ls->packet_destinations[ls->packet_initial_destination_index];
     assert(! cache->has_context);
-    addresscontextCopy(&cache->dest_ctx, dest_ctx);
+    cache->dest_ctx    = addresscontextSnapshot(dest_ctx);
     cache->has_context = true;
 }
 
-bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate)
+static bool udpconnectorSelectInitialDestination(tunnel_t *connector, line_t *l,
+                                                 udpconnector_domain_resolver_lstate_t *ls)
 {
     udpconnector_tstate_t                 *ts                         = tunnelGetState(connector);
-    udpconnector_domain_resolver_lstate_t *ls                         = user_lstate;
     address_context_t                     *dest_ctx                   = lineGetDestinationAddressContext(l);
     address_context_t                     *src_ctx                    = lineGetSourceAddressContext(l);
     const dynamic_value_t                 *dest_addr_selected         = &ts->dest_addr_selected;
@@ -128,15 +128,12 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
     if (ls->route_destination_pinned)
     {
         addresscontextSetDestinationPinned(dest_ctx, false);
-        addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
         return true;
     }
 
-    if (ts->mutable_packet_routes)
-        domainresolverCaptureDatagramRoutes(resolver, l, &ls->initial_datagram_destination);
     if (ts->balance_mode == kUdpConnectorBalanceModePacket)
     {
-        addresscontextCopy(&ls->packet_base_dest_ctx, dest_ctx);
+        ls->packet_base_dest_ctx             = addresscontextSnapshot(dest_ctx);
         ls->packet_initial_destination_index = selected_destination_index;
     }
 
@@ -169,8 +166,25 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
         return false;
     }
 
-    addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+    return true;
+}
 
+bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate)
+{
+    udpconnector_domain_resolver_lstate_t *ls = user_lstate;
+    if (! udpconnectorSelectInitialDestination(connector, l, ls))
+        return false;
+
+    /* A Router or a queued datagram can restore a different route before
+     * lookup submission, the DNS answer or the next Init. Own this choice
+     * independently of later per-packet destination selection. */
+    const udpconnector_tstate_t *ts   = tunnelGetState(connector);
+    address_context_t           *dest = lineGetDestinationAddressContext(l);
+    addresscontextSetDomainStrategy(dest, (enum domain_strategy) ts->domain_strategy);
+    ls->initial_datagram_destination = addresscontextSnapshot(dest);
+    const bool capture_routes        = ts->mutable_packet_routes && ! ls->route_destination_pinned;
+    if (capture_routes || ! addresscontextCanConvertToSockAddr(dest))
+        domainresolverPrepareDatagrams(resolver, l, &ls->initial_datagram_destination, capture_routes);
     return true;
 }
 
@@ -201,8 +215,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (UNLIKELY(! udpconnectorLinestateInitialize(ls, t, l)))
     {
         LOGE("UdpConnector: failed to initialize per-line packet destination state");
-        udpconnectorLineDetach(t, l, ls, true);
-        return;
+        goto fail;
     }
     if (UNLIKELY(resolver_ls == NULL))
     {
@@ -210,9 +223,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    const address_context_t *dest_ctx = addresscontextIsDomainResolved(&resolver_ls->initial_datagram_destination)
-                                            ? &resolver_ls->initial_datagram_destination
-                                            : lineGetDestinationAddressContext(l);
+    const address_context_t *dest_ctx = &resolver_ls->initial_datagram_destination;
     ls->route_destination_pinned      = resolver_ls->route_destination_pinned;
 
     if (! ls->route_destination_pinned && ts->balance_mode == kUdpConnectorBalanceModePacket)
@@ -265,5 +276,5 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     return;
 
 fail:
-    udpconnectorLineDetach(t, l, ls, true);
+    tunnelCloseFrom(t, l, udpconnectorLinestateDestroy);
 }

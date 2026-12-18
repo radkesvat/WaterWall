@@ -134,7 +134,7 @@ and the [client/server configuration files](../HalfDuplexClient/examples/tls-kcp
 - The tunnel depends on an internal 17-byte intro shared with `HalfDuplexClient`.
 - Waiting upload halves can buffer data, but waiting download halves are mostly just registered in the map.
 - The current implementation uses a pipe-tunnel wrapper internally for cross-worker pairing.
-- Incoming transport `Est` is consumed; application startup waits for both halves.
+- Each half receives `Est` downstream. The application starts once both halves match.
 - `DownStreamInit` is disabled in the current implementation.
 
 ## Implementation details
@@ -277,15 +277,22 @@ After pairing, upload Finish detaches that transport. When retained startup
 bytes remain, their service drain starts on a later owner-worker loop turn.
 Resume before that turn records permission without starting delivery. The
 service receives the initial body and admitted startup FIFO in order as its
-Pause permits, then receives one Finish. The original close deadline is unchanged. If the download sends Finish during the service's Finish
-callback, it cancels the pending download notification. Otherwise the server
-finishes the download after settling the owned service line.
-The original 30-second deadline includes any time spent
-waiting for a download match. Service closure or worker shutdown settles the
-remaining drain. An early download failure while both transports are still
-attached aborts the pair.
+Pause permits, then receives one Finish. A download that closes independently
+cancels its pending notification. The original 30-second deadline includes
+any time spent waiting for a match.
+Service closure or worker shutdown settles the remaining drain. An early
+download failure while both transports are still attached aborts the pair.
 
-If the next side closes the reconstructed main line, `HalfDuplexServer` finishes the download line immediately and schedules the upload line to close.
+If the service closes the main line, the server requests download closure
+and schedules upload closure on the owning worker. A half on a secondary
+branch closes through its own ingress on that worker. An independent
+`Finish` or worker shutdown also settles a pending close.
+
+Once the worker stops accepting new work, a final introduction cannot
+start a new service. Each remaining transport closes through its owner.
+
+Both transport halves receive `Est` downstream. The service line starts
+upstream after matching. Neither role uses upstream `Est` or downstream `Init`.
 
 ### Splice and setup storage
 
@@ -311,10 +318,10 @@ wrapper and all neighbors. Ordinary buffers remain valid in every state.
 
 #### Ordering during main-line startup
 
-Pairing publishes a temporary startup barrier before invoking next Init. The
-server-owned main line owns the initial ordinary body separately from later
-upload input. Input received reentrantly during Init or initial replay cannot
-overtake that body. An empty initial body still preserves the Init barrier.
+Before submitting service `Init`, the server reserves the initial ordinary
+body separately from later upload input. A startup barrier keeps even an
+empty initial body ordered after `Init`. The first queued delivery pauses the
+upload source until replay finishes and the service is writable.
 
 Later input retained by this barrier has independent inclusive limits of 2 MiB
 logical bytes and 2 MiB canonical allocation charge. Empty entries consume charge;
@@ -325,13 +332,14 @@ inputs.
 
 All startup retention is ordinary. Splice deliveries joining the FIFO are fully
 materialized with onward padding. Replay sends the initial body first, then hands
-off the queued tail in order, coalescing multiple entries into one checked ordinary
-buffer without callbacks during preparation. Temporary materialization/coalescing
+off the queued tail in order. With a live upload, it coalesces multiple entries
+into one checked ordinary buffer without callbacks during preparation. During
+an upload close, it checks service pressure between individual deliveries. Temporary materialization/coalescing
 storage is bounded scratch, not a promise about aggregate physical memory.
 
-Replay waits for next-side permission. A Resume during Init only records that
-permission; source Resume follows older startup output and is withheld while next
-is paused. The barrier ends immediately before the final tail handoff, allowing
+Replay begins on the owner loop after service `Init`. A `Resume` during startup
+records permission. Source `Resume` follows earlier startup output and the
+service’s response to it. The barrier ends immediately before the final tail handoff, allowing
 later reentrant data to follow all older bytes. Ready forwarding remains queue-free
 and preserves ordinary/splice wrappers. Orderly upload Finish keeps the
 startup buffers on the owned service line until handoff or cancellation. Budget

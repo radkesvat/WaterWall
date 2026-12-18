@@ -6,6 +6,7 @@
 #include "loggers/log_rate_limiter.h"
 #include "tun_linux_offload.h"
 #include "tun_linux_private.h"
+#include "wevent.h"
 #include "worker_messages.h"
 #include <errno.h>
 #include <unistd.h>
@@ -632,15 +633,13 @@ static void tunReaderRun(tun_worker_reader_t *lane, worker_t *worker)
     bool          failed = false;
     if (lane->io == NULL)
     {
-        wio_t *io = wioGet(worker->loop, lane->fd);
-        if (io == NULL || wioGetFD(io) != lane->fd)
+        wio_t *io = wioGetBorrowed(worker->loop, lane->fd);
+        if (io == NULL)
         {
             LOGE("TunDevice: failing reader for %s: cannot attach native receive descriptor (worker=%u, fd=%d)",
                  tdev->name,
                  (unsigned) worker->wid,
                  lane->fd);
-            if (io != NULL)
-                wioReleaseNoClose(io);
             failed = true;
         }
         else

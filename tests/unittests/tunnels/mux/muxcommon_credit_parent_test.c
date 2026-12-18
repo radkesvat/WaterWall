@@ -14,6 +14,7 @@
 #include "MuxCommon/mux_limits.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 
 enum
@@ -47,6 +48,7 @@ typedef struct
     buffer_budget_t      inbound;
     mux_pressure_t       pressure;
     node_t               node;
+    mux_cid_t            opening;
     unsigned             close_depth;
     bool                 reply, pause_in_sink, expect_loss;
 } engine_fixture_t;
@@ -162,7 +164,13 @@ static void ownerFinish(tunnel_t *t, line_t *child)
 {
     twfRequire(t == f.owner, "peer Finish went to the wrong side");
     twfRequireLineStateZeroed(child, f.mux, "owner-facing Finish preceded application detach");
-    lineDestroy(child);
+}
+
+static void releaseChild(tunnel_t *t, line_t *child)
+{
+    app_state_t *state = lineGetState(child, t);
+    bufferqueueDestroy(&state->queue);
+    lineZeroState(state, sizeof(*state));
 }
 
 static void detach(line_t *child, bool notify_owner)
@@ -172,10 +180,10 @@ static void detach(line_t *child, bool notify_owner)
     twfRequire(cid && f.app[cid] == child, "double child close");
     muxCreditDetach(f.credit, cid, notify_owner);
     f.app[cid] = NULL;
-    bufferqueueDestroy(&state->queue);
-    lineZeroState(state, sizeof(*state));
     if (notify_owner)
-        tunnelPrevDownStreamFinish(f.mux, child);
+        tunnelCloseFrom(f.mux, child, releaseChild);
+    else
+        releaseChild(f.mux, child);
     muxCreditPump(f.credit);
 }
 
@@ -185,26 +193,50 @@ static void peerClose(tunnel_t *t, line_t *child)
     detach(child, true);
 }
 
+static void receiveFinish(tunnel_t *t, line_t *child)
+{
+    twfRequire(t == f.mux, "wrong application participant");
+    detach(child, false);
+}
+
 static void localFinish(mux_cid_t cid)
 {
     line_t *child = f.app[cid];
     lineRef(child);
-    detach(child, false);
-    twfRequire(lineIsAlive(child), "local Finish was reflected to the owner");
-    lineDestroy(child);
+    tunnelCloseFrom(f.owner, child, NULL);
     twfRequire(! lineIsAlive(child), "application death waited for protocol credit");
     twfRequireLineStateZeroed(child, f.mux, "detached session kept application state");
     twfRequireOwnedLineReclaimed(child, "application Finish");
+    /* An empty stream submits Open and Close on a different line. Allow
+     * the first write's feedback before the second control is taken. */
+    if (! f.close_depth)
+        discard wloopProcessEvents(f.env.loop, 0);
+}
+
+static void releaseParent(tunnel_t *t, line_t *parent)
+{
+    twfRequire(t == f.mux && parent == f.parent, "wrong parent retired");
+    muxCreditDestroy(f.credit);
+    f.credit = NULL;
+    f.parent = NULL;
 }
 
 static void loseParent(tunnel_t *t, line_t *parent, bool notify)
 {
     twfRequire(t == f.mux && parent == f.parent && notify && f.expect_loss, "unexpected parent loss");
     f.expect_loss = false;
-    muxCreditDestroy(f.credit);
-    f.credit = NULL;
-    lineDestroy(parent);
-    f.parent = NULL;
+    tunnelCloseFrom(t, parent, releaseParent);
+}
+
+static void attachChild(tunnel_t *t, line_t *child)
+{
+    const mux_cid_t cid   = f.opening;
+    app_state_t    *state = lineGetState(child, t);
+    state->cid            = cid;
+    bufferqueueInitEmpty(&state->queue);
+    bufferqueueAttachBudget(&state->queue, &f.inbound);
+    muxCreditAttach(f.credit, cid, child, &state->flow, &state->queue);
+    muxChildFlowSync(t, child, &state->flow, true, false, kMuxChildrenTowardPrev);
 }
 
 static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
@@ -212,7 +244,8 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     memoryZero(&f, sizeof(f));
     now_us = 1000000000;
     twfWorkerEnvSetup(&f.env, 128U * 1024U, kPadding);
-    f.node.required_padding_left = 2 * kMuxFrameLength;
+    f.node.type                  = (char *) "MuxFixture";
+    f.node.required_padding_left = kPadding;
     f.mux                        = tunnelCreate(&f.node, 0, sizeof(app_state_t));
     twfRequire(f.mux != NULL, "mux fixture tunnel allocation failed");
     f.owner               = twfCreatePrevTunnel(&f.trace);
@@ -222,11 +255,11 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     f.carrier->fnPayloadU = captureCarrier;
     tunnelBind(f.owner, f.mux);
     tunnelBind(f.mux, f.carrier);
-    f.mux->chain                      = tunnelchainCreate(1);
-    f.mux->chain->sum_line_state_size = f.mux->lstate_size;
-    f.mux->chain->sum_padding_left    = kPadding;
-    tunnelchainFinalize(f.mux->chain);
-    f.parent  = lineCreateForTunnel(f.mux, 0);
+    f.mux->fnInitU = attachChild;
+    f.mux->fnFinU  = receiveFinish;
+    discard twfChainCreate((tunnel_t *[]) {f.owner, f.mux, f.carrier}, 3, false);
+    f.parent = lineCreateForTunnel(f.mux, 0);
+    tunnelNextUpStreamInit(f.mux, f.parent);
     f.stream  = splicestreamCreate(f.env.pool, kMuxFrameLength);
     f.capture = splicestreamCreate(f.env.pool, kMuxFrameLength);
     twfRequire(f.stream && f.capture, "mux fixture stream allocation failed");
@@ -292,15 +325,12 @@ static void negotiate(uint32_t slots)
 static app_state_t *attach(mux_cid_t cid)
 {
     twfRequire(muxCreditCanAttach(f.credit), "available slot was not selectable");
-    line_t *child      = lineCreateForTunnel(f.mux, 0);
-    f.app[cid]         = child;
-    app_state_t *state = lineGetState(child, f.mux);
-    state->cid         = cid;
-    bufferqueueInitEmpty(&state->queue);
-    bufferqueueAttachBudget(&state->queue, &f.inbound);
-    muxCreditAttach(f.credit, cid, child, &state->flow, &state->queue);
-    muxChildFlowSync(f.mux, child, &state->flow, true, false, kMuxChildrenTowardPrev);
-    return state;
+    f.opening     = cid;
+    line_t *child = lineCreateForTunnel(f.owner, 0);
+    f.app[cid]    = child;
+    tunnelNextUpStreamInit(f.owner, child);
+    f.opening = 0;
+    return lineGetState(child, f.mux);
 }
 
 static void teardown(void)
@@ -311,15 +341,14 @@ static void teardown(void)
     if (f.credit)
     {
         twfRequire(muxCreditCount(f.credit) == 0, "wire session survived both DONEs");
-        muxCreditDestroy(f.credit);
-        lineDestroy(f.parent);
+        tunnelCloseFrom(f.mux, f.parent, releaseParent);
     }
     muxCreditQuiesce(&f.worker);
     twfRequire(! f.worker.parents && ! f.worker.due && ! f.worker.timer, "engine left a worker callback armed");
     muxParentOutputDestroy(&f.output, f.env.pool);
     splicestreamDestroy(f.stream);
     splicestreamDestroy(f.capture);
-    tunnelchainDestroy(f.mux->chain);
+    twfChainDestroy(f.mux->chain);
     tunnelDestroy(f.carrier);
     tunnelDestroy(f.mux);
     tunnelDestroy(f.owner);

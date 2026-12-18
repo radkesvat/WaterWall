@@ -12,6 +12,7 @@
  * CTest: waterwall.tlsclient_alpn_unit
  */
 #include "TlsClient/structure.h"
+#include "fixtures/managed_lines.h"
 
 #include "test_assert.h"
 
@@ -61,6 +62,12 @@ static void captureOrdinaryInit(tunnel_t *t, line_t *l)
     discard t;
     discard l;
     ordinary_init_count += 1U;
+}
+
+static void captureOrdinaryFinish(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
 }
 
 static void captureOrdinaryPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -800,17 +807,18 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     next->fnInitU    = captureOrdinaryInit;
     next->fnPayloadU = captureOrdinaryPayload;
 
-    /* The fixture owns this scratch normal line; TlsClient only borrows it. */
-    line_t *line = memoryAllocateCacheAlignedZero(sizeof(line_t) + tls->lstate_size);
-    require(line != NULL, "failed to allocate ordinary ClientHello profile line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
+    next->fnFinU = captureOrdinaryFinish;
+    tls->fnInitU = tlsclientTunnelUpStreamInit;
+    tls->fnFinU  = tlsclientTunnelUpStreamFinish;
+    if (tls->node != NULL)
+        tls->node->type = (char *) "TlsClient";
+    tunnel_t       *path[] = {prev, tls, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line   = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ordinary_init_count  = 0;
     ordinary_init_flight = NULL;
-    tlsclientTunnelUpStreamInit(tls, line);
+    tunnelNextUpStreamInit(prev, line);
     require(ordinary_init_count == 1 && ordinary_init_flight != NULL,
             "ordinary TlsClient Init did not emit its initial flight");
     requireClientHelloGroups(ordinary_init_flight, mlkem_enabled);
@@ -819,9 +827,9 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
         requireCompleteChromeClientHello(ordinary_init_flight, reference);
     bufferpoolReuseBuffer(pool, ordinary_init_flight);
     ordinary_init_flight = NULL;
-    tlsclientLinestateDestroy(lineGetState(line, tls));
-    require(atomicLoadU32(&line->refc) == 1, "ordinary ClientHello profile leaked a line reference");
-    memoryFreeAligned(line);
+    tunnelCloseFrom(prev, line, NULL);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tls->prev = NULL;
     tls->next = NULL;
     tunnelDestroy(prev);
@@ -1474,18 +1482,18 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     ts->alpn_wire_len            = kTestLargeAlpnWireSize;
     ts->sni                      = (char *) (uintptr_t) "example.com";
 
-    uint32_t line_size = (uint32_t) sizeof(line_t) + tls->lstate_size;
-    line_t  *line      = memoryAllocateCacheAlignedZero(line_size);
-    require(line != NULL, "failed to allocate ordinary oversized-Init line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
-
+    next->fnFinU = captureOrdinaryFinish;
+    tls->fnInitU = tlsclientTunnelUpStreamInit;
+    tls->fnFinU  = tlsclientTunnelUpStreamFinish;
+    if (tls->node != NULL)
+        tls->node->type = (char *) "TlsClient";
+    tunnel_t       *path[] = {prev, tls, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line   = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ordinary_init_flight = NULL;
     ordinary_init_count  = 0;
-    tlsclientTunnelUpStreamInit(tls, line);
+    tunnelNextUpStreamInit(prev, line);
 
     tlsclient_lstate_t *ls = lineGetState(line, tls);
     require(ordinary_init_count == 1U, "ordinary TlsClient Init did not initialize its next tunnel exactly once");
@@ -1517,8 +1525,9 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     }
 
     SSL_free(server);
-    tlsclientLinestateDestroy(ls);
-    memoryFreeAligned(line);
+    tunnelCloseFrom(prev, line, NULL);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(tls);
     tunnelDestroy(next);

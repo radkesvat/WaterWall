@@ -189,26 +189,28 @@ uses `destination-domain` and `target`.
   Even a partial read refreshes the active idle timeout on TcpListener
   (default 600 seconds). The initial timeout (default 60 seconds) covers the
   wait for the first bytes.
-- Input arriving reentrantly during the selected branch's `Init` or initial
-  replay stays behind the original bytes. For streams, this additional input
-  is coalesced into one ordinary buffer with a 2 MiB logical-byte limit. The
-  original accepted stream sniff batch keeps its existing size behavior.
+- Input submitted during branch Init or replay follows the original
+  bytes. The worker holds later input in order until its turn.
+
 - SniffRouter selects a transport during `Init`, preferring TCP when the line
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,
   a FIFO keeps each delivery, including empty datagrams. SniffRouter inspects
   the first datagram directly and combines bytes only if it needs more input.
-  The FIFO admits at most 2 MiB of payload, 4 MiB of buffer
-  capacity charge, and 1,024 deliveries, including startup reentry. Overflow
+  Each queued datagram retains its own source, destination, peer port and
+  listener port. The FIFO admits at most 2 MiB of payload, 4 MiB of retained
+  charge including route snapshots, and 1,024 deliveries during
+  classification. Overflow
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
 - Before selection, an upstream `Pause` stays pending until `Resume` clears it.
   SniffRouter delivers any outstanding `Pause` after branch `Init`, before
-  replay. New signals during `Init` replace the pending signal and pass through
-  immediately, including repeats. Replay proceeds without waiting for `Resume`.
-- After fallback `Init` and initial replay finish, the router destroys its line
-  state and permanently bypasses itself on that line. Configured route targets
-  remain active to preserve branch dispatch and their upstream `Est` suppression,
-  including a configured target equal to top-level `next`.
+  replay. Signals submitted during `Init` follow the original payloads,
+  including repeated notifications. Replay proceeds without waiting for `Resume`.
+- When no route matches, SniffRouter submits Init and the initial replay,
+  then clears its protocol state and forwards transparently at the same
+  position. An explicitly matched route remains active, including one that
+  names top-level `next`. Transport establishment travels downstream in both
+  cases. Only the selected branch participates in closure.
 
 ### TLS SNI routing and Nginx Camouflage
 
@@ -310,10 +312,11 @@ currently provide this detector.
 
 While the route is undecided, SniffRouter materializes each complete splice payload
 into ordinary memory before buffering and classification. Buffered bytes are
-replayed intact to the selected branch. Reentrant upstream input remains ordinary
-through selected-branch `Init` and initial replay. Once that startup work settles,
-payloads pass through unchanged in both directions. The sniff window keeps its existing meaning:
-complete headers are classified before the incomplete-input cutoff.
+replayed intact to the selected branch. During selected-branch `Init` and
+initial replay, the worker accepts additional upstream input as ordinary
+buffers and delivers each one separately in submission order. After startup,
+payloads pass through unchanged in both directions. Complete headers are
+classified before the incomplete-input cutoff.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.
 Every configured route and internal helper participates in that check. A route

@@ -3,16 +3,13 @@
 #include "MuxCommon/reactive/encode.h"
 #include "loggers/network_logger.h"
 
-static void muxclientSubmitChildPayload(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls, sbuf_t *buf)
+static bool muxclientSubmitChildPayload(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls, sbuf_t *buf)
 {
     const bool send_open = ! child_ls->open_frame_submitted;
 
     const uint32_t payload_length = sbufGetLength(buf);
     if (sbufIsSplice(buf) && payload_length > kMuxMaxDataFrameLength)
-    {
-        muxclientSendSpliceBatch(t, child_ls->parent->l, buf, child_ls);
-        return;
-    }
+        return muxclientSendSpliceBatch(t, child_ls->parent->l, buf, child_ls);
     sbuf_t             *encoded = NULL;
     mux_encode_result_t encode_result =
         muxEncodeChildPayload(lineGetBufferPool(child_l), buf, child_ls->connection_id, send_open, &encoded);
@@ -24,42 +21,22 @@ static void muxclientSubmitChildPayload(tunnel_t *t, line_t *child_l, muxclient_
              payload_length);
         muxclient_lstate_t *parent_ls = child_ls->parent;
         muxclientCloseChildKeepParent(t, tunnelGetState(t), parent_ls->l, parent_ls, child_ls, true);
-        return;
+        return false;
     }
 
-    discard muxclientSendParentOutput(t, child_ls->parent->l, encoded, child_ls, kMuxFlagData);
+    return muxclientSendParentOutput(t, child_ls->parent->l, encoded, child_ls, kMuxFlagData);
 }
 
 void muxclientReactiveSend(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls, sbuf_t *buf)
 {
-    const bool opening  = ! child_ls->open_frame_submitted;
-    line_t    *parent_l = child_ls->parent->l;
-    if (opening)
-    {
-        lineRef(parent_l);
-        lineRef(child_l);
-    }
-
-    muxclientSubmitChildPayload(t, child_l, child_ls, buf);
-
-    if (! opening)
+    const bool opening = ! child_ls->open_frame_submitted;
+    if (! muxclientSubmitChildPayload(t, child_l, child_ls, buf))
         return;
 
-    /* A Pause before Open could not be sent to the peer. Reconcile after the
-     * complete first payload is admitted, including a large splice batch.
-     * Submission may synchronously resume, detach, or destroy either line. */
-    if (lineIsAlive(parent_l) && lineIsAlive(child_l))
-    {
-        muxclient_tstate_t *ts        = tunnelGetState(t);
-        muxclient_lstate_t *parent_ls = lineGetState(parent_l, t);
-        child_ls                      = lineGetState(child_l, t);
-        if (! parent_ls->parent_finishing &&
-            ! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) &&
-            child_ls->parent == parent_ls && child_ls->close_state == kMuxClientChildCloseOpen && child_ls->paused)
-            discard muxclientReactiveSendPause(t, parent_l, parent_ls, child_l, child_ls);
-    }
-    lineUnref(child_l);
-    lineUnref(parent_l);
+    /* A Pause before Open could not be sent to the peer. Carrier delivery
+     * waits for this child callback, including for a complete splice batch. */
+    if (opening && child_ls->paused)
+        muxclientReconcileOpeningPause(t, child_ls);
 }
 
 bool muxclientSendControlFrame(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *parent_ls, line_t *child_l,
@@ -74,7 +51,7 @@ bool muxclientSendControlFrame(tunnel_t *t, line_t *parent_l, muxclient_lstate_t
     lineRef(child_l);
     const bool parent_alive = muxclientSendParentOutput(t, parent_l, control_buf, child, flag);
     const bool child_alive =
-        lineIsAlive(child_l) && child->parent == parent_ls && child->close_state == kMuxClientChildCloseOpen;
+        lineCanStartWork(child_l, t) && child->parent == parent_ls && child->close_state == kMuxClientChildCloseOpen;
     lineUnref(child_l);
     return parent_alive && child_alive;
 }

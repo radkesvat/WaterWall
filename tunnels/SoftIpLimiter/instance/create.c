@@ -115,16 +115,12 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &softiplimiterTunnelUpStreamInit;
-    t->fnEstU     = &softiplimiterTunnelUpStreamEst;
     t->fnFinU     = &softiplimiterTunnelUpStreamFinish;
     t->fnPayloadU = &softiplimiterTunnelUpStreamPayload;
     t->fnPauseU   = &softiplimiterTunnelUpStreamPause;
     t->fnResumeU  = &softiplimiterTunnelUpStreamResume;
-    t->fnEstD     = &softiplimiterTunnelDownStreamEst;
     t->fnFinD     = &softiplimiterTunnelDownStreamFinish;
     t->fnPayloadD = &softiplimiterTunnelDownStreamPayload;
-    t->fnPauseD   = &softiplimiterTunnelDownStreamPause;
-    t->fnResumeD  = &softiplimiterTunnelDownStreamResume;
 
     t->onDestroy = &softiplimiterTunnelDestroy;
 

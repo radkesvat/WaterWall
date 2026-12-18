@@ -22,7 +22,7 @@ void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
     if (table != NULL)
     {
         /* Waiting lines are borrowed. Draining detaches each deadline and
-         * sends Finish to its owner for synchronous settlement. */
+         * requests close while the owner and chain are available. */
         localidletableDrainItems(table);
         localidletableDestroy(table);
         ts->waiting_lines[wid] = NULL;

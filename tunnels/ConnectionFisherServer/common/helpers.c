@@ -15,42 +15,7 @@ static sbuf_t *connectionfisherserverMakeReply(line_t *l)
     return buf;
 }
 
-void connectionfisherserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
-{
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kConnectionFisherServerPhaseClosing);
-    const bool close_next = ls->phase == kConnectionFisherServerPhaseEstablished;
-    connectionfisherserverLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-}
-
-void connectionfisherserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
-{
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kConnectionFisherServerPhaseClosing);
-    connectionfisherserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-}
-
-void connectionfisherserverCloseLineFromProtocolError(tunnel_t *t, line_t *l)
-{
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kConnectionFisherServerPhaseClosing);
-    const bool close_next = ls->phase == kConnectionFisherServerPhaseEstablished;
-    lineRef(l);
-    connectionfisherserverLinestateDestroy(ls);
-    if (close_next)
-        tunnelNextUpStreamFinish(t, l);
-    if (lineIsAlive(l))
-        tunnelPrevDownStreamFinish(t, l);
-    lineUnref(l);
-}
-
-void connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
 
@@ -59,7 +24,7 @@ void connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t
 
     if (bufferstreamGetLength(&ls->in_stream) < kConnectionFisherServerHandshakeLength)
     {
-        return;
+        return NULL;
     }
 
     sbuf_t    *ping = bufferstreamReadExact(&ls->in_stream, kConnectionFisherServerHandshakeLength);
@@ -71,21 +36,14 @@ void connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t
     if (! valid)
     {
         LOGW("ConnectionFisherServer: received bytes that do not match the ConnectionFisher client probe");
-        connectionfisherserverCloseLineFromProtocolError(t, l);
-        return;
+        tunnelCloseFrom(t, l, connectionfisherserverLinestateDestroy);
+        return NULL;
     }
 
-    /* Publish the older body before replying: FISH! may synchronously cause
-     * application input, and next Init may emit Est with more nested input. */
-    if (! bufferstreamIsEmpty(&ls->in_stream))
-    {
-        sbuf_t *extra = bufferstreamFullRead(&ls->in_stream);
-        /* No callback ran during handshake parsing; this ordinary tail is the
-         * sole entry, and its allocated capacity has a representable charge. */
-        assert(bufferqueueGetEntryCount(&ls->pending_up) == 0);
-        bufferqueuePushFront(&ls->pending_up, extra);
-    }
-    connectionfisherserverRetireReadStream(ls);
-    ls->phase = kConnectionFisherServerPhaseWaitPayload;
+    sbuf_t *body = bufferstreamFullRead(&ls->in_stream);
+    bufferstreamDestroy(&ls->in_stream);
+    ls->in_stream      = (buffer_stream_t) {0};
+    ls->probe_received = true;
     tunnelPrevDownStreamPayload(t, l, connectionfisherserverMakeReply(l));
+    return body;
 }

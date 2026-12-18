@@ -8,6 +8,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
 unsigned route_write_count;
+wio_t   *route_output;
 uint16_t route_ports[8];
 uint32_t route_addresses[8];
 char     route_bytes[8];
@@ -28,6 +29,7 @@ int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer)
 {
     twfRequire(route_write_count < ARRAY_SIZE(route_ports) && peer->sa.sa_family == AF_INET && sbufGetLength(buf) == 1,
                "unexpected UDP output");
+    route_output                       = io;
     route_ports[route_write_count]     = ntohs(peer->sin.sin_port);
     route_addresses[route_write_count] = peer->sin.sin_addr.s_addr;
     route_bytes[route_write_count++]   = (char) sbufGetRawPtr(buf)[0];
@@ -66,6 +68,7 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     twfWorkerEnvSetup(&env, 8192, 0);
     GSTATE.domain_strategy            = kDsPreferIpV4;
     route_write_count                 = 0;
+    route_output                      = NULL;
     source_finishes                   = 0;
     source_node                       = (node_t) {.type = (char *) "route-source", .name = (char *) "route-source"};
     connector_node                    = combined ? nodeTcpUdpConnectorGet() : nodeUdpConnectorGet();
@@ -228,6 +231,66 @@ static void sendNearChargeLimit(tunnel_t *source, line_t *line)
     tunnelNextUpStreamPayload(source, line, buf);
 }
 
+static void resolveDuringReplay(tunnel_t *source, line_t *line)
+{
+    routeFixtureSettleLookup(line);
+    twfRequire(! lineTunnelIsAttached(line, connector) && route_write_count == 0,
+               "connector Init ran before a fresh dispatch turn");
+    discard source;
+}
+
+/* Model Router's branch Init under a datagram snapshot. The producer's live
+ * route is restored before lookup completion, then changes again before Init. */
+static void testFixedRoute(bool cancel)
+{
+    twfSetCase(cancel ? "source close cancels the prepared UDP endpoint"
+                      : "fixed UDP endpoint survives route restoration and a delayed connector Init");
+    const char settings[] = "{\"address\":\"initial.test\",\"port\":20001,"
+                            "\"dns-behaviour\":{\"resolve\":true,\"mode\":\"native\","
+                            "\"strategy\":\"accept-dns-returned-order\"}}";
+    tunnel_t  *source     = routeFixtureOpen(false, ignoreSignal, settings);
+    line_t    *line       = routeFixtureCreateLine(source);
+    setRoute(line, "127.0.0.8", 20008);
+    tunnelNextUpStreamInit(source, line);
+    setRoute(line, "127.0.0.8", 20008);
+    sendNearChargeLimit(source, line);
+    domainresolver_lstate_t *ls = lineGetState(line, source->next);
+    twfRequire(lineCanStartWork(line, source) && bufferqueueGetEntryCount(&ls->pending) == 1 &&
+                   domainresolver_route_queue_t_is_empty(&ls->routes) &&
+                   bufferbudgetGetUsage(&ls->pending_budget).charge == bufferqueueGetCharge(&ls->pending),
+               "fixed endpoint was charged for an unneeded datagram snapshot");
+    if (cancel)
+    {
+        tunnelCloseFrom(source, line, NULL);
+        routeFixtureSettleLookup(line);
+        twfRequire(! lineIsAlive(line) && route_write_count == 0 &&
+                       lineGetDestinationAddressContext(line)->ip_address.u_addr.ip4.addr == htonl(0x7f000008U),
+                   "canceled DNS answer escaped to a closed line");
+    }
+    else
+    {
+        source->fnPauseU = resolveDuringReplay;
+        tunnelUpStreamPause(source, line);
+        twfRequire(lineGetDestinationAddressContext(line)->ip_address.u_addr.ip4.addr == htonl(0x7f000008U),
+                   "initial DNS answer overwrote the producer's restored route");
+        setRoute(line, "127.0.0.9", 20009);
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(route_write_count == 0 && ls->replay != NULL && ls->pending_source_hold &&
+                       bufferqueueGetEntryCount(&ls->pending) == 1,
+                   "connector Est did not leave the datagram with the resolver until feedback settled");
+        setRoute(line, "127.0.0.10", 20010);
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(route_write_count == 1 && route_bytes[0] == 'B' && route_addresses[0] == htonl(0x7f000001U) &&
+                       route_ports[0] == 20001,
+                   "delayed connector used the restored route instead of its selected peer");
+        sendByte(source, line, 'C');
+        twfRequire(route_write_count == 2 && route_bytes[1] == 'C' && route_addresses[1] == route_addresses[0] &&
+                       route_ports[1] == route_ports[0],
+                   "later datagram lost the fixed peer");
+    }
+    routeFixtureClose(source, line);
+}
+
 static void testPendingClose(bool over_limit)
 {
     twfSetCase(over_limit ? "resolver refuses a datagram when its copied route exceeds the charge limit"
@@ -261,6 +324,9 @@ int main(void)
     testStartupBatch(true, kResolvingCompanion);
     testPendingClose(false);
     testPendingClose(true);
+    testFixedRoute(true);
+    testFixedRoute(false);
     testMutableRouteDuringLookup();
+    testPendingPacketAnswers();
     return 0;
 }

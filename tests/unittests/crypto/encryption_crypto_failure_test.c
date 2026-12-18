@@ -1,44 +1,24 @@
 /*
  * Covers: encryption crypto failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: isAllZero
+ * Checks: real constructor and Init, failed decryption, both terminal callbacks, slot and buffer settlement.
  * CTest: waterwall.encryptionclient_crypto_failure_unit; waterwall.encryptionserver_crypto_failure_unit
  */
 #if defined(TEST_ENCRYPTION_CLIENT)
-#include "EncryptionClient/structure.h"
-#define encryption_tstate_t           encryptionclient_tstate_t
-#define encryption_lstate_t           encryptionclient_lstate_t
-#define encryptionLinestateInitialize encryptionclientLinestateInitialize
-#define encryptionPayload             encryptionclientTunnelDownStreamPayload
+#include "EncryptionClient/interface.h"
+#define nodeGet           nodeEncryptionClientGet
+#define encryptionPayload tunnelDownStreamPayload
 #elif defined(TEST_ENCRYPTION_SERVER)
-#include "EncryptionServer/structure.h"
-#define encryption_tstate_t           encryptionserver_tstate_t
-#define encryption_lstate_t           encryptionserver_lstate_t
-#define encryptionLinestateInitialize encryptionserverLinestateInitialize
-#define encryptionPayload             encryptionserverTunnelUpStreamPayload
+#include "EncryptionServer/interface.h"
+#define nodeGet           nodeEncryptionServerGet
+#define encryptionPayload tunnelUpStreamPayload
 #else
 #error "select an Encryption tunnel test role"
 #endif
 
-#include "fixtures/worker_registry_fixture.h"
-
-#include "test_assert.h"
-
-#define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
-
-/*
- * Fake worker table for the stubbed GSTATE below. Without it the identity
- * predicates correctly report "not an event worker" and the checked
- * current-worker accessors reject this test.
- */
-static test_worker_registry_t g_test_worker_registry;
-
-typedef struct encryption_failure_context_s
-{
-    uint32_t payloads;
-    uint32_t upstream_finishes;
-    uint32_t downstream_finishes;
-} encryption_failure_context_t;
+#include "EncryptionCommon/record.h"
+#include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 static bool decrypt_wrapper_called;
 
@@ -67,96 +47,36 @@ wcrypto_status_t __wrap_wCryptoChaCha20Poly1305Decrypt(unsigned char *dst, size_
     return kWCryptoBackendFailed;
 }
 
-
-static encryption_failure_context_t *testContext(tunnel_t *t)
-{
-    return *(encryption_failure_context_t **) tunnelGetState(t);
-}
-
-static void capturePayload(tunnel_t *t, line_t *line, sbuf_t *buf)
-{
-    ++testContext(t)->payloads;
-    lineReuseBuffer(line, buf);
-}
-
-static void captureUpstreamFinish(tunnel_t *t, line_t *line)
-{
-    discard line;
-    ++testContext(t)->upstream_finishes;
-}
-
-static void captureDownstreamFinish(tunnel_t *t, line_t *line)
-{
-    discard line;
-    ++testContext(t)->downstream_finishes;
-}
-
-static bool isAllZero(const void *bytes, size_t len)
-{
-    const uint8_t *cursor = bytes;
-    uint8_t        value  = 0;
-    for (size_t i = 0; i < len; ++i)
-    {
-        value |= cursor[i];
-    }
-    return value == 0;
-}
-
 int main(void)
 {
-    testCaseSet("encryption_crypto_failure_test");
-    require(wCryptoGlobalInit() == kWCryptoOk, "crypto global initialization failed");
-
-    master_pool_t *large_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *small_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *medium_master = masterpoolCreateWithCapacity(8);
-    master_pool_t *splice_master = masterpoolCreateWithCapacity(8);
-    buffer_pool_t *pool          = bufferpoolCreate(
-        large_master, medium_master, small_master, 8, 65536, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, 65536, 65536);
-    buffer_pool_t **saved_shortcuts = GSTATE.shortcut_buffer_pools;
-    buffer_pool_t  *shortcuts[1]    = {pool};
-    GSTATE.flag_initialized         = true;
-    GSTATE.workers_count            = 1;
-    testWorkerRegistryInstall(&g_test_worker_registry);
-    GSTATE.shortcut_buffer_pools = shortcuts;
-    testWorkerBindWID(0);
-
-    encryption_failure_context_t context = {0};
-    tunnel_t                    *prev    = tunnelCreate(NULL, sizeof(encryption_failure_context_t *), 0);
-    tunnel_t *encryption                 = tunnelCreate(NULL, sizeof(encryption_tstate_t), sizeof(encryption_lstate_t));
-    tunnel_t *next                       = tunnelCreate(NULL, sizeof(encryption_failure_context_t *), 0);
-    require(prev != NULL && encryption != NULL && next != NULL, "failed to create Encryption failure fixture");
+    twfSetCase("Encryption refuses a failed decrypt before delivering plaintext");
+    twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto global initialization failed");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize);
+    node_t descriptor             = nodeGet();
+    descriptor.node_settings_json = cJSON_Parse("{\"password\":\"fixture\",\"kdf-iterations\":1}");
+    twf_trace_t trace             = {0};
+    tunnel_t   *prev              = twfCreatePrevTunnel(&trace);
+    tunnel_t   *encryption        = descriptor.createHandle(&descriptor);
+    tunnel_t   *next              = twfCreateNextTunnel(&trace);
+    twfRequire(encryption != NULL, "failed to create Encryption failure fixture");
     tunnelBind(prev, encryption);
     tunnelBind(encryption, next);
-    *(encryption_failure_context_t **) tunnelGetState(prev) = &context;
-    *(encryption_failure_context_t **) tunnelGetState(next) = &context;
-    prev->fnPayloadD                                        = capturePayload;
-    prev->fnFinD                                            = captureDownstreamFinish;
-    next->fnPayloadU                                        = capturePayload;
-    next->fnFinU                                            = captureUpstreamFinish;
-
-    encryption_tstate_t *ts = tunnelGetState(encryption);
-    ts->algorithm           = kEncryptionAlgorithmChaCha20Poly1305;
-    ts->max_frame_payload   = kEncryptionDefaultMaxFramePayload;
-
-    size_t  line_size = sizeof(line_t) + encryption->lstate_size;
-    line_t *line      = memoryAllocateCacheAlignedZero(line_size);
-    require(line != NULL, "failed to allocate Encryption failure line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive             = true;
-    line->wid               = 0;
-    encryption_lstate_t *ls = lineGetState(line, encryption);
-    encryptionLinestateInitialize(ls, pool, false);
+    tunnel_t       *path[] = {prev, encryption, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *line   = twfObservedLine(prev);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    tunnelNextUpStreamInit(prev, line);
+    twfRequire(trace.next_init == 1, "failed to initialize both neighbors");
 
     enum
     {
         kBodyLength  = kEncryptionNonceSize + kEncryptionTagSize,
         kFrameLength = kEncryptionTlsHeaderSize + kBodyLength,
     };
-    sbuf_t *frame = bufferpoolGetSmallBuffer(pool);
-    require(frame != NULL && sbufGetWritableCapacity(frame) >= kFrameLength,
-            "failed to allocate Encryption failure frame");
+    sbuf_t *frame = bufferpoolGetSmallBuffer(env.pool);
+    twfRequire(frame != NULL && sbufGetWritableCapacity(frame) >= kFrameLength,
+               "failed to allocate Encryption failure frame");
     sbufSetLength(frame, kFrameLength);
     uint8_t *bytes = sbufGetMutablePtr(frame);
     memoryZero(bytes, kFrameLength);
@@ -168,31 +88,20 @@ int main(void)
 
     encryptionPayload(encryption, line, frame);
 
-    require(decrypt_wrapper_called, "Encryption failure shim was not exercised");
-    require(context.payloads == 0, "Encryption forwarded plaintext after decrypt failure");
-    require(context.upstream_finishes == 1 && context.downstream_finishes == 1,
-            "Encryption decrypt failure did not close both directions");
-    require(line->alive && atomicLoadU32(&line->refc) == 1, "Encryption middle tunnel changed line ownership");
-    require(isAllZero(ls, encryption->lstate_size), "Encryption decrypt failure retained line state");
-
-    memoryFreeAligned(line);
+    twfRequire(decrypt_wrapper_called, "Encryption failure shim was not exercised");
+    twfRequire(trace.prev_payload == 0 && trace.next_payload == 0,
+               "Encryption forwarded plaintext after decrypt failure");
+    twfRequire(trace.next_finish == 1 && trace.prev_finish == 1,
+               "Encryption decrypt failure did not close both directions");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
-    tunnelDestroy(encryption);
+    encryption->onDestroy(encryption, wwLifecycleProcessShutdown());
     tunnelDestroy(next);
-    testWorkerUnbindWID();
-    GSTATE.flag_initialized = false;
-    GSTATE.workers_count    = 0;
-    testWorkerRegistryRestore(&g_test_worker_registry);
-    GSTATE.shortcut_buffer_pools = saved_shortcuts;
-    bufferpoolDestroy(pool);
-    masterpoolMakeEmpty(large_master);
-    masterpoolMakeEmpty(small_master);
-    masterpoolMakeEmpty(medium_master);
-    masterpoolMakeEmpty(splice_master);
-    masterpoolDestroy(large_master);
-    masterpoolDestroy(small_master);
-    masterpoolDestroy(medium_master);
-    masterpoolDestroy(splice_master);
+    cJSON_Delete(descriptor.node_settings_json);
+    memoryFree(descriptor.type);
+    twfRequireNoLeakedBuffers();
+    twfWorkerEnvTeardown(&env);
     wCryptoGlobalCleanup();
     return 0;
 }

@@ -1,22 +1,20 @@
 #include "structure.h"
 
-/* A local close finishes the borrowing TLS side first, then the line owner. */
-static void realityclientFinishBoth(tunnel_t *t, line_t *l, realityclient_lstate_t *ls)
+void realityclientCleanup(tunnel_t *t, line_t *l)
 {
-    realityclientLinestateDestroy(ls);
-    if (lineCallWithRef(l, tunnelNextUpStreamFinish, t))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
+    realityclientLinestateDestroy(lineGetState(l, t));
 }
 
 void realityclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase != kRealityClientPhaseTerminal)
-    {
-        realityclientFinishBoth(t, l, ls);
-    }
+    if (ls->phase == kRealityClientPhaseTerminal)
+        return;
+    ls->phase = kRealityClientPhaseTerminal;
+    /* The private TLS ready callback is still executing on the TLS slot.
+     * Report rejection there and let TLS initiate its own close. */
+    if (! ls->preparing_takeover)
+        tunnelCloseFrom(t, l, realityclientCleanup);
 }
 
 void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
@@ -28,8 +26,7 @@ void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
         return;
     }
 
-    /* Only a local failure after takeover sends a fatal alert. A nested
-     * Finish settles the line in its own callback and clears the phase. */
+    /* Publish terminal state before submitting the single permitted alert. */
     ls->phase = kRealityClientPhaseTerminal;
     uint8_t alert_bytes[kRealityV2AlertMessageSize];
     sbuf_t *frame = NULL;
@@ -39,13 +36,9 @@ void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
     }
     memoryZero(alert_bytes, sizeof(alert_bytes));
 
-    if (frame != NULL &&
-        (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame) || ls->phase != kRealityClientPhaseTerminal))
-    {
-        return;
-    }
-
-    realityclientFinishBoth(t, l, ls);
+    if (frame != NULL)
+        tunnelNextUpStreamPayload(t, l, frame);
+    tunnelCloseFrom(t, l, realityclientCleanup);
 }
 
 void realityclientHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert)

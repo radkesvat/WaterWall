@@ -16,11 +16,7 @@ void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
     }
 
     LOGD("UdpListener: expired 1 udp connection FD:%x ", ls->listener_fd);
-    tunnel_t *self = ls->tunnel;
-    line_t   *line = ls->line;
-    udplistenerLinestateDestroy(ls);
-    tunnelNextUpStreamFinish(self, line);
-    lineDestroy(line);
+    tunnelCloseFrom(ls->tunnel, ls->line, udplistenerLinestateDestroy);
 }
 
 static bool udpEndpointEquals(const sockaddr_u *left, const sockaddr_u *right)
@@ -44,24 +40,17 @@ static bool idleLineMatchesPacket(const udplistener_lstate_t *ls, const udp_payl
 }
 
 // payload that comes here has passed filtering (whitelist, etc that we gave socketmanager) and is ready to be processed
-void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
+static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
 {
-    udp_payload_t *data = (udp_payload_t *) weventGetUserdata(ev);
-
-    udpsock_t          *sock           = data->sock;
-    tunnel_t           *t              = data->tunnel;
-    wid_t               wid            = data->wid;
-    sbuf_t             *buf            = data->buf;
-    if (udpsockIsRetired(sock))
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-        udppayloadDestroy(data);
-        return;
-    }
+    udpsock_t          *sock  = data->sock;
+    tunnel_t           *t     = data->tunnel;
+    wid_t               wid   = data->wid;
     local_idle_table_t *table = udpsockGetWorkerIdleTable(sock);
 
-    // The wio event carries the worker that owns this datagram's line.
-    assert(currentThreadOwnsWorker(wid));
+    if (UNLIKELY(table == NULL))
+    {
+        return NULL;
+    }
 
     // Key idle lines by (peer addr+port, local addr+port, selected tunnel). A single physical UDP socket can
     // serve more than one logical local endpoint (iptables multiport) AND more than one tunnel: exact endpoint
@@ -90,63 +79,74 @@ void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
         {
             LOGW("UdpListener: dropping datagram: peer idle-key collision (worker=%u, packet_bytes=%zu)",
                  (unsigned) wid,
-                 sbufGetLength(buf));
-            bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-            udppayloadDestroy(data);
-            return;
+                 sbufGetLength(data->buf));
+            return NULL;
         }
+        // Expiry removes the key before close. A received Finish removes it during cleanup.
+        localidletableKeepIdleItemForAtleast(table, idle, kUdpKeepExpireTime);
+        return existing;
     }
-    // if idle is NULL, it means this is the first packet from this peer, so we need to create a new connection
-    // and add it to the idle table
+
+    idle = localidletableCreateItem(table, idle_key, NULL, udplistenerOnConnectionExpire, kUdpInitExpireTime);
     if (idle == NULL)
     {
-        idle = localidletableCreateItem(table, idle_key, NULL, udplistenerOnConnectionExpire, kUdpInitExpireTime);
-        // if idle is NULL, it means we failed to create a new idle item (duplicate hash, etc)
-        if (! idle)
-        {
-            LOGW("UdpListener: dropping datagram: peer idle registration refused "
-                 "(worker=%u, packet_bytes=%zu)",
-                 (unsigned) wid,
-                 sbufGetLength(buf));
-            bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-            udppayloadDestroy(data);
-            return;
-        }
-        line_t *l = lineCreateForTunnel(t, wid);
+        LOGW("UdpListener: dropping datagram: peer idle registration refused "
+             "(worker=%u, packet_bytes=%zu)",
+             (unsigned) wid,
+             sbufGetLength(data->buf));
+        return NULL;
+    }
+    line_t               *l  = lineCreateForTunnel(t, wid);
+    udplistener_lstate_t *ls = lineGetState(l, t);
+    udplistenerLinestateInitialize(ls, l, t, sock, &data->peer_addr, &data->real_localaddr, &data->reply_source);
+    idle->userdata  = ls;
+    ls->idle_handle = idle;
 
-        udplistener_lstate_t *ls = lineGetState(l, t);
+    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t) || ls->idle_handle == NULL || udpsockIsRetired(sock))
+        return NULL;
+    return ls;
+}
 
-        udplistenerLinestateInitialize(ls, l, t, sock, &data->peer_addr, &data->real_localaddr, &data->reply_source);
-
-        idle->userdata  = ls;
-        ls->idle_handle = idle;
-
-        if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-        {
-            LOGW("UdpListener: socket just got closed by upstream before anything happend");
-
-            bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-            udppayloadDestroy(data);
-            return;
-        }
+static void deliverAfterInit(void *userdata)
+{
+    udplistener_lstate_t *ls = userdata;
+    if (ls->source_kind == kUdpListenerSourceStatic)
+    {
+        if (udpsockIsRetired(ls->uio))
+            goto drop;
     }
     else
     {
-        localidletableKeepIdleItemForAtleast(table, idle, kUdpKeepExpireTime);
+        udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(ls->tunnel, ls->dynamic_handle);
+        if (ep == NULL || ep->state != kDynamicEndpointActive || ep->line != ls->line)
+            goto drop;
     }
+    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpStreamPayload, deliverAfterInit, ls);
+    return;
 
-    udplistener_lstate_t *ls = idle->userdata;
+drop:
+    udpIngressDrop(&ls->ingress, ls->line);
+}
 
+void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
+{
     if (ls->read_paused)
-    {
-        // drop the payload if the read is paused
-        bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-    }
-    else
-    {
-        // LOGD("reading %d bytes", sbufGetLength(buf));
+        lineReuseBuffer(ls->line, buf);
+    else if (! udpIngressDefer(&ls->ingress, ls->line, buf, deliverAfterInit, ls))
+        tunnelNextUpStreamPayload(ls->tunnel, ls->line, buf);
+}
 
-        tunnelNextUpStreamPayload(t, ls->line, buf);
-    }
+void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
+{
+    udp_payload_t *data = weventGetUserdata(ev);
+    assert(currentThreadOwnsWorker(data->wid));
+    udplistener_lstate_t *ls = NULL;
+    if (! udpsockIsRetired(data->sock) && ! wloopIsQuiescing(weventGetLoop(ev)))
+        ls = resolvePeer(data);
+
+    if (ls == NULL)
+        bufferpoolReuseBuffer(getWorkerBufferPool(data->wid), data->buf);
+    else
+        udplistenerReceive(ls, data->buf);
     udppayloadDestroy(data);
 }

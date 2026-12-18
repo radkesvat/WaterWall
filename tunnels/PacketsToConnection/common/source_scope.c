@@ -139,6 +139,17 @@ static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
             }
             if (found == NULL)
                 break;
+            if (! lineCanStartWork(found, t))
+            {
+                // A close from the packet line may still be behind earlier
+                // service events. Do not spin on the same linked slot or
+                // acknowledge this range before its producer is detached.
+                const worker_message_submit_result_e result =
+                    sendWorkerMessageForceQueueWithCleanup(wid, retireWorker, canceled, retire, NULL, NULL);
+                assert(result != kWorkerMessageSubmitRejectedCallerRetains);
+                discard result;
+                return;
+            }
             ptcCloseLineForStop(t, found);
         }
     }

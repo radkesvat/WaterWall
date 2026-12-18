@@ -146,10 +146,23 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
     return aborted;
 }
 
-static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool finish_next)
+/* An independent lwIP callback can still find a PCB whose line is retiring.
+ * Skip that notification. On a required post failure report whether the
+ * caller must tell lwIP that the PCB was aborted. */
+bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const char *operation)
 {
-    lineRef(l);
+    if (! lineCanStartWork(ls->line, ls->tunnel))
+        return false;
 
+    const line_task_submit_result_e result = lineScheduleTask(ls->line, task, ls->tunnel, NULL);
+    if (result == kLineTaskSubmitRejectedSettled)
+        return ptcRequiredControlRefusedLocked(ls, operation);
+    assert(result == kLineTaskSubmitAcceptedAsync);
+    return false;
+}
+
+static void ptcReleaseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp)
+{
     ptc_lstate_t *ls = lineGetState(l, t);
 
     ww_lwip_engine_t *previous;
@@ -176,48 +189,36 @@ static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool fi
     }
     wwLwipEngineLeave(ls->engine, previous);
 
-    const bool send_finish = finish_next && ls->next_init_sent;
     ptcLinestateDestroy(ls);
-
-    if (send_finish)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    lineDestroy(l);
-
-    lineUnref(l);
 }
 
-void ptcCloseLineFromNetwork(tunnel_t *t, line_t *l)
+static void ptcResetOwnedLine(tunnel_t *t, line_t *l)
 {
-    ptcCloseOwnedLine(t, l, true, true);
+    ptcReleaseOwnedLine(t, l, false);
 }
 
 void ptcCloseLineFromDownstream(tunnel_t *t, line_t *l)
 {
-    /* next sent Finish, so this close must never reflect a callback to next. */
-    ptcCloseOwnedLine(t, l, true, false);
+    // A received Finish and a graceful local close transfer the same
+    // pending TCP output to the independent drain.
+    ptcReleaseOwnedLine(t, l, true);
+}
+
+void ptcCloseLineFromNetwork(tunnel_t *t, line_t *l)
+{
+    tunnelCloseFrom(t, l, ptcCloseLineFromDownstream);
 }
 
 void ptcCloseLineOverPendingLimit(tunnel_t *t, line_t *l)
 {
-    /*
-     * next is still open and produced the excess, so it gets exactly one
-     * Finish. The PCB is reset instead of drained - see the header note.
-     */
-    ptcCloseOwnedLine(t, l, false, true);
+    // The rejected suffix must never enter a graceful drain.
+    tunnelCloseFrom(t, l, ptcResetOwnedLine);
 }
 
 void ptcCloseLineForStop(tunnel_t *t, line_t *l)
 {
-    /*
-     * PTC owns this normal line. Quiesce has already blocked ordinary next
-     * callbacks, but chain hooks drain PTC before its next tunnel. An Init that
-     * completed therefore still needs exactly one teardown Finish before the
-     * owned line becomes dead and the next tunnel's line state is reclaimed.
-     */
-    ptcCloseOwnedLine(t, l, false, true);
+    // Dispatcher participation tells whether the service ever received Init.
+    tunnelCloseFrom(t, l, ptcResetOwnedLine);
 }
 
 void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
@@ -230,24 +231,8 @@ void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
         return;
     }
 
-    for (;;)
-    {
-
-        line_t *line = state->owned_lines[wid];
-        if (line != NULL)
-        {
-            assert(lineIsAlive(line));
-            lineRef(line);
-        }
-
-        if (line == NULL)
-        {
-            return;
-        }
-
-        ptcCloseLineForStop(t, line);
-        lineUnref(line);
-    }
+    while (state->owned_lines[wid] != NULL)
+        ptcCloseLineForStop(t, state->owned_lines[wid]);
 }
 
 void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
@@ -271,7 +256,6 @@ void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
             if (ls->terminal_required)
             {
                 ls->terminal_required = false;
-                lineRef(line);
                 terminal = line;
                 break;
             }
@@ -283,10 +267,8 @@ void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
             return;
         }
 
-        /* The producer PCB/map was already detached inside the owner engine. The
-         * owner now performs line-state teardown, directionally legal Finish
-         * (only if Init was sent), and the owner-only lineDestroy(). */
+        // A packet frame can defer this close to the service line. The
+        // cleared terminal bit prevents revisiting it during this scan.
         ptcCloseLineForStop(t, terminal);
-        lineUnref(terminal);
     }
 }

@@ -1,6 +1,6 @@
 #include "internal.h"
 
-/* Each accepted payload completes synchronously, including through Pause.
+/* Each accepted payload is submitted in order, including through Pause.
  * There is no application FIFO or Est gate: the transport owns connecting writes. */
 void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -19,11 +19,14 @@ void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (! next_ls->request_sent)
     {
         if (UNLIKELY(! vlessclientSendInitialRequest(t, next, next_ls, buf)))
-            vlessclientCloseLine(t, next, kVlessClientCloseInternal);
+            vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+        else if (next == l)
+            vlessclientTryCompleteTcp(t, l, ls);
         return;
     }
     if (ls->kind == kVlessClientLineKindUdpApplication)
     {
+        assert(t->node->required_padding_left >= kVlessUdpHeaderLen);
         buf = vlessPrependUdpHeader(lineGetBufferPool(l), buf);
     }
     tunnelNextUpStreamPayload(t, next, buf);

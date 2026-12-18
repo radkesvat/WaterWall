@@ -52,9 +52,8 @@ typedef enum stripe_line_role_e
 
 /* Immutable node-owned output mapping, borrowed for the tunnel's lifetime.
  * Every callback is required and uses the normal tunnel dispatch helpers.
- * Payload transfers its buffer on every return. Common code retains references
- * across callouts and owns state cleanup and lineDestroy(); Finish callbacks
- * only notify the adjacent node. Init starts an owned companion; Est notifies
+ * Payload transfers its buffer on every return. Common code initiates managed
+ * close from this node's own slot. Init starts an owned companion. Est notifies
  * the borrowed application (client) or incoming transport (server). */
 typedef struct stripe_output_s
 {
@@ -65,8 +64,6 @@ typedef struct stripe_output_s
     TunnelFlowRoutinePayload application_payload;
     TunnelFlowRoutinePause   application_pause;
     TunnelFlowRoutineResume  application_resume;
-    TunnelFlowRoutineFin     transport_finish;
-    TunnelFlowRoutineFin     application_finish;
 } stripe_output_t;
 
 /* Creates the shared state and lifecycle hooks; the node registers its flow

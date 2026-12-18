@@ -150,7 +150,11 @@ Existing `P`/`D` logical and allocation bounds remain unchanged. The temporary i
 
 ### CONNECT stream handoff
 
-After validating the request and accepting it under the configured authentication policy, the proxy initializes an outbound child for the requested authority. When child `Init` returns on the live association, the proxy queues one `200 Connection Established`. It reconciles startup pressure before handing off the response. The response handoff precedes opaque tunnel bytes in either direction, including bytes received during `Init`.
+After validating and accepting the request, the proxy prepares a child for
+the requested authority. On the owner worker it starts that child and processes
+startup feedback before handing off one `200 Connection Established`. The
+response precedes tunnel bytes in both directions, including early data
+received during `Init`. A successful reply can precede the final dial result.
 
 Before the response handoff, the proxy returns `502` if the child closes or `504` if the connect or idle deadline expires. After handoff, those events close the raw stream. The first genuine child `Est` still clears the connect deadline. The proxy maps that notification to the client line independently of the HTTP reply.
 
@@ -166,7 +170,7 @@ Fixed-length and chunked uploads and downloads stream incrementally. Close-delim
 
 Duplicate/list Content-Length, CL with Transfer-Encoding, unsupported transfer coding stacks, folded fields, invalid authority, malformed chunk framing, and prohibited trailers are refused. Full request headers, authority, and authentication are validated before creating a destination. A later body error closes the exchange; an already forwarded prefix cannot be undone. After final response commitment, errors close the connection without appending another response.
 
-One client has at most one live outbound child. Requests execute sequentially, including pipelined input. A completed eligible exchange can reuse its child only for the same requested host/port and authentication mode. Local mode also requires the same complete credential pair; tracked mode requires credential bytes plus user ID/generation. Hostnames compare case-insensitively, IP literals by address; distinct hostnames and trailing DNS dots are not coalesced. A changed destination or identity replaces the child. Protected requests are not retried.
+Each client selects one outbound child at a time. Requests execute sequentially, including pipelined input. A completed eligible exchange can reuse its child only for the same requested host/port and authentication mode. Local mode also requires the same complete credential pair; tracked mode requires credential bytes plus user ID/generation. Hostnames compare case-insensitively, IP literals by address; distinct hostnames and trailing DNS dots are not coalesced. A changed destination or identity replaces the child. Protected requests are not retried.
 
 Domains are passed into the configured chain; the proxy has no private DNS or socket path. IPv4 literals must be strict dotted decimal, IPv6 literals bracketed, and domain names ASCII/A-labels. Userinfo, fragments, encoded authorities, zone identifiers, ambiguous numeric addresses, and invalid ports are rejected. Escaped path/query bytes retain their meaning.
 
@@ -174,7 +178,12 @@ A controller can replace the outbound section with any compatible chain, includi
 
 HTTP/1.0 clients get one exchange and close. A single Expect: 100-continue on an ordinary HTTP/1.0 request is ignored and removed before forwarding; its body proceeds without a Continue handshake. Chunked upstream responses are decoded to close-delimited output for them, with trailers dropped. Close-delimited responses and Connection close responses complete before closing the client. The existing TCP adapters turn read EOF into full closure on both POSIX and Windows IOCP; full half-close semantics and new reverse traffic after peer EOF are not promised.
 
-The incoming line is borrowed from its source owner. HttpProxyServer creates, inventories, and destroys its separate outbound child. It is the incoming line's tail and the child's head, including during CONNECT and fallback relay. It therefore remains active to map payload, pressure and closure between those lines, and retains producer control with idempotent Pause/Resume handling. Permanent per-line tunnel bypass does not apply to this association. Worker quiescence detaches timers and disables new work; worker drain closes every owned child independently of source drain order.
+HttpProxyServer borrows the incoming line and owns each outbound child. It
+remains active during CONNECT and fallback relay to map data, pressure and
+closure between the two lines. On replacement the old child remains in the
+worker's inventory until cleanup. Late events on it cannot affect the new
+request. Worker quiescence cancels timers and deferred work. Worker drain
+closes every owned child independently of source drain order.
 
 ## Implementation details
 
@@ -191,8 +200,8 @@ multiple disconnected clients; they are not global reservations.
 
 On eligible Linux chains, HttpProxyServer accepts splice input in both directions.
 HTTP requests and responses, including bodies and trailers, are fully materialized
-for parsing. CONNECT transition data, fallback replay, paused input and reentrant
-input also become ordinary buffers before entering session storage. Once CONNECT
+for parsing. CONNECT transition data, fallback replay and paused input
+also become ordinary buffers before entering session storage. Once CONNECT
 success has been handed off, or fallback Init and older directional replay have
 completed, a complete new splice buffer can pass intact to an unpaused receiver.
 Ordinary HTTP never becomes opaque merely because a destination was selected.

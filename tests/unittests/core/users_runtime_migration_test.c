@@ -2029,6 +2029,10 @@ static void testBandwidthSharedTurnsAndMigration(void)
     userBandwidthSetEligible(user, kUserBandwidthUpload, 22, false);
     buffer_budget_cost_t cost = {123, 256};
     require(userBandwidthReserve(user, kUserBandwidthUpload, 11, cost), "queue reservation");
+    user_delivery_grant_t reserved;
+    require(userReserveDelivery(user, kUserBandwidthDownload, 0, 3, false, false, &reserved) == kUserDeliveryForward &&
+                userBandwidthPreview(user, kUserBandwidthDownload, 0, 20, false).grant == 17,
+            "pending delivery must withhold only its own credit");
     uint64_t credit    = user->runtime.bandwidth[0].bucket.credit;
     uint16_t remainder = user->runtime.bandwidth[0].bucket.remainder;
     require(usersMigrateRuntimeStateByIdentifier(&new_users, &old_users), "bandwidth refresh migration");
@@ -2037,6 +2041,10 @@ static void testBandwidthSharedTurnsAndMigration(void)
                 next->runtime.bandwidth[0].bucket.remainder == remainder && next->runtime.bandwidth_waiter_count == 2 &&
                 next->runtime.queued_cost.bytes == 123,
             "same ID refresh reset runtime or minted burst");
+    require(userSettleDelivery(next, &reserved, false, 500) == kUserDeliveryReject &&
+                userBandwidthPreview(next, kUserBandwidthDownload, 0, 20, false).grant == 20 &&
+                next->stats.traffic.d == 0 && next->runtime.traffic_remainder_d == 0,
+            "canceled reservation after migration lost credit or changed fractional quota");
     require(userCommitDelivery(next, kUserBandwidthUpload, 11, 1, false, true, 1000) == kUserDeliveryForward,
             "paused ticket still occupied turn after migration");
     userBandwidthSetEligible(next, kUserBandwidthUpload, 22, true);
@@ -2142,6 +2150,47 @@ static void testBandwidthRateTransitions(void)
     atomic_store(&client_clock_test, false);
 }
 
+static void testBandwidthReservedGrants(void)
+{
+    atomicStoreExplicit(&client_clock_test, true, memory_order_relaxed);
+    atomicStoreU64(&client_clock_ms, 0);
+    user_t user;
+    require(userCreate(&user, "deferred-credit"), "reservation fixture");
+    user.limit.bandwidth.u   = 100;
+    user.limit.traffic.total = 2;
+    user_delivery_grant_t first, second;
+    require(userReserveDelivery(&user, kUserBandwidthUpload, 0, 3, false, false, &first) == kUserDeliveryForward &&
+                userReserveDelivery(&user, kUserBandwidthUpload, 0, 2, false, false, &second) == kUserDeliveryForward &&
+                user.stats.traffic.u == 0 && user.runtime.traffic_remainder_u == 0,
+            "reservation consumed quota or multiplier carry");
+    require(userCommitDelivery(&user, kUserBandwidthUpload, 0, 6, false, false, 500) == kUserDeliveryWait &&
+                userCommitDelivery(&user, kUserBandwidthUpload, 0, 1, false, false, 500) == kUserDeliveryForward &&
+                user.runtime.traffic_remainder_u == 500,
+            "another line bypassed reserved capacity or used the wrong fraction");
+    require(userSettleDelivery(&user, &first, true, 500) == kUserDeliveryForwardClose &&
+                userSettleDelivery(&user, &second, true, 500) == kUserDeliveryReject && user.stats.traffic.u == 2 &&
+                user.runtime.traffic_remainder_u == 0 && user.runtime.bandwidth[0].bucket.credit == 6,
+            "quota crossing must commit only the eligible grant and return the refused one's rate credit");
+    userDestroy(&user);
+
+    require(userCreate(&user, "deferred-datagram"), "reserved whole datagram");
+    user.limit.bandwidth.u = 1;
+    require(userBandwidthRegister(&user, kUserBandwidthUpload, 9), "whole datagram ticket");
+    userBandwidthSetEligible(&user, kUserBandwidthUpload, 9, true);
+    require(userBandwidthPreview(&user, kUserBandwidthUpload, 9, 3, true).decision == kUserDeliveryWait,
+            "oversized reservation must earn whole credit");
+    atomicStoreU64(&client_clock_ms, 2000);
+    require(userReserveDelivery(&user, kUserBandwidthUpload, 9, 3, true, false, &first) == kUserDeliveryForward,
+            "whole datagram credit was not available");
+    userBandwidthCancel(&user, kUserBandwidthUpload, 9);
+    require(userSettleDelivery(&user, &first, false, 500) == kUserDeliveryReject &&
+                user.runtime.bandwidth[0].bucket.credit == 1 && user.stats.traffic.u == 0 &&
+                user.runtime.traffic_remainder_u == 0,
+            "canceled oversized grant donated a burst or altered quota");
+    userDestroy(&user);
+    atomicStoreExplicit(&client_clock_test, false, memory_order_relaxed);
+}
+
 typedef struct bandwidth_race_context_s
 {
     user_t      *user;
@@ -2245,6 +2294,7 @@ int main(void)
     testBandwidthDatagramCreditAndRateChanges();
     testBandwidthConcurrentAndFinalQuota();
     testBandwidthRateTransitions();
+    testBandwidthReservedGrants();
     testLocalFirstUseClockAndEdits();
     testRestoreRetainedFirstUse();
     testFirstUseRacesAndMigration();

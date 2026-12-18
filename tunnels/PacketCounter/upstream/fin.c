@@ -10,10 +10,8 @@ void packetcounterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     // nothing to release; and its completion is timer- and report-driven, never
     // signalled by Finish.
     //
-    // The line here is whatever its prev is built on. `UdpListener -> PacketCounter`
-    // finishes an ordinary accepted line when the peer expires, which PacketCounter
-    // borrows and must not destroy; a layer-3 prev finishes the chain's worker packet
-    // line, which belongs to the chain and is destroyed only by tunnelchainDestroy().
-    // Either way the correct response is to do nothing.
+    // This layer-3 endpoint receives the chain's worker packet line. In a
+    // UdpListener -> WireGuardServer -> PacketCounter chain the UDP ingress
+    // is a different normal line. Its Finish ends at WireGuardServer.
     discard l;
 }

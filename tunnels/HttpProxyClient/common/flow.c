@@ -1,13 +1,13 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-bool hpcQueue(tunnel_t *t, line_t *l, sbuf_t *b, unsigned direction)
+bool hpcQueueUpload(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
-    if (bufferqueueTryPushBack(&ls->pending[direction], &b))
+    if (bufferqueueTryPushBack(&ls->uploads, &b))
         return true;
-    const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->budgets[direction]);
-    const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->budgets[direction]);
+    const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->budgets[0]);
+    const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->budgets[0]);
     const size_t               incoming_bytes  = sbufGetLength(b);
     const size_t               incoming_charge = sbufGetQueueCharge(b);
     LOGW("HttpProxyClient: closing connection: ordering queue refused: %s "
@@ -26,83 +26,90 @@ bool hpcQueue(tunnel_t *t, line_t *l, sbuf_t *b, unsigned direction)
     hpcClose(t, l);
     return false;
 }
-static bool updatePressure(tunnel_t *t, line_t *l, bool repeat)
+static void updatePressure(tunnel_t *t, line_t *l, bool repeat)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l))
-        return true;
-    bool local = ! ls->header_sent || (ts->connect && ! ls->accepted) || ls->up_busy ||
-                 bufferqueueGetEntryCount(&ls->pending[0]) != 0;
+        return;
+    bool local = (ts->connect && ! ls->accepted) || ls->up_busy || ls->replay_hold ||
+                 bufferqueueGetEntryCount(&ls->uploads) != 0;
     bool paused = local || ls->next_paused;
     if (paused == ls->source_paused && (! repeat || local))
-        return true;
+        return;
     ls->source_paused = paused;
-    return lineCallWithRef(l, paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume, t);
+    if (paused)
+        tunnelPrevDownStreamPause(t, l);
+    else
+        tunnelPrevDownStreamResume(t, l);
 }
-bool hpcPressure(tunnel_t *t, line_t *l)
+void hpcPressure(tunnel_t *t, line_t *l)
 {
-    return updatePressure(t, l, false);
+    updatePressure(t, l, false);
 }
 void hpcSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->prev_finished)
-        return;
     ls->next_paused = paused;
-    discard updatePressure(t, l, true);
+    updatePressure(t, l, true);
 }
-bool hpcSendHeader(tunnel_t *t, line_t *l)
+static void replayUpload(void *userdata)
 {
-    hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->init_busy || ls->up_busy || ls->header_sent || ! hpcAllowed(t, l))
-        return true;
-    sbuf_t *b = ls->request;
-    assert(b != NULL);
-    ls->request     = NULL;
-    ls->header_sent = true;
-    ls->connect_at = ls->progress_at = hpcNow(l);
-    ls->up_busy                      = true;
-    if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, b))
+    hpc_lstate_t *ls = userdata;
+    line_t       *l  = ls->line;
+    tunnel_t     *t  = ls->t;
+    if (! lineCanStartWork(l, t))
+        return;
+    lineRef(l);
+    discard hpcDrainUpload(t, l);
+    lineUnref(l);
+}
+
+static bool waitForFeedback(tunnel_t *t, line_t *l, hpc_lstate_t *ls)
+{
+    ls->up_busy     = false;
+    ls->replay_hold = true;
+    if (! wloopDeferPending(&ls->replay) && ! wloopDefer(getCurrentWorkerLoop(), &ls->replay, replayUpload, ls))
+    {
+        hpcClose(t, l);
         return false;
-    ls->up_busy = false;
+    }
+    hpcPressure(t, l);
     return true;
 }
+
 bool hpcDrainUpload(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
-    if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ls->up_busy || ls->init_busy ||
-        ! ls->header_sent || (ts->connect && ! ls->accepted) || ! hpcAllowed(t, l))
+    if (! ts->connect || ls->up_busy || ! ls->accepted || ! hpcAllowed(t, l))
         return true;
-    /* Bound this independent dispatch. Later reentry stays in the same FIFO and
-     * resumes on the existing owner-loop timer. */
-    size_t count = bufferqueueGetEntryCount(&ls->pending[0]);
-    ls->up_busy  = true;
-    while (count-- && hpcAllowed(t, l))
+    /* CONNECT acceptance reverses direction. Keep the local hold until
+     * the admitted backlog has reached the receiver, including feedback
+     * from the last write. Transport Pause remains advisory for those
+     * bytes and independently holds new production. */
+    size_t count = min((size_t) 64, bufferqueueGetEntryCount(&ls->uploads));
+    if (count || ls->replay_hold)
     {
-        sbuf_t *b = bufferqueuePopFront(&ls->pending[0]);
-        assert(b != NULL);
-        if (! hpcUpload(t, l, b))
-            return false;
+        ls->up_busy = true;
+        while (count--)
+        {
+            if (! tunnelDispatchCanStartBatch(l))
+                return waitForFeedback(t, l, ls);
+            sbuf_t *b = bufferqueuePopFront(&ls->uploads);
+            assert(b);
+            ls->progress_at = hpcNow(l);
+            tunnelNextUpStreamPayload(t, l, b);
+            /* The independent writer has no flow frame. Same-direction
+             * input can still enter us and overflow the upload budget. */
+            if (! lineCanStartWork(l, t))
+                return false;
+        }
+        ls->up_busy = false;
+        if (bufferqueueGetEntryCount(&ls->uploads) || ! tunnelDispatchCanStartBatch(l))
+            return waitForFeedback(t, l, ls);
+        ls->replay_hold = false;
     }
-    ls->up_busy = false;
-    return hpcPressure(t, l);
-}
-bool hpcDrainResponse(tunnel_t *t, line_t *l)
-{
-    hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->down_busy || ! hpcAllowed(t, l))
-        return true;
-    size_t count  = bufferqueueGetEntryCount(&ls->pending[1]);
-    ls->down_busy = true;
-    while (count-- && hpcAllowed(t, l))
-    {
-        sbuf_t *b = bufferqueuePopFront(&ls->pending[1]);
-        assert(b != NULL);
-        if (! hpcResponse(t, l, b))
-            return false;
-    }
-    ls->down_busy = false;
+    hpcPressure(t, l);
     return true;
 }

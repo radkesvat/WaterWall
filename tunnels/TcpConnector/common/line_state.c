@@ -13,6 +13,7 @@ void tcpconnectorLinestateInitialize(tcpconnector_lstate_t *ls)
 void tcpconnectorLinestateDestroy(tunnel_t *t, line_t *l)
 {
     tcpconnector_lstate_t *ls = lineGetState(l, t);
+    tunnelCancelFeedback(&ls->resume_feedback);
     awqDestroy(&ls->write_queue);
     if (ls->idle_handle)
     {

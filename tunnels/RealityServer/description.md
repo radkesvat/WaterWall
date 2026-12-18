@@ -97,6 +97,13 @@ The authenticated TLS 1.3 handoff requires a coordinated client/server upgrade f
 
 ### Behavior
 
+On upstream `Init`, `RealityServer` borrows the incoming line and creates
+a separate visitor line on the same worker. It records both sides of the
+association before submitting the visitor's `Init` to `destination`. That
+delivery can wait in the worker queue. On authorization the server detaches
+the visitor before starting protected `next` on the incoming line. Late
+visitor replies cannot enter the protected stream.
+
 The server forwards every transport `Est` from the active branch, including repeats.
 It relays `Pause` and `Resume` independently in each direction.
 
@@ -104,12 +111,12 @@ It relays `Pause` and `Resume` independently in each direction.
   If still current after protected `Init`, the server forwards it once before the first
   application payload. An earlier `Resume` cancels it. Ready data can still flow during `Pause`.
 - A visitor `Pause` stops frontend reads. The server releases that hold after protected
-  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. A protected branch that also
-  paused reads keeps them stopped until it sends `Resume`.
+  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. Queued feedback is checked
+  first. If the protected branch also paused reads, they remain stopped until its `Resume`.
 
-Input received during protected startup waits behind earlier wire bytes. A nested downstream
-write waits for the current write to finish. Each direction allows up to 2 MiB of such input
-and 8 MiB of allocation charge. Exceeding either limit closes the connection.
+During protected startup the worker orders later input behind earlier wire bytes.
+A Resume submitted during Init follows the outstanding Pause and original tail.
+The worker delivers later input after the current protected write completes.
 The node stays active in both modes.
 Authorized traffic needs record cryptography and sequencing, while visitor traffic needs destination routing
 and branch cleanup, so neither mode can use permanent bypass.
@@ -124,11 +131,19 @@ After authorization, upstream traffic must be the exact next client-to-server re
 
 The server owns orderly Reality shutdown after authorization. A protected-side finish queues exactly one TLS-shaped `close_notify`, then immediately finishes the wire side without waiting for a reply. RealityClient consumes that record without replying and closes its TCP side immediately, even if a later server FIN is withheld. Normal clients close with raw transport FIN and do not send `close_notify`. Authorized corruption queues at most one fatal `bad_record_mac`; received fatal alerts are never answered. Raw wire finish cannot be answered and closes only the remaining protected path. Pending, Visitor, and either TLS 1.3 handoff phase never synthesize Reality alerts because the peer may still be interpreting the stream as cover TLS.
 
-`RealityServer` borrows the original normal line throughout visitor traffic and protected takeover. An owed WaterWall
-`Finish` toward the original owner completes synchronously, and the owner destroys that exact line before returning.
-A nested `Finish` received during final alert output immediately clears local state and finishes only the still-open
-side before returning. Branch and phase checks remain necessary because authorization retires the visitor association
-while the same normal line continues into protected `Init`; a retained allocation does not preserve that old association.
+`RealityServer` borrows the frontend line and creates a separate visitor line
+on the same worker. The visitor inherits the original route, identity, mark and
+read preferences. Its state is released on visitor loss, frontend close,
+authorization or worker shutdown.
+
+Authorization detaches the visitor before initializing protected `next` on
+the frontend. Visitor `Finish` may arrive later. Queued visitor replies cannot
+enter the protected stream. A protected service refusing `Init` receives no
+pending application record.
+
+The server submits its final alert before wire `Finish`. A received `Finish`
+continues only away from its sender. Delivery may wait until the active
+callback returns.
 
 Reality automatically limits each application plaintext fragment to `16384` bytes and immediately splits larger WaterWall payload callbacks. The selected record profile matches the negotiated cover suite: TLS 1.3 has no visible prefix and encrypts `payload | inner type 0x17`; TLS 1.2 ChaCha has no visible prefix and encrypts only the payload; TLS 1.2 AES-GCM retains an eight-byte explicit nonce; and TLS 1.2 AES-CBC retains a random 16-byte explicit IV with a block-aligned body. Full-fragment bodies are `16401`, `16400`, `16408`, and `16432` bytes respectively. CBC sizing reproduces the suite's visible MAC/minimum-padding length without implementing CBC cryptography. Every visible prefix, profile ID, header, direction, session, and Reality sequence is authenticated.
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DomainResolver/interface.h"
+#include "net/udp_ingress.h"
 #include "wwapi.h"
 
 enum udp_connector_dynamic_value_status
@@ -135,7 +136,6 @@ typedef enum udpconnector_pool_socket_state_e
 typedef struct udpconnector_worker_pool_s udpconnector_worker_pool_t;
 typedef struct udpconnector_pool_socket_s udpconnector_pool_socket_t;
 typedef struct udpconnector_lstate_s      udpconnector_lstate_t;
-typedef struct udpconnector_retired_line_s udpconnector_retired_line_t;
 
 struct udpconnector_pool_socket_s
 {
@@ -259,13 +259,15 @@ struct udpconnector_lstate_s
     uint32_t                           packet_initial_destination_index;
     address_context_t                  packet_base_dest_ctx;
     sockaddr_u                         peer_addr; // initial/selected remote peer for this line
-    udpconnector_retired_line_t       *retirement; // detached line awaiting downstream Finish
     // Aggregate retention across all packet-destination DNS queues.
     buffer_budget_t write_budget;
+    tunnel_feedback_t write_feedback;
+    udp_ingress_t    *ingress;
     bool   read_paused : 1;      // whether the read is paused
     bool   established : 1;      // whether downstream est was sent
     bool   queue_pause_sent : 1; // whether downstream pause was sent for the queue
     bool   route_destination_pinned : 1;
+    bool              socket_lost : 1; // A binding is terminal. Block every send until the slot retires.
 };
 
 enum
@@ -314,8 +316,8 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
 bool    udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *l);
-void    udpconnectorLinestateDestroy(udpconnector_lstate_t *ls);
-void    udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls);
+void    udpconnectorLinestateDestroy(tunnel_t *t, line_t *l);
+void    udpconnectorReleasePacketState(udpconnector_lstate_t *ls);
 bool    udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf);
 sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue);
 
@@ -330,7 +332,6 @@ void                        udpconnectorPoolSocketRetire(udpconnector_pool_socke
 bool                    udpconnectorBindingCanSend(const udpconnector_binding_t *binding);
 udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
                                                    const sockaddr_u *peer_addr);
-void                    udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, bool notify_source);
 
 void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf);
 void udpconnectorOnSocketClose(wio_t *io);
@@ -360,5 +361,6 @@ udpconnector_binding_t          *udpconnectorTestGetLineFixedBinding(const udpco
 uint32_t                         udpconnectorTestGetLineBindingCount(const udpconnector_lstate_t *ls);
 udpconnector_binding_t          *udpconnectorTestGetLineFirstBinding(const udpconnector_lstate_t *ls);
 bool udpconnectorTestFlushPacketDestinationQueue(tunnel_t *t, line_t *l, uint32_t destination_index);
-void udpconnectorTestCompletePacketDnsShutdown(tunnel_t *t, line_t *line, uint32_t destination_index);
+udpconnector_packet_dns_request_t *udpconnectorTestCreatePacketDnsRequest(tunnel_t *t, line_t *line, uint32_t index);
+void udpconnectorTestCompletePacketDnsShutdown(udpconnector_packet_dns_request_t *request);
 #endif

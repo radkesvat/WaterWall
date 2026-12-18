@@ -15,26 +15,18 @@
 static uint64_t        upload, download;
 static unsigned        account_calls, releases;
 static bool            reject;
-static easy_fixture_t *user_fixture;
-
-static void userReverseFinish(tunnel_t *t, line_t *l)
-{
-    ++user_fixture->finishes;
-    if (t == user_fixture->next)
-    {
-        lineDestroy(l);
-        user_fixture->line = NULL;
-    }
-}
 bool __wrap_authenticationclientUserObservePayload(tunnel_t *t, const user_handle_t *handle, uint64_t up, uint64_t down,
                                                    uint64_t now);
 user_bandwidth_result_t  __wrap_authenticationclientUserBandwidthPreview(tunnel_t *t, const user_handle_t *handle,
                                                                          user_bandwidth_direction_t direction,
                                                                          uint64_t ticket, uint64_t bytes, bool datagram);
-user_delivery_decision_t __wrap_authenticationclientUserCommitDelivery(tunnel_t *t, const user_handle_t *handle,
-                                                                       user_bandwidth_direction_t direction,
-                                                                       uint64_t ticket, uint64_t bytes, bool datagram,
-                                                                       bool more);
+user_delivery_decision_t __wrap_authenticationclientUserReserveDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                        user_bandwidth_direction_t direction,
+                                                                        uint64_t ticket, uint64_t bytes, bool datagram,
+                                                                        bool more, user_delivery_grant_t *grant);
+user_delivery_decision_t __wrap_authenticationclientUserSettleDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                       const user_delivery_grant_t *grant,
+                                                                       bool                         deliver);
 void                     __wrap_authenticationclientUserReleaseConnection(tunnel_t *t, const user_handle_t *handle,
                                                                           const user_ip_key_t *ip);
 bool __wrap_authenticationclientUserObservePayload(tunnel_t *t, const user_handle_t *handle, uint64_t up, uint64_t down,
@@ -58,20 +50,30 @@ user_bandwidth_result_t __wrap_authenticationclientUserBandwidthPreview(tunnel_t
     discard datagram;
     return (user_bandwidth_result_t) {.decision = kUserDeliveryForward, .grant = bytes};
 }
-user_delivery_decision_t __wrap_authenticationclientUserCommitDelivery(tunnel_t *t, const user_handle_t *handle,
-                                                                       user_bandwidth_direction_t direction,
-                                                                       uint64_t ticket, uint64_t bytes, bool datagram,
-                                                                       bool more)
+user_delivery_decision_t __wrap_authenticationclientUserReserveDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                        user_bandwidth_direction_t direction,
+                                                                        uint64_t ticket, uint64_t bytes, bool datagram,
+                                                                        bool more, user_delivery_grant_t *grant)
 {
     discard t;
     discard handle;
     discard ticket;
     discard datagram;
     discard more;
-    if (direction == kUserBandwidthUpload)
-        upload += bytes;
+    *grant = (user_delivery_grant_t) {.bytes = bytes, .direction = direction};
+    return kUserDeliveryForward;
+}
+user_delivery_decision_t __wrap_authenticationclientUserSettleDelivery(tunnel_t *t, const user_handle_t *handle,
+                                                                       const user_delivery_grant_t *grant, bool deliver)
+{
+    discard t;
+    discard handle;
+    if (! deliver)
+        return kUserDeliveryReject;
+    if (grant->direction == kUserBandwidthUpload)
+        upload += grant->bytes;
     else
-        download += bytes;
+        download += grant->bytes;
     ++account_calls;
     return kUserDeliveryForward;
 }
@@ -90,33 +92,29 @@ void testUserControllerSplice(bool splice)
         {
             easy_fixture_t f;
             easySetup(&f, tunnelCreate(NULL, sizeof(usercontroller_tstate_t), kLineStateSize));
-            if (reverse)
-            {
-                // Reverse Init describes a next-side creator. Match the exact
-                // line's ownership instead of keeping the default prev owner.
-                user_fixture   = &f;
-                f.prev->fnFinD = userReverseFinish;
-                f.next->fnFinU = userReverseFinish;
-            }
+            f.node->fnInitU                        = usercontrollerTunnelUpStreamInit;
+            f.node->fnFinU                         = usercontrollerTunnelUpStreamFinish;
+            f.node->fnFinD                         = usercontrollerTunnelDownStreamFinish;
+            f.node->fnPayloadU                     = usercontrollerTunnelUpStreamPayload;
+            f.node->fnPayloadD                     = usercontrollerTunnelDownStreamPayload;
             usercontroller_worker_state_t worker   = {0};
             usercontroller_tstate_t      *settings = tunnelGetState(f.node);
             settings->fixed_payload_mode           = kUserControllerPayloadStream;
             settings->worker_states                = &worker;
             settings->worker_count                 = 1;
-            usercontrollerOpenLine(f.node, f.line, reverse);
+            tunnelNextUpStreamInit(f.prev, f.line);
             usercontroller_lstate_t *ls = usercontrollerGetLineState(f.node, f.line);
             ls->managed                 = managed;
             upload = download = account_calls = releases = 0;
             reject                                       = false;
             sbuf_t *buf                                  = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            usercontrollerTunnelUpStreamPayload(f.node, f.line, buf);
+            tunnelNextUpStreamPayload(f.prev, f.line, buf);
             easyRequire(f.expected == NULL && f.upstream == 1, "user upstream forwarding");
-            easyRequire(upload == (managed && ! reverse ? 7 : 0) && download == (managed && reverse ? 7 : 0),
-                        "upstream logical accounting");
+            easyRequire(upload == (managed ? 7 : 0) && download == 0, "upstream logical accounting");
             buf = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            usercontrollerTunnelDownStreamPayload(f.node, f.line, buf);
+            tunnelPrevDownStreamPayload(f.next, f.line, buf);
             easyRequire(f.expected == NULL && f.downstream == 1, "user downstream forwarding");
             easyRequire(upload == (managed ? 7 : 0) && download == (managed ? 7 : 0) && account_calls == managed * 2,
                         "downstream logical accounting");
@@ -126,17 +124,18 @@ void testUserControllerSplice(bool splice)
                 buf    = easyPayload(splice);
                 easyWatch(buf);
                 if (reverse)
-                    usercontrollerTunnelDownStreamPayload(f.node, f.line, buf);
+                    tunnelPrevDownStreamPayload(f.next, f.line, buf);
                 else
-                    usercontrollerTunnelUpStreamPayload(f.node, f.line, buf);
+                    tunnelNextUpStreamPayload(f.prev, f.line, buf);
                 easyRequireDisposed();
-                easyRequire(f.line == NULL && f.finishes == 2 && releases == 1,
+                easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && releases == 1,
                             "rejection must dispose then close/release once");
             }
-            else if (reverse)
-                usercontrollerTunnelDownStreamFinish(f.node, f.line);
             else
-                usercontrollerTunnelUpStreamFinish(f.node, f.line);
+            {
+                tunnelCloseFrom(reverse ? f.next : f.prev, f.line, NULL);
+                easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "anonymous relay reflected or missed Finish");
+            }
             easyTeardown(&f);
         }
     }

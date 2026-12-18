@@ -751,8 +751,8 @@ acknowledge uncertain reports from the old lineage.
 - Queued and active responses share 16 MiB plus the 20-byte envelope in logical storage, and 32 MiB
   allocation charge per line. The aggregate response allocation limit across a server's lines
   is 256 MiB. Refusal closes only that line and releases its retained storage.
-- Responses drain in FIFO order through at most 16 KiB stream chunks, preserving chain padding and nested callback
-  order. Pause gates endpoint output; active backing allocations remain charged until release.
+- Responses drain in FIFO order through at most 16 KiB stream chunks, preserving chain padding across
+  worker turns. Pause gates endpoint output; active backing allocations remain charged until release.
 - Temporary construction retains at most one bounded response frame, one growing message (each at most 16 MiB plus
   envelope), one bounded serialized JSON text (16 MiB plus five spare printer bytes), and one output chunk. Allocation
   replacement may briefly overlap old/new storage. Message construction grows capacity geometrically within the cap. JSON trees, account tables, pools and transport queues are separate;
@@ -760,9 +760,8 @@ acknowledge uncertain reports from the old lineage.
 - Complete request messages drain before checking incomplete-input limits; combined messages are not oversized frames.
   Incomplete input with a validated token stays below 16 MiB plus the 68-byte envelope, with at most
   32 MiB allocation charge after compaction. Unvalidated input retains at most 16 KiB plus 68 bytes and
-  the greater of 128 KiB or one pool best-fit allocation for that maximum envelope. Nested delivery and older unread
-  bytes share their applicable allowance; a valid predecessor never authorizes an oversized unvalidated successor.
-  Ordinary nested input retains the existing one-maximum-message plus 2 MiB ceiling. Empty deliveries are recycled.
+  the greater of 128 KiB or one pool best-fit allocation for that maximum envelope. Apply the limit to each
+  message separately. The current callback drains complete messages before the next delivery enters the parser. Empty deliveries are recycled.
   One extracted request and a compaction destination are bounded parsing scratch; the current synchronous delivery is
   outside the retained bound.
 - Synchronization is paged: ordinary pages target 256 KiB/128 users and one exceptional record may use the hard
@@ -1982,11 +1981,16 @@ Producer envelopes execute store mutations before reads under their selected sta
 response order need not match input order. On upstream payload, it buffers bytes, extracts every complete outer message, processes each contained request frame,
 and sends one combined response message downstream with `tunnelPrevDownStreamPayload()`.
 
-On upstream `Finish`, it detaches the subscription, invalidates the session and destroys its own per-line state. It does not call `lineDestroy()` because it did not
-create the line.
+The server borrows the stream. Upstream `Finish` detaches the subscription,
+invalidates the session, cancels deferred output and releases parser and
+reply storage. For a local error such as an oversized message, the server
+passes that cleanup to `tunnelCloseFrom()` before releasing any line state.
+Only the initialized path toward the owner receives Finish.
 
-If the server itself has to terminate a logical connection, such as for a malformed oversized frame, it destroys its
-own line state first and then sends `tunnelPrevDownStreamFinish()`.
+An output handoff can queue. The server waits for earlier chunks and their
+pressure feedback before resuming a backlog on the owning worker. Both
+line and server reservations remain charged until delivery settles or the
+endpoint retires.
 
 ### User Database Performance
 

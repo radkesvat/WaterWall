@@ -151,6 +151,13 @@ The following record framing, frame limits, buffering and stream lifecycle
 sections describe `packet-mode: false`. Packet mode uses chain-owned packet
 lines, no per-line reader state, and the normal packet-tunnel callback defaults.
 
+Normal lines can carry data before downstream `Est`. During a multi-record
+write, the worker holds later writes in order until the current callback
+returns. A framing or authentication failure requests managed close of the
+line. Cleanup releases unsent input and any incomplete tail. The worker
+releases canceled entries. Worker packet lines forward both directions
+of `Init`, `Est` and `Finish` and stay available after an invalid packet.
+
 ### Wire Format
 
 Encrypted payloads are sent as TLS-like application-data records:
@@ -162,8 +169,8 @@ Encrypted payloads are sent as TLS-like application-data records:
 
 The selected algorithm is configured locally on both peers and is not exposed in the record header.
 
-On a stream, complete received records are drained as they become available; only an incomplete
-record remains buffered between callbacks. Once its header is complete, the record
+On a stream, nested wire input follows earlier records. The decoder drains
+all complete records and keeps only an incomplete tail between callbacks. Once its header is complete, the record
 length is checked against `max-frame-size` before waiting for the rest of the body.
 Malformed records or AEAD authentication failure close both directions.
 

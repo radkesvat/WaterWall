@@ -20,21 +20,14 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     reality_v2_record_profile_t    record_profile   = {0};
     sbuf_t                        *pending_raw      = NULL;
 
-    lineRef(l);
-    buffer_pool_t          *pool = lineGetBufferPool(l);
-    realityclient_lstate_t *ls   = lineGetState(l, t);
+    realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kRealityClientPhaseTlsHandshake)
-    {
-        lineUnref(l);
         return;
-    }
-
     if (! tlsclientTunnelGetHandshakeBinding(ts->tls_tunnel, l, &tls_binding))
     {
         LOGW("RealityClient: internal TLS handshake takeover failed");
         realityclientClearHandshakeTemporaries(&tls_binding, &reality_binding, &session_material);
-        lineUnref(l);
-        realityclientCloseLineBidirectional(t, l);
+        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
         return;
     }
 
@@ -49,8 +42,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     {
         LOGW("RealityClient: negotiated TLS session cannot initialize Reality v2");
         realityclientClearHandshakeTemporaries(&tls_binding, &reality_binding, &session_material);
-        lineUnref(l);
-        realityclientCloseLineBidirectional(t, l);
+        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
         return;
     }
 
@@ -66,57 +58,32 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     ls->session_keys_ready = true;
     realityclientClearHandshakeTemporaries(&tls_binding, &reality_binding, &session_material);
 
+    /* Only negotiate the handoff under the private TLS frame. An unread
+     * suffix is real wire input and must enter the owner's own callback. */
+    ls->preparing_takeover = true;
+    bool accepted          = false;
     if (ls->tls_version == kRealityV2Tls12)
     {
-        if (! tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
+        if (tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
         {
-            LOGW("RealityClient: internal TLS 1.2 handshake deinitialization failed");
-            lineUnref(l);
-            realityclientCloseLineBidirectional(t, l);
-            return;
+            ls->phase = kRealityClientPhaseRealityActive;
+            accepted  = realityclientFlushPendingUpstream(t, l);
         }
-
-        ls->phase = kRealityClientPhaseRealityActive;
-        /* Publish older coalesced wire bytes before releasing early plaintext:
-         * an output callback may synchronously deliver the next peer record. */
-        if (pending_raw != NULL)
-        {
-            bufferstreamPush(&ls->read_stream, pending_raw);
-            pending_raw = NULL;
-        }
-        if (UNLIKELY(! realityclientFlushPendingUpstream(t, l)))
-        {
-            lineUnref(l);
-            return;
-        }
-        realityclientProcessDownstream(t, l, NULL);
-        lineUnref(l);
-        return;
     }
-
-    if (ls->tls_version != kRealityV2Tls13 || ! tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))
+    else if (ls->tls_version == kRealityV2Tls13 && tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))
     {
-        LOGW("RealityClient: failed to begin authenticated TLS 1.3 handoff");
+        ls->phase = kRealityClientPhaseTls13AwaitAck;
+        accepted  = realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffRequest);
+    }
+    ls->preparing_takeover = false;
+    if (! accepted)
+    {
+        LOGW("RealityClient: failed to begin authenticated takeover");
         if (pending_raw != NULL)
-        {
-            bufferpoolReuseBuffer(pool, pending_raw);
-        }
-        lineUnref(l);
-        realityclientCloseLineBidirectional(t, l);
+            lineReuseBuffer(l, pending_raw);
+        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
         return;
     }
-
-    ls->phase = kRealityClientPhaseTls13AwaitAck;
     if (pending_raw != NULL)
-    {
-        bufferstreamPush(&ls->handoff_stream, pending_raw);
-        pending_raw = NULL;
-    }
-
-    if (realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffRequest) &&
-        ls->phase == kRealityClientPhaseTls13AwaitAck)
-    {
-        realityclientProcessHandoffDownstream(t, l, NULL);
-    }
-    lineUnref(l);
+        tunnelDownStreamPayload(t, l, pending_raw);
 }

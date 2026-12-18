@@ -15,7 +15,6 @@ void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t 
     bufferbudgetInit(&ls->pending_up_budget,
                      (buffer_budget_cost_t) {kHttpClientPendingMaxBytes, kHttpClientPendingMaxCharge});
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
-    httpReceiveInit(&ls->receive);
     const httpclient_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes, ts->h2_limits.data_limit);
     list_init(&ls->split_close_node);
@@ -28,9 +27,13 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
         lineZeroState(ls, sizeof(*ls));
         return;
     }
+    tunnelCancelFeedback(&ls->h2_resume);
+    httpclientSplitCancelStartup(ls);
     httpclientCancelCloseDrain(ls);
     httpclientOwnedLineUnlink(ls);
     list_del_init(&ls->split_close_node);
+    if (ls->split_role == kHttpClientSplitRoleDownload && ls->split_retiring && ls->split_upload_line != NULL)
+        lineUnref(ls->split_upload_line);
     if (ls->session != NULL)
     {
         nghttp2_session_del(ls->session);
@@ -38,9 +41,6 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
-    if (ls->h1_active_upload != NULL)
-        bufferpoolReuseBuffer(ls->in_stream.pool, ls->h1_active_upload);
-    httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
     bufferqueueDestroy(&ls->pending_up);
     bufferbudgetAssertEmpty(&ls->pending_up_budget);
@@ -71,4 +71,9 @@ bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
          limits.charge);
     lineReuseBuffer(l, buf);
     return false;
+}
+
+void httpclientCleanupLine(tunnel_t *t, line_t *l)
+{
+    httpclientLinestateDestroy(lineGetState(l, t));
 }

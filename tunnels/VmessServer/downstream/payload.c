@@ -14,10 +14,9 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         line_t *client_l = ls->client_line;
 
-        if (UNLIKELY(client_l == NULL || ! lineIsAlive(client_l)))
+        if (UNLIKELY(client_l == NULL || ! lineCanStartWork(client_l, t)))
         {
             lineReuseBuffer(l, buf);
-            vmessserverCloseLineBidirectional(t, l);
             return;
         }
 
@@ -31,7 +30,6 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
 
         const size_t length = sbufGetLength(buf);
-        lineRef(l);
         if (client->packetaddr)
         {
             const address_context_t *target  = &ls->udp_target;
@@ -46,7 +44,6 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             {
                 vmessserverDrop(client, kVmessServerReasonUdpOversize);
                 lineReuseBuffer(l, buf);
-                lineUnref(l);
                 return;
             }
             buffer_pool_t *pool = lineGetBufferPool(l);
@@ -63,20 +60,9 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             buf = wrapped;
         }
         discard vmessserverForwardResponse(t, client_l, buf, length);
-        lineUnref(l);
         return;
     }
 
-    if (ls->phase == kVmessServerPhaseUdpConnecting || ls->phase == kVmessServerPhaseUdpEstablished)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
-    if (ls->phase == kVmessServerPhaseFallback)
-    {
-        tunnelPrevDownStreamPayload(t, l, buf);
-        return;
-    }
-    discard vmessserverForwardResponse(t, l, buf, sbufGetLength(buf));
+    assert(ls->phase == kVmessServerPhaseFallback);
+    tunnelPrevDownStreamPayload(t, l, buf);
 }

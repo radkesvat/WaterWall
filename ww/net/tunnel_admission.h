@@ -1,0 +1,47 @@
+#pragma once
+
+#include "tunnel.h"
+
+/* In-tree accounting and completion helpers. External forwarders continue
+ * to use the host dispatch callback in tunnel.h. */
+typedef enum
+{
+    kTunnelPayloadRefused,
+    kTunnelPayloadInline,
+    kTunnelPayloadQueued
+} tunnel_payload_result_t;
+
+/* Optional delivery obligation. The descriptor is copied. Its context
+ * transfers on every outcome and must survive until settle on this worker.
+ * commit runs immediately before eligible entry and cannot call out.
+ * settle runs once, after return or on cancellation, with the line
+ * allocation still held. A queued delivery can outlive either protocol slot. */
+typedef struct
+{
+    void *context;
+    bool (*commit)(void *context);
+    void (*settle)(void *context, bool delivered);
+} tunnel_payload_delivery_t;
+
+/* Submit to the selected neighbor on a normal line. Takes the buffer on
+ * every result. An optional sticky marker is set before inline entry or
+ * after enqueue, never retained or reset. Neither success proves receipt
+ * on the wire or completion of queued feedback. A direct call outside a
+ * callback can return after the line has closed. */
+tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
+                                            bool *admitted, const tunnel_payload_delivery_t *delivery);
+
+/* A normal Payload submitted to its busy receiver in the same direction
+ * waits in the FIFO. Its handler applies its own protocol rules at delivery. */
+bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
+bool tunnelPayloadWaiting(tunnel_t *self, line_t *line);
+
+/* Cached monotonic arrival time of queued input, including same-direction
+ * inline relays. Direct input uses the current owner loop's cached time. */
+uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line);
+
+/* Keep each datagram's endpoints even when a later hop selects a stream
+ * carrier. The optional selector folds the live transport choice into the
+ * queued route at delivery. It may not call out or use retired slot state. */
+typedef void (*TunnelRouteReconcile)(routing_context_t *queued, const routing_context_t *live);
+void tunnelSnapshotPayloadRoute(tunnel_t *self, line_t *line, TunnelRouteReconcile reconcile);

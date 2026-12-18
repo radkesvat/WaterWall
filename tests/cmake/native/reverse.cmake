@@ -3,6 +3,7 @@ if(TARGET ReverseClient AND UNIX)
   target_compile_definitions(reverseclient_owner_drain_test PRIVATE WW_IDLE_TABLE_TEST_SEAM=1 WW_EVENT_MEMORY_TEST_SEAM=1)
   target_include_directories(reverseclient_owner_drain_test PRIVATE
     ${CMAKE_SOURCE_DIR}/tunnels/ReverseClient/include
+    ${CMAKE_SOURCE_DIR}/tunnels/Bridge/include
   )
   target_link_libraries(reverseclient_owner_drain_test PRIVATE ReverseClient ww)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

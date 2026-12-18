@@ -9,7 +9,6 @@ tunnel_t *enetclientTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = enetclientTunnelUpStreamInit;
-    t->fnEstU     = enetclientTunnelUpStreamEst;
     t->fnPayloadU = enetclientTunnelUpStreamPayload;
     t->fnPauseU   = enetclientTunnelUpStreamPause;
     t->fnResumeU  = enetclientTunnelUpStreamResume;

@@ -18,7 +18,7 @@ typedef struct halfduplexclient_tstate_s
     node_t        *download_node;
     tunnel_t      *upload_tunnel;
     tunnel_t      *download_tunnel;
-    close_drain_t *drains[];
+    struct halfduplexclient_pair_s *pairs[];
 } halfduplexclient_tstate_t;
 
 typedef enum halfduplexclient_intro_e
@@ -39,17 +39,15 @@ typedef struct halfduplexclient_pair_s
     sbuf_t                  *upload_intro;
     close_drain_t            deadline;
     unsigned                 refs;
-    unsigned                 handoff_depth;
-    halfduplexclient_intro_t intro;
-    bool                     starting;
-    bool                     pumping;
+    struct halfduplexclient_pair_s  *next;
+    struct halfduplexclient_pair_s **link;
+    wloop_deferred_t                 wake;
+    halfduplexclient_intro_t         intro;
     bool                     ending;
     bool                     upload_paused;
     bool                     download_paused;
     bool                     download_read_paused;
-    bool                     pending_read_pause;
     bool                     source_pause_sent;
-    bool                     est_seen;
     bool                     est_forwarded;
 } halfduplexclient_pair_t;
 
@@ -92,17 +90,19 @@ static inline halfduplexclient_pair_t *halfduplexclientGetPair(tunnel_t *t, line
 
 static inline void halfduplexclientSetPair(tunnel_t *t, line_t *line, halfduplexclient_pair_t *pair)
 {
-    ((halfduplexclient_lstate_t *) lineGetState(line, t))->pair = pair;
+    halfduplexclient_lstate_t *ls = lineGetState(line, t);
+    assert(ls->pair == NULL);
+    ++pair->refs;
+    ls->pair = pair;
 }
 
 halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main);
 void                     halfduplexclientReleasePair(halfduplexclient_pair_t *pair);
 void                     halfduplexclientDiscardUpload(halfduplexclient_pair_t *pair);
-void                     halfduplexclientCloseChild(halfduplexclient_pair_t *pair, line_t **child, bool notify);
+void                     halfduplexclientCleanup(tunnel_t *t, line_t *line);
 void                     halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason);
 void                     halfduplexclientBeginDrain(halfduplexclient_pair_t *pair);
-void                     halfduplexclientPump(halfduplexclient_pair_t *pair, sbuf_t *direct);
-void                     halfduplexclientNotifyEstablished(halfduplexclient_pair_t *pair);
+void                     halfduplexclientSchedulePump(halfduplexclient_pair_t *pair);
 void                     halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                     halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void halfduplexclientSetNextPaused(tunnel_t *t, line_t *line, bool paused);

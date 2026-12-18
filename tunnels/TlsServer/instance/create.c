@@ -75,8 +75,6 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnEstD     = &tlsserverTunnelDownStreamEst;
     t->fnFinD     = &tlsserverTunnelDownStreamFinish;
     t->fnPayloadD = &tlsserverTunnelDownStreamPayload;
-    t->fnPauseD   = &tlsserverTunnelDownStreamPause;
-    t->fnResumeD  = &tlsserverTunnelDownStreamResume;
 
     t->onDestroy = &tlsserverTunnelDestroy;
 }
@@ -359,7 +357,7 @@ static bool parseSettings(tlsserver_tstate_t *ts, node_t *node, const cJSON *set
         .jitter_ms        = (uint32_t) jitter_ms,
         .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
         .compact_ordinary = true,
-        .zero_delay_mode  = kFallbackReplayInlineNested,
+        .zero_delay_mode  = kFallbackReplayImmediate,
     };
     if (delay_ms == 0 && jitter_ms > 0)
         LOGD("TlsServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");

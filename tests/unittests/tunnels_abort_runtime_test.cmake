@@ -32,18 +32,16 @@ if(TARGET ww)
     packet_lifecycle_anchor_downstream_finish
   )
 
-  if(TARGET PacketsToStream OR TARGET WireGuardServer)
-    list(APPEND tunnels_abort_runtime_sources
-      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_packet_role_case.c")
-  endif()
-  if(TARGET PacketsToStream)
-    list(APPEND tunnels_abort_runtime_libraries PacketsToStream)
-    list(APPEND tunnels_abort_runtime_definitions WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM=1)
-  endif()
-  if(TARGET WireGuardServer)
-    list(APPEND tunnels_abort_runtime_libraries WireGuardServer)
-    list(APPEND tunnels_abort_runtime_definitions WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER=1)
-  endif()
+  list(APPEND tunnels_abort_runtime_sources
+    "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_packet_role_case.c")
+  foreach(bridge IN ITEMS PacketsToStream StreamToPackets PacketsToConnection ConnectionToPackets WireGuardServer WireGuardClient)
+    if(TARGET ${bridge})
+      string(TOUPPER "${bridge}" bridge_flag)
+      list(APPEND tunnels_abort_runtime_libraries ${bridge})
+      list(APPEND tunnels_abort_runtime_definitions "WATERWALL_ABORT_TEST_HAS_${bridge_flag}=1")
+    endif()
+  endforeach()
+  unset(bridge_flag)
 
   if(TARGET TlsServer)
     list(APPEND tunnels_abort_runtime_cases tlsserver_disabled_upstream_est)
@@ -231,14 +229,30 @@ if(TARGET ww AND tunnels_abort_runtime_cases)
     waterwall_register_tunnel_abort_cases(waterwall.tunnels_abort_runtime_unit
       "${tunnels_abort_runtime_case_arg}" "" CONFIGURATIONS Release)
 
+    waterwall_register_tunnel_abort_cases(waterwall.normal_reverse_lifecycle_abort_unit
+      "normal_invalid_upstream_est|normal_invalid_downstream_init" "is only valid on a packet line")
+    waterwall_register_tunnel_abort_cases(waterwall.packet_lifecycle_anchor_finish_abort_unit
+      "packet_lifecycle_anchor_upstream_finish|packet_lifecycle_anchor_downstream_finish" "PacketAnchorTest:")
     if(TARGET PacketsToStream)
       waterwall_register_tunnel_abort_cases(waterwall.packetstostream_packet_finish_abort_unit
         packetstostream_packet_finish "PacketsToStream: unexpected downstream Finish on worker packet line 0")
+      waterwall_register_tunnel_abort_cases(waterwall.packetstostream_upstream_packet_finish_abort_unit
+        packetstostream_upstream_packet_finish "PacketsToStream: not supposed to receive upstream fin")
     endif()
     if(TARGET WireGuardServer)
       waterwall_register_tunnel_abort_cases(waterwall.wireguardserver_packet_finish_abort_unit
         wireguardserver_packet_finish "WireGuardServer: unexpected upstream Finish on worker packet line 0")
+      waterwall_register_tunnel_abort_cases(waterwall.wireguardserver_downstream_packet_finish_abort_unit
+        wireguardserver_downstream_packet_finish "WireGuardServer: unexpected Finish on inner packet line")
     endif()
+    foreach(bridge IN ITEMS StreamToPackets PacketsToConnection ConnectionToPackets WireGuardClient)
+      if(TARGET ${bridge})
+        string(TOLOWER "${bridge}" bridge_case)
+        waterwall_register_tunnel_abort_cases("waterwall.${bridge_case}_packet_finish_abort_unit"
+          "${bridge_case}_upstream_packet_finish|${bridge_case}_downstream_packet_finish" "${bridge}:")
+      endif()
+    endforeach()
+    unset(bridge_case)
   endif()
 endif()
 

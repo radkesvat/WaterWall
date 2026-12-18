@@ -39,17 +39,17 @@ void wireguardclientStartPendingHandshake(wireguardclient_tstate_t *state)
     wireguard_peer_t *peer = state->engine.first_peer;
     /* A queued packet can start the first attempt. Only the protocol timer owns retries. */
     if (state->pending_count != 0 && ! peer->curr_keypair.valid && ! peer->retry_handshake &&
-        wireguardclientCarrierWritable(state))
+        wireguardclientReadyForData(state))
         discard wireguardifStartHandshake(&state->engine, peer, false);
 }
 
-static void drainPending(wireguardclient_tstate_t *state)
+void wireguardclientFlushPending(wireguardclient_tstate_t *state)
 {
     while (state->pending_count > 0)
     {
         discardExpiredPending(state, getTickMS());
-        /* Every handoff can synchronously pause, close or replace the carrier. */
-        if (state->pending_count == 0 || ! wireguardclientCarrierWritable(state) ||
+        /* A previous handoff can still have queued carrier feedback. */
+        if (state->pending_count == 0 || ! wireguardclientReadyForData(state) ||
             ! wireguardCommonPeerCanSend(state->engine.first_peer))
             return;
 
@@ -63,15 +63,6 @@ static void drainPending(wireguardclient_tstate_t *state)
             return;
         }
     }
-}
-
-void wireguardclientFlushPending(wireguardclient_tstate_t *state)
-{
-    if (state->pending_count == 0 || state->flushing)
-        return;
-    state->flushing = true;
-    drainPending(state);
-    state->flushing = false;
 }
 
 void wireguardclientDiscardPending(wireguardclient_tstate_t *state)
@@ -93,7 +84,7 @@ void wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument)
     if (carrier_reopened)
         wireguardclientStartPendingHandshake(state);
     bool routed = false;
-    if (LIKELY(state->pending_count == 0 && wireguardclientCarrierWritable(state) &&
+    if (LIKELY(state->pending_count == 0 && wireguardclientReadyForData(state) &&
                wireguardCommonPeerCanSend(state->engine.first_peer)))
     {
         packet = wireguardclientTrySendInner(state, packet);

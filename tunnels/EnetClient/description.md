@@ -38,7 +38,7 @@ in the same order.
   ENet connection. The UDP adapter selects the ENet peer independently of any
   destination pin or resolver-DNS marker on the application stream. The first
   carrier `Est` reports transport readiness to the stream once, even during the
-  ENet handshake.
+  ENet handshake. The handshake can start before that notification.
 - The remote side is `EnetServer`, or any ENet 1.3 application that uses the
   library defaults (no checksum, no compression) and exchanges reliable packets
   on channel 0.

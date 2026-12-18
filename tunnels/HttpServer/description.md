@@ -355,7 +355,9 @@ listener port, line mark and user entries, whichever half arrives first.
 For example, a Router after `HttpServer` matches `source-port` against the
 upload listener port even if the download used a different port.
 
-When the separate upload body ends, split mode propagates upstream `Finish` on the logical main line. This is the only HTTP body-end that is used as a Waterwall lifecycle signal.
+The end of the separate upload body closes the logical service after
+all submitted request bytes. A later upload disconnect leaves pending
+download output intact. Unmatched halves use their transport's timeout.
 
 Example:
 
@@ -442,14 +444,12 @@ line allocation, including the complete chain's aligned state, without adding a
 socket, backend dial or logical user connection. HTTP/1-only and split HTTP/1
 configurations retain their existing line geometry.
 
-A backend `Finish` detaches and destroys the exact service line before returning.
-The independently live wire may then finish admitted response bytes. Its final
-output is scheduled after the service close unwinds, so a sibling callback cannot
-reenter that close. Conversely, wire loss retires wire state immediately and
-queues only the distinct service's notification. An independently received service
-Finish settles that service immediately, including when a sibling notification is
-pending. Refusal of the owner-local wakeup leaves pending sibling cleanup in the worker inventory
-for shutdown; worker Stop drains owned services and outstanding close work.
+A backend `Finish` detaches the service and clears its HTTP association.
+The independently live wire may then finish admitted response bytes on
+the owner's loop. Wire loss cancels that work and schedules closure of
+any remaining service. A service that closes independently withdraws its
+pending notification. Worker Stop settles any remaining service, wire or
+split transport work, including a refused wakeup.
 
 For direct HTTP/2, `HttpServer` creates an nghttp2 server session and accepts a single request stream per line.
 
@@ -490,8 +490,8 @@ confirmation that the client received them.
 
 If the carrier closes first, the pending response is canceled and HTTP state and queued buffers are released.
 Peer stream cancellation also aborts the pending response; the node does not wait to finish a canceled stream.
-Wire Finish also clears its state immediately when it arrives inside a final-byte callback.
-The suspended output frame retains allocation storage only and stops when the callback returns.
+If the wire closes during a final write, later writes stop and the
+owner releases the remaining output.
 
 `close-drain-timeout-ms` bounds this wait. The deadline starts when the backend finishes or the peer initiates
 a WebSocket Close over HTTP/2, whichever comes first. Incoming traffic, WINDOW_UPDATE and
@@ -540,14 +540,13 @@ If `upgrade-protocol` is set to a non-`h2c` value instead:
 - adds any configured `upgrade-response-headers`
 - then forwards bytes bidirectionally without further HTTP body framing
 
-After the complete `101` response and admitted raw tails have been delivered, the
-H2-capable server keeps its wire/service association and relays raw bytes without
-further HTTP body framing. This boundary cannot permanently bypass itself because
-its two lines have independent lifetimes. Reentrant raw payload stays in FIFO order;
-each directional queue is limited to 2 MiB of allocation charge and 1,024 buffers,
-and overflow closes the association. Pause/Resume retains its exact wire/service
-mapping and does not postpone ready output. HTTP body, HTTP/2, WebSocket and split
-modes remain active for their framing or line-ownership duties.
+After the complete `101` response, the server relays raw bytes between the
+wire and service lines. Both lines stay active and keep their Pause and
+Resume mapping. The server forwards the raw tail of the request first.
+Subsequent raw receive slices can each retain up to 2 MiB of storage.
+On delivery, a raw service response and any responses already held by
+`HttpServer` share a 2 MiB storage limit. Exceeding either limit closes
+the association.
 
 ## Implementation details
 

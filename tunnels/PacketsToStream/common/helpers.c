@@ -77,8 +77,8 @@ static void packetstostreamDisarmTimeoutTimer(tunnel_t *t, wid_t wid)
     *timer_slot = NULL;
 }
 
-static bool packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
-                                             line_t *stream_line)
+static void packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
+                                             line_t *stream_line, bool created)
 {
     packetstostream_tstate_t *ts  = tunnelGetState(t);
     sbuf_t                   *buf = packetstostreamCreateHeartbeatPacket(packet_line, kSensitivePingByte);
@@ -99,16 +99,23 @@ static bool packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, p
         {
             abortProgramNow(1);
         }
-        return false;
+        return;
     }
 
-    // Publish before handoff because Payload can synchronously return a PONG or Finish.
+    // Publish before the handoff so either a queued PONG or Finish can settle this wait.
     const uint64_t now_us = getHRTimeUs();
     ls->ping_sent_at_us   = now_us;
     ls->pong_deadline_us  = now_us + (uint64_t) ts->tolerance_ms * 1000U;
     ls->awaiting_pong     = true;
 
-    return lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf);
+    if (! created)
+    {
+        tunnelNextUpStreamPayload(t, stream_line, buf);
+        return;
+    }
+    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf) && ls->line == stream_line &&
+        ! ls->paused)
+        packetstostreamResumePacketSource(t, packet_line, ls);
 }
 
 // Detects a heartbeat packet produced by packetstostreamCreateHeartbeatPacket / the peer's
@@ -171,14 +178,13 @@ bool packetstostreamTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_o
     return ipv4streamTryReadPacket(stream, packet_out);
 }
 
-/* Decoding changes line identity, not worker ownership. The caller retains its
- * normal stream line across the packet callback and checks for reentrant close. */
-void packetstostreamForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_t *packet)
+void packetstostreamOpenOutputLine(tunnel_t *t, line_t *packet_line)
 {
-    assert(lineIsOnCurrentWorker(stream_line));
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(stream_line));
-    assert(packet_line != NULL);
-    tunnelPrevDownStreamPayload(t, packet_line, packet);
+    packetstostream_lstate_t *ls = lineGetState(packet_line, t);
+    bool                      created;
+    discard                   packetstostreamEnsureOutputLine(t, packet_line, ls, &created);
+    if (created && ! ls->paused)
+        packetstostreamResumePacketSource(t, packet_line, ls);
 }
 
 static void recreateOutputLineTask(tunnel_t *t, line_t *packet_line)
@@ -188,20 +194,21 @@ static void recreateOutputLineTask(tunnel_t *t, line_t *packet_line)
         return;
 
     ls->recreation_queued = false;
-    packetstostreamTunnelUpStreamInit(t, packet_line);
+    packetstostreamOpenOutputLine(t, packet_line);
 }
 
 static void retryOutputLine(void *userdata)
 {
     tunnel_t *t           = userdata;
     line_t   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
-    packetstostreamTunnelUpStreamInit(t, packet_line);
+    packetstostreamOpenOutputLine(t, packet_line);
 }
 
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
     assert(lineIsOnCurrentWorker(packet_line));
-    if (ls->recreation_queued || wloopDeferPending(&ls->recreate_retry))
+    if (ls->recreation_queued || wloopDeferPending(&ls->recreate_retry) ||
+        wloopIsQuiescing(getWorkerLoop(lineGetWID(packet_line))))
         return;
 
     /* Order replacement with packet deliveries in the worker-message FIFO. */
@@ -217,6 +224,7 @@ void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line,
 
 void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->resume_feedback);
     ls->line             = NULL;
     ls->paused           = false;
     ls->awaiting_pong    = false;
@@ -232,23 +240,31 @@ void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packe
     }
 }
 
+void packetstostreamDetachOutputLine(tunnel_t *t, line_t *stream_line)
+{
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(stream_line));
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    assert(ls->line == stream_line);
+    packetstostreamResetOutputLineState(t, packet_line, ls);
+}
+
+static void packetstostreamRetireOutputLine(tunnel_t *t, line_t *stream_line)
+{
+    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(stream_line));
+    packetstostreamDetachOutputLine(t, stream_line);
+    packetstostreamScheduleRecreateOutputLine(t, packet_line, lineGetState(packet_line, t));
+}
+
 void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
     LOGW("PacketsToStream: closing output line and scheduling recreate, packet_line: %p, current stream_line: %p",
          packet_line,
          ls->line);
-    line_t *stream_line = ls->line;
-
-    packetstostreamResetOutputLineState(t, packet_line, ls);
-
-    if (stream_line != NULL)
+    if (ls->line != NULL)
     {
-        lineRef(stream_line);
-        tunnelNextUpStreamFinish(t, stream_line);
-        lineDestroy(stream_line);
-        lineUnref(stream_line);
+        tunnelCloseFrom(t, ls->line, packetstostreamRetireOutputLine);
+        return;
     }
-
     packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
 }
 
@@ -258,7 +274,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 
     if (ls->line != NULL)
     {
-        return ls->line;
+        return lineCanStartWork(ls->line, t) ? ls->line : NULL;
     }
 
     /* A packet source can still deliver final bytes during drain. It may use
@@ -268,12 +284,13 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
         return NULL;
     }
 
+    // A packet or heartbeat can replace the carrier before the fallback retry.
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->recreate_retry);
     if (ls->read_stream.pool == NULL)
     {
         packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_line));
     }
 
-    ls->line   = NULL;
     ls->paused = false;
     bufferstreamEmpty(&ls->read_stream);
     ipv4streamInputReset(&ls->read_input);
@@ -283,22 +300,32 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(new_line), ts->transport_offer);
     ls->line = new_line;
 
-    *created = lineCallWithRef(new_line, tunnelNextUpStreamInit, t);
-    return ls->line;
+    if (! lineCallWithRef(new_line, tunnelNextUpStreamInit, t))
+        return NULL;
+    if (ls->line != new_line)
+        return NULL;
+    *created = true;
+    return new_line;
 }
 
-void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
-                                       line_t *stream_line)
+static void releasePacketSource(void *userdata)
 {
-    assert(stream_line != NULL && ls->line == stream_line);
-    discard stream_line;
-    if (! ls->paused)
-    {
-        // A former stream may have paused this persistent packet producer. Est
-        // does not release that hold; repeatable Resume needs no extra latch.
-        // Callers have already settled any packet/ping held across stream Init.
-        tunnelPrevDownStreamResume(t, packet_line);
-    }
+    tunnel_t                 *t           = userdata;
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    // Pause and carrier detach cancel this exact decision before replacement.
+    assert(ls->line != NULL);
+    ls->paused = false;
+    tunnelPrevDownStreamResume(t, packet_line);
+}
+
+void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
+{
+    // Est on the packet line can cause a final write to this carrier.
+    // Keep an existing hold published through transient Resume, Pause pairs.
+    const bool admitted =
+        tunnelAfterLinkedFeedback(ls->line, packet_line, &ls->resume_feedback, releasePacketSource, t);
+    discard admitted; // Worker Stop owns the still-paused source after quiescence.
 }
 
 void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)
@@ -335,12 +362,7 @@ void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)
         return;
     }
 
-    // A false result means the attempt was fully cleaned up by the callee, which
-    // either scheduled output-line recreation or already requested shutdown.
-    if (packetstostreamSendSensitivePing(t, packet_line, ls, stream_line) && created)
-    {
-        packetstostreamResumePacketSource(t, packet_line, ls, stream_line);
-    }
+    packetstostreamSendSensitivePing(t, packet_line, ls, stream_line, created);
 }
 
 void packetstostreamTimeoutTimerCallback(wtimer_t *timer)

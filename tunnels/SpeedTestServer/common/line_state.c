@@ -7,6 +7,8 @@ void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *
     speedtestserver_tstate_t *state = tunnelGetState(t);
 
     *ls = (speedtestserver_lstate_t) {
+        .tunnel                     = t,
+        .line                       = l,
         .recv_stream                = splicestreamCreate(lineGetBufferPool(l), kSpeedTestServerFrameHeaderSize),
         .stream_id                  = 0,
         .duration_ms                = 0,
@@ -47,6 +49,7 @@ void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *
 
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->feedback);
     splicestreamDestroy(ls->recv_stream);
 
     lineZeroState(ls, sizeof(*ls));

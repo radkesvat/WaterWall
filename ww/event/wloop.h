@@ -341,12 +341,13 @@ WW_EXPORT uint32_t wloopGetIocpPostedOperations(wloop_t *loop);
 WW_EXPORT uint32_t wioGetIocpLiveRecords(wio_t *io);
 #endif
 
-// NOTE: wioGet returns NULL when fd cannot be used as an array index or when
-// quiescence refuses a new/reopened handle. In either case fd remains caller-owned.
-// Existing open handles remain accessible for cleanup. If socket initialization rejects
-// the fd (e.g. it cannot be switched to nonblocking), the returned io is already
-// closed and its fd released. Callers must handle both cases before treating the
-// io as usable. wioCreateSocket*() returns NULL in either case.
+// wioGet returns NULL for unsupported descriptor numbers or when quiescence
+// refuses new ownership. In those cases the caller retains its new descriptor.
+// A borrowed watcher or terminal WIO awaiting close also refuses lookup. Its
+// original owner retains the descriptor and wioExists stays true through release.
+// Existing open handles remain accessible for cleanup. If socket initialization
+// fails, the returned WIO is already terminal and owns descriptor release.
+// wioCreateSocket*() returns NULL on either lookup or initialization failure.
 // Reusing a descriptor number gets a fresh WIO if the closed predecessor is still
 // pending; that predecessor remains owned by its original loop until dispatch ends.
 WW_EXPORT wio_t *wioGet(wloop_t *loop, int fd);
@@ -356,11 +357,14 @@ WW_EXPORT int    wioDel(wio_t *io, int events DEFAULT(WW_RDWR));
 // Detach on the original owner thread, then attach on the destination owner thread.
 // Stop read/write interest, disarm WIO timers and let pending dispatch finish before detach.
 // On native Windows IOCP, transfer the socket before it is associated with a completion port.
-// A canceled handoff of a freshly accepted socket releases the detached WIO with wioFree().
+// A canceled handoff of a freshly accepted socket without a close callback
+// releases the detached WIO with wioFree(). A registered close owner requires
+// attachment on the receiving worker or cancellation on the original worker.
 WW_EXPORT void wioDetach(/*wloop_t* loop,*/ wio_t *io);
 WW_EXPORT void wioAttach(wloop_t *loop, wio_t *io);
 // Release a Waterwall watcher for an fd owned by another subsystem.
-// This relinquishes the primary descriptor and releases WIO's descriptor-object reference.
+// This detaches a live wrapper and leaves the descriptor open. It cannot
+// transfer a socket after graceful drain or terminal close has started.
 WW_EXPORT void wioReleaseNoClose(wio_t *io);
 WW_EXPORT bool wioExists(wloop_t *loop, int fd);
 
@@ -395,6 +399,9 @@ WW_EXPORT struct sockaddr *wioGetLocaladdr(wio_t *io);
 WW_EXPORT struct sockaddr *wioGetPeerAddr(wio_t *io);
 WW_EXPORT void             wioSetContext(wio_t *io, void *ctx);
 WW_EXPORT void            *wioGetContext(wio_t *io);
+// Graceful output drain keeps the socket open under its original deadline.
+// Terminal close immediately makes wioIsOpened false and wioIsClosed true,
+// even while wioGetFD still identifies the descriptor awaiting notification.
 WW_EXPORT bool             wioIsOpened(wio_t *io);
 WW_EXPORT bool             wioIsConnected(wio_t *io);
 WW_EXPORT bool             wioIsClosed(wio_t *io);
@@ -417,7 +424,8 @@ WW_EXPORT size_t wioGetWriteBufSize(wio_t *io);
 WW_EXPORT uint64_t wioGetLastReadTime(wio_t *io);  // ms
 WW_EXPORT uint64_t wioGetLastWriteTime(wio_t *io); // ms
 
-// set callbacks
+// Terminal sockets ignore new callback and userdata registrations. An owner
+// that takes over cleanup may explicitly clear its callback and userdata.
 WW_EXPORT void wioSetCallBackAccept(wio_t *io, waccept_cb accept_cb);
 WW_EXPORT void wioSetCallBackConnect(wio_t *io, wconnect_cb connect_cb);
 WW_EXPORT void wioSetCallBackRead(wio_t *io, wread_cb read_cb);
@@ -452,13 +460,12 @@ typedef void (*wio_send_heartbeat_fn)(wio_t *io);
 WW_EXPORT void wioSetHeartBeat(wio_t *io, int interval_ms, wio_send_heartbeat_fn fn);
 
 // Nonblocking, poll IO events in the loop to call corresponding callback.
-// Registration failures set io->error and close the owned io before returning.
+// Registration failures retire the owned socket before returning.
 // wioAdd(io, WW_READ) => accept => waccept_cb
 WW_EXPORT int wioAccept(wio_t *io);
 
 // connect => wioAdd(io, WW_WRITE) => wconnect_cb
-// Failure closes the WIO on the owner, possibly through a queued close.
-// The close callback may run before wioConnect returns.
+// Failed owner connects follow the wioClose notification contract below.
 WW_EXPORT int wioConnect(wio_t *io);
 
 // Buffered reads require a loop with a buffer pool.
@@ -515,26 +522,33 @@ WW_EXPORT int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after);
 //            send-buffer pressure (ENOBUFS); a successfully sent zero-length
 //            datagram also returns 0. Either way the buffer is consumed and
 //            must not be retried.
-//         -1: permanent error or invalid/closed io; io->error is set.
+//         -1: permanent error, invalid socket or refusal. A terminal socket
+//             preserves its original error.
 // Linux UDP splice sends validate total datagram size, retain prefix/body with MORE,
 // and commit only after complete transfer. Fragment-layout/probe fallback occurs
 // before assembly. Any incomplete assembly or commit failure retires the socket;
-// the input is settled before its synchronous close callback, which may destroy
-// associated lines or the WIO. Callers must protect/recheck any continuation.
+// the input is settled before close notification. Stop reusing that socket
+// immediately, even when notification must wait for this callback to return.
 // Ordinary UDP receive/write policy and raw-IP writes remain unchanged.
 WW_EXPORT int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr);
 // Same send and ownership contract, with an optional local UDP source address. The socket supplies the port.
 WW_EXPORT int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr);
 
-// Owner-worker close; may invoke the close callback synchronously. No foreign-caller dispatch.
-// wioDel(io, WW_RDWR) => close => wclose_cb
+// Owner-local close. Accepted output may drain under a single deadline. On
+// terminal close, new I/O stops immediately and the owner loop queues one
+// control notification. It runs after the outer callback, including its whole
+// batch, with the original descriptor still valid. A direct owner close outside
+// callbacks and protected operations may settle before returning. Keep the
+// callback context alive through notification or detach and settle it explicitly.
 WW_EXPORT int wioClose(wio_t *io);
 // Record a terminal socket error for the close callback and discard any pending writes.
 WW_EXPORT int wioCloseWithError(wio_t *io, int error);
-// Release the watcher and its descriptor on its owner. Pending dispatch defers reclamation.
+// Force terminal close even while draining. Notification, pending dispatch and
+// native operations hold the allocation until their last reference is released.
 WW_EXPORT void wioFree(wio_t *io);
-// Owner-worker request for deferred close on its loop through the cleanup-control queue.
-// This API does not authorize access to another worker's WIO.
+// Explicitly asynchronous request by loop, descriptor slot and WIO ID. A failed
+// submission returns -1 and leaves ownership with the caller. The caller must
+// protect the WIO through submission. This grants no foreign I/O authority.
 WW_EXPORT int wioCloseAsync(wio_t *io);
 
 //------------------high-level apis-------------------------------------------
@@ -545,7 +559,7 @@ WW_EXPORT wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb);
 // They take ownership of buf on every result, including registration refusal.
 WW_EXPORT wio_t *wWrite(wloop_t *loop, int fd, sbuf_t *buf, wwrite_cb write_cb DEFAULT(NULL));
 // Owner cleanup also adopts fresh/reused descriptors after normal admission closes.
-// A nested close leaves an in-progress close callback's descriptor with its outer call.
+// Borrowed watchers and terminal sockets retain their descriptor reservations.
 WW_EXPORT void wClose(wloop_t *loop, int fd);
 
 // tcp

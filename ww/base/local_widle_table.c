@@ -6,9 +6,7 @@
 #include "local_widle_table.h"
 
 #include "loggers/internal_logger.h"
-#ifdef WW_IDLE_TABLE_TEST_SEAM
 #include "wloop_internal.h"
-#endif
 
 enum
 {
@@ -378,6 +376,8 @@ void localidletableDrainItems(local_idle_table_t *self)
 {
     localidletableAssertOwner(self);
 
+    wloop_t *loop = self->loop;
+    wloopEnterOperation();
     while (self->heap_len > 0)
     {
         local_idle_item_t *item = self->heap[0];
@@ -396,6 +396,7 @@ void localidletableDrainItems(local_idle_table_t *self)
         localIdleItemFree(item);
     }
     assert(local_hmap_idles_t_size(&self->hmap) == 0);
+    wloopLeaveOperation(loop);
 }
 
 static void localIdleCallBack(wtimer_t *timer)

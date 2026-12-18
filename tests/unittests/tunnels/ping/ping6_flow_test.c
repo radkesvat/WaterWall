@@ -15,6 +15,7 @@
 #endif
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 
 sbuf_t *__real_sbufDuplicateByPool(buffer_pool_t *pool, const sbuf_t *buffer);
 sbuf_t *__wrap_sbufDuplicateByPool(buffer_pool_t *pool, const sbuf_t *buffer);
@@ -237,17 +238,6 @@ static tunnel_t *createSink(flow_fixture_t *fixture, char event)
     return sink;
 }
 
-static line_t *createPacketLine(wid_t wid)
-{
-    line_t *line = memoryAllocateCacheAlignedZero(sizeof(line_t));
-    twfRequire(line != NULL, "failed to allocate Ping packet line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = wid;
-    return line;
-}
-
 static void resetSinks(flow_fixture_t *fixture)
 {
     const char prev_event = fixture->prev_sink->event;
@@ -290,6 +280,7 @@ static void fixtureSetupWorkers(flow_fixture_t *fixture, bool server, const char
 
     tosWorkerEnvSetup(&fixture->env, workers, 8192, kMaxAllowedPacketLength);
     fixture->settings                = endpointSettings(server, send_replies_json);
+    fixture->node.type               = server ? (char *) "Ping6Server" : (char *) "Ping6Client";
     fixture->node.node_settings_json = fixture->settings;
 
     ww_startup_context_t startup = {0};
@@ -311,15 +302,10 @@ static void fixtureSetupWorkers(flow_fixture_t *fixture, bool server, const char
     tunnelBind(fixture->prev, fixture->endpoint);
     tunnelBind(fixture->endpoint, fixture->next);
 
-    fixture->chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *) * workers);
-    twfRequire(fixture->chain != NULL, "failed to allocate Ping6 flow chain");
-    fixture->chain->workers_count = workers;
-    fixture->chain->packet_lines  = fixture->packet_lines;
-    fixture->endpoint->chain      = fixture->chain;
+    tunnel_t *path[] = {fixture->prev, fixture->endpoint, fixture->next};
+    fixture->chain   = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, workers);
     for (wid_t wid = 0; wid < workers; ++wid)
-    {
-        fixture->packet_lines[wid] = createPacketLine(wid);
-    }
+        fixture->packet_lines[wid] = tunnelchainGetWorkerPacketLine(fixture->chain, wid);
 
     fixture->endpoint->onPrepare(fixture->endpoint);
     fixture->endpoint->onStart(fixture->endpoint);
@@ -337,13 +323,13 @@ static void fixtureTeardown(flow_fixture_t *fixture)
     for (wid_t wid = 0; wid < fixture->env.count; ++wid)
     {
         twfRequire(lineIsAlive(fixture->packet_lines[wid]), "Ping endpoint destroyed a worker packet line");
-        twfLineDestroy(fixture->packet_lines[wid]);
+        twfRequireEqualU32(twfLineRefCount(fixture->packet_lines[wid]), 1, "packet reference escaped a callback");
     }
 
     fixture->endpoint->onDestroy(fixture->endpoint, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->next);
     tunnelDestroy(fixture->prev);
-    memoryFree(fixture->chain);
+    tunnelchainDestroy(fixture->chain);
     cJSON_Delete(fixture->settings);
     tosWorkerEnvTeardown(&fixture->env);
 }
@@ -450,11 +436,11 @@ static void sendLocal(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf)
     const wid_t previous = tosSetCurrentWorker(wid);
     if (fixture->server)
     {
-        ping6serverDownStreamPayload(fixture->endpoint, fixture->packet_lines[wid], buf);
+        tunnelPrevDownStreamPayload(fixture->next, fixture->packet_lines[wid], buf);
     }
     else
     {
-        ping6clientUpStreamPayload(fixture->endpoint, fixture->packet_lines[wid], buf);
+        tunnelNextUpStreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
     }
     discard tosSetCurrentWorker(previous);
 }
@@ -464,11 +450,11 @@ static void sendInbound(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf)
     const wid_t previous = tosSetCurrentWorker(wid);
     if (fixture->server)
     {
-        ping6serverUpStreamPayload(fixture->endpoint, fixture->packet_lines[wid], buf);
+        tunnelNextUpStreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
     }
     else
     {
-        ping6clientDownStreamPayload(fixture->endpoint, fixture->packet_lines[wid], buf);
+        tunnelPrevDownStreamPayload(fixture->next, fixture->packet_lines[wid], buf);
     }
     discard tosSetCurrentWorker(previous);
 }
@@ -623,7 +609,8 @@ static void casePeerRequestReplay(flow_fixture_t *fixture)
     sendInbound(fixture, 1, request);
     twfRequire(atomicLoadU64Relaxed(&reply_ids->last_reply_ms) == (send_replies ? cached_ms : cached_ms - 1),
                "reply idle timing did not use the packet line's cached owner clock");
-    const char *first_order = send_replies ? (fixture->server ? "PN" : "NP") : (fixture->server ? "N" : "P");
+    // The reply was submitted first but reverses direction, so the native forward can nest ahead of it.
+    const char *first_order = send_replies ? (fixture->server ? "NP" : "PN") : (fixture->server ? "N" : "P");
     twfRequireEqualText(fixture->events, first_order, "peer request reply/delivery callback order is wrong");
     twfRequireEqualU32(generatedReplySink(fixture)->count,
                        send_replies ? 1U : 0U,
@@ -637,7 +624,7 @@ static void casePeerRequestReplay(flow_fixture_t *fixture)
     sendInbound(fixture, 2, bufferFromCapture(fixture->packet_lines[2], &wire_request));
     twfRequire(atomicLoadU64Relaxed(&reply_ids->last_reply_ms) == (send_replies ? cached_ms : cached_ms - 1),
                "older worker cache moved shared reply time backwards");
-    const char *duplicate_order = send_replies ? (fixture->server ? "PNP" : "NPN") : (fixture->server ? "N" : "P");
+    const char *duplicate_order = send_replies ? (fixture->server ? "NPP" : "PNN") : (fixture->server ? "N" : "P");
     twfRequireEqualText(fixture->events, duplicate_order, "duplicate request callback direction is wrong");
     twfRequireEqualU32(generatedReplySink(fixture)->count,
                        send_replies ? 2U : 0U,

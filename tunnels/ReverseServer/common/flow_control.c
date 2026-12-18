@@ -2,11 +2,11 @@
 
 #include "loggers/network_logger.h"
 
-bool reverseserverReconcileSource(tunnel_t *t, line_t *line)
+void reverseserverReconcileSource(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *ls = lineGetState(line, t);
     if (ls->phase == kReverseHalfDraining)
-        return true;
+        return;
     const bool user   = ls->user_line == line;
     bool       paused = ls->phase == kReverseHalfWaiting;
     if (ls->phase == kReverseHalfPaired)
@@ -15,19 +15,20 @@ bool reverseserverReconcileSource(tunnel_t *t, line_t *line)
         paused = ls->replaying || bufferqueueGetEntryCount(&ls->pending) != 0 || peer->output_paused;
     }
     if (paused == ls->source_paused)
-        return true;
+        return;
 
     /* Publish the combined waiting/FIFO/consumer hold before notification. */
     ls->source_paused = paused;
-    if (user)
-        return lineCallWithRef(line, paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume, t);
-    return lineCallWithRef(line, paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume, t);
+    if (paused)
+        tunnelPrevDownStreamPause(t, line);
+    else
+        tunnelPrevDownStreamResume(t, line);
 }
 
 void reverseserverSetOutputPaused(tunnel_t *t, line_t *line, bool paused)
 {
     reverseserver_lstate_t *half = lineGetState(line, t);
-    if (half->phase == kReverseHalfClosed)
+    if (half->phase == kReverseHalfClosed || half->phase == kReverseHalfMoved)
         return;
     half->output_paused = paused;
     if (half->phase == kReverseHalfPaired)
@@ -74,7 +75,14 @@ bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         reverseserverCloseLine(t, line);
         return false;
     }
-    buf = sbufEnsureOrdinary(lineGetBufferPool(line), buf);
+    sbuf_t *ordinary = sbufTryEnsureOrdinary(lineGetBufferPool(line), buf);
+    if (ordinary == NULL)
+    {
+        lineReuseBuffer(line, buf);
+        reverseserverCloseLine(t, line);
+        return false;
+    }
+    buf = ordinary;
     if (! bufferqueueTryPushBack(&ls->pending, &buf))
     {
         const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->pending_budget);

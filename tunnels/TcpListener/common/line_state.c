@@ -8,6 +8,7 @@ void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_
     ls->tunnel      = t;
     ls->line        = l;
     ls->idle_handle = NULL;
+    ls->starting    = true;
     ls->read_paused = false;
     awqInit(&ls->write_queue, false);
 }
@@ -15,6 +16,7 @@ void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_
 void tcplistenerLinestateDestroy(tunnel_t *t, line_t *l)
 {
     tcplistener_lstate_t *ls = lineGetState(l, t);
+    tunnelCancelFeedback(&ls->feedback);
     awqDestroy(&ls->write_queue);
     if (ls->idle_handle)
     {

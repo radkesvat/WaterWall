@@ -81,9 +81,15 @@ static realityserver_read_result_t realityserverTryReadTlsRecord(buffer_stream_t
 
 bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    realityserver_tstate_t *ts = tunnelGetState(t);
     realityserver_lstate_t *ls = lineGetState(l, t);
-    return lineCallWithRefWithBuf(l, tunnelUpStreamPayload, ts->destination_tunnel, buf) && ls->destination_init_sent;
+    line_t                 *visitor = ls->peer;
+    if (visitor == NULL || ! lineCanStartWork(visitor, t))
+    {
+        lineReuseBuffer(l, buf);
+        return false;
+    }
+    tunnelNextUpStreamPayload(t, visitor, buf);
+    return true;
 }
 
 static bool realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
@@ -150,8 +156,7 @@ bool realityserverForwardFailedCandidate(tunnel_t *t, line_t *l, sbuf_t *record)
     if (! realityserverForwardToDestination(t, l, record))
         return false;
 
-    /* The visitor can synchronously reenter with input that changes branches. */
-    if (exhausted && ls->mode == kRealityServerModePending)
+    if (exhausted)
         return realityserverSwitchToVisitor(t, l, ls);
     return true;
 }
@@ -166,7 +171,8 @@ static bool realityserverDeliverPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf, u
         realityserverHandlePeerAlert(t, l, alert);
         return false;
     }
-    return lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf) && ls->protected_init_sent;
+    tunnelNextUpStreamPayload(t, l, buf);
+    return true;
 }
 
 static bool realityserverHandleAuthorizedRecord(tunnel_t *t, line_t *l, sbuf_t *record)
@@ -258,28 +264,6 @@ static bool realityserverHandleRecord(tunnel_t *t, line_t *l, sbuf_t *record)
     }
 }
 
-static bool realityserverStageStartupInput(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    realityserver_lstate_t *ls = lineGetState(l, t);
-    /* Only count input that must wait for protected startup. Charge before
-     * coalescing so even tiny arrivals have a finite storage bound. */
-    buffer_budget_t admission = {
-        .limits = {kRealityServerPendingBytes, kRealityServerPendingCharge},
-        .used   = ls->startup_input,
-    };
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(buf, &cost) || ! bufferbudgetTryAcquire(&admission, cost) ||
-        sbufGetLength(buf) > UINT32_MAX - bufferstreamGetLength(&ls->read_stream))
-    {
-        lineReuseBuffer(l, buf);
-        realityserverCloseLineBidirectional(t, l);
-        return false;
-    }
-    ls->startup_input = admission.used;
-    bufferstreamPush(&ls->read_stream, buf);
-    return true;
-}
-
 bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_tstate_t *ts = tunnelGetState(t);
@@ -290,8 +274,13 @@ bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return true;
     }
-    if (ls->starting_protected)
-        return realityserverStageStartupInput(t, l, buf);
+
+    if (UNLIKELY(sbufGetLength(buf) > UINT32_MAX - bufferstreamGetLength(&ls->read_stream)))
+    {
+        lineReuseBuffer(l, buf);
+        realityserverCloseLineBidirectional(t, l);
+        return false;
+    }
 
     if (ls->mode == kRealityServerModePending && ! ls->client_hello_parser.complete &&
         ! realityserverTlsParserFeed(

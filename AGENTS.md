@@ -79,21 +79,27 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    worker packet lines allow the reverse directions. Initialize per-line
    state in `Init`. Never hide unsafe ordering behind an `initialized` flag.
 4. [Dispatch](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#directional-dispatch)
-   runs one line at a time per worker. Only same-direction forwards on that
-   line may nest. Older work at the receiver, reversals and calls to another
-   line (even Init) queue. Never drain the FIFO inside a handler. The outermost
-   callback using an exact slot protects it across nested calls. Keep one
-   route per ordered stream and forward through the helpers without per-send
-   references, life checks or manual scheduling. Protect shared resources independently.
-   At an outer call or on another line, retain the line if continuing and
+   runs one line at a time per worker. On a normal line each exact slot runs
+   one callback at a time. Same-direction forwards to idle slots can nest.
+   Calls to self or any active ancestor, older work at the receiver, reversals
+   and other lines (even Init) wait in the worker FIFO. The whole outer
+   callback batch returns before queued work runs. Never drain inside a
+   handler. The current frame protects its slot across ordinary forwards.
+   Keep one route per stream. Use the helpers without per-send references,
+   life checks or manual scheduling. Apply protocol limits at delivery.
+   Checked Payload admission transfers ownership even on refusal. A FIFO
+   grant can be canceled before delivery. Protect shared resources independently.
+   Outside a protected operation or on another line, retain it if continuing and
    verify survival. Check `lineCanStartWork(line, t)` for independent work and
-   validate any resource that can detach. After a false `lineCallWithRef*`
+   validate any resource that can detach. [Wait for feedback](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
+   before decisions that depend on queued replies. After a false `lineCallWithRef*`
    result, touch neither the line nor its destroyed state.
 5. Never reflect callbacks toward a finished side. On a [normal line](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
    pass the slot destructor to `tunnelCloseFrom(self, line, cleanup)` before
    destroying state. Never close a neighbor on its behalf. A finished middle
    protocol may call `tunnelMakeTransparent(self, line, cleanup)` after its
-   final submission and return. Its slot stays attached for forwarding.
+   final submission and return only if the defaults suffice for all queued
+   and future events, including datagram routes. Its slot stays attached.
    Requests on another line close independent admission immediately and
    defer cleanup behind earlier submissions. A received Finish can win.
    On received Finish clean up and forward only away from the sender.
@@ -115,6 +121,8 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     Neither release clears the other hold.
 11. Check nullable constructors before assigning callbacks or accessing state.
     Close external callback admission and quiesce before reclaiming reachable state.
+    A terminal WIO stops I/O immediately. Preserve or explicitly detach its
+    callback owner until non-nested close notification.
 12. Line scheduling transfers any buffer on every result. With a cancellation
     callback, exactly one of task or cancellation runs. Cancellation may run
     synchronously, on a foreign or teardown thread, or after logical death.

@@ -24,14 +24,14 @@ typedef enum realityclient_phase_e
 
 typedef struct realityclient_lstate_s
 {
+    tunnel_t        *owner;
+    line_t          *line;
+    wloop_deferred_t producer_wake;
+    bool             preparing_takeover;
     buffer_stream_t read_stream;
-    buffer_stream_t handoff_stream;
-    /* One synchronous input can bypass the queue. An active queued head
-     * remains charged until we release its storage. */
-    sbuf_t                     *pending_active;
-    buffer_budget_t             pending_budget;
-    buffer_budget_reservation_t pending_reservation;
-    buffer_queue_t              pending_up;
+    buffer_stream_t  handoff_stream;
+    buffer_budget_t  pending_budget;
+    buffer_queue_t   pending_up;
 
     uint8_t                     session_id[kRealityV2SessionIdSize];
     uint8_t                     c2s_key[kRealityV2KeySize];
@@ -50,12 +50,9 @@ typedef struct realityclient_lstate_s
     bool                  handoff_request_sent : 1;
     bool                  handoff_ack_authenticated : 1;
     bool                  handoff_confirm_sent : 1;
-    bool                  handoff_cover_consume_in_progress : 1;
-    bool                  handoff_completion_in_progress : 1;
 
     bool plaintext_producer_paused : 1; // Local plaintext FIFO/protocol hold.
     bool next_paused : 1;               // Independent received pressure toward prev.
-    bool upstream_send_in_progress : 1;
 } realityclient_lstate_t;
 
 typedef enum realityclient_read_result_e
@@ -79,13 +76,11 @@ WW_EXPORT api_result_t realityclientTunnelApi(tunnel_t *instance, sbuf_t *messag
 void realityclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 void realityclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void realityclientTunnelUpStreamEst(tunnel_t *t, line_t *l);
 void realityclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void realityclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
 void realityclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
 
-void realityclientTunnelDownStreamInit(tunnel_t *t, line_t *l);
 void realityclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void realityclientHandshakeReady(tunnel_t *t, line_t *l);
 void realityclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
@@ -103,6 +98,7 @@ bool    realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 bool    realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind);
 bool    realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 bool    realityclientFlushPendingUpstream(tunnel_t *t, line_t *l);
+void    realityclientCleanup(tunnel_t *t, line_t *l);
 void    realityclientCloseLineBidirectional(tunnel_t *t, line_t *l);
 void    realityclientFailAuthenticated(tunnel_t *t, line_t *l);
 void    realityclientHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert);

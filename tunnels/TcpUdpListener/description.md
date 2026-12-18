@@ -173,8 +173,7 @@ Ingress therefore remains:
 dynamic UDP child endpoint -> UdpListener child -> TcpUdpListener -> normal next chain
 ```
 
-The wrapper uses the line source protocol on the downstream return path, so a dynamic UDP response is routed back to the
-UDP child. The wrapper must not close, drain, or drive its child's endpoint lifecycle a second time.
+A dynamic reply returns through the UDP child that accepted the line. The wrapper must not close, drain, or drive its child's endpoint lifecycle a second time.
 
 The child enforces the endpoint's normalized expected peer IP before line
 creation, a configured nonzero source port exactly, and a first-valid-packet pin
@@ -188,22 +187,16 @@ close or message the associated TCP control line.
 - creates one internal `TcpListener`
 - creates one internal `UdpListener`
 - passes the same `settings` object to both child listeners
-- forwards upstream `Init`, `Payload`, `Pause`, `Resume`, `Est`, and `Finish` from either child listener to the next node
-- routes downstream callbacks back to the correct child listener using the exact line source protocol
-- includes both child listeners in the chain so their line states are allocated normally
+- forwards Init, payload, pressure and Finish upstream from either listener
+- returns downstream events through the child that accepted the line
 
 ### Lifecycle And Direction Rules
 
-The internal child listeners are the real socket adapters:
-
-- TCP accept or UDP first packet creates the line in the child listener.
-- Child upstream callbacks enter `TcpUdpListener`.
-- `TcpUdpListener` forwards those callbacks with `tunnelNextUpStream*`.
-- Downstream callbacks from the next node enter `TcpUdpListener`.
-- `TcpUdpListener` selects the internal TCP or UDP listener from `lineGetSourceAddressContext(line)`.
-- The selected child listener handles downstream writes, pauses, resumes, establishment, and finish.
-
-`TcpUdpListener` has no per-line state and never calls `lineDestroy()`.
+TCP accepts and new UDP peers create separate normal lines at the child
+listeners. The wrapper borrows them. Est travels downstream. Each
+downstream callback checks for an exact TCP or UDP source and uses the
+actual predecessor on this line. Changing metadata cannot reroute the
+line. A TCP close leaves independent UDP peers on the same port active.
 
 ### Node Metadata
 

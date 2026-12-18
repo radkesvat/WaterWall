@@ -73,8 +73,8 @@ the initial wait. In sensitive mode, the reply deadline starts immediately befor
 the ping is handed to the next node, including time it may spend queued there.
 
 With sensitive mode disabled, the ping item sends one empty `ping` frame when due,
-then schedules its next interval. An active encoding callback keeps the probe due
-for a later check. There is no catch-up burst.
+then schedules its next interval. An active encoder or earlier queued work on this line
+keeps the probe due for a later check. There is no catch-up burst.
 
 Default interval:
 
@@ -87,7 +87,7 @@ per line. An empty pong on that same line acknowledges it; application frames,
 peer pings, unknown kinds and nonempty pongs do not.
 
 `tolerance-ms` defaults to `90000` and must be an integer in `1..2147483647`.
-A missing or late pong closes the borrowed connection through its owner. This
+A missing or late pong requests managed close of this connection. This
 node does not recreate it. Deadlines use the owner event loop's monotonic clock.
 The separate deadline item is canceled by a timely pong and is never extended by
 the ping item. Expiry is handled on the first idle-table check at or after the
@@ -96,8 +96,7 @@ one second late; this node does not guarantee subsecond wakeup precision.
 
 Pause and Resume in either direction are forwarded transparently, including
 repeated notifications. Due Ping and ready Pong output do not wait for Resume.
-The parser serializes nested Ping input behind the active reply under its existing
-storage limits; there is no separate pending-Pong queue. Any outstanding reply
+The worker delivers Ping frames in order and queues each Pong reply. The node keeps no separate pending-Pong queue. Any outstanding reply
 deadline continues, and a timely empty Pong can acknowledge it during Pause.
 Finish stops the parser, releases retained input and cancels both idle items.
 
@@ -135,8 +134,8 @@ the initial wait. In sensitive mode, the reply deadline starts immediately befor
 the ping is handed to the next node, including time it may spend queued there.
 
 With sensitive mode disabled, the ping item sends one empty ping when due,
-then schedules its next interval. An active encoding callback keeps the probe due
-for a later check. There is no catch-up burst.
+then schedules its next interval. An active encoder or earlier queued work on this line
+keeps the probe due for a later check. There is no catch-up burst.
 
 ## Advanced behavior
 
@@ -181,8 +180,8 @@ This matches Waterwall’s normal directional finish pattern and avoids touching
 
 `KeepAliveClient` advertises `kNodeFlagSupportsSplice`. Framing continues for the
 whole connection. Upstream encoding writes only the five-byte header into real
-left padding; downstream decoding uses a five-byte `splice_stream_t` header
-cache. Payload bodies remain eligible for private-pipe forwarding. Payloads
+left padding. The downstream `splice_frame_reader_t` caches the five-byte
+header. Payload bodies remain eligible for private-pipe forwarding. Payloads
 larger than 1 MiB are split using representation-aware range operations.
 Pipe allocation or capacity pressure may select complete ordinary fallback.
 Ping and pong frames use ordinary buffers.
@@ -193,11 +192,10 @@ produce several Payload callbacks. If the connection ends midway through it,
 its already delivered prefix stays delivered. Control bodies are discarded as
 they arrive, but Ping/Pong actions occur only when the declared body ends.
 
-Nested encoder input stays behind the active payload under a shared 8 MiB
-logical-byte and 16 MiB retained-charge reentry bound, counting the active suffix. The decoder serializes nested input,
-limits nested retained bytes to 8 MiB, and limits retained allocation charge to
-16 MiB, attempting beneficial ordinary compaction before refusing excess charge.
-Available body bytes drain before the retained-charge check. Validated frame lengths
+The worker holds later deliveries in order until the current batch finishes.
+The decoder drains available body bytes, then checks the 16 MiB storage
+charge limit on incomplete input. It tries beneficial compaction before
+closing a line for excess charge. Validated frame lengths
 guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
 Pause is forwarded promptly and does not interrupt
 that synchronous batch. Repeated Pause/Resume pass through unchanged; due pings
@@ -205,10 +203,9 @@ and ready replies proceed without Resume. Framing and watchdog duties last for
 the whole connection, so this node remains active and cannot permanently bypass
 itself. Pause and Resume never postpone an outstanding reply deadline.
 
-Zero or oversized frame body lengths, admission failure and retained-storage overflow
-close the borrowed line through its owner. Finish releases incomplete frames,
-active encoder suffixes and queued reentrant input; this node never destroys
-`line_t` itself.
+Malformed frame lengths or a failure to retain incomplete input trigger
+managed close. The node clears its reader on the borrowed line. The
+worker releases buffers for canceled deliveries.
 
 ### Node Metadata
 

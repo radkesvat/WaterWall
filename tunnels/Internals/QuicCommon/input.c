@@ -92,14 +92,14 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
     quic_context_t *context = quicGetContext(t, l);
     assert(context != NULL);
     const bool application = side == kQuicApplication;
-    assert(l == (application ? context->application_line : context->carrier_line));
-    if (! context->attached)
+    quic_tstate_t *state       = tunnelGetState(t);
+    if (! context->attached || state->workers[context->wid].quiescing ||
+        l != (application ? context->application_line : context->carrier_line))
     {
         bufferpoolReuseBuffer(context->pool, buffer);
         return;
     }
     bool           entered = quicEnter(context);
-    quic_tstate_t *state   = tunnelGetState(t);
     bool           admitted;
     if (application)
     {
@@ -140,9 +140,8 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
     }
     else
     {
-        ++context->work_generation;
         quicUpdateApplicationPressure(context);
-        if (entered && context->attached)
+        if (entered)
         {
             quicPump(context);
         }

@@ -15,7 +15,8 @@ static inline bool httpclientLinestateIsActive(const httpclient_lstate_t *ls)
 
 static inline bool httpclientCanSendUpstream(const httpclient_lstate_t *ls)
 {
-    return httpclientLinestateIsActive(ls) && ! ls->next_finished;
+    return httpclientLinestateIsActive(ls) && ! ls->next_finished &&
+           (! ls->split_retiring || ls->split_send_final_chunk);
 }
 
 bool httpclientShouldSkipExtraHeader(const char *name, bool upgrade, bool websocket_mode);

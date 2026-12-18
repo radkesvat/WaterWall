@@ -102,6 +102,7 @@ void *__wrap_memoryReAllocate(void *ptr, size_t size)
 }
 
 static bool         fail_pipe;
+static int          fail_nonblocking_fd = -1;
 static unsigned int pipe_calls;
 static bool         mock_pipe_capacity;
 static int          pipe_capacity = 65536, pipe_query_error, pipe_growth_error, pipe_requested_capacity;
@@ -135,6 +136,12 @@ int __wrap_fcntl(int fd, int command, ...)
         va_start(args, command);
         int value = va_arg(args, int);
         va_end(args);
+        if (command == F_SETFL && fd == fail_nonblocking_fd && (value & O_NONBLOCK) != 0)
+        {
+            fail_nonblocking_fd = -1;
+            errno               = EPERM;
+            return -1;
+        }
         if (command == F_SETPIPE_SZ)
         {
             ++pipe_growth_calls;
@@ -371,6 +378,8 @@ static void testOwnedDescriptor(test_env_t *env)
     int    sockets[2];
     wio_t *io = socketIO(env, sockets);
     wioSetPeerWriteShutdownDetection(io, true);
+    weventSetUserData(io, sockets);
+    weventSetPriority(io, WEVENT_HIGH_PRIORITY);
 #if WW_HAVE_SPLICE
     sbuf_t *pipe_buf = sbufSplicePoolGet(64);
     require(pipe_buf != NULL, "pipe inventory lease failed");
@@ -401,7 +410,9 @@ static void testOwnedDescriptor(test_env_t *env)
     require(dup2(sockets[1], sockets[0]) == sockets[0], "failed to reuse descriptor number");
     require(wioClose(io) == 0 && fcntl(sockets[0], F_GETFD) >= 0, "repeated close affected a reused descriptor");
     wio_t *reused = wioGet(env->loop, sockets[0]);
-    require(reused == io && wioGetFD(reused) == sockets[0], "closed WIO was not reusable");
+    require(reused == io && wioGetFD(reused) == sockets[0] && weventGetUserdata(reused) == NULL &&
+                weventGetPriority(reused) == WEVENT_NORMAL_PRIORITY,
+            "reused WIO retained the previous descriptor's context or priority");
     wioSetPeerWriteShutdownDetection(reused, true);
     reused->error = ECONNRESET;
     wioClose(reused);
@@ -432,6 +443,78 @@ static void testNoClose(test_env_t *env)
             "released external socket stopped working");
     close(sockets[0]);
     close(sockets[1]);
+}
+
+static void attachBorrowedWatcher(wevent_t *event)
+{
+    const int *sockets = event->userdata;
+    wloop_t   *loop    = event->loop;
+#if WW_HAVE_SPLICE
+    // Both endpoints are valid. Only the watcher setup is refused.
+    fail_nonblocking_fd = sockets[0];
+    require(wioGetBorrowed(loop, sockets[0]) == NULL && fail_nonblocking_fd == -1 && ! wioExists(loop, sockets[0]) &&
+                fcntl(sockets[0], F_GETFD) >= 0,
+            "nonblocking refusal took ownership of an external descriptor");
+    fail_nonblocking_fd = sockets[1];
+    wio_t *owned        = wioGet(loop, sockets[1]);
+    require(owned != NULL && fail_nonblocking_fd == -1 && wioIsClosed(owned) && wioGetError(owned) == EPERM &&
+                wioGetFD(owned) == sockets[1] && wioGetBorrowed(loop, sockets[1]) == NULL,
+            "nonblocking refusal lost the owned descriptor reservation");
+    wioFree(owned);
+#endif
+    wio_t *watch = wioGetBorrowed(loop, sockets[0]);
+    require(watch != NULL && wioIsOpened(watch) && wioGetFD(watch) == sockets[0] && wioAdd(watch, NULL, WW_READ) == 0,
+            "borrowed descriptor could not be watched after refusal");
+    wClose(loop, sockets[0]);
+    require(wioIsOpened(watch) && wioGet(loop, sockets[0]) == NULL && wioGetBorrowed(loop, sockets[0]) == NULL,
+            "an occupied borrowed watcher was taken over");
+    wioReleaseNoClose(watch);
+    require(! wioExists(loop, sockets[0]) && wioGetBorrowed(loop, sockets[0]) != NULL,
+            "released watcher did not permit immediate reuse");
+}
+
+static void testBorrowedWatcher(void)
+{
+    test_env_t env;
+    setup(&env);
+    int sockets[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "could not create borrowed socket pair");
+    wevent_t event = {.cb = attachBorrowedWatcher, .userdata = sockets};
+    require(wloopPostEvent(env.loop, &event) && wloopProcessEvents(env.loop, 100) >= 0 &&
+                wioExists(env.loop, sockets[0]) && fcntl(sockets[0], F_GETFD) >= 0,
+            "callback exit closed the borrowed socket");
+#if WW_HAVE_SPLICE
+    requireClosed(sockets[1]);
+#else
+    close(sockets[1]);
+#endif
+    teardown(&env);
+    require(close(sockets[0]) == 0, "raw loop cleanup closed a borrowed descriptor");
+}
+
+static void closeUnregisteredOnDestroy(wio_t *io)
+{
+    const int fd = *(const int *) wioGetContext(io);
+    require(wloopIsQuiescing(io->loop) && fd < wioGetFD(io), "cleanup did not revisit an earlier slot");
+    wClose(io->loop, fd);
+    require(fcntl(fd, F_GETFD) >= 0 && wioExists(io->loop, fd),
+            "cleanup released an adopted descriptor inside the close callback");
+}
+
+static void testAdoptionDuringLoopDestroy(void)
+{
+    test_env_t env;
+    setup(&env);
+    int earlier[2], later[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, earlier) == 0, "could not create teardown socket pair");
+    wio_t *io = socketIO(&env, later);
+    wioSetContext(io, earlier);
+    wioSetCallBackClose(io, closeUnregisteredOnDestroy);
+    teardown(&env);
+    requireClosed(earlier[0]);
+    requireClosed(later[0]);
+    close(earlier[1]);
+    close(later[1]);
 }
 
 static void testFileDescriptor(test_env_t *env)
@@ -500,16 +583,263 @@ static void testCloseCallback(test_env_t *env)
     close(other[1]);
 }
 
+typedef struct close_batch_s
+{
+    wio_t *sockets[3];
+    int    fds[3][2];
+    bool   returned;
+    bool   notifying;
+    size_t notified;
+} close_batch_t;
+
+static void observeCloseBatch(wio_t *io)
+{
+    close_batch_t *batch = wioGetContext(io);
+    require(batch->returned && ! batch->notifying, "close interrupted a wake callback or another close");
+    require(! wloopCurrentThreadInNormalCallback(io->loop), "close retained the wake's normal authority");
+    batch->notifying   = true;
+    const size_t index = batch->notified++;
+    require(index < ARRAY_SIZE(batch->sockets) && batch->sockets[index] == io,
+            "close notifications lost request order");
+    const int fd = batch->fds[index][0];
+    require(wioIsClosed(io) && ! wioIsOpened(io) && wioGetFD(io) == fd && fcntl(fd, F_GETFD) >= 0 &&
+                io->loop->ios.ptr[fd] == io && wioGet(io->loop, fd) == NULL,
+            "notification lost its terminal descriptor or allowed reuse");
+    if (index == 0)
+    {
+        wioClose(batch->sockets[2]);
+        require(wioIsClosed(batch->sockets[2]) && batch->notified == 1, "a close callback nested another notification");
+    }
+    wioFree(io);
+    require(wioGetFD(io) == fd && fcntl(fd, F_GETFD) >= 0, "callback-driven free invalidated a notifying WIO");
+    batch->notifying = false;
+}
+
+static void requestCloseBatch(wevent_t *event)
+{
+    close_batch_t *batch = weventGetUserdata(event);
+    wio_t         *io    = batch->sockets[0];
+    require(! wloopCurrentThreadInNormalCallback(event->loop), "control callback inherited normal authority");
+    require(wioCloseWithError(io, ECONNRESET) == 0 && wioClose(io) == 0 && wioCloseWithError(io, EPIPE) == 0,
+            "repeated close failed");
+    wioFree(batch->sockets[1]);
+    require(batch->notified == 0 && wioIsClosed(io) && wioIsClosed(batch->sockets[1]),
+            "terminal state and close notification were not separated");
+}
+
+static void observePendingCloseBatch(wevent_t *event)
+{
+    close_batch_t *batch = weventGetUserdata(event);
+    wio_t         *io    = batch->sockets[0];
+    const int      fd    = batch->fds[0][0];
+    require(batch->notified == 0 && wioIsClosed(io) && ! wioIsOpened(io) && wioGetFD(io) == fd &&
+                wioGet(event->loop, fd) == NULL && wioExists(event->loop, fd),
+            "notification ran between control and normal messages of one wake");
+    wioReleaseNoClose(io);
+    wioReleaseNoClose(batch->sockets[1]);
+    require(event->loop->ios.ptr[fd] == io && event->loop->ios.ptr[batch->fds[1][0]] == batch->sockets[1],
+            "release without close stole a pending close or free");
+    wioSetContext(io, event);
+    wioSetCallBackClose(io, freeInClose);
+    require(wioGetContext(io) == batch && wioGetCallBackClose(io) == observeCloseBatch,
+            "an older close acquired new userdata or a replacement callback");
+    require(wioAdd(io, NULL, WW_READ) != 0 && wioRead(io) != 0 && wioAccept(io) != 0 && wioConnect(io) != 0,
+            "terminal socket accepted new watcher work");
+    sbuf_t *buf = bufferpoolGetSmallBuffer(event->loop->bufpool);
+    sbufAppendBytesInPlace(buf, "late", 4);
+    require(wioWrite(io, buf) < 0 && wioGetError(io) == ECONNRESET, "late operation replaced the terminal error");
+    wioSetReadTimeout(io, 1000);
+    require(io->read_timer == NULL && ! io->active, "late operation rearmed a terminal socket");
+    wioFree(io);
+    wioFree(batch->sockets[1]);
+    require(batch->notified == 0 && fcntl(fd, F_GETFD) >= 0, "a pending free bypassed notification");
+    batch->returned = true;
+}
+
+static void testCloseBatch(void)
+{
+    test_env_t env;
+    setup(&env);
+    require(wloopPrepareWakeup(env.loop), "close batch wake setup failed");
+    const size_t  baseline = masterpoolGetCheckedOut(env.masters[3]);
+    close_batch_t batch    = {0};
+    for (size_t i = 0; i < ARRAY_SIZE(batch.sockets); ++i)
+    {
+        batch.sockets[i] = socketIO(&env, batch.fds[i]);
+        wioSetContext(batch.sockets[i], &batch);
+        wioSetCallBackClose(batch.sockets[i], observeCloseBatch);
+    }
+    wevent_t control = {.cb = requestCloseBatch, .userdata = &batch};
+    wevent_t normal  = {.cb = observePendingCloseBatch, .userdata = &batch};
+    require(wloopPostControlEvent(env.loop, &control) && wloopPostEvent(env.loop, &normal), "close batch post failed");
+    require(wloopProcessEvents(env.loop, 0) >= 0 && batch.returned && batch.notified >= 2,
+            "first close batch did not settle on wake return");
+    if (batch.notified == 2)
+        require(wloopProcessEvents(env.loop, 0) >= 0, "follow-up close pass failed");
+    require(batch.notified == 3 && masterpoolGetCheckedOut(env.masters[3]) == baseline,
+            "cascaded close duplicated notification or leaked a WIO");
+    for (size_t i = 0; i < ARRAY_SIZE(batch.sockets); ++i)
+    {
+        requireClosed(batch.fds[i][0]);
+        require(! wioExists(env.loop, batch.fds[i][0]), "pending free did not release its table entry");
+        close(batch.fds[i][1]);
+    }
+    teardown(&env);
+}
+
+typedef struct socket_callback_s
+{
+    wio_t *listener;
+    bool   running;
+    int    entries;
+    int    closes;
+} socket_callback_t;
+
+static void observeSocketClose(wio_t *io)
+{
+    socket_callback_t *state = wioGetContext(io);
+    require(! state->running && ! wloopCurrentThreadInNormalCallback(io->loop) && wioIsClosed(io) && wioGetFD(io) >= 0,
+            "close interrupted an I/O callback or lost its descriptor");
+    ++state->closes;
+}
+
+static void closeFromSocketCallback(wio_t *io)
+{
+    socket_callback_t *state = wioGetContext(io);
+    require(wloopCurrentThreadInNormalCallback(io->loop) && state->entries++ == 0,
+            "duplicate socket callback or missing loop authority");
+    state->running = true;
+    wioSetCallBackClose(io, observeSocketClose);
+    wioFree(io);
+    if (state->listener != NULL)
+        wioClose(state->listener);
+    require(state->closes == 0 && wioIsClosed(io) && wioGetFD(io) >= 0, "I/O close did not wait for callback return");
+    state->running = false;
+}
+
+static void testCloseFromAcceptAndConnect(void)
+{
+    test_env_t env;
+    setup(&env);
+    socket_callback_t accepting = {0};
+    wio_t            *listener  = wloopCreateTcpServer(env.loop, "127.0.0.1", 0, closeFromSocketCallback);
+    require(listener != NULL, "could not bind the accept batch listener");
+    accepting.listener = listener;
+    wioSetContext(listener, &accepting);
+    wioSetCallBackClose(listener, observeSocketClose);
+    struct sockaddr_in bound;
+    socklen_t          len = sizeof(bound);
+    require(getsockname(wioGetFD(listener), (struct sockaddr *) &bound, &len) == 0, "could not query the listener");
+    int clients[2];
+    for (size_t i = 0; i < ARRAY_SIZE(clients); ++i)
+    {
+        clients[i] = socket(AF_INET, SOCK_STREAM, 0);
+        require(clients[i] >= 0 && connect(clients[i], (struct sockaddr *) &bound, len) == 0,
+                "could not prepare an accept batch");
+    }
+    require(wloopProcessEvents(env.loop, 100) >= 0 && accepting.entries == 1 && accepting.closes == 2 &&
+                wioGetFD(listener) == -1,
+            "listener kept accepting after terminal close or lost a notification");
+    for (size_t i = 0; i < ARRAY_SIZE(clients); ++i)
+        close(clients[i]);
+
+    // UDP connect sets the default peer without sending any traffic. Its
+    // immediate success is dispatched from the normal wake.
+    socket_callback_t connecting = {0};
+    int               fd         = socket(AF_INET, SOCK_DGRAM, 0);
+    wio_t            *io         = wioGet(env.loop, fd);
+    require(io != NULL, "connect fixture socket setup failed");
+    wioSetContext(io, &connecting);
+    wioSetCallBackConnect(io, closeFromSocketCallback);
+    wioSetPeerAddr(io, (struct sockaddr *) &bound, (int) len);
+    require(wioConnect(io) == 0 && connecting.entries == 0 && wloopProcessEvents(env.loop, 100) >= 0 &&
+                connecting.entries == 1 && connecting.closes == 1,
+            "immediate connect did not defer close until its wake returned");
+    requireClosed(fd);
+    teardown(&env);
+}
+
+static void testSocketTimerBoundaries(void)
+{
+    test_env_t env;
+    setup(&env);
+    for (unsigned mode = 0; mode < 5; ++mode)
+    {
+        int               fds[2];
+        wio_t            *io    = socketIO(&env, fds);
+        socket_callback_t state = {0};
+        wioSetContext(io, &state);
+        wioSetCallBackClose(io, observeSocketClose);
+        wioSetReadTimeout(io, mode == 0 ? 1 : 10000);
+        wiosSetWriteTimeout(io, mode == 1 ? 1 : 10000);
+        wioSetKeepaliveTimeout(io, mode == 2 ? 1 : 10000);
+        wioSetHeartBeat(io, mode == 3 ? 1 : 10000, closeFromSocketCallback);
+        if (mode == 4)
+        {
+            // Use the real timeout callback without relying on an unreachable peer.
+            io->connect_timer = wtimerAddDeadline(env.loop, wioConnectTimeout, 1);
+            require(io->connect_timer != NULL, "connect deadline setup failed");
+            io->connect_timer->privdata = io;
+        }
+        for (int attempt = 0; attempt < 8 && state.closes == 0; ++attempt)
+            require(wloopProcessEvents(env.loop, 100) >= 0, "could not dispatch the socket deadline");
+        require(state.closes == 1 && state.entries == (mode == 3) && wloopNTimers(env.loop) == 0,
+                "socket deadline left a live timer or notified more than once");
+        if (mode != 3)
+            require(wioGetError(io) == ETIMEDOUT && wioIsClosed(io), "socket timeout lost its terminal cause");
+        requireClosed(fds[0]);
+        close(fds[1]);
+    }
+    teardown(&env);
+}
+
+static void cancelSocketHandoff(wevent_t *event)
+{
+    wio_t *io = event->userdata;
+    wioDetach(io);
+    require(! wioExists(event->loop, wioGetFD(io)), "detached socket retained a descriptor reservation");
+    closeFromSocketCallback(io);
+    require(wioExists(event->loop, wioGetFD(io)) && wioGet(event->loop, wioGetFD(io)) == NULL,
+            "canceled handoff lost its original notification owner");
+}
+
+static void testCanceledSocketHandoff(void)
+{
+    test_env_t env;
+    setup(&env);
+    int               fds[2];
+    wio_t            *io    = socketIO(&env, fds);
+    socket_callback_t state = {0};
+    wioSetContext(io, &state);
+    wevent_t event = {.cb = cancelSocketHandoff, .userdata = io};
+    require(wloopPostEvent(env.loop, &event) && wloopProcessEvents(env.loop, 100) >= 0 && state.entries == 1 &&
+                state.closes == 1 && ! wioExists(env.loop, fds[0]),
+            "canceled socket handoff failed to settle once");
+    requireClosed(fds[0]);
+    close(fds[1]);
+    teardown(&env);
+}
+
 static void replaceInWriteCallback(wio_t *io)
 {
     wloop_t       *loop    = weventGetLoop(io);
     const int      fd      = wioGetFD(io);
     const uint32_t id      = wioGetID(io);
     const int      next_fd = *(const int *) wioGetContext(io);
-    wioFree(io);
+    // Replacement during a callback requires a live ownership transfer. A
+    // terminal close reserves the descriptor until the callback has returned.
+    wioReleaseNoClose(io);
     require(dup2(next_fd, fd) == fd, "could not reuse descriptor in write callback");
     wio_t *next = wioGet(loop, fd);
     require(wioIsOpened(next) && wioGetID(next) != id, "write callback failed to install replacement");
+}
+
+static void freeInWriteCallback(wio_t *io)
+{
+    const int fd = wioGetFD(io);
+    closeFromSocketCallback(io);
+    require(wioIsClosed(io) && wioGetFD(io) == fd && fcntl(fd, F_GETFD) >= 0 && wioGet(io->loop, fd) == NULL,
+            "write callback lost its pending close descriptor");
 }
 
 static void testWriteCallbackResult(test_env_t *env)
@@ -531,7 +861,18 @@ static void testWriteCallbackResult(test_env_t *env)
     require(recv(sockets[1], bytes, sizeof(bytes), MSG_WAITALL) == 2 && memcmp(bytes, "ab", 2) == 0,
             "peer did not receive both writes before retirement");
 
-    wioFree(wioGet(env->loop, sockets[0]));
+    wio_t *next = wioGet(env->loop, sockets[0]);
+    require(next != NULL && wioIsOpened(next), "the retired writer closed its replacement");
+    socket_callback_t writing = {0};
+    wioSetContext(next, &writing);
+    sbuf_t *final = bufferpoolGetSmallBuffer(env->buffers);
+    sbufAppendBytesInPlace(final, "c", 1);
+    require(wSend(env->loop, sockets[0], final, freeInWriteCallback) == NULL && writing.entries == 1 &&
+                writing.closes == 1,
+            "send returned a WIO retired in its own successful write callback");
+    requireClosed(sockets[0]);
+    require(recv(replacement[1], bytes, sizeof(bytes), MSG_DONTWAIT) == 1 && bytes[0] == 'c',
+            "write retirement lost or duplicated the replacement's byte");
     close(sockets[1]);
     close(replacement[0]);
     close(replacement[1]);
@@ -557,12 +898,53 @@ static void readReusedDescriptor(wio_t *io, sbuf_t *buf)
     bufferpoolReuseBuffer(probe->env->buffers, buf);
 
     const size_t checked_out = masterpoolGetCheckedOut(probe->env->masters[3]);
+    const int    fd          = wioGetFD(io);
     wioFree(io);
-    require(io->destroy && io->pending && wioGetFD(io) == -1,
-            "free from a read callback lost its pending allocation protection");
+    require(io->destroy && io->pending && wioIsClosed(io) && wioGetFD(io) == fd && fcntl(fd, F_GETFD) >= 0,
+            "free from a read callback lost its pending allocation or descriptor");
     require(masterpoolGetCheckedOut(probe->env->masters[3]) == checked_out,
             "read callback returned its WIO to the pool before dispatch finished");
 }
+
+#if WW_HAVE_SPLICE
+static void refuseHighLevelAdoption(wevent_t *event)
+{
+    const int *sockets = event->userdata;
+    wloop_t   *loop    = event->loop;
+    // Adoption takes ownership before nonblocking setup. Neither wrapper
+    // can install a new callback on the resulting terminal reservation.
+    fail_nonblocking_fd = sockets[0];
+    require(wRead(loop, sockets[0], readReusedDescriptor) == NULL && fail_nonblocking_fd == -1,
+            "read returned a socket after nonblocking setup failed");
+    fail_nonblocking_fd = sockets[1];
+    sbuf_t *buf         = bufferpoolGetSmallBuffer(wloopGetBufferPool(loop));
+    sbufAppendBytesInPlace(buf, "w", 1);
+    require(wWrite(loop, sockets[1], buf, wioFree) == NULL && fail_nonblocking_fd == -1,
+            "write returned a socket after nonblocking setup failed");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        wio_t *io = loop->ios.ptr[sockets[i]];
+        require(io != NULL && wioIsClosed(io) && wioGetFD(io) == sockets[i] && wioGetError(io) == EPERM &&
+                    io->read_cb == NULL && io->write_cb == NULL,
+                "failed adoption attached a new callback or lost the terminal reservation");
+        wioFree(io);
+    }
+}
+
+static void testHighLevelAdoptionFailure(void)
+{
+    test_env_t env;
+    setup(&env);
+    int sockets[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "could not open adoption failure sockets");
+    wevent_t event = {.cb = refuseHighLevelAdoption, .userdata = sockets};
+    require(wloopPostEvent(env.loop, &event) && wloopProcessEvents(env.loop, 100) >= 0,
+            "adoption failure wake did not run");
+    requireClosed(sockets[0]);
+    requireClosed(sockets[1]);
+    teardown(&env);
+}
+#endif
 
 static void testPendingDescriptorReuse(void)
 {
@@ -1047,7 +1429,9 @@ static void spliceRead(wio_t *io, sbuf_t *buf)
         sbufWrite(buf, "HEAD", 4);
         write_test_fd = source_fd;
         splice_error  = EPIPE;
-        wioWrite(io, buf);
+        require(wioWrite(io, buf) < 0 && wioIsClosed(io) && wioGetError(io) == EPIPE && probe->closes == 0 &&
+                    wioGetFD(io) == source_fd,
+                "partial splice failure deferred terminal state or interrupted the read");
         probe->received += count;
         return;
     case kSpliceWriteCloseQueue:
@@ -1081,7 +1465,8 @@ static void spliceRead(wio_t *io, sbuf_t *buf)
         probe->held = buf;
         probe->received += count;
         wioFree(io);
-        requireClosed(source_fd);
+        require(wioIsClosed(io) && wioGetFD(io) == source_fd && probe->closes == 0,
+                "source close interrupted a splice read");
         return;
     }
     if (probe->kind == kSpliceForwardWrite)
@@ -1096,7 +1481,8 @@ static void spliceRead(wio_t *io, sbuf_t *buf)
     if (probe->kind == kSpliceCloseBeforeRecycle)
     {
         wioFree(io);
-        requireClosed(source_fd);
+        require(wioIsClosed(io) && wioGetFD(io) == source_fd && probe->closes == 0,
+                "source close interrupted a splice read");
     }
     if (partial)
     {
@@ -1129,7 +1515,8 @@ static void spliceRead(wio_t *io, sbuf_t *buf)
     if (probe->kind == kSpliceCloseAfterRecycle)
     {
         wioFree(io);
-        requireClosed(source_fd);
+        require(wioIsClosed(io) && wioGetFD(io) == source_fd && probe->closes == 0,
+                "source close interrupted a splice read");
     }
 }
 
@@ -1183,8 +1570,6 @@ static void runSpliceCase(splice_case_t kind, uint32_t large_size, uint32_t leng
         }
         require(wloopProcessEvents(env.loop, 0) >= 0, "splice fixture dispatch failed");
     }
-    if (kind == kSpliceWriteError)
-        wloopProcessEvents(env.loop, 0);
     require(probe.received == length, "splice dispatch did not consume all queued bytes");
     if (kind == kSpliceRetainPipe || kind == kSpliceRetainPartial)
     {
@@ -1481,7 +1866,7 @@ static void deferSpliceRead(wio_t *io, sbuf_t *buf)
     {
         const int fd = wioGetFD(io);
         wioFree(io);
-        requireClosed(fd);
+        require(wioIsClosed(io) && wioGetFD(io) == fd, "deferred read released its descriptor before returning");
     }
 }
 
@@ -1500,6 +1885,7 @@ static void testDeferredSpliceReads(void)
     require(send(sockets[1], "AAABBB", 6, 0) == 6, "failed to supply independent read bodies");
     for (unsigned int attempt = 0; attempt < 4 && held.count < 2; ++attempt)
         require(wloopProcessEvents(env.loop, 0) >= 0, "deferred read dispatch failed");
+    requireClosed(sockets[0]);
     require(held.count == 2 &&
                 sbufSpliceMetadata(held.buffers[0]).pipefd[0] != sbufSpliceMetadata(held.buffers[1]).pipefd[0],
             "unconsumed callback prevented a later independent read");
@@ -1896,9 +2282,18 @@ static void testPrivateCancellation(void)
                 wioFree(dest);
             else if (mode == 4)
             {
+                wioSetCloseTimeout(dest, 1);
                 wioClose(dest);
                 require(dest->close_timer != NULL, "close timeout was not armed");
-                dest->close_timer->cb((wevent_t *) dest->close_timer);
+                // Let the real pending dispatcher own the expiring one-shot.
+                for (int attempts = 0; attempts < 100 && ! wioIsClosed(dest); ++attempts)
+                {
+                    send_error = EAGAIN;
+                    usleep(1000);
+                    require(wloopProcessEvents(env.loop, 0) >= 0, "deadline dispatch failed");
+                }
+                require(wioIsClosed(dest) && wioGetError(dest) == ETIMEDOUT && dest->close_timer == NULL,
+                        "graceful close timed out without retiring the descriptor");
             }
         }
         sbuf_t *real = bufferpoolGetLargeBuffer(env.buffers);
@@ -2472,7 +2867,14 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
     require(wioWrite(io, queued) == 0 && wioGetWriteBufSize(io) == sizeof(sentinel),
             "EOF fixture output was not queued");
     if (close_before_eof)
+    {
         require(wioClose(io) == 0 && wioIsOpened(io), "local close did not start a graceful drain");
+        wtimer_t *timer = io->close_timer;
+        require(timer != NULL, "graceful drain did not arm its timer");
+        const uint64_t deadline = timer->next_timeout;
+        require(wioClose(io) == 0 && io->close_timer == timer && timer->next_timeout == deadline && wioIsOpened(io),
+                "repeated close discarded accepted output or moved the original deadline");
+    }
     require(shutdown(sockets[1], SHUT_WR) == 0, "failed to send fixture EOF");
     require(wloopProcessEvents(env.loop, 0) >= 0 && wioHasReadEOF(io), "fixture EOF was not dispatched");
 
@@ -2900,6 +3302,15 @@ static void testSpliceModeSwitch(void)
 int main(void)
 {
     testCaseSet("wio_fd_test");
+    testAdoptionDuringLoopDestroy();
+    testBorrowedWatcher();
+#if WW_HAVE_SPLICE
+    testHighLevelAdoptionFailure();
+#endif
+    testCloseBatch();
+    testCloseFromAcceptAndConnect();
+    testSocketTimerBoundaries();
+    testCanceledSocketHandoff();
     testDeferredSocketOperations();
     testSharedBudget();
     testBudgetRebinding();

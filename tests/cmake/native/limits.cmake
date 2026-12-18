@@ -8,8 +8,9 @@ if(TARGET SoftIpLimiter)
 endif()
 
 if(TARGET SpeedLimit)
+  # Keep timer admission and buffer releases visible to the linker wrappers in Release.
   waterwall_add_native_executable(speedlimit_line_failure_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/speedlimit/speedlimit_line_failure_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
+    ${CMAKE_SOURCE_DIR}/ww/net/traffic_shaper.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(speedlimit_line_failure_test SpeedLimit)
   target_link_options(speedlimit_line_failure_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
@@ -24,6 +25,16 @@ if(TARGET SpeedLimit)
 endif()
 
 if(LINUX)
+  if(TARGET SpeedLimit)
+    waterwall_add_native_executable(speedlimit_shared_credit_test SUPPORT SOURCES
+      ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/speedlimit/speedlimit_shared_credit_test.c
+      ${CMAKE_SOURCE_DIR}/ww/net/traffic_shaper.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})
+    waterwall_line_failure_test_use_tunnel(speedlimit_shared_credit_test SpeedLimit)
+    target_link_options(speedlimit_shared_credit_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+    target_link_libraries(speedlimit_shared_credit_test PRIVATE ww)
+    add_waterwall_unit_test(waterwall.speedlimit_shared_credit_unit speedlimit_shared_credit_test
+      "unit;tunnels;speedlimit;workers;tsan")
+  endif()
   foreach(limiter_entry "SoftIpLimiter|softiplimiter" "SpeedLimit|speedlimit")
     string(REPLACE "|" ";" limiter_fields "${limiter_entry}")
     list(GET limiter_fields 0 limiter_node)

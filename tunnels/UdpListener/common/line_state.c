@@ -56,7 +56,21 @@ void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_
     }
 }
 
-void udplistenerLinestateDestroy(udplistener_lstate_t *ls)
+void udplistenerLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    udplistener_lstate_t *ls = lineGetState(l, t);
+    udpIngressDrop(&ls->ingress, l);
+    if (ls->source_kind == kUdpListenerSourceDynamic)
+        udplistenerDetachDynamicLine(ls);
+    else if (ls->idle_handle != NULL)
+    {
+        local_idle_item_t *idle = ls->idle_handle;
+        ls->idle_handle         = NULL;
+        if (! localidletableRemoveIdleItem(idle->table, idle))
+        {
+            LOGF("UdpListener: failed to remove idle item for FD:%x", ls->listener_fd);
+            abortProgramNow(1);
+        }
+    }
     lineZeroState(ls, sizeof(*ls));
 }

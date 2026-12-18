@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Ipv4StreamCodec/input.h"
+#include "buffer_queue.h"
 #include "wwapi.h"
 
 typedef enum streamtopackets_packet_validation_level_e
@@ -76,10 +77,21 @@ typedef struct streamtopackets_tstate_s
     atomic_ullong published_generation;
 } streamtopackets_tstate_t;
 
+typedef struct streamtopackets_writer_s
+{
+    buffer_queue_t     pending;
+    buffer_budget_t    budget;
+    wloop_deferred_t   wake;
+    tunnel_t          *owner;
+    line_t            *carrier;
+    routing_context_t *route;
+} streamtopackets_writer_t;
+
 typedef struct streamtopackets_lstate_s
 {
     buffer_stream_t read_stream;       // On stream lines: per-line framed-packet parser state
     ipv4stream_input_t read_input;        // Serializes and bounds nested deliveries
+    streamtopackets_writer_t writer;
     uint64_t        line_id;           // Registry identity of this line, unique per tunnel instance
     uint64_t        source_generation; // Source epoch this line was activated in; zero while a candidate
     bool            tracked;           // Whether a registry entry was published for this line
@@ -102,6 +114,8 @@ typedef struct streamtopackets_selected_line_s
 
 enum
 {
+    kStreamToPacketsWriteBytes  = 2U * 1024U * 1024U,
+    kStreamToPacketsWriteCharge = 8U * 1024U * 1024U,
     kTunnelStateSize      = sizeof(streamtopackets_tstate_t),
     kLineStateSize        = sizeof(streamtopackets_lstate_t),
     kSensitivePayloadSize = 5,
@@ -136,13 +150,14 @@ void streamtopacketsTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);
+void streamtopacketsRetireLine(tunnel_t *t, line_t *l);
 
 bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out);
 bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet);
 bool streamtopacketsFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool streamtopacketsValidatePacket(streamtopackets_packet_validation_level_t level, sbuf_t *packet,
                                    const char *direction);
-bool streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line);
+void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line);
 void streamtopacketsForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_t *packet, uint64_t generation);
 
 // ---------------------------------------------------------------------------

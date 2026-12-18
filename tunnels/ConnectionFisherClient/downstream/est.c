@@ -1,24 +1,23 @@
 #include "structure.h"
 
-void connectionfisherclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void connectionfisherclientReportEst(tunnel_t *t, line_t *child)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->role != kConnectionFisherClientRoleChild)
+    connectionfisherclient_lstate_t *ls        = lineGetState(child, t);
+    line_t                          *main_line = ls->main_line;
+    if (main_line == NULL || ! lineCanStartWork(main_line, t))
         return;
-    lineMarkEstablished(l);
-    line_t *main_l = ls->main_line;
-    if (main_l == NULL || ! lineIsAlive(main_l))
+    connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, t);
+    if (main_ls->main_est_forwarded)
         return;
-    connectionfisherclient_lstate_t *main_ls = lineGetState(main_l, t);
-    // Selection removes losing slots before calling out. Main teardown clears every slot.
-    if (main_ls->main_est_forwarded || ls->child_slot >= main_ls->child_count ||
-        main_ls->child_lines[ls->child_slot] != l)
-        return;
+    assert(main_ls->child_lines[ls->child_slot] == child);
     main_ls->main_est_forwarded = true;
-    lineMarkEstablished(main_l);
-    lineRef(l);
-    lineRef(main_l);
-    tunnelPrevDownStreamEst(t, main_l);
-    lineUnref(main_l);
-    lineUnref(l);
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &main_ls->wake);
+    lineMarkEstablished(main_line);
+    tunnelPrevDownStreamEst(t, main_line);
+}
+
+void connectionfisherclientTunnelDownStreamEst(tunnel_t *t, line_t *child)
+{
+    lineMarkEstablished(child);
+    connectionfisherclientReportEst(t, child);
 }

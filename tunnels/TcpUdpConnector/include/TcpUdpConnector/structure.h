@@ -17,6 +17,8 @@ typedef struct tcpudpconnector_tstate_s
     node_t    udp_node;
     tunnel_t *tcp_connector;
     tunnel_t *udp_connector;
+    tunnel_t    *tcp_entry;
+    tunnel_t    *udp_entry;
 } tcpudpconnector_tstate_t;
 
 typedef struct tcpudpconnector_lstate_s
@@ -37,7 +39,6 @@ WW_EXPORT api_result_t tcpudpconnectorTunnelApi(tunnel_t *instance, sbuf_t *mess
 void tcpudpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 void tcpudpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void tcpudpconnectorTunnelUpStreamEst(tunnel_t *t, line_t *l);
 void tcpudpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void tcpudpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tcpudpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l);

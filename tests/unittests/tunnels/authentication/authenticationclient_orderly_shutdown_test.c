@@ -22,6 +22,7 @@
 #include "AuthenticationClient/structure.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 
 // ---------------------------------------------------------------------------
 // Ordinary timer and exact synchronization deadline injection
@@ -267,16 +268,14 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
     authenticationclient_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    twf_line_pool_t line_pool;
-    twfLinePoolSetup(&line_pool, fixture.client->lstate_size, 2);
-    line_t *line = twfLinePoolCreateLine(&line_pool);
-    lineRef(line);
-
+    tunnel_chain_t                *chain = twfChainCreate((tunnel_t *[]) {fixture.client, fixture.next}, 2, false);
+    line_t                        *line  = twfObservedLine(fixture.client);
     authenticationclient_lstate_t *ls = lineGetState(line, fixture.client);
     authenticationclientLinestateInitialize(ls, lineGetBufferPool(line));
 
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;
+    tunnelNextUpStreamInit(fixture.client, line);
     authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
 
     twfRequire(ts->control_line == NULL, "worker stop retained the control-line inventory slot");
@@ -286,8 +285,8 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
     authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
     twfRequireEqualU32(fixture.trace.next_finish, 1, "repeated worker stop finished the control line twice");
 
-    lineUnref(line);
-    twfLinePoolTeardown(&line_pool);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     fixtureTeardown(&fixture);
 }
 

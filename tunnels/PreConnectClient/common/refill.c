@@ -10,10 +10,11 @@ static void preconnectclientOpenSpareMessageCleanup(void *arg1, void *arg2, void
     tunnel_t                  *t   = arg1;
     preconnectclient_tstate_t *ts  = tunnelGetState(t);
     const wid_t                wid = (wid_t) (uintptr_t) arg2;
-    if (workerWIDIsRegistered(wid) && ts->workers[wid].connecting_count > 0)
-    {
-        ts->workers[wid].connecting_count--;
-    }
+    /* Only the owner posts an opening reservation. Synchronous refusal
+     * and cancellation at worker quiescence both run on that owner. */
+    assert(currentThreadOwnsWorker(wid));
+    assert(ts->workers[wid].connecting_count > 0);
+    ts->workers[wid].connecting_count--;
     if (reason == kWorkerMessageCancelEnqueueFailure)
     {
         LOGW("PreConnectClient: could not schedule a spare open on worker %u", (unsigned int) wid);
@@ -31,10 +32,9 @@ static void preconnectclientOpenSpareMessageReceived(void *worker_arg, void *arg
     const wid_t                     wid  = worker->wid;
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
 
-    /* A healthy open may have been queued before a different spare failed.
-     * Return its reservation instead of starting another connection during
-     * recovery. Already-initialized connections settle normally. */
-    if (pool->failure_streak != 0)
+    /* Finish on the first spare may still be queued behind this batch.
+     * Return this reservation once. Already-open connections stay live. */
+    if (pool->failure_streak != 0 || tunnelFeedbackPending(&pool->open_feedback))
     {
         assert(pool->connecting_count > 0);
         pool->connecting_count--;
@@ -70,8 +70,7 @@ static void preconnectclientRetryTimerFired(wtimer_t *timer)
     const wid_t                     wid  = getLoopWorkerWID(weventGetLoop(timer));
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
     assert(pool->retry_timer == timer);
-    /* A due one-shot is reclaimed by the loop. Retire our handle before
-     * opening a spare, since Init may synchronously fail or report Est. */
+    /* The loop reclaims this one-shot. The trial owns the reservation. */
     pool->retry_timer = NULL;
     weventSetUserData(timer, NULL);
 
@@ -95,6 +94,8 @@ void preconnectclientRefill(tunnel_t *t, wid_t wid)
     assert(currentThreadOwnsWorker(wid));
 
     wloop_t *loop = getWorkerLoop(wid);
+    if (wloopIsQuiescing(loop) || tunnelFeedbackPending(&pool->open_feedback))
+        return;
 
     if (pool->failure_streak != 0)
     {

@@ -278,10 +278,10 @@ For `CONNECT`:
 - the requested destination is copied into `lineGetDestinationAddressContext(line)`
 - the transport protocol is set to TCP
 - upstream `Init` is sent to the next tunnel
-- once next `Init` returns on a live control line, the SOCKS5 success reply is sent once before any backend response bytes
-- a next-side `Finish` before the reply takes the SOCKS5 failure path. After success, next-side `Finish` closes the stream
+- if the next node closes during `Init` or startup `Pause` replay, the server sends a SOCKS5 failure reply
+- otherwise it sends success before backend responses. Later failure, including delayed DNS rejection, closes the stream
 - after success, ready payload drains in FIFO order, including bytes received during `Init`
-- downstream `Est` is forwarded immediately, including repeats
+- downstream `Est` is forwarded in order, including repeats
 
 CONNECT success reports stream admission by WaterWall. The next tunnel may still be dialing a socket or waiting for
 protocol bytes that determine the final destination.
@@ -365,13 +365,11 @@ released when the control line closes.
 
 #### Finish behavior
 
-The implementation follows normal Waterwall finish ordering:
-
-- control-line teardown marks the line closing before final SOCKS5 bytes, closes the dynamic endpoint, and destroys local state
-  before propagating real `Finish` callbacks
-- UDP associations are unregistered before the control line is allowed to die
-- association-owned outbound state is released before close
-- re-entrant callbacks are protected so the tunnel does not read line state after shutdown paths
+The server submits any required failure reply before requesting close.
+A received `Finish` clears the local slot and continues only toward an
+initialized peer. Closing a UDP control line unregisters its association
+and closes its dynamic endpoint. The provider owns the client line.
+The server unlinks all its remote lines before requesting their closure.
 
 ## Implementation details
 
@@ -398,7 +396,7 @@ multiple disconnected clients; they are not global reservations.
 
 Socks5Server supports splice-backed TCP CONNECT payloads. Complete client
 deliveries are materialized with `sbufEnsureOrdinary()` until the TCP setup phase
-is established, before parser or nested-input admission. Later TCP payloads and
+is established, before parsing or admission during CONNECT Init. Later TCP payloads and
 necessary opaque ordering queues can retain their original buffers. Success
 replies still precede backend response bodies, and existing limits remain intact.
 
@@ -430,28 +428,28 @@ Source-backed metadata:
 
 A TCP-only server also skips the per-worker UDP association maps.
 
-Transport Est and the SOCKS reply are separate obligations. Init/Est reentry cannot overtake older request bytes.
-TCP Pause/Resume and transport Est propagate repeatedly without suppressing duplicates. Ready success replies
-and ordered application backlogs do not wait for Resume. A Pause received before next Init is replayed once
-that side is initialized; a Resume before replay cancels it. UDP association boundaries retain their existing signal mapping.
-The request and reply queues each allow 1 MiB of payload and 8 MiB of queue charge. Ready direct payloads
-remain synchronous. Reply admission is published before callbacks so nested data cannot precede the reply.
+The server relays repeated TCP pressure and transport Est notifications.
+A Pause received before next Init is replayed once that side is initialized.
+A Resume received before opening clears it. A Resume submitted during
+Init follows the original request body. The success reply and accepted
+bodies do not wait for Resume. The worker delivers later input after
+the original request body.
 
-After a CONNECT success reply has been handed off and next Init, startup Pause replay, and all request/reply
-ordering work have finished, the server destroys its local state and permanently bypasses itself on that TCP
-line. Published line credentials remain available. Later callbacks, including Finish, go directly to adjacent
-active nodes. UDP control, client, and remote lines remain active for association handling.
+Once the server has submitted CONNECT success and the original tail, it
+releases its protocol state.
 
-Control input advances in one synchronous parser scope. Nested deliveries follow
-older input; method/authentication state and identity are published before reply
-callbacks. Each negotiation message contains at most 513 metadata bytes. A
+It forwards later events transparently until Finish. Published identities
+remain available. UDP control, client and remote lines stay active.
+
+The worker orders later input behind the current parser callback.
+Publish method selection and identity before submitting replies. Each negotiation message contains at most 513 metadata bytes. A
 complete CONNECT header followed by application bytes is accepted like separate
-deliveries; only genuinely retained application data consumes the shared ordering
-budget. Empty TCP input is ignored. After UDP ASSOCIATE, TCP control tails are
+deliveries. Empty TCP input is ignored. After UDP ASSOCIATE, TCP control tails are
 discarded rather than interpreted as datagrams or new CONNECT requests.
 
 An address with a zero-length domain is invalid as soon as its length byte is
-received. TCP requests receive the unsupported-address reply and close. Such UDP
+received. TCP requests with empty or NUL-containing domains receive the
+unsupported-address reply and close. Such UDP
 datagrams are discarded without closing the association or creating a backend.
 The same datagram-only drop applies to a truncated address or a destination
 domain containing a NUL byte anywhere in its declared length. No remote lookup

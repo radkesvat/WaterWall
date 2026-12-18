@@ -3,8 +3,8 @@
  * only wall time is fixed to their timestamp. Cases cover split parsing,
  * reentry, close during response delivery, auth cancellation/deadline, fallback
  * source Finish, UDP backend recreation, full-budget record batches, partial-body
- * accounting and queue refusal. TCP service Finish is checked before callback
- * return, including nested Est/output, partial records, startup and worker Stop.
+ * accounting and queue refusal. Check the service and independent wire
+ * lifetimes across nested Est/output, partial records, startup and worker Stop.
  * CTest:
  * waterwall.vmess_runtime_unit in both Debug and Release. */
 #define kTunnelStateSize kAuthenticationFixtureTunnelStateSize
@@ -15,6 +15,8 @@
 #include "VmessServer/auth.h"
 #include "VmessServer/internal.h"
 #include "application_shutdown.h"
+#include "tunnel_dispatch.h"
+#include "wloop_internal.h"
 #define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #undef TWF_CUSTOM_PROCESS_API_WRAPS
@@ -111,6 +113,42 @@ static void pump(est_fixture_t *f, unsigned milliseconds)
     } while (getHRTimeUs() < end);
 }
 
+/* Only fixture roots run the worker. A received Finish can retire a
+ * backend while an earlier handoff or a parser continuation still waits. */
+static void settle(est_fixture_t *f)
+{
+    wloop_t *loop = f->env.loop;
+    for (unsigned i = 0; ! list_empty(&loop->deferred) || ! list_empty(&loop->deferred_ready); ++i)
+    {
+        twfRequire(i < 256, "VMess owner continuations did not settle");
+        twfRequire(wloopProcessEvents(loop, 0) >= 0, "VMess worker turn failed");
+    }
+}
+
+static void closeEndpoint(tunnel_t *self, line_t *line)
+{
+    tunnelCloseFrom(self, line, NULL);
+}
+
+/* Use the wire endpoint's idle Resume hook to inject source loss. A
+ * service cannot close its neighbor's slot from another line. */
+static void requestWireClose(est_fixture_t *f)
+{
+    f->prev->fnResumeD = closeEndpoint;
+    tunnelDownStreamResume(f->prev, f->line);
+}
+
+static line_t *retiring_service;
+static void    checkServiceRetired(est_fixture_t *f)
+{
+    twfRequire(retiring_service && ! lineIsAlive(retiring_service), "service retirement did not settle");
+    twfRequireLineStateZeroed(retiring_service, f->node, "finished service retained its state");
+    twfRequire(((vmessserver_tstate_t *) tunnelGetState(f->node))->owned_backends[0] == NULL,
+               "service Finish left an inventory entry");
+    twfReleaseObservedLine(retiring_service);
+    retiring_service = NULL;
+}
+
 static void waitInitialized(est_fixture_t *f)
 {
     const uint64_t end = getHRTimeUs() + 1000000;
@@ -119,9 +157,18 @@ static void waitInitialized(est_fixture_t *f)
     twfRequire(f->init_count == 1, "VMess did not initialize the selected branch");
 }
 
-static void setup(est_fixture_t *f, uint32_t timeout_ms)
+static void setupServer(est_fixture_t *f, uint32_t timeout_ms, bool final_relay)
 {
-    estFixtureSetup(f, sizeof(vmessserver_tstate_t), sizeof(vmessserver_lstate_t));
+    tunnel_t *head = NULL;
+    if (final_relay)
+    {
+        estFixtureBegin(f);
+        head = tunnelCreate(NULL, 0, 0);
+        twfRequire(head != NULL, "failed to create the final-input source");
+        estFixtureBindNodeFrom(f, tunnelCreate(NULL, sizeof(vmessserver_tstate_t), sizeof(vmessserver_lstate_t)), head);
+    }
+    else
+        estFixtureSetup(f, sizeof(vmessserver_tstate_t), sizeof(vmessserver_lstate_t));
     message_master = masterpoolCreateWithCapacity(16);
     workerMessagesInstallMasterPoolCallbacks(message_master);
     GSTATE.masterpool_messages = message_master;
@@ -129,9 +176,6 @@ static void setup(est_fixture_t *f, uint32_t timeout_ms)
     workerMessagesInit(&f->env.worker);
     twfRequire(workerMessagesOpenAdmission(&f->env.worker), "worker message admission failed");
     f->env.loop->status      = WLOOP_STATUS_RUNNING;
-    f->prev->chain_index     = 0;
-    f->node->chain_index     = 1;
-    f->next->chain_index     = 2;
     f->node->fnInitU         = vmessserverTunnelUpStreamInit;
     f->node->fnPayloadU      = vmessserverTunnelUpStreamPayload;
     f->node->fnFinU          = vmessserverTunnelUpStreamFinish;
@@ -163,16 +207,19 @@ static void setup(est_fixture_t *f, uint32_t timeout_ms)
     ts->auth                        = vmessserverAuthCreate(f->node);
     twfRequire(ts->auth != NULL, "VMess authentication runtime creation failed");
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
-    tunnelUpStreamInit(f->node, f->line);
+    tunnelNextUpStreamInit(head ? head : f->prev, f->line);
+}
+
+static void setup(est_fixture_t *f, uint32_t timeout_ms)
+{
+    setupServer(f, timeout_ms, false);
 }
 
 static void closeFixture(est_fixture_t *f)
 {
+    tunnel_t *head = f->prev->prev;
     if (lineIsAlive(f->line))
-    {
-        tunnelUpStreamFin(f->node, f->line);
-        lineDestroy(f->line);
-    }
+        tunnelCloseFrom(head ? head : f->prev, f->line, NULL);
     vmessserver_tstate_t         *ts      = tunnelGetState(f->node);
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     vmessserverAuthOnQuiesceRequest(f->node, context);
@@ -198,11 +245,13 @@ static void closeFixture(est_fixture_t *f)
     message_master = NULL;
     twfRequireLineStateZeroed(f->line, f->node, "VMess line state survives owner Finish");
     estFixtureDestroy(f);
+    if (head)
+        tunnelDestroy(head);
 }
 
 static void sendBytes(est_fixture_t *f, const void *bytes, size_t size)
 {
-    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, bytes, size));
+    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, bytes, size));
 }
 
 static void closeAuthMessageGate(void *worker_ptr, void *arg1, void *arg2, void *arg3)
@@ -294,20 +343,20 @@ static line_t *tcpService(est_fixture_t *f)
 static void finishServiceDuringResponse(est_fixture_t *f)
 {
     line_t *service = tcpService(f);
+    twfRequire(! retiring_service, "double service close in fixture");
+    retiring_service = service;
     lineRef(service);
-    tunnelDownStreamFin(f->node, service);
-    twfRequire(! lineIsAlive(service), "service Finish returned before exact-line destruction");
-    twfRequireLineStateZeroed(service, f->node, "finished service retained its state");
-    twfRequire(lineIsAlive(f->line), "nested service Finish discarded independent accepted output");
-    vmessserver_lstate_t *wire = lineGetState(f->line, f->node);
-    twfRequire(wire->tcp_service_line == NULL && wire->response_finish_pending &&
-                   ((vmessserver_tstate_t *) tunnelGetState(f->node))->owned_backends[0] == NULL,
-               "service Finish retained an association or inventory entry");
-    lineUnref(service);
+    /* A resolved signal reaches the real service endpoint after replies
+     * it has already submitted. Its own close travels toward the creator. */
+    f->next->fnPauseD = closeEndpoint;
+    tunnelDownStreamPause(f->next, service);
+    twfRequire(linePendingDispatchCount(service) && tcpService(f) == service && lineIsAlive(f->line),
+               "service close ran inside the wire callback");
 }
 
-static void verifyResponseAtCounter(est_fixture_t *f, const uint8_t *expected, size_t size, bool expected_eof,
-                                    uint32_t counter)
+/* Inspect actual peer bytes. The writer may already have sealed EOF
+ * while an earlier record is still crossing the dispatcher. */
+static bool readResponseAtCounter(est_fixture_t *f, const uint8_t *expected, size_t size, uint32_t counter)
 {
     twfRequire(f->down_len >= sizeof(vector_response), "VMess response header missing");
     twfRequire(memoryCompare(f->down, vector_response, sizeof(vector_response)) == 0,
@@ -350,10 +399,78 @@ static void verifyResponseAtCounter(est_fixture_t *f, const uint8_t *expected, s
         actual_size += received;
         twfRequire(! ended || cursor == f->down_len, "output follows the termination record");
     }
-    twfRequire(actual_size == size && memoryCompare(actual, expected, size) == 0,
-               "response body lost FIFO order or bytes");
-    twfRequire(ended == expected_eof, "unexpected termination record count");
+    if (expected)
+        twfRequire(actual_size == size && memoryCompare(actual, expected, size) == 0,
+                   "response body lost FIFO order or bytes");
     vmessBodyDestroy(&decoder);
+    return ended;
+}
+
+static unsigned pending_controls;
+static line_t  *queued_service;
+
+static void completeRequestFromOwner(tunnel_t *owner, line_t *line, sbuf_t *buf)
+{
+    est_fixture_t *f = estContext(owner);
+    for (unsigned i = 0; i < pending_controls; ++i)
+        tunnelDownStreamPause(owner, line);
+    tunnelNextUpStreamPayload(owner, line, buf);
+    vmessserver_lstate_t *wire = lineGetState(line, f->node);
+    queued_service             = wire->tcp_service_line;
+    twfRequire(queued_service && ! f->init_count && lineTunnelIsAttached(queued_service, f->node) &&
+                   ! lineTunnelIsAttached(queued_service, f->next),
+               "queued service attached inside the wire callback");
+    lineRef(queued_service);
+    vmessserver_lstate_t       *service = lineGetState(queued_service, f->node);
+    const vmessserver_tstate_t *ts      = tunnelGetState(f->node);
+    twfRequire(service->client_line == line && ts->owned_backends[0] == service &&
+                   lineGetAuthenticatedPassword(queued_service) != NULL &&
+                   lineGetDestinationAddressContext(queued_service)->port == wire->request.port,
+               "pending service lacked its reservation, target or identity");
+}
+
+static void queuedServiceInit(void)
+{
+    const unsigned fills[] = {kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 4097};
+    for (unsigned i = 0; i < ARRAY_SIZE(fills); ++i)
+    {
+        est_fixture_t f;
+        setup(&f, 1000);
+        /* Authenticate the 16-byte prefix independently so the final
+         * header and first record arrive in the owner's next traversal. */
+        sendBytes(&f, vector_request, 16);
+        vmessserver_lstate_t *wire     = lineGetState(f.line, f.node);
+        const uint64_t        deadline = getHRTimeUs() + 1000000;
+        while (wire->auth_result == kVmessServerAuthPending && getHRTimeUs() < deadline)
+            discard wloopProcessEvents(f.env.loop, 1);
+        twfRequire(wire->auth_result == kVmessServerAuthMatched && ! f.init_count,
+                   "prefix did not identify the request");
+        tunnelNextUpStreamPause(f.prev, f.line);
+        uint8_t input[sizeof(vector_request) - 16 + sizeof(vector_frame_3_13_0)];
+        memoryCopy(input, vector_request + 16, sizeof(vector_request) - 16);
+        memoryCopy(input + sizeof(vector_request) - 16, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
+        f.prev->fnPayloadU = completeRequestFromOwner;
+        pending_controls   = fills[i];
+        queued_service     = NULL;
+        tunnelUpStreamPayload(f.prev, f.line, estBytes(f.line, input, sizeof(input)));
+        twfRequire(f.init_count == (pending_controls < kTunnelDispatchQuantum) && ! f.up_len,
+                   "startup order changed at the dispatch quantum");
+        settle(&f);
+        twfRequire(f.init_count == 1 && f.pause_count == 1 && f.up_len == 11 &&
+                       memoryCompare(f.up, "Hello VMess", 11) == 0 && ! f.est_count,
+                   "queued startup lost pressure, payload or waited for Est");
+        tunnelCloseFrom(f.prev, f.line, NULL);
+        twfReleaseObservedLine(queued_service);
+        queued_service = NULL;
+        closeFixture(&f);
+    }
+}
+
+static void verifyResponseAtCounter(est_fixture_t *f, const uint8_t *expected, size_t size, bool expected_eof,
+                                    uint32_t counter)
+{
+    twfRequire(readResponseAtCounter(f, expected, size, counter) == expected_eof,
+               "unexpected termination record count");
 }
 
 static void verifyResponse(est_fixture_t *f, const uint8_t *expected, size_t size, bool expected_eof)
@@ -385,14 +502,14 @@ static void nestedResponse(est_fixture_t *f, line_t *line)
     discard line;
     f->on_down = NULL;
     line_t *service = tcpService(f);
-    tunnelDownStreamPayload(f->node, service, estBytes(service, "Y", 1));
+    tunnelPrevDownStreamPayload(f->next, service, estBytes(service, "Y", 1));
 }
 
 static void nestedInit(est_fixture_t *f, line_t *line)
 {
-    tunnelDownStreamPayload(f->node, line, estBytes(line, "X", 1));
+    tunnelPrevDownStreamPayload(f->next, line, estBytes(line, "X", 1));
     sendBytes(f, vector_frame_3_13_1, sizeof(vector_frame_3_13_1));
-    tunnelDownStreamEst(f->node, line);
+    tunnelPrevDownStreamEst(f->next, line);
 }
 
 static void reentrantInitAndResponse(void)
@@ -427,7 +544,9 @@ static void closeDuringResponseDelivery(void)
     setup(&f, 1000);
     sendRequest(&f, false);
     f.on_down = finishDuringResponse;
-    tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "X", 1));
+    tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "X", 1));
+    settle(&f);
+    checkServiceRetired(&f);
     twfRequire(! lineIsAlive(f.line), "Finish during response delivery left the owner alive");
     twfRequire(f.up_finish_count == 0 && f.down_finish_count == 1, "Finish reflected toward its sender");
     verifyResponse(&f, (const uint8_t *) "X", 1, true);
@@ -444,14 +563,14 @@ static void countNextPermission(tunnel_t *t, line_t *line)
 
 static void terminalPressure(est_fixture_t *f, line_t *line)
 {
-    vmessserver_lstate_t *ls = lineGetState(line, f->node);
-    if (! ls->output_crypto.ended)
+    const vmessserver_tstate_t *ts = tunnelGetState(f->node);
+    if (! readResponseAtCounter(f, NULL, 0, ts->counter_policy == kVmessCounterStrict ? UINT16_MAX - 1 : 0))
         return;
     ++terminal_handoffs;
-    tunnelUpStreamPause(f->node, line);
-    tunnelUpStreamResume(f->node, line);
-    tunnelUpStreamPause(f->node, line);
-    tunnelUpStreamResume(f->node, line);
+    tunnelNextUpStreamPause(f->prev, line);
+    tunnelNextUpStreamResume(f->prev, line);
+    tunnelNextUpStreamPause(f->prev, line);
+    tunnelNextUpStreamResume(f->prev, line);
     sendBytes(f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
 }
 
@@ -459,11 +578,11 @@ static void queueReplyThenFinishFromEst(est_fixture_t *f, line_t *line)
 {
     f->on_est = NULL;
     line_t *service = tcpService(f);
-    tunnelDownStreamPayload(f->node, service, estBytes(service, "X", 1));
+    tunnelPrevDownStreamPayload(f->next, service, estBytes(service, "X", 1));
     finishServiceDuringResponse(f);
     /* The sender's direction is closed even while its accepted reply waits. */
-    tunnelUpStreamPause(f->node, line);
-    tunnelUpStreamResume(f->node, line);
+    tunnelNextUpStreamPause(f->prev, line);
+    tunnelNextUpStreamResume(f->prev, line);
     sendBytes(f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
 }
 
@@ -472,7 +591,7 @@ static void queueReplyThenFinishFromPayload(est_fixture_t *f, line_t *line)
     discard line;
     f->on_down = terminalPressure;
     line_t *service = tcpService(f);
-    tunnelDownStreamPayload(f->node, service, estBytes(service, "Y", 1));
+    tunnelPrevDownStreamPayload(f->next, service, estBytes(service, "Y", 1));
     finishServiceDuringResponse(f);
 }
 
@@ -489,14 +608,16 @@ static void finishDrainsAcceptedReplies(void)
         if (nested_payload)
         {
             f.on_down = queueReplyThenFinishFromPayload;
-            tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "X", 1));
+            tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "X", 1));
         }
         else
         {
             f.on_down = terminalPressure;
             f.on_est  = queueReplyThenFinishFromEst;
-            tunnelDownStreamEst(f.node, tcpService(&f));
+            tunnelPrevDownStreamEst(f.next, tcpService(&f));
         }
+        settle(&f);
+        checkServiceRetired(&f);
         twfRequire(! lineIsAlive(f.line), "independent response completion left its wire owner alive");
         twfRequire(f.up_finish_count == 0 && f.down_finish_count == 1,
                    "service completion reflected or closed the wire owner more than once");
@@ -513,7 +634,8 @@ static void verifyServiceInitContext(est_fixture_t *f, line_t *service)
     vmessserver_lstate_t *state = lineGetState(service, f->node);
     vmessserver_tstate_t *ts    = tunnelGetState(f->node);
     twfRequire(service == tcpService(f) && lineGetWID(service) == lineGetWID(f->line) && state->client_line_ref_held &&
-                   ts->owned_backends[0] == state && wire->branch_initializing,
+                   ts->owned_backends[0] == state && wire->phase == kVmessServerPhaseTcpConnecting &&
+                   wire->crypto_ready,
                "TCP service was published without owner/worker/association state");
     twfRequire(lineGetRoutingContext(service)->local_listener_port == 8443 &&
                    lineGetSourceAddressContext(service)->port == 1357 &&
@@ -587,7 +709,7 @@ static void tcpServiceContextAndSettlement(void)
             vmessserverAuthOnWorkerStop(f.node, 0, wwLifecycleStartupRollback());
         }
         else
-            tunnelDownStreamFin(f.node, service);
+            tunnelCloseFrom(f.next, service, NULL);
         twfRequire(! lineIsAlive(service) && ! lineIsAlive(f.line),
                    "service close did not settle both exact lifetimes");
         twfRequireLineStateZeroed(service, f.node, "service close retained local state");
@@ -651,11 +773,12 @@ static void inspectLargeResponse(tunnel_t *t, line_t *wire, sbuf_t *buf)
     if (large_response_frames == 1)
     {
         line_t *service = tcpService(f);
-        tunnelDownStreamPayload(f->node, service, estBytes(service, "TAIL", 4));
+        tunnelPrevDownStreamPayload(f->next, service, estBytes(service, "TAIL", 4));
         finishServiceDuringResponse(f);
         vmessserver_lstate_t *state = lineGetState(wire, f->node);
-        twfRequire(bufferbudgetGetUsage(&state->response_budget).bytes == kLargeResponseBytes - length + 4,
-                   "service death lost the active suffix or nested reply reservation");
+        twfRequire(bufferbudgetGetUsage(&state->response_budget).bytes == kLargeResponseBytes - length &&
+                       linePendingDispatchCount(service) >= 2,
+                   "wire did not retain its suffix ahead of the submitted reply and service close");
     }
 }
 
@@ -682,16 +805,70 @@ static void serviceFinishDuringPartialResponse(void)
     for (size_t i = 0; i < sizeof(input); ++i)
         input[i] = (uint8_t) i;
     line_t *service = tcpService(&f);
-    lineRef(service);
-    tunnelDownStreamPayload(f.node, service, estBytes(service, input, sizeof(input)));
+    tunnelPrevDownStreamPayload(f.next, service, estBytes(service, input, sizeof(input)));
+    vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+    twfRequire(! lineIsAlive(service) && lineIsAlive(f.line) && wire->tcp_service_line == NULL && wire->next_finished &&
+                   wloopDeferPending(&wire->response_wake) &&
+                   bufferbudgetGetUsage(&wire->response_budget).bytes == sizeof(input) - VMESS_TCP_RECORD_SIZE + 4,
+               "service retirement lost the active suffix or its nested reply reservation");
+    settle(&f);
     twfRequire(! lineIsAlive(service) && ! lineIsAlive(f.line) && large_response_ended &&
                    large_response_bytes == sizeof(input) + 4 && large_response_frames == 5 && f.up_finish_count == 0 &&
                    f.down_finish_count == 1,
                "service Finish lost response suffix, terminal record, or exact-line close ordering");
     twfRequireEqualU32(twfLineRefCount(service), 1, "partial response retained its dead service");
-    lineUnref(service);
+    checkServiceRetired(&f);
     vmessBodyDestroy(&large_response_decoder);
     closeFixture(&f);
+}
+
+static void acceptFirstResponse(tunnel_t *prev, line_t *line, sbuf_t *frame)
+{
+    est_fixture_t *f = estContext(prev);
+    twfRequire(! f->down_len, "a canceled response suffix was delivered");
+    f->down_len = sbufGetLength(frame);
+    lineReuseBuffer(line, frame);
+}
+
+static void cancelWireResponse(void)
+{
+    for (unsigned stop = 0; stop < 2; ++stop)
+    {
+        est_fixture_t f;
+        setup(&f, 1000);
+        sendRequest(&f, false);
+        f.prev->fnPayloadD = acceptFirstResponse;
+        line_t *service    = tcpService(&f);
+        lineRef(service);
+        uint8_t input[VMESS_TCP_RECORD_SIZE + 1] = {0};
+        tunnelPrevDownStreamPayload(f.next, service, estBytes(service, input, sizeof(input)));
+        tunnelCloseFrom(f.next, service, NULL);
+        twfReleaseObservedLine(service);
+        vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+        twfRequire(lineCanStartWork(f.line, f.node) && wire->next_finished && wloopDeferPending(&wire->response_wake) &&
+                       bufferbudgetGetUsage(&wire->response_budget).bytes == 1 && f.down_len > VMESS_TCP_RECORD_SIZE,
+                   "wire lost the queued response after service retirement");
+        if (stop)
+        {
+            const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+            wloopRequestQuiesce(f.env.loop);
+            wloopBeginQuiesce(f.env.loop);
+            vmessserverAuthOnQuiesceRequest(f.node, context);
+            vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
+            wloopQuiesceNormalWork(f.env.loop);
+            vmessserverAuthOnWorkerStop(f.node, 0, context);
+            twfRequire(! wloopDeferPending(&wire->response_wake) && lineIsAlive(f.line) &&
+                           bufferbudgetGetUsage(&wire->response_budget).bytes == 1,
+                       "quiescence detached the response from its live wire");
+        }
+        tunnelCloseFrom(f.prev, f.line, NULL);
+        if (! stop)
+            settle(&f);
+        twfRequire(! lineIsAlive(f.line) && ! f.down_finish_count && ! f.up_finish_count,
+                   "wire loss reflected delivery or retained a closing participant");
+        twfRequireNoLeakedBuffers();
+        closeFixture(&f);
+    }
 }
 
 static void authenticationDeadlineAndCancellation(void)
@@ -709,8 +886,8 @@ static void authenticationDeadlineAndCancellation(void)
 
     setup(&f, 1000);
     sendBytes(&f, vector_request, 16);
-    tunnelUpStreamFin(f.node, f.line);
-    lineDestroy(f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
+
     pump(&f, 10);
     twfRequire(f.init_count == 0 && f.down_finish_count == 0, "canceled auth reopened or reflected Finish");
     closeFixture(&f);
@@ -811,8 +988,8 @@ static void fallbackSourceFinish(void)
     waitInitialized(&f);
     twfRequire(((vmessserver_lstate_t *) lineGetState(f.line, f.node))->phase == kVmessServerPhaseFallback,
                "unknown AuthID did not select fallback");
-    tunnelUpStreamFin(f.node, f.line);
-    lineDestroy(f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
+
     twfRequire(f.up_len == sizeof(probe) - 1 && memoryCompare(f.up, probe, sizeof(probe) - 1) == 0,
                "source Finish lost delayed fallback prefix or body");
     twfRequire(f.up_finish_count == 1 && f.down_finish_count == 0, "fallback Finish direction changed");
@@ -860,7 +1037,7 @@ static void udpBackendRecreation(void)
     line_t               *backend = ls->udp_remote_line;
     twfRequire(backend != NULL && f.up_len == 11, "UDP backend missing first datagram");
     lineRef(backend);
-    tunnelDownStreamFin(f.node, backend);
+    tunnelCloseFrom(f.next, backend, NULL);
     twfRequire(! lineIsAlive(backend) && lineIsAlive(f.line), "UDP backend close killed wrong exact line");
     lineUnref(backend);
     sendBytes(&f, vector_frame_3_13_1, sizeof(vector_frame_3_13_1));
@@ -878,7 +1055,7 @@ static void overflowResponses(est_fixture_t *f, line_t *line)
     sbufSetLength(retained, 1);
     sbufWrite(retained, "X", 1);
     discard line;
-    tunnelDownStreamPayload(f->node, tcpService(f), retained);
+    tunnelPrevDownStreamPayload(f->next, tcpService(f), retained);
 }
 
 static void queuedResponseLimit(void)
@@ -887,7 +1064,7 @@ static void queuedResponseLimit(void)
     setup(&f, 1000);
     sendRequest(&f, false);
     f.on_est = overflowResponses;
-    tunnelDownStreamEst(f.node, tcpService(&f));
+    tunnelPrevDownStreamEst(f.next, tcpService(&f));
     twfRequire(! lineIsAlive(f.line), "reentrant response queue exceeded its charge limit");
     twfRequire(f.up_finish_count == 1 && f.down_finish_count == 1, "queue refusal did not close both directions");
     const vmessserver_tstate_t *ts = tunnelGetState(f.node);
@@ -959,7 +1136,7 @@ static void udpDomainRecreation(void)
     /* A connector can replace its destination after resolving the name. */
     twfRequire(addresscontextSetIpAddressPort(lineGetDestinationAddressContext(remote), "192.0.2.1", 4242),
                "mock UDP resolution failed");
-    tunnelDownStreamFin(f.node, remote);
+    tunnelCloseFrom(f.next, remote, NULL);
     sendBytes(&f, vector_frame_3_13_1, sizeof(vector_frame_3_13_1));
     twfRequire(f.init_count == 2 && f.up_len == 42 && carrier->udp_remote_line != NULL,
                "recreated domain backend lost the next datagram");
@@ -1003,7 +1180,7 @@ static void coalescedInputAtByteLimit(void)
             setup(&f, 1000);
             customRequest(&f, modes[mode], options[option], false, false);
             twfRequire(lineIsAlive(f.line) && f.init_count == 1, "batch request rejected");
-            tunnelDownStreamEst(f.node, tcpService(&f));
+            tunnelPrevDownStreamEst(f.next, tcpService(&f));
             f.next->fnPayloadU    = verifyDecodedBatch;
             decoded_batch_bytes   = 0;
             decoded_batch_records = 0;
@@ -1037,6 +1214,7 @@ static void coalescedInputAtByteLimit(void)
              * body length again would reject this otherwise admissible batch. */
             sendBytes(&f, wire, wire_bytes);
             memoryFree(wire);
+            settle(&f);
             twfRequire(lineIsAlive(f.line) && decoded_batch_bytes == plain_bytes && decoded_batch_records == records,
                        "valid full-budget batch was refused or not drained incrementally");
             vmessserver_lstate_t *ls   = lineGetState(f.line, f.node);
@@ -1130,7 +1308,7 @@ static void inputAdmissionLimits(void)
     sbuf_t *oversized = twfTrackAcquired(sbufCreateWithPadding(8U * 1024U * 1024U, 64));
     sbufSetLength(oversized, 1);
     sbufWrite(oversized, "X", 1);
-    tunnelUpStreamPayload(f.node, f.line, oversized);
+    tunnelNextUpStreamPayload(f.prev, f.line, oversized);
     vmessserver_tstate_t *ts = tunnelGetState(f.node);
     twfRequire(! lineIsAlive(f.line) && atomic_load(&ts->stats.reasons[kVmessServerReasonAdmission]) == 1 &&
                    f.up_len == 0,
@@ -1166,7 +1344,7 @@ static void serverCounterWrap(void)
                            "server RX closed early or changed record at wrap");
                 vmessserver_lstate_t *ls      = lineGetState(f.line, f.node);
                 line_t               *backend = udp ? ls->udp_remote_line : ls->tcp_service_line;
-                tunnelDownStreamPayload(f.node, backend, estBytes(backend, &data, 1));
+                tunnelPrevDownStreamPayload(f.next, backend, estBytes(backend, &data, 1));
                 twfRequire(lineIsAlive(f.line), "server TX closed at wrap");
                 size_t   prefix = i == 0 ? VMESS_RESPONSE_HEADER_SIZE : 0;
                 uint32_t body;
@@ -1207,9 +1385,9 @@ static void deniedSecurityAndTermination(void)
         ts                   = tunnelGetState(f.node);
         ts->send_termination = termination;
         sendRequest(&f, false);
-        tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "A", 1));
+        tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "A", 1));
         size_t size = f.down_len;
-        tunnelDownStreamFin(f.node, tcpService(&f));
+        tunnelCloseFrom(f.next, tcpService(&f), NULL);
         twfRequire(! lineIsAlive(f.line) && (f.down_len > size) == (bool) termination,
                    "server termination selection ignored");
         closeFixture(&f);
@@ -1220,9 +1398,9 @@ static void deniedSecurityAndTermination(void)
     sendRequest(&f, false);
     vmessserver_lstate_t *ls  = lineGetState(f.line, f.node);
     ls->output_crypto.counter = 65534;
-    tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "A", 1));
+    tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "A", 1));
     twfRequire(lineIsAlive(f.line) && ls->output_crypto.counter == 65535, "strict final data lost");
-    tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "B", 1));
+    tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "B", 1));
     twfRequire(! lineIsAlive(f.line) && atomic_load(&ts->stats.strict_exhaustion) == 1,
                "server strict output reused nonce");
     closeFixture(&f);
@@ -1239,6 +1417,113 @@ static void sendPacket(est_fixture_t *f, vmess_body_ctx_t *tx, unsigned destinat
     twfRequire(vmessPacketAddrEncode(&address, data, sizeof(data), &prefix) == kWCryptoOk, "packet envelope");
     data[prefix] = (uint8_t) destination;
     sealSend(f, tx, data, prefix + ! empty);
+}
+
+static size_t burst_count;
+static bool   replace_burst_backend;
+static void   checkBurstRecord(tunnel_t *sink, line_t *service, sbuf_t *buf)
+{
+    est_fixture_t *f = estContext(sink);
+    twfRequire(sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == (uint8_t) burst_count &&
+                   lineGetDestinationAddressContext(service)->port == 4242,
+               "decoded burst changed record order or destination");
+    if (burst_count++ == 0)
+        tunnelPrevDownStreamPause(f->next, service);
+    lineReuseBuffer(service, buf);
+    if (replace_burst_backend && burst_count == kVmessServerBurst + 1U)
+        tunnelCloseFrom(sink, service, NULL);
+}
+
+enum
+{
+    kBurstRecords = 4097
+};
+
+/* Several upstream calls share an outer frame. Ending a carrier
+ * buffer exactly at the record quantum still leaves earlier work on
+ * the destination. */
+static void submitSplitBatch(tunnel_t *owner, line_t *line, sbuf_t *input)
+{
+    const size_t count = sbufGetLength(input) / kBurstRecords;
+    const size_t chunk = count * kVmessServerBurst;
+    while (sbufGetLength(input) > chunk)
+    {
+        sbuf_t *part = estBytes(line, sbufGetRawPtr(input), chunk);
+        sbufShiftRight(input, chunk);
+        tunnelNextUpStreamPayload(owner, line, part);
+    }
+    tunnelNextUpStreamPayload(owner, line, input);
+}
+
+static void recordBurstAcrossTurns(void)
+{
+    enum
+    {
+        kCapacity = kBurstRecords * 32
+    };
+    for (unsigned role = 0; role < 6; ++role)
+    {
+        const bool    udp        = role != 0;
+        const bool    packetaddr = role == 2 || role == 3 || role == 5;
+        replace_burst_backend    = role >= 4;
+        est_fixture_t f;
+        setup(&f, 1000);
+        customRequest(&f, VMESS_SECURITY_AES128_GCM, VMESS_OPTION_CHUNK, udp, packetaddr);
+        f.next->fnPayloadU  = checkBurstRecord;
+        burst_count         = 0;
+        vmess_body_ctx_t tx = {0};
+        twfRequire(vmessBodyInit(&tx,
+                                 vector_key,
+                                 vector_iv,
+                                 VMESS_SECURITY_AES128_GCM,
+                                 VMESS_OPTION_CHUNK,
+                                 udp ? kVmessCmdUdp : kVmessCmdTcp,
+                                 true,
+                                 kVmessCounterWrap) == kWCryptoOk,
+                   "burst sender setup");
+        uint8_t plain[8];
+        size_t  prefix = 0;
+        if (packetaddr)
+        {
+            const vmess_packet_addr_t addr = {.address_type = kVmessAtypIpv4, .address = {127, 0, 0, 1}, .port = 4242};
+            twfRequire(vmessPacketAddrEncode(&addr, plain, sizeof(plain), &prefix) == kWCryptoOk && prefix == 7,
+                       "burst destination setup");
+        }
+        uint8_t *input = memoryAllocate(kCapacity);
+        size_t   size  = 0;
+        for (unsigned i = 0; i < kBurstRecords; ++i)
+        {
+            plain[prefix]  = (uint8_t) i;
+            size_t written = 0;
+            twfRequire(vmessBodySeal(&tx, plain, prefix + 1, false, input + size, kCapacity - size, &written) ==
+                           kWCryptoOk,
+                       "failed to append a burst record");
+            size += written;
+        }
+        if (role == 3)
+        {
+            f.prev->fnPayloadU = submitSplitBatch;
+            tunnelUpStreamPayload(f.prev, f.line, estBytes(f.line, input, size));
+        }
+        else
+            sendBytes(&f, input, size);
+        memoryFree(input);
+        vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+        twfRequire(lineCanStartWork(f.line, f.node) && wloopDeferPending(&wire->input_wake) &&
+                       burst_count <= kVmessServerBurst && wire->input_bytes > 0 &&
+                       bufferbudgetGetUsage(&wire->upstream_budget).charge > 0,
+                   "first burst missed its yield or lost the reserved wire suffix");
+        /* Further input joins the suffix. No receiver Resume is necessary. */
+        plain[prefix] = (uint8_t) kBurstRecords;
+        sealSend(&f, &tx, plain, prefix + 1);
+        settle(&f);
+        twfRequire(burst_count == kBurstRecords + 1 && lineCanStartWork(f.line, f.node) &&
+                       f.init_count == (replace_burst_backend ? 2U : 1U) && wire->input_bytes == 0 &&
+                       ! bufferbudgetGetUsage(&wire->upstream_budget).charge,
+                   "delayed records lost their turn, retained bytes or selected the wrong backend");
+        vmessBodyDestroy(&tx);
+        closeFixture(&f);
+    }
 }
 
 static void verifyPacketReplies(est_fixture_t *f, bool ipv6, const unsigned *destinations, const char *const *payloads,
@@ -1355,8 +1640,8 @@ static void packetaddrBackends(void)
         /* Replies borrow immutable backend targets even after a connector has
          * replaced its destination context. They queue independent owned bytes. */
         addresscontextSetPort(lineGetDestinationAddressContext(b), 9999);
-        tunnelDownStreamPayload(f.node, b, estBytes(b, "B", 1));
-        tunnelDownStreamPayload(f.node, a, estBytes(a, "", 0));
+        tunnelPrevDownStreamPayload(f.next, b, estBytes(b, "B", 1));
+        tunnelPrevDownStreamPayload(f.next, a, estBytes(a, "", 0));
         twfRequire(f.down_len > VMESS_RESPONSE_HEADER_SIZE, "packetaddr reply/empty datagram absent");
         const unsigned    destinations[] = {1, 0};
         const char *const payloads[]     = {"B", ""};
@@ -1365,7 +1650,7 @@ static void packetaddrBackends(void)
                        atomic_load(&ts->stats.tx_application_bytes) == 1,
                    "packetaddr counted envelopes as application bytes");
         lineRef(a);
-        tunnelDownStreamFin(f.node, a);
+        tunnelCloseFrom(f.next, a, NULL);
         twfRequire(! lineIsAlive(a) && ls->udp_destination_count == 1 && lineIsAlive(f.line),
                    "backend Finish retained entry or killed carrier");
         lineUnref(a);
@@ -1410,9 +1695,8 @@ static void parentFinishFromBackend(est_fixture_t *f, line_t *backend)
     f->on_init = f->on_up = NULL;
     observed_backends[0]  = backend;
     lineRef(backend);
-    tunnelUpStreamFin(f->node, f->line);
-    lineDestroy(f->line); /* The mock source owns the borrowed carrier. */
-    twfRequire(! lineIsAlive(backend), "parent Finish returned with its owned backend alive");
+    requestWireClose(f);
+    twfRequire(lineIsAlive(backend), "wire loss entered the active backend callback");
 }
 
 static void packetaddrParentFinish(void)
@@ -1427,9 +1711,8 @@ static void packetaddrParentFinish(void)
         else
             f.on_init = parentFinishFromBackend;
         sendPacket(&f, &tx, 0, false, false);
-        twfRequire(! lineIsAlive(f.line) && f.down_finish_count == 0 && f.up_finish_count == 1 &&
-                       f.up_len == during_payload,
-                   "parent Finish during backend callback reflected or delivered after close");
+        twfRequire(! lineIsAlive(f.line) && f.down_finish_count == 0 && f.up_finish_count == 1 && f.up_len == 1,
+                   "queued parent loss overtook previously submitted backend data or reflected Finish");
         releaseObservedBackend(&f, 0);
         vmessBodyDestroy(&tx);
         closeFixture(&f);
@@ -1444,8 +1727,9 @@ static void failBackendInit(est_fixture_t *f, line_t *backend)
                "packetaddr protected Init missed source/listener/authenticated context");
     observed_backends[0] = backend;
     lineRef(backend);
-    tunnelDownStreamFin(f->node, backend);
-    twfRequire(! lineIsAlive(backend), "failed backend Init returned with owned line alive");
+    tunnelCloseFrom(f->next, backend, NULL);
+    twfRequire(! lineCanStartWork(backend, f->next) && lineIsAlive(backend),
+               "failed Init kept admitting work or reclaimed the active backend");
 }
 
 static void packetaddrFailedInit(void)
@@ -1477,14 +1761,52 @@ static void closeWireFromServiceEst(est_fixture_t *f, line_t *wire)
 
 static void establishServiceAtInit(est_fixture_t *f, line_t *service)
 {
-    tunnelDownStreamEst(f->node, service);
+    tunnelPrevDownStreamEst(f->next, service);
 }
 
 static void pauseWireFromEst(est_fixture_t *f, line_t *wire)
 {
     twfRequire(wire == f->line, "branch Est did not reach the wire");
-    tunnelUpStreamPause(f->node, wire);
-    twfRequire(f->pause_count == 1, "Pause during Init did not reach the selected branch immediately");
+    tunnelNextUpStreamPause(f->prev, wire);
+    twfRequire(linePendingDispatchCount(wire) != 0, "Est reversal bypassed managed dispatch");
+}
+
+static void establishAfterYield(est_fixture_t *f, line_t *service)
+{
+    for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
+        tunnelDownStreamPause(f->prev, f->line);
+    establishServiceAtInit(f, service);
+}
+
+static void yieldedServicePressure(void)
+{
+    for (unsigned cancel = 0; cancel < 2; ++cancel)
+    {
+        est_fixture_t f;
+        setup(&f, 1000);
+        f.on_init = establishAfterYield;
+        f.on_est  = pauseWireFromEst;
+        tunnelNextUpStreamPause(f.prev, f.line);
+        uint8_t input[sizeof(vector_request) + sizeof(vector_frame_3_13_0)];
+        memoryCopy(input, vector_request, sizeof(vector_request));
+        memoryCopy(input + sizeof(vector_request), vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
+        sendBytes(&f, input, sizeof(input));
+        waitInitialized(&f);
+        vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+        twfRequire(tunnelFeedbackPending(&wire->branch_feedback) && ! f.est_count && ! f.pause_count && ! f.up_len &&
+                       wire->input_bytes == sizeof(vector_frame_3_13_0),
+                   "service pressure or plaintext overtook the yielded Init feedback");
+        if (cancel)
+            tunnelCloseFrom(f.prev, f.line, NULL);
+        settle(&f);
+        if (cancel)
+            twfRequire(! lineIsAlive(f.line) && ! f.up_len && ! f.pause_count, "closed wire restarted service input");
+        else
+            twfRequire(! tunnelFeedbackPending(&wire->branch_feedback) && f.est_count == 1 && f.pause_count == 1 &&
+                           f.up_len == 11 && memoryEqual(f.up, "Hello VMess", 11),
+                       "settled service lost its body or duplicated receiver pressure");
+        closeFixture(&f);
+    }
 }
 
 static void branchStartupPause(void)
@@ -1498,7 +1820,7 @@ static void branchStartupPause(void)
         f.on_init = establishServiceAtInit;
         f.on_est  = pauseWireFromEst;
         /* A fresh Pause during Init supersedes the one pending before branch selection. */
-        tunnelUpStreamPause(f.node, f.line);
+        tunnelNextUpStreamPause(f.prev, f.line);
         twfRequire(f.pause_count == 0, "Pause reached an uninitialized branch");
         if (branches[i] == kVmessServerPhaseFallback)
         {
@@ -1514,10 +1836,10 @@ static void branchStartupPause(void)
         const vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
         twfRequire(ls->phase == branches[i] && f.est_count == 1, "incorrect branch reached Est during Init");
         twfRequire(f.pause_count == 1, "Init replayed a Pause already forwarded during Est");
-        tunnelUpStreamPause(f.node, f.line);
+        tunnelNextUpStreamPause(f.prev, f.line);
         twfRequire(f.pause_count == (branches[i] == kVmessServerPhaseUdpEstablished ? 1U : 2U),
                    "repeated Pause lost stream transparency or duplicated a UDP hold");
-        tunnelUpStreamResume(f.node, f.line);
+        tunnelNextUpStreamResume(f.prev, f.line);
         closeFixture(&f);
     }
 }
@@ -1544,7 +1866,7 @@ static void tcpServiceStartupAndWireReentry(void)
         else if (boundary == 3)
         {
             f.next->fnPauseU = closeWireFromServicePermission;
-            tunnelUpStreamPause(f.node, f.line);
+            tunnelNextUpStreamPause(f.prev, f.line);
         }
         else
         {
@@ -1568,9 +1890,9 @@ static void closeBackendsFromPermission(tunnel_t *t, line_t *backend)
     est_fixture_t *f = estContext(t);
     ++nested_calls;
     twfRequire(backend == observed_backends[0], "permission notified a retired sibling");
-    tunnelDownStreamFin(f->node, observed_backends[1]);
-    tunnelDownStreamFin(f->node, backend);
-    tunnelUpStreamResume(f->node, f->line); /* Reenters the permission dispatcher. */
+    tunnelCloseFrom(f->next, observed_backends[1], NULL);
+    tunnelCloseFrom(f->next, backend, NULL);
+    tunnelNextUpStreamResume(f->prev, f->line);
 }
 
 static void finishParentFromPermission(tunnel_t *t, line_t *backend)
@@ -1578,8 +1900,9 @@ static void finishParentFromPermission(tunnel_t *t, line_t *backend)
     est_fixture_t *f = estContext(t);
     discard        backend;
     ++nested_calls;
-    tunnelUpStreamFin(f->node, f->line);
-    lineDestroy(f->line);
+    for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
+        tunnelDownStreamPause(f->prev, f->line);
+    requestWireClose(f);
 }
 
 static void packetaddrPermissionReentry(void)
@@ -1591,13 +1914,15 @@ static void packetaddrPermissionReentry(void)
         packetSetup(&f, &tx, 2);
         nested_calls     = 0;
         f.next->fnPauseU = finish_parent ? finishParentFromPermission : closeBackendsFromPermission;
-        tunnelUpStreamPause(f.node, f.line);
+        tunnelNextUpStreamPause(f.prev, f.line);
+        settle(&f);
         twfRequire(nested_calls == 1 && lineIsAlive(f.line) == ! finish_parent,
                    "permission dispatcher reused retired backend/carrier state");
         if (! finish_parent)
         {
             vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
-            twfRequire(ls->udp_destination_count == 0 && ! ls->response_paused && ! ls->permission_dispatching,
+            twfRequire(ls->udp_destination_count == 0 && ! ls->response_paused &&
+                           ! wloopDeferPending(&ls->permission_wake),
                        "nested backend closure stranded permission dispatcher");
         }
         releaseObservedBackend(&f, 0);
@@ -1628,24 +1953,24 @@ static void packetaddrRequestedQuiesceAllowsResume(void)
     source_resume_sender     = &tx;
     source_resume_count      = 0;
     f.prev->fnResumeD        = recreateBackendFromSourceResume;
-    tunnelDownStreamPause(f.node, observed_backends[0]);
+    tunnelPrevDownStreamPause(f.next, observed_backends[0]);
     twfRequire(ls->udp_backend_paused && ls->udp_source_pause_sent, "backend did not pause its carrier");
 
     wloopRequestQuiesce(f.env.loop);
     twfRequire(! wloopIsQuiescing(f.env.loop), "a request closed admission inside the final turn");
-    tunnelDownStreamFin(f.node, observed_backends[0]);
+    tunnelCloseFrom(f.next, observed_backends[0], NULL);
     twfRequire(source_resume_count == 1 && f.init_count == 2 && f.up_len == 2 && lineIsAlive(f.line) &&
                    ls->udp_destination_count == 1 && ts->owned_backends[0] != NULL,
                "request-only final turn suppressed Resume or its synchronous packet");
     observed_backends[1] = ls->udp_destinations[0];
     lineRef(observed_backends[1]);
 
-    tunnelUpStreamFin(f.node, f.line);
-    twfRequire(lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 1 &&
+    tunnelCloseFrom(f.prev, f.line, NULL);
+    twfRequire(! lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 1 &&
                    f.down_finish_count == 0 && source_resume_count == 1,
                "carrier Finish did not settle the replacement without reflection or restart");
     twfRequireLineStateZeroed(f.line, f.node, "carrier Finish retained request-only state");
-    lineDestroy(f.line); /* The mock source owns the borrowed carrier. */
+
     twfRequireEqualU32(twfLineRefCount(f.line), 1, "replacement retained its carrier reference");
     releaseObservedBackend(&f, 0);
     releaseObservedBackend(&f, 1);
@@ -1665,7 +1990,7 @@ static void packetaddrStoppedSourceSettlesFinalPayload(void)
     source_resume_sender     = &tx;
     source_resume_count      = 0;
     f.prev->fnResumeD        = recreateBackendFromSourceResume;
-    tunnelDownStreamPause(f.node, observed_backends[0]);
+    tunnelPrevDownStreamPause(f.next, observed_backends[0]);
     twfRequire(ls->udp_backend_paused && ls->udp_source_pause_sent, "backend did not pause its carrier");
 
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
@@ -1680,27 +2005,112 @@ static void packetaddrStoppedSourceSettlesFinalPayload(void)
                    ts->owned_backends[0] == NULL && f.env.loop->ntimers == 0,
                "worker Stop restarted the paused source or retained its backend/deadline");
 
-    /* A source later in the Stop pass may flush an accepted final packet. Its
-     * borrowed carrier remains usable until that source delivers Finish. */
+    /* The loop has quiesced before the worker publishes Quiesced. A final
+     * same-line handoff must not queue a fresh backend Init for a later drain. */
+    const uint64_t before = atomicLoadU64Relaxed(&ts->stats.rx_application_bytes);
     sendPacket(&f, &tx, 0, false, false);
-    twfRequire(lineIsAlive(f.line) && f.init_count == 2 && f.up_len == 2 && ls->udp_destination_count == 1 &&
-                   ts->owned_backends[0] != NULL && source_resume_count == 0,
-               "final cleanup payload did not reach its transient packetaddr backend");
-    observed_backends[1] = ls->udp_destinations[0];
-    lineRef(observed_backends[1]);
+    twfRequire(lineIsAlive(f.line) && f.init_count == 1 && f.up_len == 1 && ls->udp_destination_count == 0 &&
+                   ts->owned_backends[0] == NULL && source_resume_count == 0 &&
+                   atomicLoadU64Relaxed(&ts->stats.rx_application_bytes) == before,
+               "final cleanup payload created or charged a packetaddr backend after quiescence");
 
     /* Check settlement before closeFixture can invoke a second worker Stop. */
-    tunnelUpStreamFin(f.node, f.line);
-    twfRequire(lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 2 &&
+    tunnelCloseFrom(f.prev, f.line, NULL);
+    twfRequire(! lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 1 &&
                    f.down_finish_count == 0 && source_resume_count == 0 && f.env.loop->ntimers == 0,
                "mandatory carrier Finish depended on another Stop to settle the final backend");
     twfRequireLineStateZeroed(f.line, f.node, "carrier Finish retained cleanup state");
-    lineDestroy(f.line);
+
     twfRequireEqualU32(twfLineRefCount(f.line), 1, "final backend retained its carrier reference");
     releaseObservedBackend(&f, 0);
-    releaseObservedBackend(&f, 1);
     twfRequireNoLeakedBuffers();
     source_resume_sender = NULL;
+    vmessBodyDestroy(&tx);
+    closeFixture(&f);
+}
+
+static vmess_body_ctx_t *delayed_packet;
+static void              queuePacketBackend(tunnel_t *source, line_t *line)
+{
+    est_fixture_t *f = estContext(source);
+    for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
+        tunnelDownStreamPause(source, line);
+    sendPacket(f, delayed_packet, 0, false, false);
+}
+
+static void packetaddrPendingInitAtWorkerDrain(void)
+{
+    est_fixture_t    f;
+    vmess_body_ctx_t tx = {0};
+    packetSetup(&f, &tx, 0);
+    vmessserver_tstate_t *ts   = tunnelGetState(f.node);
+    vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+    delayed_packet             = &tx;
+    f.prev->fnPauseU           = queuePacketBackend;
+    tunnelUpStreamPause(f.prev, f.line);
+    delayed_packet  = NULL;
+    line_t *pending = wire->udp_destinations[0];
+    twfRequire(pending && linePendingDispatchCount(pending) >= 2 && ! f.init_count && ! f.up_len &&
+                   wloopDeferPending(&f.env.worker.dispatch.wake),
+               "packetaddr Init did not queue across the yield");
+    lineRef(pending);
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    vmessserverAuthOnQuiesceRequest(f.node, context);
+    wloopBeginQuiesce(f.env.loop);
+    tunnelDispatchQuiesce(&f.env.worker);
+    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
+    wloopQuiesceNormalWork(f.env.loop);
+    twfRequire(! wloopDeferPending(&f.env.worker.dispatch.wake) && lineIsAlive(pending),
+               "quiescence ran or forgot the pending backend");
+    tunnelDispatchDrain(&f.env.worker);
+    vmessserverAuthOnWorkerStop(f.node, 0, context);
+    twfRequire(! f.init_count && ! f.up_len && ! f.up_finish_count && ! ts->owned_backends[0] &&
+                   ! wire->udp_destination_count && lineIsAlive(f.line),
+               "dispatcher drain reached an uninitialized service or lost its carrier");
+    twfReleaseObservedLine(pending);
+    sendPacket(&f, &tx, 1, false, false);
+    twfRequire(! ts->owned_backends[0] && ! f.init_count, "a stopped dispatcher admitted a fresh backend");
+    tunnelCloseFrom(f.prev, f.line, NULL);
+    twfRequire(! lineIsAlive(f.line) && ! f.down_finish_count, "worker drain reflected Finish");
+    vmessBodyDestroy(&tx);
+    closeFixture(&f);
+}
+
+static void flushPacketDuringFinish(tunnel_t *prev, line_t *wire)
+{
+    est_fixture_t *f = estContext(prev);
+    ++nested_calls;
+    sendPacket(f, delayed_packet, 0, false, false);
+    const vmessserver_tstate_t *ts = tunnelGetState(f->node);
+    twfRequire(! ts->owned_backends[0] && ! atomicLoadU64Relaxed(&ts->stats.rx_application_bytes),
+               "terminal handoff admitted a backend after worker drain");
+    tunnelNextUpStreamFinish(prev, wire);
+}
+
+static void packetaddrTerminalFlushDuringDrain(void)
+{
+    est_fixture_t f;
+    setupServer(&f, 1000, true);
+    customRequest(&f, 3, 13, true, true);
+    vmess_body_ctx_t tx = {0};
+    twfRequire(vmessBodyInit(&tx, vector_key, vector_iv, 3, 13, 2, true, kVmessCounterWrap) == kWCryptoOk,
+               "late packetaddr sender setup");
+    delayed_packet                        = &tx;
+    nested_calls                          = 0;
+    f.prev->fnFinU                        = flushPacketDuringFinish;
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    vmessserverAuthOnQuiesceRequest(f.node, context);
+    wloopBeginQuiesce(f.env.loop);
+    tunnelDispatchQuiesce(&f.env.worker);
+    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
+    wloopQuiesceNormalWork(f.env.loop);
+    atomicStoreExplicit(&f.env.worker.lifecycle, kWorkerLifecycleDrainRequested, memory_order_release);
+    tunnelDispatchDrain(&f.env.worker);
+    vmessserverAuthOnWorkerStop(f.node, 0, context);
+    tunnelCloseFrom(f.prev->prev, f.line, NULL);
+    twfRequire(! lineIsAlive(f.line) && nested_calls == 1 && ! f.init_count && ! f.up_len && ! f.up_finish_count,
+               "worker-drain relay reached an uninitialized service");
+    delayed_packet = NULL;
     vmessBodyDestroy(&tx);
     closeFixture(&f);
 }
@@ -1716,8 +2126,8 @@ static void siblingFinishDuringDrain(tunnel_t *t, line_t *backend)
     twfRequire(lineIsAlive(sibling), "sibling was dead before its backend flushed an admitted reply");
     tunnelPrevDownStreamEst(t, sibling);
     tunnelPrevDownStreamPayload(t, sibling, estBytes(sibling, "tail", 4));
-    tunnelPrevDownStreamFinish(t, sibling);
-    twfRequire(! lineIsAlive(sibling), "backend Finish returned before exact-line owner cleanup");
+    tunnelCloseFrom(t, sibling, NULL);
+    twfRequire(! lineCanStartWork(sibling, t), "competing sibling close left independent work open");
 }
 
 static void packetaddrDrainReentry(void)
@@ -1741,9 +2151,7 @@ static void packetaddrDrainReentry(void)
         }
         else
         {
-            tunnelNextUpStreamFinish(f.prev, f.line);
-            twfRequire(lineIsAlive(f.line), "server destroyed its borrowed client line");
-            lineDestroy(f.line);
+            tunnelCloseFrom(f.prev, f.line, NULL);
         }
         twfRequireEqualU32(f.est_count, 1, "late backend Est reached the closing carrier");
         twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == protocol_close &&
@@ -1765,7 +2173,8 @@ static void checkBackendFinishDuringDrain(tunnel_t *t, line_t *backend)
                "owner drain revisited a retired backend");
     ++nested_calls;
     twfRequireLineStateZeroed(backend, f->node, "backend retains resources during outward Finish");
-    twfRequire(lineIsAlive(f->line), "server destroyed its borrowed client while draining backends");
+    twfRequire(! lineCanStartWork(f->line, f->node), "carrier still accepted work during backend Finish");
+    twfRequireLineStateZeroed(f->line, f->node, "backend Finish ran before group detachment");
 }
 
 static void packetaddrSourceDrainsBackends(void)
@@ -1775,11 +2184,11 @@ static void packetaddrSourceDrainsBackends(void)
     packetSetup(&f, &tx, 2);
     nested_calls   = 0;
     f.next->fnFinU = checkBackendFinishDuringDrain;
-    tunnelNextUpStreamFinish(f.prev, f.line);
-    twfRequire(lineIsAlive(f.line) && nested_calls == 2 && f.init_count == 2 && f.up_len == 2 &&
+    tunnelCloseFrom(f.prev, f.line, NULL);
+    twfRequire(! lineIsAlive(f.line) && nested_calls == 2 && f.init_count == 2 && f.up_len == 2 &&
                    ((vmessserver_tstate_t *) tunnelGetState(f.node))->owned_backends[0] == NULL,
-               "source Finish did not complete owned-backend drain inline");
-    lineDestroy(f.line);
+               "source Finish did not complete owned-backend drain");
+
     releaseObservedBackend(&f, 0);
     releaseObservedBackend(&f, 1);
     vmessBodyDestroy(&tx);
@@ -1791,12 +2200,13 @@ static void queueReplyAndRetireBackend(est_fixture_t *f, line_t *carrier)
     discard carrier;
     f->on_down      = NULL;
     line_t *backend = observed_backends[0];
-    tunnelDownStreamPayload(f->node, backend, estBytes(backend, "queued", 6));
-    tunnelDownStreamFin(f->node, backend);
-    twfRequire(! lineIsAlive(backend) &&
-                   bufferqueueGetEntryCount(&((vmessserver_lstate_t *) lineGetState(f->line, f->node))->pending_down) ==
-                       1,
-               "backend death discarded independently queued reply");
+    tunnelPrevDownStreamPayload(f->next, backend, estBytes(backend, "queued", 6));
+    f->next->fnPauseD = closeEndpoint;
+    tunnelDownStreamPause(f->next, backend);
+    /* Keep wire pressure events pending across the backend close. */
+    for (unsigned i = 0; i < kVmessServerBurst; ++i)
+        tunnelNextUpStreamResume(f->prev, carrier);
+    twfRequire(lineIsAlive(backend) && linePendingDispatchCount(backend) >= 2, "backend reply did not queue");
 }
 
 static void packetaddrQueuedReplyOwnership(void)
@@ -1806,7 +2216,12 @@ static void packetaddrQueuedReplyOwnership(void)
     packetSetup(&f, &tx, 2);
     addresscontextSetPort(lineGetDestinationAddressContext(observed_backends[0]), 9999);
     f.on_down = queueReplyAndRetireBackend;
-    tunnelDownStreamPayload(f.node, observed_backends[1], estBytes(observed_backends[1], "first", 5));
+    tunnelPrevDownStreamPayload(f.next, observed_backends[1], estBytes(observed_backends[1], "first", 5));
+    twfRequire(! lineIsAlive(observed_backends[0]) &&
+                   bufferqueueGetEntryCount(&((vmessserver_lstate_t *) lineGetState(f.line, f.node))->pending_down) ==
+                       1,
+               "backend death discarded independently queued reply");
+    settle(&f);
     const unsigned    destinations[] = {1, 0};
     const char *const payloads[]     = {"first", "queued"};
     verifyPacketReplies(&f, false, destinations, payloads, ARRAY_SIZE(destinations));
@@ -1818,8 +2233,8 @@ static void packetaddrQueuedReplyOwnership(void)
                "queued reply retirement killed carrier or retained map entry");
     releaseObservedBackend(&f, 0);
     vmessBodyDestroy(&tx);
-    tunnelUpStreamFin(f.node, f.line);
-    lineDestroy(f.line);
+    tunnelCloseFrom(f.prev, f.line, NULL);
+
     releaseObservedBackend(&f, 1);
     closeFixture(&f);
 }
@@ -1860,15 +2275,13 @@ static void serverStrictReceive(void)
 
 static void finishCarrierDuringTerminal(est_fixture_t *f, line_t *line)
 {
-    vmessserver_lstate_t *ls = lineGetState(line, f->node);
-    if (! ls->output_crypto.ended)
+    const vmessserver_tstate_t *ts = tunnelGetState(f->node);
+    if (! readResponseAtCounter(f, NULL, 0, ts->counter_policy == kVmessCounterStrict ? UINT16_MAX - 1 : 0))
         return;
     ++terminal_handoffs;
-    tunnelUpStreamPause(f->node, line);
-    tunnelUpStreamResume(f->node, line);
-    tunnelUpStreamFin(f->node, line);
-    if (lineIsAlive(line))
-        lineDestroy(line);
+    tunnelNextUpStreamPause(f->prev, line);
+    tunnelNextUpStreamResume(f->prev, line);
+    tunnelCloseFrom(f->prev, line, NULL);
 }
 
 static void nestedFinishWithQueuedReply(est_fixture_t *f, line_t *line)
@@ -1876,7 +2289,7 @@ static void nestedFinishWithQueuedReply(est_fixture_t *f, line_t *line)
     discard line;
     f->on_down = finishCarrierDuringTerminal;
     line_t *service = tcpService(f);
-    tunnelDownStreamPayload(f->node, service, estBytes(service, "Y", 1));
+    tunnelPrevDownStreamPayload(f->next, service, estBytes(service, "Y", 1));
     finishServiceDuringResponse(f);
 }
 
@@ -1897,7 +2310,9 @@ static void serverTerminationReentry(void)
             terminal_handoffs = 0;
             f.next->fnPauseU = f.next->fnResumeU = countNextPermission;
             f.on_down                            = nestedFinishWithQueuedReply;
-            tunnelDownStreamPayload(f.node, tcpService(&f), estBytes(f.line, "X", 1));
+            tunnelPrevDownStreamPayload(f.next, tcpService(&f), estBytes(f.line, "X", 1));
+            settle(&f);
+            checkServiceRetired(&f);
             twfRequire(! lineIsAlive(f.line) && terminal_handoffs == termination && f.up_finish_count == 0 &&
                            f.down_finish_count == ! termination && f.pause_count == 0,
                        "termination selection/reentrant final handoff reflected callback or leaked line");
@@ -2173,6 +2588,10 @@ int main(void)
     twfRequire(frandGlobalInit(), "fast random initialization failed");
     frandInit();
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto initialization failed");
+    TEST_RUN_CASE(queuedServiceInit);
+    TEST_RUN_CASE(packetaddrPendingInitAtWorkerDrain);
+    TEST_RUN_CASE(packetaddrTerminalFlushDuringDrain);
+    TEST_RUN_CASE(recordBurstAcrossTurns);
     TEST_RUN_CASE(packetaddrDeniedBeforeTable);
     TEST_RUN_CASE(packetaddrReplayBeforeTable);
     TEST_RUN_CASE(packetaddrSourceDrainsBackends);
@@ -2200,8 +2619,10 @@ int main(void)
     TEST_RUN_CASE(finishDrainsAcceptedReplies);
     TEST_RUN_CASE(tcpServiceContextAndSettlement);
     TEST_RUN_CASE(branchStartupPause);
+    TEST_RUN_CASE(yieldedServicePressure);
     TEST_RUN_CASE(tcpServiceStartupAndWireReentry);
     TEST_RUN_CASE(serviceFinishDuringPartialResponse);
+    TEST_RUN_CASE(cancelWireResponse);
     TEST_RUN_CASE(authenticationMessageRefusal);
     TEST_RUN_CASE(authenticationDeadlineAndCancellation);
     TEST_RUN_CASE(authenticationRefreshAfterMiss);

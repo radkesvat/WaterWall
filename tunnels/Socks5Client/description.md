@@ -259,10 +259,9 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
 - if `address` and/or `port` use `dest_context`, the incoming line destination is used as the SOCKS target source
 - if `protocol` uses `dest_context->protocol`, the incoming destination protocol is read before any configured
   address/port rewrite
-- after next `Init` returns with the line still live, the client submits the SOCKS5 method greeting once. A connecting
-  `TcpConnector` queues it until the connection succeeds. On the owned TCP control line for UDP, write pressure can
-  defer the greeting.
-- `DownStreamEst` forwards transport readiness immediately, independently of negotiation. Direct TCP forwards repeated
+- the client submits one SOCKS5 greeting behind `Init` on the same connection. A connecting `TcpConnector` queues it
+  until the connection succeeds
+- `DownStreamEst` forwards transport readiness in order, independently of negotiation. Direct TCP forwards repeated
   notifications and the UDP control line maps readiness once to its application.
 - `DownStreamPayload` consumes method, auth, and command replies from the proxy.
 - `UpStreamPayload` is buffered until the SOCKS5 command succeeds.
@@ -270,9 +269,9 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
 - TCP source pressure combines the pending/draining application FIFO with the latest next-side Pause/Resume;
   Resume reaches the source only after both holds clear, while duplicate pressure notifications pass through
   when no local hold remains
-- after successful TCP negotiation, all retained input/output has drained and both source-pressure holds are released,
-  the client destroys its line state and permanently bypasses itself; later callbacks pass directly between neighbors
-- on handshake failure it destroys local state first, then closes both directions
+- the client observes last-write feedback before releasing the source. After TCP negotiation, both queues and both
+  pressure holds settle, it releases protocol state and forwards transparently until Finish
+- handshake failure requests managed close on the initialized participants
 - in UDP mode, upstream payload is wrapped in a SOCKS5 UDP request header and sent through the UDP relay line
 - in UDP mode, downstream relay datagrams have the SOCKS5 UDP header stripped before payload is forwarded back
 - in UDP mode, the relay line uses the `BND.ADDR` and `BND.PORT` returned by the successful `UDP ASSOCIATE` reply;
@@ -285,12 +284,16 @@ then clears the internal marker so it cannot affect later unrelated routing.
 The reserved byte (`RSV`) in a `CONNECT` or `UDP ASSOCIATE` reply must be zero.
 The client ignores the bound address in a successful `CONNECT` reply, so it
 accepts a zero-length bound domain there. A UDP relay needs an address and a
-nonzero port. An empty relay domain is invalid.
+nonzero port. An empty relay domain or one containing a NUL byte is invalid.
 
-After a successful `UDP ASSOCIATE`, the client initializes the relay and forwards
-any outstanding receive `Pause`. If the association is still live and writes are
-allowed, it sends queued datagrams in order without waiting for relay `Est`.
-This lets a `Router` use the first datagram to pick a route.
+The client queues the greeting behind the control line’s `Init`. A `Pause`
+issued during that Init applies to subsequent traffic. The client reports
+control transport `Est` once to the application. After a successful
+`UDP ASSOCIATE`, the client initializes the relay and forwards any held
+receive `Pause`. The worker delivers queued datagrams in order as both
+transports allow writes. It checks feedback between writes and before the
+final source `Resume`. The relay can receive data before `Est`, allowing a
+`Router` to choose a route from the first datagram.
 
 During negotiation, the client asks the source to pause as soon as the queue
 reaches either startup setting or 1 MiB of queue charge. Queue charge includes
@@ -311,7 +314,7 @@ flow while paused. These settings leave TCP and established UDP forwarding uncha
 
 Socks5Client supports splice-backed TCP payloads. During method, authentication
 and command negotiation, complete proxy-reply deliveries are materialized with
-`sbufEnsureOrdinary()` before parser or nested-input admission. After negotiation,
+`sbufEnsureOrdinary()` before parsing the handshake. After negotiation,
 TCP payloads and necessary opaque FIFO entries can retain their original buffers.
 The incomplete-handshake and application-backlog limits remain separate.
 
@@ -346,14 +349,12 @@ do not wait for Resume. The first queued TCP payload pauses its source. The sour
 older FIFO drains and next-side transport pressure has cleared. Neither hold can release the other.
 TCP receive Pause also reaches the next adapter during negotiation; its issuer must arrange Resume or close.
 For UDP, control and relay write pressure combine; one Resume cannot clear the other's outstanding Pause.
-UDP application backlog release and the owned control greeting continue to honor that boundary pressure,
-and application receive pressure is mapped to the relay line after its Init.
+Queued datagrams wait for both transports. Application receive pressure maps to the relay after its Init.
 UDP application, control and relay lines remain active for framing, association ownership and pressure mapping.
 The 4,096-byte bound applies only to incomplete reply metadata; a completed reply
-may arrive with a larger application body. Nested reply processing is serialized,
-with response bytes kept in FIFO order. Necessary retained response input shares
-a 2 MiB logical-byte / 8 MiB queue-charge downstream budget and drains after older reply input, including through Pause; ready TCP
-forwarding stays synchronous. Empty proxy TCP input is ignored, and unused TCP tails on
+may arrive with a larger application body. The worker delivers later input
+after the response tail. Ready bytes drain in FIFO order
+through Pause. Empty proxy TCP input is ignored, and unused TCP tails on
 an established UDP control line are discarded. Ordering queues allocate backing
 storage on first use; UDP application and relay lines do not allocate handshake
 stream storage.

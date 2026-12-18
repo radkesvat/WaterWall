@@ -5,6 +5,7 @@
 #include "Socks5Client/interface.h"
 #include "Socks5Client/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "socks5client_lines.h"
 
 static bool     measuring;
 static unsigned allocations;
@@ -33,10 +34,31 @@ static void noop(tunnel_t *t, line_t *l)
     discard t;
     discard l;
 }
-static void ownerFinish(tunnel_t *t, line_t *l)
+static sbuf_t *queued_reply;
+static bool    reply_delivered;
+static void    receiveReply(tunnel_t *prev, line_t *l, sbuf_t *b)
 {
-    discard t;
-    lineDestroy(l);
+    twfRequire(tunnelIsTransparentForLine(prev->next, l) && b == queued_reply, "queued reply changed during handoff");
+    queued_reply    = NULL;
+    reply_delivered = true;
+    lineReuseBuffer(l, b);
+}
+static void queueDuringTail(tunnel_t *prev, line_t *l, sbuf_t *tail)
+{
+    lineReuseBuffer(l, tail);
+    prev->fnPayloadD      = receiveReply;
+    const uint32_t length = 2U * 1024U * 1024U + 1;
+    queued_reply          = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
+    sbufSetLength(queued_reply, length);
+    tunnelDownStreamPayload(prev->next, l, queued_reply);
+    twfRequire(lineCanStartWork(l, prev->next) && queued_reply, "large reply interrupted the tail callback");
+}
+static void waitingForCommand(tunnel_t *t, line_t *l)
+{
+    socks5client_lstate_t *ls = lineGetState(l, t);
+    socks5clientLinestateInitialize(ls, t, l, kSocks5ClientLineKindDirect);
+    ls->phase = kSocks5ClientPhaseWaitCommand;
+    tunnelNextUpStreamInit(t, l);
 }
 
 static void targetAddressLengths(void)
@@ -145,17 +167,17 @@ int main(int argc, char **argv)
             TEST_RUN_CASE(optionalSettings);
         }
         twfSetCase("client role allocations and empty destruction");
-        tunnel_t *client = tunnelCreate(NULL, sizeof(socks5client_tstate_t), sizeof(socks5client_lstate_t));
+        tunnel_t *client = twfSocks5Client();
         tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
         tunnelBind(prev, client);
         tunnelBind(client, next);
-        prev->fnFinD = ownerFinish;
-        next->fnFinU = noop;
-        twf_line_pool_t lines;
-        twfLinePoolSetup(&lines, client->lstate_size, 1);
+        prev->fnFinD = next->fnInitU = next->fnFinU = noop;
+        client->fnInitU                             = waitingForCommand;
+        tunnel_t       *path[]                      = {prev, client, next};
+        tunnel_chain_t *chain                       = twfChainCreate(path, ARRAY_SIZE(path), false);
         for (unsigned kind = 0; kind <= kSocks5ClientLineKindUdpRelay; ++kind)
         {
-            line_t                *l  = twfLinePoolCreateLine(&lines);
+            line_t                *l  = twfLineCreate(client->lstate_size);
             socks5client_lstate_t *ls = lineGetState(l, client);
             allocations               = 0;
             measuring                 = true;
@@ -171,32 +193,41 @@ int main(int argc, char **argv)
                         ((kind == kSocks5ClientLineKindDirect || kind == kSocks5ClientLineKindUdpControl) ? 1U : 0U),
                     "unused client role reserved storage");
             socks5clientLinestateDestroy(ls);
-            lineDestroy(l);
+            twfLineDestroy(l);
         }
         if (! measure_only)
         {
             for (unsigned downstream = 0; downstream < 2; ++downstream)
             {
-                twfSetCase("client ordering-queue byte limit");
-                line_t *l = twfLinePoolCreateLine(&lines);
-                lineRef(l);
-                socks5client_lstate_t *ls = lineGetState(l, client);
-                socks5clientLinestateInitialize(ls, client, l, kSocks5ClientLineKindDirect);
-                ls->phase          = kSocks5ClientPhaseWaitCommand;
-                ls->input_draining = true;
-                uint32_t limit     = downstream ? kSocks5ClientMaxPendingDownBytes : kSocks5ClientMaxPendingUpBytes;
-                sbuf_t  *b         = bufferpoolGetBestFit(env.pool, limit + 1U, 0);
-                sbufSetLength(b, limit + 1U);
+                twfSetCase(downstream ? "large reply queued during CONNECT" : "client application queue byte limit");
+                line_t *l = twfObservedLine(prev);
+                addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
+                tunnelNextUpStreamInit(prev, l);
                 if (downstream)
-                    socks5clientTunnelDownStreamPayload(client, l, b);
+                {
+                    reply_delivered       = false;
+                    prev->fnPayloadD      = queueDuringTail;
+                    const uint8_t reply[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'x'};
+                    sbuf_t       *b       = bufferpoolGetSmallBuffer(env.pool);
+                    sbufSetLength(b, sizeof(reply));
+                    sbufWrite(b, reply, sizeof(reply));
+                    tunnelPrevDownStreamPayload(next, l, b);
+                    twfRequire(lineIsAlive(l) && reply_delivered && tunnelIsTransparentForLine(client, l),
+                               "queued reply did not complete through the transparent slot");
+                    tunnelCloseFrom(prev, l, NULL);
+                }
                 else
-                    socks5clientTunnelUpStreamPayload(client, l, b);
+                {
+                    sbuf_t *b = bufferpoolGetBestFit(env.pool, kSocks5ClientMaxPendingUpBytes + 1, 0);
+                    sbufSetLength(b, kSocks5ClientMaxPendingUpBytes + 1);
+                    tunnelNextUpStreamPayload(prev, l, b);
+                }
                 twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1,
-                           "queue failure leaked ownership or left flow alive");
-                lineUnref(l);
+                           "client teardown leaked ownership or left flow alive");
+                twfReleaseObservedLine(l);
             }
         }
-        twfLinePoolTeardown(&lines);
+        twfChainDestroy(chain);
         tunnelDestroy(client);
         tunnelDestroy(prev);
         tunnelDestroy(next);

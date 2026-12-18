@@ -33,7 +33,7 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, tcpconnector_tstate_t *t
         LOGF("TcpConnector: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
         abortProgramNow(1);
     }
-    weventSetUserData(ls->io, NULL);
+    tcpAdapterDetach(ls->io);
     wioClose(ls->io);
 
     tcpconnectorInitiateClose(t, l);
@@ -44,10 +44,11 @@ void tcpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     tcpconnector_tstate_t *ts = tunnelGetState(t);
     tcpconnector_lstate_t *ls = lineGetState(l, t);
 
+    // Earlier work in this batch may already have made the socket terminal.
     if (UNLIKELY(wioIsClosed(ls->io)))
     {
-        LOGF("TcpConnector: upstream payload reached an unavailable TCP socket");
-        abortProgramNow(1);
+        lineReuseBuffer(l, buf);
+        return;
     }
 
     tcpconnectorApplyReadPreference(ls);
@@ -71,10 +72,7 @@ void tcpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     const uint32_t bytes = sbufGetLength(buf);
-    /* Dispatch keeps the line alive. WIO can still detach this socket. */
     const int nwrite = wioWrite(ls->io, buf);
-    if (UNLIKELY(! lineCanStartWork(l, t)))
-        return;
     const awq_write_result_t result = awqAfterWrite(&ls->write_queue, nwrite, bytes, wioGetWriteBufSize(ls->io));
     if (LIKELY(result != kAwqWriteFailed))
     {

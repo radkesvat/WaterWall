@@ -125,7 +125,7 @@ static void          pqDieDuringPressureClose(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    pqLoss(receivePressureFixture->mux, receivePressureFixture->parent_l, true);
+    pqRequestParentLoss(receivePressureFixture);
 }
 
 static void caseReceiveMultipleVictims(bool kill_parent)
@@ -210,10 +210,6 @@ static void caseReceiveMultipleVictims(bool kill_parent)
         lineUnref(children[i]);
         if (i == 0 && dead)
             f.child_l = NULL;
-#ifdef MUX_OUTPUT_CLIENT
-        if (i != 0 && ! dead)
-            lineDestroy(children[i]);
-#endif
     }
     fixtureTeardown(&f);
 }
@@ -240,12 +236,6 @@ static void pqQuietBorrowedFinish(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void pqQuietOwnerFinish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    lineDestroy(l);
-}
-
 static void caseThousandsOfChildren(void)
 {
     twfSetCase("10000 children across four parents reserve no pipes and retain independently");
@@ -259,14 +249,7 @@ static void caseThousandsOfChildren(void)
     {
         if (p != 0)
         {
-            parents[p]        = twfLinePoolCreateLine(&f.lines);
-            pq_state_t *state = lineGetState(parents[p], f.mux);
-#ifdef MUX_OUTPUT_CLIENT
-            muxclientLinestateInitialize(f.mux, state, parents[p], false, 0);
-            muxclientRegisterParent(ts, state);
-#else
-            muxserverLinestateInitialize(f.mux, state, parents[p], false, 0);
-#endif
+            parents[p] = frameParent(&f);
         }
         lineRef(parents[p]);
         pq_state_t *parent = lineGetState(parents[p], f.mux);
@@ -313,7 +296,7 @@ static void caseThousandsOfChildren(void)
         }
     }
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
-    f.prev->fnFinD                 = pqQuietOwnerFinish;
+    f.prev->fnFinD                         = pqQuietBorrowedFinish;
     f.next->fnFinU                 = pqQuietBorrowedFinish;
     const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
     discard                       wloopRequestQuiesce(f.env.loop);
@@ -323,8 +306,7 @@ static void caseThousandsOfChildren(void)
     /* The source owns the server parents. Client parents belong to worker Stop. */
     for (unsigned p = 0; p < 4; ++p)
     {
-        muxserverTunnelUpStreamFinish(f.mux, parents[p]);
-        lineDestroy(parents[p]);
+        closeFrameEndpoint(f.prev, parents[p]);
     }
 #endif
     pqStop(f.mux, 0, shutdown);

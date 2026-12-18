@@ -196,8 +196,8 @@ ssize_t __wrap_sendto(int fd, const void *data, size_t length, int flags, const 
                       socklen_t address_length);
 int     __real_wioAdd(wio_t *io, wio_cb callback, int events);
 int     __wrap_wioAdd(wio_t *io, wio_cb callback, int events);
-wio_t  *__real_wioGet(wloop_t *loop, int fd);
-wio_t  *__wrap_wioGet(wloop_t *loop, int fd);
+wio_t  *__real_wioGetBorrowed(wloop_t *loop, int fd);
+wio_t  *__wrap_wioGetBorrowed(wloop_t *loop, int fd);
 int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *context);
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *context);
 bool                           __wrap_requestProgramShutdown(int code);
@@ -471,9 +471,9 @@ int __wrap_sendmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags)
     return (int) count;
 }
 
-wio_t *__wrap_wioGet(wloop_t *loop, int fd)
+wio_t *__wrap_wioGetBorrowed(wloop_t *loop, int fd)
 {
-    wio_t    *io    = __real_wioGet(loop, fd);
+    wio_t    *io    = __real_wioGetBorrowed(loop, fd);
     const int index = queueIndex(fd);
     if (index >= 0)
     {
@@ -2061,7 +2061,7 @@ static void testCoordinatorFailureDiscardsOtherLane(void)
     require(startReader(device), "two-lane coordinator reader activation failed");
     fixture.coordinator = true;
     testWorkerUnbindWID();
-    ww_startup_context_t startup;
+    ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     captureReaderService(device);
     require(fixture.verdicts[1] == NF_DROP && fixture.offered == 1 && fixture.buffer_count == 1 &&

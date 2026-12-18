@@ -30,7 +30,7 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, udpconnector_lstate_t *l
              sbufGetLength(buf));
 
     lineReuseBuffer(l, buf);
-    udpconnectorLineDetach(t, l, ls, true);
+    tunnelCloseFrom(t, l, udpconnectorLinestateDestroy);
 }
 
 static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t *buf)
@@ -44,7 +44,7 @@ static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer
                                    bufferbudgetGetUsage(&ls->write_budget).charge >= kUdpMinPauseQueueSize))
     {
         ls->queue_pause_sent = true;
-        return lineCallWithRef(l, tunnelPrevDownStreamPause, t) && ls->line == l;
+        tunnelPrevDownStreamPause(t, l);
     }
     return true;
 }
@@ -88,19 +88,31 @@ static void udpconnectorPacketDnsRequestUnlink(udpconnector_lstate_t *ls, udpcon
     request->next = NULL;
 }
 
-static void udpconnectorWriteUsingBinding(line_t *l, udpconnector_tstate_t *ts, udpconnector_lstate_t *ls,
+static bool udpconnectorWriteUsingBinding(line_t *l, udpconnector_tstate_t *ts, udpconnector_lstate_t *ls,
                                           udpconnector_binding_t *binding, sbuf_t *buf)
 {
-    if (! udpconnectorBindingCanSend(binding))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(udpconnectorBindingCanSend(binding));
     assert(ls->idle_handle != NULL);
 
     localidletableKeepIdleItemForAtleast(udpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kUdpKeepExpireTime);
 
-    wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr);
+    if (LIKELY(wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr) >= 0))
+        return true;
+
+    /* A direct DNS completion can have settled close on this write's
+     * return. Its request still pins the allocation, but all links are
+     * gone. Inside a callback a terminal socket still owns its bindings. */
+    if (ls->bindings_head == NULL)
+        return false;
+    udpconnector_pool_socket_t *sock = binding->socket;
+    if (! wioIsClosed(sock->io))
+        return true; // One datagram failed. The socket remains usable.
+
+    /* Stop admission on every affected line now, including sends which
+     * would otherwise select a different socket in packet balance mode.
+     * The close notification detaches their resources before any Finish. */
+    c_foreach(it, udpconnector_peer_binding_map, sock->peer_map) it.ref->second->ls->socket_lost = true;
+    return false;
 }
 
 static udpconnector_binding_t *udpconnectorSelectSendBinding(tunnel_t *t, line_t *l, udpconnector_tstate_t *ts,
@@ -126,18 +138,28 @@ static void udpconnectorWriteToPeer(tunnel_t *t, line_t *l, udpconnector_tstate_
         return;
     }
 
-    udpconnectorWriteUsingBinding(l, ts, ls, binding, buf);
+    discard udpconnectorWriteUsingBinding(l, ts, ls, binding, buf);
 }
 
-static bool udpconnectorMaybeResumeQueuedSender(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls)
+static void releaseQueuedSender(void *userdata)
 {
-    if (! ls->queue_pause_sent || bufferbudgetGetUsage(&ls->write_budget).charge > 0)
-    {
-        return true;
-    }
-
+    udpconnector_lstate_t *ls = userdata;
+    assert(ls->queue_pause_sent);
+    if (ls->socket_lost || bufferbudgetGetUsage(&ls->write_budget).charge > 0 ||
+        udpconnectorGetLineWorkerPool(tunnelGetState(ls->tunnel), ls->line)->quiescing)
+        return;
     ls->queue_pause_sent = false;
-    return lineCallWithRef(l, tunnelPrevDownStreamResume, t);
+    tunnelPrevDownStreamResume(ls->tunnel, ls->line);
+}
+
+static void udpconnectorMaybeResumeQueuedSender(udpconnector_lstate_t *ls)
+{
+    // Older input can still open a new DNS queue after this lookup settles.
+    if (ls->queue_pause_sent && bufferbudgetGetUsage(&ls->write_budget).charge == 0)
+    {
+        const bool admitted = tunnelAfterFeedback(ls->line, &ls->write_feedback, releaseQueuedSender, ls);
+        discard    admitted; // Quiescence keeps the hold through owner drain.
+    }
 }
 
 static void udpconnectorPacketDestinationDropPending(udpconnector_lstate_t             *ls,
@@ -150,14 +172,13 @@ static void udpconnectorPacketDestinationDropPending(udpconnector_lstate_t      
     bufferqueueAttachBudget(&cache->pending_queue, &ls->write_budget);
 }
 
-static bool udpconnectorPacketDestinationFail(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
-                                              udpconnector_packet_destination_t *cache)
+static void udpconnectorPacketDestinationFail(udpconnector_lstate_t *ls, udpconnector_packet_destination_t *cache)
 {
     cache->resolving   = false;
     cache->has_context = false;
     addresscontextReset(&cache->dest_ctx);
     udpconnectorPacketDestinationDropPending(ls, cache);
-    return udpconnectorMaybeResumeQueuedSender(t, l, ls);
+    udpconnectorMaybeResumeQueuedSender(ls);
 }
 
 static bool udpconnectorFlushPacketDestinationQueue(tunnel_t *t, line_t *l, udpconnector_tstate_t *ts,
@@ -168,18 +189,19 @@ static bool udpconnectorFlushPacketDestinationQueue(tunnel_t *t, line_t *l, udpc
     if (binding == NULL)
     {
         LOGE("UdpConnector: failed to acquire a UDP binding for resolved packet destination");
-        return udpconnectorPacketDestinationFail(t, l, ls, cache);
+        udpconnectorPacketDestinationFail(ls, cache);
+        return true; // Only this destination failed, the queue has settled.
     }
 
     while (bufferqueueGetEntryCount(&cache->pending_queue) > 0)
     {
         sbuf_t *buf = udpconnectorPopWrite(ls, &cache->pending_queue);
-        udpconnectorWriteUsingBinding(l, ts, ls, binding, buf);
-        if (! lineIsAlive(l) || ls->line != l)
+        if (! udpconnectorWriteUsingBinding(l, ts, ls, binding, buf))
             return false;
     }
 
-    return udpconnectorMaybeResumeQueuedSender(t, l, ls);
+    udpconnectorMaybeResumeQueuedSender(ls);
+    return true;
 }
 
 static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const char *error,
@@ -188,13 +210,15 @@ static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const ch
     udpconnector_packet_dns_request_t *request = userdata;
     line_t                            *line    = request->line;
 
-    if (request->cancelled || ! lineIsAlive(line))
+    // Every teardown marks linked requests cancelled before clearing the slot.
+    if (request->cancelled)
     {
         lineUnref(line);
         udpconnectorPacketDnsRequestDestroy(request);
         return;
     }
 
+    assert(lineIsAlive(line));
     tunnel_t                  *t  = request->tunnel;
     udpconnector_lstate_t     *ls = lineGetState(line, t);
     udpconnector_tstate_t     *ts = tunnelGetState(t);
@@ -208,7 +232,8 @@ static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const ch
     udpconnector_packet_destination_t *cache = &ls->packet_destinations[request->destination_index];
     cache->resolving                         = false;
 
-    if (asyncdnsStatusIsShutdown(status))
+    if (asyncdnsStatusIsShutdown(status) || ls->socket_lost || ! lineCanStartWork(line, t) ||
+        udpconnectorGetLineWorkerPool(ts, line)->quiescing)
     {
         /* Provider quiescence can cancel while the borrowed application line
          * is still alive. Settle retention without Resume or new work. */
@@ -228,7 +253,7 @@ static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const ch
                     "UdpConnector: async dns resolve failed for %s: %s",
                     request->domain,
                     error != NULL ? error : ares_strerror(status));
-        discard udpconnectorPacketDestinationFail(t, line, ls, cache);
+        udpconnectorPacketDestinationFail(ls, cache);
         lineUnref(line);
         udpconnectorPacketDnsRequestDestroy(request);
         return;
@@ -241,7 +266,7 @@ static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const ch
                     LOG_LEVEL_ERROR,
                     "UdpConnector: async dns resolve returned no usable address for %s",
                     request->domain);
-        discard udpconnectorPacketDestinationFail(t, line, ls, cache);
+        udpconnectorPacketDestinationFail(ls, cache);
         lineUnref(line);
         udpconnectorPacketDnsRequestDestroy(request);
         return;
@@ -436,7 +461,7 @@ static udpconnector_packet_peer_result_e udpconnectorSelectPacketPeer(tunnel_t *
                 {
                     addresscontextReset(&cache->dest_ctx);
                 }
-                addresscontextCopy(&cache->dest_ctx, &current);
+                cache->dest_ctx = addresscontextSnapshot(&current);
                 addresscontextReset(&current);
                 cache->has_context = true;
             }
@@ -476,7 +501,7 @@ static udpconnector_packet_peer_result_e udpconnectorSelectPacketPeer(tunnel_t *
 
         if (! cache->resolving && ! udpconnectorStartPacketDnsResolve(t, l, ls, cache, destination_index))
         {
-            discard udpconnectorPacketDestinationFail(t, l, ls, cache);
+            udpconnectorPacketDestinationFail(ls, cache);
         }
 
         return kUdpConnectorPacketPeerConsumed;
@@ -498,7 +523,7 @@ void udpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     udpconnector_tstate_t *ts = tunnelGetState(t);
     udpconnector_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->retirement != NULL)
+    if (ls->socket_lost)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -521,7 +546,7 @@ void udpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 }
 
 #if defined(UDPCONNECTOR_POOL_TEST_HOOKS)
-void udpconnectorTestCompletePacketDnsShutdown(tunnel_t *t, line_t *line, uint32_t destination_index)
+udpconnector_packet_dns_request_t *udpconnectorTestCreatePacketDnsRequest(tunnel_t *t, line_t *line, uint32_t index)
 {
     udpconnector_lstate_t             *ls      = lineGetState(line, t);
     udpconnector_packet_dns_request_t *request = memoryAllocate(sizeof(*request));
@@ -529,10 +554,15 @@ void udpconnectorTestCompletePacketDnsShutdown(tunnel_t *t, line_t *line, uint32
                                           .tunnel            = t,
                                           .line              = line,
                                           .domain            = stringDuplicate("quiesce.test"),
-                                          .destination_index = destination_index,
+                                          .destination_index = index,
     };
     lineRef(line);
     udpconnectorPacketDnsRequestLink(ls, request);
+    return request;
+}
+
+void udpconnectorTestCompletePacketDnsShutdown(udpconnector_packet_dns_request_t *request)
+{
     udpconnectorOnPacketDnsResolved(request, ARES_ECANCELLED, NULL, NULL, 0);
 }
 

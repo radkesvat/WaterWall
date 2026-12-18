@@ -103,7 +103,7 @@ if(TARGET ww AND LINUX)
     "-Wl,--wrap=write"
     "-Wl,--wrap=writev"
     "-Wl,--wrap=poll"
-    "-Wl,--wrap=wioGet"
+    "-Wl,--wrap=wioGetBorrowed"
     "-Wl,--wrap=wioAdd"
     "-Wl,--wrap=wioDel"
     "-Wl,--wrap=wioReleaseNoClose"

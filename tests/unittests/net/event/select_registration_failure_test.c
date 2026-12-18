@@ -11,6 +11,7 @@
 #include "wwapi.h"
 
 #include "threadsafe_generic_pool.h"
+#include "wloop_internal.h"
 #include "wsocket.h"
 
 #include "fixtures/worker_registry_fixture.h"
@@ -71,8 +72,29 @@ static int createHighDescriptor(void)
 
 static void onClose(wio_t *io)
 {
-    discard io;
+    require(wioIsClosed(io) && wioGetFD(io) >= 0 && ! wloopCurrentThreadInNormalCallback(io->loop),
+            "registration failure lost its descriptor or notified under normal authority");
     close_callback_count++;
+}
+
+static void failRegistrationsInWake(wevent_t *event)
+{
+    int      *fds    = event->userdata;
+    const int before = close_callback_count;
+    for (unsigned index = 0; index < 3; ++index)
+    {
+        fds[index] = createHighDescriptor();
+        wio_t *io  = wioGet(event->loop, fds[index]);
+        require(io != NULL, "could not adopt the high descriptor in the wake");
+        wioSetCallBackClose(io, onClose);
+        int result = index == 0 ? wioRead(io) : index == 1 ? wioAccept(io) : wioConnect(io);
+        require(result == -ERANGE && wioGetError(io) == ERANGE && wioIsClosed(io) && ! io->accept && ! io->connect &&
+                    io->connect_timer == NULL,
+                "rejected registration left a usable socket, active watcher or timer");
+        wioFree(io);
+        require(close_callback_count == before && fcntl(fds[index], F_GETFD) >= 0,
+                "registration failure interrupted the captured callback");
+    }
 }
 
 int main(void)
@@ -139,9 +161,10 @@ int main(void)
     require(fcntl(connect_fd, F_GETFD) == -1 && errno == EBADF, "rejected connection descriptor remained open");
 
     int    borrowed_fd = createHighDescriptor();
-    wio_t *borrowed_io = wioGet(loop, borrowed_fd);
+    wio_t *borrowed_io = wioGetBorrowed(loop, borrowed_fd);
 
-    require(wioAdd(borrowed_io, NULL, WW_READ) == -ERANGE, "borrowed high descriptor registration did not fail");
+    require(borrowed_io != NULL && wioAdd(borrowed_io, NULL, WW_READ) == -ERANGE,
+            "borrowed high descriptor registration did not fail");
     require(wioGetError(borrowed_io) == ERANGE, "registration error was not recorded on borrowed io");
     wioReleaseNoClose(borrowed_io);
     require(fcntl(borrowed_fd, F_GETFD) != -1, "borrowed descriptor was closed with its rejected event wrapper");
@@ -151,6 +174,19 @@ int main(void)
     require(wRead(loop, high_level_fd, NULL) == NULL, "high-level read accepted a high descriptor");
     require(fcntl(high_level_fd, F_GETFD) == -1 && errno == EBADF,
             "high-level read did not close its rejected descriptor");
+
+    if (descriptor_limit.rlim_cur >= FD_SETSIZE + 3U)
+    {
+        int       fds[3];
+        wevent_t  event  = {.cb = failRegistrationsInWake, .userdata = fds};
+        const int before = close_callback_count;
+        require(wloopPostEvent(loop, &event) && wloopProcessEvents(loop, 100) >= 0 &&
+                    close_callback_count == before + 3,
+                "registration failures did not settle once at callback return");
+        for (size_t i = 0; i < ARRAY_SIZE(fds); ++i)
+            require(! wioExists(loop, fds[i]) && fcntl(fds[i], F_GETFD) == -1 && errno == EBADF,
+                    "registration failure retained a WIO or descriptor");
+    }
 
     wloopDestroy(&loop);
 

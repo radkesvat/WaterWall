@@ -121,15 +121,20 @@ void ipmanipulatorOnChain(tunnel_t *t, tunnel_chain_t *chain)
     }
     tunnelBind(t, normal_next_tunnel);
     tunnelchainInsert(chain, t);
+    if (startupFailurePending())
+        return;
 
     if (normal_next_tunnel->chain != NULL)
     {
-        tunnelchainCombine(normal_next_tunnel->chain, chain);
+        if (normal_next_tunnel->chain != chain)
+            tunnelchainCombine(normal_next_tunnel->chain, chain);
     }
     else
     {
         normal_next_tunnel->onChain(normal_next_tunnel, chain);
     }
+    if (startupFailurePending())
+        return;
 
     chain = tunnelGetChain(t);
 
@@ -144,6 +149,8 @@ void ipmanipulatorOnChain(tunnel_t *t, tunnel_chain_t *chain)
     {
         real_sni_upstream_tunnel->onChain(real_sni_upstream_tunnel, chain);
     }
+    if (startupFailurePending())
+        return;
 
     if (real_fin_upstream_tunnel != NULL && real_fin_upstream_tunnel != real_sni_upstream_tunnel)
     {
@@ -161,6 +168,9 @@ void ipmanipulatorOnChain(tunnel_t *t, tunnel_chain_t *chain)
             real_fin_upstream_tunnel->onChain(real_fin_upstream_tunnel, chain);
         }
     }
+
+    if (startupFailurePending())
+        return;
 
     // Each helper upstream may insert internal tunnels in front of itself while
     // chaining (e.g. a connector's domain setup + DomainResolver); drive the branch

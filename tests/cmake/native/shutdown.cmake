@@ -1,7 +1,7 @@
 if(TARGET ww AND LINUX)
   waterwall_add_native_executable(signal_manager_registration_failure_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/core/signal_manager_registration_failure_test.c
     ${CMAKE_SOURCE_DIR}/ww/managers/signal_manager.c)
-  target_link_options(signal_manager_registration_failure_test PRIVATE "-Wl,--wrap=wRead")
+  target_link_options(signal_manager_registration_failure_test PRIVATE "-Wl,--wrap=wioGet" "-Wl,--wrap=wioRead")
   target_link_libraries(signal_manager_registration_failure_test PRIVATE ww)
   add_waterwall_unit_test(
     waterwall.signal_manager_registration_failure_unit

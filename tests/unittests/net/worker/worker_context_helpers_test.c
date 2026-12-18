@@ -1,9 +1,9 @@
 /*
- * Covers: Worker-context accessors, message admission and settlement, cross-worker pipe/HalfDuplex/Stripe
+ * Covers: Worker-context accessors, message admission and settlement, cross-worker pipe/HalfDuplex/Stripe/HTTP
  * callbacks and worker teardown.
  * Setup: The suite-local fixture owns nine real workers and deterministic enqueue/wakeup/timed-dispatch
  * seams; individual forked cases retain their process boundaries.
- * Cases: Accessor module, message module, pipe cases, conditional HalfDuplex/Stripe cases and teardown races
+ * Cases: Accessor module, message module, pipe cases, conditional HalfDuplex/Stripe/HTTP cases and teardown races
  * are called explicitly below. --line-refcount-publication-only selects the publication case without
  * shared runtime initialization.
  * Checks: Owner authority, FIFO/fairness, task-or-cancel accounting, line/buffer references and shutdown
@@ -31,6 +31,9 @@ static void testMessageAdmissionRacesWorkerTeardown(void)
 #endif
 #ifdef WW_TEST_CONNECTIONSTRIPE_WORKERS
     testConnectionStripeWorkers();
+#endif
+#ifdef WW_TEST_HTTP_SPLIT_WORKERS
+    testHttpSplitWorkers();
 #endif
     testWorkerMessageBatchOrderingAndFairness();
     testWorkerMessageFullBatchFifoAndFairness();
@@ -76,6 +79,7 @@ int main(int argc, char **argv)
     testWorkerMessagePoolLocalReuse();
     testPredicatesRejectUnregisteredAndOutOfRange();
 
+    testWorkerMessageTunnelBoundary();
     testOwningWorkerOutsideCallbackQueues();
     testTransactionalEnqueueFailureStages();
     testOtherWorkerQueues();

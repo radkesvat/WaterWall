@@ -13,18 +13,18 @@
 #include "VlessServer/internal.h"
 
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
+#include "muxserver_fixture.h"
 
 enum
 {
     kTestLargeBufferSize = 64 * 1024,
-    kTestChildCid        = 19,
-    kTestLinePoolItems   = 8
+    kTestChildCid        = 19
 };
 
 typedef struct muxserver_vless_fixture_s
 {
     twf_worker_env_t          env;
-    twf_line_pool_t           lines;
+    tunnel_chain_t           *chain;
     twf_trace_t               trace;
     fallback_finish_fixture_t fallback;
     tunnel_t                 *prev;
@@ -50,7 +50,9 @@ static void configureMux(muxserver_vless_fixture_t *fixture)
     ts->parent_write_limit                = kMuxDefaultParentWriteLimit;
     ts->detached_buffer_limit             = kMuxMinimumDetachedBufferLimit;
     ts->detached_child_limit              = kMuxMinimumDetachedChildLimit;
-    ts->max_live_children                 = 1024;
+    ts->max_children = ts->max_live_children = 1024;
+    ts->memory_high_watermark_percent        = 85;
+    ts->memory_low_watermark_percent         = 75;
     ts->memory_fallback_max_live_children = 1024;
     ts->initial_child_idle_timeout_ms     = 60000;
     ts->active_child_idle_timeout_ms      = 60000;
@@ -72,14 +74,16 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
 
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->vless);
-    fixture->mux->lstate_offset   = 0;
-    fixture->vless->lstate_offset = fixture->mux->lstate_size;
-    fixture->vless->fnFinU        = vlessserverTunnelUpStreamFinish;
+    muxserverTestBind(fixture->mux);
+    fixture->vless->fnInitU    = vlessserverTunnelUpStreamInit;
+    fixture->vless->fnPayloadU = vlessserverTunnelUpStreamPayload;
+    fixture->vless->fnFinU     = vlessserverTunnelUpStreamFinish;
     configureMux(fixture);
 
     fixture->fallback.node                    = fixture->vless;
     fixture->fallback.require_node_state_zero = requireVlessStateZero;
     fallbackFinishCreateBranch(&fixture->fallback);
+    tunnelBindDown(fixture->vless, fixture->fallback.fallback);
 
     vlessserver_tstate_t *vless_ts                   = tunnelGetState(fixture->vless);
     vless_ts->fallback_tunnel                        = fixture->fallback.fallback;
@@ -87,39 +91,35 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     vless_ts->fallback_replay_config.jitter_ms       = 0;
     vless_ts->fallback_replay_config.max_batch_bytes = kVlessServerMaxPendingBytes;
 
-    twfLinePoolSetup(&fixture->lines, fixture->mux->lstate_size + fixture->vless->lstate_size, kTestLinePoolItems);
-    fixture->parent = twfLinePoolCreateLine(&fixture->lines);
-    fixture->child  = twfLinePoolCreateLine(&fixture->lines);
-
-    muxserver_lstate_t *parent_ls = lineGetState(fixture->parent, fixture->mux);
-    muxserver_lstate_t *child_ls  = lineGetState(fixture->child, fixture->mux);
-    muxserverLinestateInitialize(fixture->mux, parent_ls, fixture->parent, false, 0);
-    muxserver_tstate_t *mux_ts = tunnelGetState(fixture->mux);
-    twfRequire(muxserverTryReserveLiveChildSlot(mux_ts, mux_ts->max_live_children),
-               "failed to reserve the MuxServer child slot");
-    muxserverLinestateInitialize(fixture->mux, child_ls, fixture->child, true, kTestChildCid);
-    child_ls->child_slot_reserved = true;
-    twfRequire(muxserverEnsureChildIdleTable(fixture->mux, child_ls->l),
-               "failed to create the fixture child idle table");
-    muxserverArmChildIdle(fixture->mux, child_ls);
-    muxserverJoinConnection(parent_ls, child_ls);
-
-    vlessserver_lstate_t *vless_ls = lineGetState(fixture->child, fixture->vless);
-    vlessserverLinestateInitialize(vless_ls, fixture->vless, fixture->child, kVlessServerLineKindClient);
-    twfRequire(vlessserverStartFallback(fixture->vless, fixture->child), "fallback initialization failed");
     fallbackFinishResetScheduledTask();
+    fixture->chain = twfChainCreate(
+        (tunnel_t *[]) {fixture->prev, fixture->mux, fixture->vless, fixture->fallback.fallback}, 4, false);
+    fixture->parent = twfObservedLine(fixture->prev);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(fixture->prev, fixture->parent);
+    sbuf_t *open = muxParentOutputControlBuffer(fixture->env.pool);
+    muxMakeMuxFrame(open, kTestChildCid, kMuxFlagOpen);
+    tunnelNextUpStreamPayload(fixture->prev, fixture->parent, open);
+    muxTestSettle();
+    muxserver_lstate_t *child =
+        muxserverFindChildByConnectionId(lineGetState(fixture->parent, fixture->mux), kTestChildCid);
+    twfRequire(child && lineCanStartWork(child->l, fixture->vless), "service Init failed");
+    fixture->child = child->l;
+    lineRef(fixture->child);
 }
 
 static void queueFallbackFifo(muxserver_vless_fixture_t *fixture)
 {
-    vlessserver_lstate_t *ls = lineGetState(fixture->child, fixture->vless);
-
-    twfRequire(vlessserverSendFallbackPayload(
-                   fixture->vless, fixture->child, ls, fallbackFinishMakePayload(fixture->env.pool, "first")),
-               "first fallback payload was rejected");
-    twfRequire(vlessserverSendFallbackPayload(
-                   fixture->vless, fixture->child, ls, fallbackFinishMakePayload(fixture->env.pool, "-second")),
-               "second fallback payload was rejected");
+    /* The short first frame selects fallback in the actual VLESS parser. */
+    const char *parts[] = {"first", "-second"};
+    for (unsigned i = 0; i < ARRAY_SIZE(parts); ++i)
+    {
+        sbuf_t *frame = fallbackFinishMakePayload(fixture->env.pool, parts[i]);
+        muxMakeMuxFrame(frame, kTestChildCid, kMuxFlagData);
+        tunnelNextUpStreamPayload(fixture->prev, fixture->parent, frame);
+    }
+    twfRequire(fixture->fallback.init_calls == 1 && fixture->fallback.payload_calls == 0,
+               "fallback did not retain both frames for delayed replay");
     twfRequire(g_fallback_finish_task.pending, "VlessServer did not retain its delayed fallback task");
 }
 
@@ -136,25 +136,15 @@ static void requireChildResourcesReleased(muxserver_vless_fixture_t *fixture)
 
 static void fixtureTeardown(muxserver_vless_fixture_t *fixture)
 {
-    if (fixture->parent != NULL && lineIsAlive(fixture->parent))
-    {
-        muxserver_lstate_t *parent_ls = lineGetState(fixture->parent, fixture->mux);
-        if (parent_ls->l != NULL)
-        {
-            muxserverLinestateDestroy(fixture->mux, parent_ls);
-        }
-        lineDestroy(fixture->parent);
-    }
-
-    muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
-    if (ts->worker_states[0].child_idle_table != NULL)
-    {
-        localidletableDestroy(ts->worker_states[0].child_idle_table);
-        ts->worker_states[0].child_idle_table = NULL;
-    }
-
+    if (lineCanStartWork(fixture->parent, fixture->prev))
+        tunnelCloseFrom(fixture->prev, fixture->parent, NULL);
+    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    twfRequire(fixture->fallback.finish_calls == 1 && fixture->fallback.payload_calls == 1,
+               "a late replay task duplicated a completed fallback");
+    twfReleaseObservedLine(fixture->child);
+    twfReleaseObservedLine(fixture->parent);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&fixture->lines);
+    twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->fallback.fallback);
     tunnelDestroy(fixture->vless);
     tunnelDestroy(fixture->mux);
@@ -187,7 +177,6 @@ static void caseCloseChildKeepsParent(void)
     requireChildResourcesReleased(&fixture);
 
     fallbackFinishDriveDelayedTask();
-    fixture.child = NULL;
     fixtureTeardown(&fixture);
 }
 
@@ -199,7 +188,7 @@ static void caseParentLossSweepsChild(void)
     fixtureSetup(&fixture);
     queueFallbackFifo(&fixture);
 
-    muxserverTunnelUpStreamFinish(fixture.mux, fixture.parent);
+    tunnelCloseFrom(fixture.prev, fixture.parent, NULL);
 
     twfRequire(! lineIsAlive(fixture.child), "parent-loss sweep returned with its owned child line alive");
     twfRequireLineStateZeroed(fixture.child, fixture.mux, "parent-loss sweep retained MuxServer child state");
@@ -213,9 +202,6 @@ static void caseParentLossSweepsChild(void)
     requireChildResourcesReleased(&fixture);
 
     fallbackFinishDriveDelayedTask();
-    fixture.child = NULL;
-    lineDestroy(fixture.parent);
-    fixture.parent = NULL;
     fixtureTeardown(&fixture);
 }
 

@@ -129,7 +129,8 @@ client-initiated bidirectional stream. `QuicClient` borrows the application's
 normal line and owns a separate carrier line. `QuicServer` borrows the carrier's
 normal line and owns a separate service line. This separates application closure
 from the lifetime needed for delivery and acknowledgements. Adapters own their
-sockets; each normal line is destroyed only by its creator.
+sockets. The runtime releases each normal line once its participants
+and pending lifetime holds have retired.
 
 Each carrier Payload is exactly one complete QUIC datagram. The carrier is on
 `QuicClient.next` and `QuicServer.prev`. The QUIC nodes drop empty carrier
@@ -150,11 +151,14 @@ impersonation or classifier claim and does not change `HttpClient`/`HttpServer`.
 
 ### Flow, storage and close
 
-Every supported transport `Est` is relayed promptly, including repeats;
-authenticated handshake and stream readiness are independent internal barriers.
+The client relays each carrier `Est` downstream to its application. The
+server relays each service `Est` downstream to its carrier. The handshake
+and stream opening proceed independently of these notifications.
 Before readiness, admitted application data waits in FIFO order under hard
-budgets. Pause/Resume are advisory and relayed, including duplicates. QUIC loss
-alarms, ACK processing and ordered ready output continue through advisory Pause.
+budgets. Carrier Pause and Resume propagate to the application, including
+repeats, while the local send hold is clear. A carrier Resume cannot
+clear that local hold. QUIC loss alarms, ACK processing and ordered ready
+output continue through advisory Pause.
 Local send pressure asks only the application producer to pause when any
 retained byte count, entry count or allocation charge exceeds three quarters
 of its limit. It resumes only when all three fall below one half; equality
@@ -192,9 +196,9 @@ FIN acknowledgement remains required. Expiry before confirmation
 is logged as unconfirmed delivery. No finite timeout guarantees delivery through
 an indefinitely unavailable network.
 
-Carrier-side Finish and process shutdown abort outstanding delivery and settle
-owned lines immediately. FIN closes the application association rather than
-providing application half-close; a reset or other protocol failure also closes it.
+Carrier-side Finish and shutdown abort outstanding delivery and retire
+remaining line participants. FIN closes the entire application association.
+A reset or other protocol failure also closes it.
 
 ### Node Metadata
 

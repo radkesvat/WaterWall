@@ -8,21 +8,14 @@ void trojanserverLinestateInitialize(trojanserver_lstate_t *ls, tunnel_t *t, lin
     bufferreaderInit(&ls->reader, lineGetBufferPool(l), ls->header, sizeof(ls->header));
 }
 
-void trojanserverReleaseBuffers(trojanserver_lstate_t *ls)
-{
-    bufferreaderClear(&ls->reader);
-    bufferqueueDestroy(&ls->pending_up);
-    bufferqueueInitEmpty(&ls->pending_up);
-    fallbackReplayDestroy(&ls->fallback, lineGetBufferPool(ls->line));
-    bufferbudgetAssertEmpty(&ls->output_budget);
-    ls->selected_remote = NULL;
-    memoryZero(ls->header, sizeof(ls->header));
-}
-
 void trojanserverLinestateDestroy(trojanserver_lstate_t *ls)
 {
-    trojanserverReleaseBuffers(ls);
+    if (wloopDeferPending(&ls->input_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     bufferreaderDestroy(&ls->reader);
+    bufferqueueDestroy(&ls->pending_up);
+    fallbackReplayDestroy(&ls->fallback, lineGetBufferPool(ls->line));
+    bufferbudgetAssertEmpty(&ls->output_budget);
     trojanserver_remote_map_t_drop(&ls->udp_remote_lines);
     memoryFree(ls->remote_key);
     memoryFree(ls->auth_username);

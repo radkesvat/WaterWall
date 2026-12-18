@@ -69,8 +69,14 @@ void tcpudplistenerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
     tunnelBind(t, next_tunnel);
 
     tunnelchainInsert(chain, ts->tcp_listener);
+    if (startupFailurePending())
+        return;
     tunnelchainInsert(chain, ts->udp_listener);
+    if (startupFailurePending())
+        return;
     tunnelchainInsert(chain, t);
+    if (startupFailurePending())
+        return;
 
     if (next_tunnel->chain != NULL)
     {

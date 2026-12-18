@@ -12,18 +12,13 @@ void junkdatagramsenderTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     }
     if (ls->remaining_resend_again_times > 0)
     {
-        buffer_pool_t *pool = lineGetBufferPool(l);
-
         ls->remaining_resend_again_times--;
 
-        lineRef(l);
         if (! junkdatagramsenderSendJunk(t, l, kJunkDatagramSenderDirectionUpstream))
         {
-            lineUnref(l);
-            bufferpoolReuseBuffer(pool, buf);
+            lineReuseBuffer(l, buf);
             return;
         }
-        lineUnref(l);
     }
 
     tunnelNextUpStreamPayload(t, l, buf);

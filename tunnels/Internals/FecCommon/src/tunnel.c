@@ -1,7 +1,20 @@
 #include "buffer_queue.h"
 #include "codec.h"
+#include "datagram_peer.h"
 #include "loggers/network_logger.h"
+#include "routed_payload.h"
 #include "settings.h"
+#include "tunnel_admission.h"
+
+#define i_type fec_route_queue_t
+#define i_key  routing_context_t *
+#include "stc/deque.h"
+
+typedef struct fec_output_s
+{
+    buffer_queue_t    packets;
+    fec_route_queue_t routes;
+} fec_output_t;
 
 typedef struct fec_line_s fec_line_t;
 
@@ -21,7 +34,7 @@ typedef struct fec_tunnel_s
 } fec_tunnel_t;
 
 /* A borrowed normal line owns these slots. The worker list only inventories
- * callback roots for quiescence. Finish always propagates synchronously. */
+ * callback roots for quiescence. The creator drains the normal line. */
 struct fec_line_s
 {
     tunnel_t       *tunnel;
@@ -36,12 +49,14 @@ struct fec_line_s
     uint64_t        peer;
     uint64_t        deadline;
     buffer_budget_t budget;
-    buffer_queue_t  wire;
-    buffer_queue_t  plain;
+    fec_output_t       wire;
+    fec_output_t       plain;
+    routing_context_t *repair_route;
     bool            draining;
 };
 
 static void fecTimerFired(wtimer_t *timer);
+static void closeLine(tunnel_t *t, line_t *line);
 
 /* Several datagrams can arrive in one busy turn while the loop clock is stale.
  * Use the same monotonic source as the deadline timer at each admission. */
@@ -84,17 +99,77 @@ static void armTimer(fec_line_t *ls)
     ls->deadline = next;
 }
 
+/* A later transform can select TCP for the carrier after FEC selected UDP.
+ * Staged datagrams still need both endpoints, including borrowed names. */
+static routing_context_t *captureRoute(fec_line_t *ls, const routing_context_t *source)
+{
+    const buffer_budget_cost_t cost = {.charge = routingcontextSnapshotCharge(source)};
+    if (! bufferbudgetTryAcquire(&ls->budget, cost))
+        return NULL;
+    routing_context_t *route = memoryAllocate(sizeof(*route));
+    *route                   = routingcontextSnapshot(source);
+    return route;
+}
+
+static routing_context_t *releaseRoute(fec_line_t *ls, routing_context_t *route)
+{
+    bufferbudgetRelease(&ls->budget, (buffer_budget_cost_t) {.charge = routingcontextSnapshotCharge(route)});
+    return route;
+}
+
+static void discardRepairRoute(fec_line_t *ls)
+{
+    if (ls->repair_route != NULL)
+    {
+        lineDiscardPayloadRoute(releaseRoute(ls, ls->repair_route));
+        ls->repair_route = NULL;
+    }
+}
+
+static void discardQueue(fec_line_t *ls, fec_output_t *output)
+{
+    sbuf_t *buf;
+    while ((buf = bufferqueuePopFront(&output->packets)) != NULL)
+    {
+        lineReuseBuffer(ls->line, buf);
+        lineDiscardPayloadRoute(releaseRoute(ls, fec_route_queue_t_pull_front(&output->routes)));
+    }
+}
+
+static void destroyQueue(fec_line_t *ls, fec_output_t *output)
+{
+    discardQueue(ls, output);
+    fec_route_queue_t_drop(&output->routes);
+    bufferqueueDestroy(&output->packets);
+}
+
+typedef struct fec_stage_s
+{
+    fec_line_t   *line;
+    const sbuf_t *original;
+} fec_stage_t;
+
 /* The codec owns its rows until it returns. Stage complete datagrams before
  * any callback that could synchronously close the line or generate a reply. */
 static void stageDatagram(void *user, const fec_header_t *header, const uint8_t *data, size_t length)
 {
-    fec_line_t         *ls   = user;
+    fec_stage_t        *stage = user;
+    fec_line_t         *ls    = stage->line;
     const fec_tunnel_t *ts   = tunnelGetState(ls->tunnel);
     buffer_pool_t      *pool = lineGetBufferPool(ls->line);
     const size_t        size = length + (header ? kFecHeaderSize : 0);
-    sbuf_t *buf = bufferpoolTryGetBestFit(pool, max(size, (size_t) 1), bufferpoolGetLargeBufferPadding(pool));
+    /* A direct original always stages first. Consume the association even
+     * on refusal so parity and reconstructed rows cannot inherit its peer. */
+    const sbuf_t *original = stage->original;
+    stage->original        = NULL;
+    uint16_t padding       = bufferpoolGetLargeBufferPadding(pool);
+    if (original != NULL && (original->flags & kSbufFlagDatagramPeer) != 0)
+        padding = max(padding, (uint16_t) sizeof(datagram_peer_t));
+    sbuf_t *buf = bufferpoolTryGetBestFit(pool, max(size, (size_t) 1), padding);
     if (! buf)
         return;
+    if (original != NULL)
+        datagramPeerCopy(original, buf);
 
     uint8_t *dest = sbufGetMutablePtr(buf);
     if (header)
@@ -107,16 +182,26 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
     if (length)
         memoryCopyLarge(dest, data, length);
     sbufSetLength(buf, size);
-    if (! bufferqueueTryPushBack(header ? &ls->wire : &ls->plain, &buf))
+    fec_output_t            *output = header ? &ls->wire : &ls->plain;
+    const routing_context_t *source =
+        header != NULL && header->actual != 0 ? ls->repair_route : lineGetRoutingContext(ls->line);
+    routing_context_t *route = captureRoute(ls, source);
+    if (route == NULL || ! bufferqueueTryPushBack(&output->packets, &buf))
     {
         /* UDP admission is per datagram. Never keep a partial packet or
          * close unrelated work when a nested burst fills the queue. */
+        if (route != NULL)
+            lineDiscardPayloadRoute(releaseRoute(ls, route));
         bufferpoolReuseBuffer(pool, buf);
+        return;
     }
+    fec_route_queue_t_push_back(&output->routes, route);
 }
 
-static void deliverDatagrams(fec_line_t *ls)
+static void deliverDatagrams(fec_line_t *ls, bool timer_root)
 {
+    /* A timer has no active flow slot. Same-direction input can append a
+     * new original inline. Keep the existing batch ahead of that input. */
     if (ls->draining)
         return;
     tunnel_t           *t    = ls->tunnel;
@@ -125,18 +210,19 @@ static void deliverDatagrams(fec_line_t *ls)
     ls->draining             = true;
     while (! ls->worker->quiescing && ! atomicLoadRelaxed(&ts->stopping))
     {
-        sbuf_t    *buf  = bufferqueuePopFront(&ls->wire);
-        const bool wire = buf != NULL;
-        if (! wire)
-            buf = bufferqueuePopFront(&ls->plain);
+        const bool    wire   = bufferqueueGetEntryCount(&ls->wire.packets) != 0;
+        fec_output_t *output = wire ? &ls->wire : &ls->plain;
+        sbuf_t       *buf    = bufferqueuePopFront(&output->packets);
         if (! buf)
             break;
 
-        const bool upstream = wire == (ts->role == kFecClient);
-        if (! lineCallWithRefWithBuf(line, upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload, t, buf))
-            return;
-        /* Owner-originated Finish can clear our slot while the line is still alive. */
-        if (ls->line != line)
+        const bool         upstream = wire == (ts->role == kFecClient);
+        routing_context_t *route    = releaseRoute(ls, fec_route_queue_t_pull_front(&output->routes));
+        lineDeliverRoutedPayload(
+            line, upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload, t, buf, route);
+        /* An earlier relay can reject nested input. Its same-direction
+         * Finish reaches the idle timer slot even while this receiver runs. */
+        if (timer_root && ! lineCanStartWork(line, t))
             return;
     }
     ls->draining = false;
@@ -148,21 +234,35 @@ static void processDeadlines(fec_line_t *ls, uint64_t now)
         fecDecoderExpire(ls->decoder, now);
     const uint64_t deadline = fecEncoderDeadline(ls->encoder);
     if (deadline && now >= deadline)
-        fecEncoderFlush(ls->encoder, stageDatagram, ls);
+    {
+        fec_stage_t stage = {.line = ls};
+        fecEncoderFlush(ls->encoder, stageDatagram, &stage);
+        discardRepairRoute(ls);
+    }
 }
 
 static void fecTimerFired(wtimer_t *timer)
 {
     fec_line_t *ls = weventGetUserdata(timer);
     assert(ls && ls->timer == timer);
-    ls->timer              = NULL; /* The loop reclaims the executing one-shot. */
-    ls->deadline           = 0;
-    const fec_tunnel_t *ts = tunnelGetState(ls->tunnel);
-    if (ls->worker->quiescing || atomicLoadRelaxed(&ts->stopping))
+    ls->timer                = NULL; /* The loop reclaims the executing one-shot. */
+    ls->deadline             = 0;
+    const fec_tunnel_t *ts   = tunnelGetState(ls->tunnel);
+    line_t             *line = ls->line;
+    if (ls->worker->quiescing || atomicLoadRelaxed(&ts->stopping) || ! lineCanStartWork(line, ls->tunnel))
         return;
+    if (! tunnelDispatchCanStartBatch(line))
+    {
+        /* Earlier queued input can switch the peer and cancel this repair. */
+        armTimer(ls);
+        return;
+    }
     processDeadlines(ls, fecNowMs());
     armTimer(ls);
-    deliverDatagrams(ls);
+    /* Route restoration still needs the allocation after an inline Finish. */
+    lineRef(line);
+    deliverDatagrams(ls, true);
+    lineUnref(line);
 }
 
 static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
@@ -171,6 +271,13 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     const size_t        length = sbufGetLength(buf);
     if (length > ts->options.max_payload)
         return;
+    /* The first original fixes the route and deadline of the repair block. */
+    if (ls->repair_route == NULL)
+    {
+        ls->repair_route = captureRoute(ls, lineGetRoutingContext(ls->line));
+        if (ls->repair_route == NULL)
+            return;
+    }
     if (! ls->encoder)
     {
         do
@@ -179,14 +286,10 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
         } while (ls->sender == 0);
         ls->encoder = fecEncoderCreate(ls->worker->codec, ls->sender);
     }
-    fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, ls);
-}
-
-static void discardQueue(line_t *line, buffer_queue_t *queue)
-{
-    sbuf_t *buf;
-    while ((buf = bufferqueuePopFront(queue)) != NULL)
-        lineReuseBuffer(line, buf);
+    fec_stage_t stage = {.line = ls, .original = buf};
+    fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, &stage);
+    if (fecEncoderDeadline(ls->encoder) == 0)
+        discardRepairRoute(ls);
 }
 
 static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t role)
@@ -209,8 +312,9 @@ static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t ro
     if (ls->peer != 0 || role == kFecServer)
     {
         fecEncoderDiscardPending(ls->encoder);
-        discardQueue(ls->line, &ls->wire);
-        discardQueue(ls->line, &ls->plain);
+        discardRepairRoute(ls);
+        discardQueue(ls, &ls->wire);
+        discardQueue(ls, &ls->plain);
     }
     ls->peer = header->sender;
     return true;
@@ -223,13 +327,14 @@ static void decode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     if (! fecReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &ts->options, &header) ||
         ! selectPeer(ls, &header, ts->role))
         return;
+    fec_stage_t stage = {.line = ls, .original = header.actual == 0 ? buf : NULL};
     fecDecodePacket(ls->decoder,
                     &header,
                     sbufGetRawPtr(buf) + kFecHeaderSize,
                     sbufGetLength(buf) - kFecHeaderSize,
                     now,
                     stageDatagram,
-                    ls);
+                    &stage);
 }
 
 static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
@@ -252,7 +357,8 @@ static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
         decode(ls, buf, now);
     lineReuseBuffer(line, buf);
     armTimer(ls);
-    deliverDatagrams(ls);
+    tunnelSnapshotPayloadRoute(t, line, NULL);
+    deliverDatagrams(ls, false);
 }
 
 static void fecUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -293,10 +399,10 @@ static bool openLine(tunnel_t *t, line_t *line)
 
     const size_t limit = ts->options.byte_limit;
     bufferbudgetInit(&ls->budget, (buffer_budget_cost_t) {.bytes = limit, .charge = 4U * limit});
-    bufferqueueInitEmpty(&ls->wire);
-    bufferqueueInitEmpty(&ls->plain);
-    bufferqueueAttachBudget(&ls->wire, &ls->budget);
-    bufferqueueAttachBudget(&ls->plain, &ls->budget);
+    bufferqueueInitEmpty(&ls->wire.packets);
+    bufferqueueInitEmpty(&ls->plain.packets);
+    bufferqueueAttachBudget(&ls->wire.packets, &ls->budget);
+    bufferqueueAttachBudget(&ls->plain.packets, &ls->budget);
     return true;
 }
 
@@ -311,8 +417,9 @@ static void closeLine(tunnel_t *t, line_t *line)
         ls->next->prev = ls->prev;
 
     cancelTimer(ls);
-    bufferqueueDestroy(&ls->wire);
-    bufferqueueDestroy(&ls->plain);
+    discardRepairRoute(ls);
+    destroyQueue(ls, &ls->wire);
+    destroyQueue(ls, &ls->plain);
     bufferbudgetAssertEmpty(&ls->budget);
     fecEncoderDestroy(ls->encoder);
     fecDecoderDestroy(ls->decoder);
@@ -322,22 +429,12 @@ static void closeLine(tunnel_t *t, line_t *line)
 static void fecUpstreamInit(tunnel_t *t, line_t *line)
 {
     if (openLine(t, line))
+    {
+        tunnelSnapshotPayloadRoute(t, line, NULL);
         tunnelNextUpStreamInit(t, line);
+    }
     else
-        tunnelPrevDownStreamFinish(t, line);
-}
-
-static void fecDownstreamInit(tunnel_t *t, line_t *line)
-{
-    if (openLine(t, line))
-        tunnelPrevDownStreamInit(t, line);
-    else
-        tunnelNextUpStreamFinish(t, line);
-}
-
-static void fecUpstreamEst(tunnel_t *t, line_t *line)
-{
-    tunnelNextUpStreamEst(t, line);
+        tunnelCloseFrom(t, line, NULL);
 }
 
 static void fecUpstreamFinish(tunnel_t *t, line_t *line)
@@ -376,7 +473,11 @@ static void fecDestroyTunnel(tunnel_t *t, const ww_lifecycle_context_t *context)
     fec_tunnel_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        assert(ts->workers[wid].lines == NULL);
+        if (UNLIKELY(ts->workers[wid].lines != NULL))
+        {
+            LOGF("FEC: live borrowed lines remain on worker %u during destruction", (unsigned) wid);
+            abortProgramNow(1);
+        }
         fecCodecDestroy(ts->workers[wid].codec);
     }
     memoryFree(ts->workers);
@@ -398,8 +499,6 @@ tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * getWorkersCount());
     atomic_init(&ts->stopping, false);
     t->fnInitU          = fecUpstreamInit;
-    t->fnInitD          = fecDownstreamInit;
-    t->fnEstU           = fecUpstreamEst;
     t->fnPayloadU       = fecUpstreamPayload;
     t->fnPayloadD       = fecDownstreamPayload;
     t->fnFinU           = fecUpstreamFinish;

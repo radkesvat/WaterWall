@@ -1,10 +1,12 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void bridgeTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
-    bridge_tstate_t *state = tunnelGetState(t);
-
-    tunnelNextUpStreamResume(state->pair_tun, l);
+    if (l->is_packet_line)
+    {
+        const bridge_tstate_t *state = tunnelGetState(t);
+        tunnelNextUpStreamResume(state->pair_tun, l);
+        return;
+    }
+    tunnelPrevDownStreamResume(t, l);
 }

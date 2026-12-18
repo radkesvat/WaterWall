@@ -50,3 +50,13 @@ void deviceFragAffinityRetireReleasePool(device_frag_affinity_table_t *table);
  * another reader's offer cannot overwrite that array. */
 device_frag_affinity_action_t deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
                                                       uint32_t length, sbuf_t *buf, device_frag_affinity_result_t *out);
+
+/* A packet consumer's preserve-only table stages the route with each tail.
+ * The offered context stays borrowed. On Dispatch, the caller also owns one
+ * snapshot per released tail in the same order. Keep device reader tables
+ * separate, using deviceFragAffinityOffer() throughout their lifetime. */
+struct routing_context_s;
+device_frag_affinity_action_t deviceFragAffinityOfferRouted(device_frag_affinity_table_t *table, sbuf_t *buf,
+                                                            const struct routing_context_s *route,
+                                                            device_frag_affinity_result_t  *out,
+                                                            struct routing_context_s      **released_routes);

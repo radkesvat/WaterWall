@@ -8,6 +8,6 @@ void speedlimitTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 void speedlimitTunnelUpStreamEst(tunnel_t *t, line_t *l)
 {
     speedlimit_lstate_t *state = lineGetState(l, t);
-    if (state->close_phase == kSpeedLimitOpen)
+    if (! l->is_packet_line || state->line != NULL)
         tunnelNextUpStreamEst(t, l);
 }

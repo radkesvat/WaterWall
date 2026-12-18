@@ -13,9 +13,8 @@ typedef enum quic_side
     kQuicCarrier
 } quic_side_t;
 
-/* Registry ownership keeps a context alive while attached. An entered driver
- * defers its free across nested callbacks. Line references protect only exact
- * outward calls; detached application lines are never retained or accessed. */
+/* Registry membership, each occupied slot and the entered driver protect the
+ * context independently. Detaching either side cancels pressure release. */
 struct quic_context
 {
     tunnel_t                   *tunnel;
@@ -26,6 +25,7 @@ struct quic_context
     ww_quic_engine_t           *engine;
     wtimer_t                   *timer;
     wloop_deferred_t            pump_deferred;
+    tunnel_feedback_t           release_pressure;
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -34,8 +34,8 @@ struct quic_context
     buffer_queue_t              input;
     sbuf_t                     *active_application;
     buffer_budget_reservation_t application_reservation;
-    uint64_t                    work_generation;
     uint64_t                    drain_deadline_us;
+    uint8_t                     slot_refs;
     bool                        draining : 1;
     bool                        fin_sent : 1;
     bool                        attached : 1;

@@ -19,8 +19,11 @@ void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t
     bufferbudgetInit(&ls->budget, (buffer_budget_cost_t) {kStreamFragmenterHardCharge, kStreamFragmenterHardCharge});
 }
 
-void streamfragmenterLinestateDestroy(streamfragmenter_lstate_t *ls)
+void streamfragmenterLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    streamfragmenter_lstate_t *ls = lineGetState(l, t);
+    if (wloopDeferPending(&ls->wake))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->wake);
     if (ls->timer != NULL)
     {
         weventSetUserData(ls->timer, NULL);
@@ -45,26 +48,22 @@ void streamfragmenterLinestateDestroy(streamfragmenter_lstate_t *ls)
 
 void streamfragmenterCloseLine(tunnel_t *t, line_t *l)
 {
-    streamfragmenterLinestateDestroy(lineGetState(l, t));
-    /* Ordinary left-owned stream: close the borrowing side before its creator. */
-    tunnelNextUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelCloseFrom(t, l, streamfragmenterLinestateDestroy);
 }
 
-void streamfragmenterTryBypass(tunnel_t *t, line_t *l)
+void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t       *ls = lineGetState(l, t);
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     assert(ls->tunnel == t);
-    if (ls->waiting_for_est || ls->draining || ls->head != NULL || ls->timer != NULL || ls->source_paused ||
-        ls->protocol == kStreamFragmenterCollecting)
+    if (ls->waiting_for_est || ls->draining || wloopDeferPending(&ls->wake) || ls->head != NULL || ls->timer != NULL ||
+        ls->source_paused || ls->protocol == kStreamFragmenterCollecting)
         return;
     if (ts->timed && getHRTimeUs() >= ls->deadline_us)
         ls->exhausted = true;
     if (! ls->exhausted && ! (ts->tls_hello_fragment && ls->protocol == kStreamFragmenterOpaque))
         return;
 
-    /* No later callback needs shaping state. Finish will skip us as well. */
-    streamfragmenterLinestateDestroy(ls);
-    tunnelBypassLine(t, l);
+    /* The default forwarder still receives the eventual Finish. */
+    tunnelMakeTransparent(t, l, streamfragmenterLinestateDestroy);
 }

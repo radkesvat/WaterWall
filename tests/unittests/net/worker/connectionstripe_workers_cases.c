@@ -7,6 +7,7 @@
 #ifdef WW_TEST_CONNECTIONSTRIPE_WORKERS
 #include "ConnectionStripeCommon/stripe.h"
 #include "ConnectionStripeServer/interface.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 
 enum
@@ -60,7 +61,7 @@ static void stripeWorkerTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 static void stripeWorkerTransportFinish(tunnel_t *t, line_t *line)
 {
     require(t == sw.transport && lineIsOnCurrentWorker(line), "Stripe transport Finish used the wrong owner");
-    lineDestroy(line);
+    require(! lineCanStartWork(line, t), "Stripe admitted work during transport Finish");
     atomicAddExplicit(&sw.finishes, 1, memory_order_release);
 }
 
@@ -74,11 +75,15 @@ static void stripeWorkerApplicationInit(tunnel_t *t, line_t *line)
             "Stripe lane-zero migration lost the source IP before application Init");
     require(source->port == sw.expected_source.port && source->proto_tcp == sw.expected_source.proto_tcp,
             "Stripe lane-zero migration lost the source port or protocol");
+    require(source->domain != NULL && ! source->domain_constant && source->domain_resolved &&
+                stringCompare(source->domain, "stripe.test") == 0,
+            "Stripe lane-zero handoff lost the observed source name");
     const routing_context_t *route = lineGetRoutingContext(line);
     require(route->local_listener_port == sw.expected_source.port &&
                 route->peer_source_port == kStripeWorkerFirstPeerPort,
             "Stripe lane-zero migration lost the observed listener or peer port");
     sw.application = line;
+    lineRef(line);
     atomicAddExplicit(&sw.inits, 1, memory_order_release);
 }
 
@@ -129,10 +134,14 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     discard  arg3;
     unsigned index = (unsigned) (uintptr_t) arg2;
     require(worker->wid == (index == 0 ? 1 - sw.target : sw.target), "Stripe lane created on the wrong worker");
-    line_t *line    = lineCreate(tunnelchainGetLinePools(sw.chain), worker->wid);
+    line_t *line    = twfObservedLine(sw.transport);
     sw.lanes[index] = line;
     if (index == 0)
+    {
         addresscontextCopy(lineGetSourceAddressContext(line), &sw.expected_source);
+        require(addresscontextSetObservedDomain(lineGetSourceAddressContext(line), (const uint8_t *) "stripe.test", 11),
+                "Stripe observed name setup failed");
+    }
     else
         require(addresscontextSetIpAddressPortProtocol(
                     lineGetSourceAddressContext(line), "198.51.100.22", 32000, IPPROTO_TCP),
@@ -141,7 +150,7 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     route->local_listener_port = route->src_ctx.port;
     route->peer_source_port    = (uint16_t) (kStripeWorkerFirstPeerPort + index);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelUpStreamInit(sw.wrapper, line);
+    tunnelNextUpStreamInit(sw.transport, line);
     uint8_t intro[kStripeJoinSize + kStripeHeaderSize + 5] = {0};
     intro[0]                                               = kStripeJoin;
     intro[7]                                               = 24;
@@ -159,8 +168,8 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     const size_t length = trailing ? sizeof(intro) : kStripeJoinSize;
     const size_t split  = sw.representation == 0 ? 0 : 19;
     if (split)
-        tunnelUpStreamPayload(sw.wrapper, line, stripeWorkerInput(worker, intro, split));
-    tunnelUpStreamPayload(sw.wrapper, line, stripeWorkerInput(worker, intro + split, length - split));
+        tunnelNextUpStreamPayload(sw.transport, line, stripeWorkerInput(worker, intro, split));
+    tunnelNextUpStreamPayload(sw.transport, line, stripeWorkerInput(worker, intro + split, length - split));
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 
@@ -170,8 +179,7 @@ static void stripeWorkerCloseLane(worker_t *worker, void *arg1, void *arg2, void
     discard arg3;
     line_t *line = sw.lanes[0];
     require(worker->wid == lineGetWID(line), "Stripe lane close ran on the wrong owner");
-    tunnelUpStreamFin(sw.wrapper, line);
-    lineDestroy(line);
+    tunnelCloseFrom(sw.transport, line, NULL);
     atomicAddExplicit(&sw.finishes, 1, memory_order_release);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
@@ -236,7 +244,9 @@ void testConnectionStripeWorkers(void)
                             calcHashBytesSeed(sw.id, sizeof(sw.id), stripe_worker_seed) % getWorkersCount() == target;
                     }
                     require(found, "Stripe fixture could not select its session worker");
-                    node_t server_node       = {.next = (char *) "backend"};
+                    node_t server_node       = {.type                  = (char *) "ConnectionStripeServer",
+                                                .next                  = (char *) "backend",
+                                                .required_padding_left = kStripeHeaderSize};
                     force_stripe_worker_seed = true;
                     sw.wrapper               = connectionstripeserverTunnelCreate(&server_node);
                     force_stripe_worker_seed = false;
@@ -247,18 +257,14 @@ void testConnectionStripeWorkers(void)
                     tunnelBind(sw.transport, sw.wrapper);
                     tunnelBind(sw.wrapper, sw.server);
                     tunnelBind(sw.server, sw.backend);
-                    sw.wrapper->lstate_offset     = 0;
-                    sw.server->lstate_offset      = sw.wrapper->lstate_size;
                     sw.transport->fnEstD          = stripeWorkerEst;
                     sw.transport->fnPayloadD      = stripeWorkerTransportPayload;
                     sw.transport->fnFinD          = stripeWorkerTransportFinish;
                     sw.backend->fnInitU           = stripeWorkerApplicationInit;
                     sw.backend->fnFinU            = stripeWorkerApplicationFinish;
                     sw.backend->fnPayloadU        = stripeWorkerApplicationPayload;
-                    sw.chain                      = tunnelchainCreate(getWorkersCount());
-                    sw.chain->sum_line_state_size = sw.wrapper->lstate_size + sw.server->lstate_size;
-                    sw.wrapper->chain = sw.server->chain = sw.chain;
-                    tunnelchainFinalize(sw.chain);
+                    tunnel_t *path[]              = {sw.transport, sw.wrapper, sw.server, sw.backend};
+                    sw.chain = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, getWorkersCount());
                     sw.wrapper->onStart(sw.wrapper);
                     for (unsigned arrived = 0; arrived < 2; ++arrived)
                     {
@@ -277,8 +283,14 @@ void testConnectionStripeWorkers(void)
                     stripeWorkerCall(0, (WorkerMessageCallback) stripeWorkerDrain, NULL);
                     stripeWorkerCall(1, (WorkerMessageCallback) pipeQueueBarrier, NULL);
                     discard wloopProcessEvents(getWorkerLoop(0), 0);
-                    require(masterpoolGetCheckedOut(sw.chain->masterpool_line_pool) == 0, "Stripe worker lines leaked");
-                    tunnelchainDestroy(sw.chain);
+                    line_t *observed[] = {sw.lanes[0], sw.lanes[1], sw.application};
+                    for (unsigned i = 0; i < ARRAY_SIZE(observed); ++i)
+                    {
+                        require(! lineIsAlive(observed[i]) && atomicLoadU32Relaxed(&observed[i]->refc) == 1,
+                                "Stripe worker still owns a retired line");
+                        lineUnref(observed[i]);
+                    }
+                    twfChainDestroy(sw.chain);
                     pipetunnelDestroy(sw.wrapper, testShutdownContext());
                     tunnelDestroy(sw.transport);
                     tunnelDestroy(sw.backend);

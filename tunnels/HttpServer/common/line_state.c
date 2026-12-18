@@ -4,15 +4,14 @@
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l)
 {
-    *ls = (httpserver_lstate_t) {.tunnel           = t,
-                                 .line             = l,
-                                 .in_stream        = bufferstreamCreate(lineGetBufferPool(l), 0),
-                                 .pending_down     = bufferqueueCreate(kHttpServerBufferQueueCap),
-                                 .split_pending_up = bufferqueueCreate(kHttpServerBufferQueueCap),
-                                 .events_up        = contextqueueCreate(),
-                                 .runtime_proto    = kHttpServerRuntimeUnknown,
-                                 .h1_body_mode     = kHttpServerH1BodyNone,
-                                 .split_role       = kHttpServerSplitRoleNone};
+    *ls = (httpserver_lstate_t) {.tunnel        = t,
+                                 .line          = l,
+                                 .in_stream     = bufferstreamCreate(lineGetBufferPool(l), 0),
+                                 .pending_down  = bufferqueueCreate(kHttpServerBufferQueueCap),
+                                 .events_up     = contextqueueCreate(),
+                                 .runtime_proto = kHttpServerRuntimeUnknown,
+                                 .h1_body_mode  = kHttpServerH1BodyNone,
+                                 .split_role    = kHttpServerSplitRoleNone};
     bufferbudgetInit(&ls->pending_down_budget,
                      (buffer_budget_cost_t) {kHttpServerPendingBytes, kHttpServerPendingCharge});
     bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
@@ -23,6 +22,8 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
 {
+    if (ls->transport_entry.next != NULL)
+        list_del(&ls->transport_entry);
     if (ls->split_entry.next != NULL)
     {
         list_del(&ls->split_entry);
@@ -34,6 +35,10 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
         return;
     }
     assert(ls->service_line == NULL);
+    tunnelCancelFeedback(&ls->h2_resume);
+    if (ls->split_role == kHttpServerSplitRoleUpload && ls->split_close != kHttpServerSplitCloseNone &&
+        ls->split_download_line)
+        lineUnref(ls->split_download_line);
     httpserverCancelCloseDrain(ls);
     if (ls->session != NULL)
     {
@@ -42,14 +47,16 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
-    if (ls->pending_down_active != NULL)
-        bufferpoolReuseBuffer(ls->in_stream.pool, ls->pending_down_active);
     httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
-    bufferqueueDestroy(&ls->split_pending_up);
     contextqueueDestroy(&ls->events_up);
 
     lineZeroState(ls, sizeof(*ls));
+}
+
+void httpserverCleanupLine(tunnel_t *t, line_t *l)
+{
+    httpserverLinestateDestroy(lineGetState(l, t));
 }

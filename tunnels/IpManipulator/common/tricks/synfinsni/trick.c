@@ -139,22 +139,6 @@ static void synfinsnitrickFillGeneratedTlsDataPayload(uint8_t *payload, uint32_t
     synfinsnitrickFillRandomBytes(payload + 5U, record_payload_len);
 }
 
-static void synfinsnitrickDestroyCapturedPacket(ipmanipulator_captured_packet_t *packet)
-{
-    if (packet == NULL)
-    {
-        return;
-    }
-
-    if (packet->buf != NULL)
-    {
-        sbufDestroy(packet->buf);
-    }
-
-    packet->line = NULL;
-    packet->buf  = NULL;
-}
-
 static void synfinsnitrickDestroyStandalonePacket(sbuf_t **packet)
 {
     if (packet == NULL || *packet == NULL)
@@ -193,27 +177,11 @@ static void synfinsnitrickDestroyHeldPacketLocked(ipmanipulator_synfin_flow_t *f
     }
 
     line_t *held_line = held_packet.line;
-    synfinsnitrickDestroyCapturedPacket(&held_packet);
+    ipmanipulatorDiscardPacket(&held_packet);
     if (held_line != NULL)
     {
         lineUnref(held_line);
     }
-}
-
-static void synfinsnitrickRecycleCapturedPacket(ipmanipulator_captured_packet_t *packet)
-{
-    if (packet == NULL)
-    {
-        return;
-    }
-
-    if (packet->line != NULL && packet->buf != NULL)
-    {
-        lineReuseBuffer(packet->line, packet->buf);
-    }
-
-    packet->line = NULL;
-    packet->buf  = NULL;
 }
 
 static void synfinsnitrickDestroyPacketSequence(synfinsnitrick_packet_sequence_t *sequence)
@@ -447,15 +415,7 @@ static void synfinsnitrickReleaseTimedOutHold(tunnel_t *t, const ipmanipulator_f
              state->trick_synfin_sni_hold_timeout_ms);
 
         line_t *held_line = held_packet.line;
-        if (held_line != NULL && held_packet.buf != NULL)
-        {
-            synfinsnitrickSendNormalNow(t, held_line, held_packet.buf);
-        }
-        else if (held_packet.buf != NULL)
-        {
-            sbufDestroy(held_packet.buf);
-        }
-
+        discard ipmanipulatorReplayPacket(t, &held_packet, synfinsnitrickSendNormalNow);
         if (held_line != NULL)
         {
             lineUnref(held_line);
@@ -491,12 +451,11 @@ static void synfinsnitrickCleanupHoldTimeout(void *arg1, void *arg2, void *arg3,
     lineUnref(l);
 }
 
-static bool synfinsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipmanipulator_flow_key_t *key,
+static void synfinsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipmanipulator_flow_key_t *key,
                                               uint64_t generation, uint32_t delay_ms)
 {
     /* Configuration rejects zero; keep direct/internal state fail-open too. */
-    delay_ms                     = max(delay_ms, 1U);
-    const bool recover_on_caller = lineIsOnCurrentWorker(l);
+    delay_ms = max(delay_ms, 1U);
 
     synfinsnitrick_hold_timeout_t *context = memoryAllocate(sizeof(*context));
     *context = (synfinsnitrick_hold_timeout_t) {
@@ -504,30 +463,28 @@ static bool synfinsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipma
         .generation = generation,
     };
 
-    /* The queued message owns a separate reference from the held flow record. */
+    // The timer owns a separate reference from the held record.
+    // Refusal invokes cleanup synchronously, including the owner release.
     lineRef(l);
 #ifdef IPMANIPULATOR_SYNFIN_TEST_HOOKS
-    bool scheduled = ipmanipulatorSynfinTestScheduleTimed(lineGetWID(l),
-                                                          (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
-                                                          synfinsnitrickCleanupHoldTimeout,
-                                                          delay_ms,
-                                                          t,
-                                                          l,
-                                                          context);
+    discard ipmanipulatorSynfinTestScheduleTimed(lineGetWID(l),
+                                                 (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
+                                                 synfinsnitrickCleanupHoldTimeout,
+                                                 delay_ms,
+                                                 t,
+                                                 l,
+                                                 context);
 #else
-    bool scheduled = sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                                       (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
-                                                       synfinsnitrickCleanupHoldTimeout,
-                                                       delay_ms,
-                                                       t,
-                                                       l,
-                                                       context) == kWorkerMessageSubmitAccepted;
+    const worker_message_submit_result_e result =
+        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
+                                          (WorkerMessageCallback) synfinsnitrickRunHoldTimeout,
+                                          synfinsnitrickCleanupHoldTimeout,
+                                          delay_ms,
+                                          t,
+                                          l,
+                                          context);
+    discard result;
 #endif
-    if (! scheduled && recover_on_caller)
-    {
-        synfinsnitrickReleaseTimedOutHold(t, key, generation);
-    }
-    return scheduled;
 }
 
 static sbuf_t *synfinsnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l)
@@ -1026,38 +983,11 @@ static bool synfinsnitrickBuildPacketSequence(tunnel_t *t, line_t *l, const sbuf
     return sequence->count >= (generated_tail_payload_len > 0 ? 5U : 4U);
 }
 
-static bool synfinsnitrickSendUpstreamDirectWithMode(tunnel_t *t, line_t *l, sbuf_t *buf, bool recalculate_checksum)
-{
-    if (t == NULL || l == NULL || buf == NULL)
-    {
-        return l != NULL ? lineIsAlive(l) : false;
-    }
-
-    if (! lineIsAlive(l))
-    {
-        lineReuseBuffer(l, buf);
-        return false;
-    }
-
-    sbufSetRecalculateChecksum(buf, recalculate_checksum);
-    ipmanipulatorEmitUpstream(t, l, buf, tunnelNextUpStreamPayload);
-    return lineIsAlive(l);
-}
-
-static bool synfinsnitrickSendUpstreamDirect(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    return synfinsnitrickSendUpstreamDirectWithMode(t, l, buf, true);
-}
-
 static void synfinsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     /* Stateful-SNI validation forbids same-instance packet duplication. */
-    discard synfinsnitrickSendUpstreamDirect(t, l, buf);
-}
-
-static void synfinsnitrickRecycleOutput(line_t *l, sbuf_t *buf)
-{
-    lineReuseBuffer(l, buf);
+    if (t != NULL && l != NULL && buf != NULL)
+        discard ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 static void synfinsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_captured_packet_t *held_packet,
@@ -1069,7 +999,7 @@ static void synfinsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_c
     {
         if (held_packet != NULL)
         {
-            synfinsnitrickDestroyCapturedPacket(held_packet);
+            ipmanipulatorDiscardPacket(held_packet);
         }
 
         if (current_buf != NULL)
@@ -1080,38 +1010,10 @@ static void synfinsnitrickSendHeldThenCurrentNormal(tunnel_t *t, ipmanipulator_c
         return;
     }
 
-    lineRef(line);
-
-    bool alive = lineIsAlive(line);
-
     if (held_packet != NULL && held_packet->buf != NULL)
-    {
-        if (alive)
-        {
-            alive = synfinsnitrickSendUpstreamDirect(t, line, held_packet->buf);
-        }
-        else
-        {
-            lineReuseBuffer(line, held_packet->buf);
-        }
+        discard ipmanipulatorReplayPacket(t, held_packet, synfinsnitrickSendNormalNow);
 
-        held_packet->line = NULL;
-        held_packet->buf  = NULL;
-    }
-
-    if (current_buf != NULL)
-    {
-        if (alive)
-        {
-            discard synfinsnitrickSendUpstreamDirect(t, line, current_buf);
-        }
-        else
-        {
-            lineReuseBuffer(line, current_buf);
-        }
-    }
-
-    lineUnref(line);
+    synfinsnitrickSendNormalNow(t, line, current_buf);
 }
 
 static void synfinsnitrickSendOutputs(tunnel_t *t, line_t *l, synfinsnitrick_packet_sequence_t *sequence)
@@ -1122,37 +1024,18 @@ static void synfinsnitrickSendOutputs(tunnel_t *t, line_t *l, synfinsnitrick_pac
         return;
     }
 
-    lineRef(l);
-
-    bool alive = lineIsAlive(l);
-
+    // Egress recycles later packets if a previous handoff bypassed this transform.
     for (uint16_t i = 0; i < sequence->count; ++i)
     {
         sbuf_t *packet = sequence->packets[i];
         if (packet == NULL)
-        {
             continue;
-        }
-
-        /*
-         * The synchronous loop already fixes the order of the crafted sequence,
-         * so no pacing is applied here. A forwarded packet may close the line,
-         * which is why `alive` gates every later packet into recycling instead.
-         */
-        if (alive)
-        {
-            alive = synfinsnitrickSendUpstreamDirectWithMode(t, l, packet, false);
-        }
-        else
-        {
-            synfinsnitrickRecycleOutput(l, packet);
-        }
-
+        sbufSetRecalculateChecksum(packet, false);
+        ipmanipulatorEmitUpstream(t, l, packet, tunnelNextUpStreamPayload);
         sequence->packets[i] = NULL;
     }
 
     sequence->count = 0;
-    lineUnref(l);
 }
 
 static void synfinsnitrickLogRejectedFlow(const sbuf_t *combined_packet, const sni_match_t *match,
@@ -1189,7 +1072,7 @@ static bool synfinsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_c
     {
         if (held_packet != NULL)
         {
-            synfinsnitrickRecycleCapturedPacket(held_packet);
+            ipmanipulatorRecyclePacket(held_packet);
         }
 
         if (current_buf != NULL)
@@ -1203,7 +1086,7 @@ static bool synfinsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_c
     if (! synfinsnitrickParseTcpPacketInfo(
             sbufGetRawPtr(held_packet->buf), sbufGetLength(held_packet->buf), &held_info))
     {
-        synfinsnitrickRecycleCapturedPacket(held_packet);
+        ipmanipulatorRecyclePacket(held_packet);
         synfinsnitrickSendNormalNow(t, l, current_buf);
         return true;
     }
@@ -1272,7 +1155,7 @@ static bool synfinsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_c
 
         reuseBuffer(generated_hello);
         sbufDestroy(combined_packet);
-        synfinsnitrickRecycleCapturedPacket(held_packet);
+        ipmanipulatorRecyclePacket(held_packet);
         lineReuseBuffer(l, current_buf);
         return true;
     }
@@ -1307,7 +1190,7 @@ static bool synfinsnitrickHandleHeldPair(tunnel_t *t, line_t *l, ipmanipulator_c
 
     reuseBuffer(generated_hello);
     sbufDestroy(combined_packet);
-    synfinsnitrickRecycleCapturedPacket(held_packet);
+    ipmanipulatorRecyclePacket(held_packet);
     lineReuseBuffer(l, current_buf);
 
     synfinsnitrickSendOutputs(t, l, &sequence);
@@ -1442,16 +1325,7 @@ bool synfinsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                    "held packet state",
                                                    lineGetWID(l),
                                                    held_line != NULL ? lineGetWID(held_line) : kInvalidWID);
-            if (held_line != NULL && held_packet.buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, held_line, held_packet.buf);
-                held_packet.buf = NULL;
-            }
-            else if (held_packet.buf != NULL)
-            {
-                sbufDestroy(held_packet.buf);
-                held_packet.buf = NULL;
-            }
+            discard ipmanipulatorReplayPacket(t, &held_packet, NULL);
             if (held_line != NULL)
             {
                 lineUnref(held_line);
@@ -1511,7 +1385,7 @@ bool synfinsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         flow->phase            = kIpManipulatorSynfinFlowPhaseHoldThird;
         flow->held_wid         = lineGetWID(l);
-        flow->held_packet      = (ipmanipulator_captured_packet_t) {.line = l, .buf = buf};
+        flow->held_packet      = ipmanipulatorKeepPacket(l, buf);
         flow->hold_generation  = ipmanipulatorAllocateFlowGeneration(state);
         flow->hold_timer_armed = true;
 
@@ -1548,16 +1422,7 @@ bool synfinsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                    "held packet state",
                                                    lineGetWID(l),
                                                    held_line != NULL ? lineGetWID(held_line) : kInvalidWID);
-            if (held_line != NULL && held_packet.buf != NULL)
-            {
-                ipmanipulatorForwardCapturedPacketNormal(t, held_line, held_packet.buf);
-                held_packet.buf = NULL;
-            }
-            else if (held_packet.buf != NULL)
-            {
-                sbufDestroy(held_packet.buf);
-                held_packet.buf = NULL;
-            }
+            discard ipmanipulatorReplayPacket(t, &held_packet, NULL);
             if (held_line != NULL)
             {
                 lineUnref(held_line);

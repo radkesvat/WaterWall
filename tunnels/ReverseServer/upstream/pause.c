@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseserverTunnelUpStreamPause(tunnel_t *t, line_t *reverse_line)
+void reverseserverTunnelUpStreamPause(tunnel_t *t, line_t *line)
 {
-    reverseserverSetOutputPaused(t, reverse_line, true);
+    reverseserverSetOutputPaused(t, line, true);
 }

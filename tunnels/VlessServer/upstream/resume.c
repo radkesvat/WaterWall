@@ -28,20 +28,12 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (bufferqueueGetEntryCount(&ls->pending_down) != 0 && ! vlessserverDrainResponse(t, l, false))
-    {
-        return;
-    }
-    ls = lineGetState(l, t);
-    if (ls->response_paused)
-        return;
-
     if (ls->phase == kVlessServerPhaseUdp)
     {
         line_t *remote_l = ls->udp_remote_line;
-        if (LIKELY(remote_l != NULL && lineIsAlive(remote_l)))
+        if (remote_l != NULL)
         {
-            discard lineCallWithRef(remote_l, tunnelNextUpStreamResume, t);
+            tunnelNextUpStreamResume(t, remote_l);
         }
     }
 }

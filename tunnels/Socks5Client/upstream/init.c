@@ -12,7 +12,7 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! socks5clientApplyTargetContext(t, l)))
     {
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, NULL);
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
@@ -35,8 +35,8 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && socks5clientHasLineState(t, l))
-        discard socks5clientSendGreeting(t, l, ls);
+    tunnelNextUpStreamInit(t, l);
+    socks5clientSendGreeting(t, l, ls);
 }
 
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate)

@@ -21,21 +21,12 @@ int tunnelsAbortTrojanServerClosingInitCase(void)
     {
         return kAbortCaseAllocationFailed;
     }
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
+    line_t *l = tunnelsAbortPacketLine(t, NULL);
     if (l == NULL)
-    {
-        tunnelDestroy(t);
         return kAbortCaseAllocationFailed;
-    }
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive                  = true;
-    l->wid                    = 0;
     trojanserver_lstate_t *ls = lineGetState(l, t);
     ls->phase                 = kTrojanServerPhaseClosing;
-    t->fnInitD(t, l);
+    tunnelDownStreamInit(t, l);
 
-    memoryFreeAligned(l);
-    tunnelDestroy(t);
     return 0;
 }

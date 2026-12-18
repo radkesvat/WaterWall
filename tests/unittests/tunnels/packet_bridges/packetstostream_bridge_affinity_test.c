@@ -3,7 +3,7 @@
  * define this suite.
  * Cases: caseDecodedPacketUsesStreamWorker, caseSameWorkerDecodeIsDirect,
  * caseEveryFlowRemainsOnStreamWorker, caseUnrelatedWorkerAdmissionCannotBlockDecode,
- * caseReentrantStreamLineDeathStopsExtraction
+ * caseReceiverCloseStopsDeferredExtraction
  * CTest: waterwall.packetstostream_bridge_affinity_unit
  */
 /*
@@ -15,6 +15,7 @@
 
 #include "devices/device_flow_hash.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 
 enum
 {
@@ -42,11 +43,12 @@ static line_t  *g_last_prev_line;
 static wid_t    g_last_prev_wid;
 static uint32_t g_prev_payload_count;
 
-// Set by the re-entrant-death case: the first delivered packet tears the output
-// stream line down from inside the extraction loop, which is what a packet chain
-// that closes the connection does.
-static bool     g_close_stream_line_on_payload;
-static uint32_t g_stream_line_refcount_during_payload;
+static bool g_close_stream_line_on_payload;
+
+static void closeOnPacket(tunnel_t *t, line_t *l)
+{
+    tunnelCloseFrom(t, l, NULL);
+}
 
 static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -54,7 +56,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     g_last_prev_line = l;
     // The right packet line on the wrong thread is still a defect: everything
     // downstream of here is written assuming it runs as that line's worker.
-    g_last_prev_wid = getWID();
+    g_last_prev_wid = getCurrentWorkerWID();
     ++g_prev_payload_count;
     lineReuseBuffer(l, buf);
 
@@ -62,32 +64,11 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         g_close_stream_line_on_payload = false;
 
-        // Read before the close: the loop must be holding its own reference, or
-        // the line could be freed underneath it by a callback like this one.
-        g_stream_line_refcount_during_payload = twfLineRefCount(g_fixture.stream_line);
-
-        packetstostream_lstate_t *ls = lineGetState(g_fixture.packet_lines[0], g_fixture.p2s);
-        ls->line                     = NULL;
-        g_fixture.stream_line->alive = false;
+        // A terminal on the carrier initiates its own close. Delivery on
+        // this other line must wait for the packet frame to return.
+        tunnelNextUpStreamResume(g_fixture.p2s, g_fixture.stream_line);
+        twfRequire(lineCanStartWork(g_fixture.stream_line, g_fixture.next), "a different line nested");
     }
-}
-
-static void recordNextInit(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-}
-
-static line_t *lineCreateOnWorker(uint32_t lstate_size, wid_t wid)
-{
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + lstate_size);
-
-    twfRequire(l != NULL, "failed to allocate a test line");
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive = true;
-    l->wid   = wid;
-    return l;
 }
 
 static void fixtureSetup(void)
@@ -97,7 +78,6 @@ static void fixtureSetup(void)
     g_last_prev_wid                       = kInvalidWID;
     g_prev_payload_count                  = 0;
     g_close_stream_line_on_payload        = false;
-    g_stream_line_refcount_during_payload = 0;
 
     tosWorkerEnvSetup(&g_fixture.env, kTestWorkers, kTestLargeBufferSize, kTestSmallBufferSize);
 
@@ -110,45 +90,34 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.p2s, g_fixture.next);
 
     g_fixture.prev->fnPayloadD = recordPrevPayload;
-    g_fixture.next->fnInitU    = recordNextInit;
+    g_fixture.next->fnResumeU  = closeOnPacket;
+    g_fixture.p2s->fnInitU     = packetstostreamTunnelUpStreamInit;
+    g_fixture.p2s->fnPayloadD  = packetstostreamTunnelDownStreamPayload;
+    g_fixture.p2s->fnFinD      = packetstostreamTunnelDownStreamFinish;
 
     packetstostream_tstate_t *ts = tunnelGetState(g_fixture.p2s);
     ts->packet_validation_level  = kPacketsToStreamPacketValidationNone;
     ts->sensitive_mode           = false;
 
-    g_fixture.chain = memoryAllocateZero(sizeof(tunnel_chain_t) + (sizeof(generic_pool_t *) * kTestWorkers));
-    twfRequire(g_fixture.chain != NULL, "failed to allocate the test chain");
-    g_fixture.chain->workers_count = kTestWorkers;
-    g_fixture.chain->packet_lines  = g_fixture.packet_lines;
-    g_fixture.p2s->chain           = g_fixture.chain;
-
+    ts->transport_offer = kAddressContextTransportTcp;
+    tunnel_t *path[]    = {g_fixture.prev, g_fixture.p2s, g_fixture.next};
+    g_fixture.chain     = twfChainCreateForWorkers(path, 3, true, kTestWorkers);
     for (wid_t wi = 0; wi < kTestWorkers; ++wi)
-    {
-        g_fixture.packet_lines[wi] = lineCreateOnWorker(g_fixture.p2s->lstate_size, wi);
-    }
-
-    // One output stream line on worker 0, exactly as this tunnel's own send side
-    // would have created it, so the decoder's state lookup succeeds.
-    g_fixture.stream_line = lineCreateOnWorker(g_fixture.p2s->lstate_size, 0);
-
-    packetstostream_lstate_t *ls = lineGetState(g_fixture.packet_lines[0], g_fixture.p2s);
-    packetstostreamLinestateInitialize(ls, lineGetBufferPool(g_fixture.packet_lines[0]));
-    ls->line = g_fixture.stream_line;
+        g_fixture.packet_lines[wi] = tunnelchainGetWorkerPacketLine(g_fixture.chain, wi);
+    tunnelNextUpStreamInit(g_fixture.prev, g_fixture.packet_lines[0]);
+    tosPumpWorker(&g_fixture.env, 0);
+    const packetstostream_lstate_t *ls = lineGetState(g_fixture.packet_lines[0], g_fixture.p2s);
+    g_fixture.stream_line              = ls->line;
+    twfRequire(g_fixture.stream_line != NULL, "the owner did not open a carrier");
+    lineRef(g_fixture.stream_line);
 }
 
 static void fixtureTeardown(void)
 {
-    packetstostream_lstate_t *ls = lineGetState(g_fixture.packet_lines[0], g_fixture.p2s);
-
-    packetstostreamLinestateDestroy(ls);
-
-    twfLineDestroy(g_fixture.stream_line);
-    for (wid_t wi = 0; wi < kTestWorkers; ++wi)
-    {
-        twfLineDestroy(g_fixture.packet_lines[wi]);
-    }
-
-    memoryFree(g_fixture.chain);
+    packetstostreamTunnelOnWorkerQuiesce(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
+    twfReleaseObservedLine(g_fixture.stream_line);
+    twfChainDestroy(g_fixture.chain);
     tunnelDestroy(g_fixture.next);
     tunnelDestroy(g_fixture.prev);
     tunnelDestroy(g_fixture.p2s);
@@ -208,12 +177,11 @@ static void feedDownstreamPacket(uint16_t src_port)
     sbufSetLength(buf, kTestPacketLength);
     buildIpv4(sbufGetMutablePtr(buf), 0x0A000001U, src_port, 0xC0000201U, 443);
 
-    packetstostreamTunnelDownStreamPayload(g_fixture.p2s, g_fixture.stream_line, buf);
+    tunnelPrevDownStreamPayload(g_fixture.next, g_fixture.stream_line, buf);
     discard tosSetCurrentWorker(previous);
 }
 
-// Two complete packets in one read, so the extraction loop has a second packet
-// left to decode after the first one's delivery callback returns.
+// Two packets in one read exercise deferred continuation after the first handoff.
 static void feedTwoDownstreamPackets(uint16_t first_port, uint16_t second_port)
 {
     const wid_t previous = tosSetCurrentWorker(0);
@@ -226,7 +194,7 @@ static void feedTwoDownstreamPackets(uint16_t first_port, uint16_t second_port)
     buildIpv4(raw, 0x0A000001U, first_port, 0xC0000201U, 443);
     buildIpv4(raw + kTestPacketLength, 0x0A000001U, second_port, 0xC0000201U, 443);
 
-    packetstostreamTunnelDownStreamPayload(g_fixture.p2s, g_fixture.stream_line, buf);
+    tunnelPrevDownStreamPayload(g_fixture.next, g_fixture.stream_line, buf);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -339,42 +307,26 @@ static void caseUnrelatedWorkerAdmissionCannotBlockDecode(void)
     fixtureTeardown();
 }
 
-/*
- * Delivering a decoded packet runs an inter-tunnel callback, and that callback
- * may close the outer stream line before the loop has finished decoding the
- * read. The loop must hold its own reference across the callback and stop as
- * soon as the line is gone, instead of reading parser state that no longer has
- * an owner.
- */
-static void caseReentrantStreamLineDeathStopsExtraction(void)
+static void caseReceiverCloseStopsDeferredExtraction(void)
 {
-    twfSetCase("a stream line closed inside a decoded-packet callback stops extraction");
+    twfSetCase("carrier close from a packet receiver cancels deferred extraction");
     tosResetProcessApi(true);
     fixtureSetup();
-
-    // Even a flow hashing elsewhere is delivered synchronously, so its callback
-    // can close the normal stream while the parser retains another packet.
     const uint16_t port = portForAffinityWid(2);
-
-    // Baseline first: without a close, one read of two packets really does
-    // deliver two. Otherwise the assertion below would hold for the wrong reason.
+    g_fixture.next->fnResumeU = twfNextResume;
     feedTwoDownstreamPackets(port, port);
-    twfRequireEqualU32(g_prev_payload_count, 2, "the fixture did not put two decodable packets in one read");
+    pumpAllWorkers();
+    twfRequireEqualU32(g_prev_payload_count, 2, "the baseline read lost a complete packet");
 
     g_prev_payload_count = 0;
-
+    g_fixture.next->fnResumeU      = closeOnPacket;
     g_close_stream_line_on_payload = true;
     feedTwoDownstreamPackets(port, port);
-
-    twfRequireEqualU32(g_prev_payload_count, 1, "extraction continued after the stream line was closed");
-    twfRequire(g_stream_line_refcount_during_payload >= 2,
-               "the extraction loop did not hold a reference across the delivery callback");
-
+    twfRequire(! lineIsAlive(g_fixture.stream_line), "the owner did not settle the receiver close");
+    twfRequireEqualU32(g_prev_payload_count, 1, "extraction continued after closure");
     pumpAllWorkers();
-    twfRequireEqualU32(g_prev_payload_count, 1, "a packet was still delivered after the stream line was closed");
+    twfRequireEqualU32(g_prev_payload_count, 1, "the old stream delivered into a replacement");
 
-    // The undecoded second packet is released with the parser, so leaks are only
-    // meaningful once the fixture's line state is destroyed.
     fixtureTeardown();
     twfRequireNoLeakedBuffers();
 }
@@ -385,7 +337,7 @@ int main(void)
     caseSameWorkerDecodeIsDirect();
     caseEveryFlowRemainsOnStreamWorker();
     caseUnrelatedWorkerAdmissionCannotBlockDecode();
-    caseReentrantStreamLineDeathStopsExtraction();
+    caseReceiverCloseStopsDeferredExtraction();
 
     printf("packetstostream_bridge_affinity_test: all cases passed\n");
     return 0;

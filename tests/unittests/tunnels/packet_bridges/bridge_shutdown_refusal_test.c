@@ -15,6 +15,7 @@
 #include "PacketsToConnection/structure.h"
 #endif
 #include "engine_runtime.h"
+#include "fixtures/managed_lines.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/stats.h"
 #include "test_assert.h"
@@ -163,10 +164,8 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
                 "CTP owner drain did not preserve source-owned normal line state");
         require(bufferqueueGetLength(&ls->pending_queue) == (udp_init_scenario ? 0 : 19),
                 "CTP released source-owned pending lifetime early");
-        tunnelNextUpStreamFinish(source, normal_line);
-        require(lineIsAlive(normal_line), "CTP destroyed its borrowed normal line");
+        tunnelCloseFrom(source, normal_line, NULL);
         require(neighbor_finishes == 0, "CTP reflected a Finish during source settlement");
-        lineDestroy(normal_line);
         require(state->active_lines[wid] == NULL, "source Finish retained CTP inventory");
 #else
         ptc_tstate_t *state = tunnelGetState(bridge);
@@ -209,7 +208,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     {
         /* Init acquires its engine scope itself, then schedules outside it. */
         wwLwipEngineLeave(engine, previous);
-        normal_line = lineCreate(tunnelchainGetLinePools(chain), kOwner);
+        normal_line = lineCreateForTunnel(source, kOwner);
         require(normal_line != NULL, "UDP normal line creation failed");
         lineRef(normal_line); /* Fixture reference survives source-owned destruction. */
         address_context_t *destination = lineGetDestinationAddressContext(normal_line);
@@ -242,14 +241,20 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     require(pcb != NULL && pcbUsed() == pcb_baseline + 1, "PCB allocation did not charge once");
     pcb->state = ESTABLISHED;
     TCP_REG_ACTIVE(pcb);
-    normal_line = lineCreate(tunnelchainGetLinePools(chain), kOwner);
+#if TEST_CONNECTION_TO_PACKETS
+    normal_line = lineCreateForTunnel(source, kOwner);
+    wwLwipEngineLeave(engine, previous);
+    tunnelNextUpStreamInit(source, normal_line);
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Init");
+#else
+    normal_line = lineCreateForTunnel(bridge, kOwner);
+#endif
     require(normal_line != NULL, "normal line creation failed");
     lineRef(normal_line); /* Fixture reference survives logical destruction. */
     retained_buffer = bufferpoolGetSmallBuffer(lineGetBufferPool(normal_line));
     sbufSetLength(retained_buffer, 19);
 #if TEST_CONNECTION_TO_PACKETS
     ctp_lstate_t *ls = lineGetState(normal_line, bridge);
-    ctpLinestateInitialize(ls, bridge, normal_line, kCtpLineKindTcp);
     ls->engine   = engine;
     ls->tcp_pcb  = pcb;
     ls->flow_key = (ctp_flow_key_t) {.local_port = 40001, .remote_port = 80, .protocol = IP_PROTO_TCP};
@@ -273,7 +278,9 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #else
     ptc_lstate_t *ls = lineGetState(normal_line, bridge);
     ptcLinestateInitialize(ls, bridge, normal_line, kPtcLineKindTcp, pcb);
-    ls->next_init_sent = true;
+    wwLwipEngineLeave(engine, previous);
+    require(ptcEnsureNextInit(bridge, normal_line, ls), "service Init refused");
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after service Init");
     ptcReserveWriteSlots(ls);
     ptcAckQueuePushBack(ls, retained_buffer, 19);
     ptcPauseQueuePushBack(ls, retained_buffer);
@@ -300,6 +307,16 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     atomicStoreExplicit(&callback_returned, true, memory_order_release);
 }
 
+static void initFixtureTcp(tunnel_t *t, line_t *l)
+{
+    require(wwLwipEngineCurrent() == NULL, "a normal Init ran inside the engine");
+#if TEST_CONNECTION_TO_PACKETS
+    ctpLinestateInitialize(lineGetState(l, t), t, l, kCtpLineKindTcp);
+#else
+    require(t == next && l == normal_line, "unexpected service Init");
+#endif
+}
+
 static void setupBridge(void)
 {
     source = tunnelCreate(NULL, 0, 0);
@@ -309,7 +326,7 @@ static void setupBridge(void)
     bridge = tunnelCreate(NULL, sizeof(ctp_tstate_t), sizeof(ctp_lstate_t));
     require(bridge != NULL, "CTP fixture construction failed");
     bridge->fnFinU      = ctpTunnelUpStreamFinish;
-    bridge->fnInitU     = ctpTunnelUpStreamInit;
+    bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpStreamInit : initFixtureTcp;
     ctp_tstate_t *state = tunnelGetState(bridge);
     require(ctpFlowRegistryInitialize(state), "CTP registry initialization failed");
     state->netifs_count   = 2;
@@ -342,35 +359,28 @@ static void setupBridge(void)
             "CTP gate setup failed");
     source->fnFinD = finished;
 #else
-    static node_t node;
+    static node_t node = {.type = (char *) "PacketsToConnection"};
     bridge = ptcTunnelCreate(&node);
     require(bridge != NULL, "PTC fixture construction failed");
     ptcTunnelOnStart(bridge);
+    next->fnInitU = initFixtureTcp;
     next->fnFinU = finished;
 #endif
-    tunnelBind(source, bridge);
     tunnelBind(bridge, next);
-    chain = tunnelchainCreate(2);
-    require(chain != NULL, "chain creation failed");
-    chain->sum_line_state_size = bridge->lstate_size;
 #if TEST_CONNECTION_TO_PACKETS
     if (udp_init_scenario)
     {
         tunnel_t *resolver = state->domain_resolver_tunnel;
         tunnelBind(source, resolver);
         tunnelBind(resolver, bridge);
-        resolver->chain       = chain;
-        resolver->chain_index = 1;
-        bridge->chain_index   = 2;
-        next->chain_index     = 3;
-        bridge->lstate_offset = resolver->lstate_size;
-        chain->sum_line_state_size += resolver->lstate_size;
+        tunnel_t *path[] = {source, resolver, bridge, next};
+        chain            = twfChainCreateForWorkers(path, 4, true, 2);
+        return;
     }
 #endif
-    chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
-    require(chain->finalized, "chain finalization failed");
-    source->chain = bridge->chain = next->chain = chain;
+    tunnelBind(source, bridge);
+    tunnel_t *path[] = {source, bridge, next};
+    chain            = twfChainCreateForWorkers(path, 3, true, 2);
 }
 
 static void runScenario(bool accepted_success, bool udp, bool refuse)

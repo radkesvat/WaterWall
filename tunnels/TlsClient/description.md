@@ -209,16 +209,14 @@ Timed eligibility starts at the first Est by default. Explicit `wait-for-est:
 false` permits output scheduling before Est. Later buffering may combine writes
 or change spacing on the wire; neither mode promises TCP packet boundaries.
 
-The helper borrows the same line and uses its own bounded FIFO: 8 MiB logical
-bytes, 8 MiB capacity charge, and 1,024 jobs. Reentry, Finish, and shutdown use
-StreamFragmenter's normal ordering and cleanup. When configured, StreamFragmenter receives the final
-TLS ciphertext as a separate handoff. StreamFragmenter discards fragments still in its queue when it
-receives Finish. The helper releases its own
-pressure at its low watermarks, and combines it with the latest received pressure before resuming its source. When
-shaping and the startup wait have finished and retained work has drained, it
-destroys its line state and permanently bypasses itself. TlsClient remains active
-for TLS processing. This budget is separate from TLS plaintext and
-ciphertext-shaping storage. TlsClient still blocks whole-chain splice eligibility.
+The helper borrows the same line. Its own FIFO allows 8 MiB of logical
+bytes, 8 MiB of capacity charge and 1,024 jobs. The first slice waits for
+any close queued during Est. Finish cancels retained fragments. A local
+pressure release waits for feedback from the last write and respects a
+received Pause. Once startup, shaping, pressure and queued work have
+settled, the helper clears its shaping state and forwards later events
+transparently, including Finish. TlsClient remains active. Its plaintext
+and record-shaping budgets are separate, and it blocks whole-chain splice.
 
 `tls13-record-shaping` can be used with `fragment`: its record padding and
 delays run first, followed by StreamFragmenter. The raw ClientHello-generation
@@ -281,9 +279,10 @@ including during advisory Pause. In ordinary TLS, BoringSSL can complete the han
 is handing its final flight to the transport. A cleartext `Finish` during that handoff sends the rest of the
 flight before draining accepted plaintext. An incomplete handshake cancels the retained plaintext.
 
-During this synchronous drain, TlsClient discards downstream Payload, Est, Pause and Resume. It releases
-TLS state and forwards `Finish` before returning. A wire-side `Finish` cancels and discards queued output
-and finishes the cleartext side if still open.
+During this drain TlsClient discards new downstream input and notifications.
+It releases TLS state and submits `Finish` behind accepted output. Delivery
+may be queued. A wire-side `Finish` cancels retained output and finishes
+only the cleartext side if still open.
 
 Delay shaping is rejected for internal handshake-takeover users such as `RealityClient`, because raw takeover cannot
 inherit a pending delayed TLS record. Padding-only shaping remains compatible when the takeover boundary is empty.
@@ -586,11 +585,12 @@ Important note:
 This path is used by internal owners such as `RealityClient`; it has no JSON setting:
 
 - `tlsclientTunnelEnableHandshakeTakeover()` enables record-bounded takeover input.
+- `tlsclientTunnelRejectTakeover()` reports refusal from the handshake-ready callback so TlsClient can close its own path.
 - `tlsclientTunnelGetHandshakeBinding()` captures the negotiated binding while BoringSSL is retained. Its client random
   is the emitted ClientHelloOuter random, including when real ECH is accepted.
 - `tlsclientTunnelDeinitAfterHandshake()` performs the TLS 1.2-only immediate release.
 - `tlsclientTunnelBeginTakeoverDrain()` starts TLS 1.3 external post-handshake dispatch and returns accumulated raw bytes.
-- `tlsclientTunnelConsumePostHandshakeRecord()` consumes one complete TLS 1.3 record and flushes generated protocol output.
+- `tlsclientTunnelConsumePostHandshakeRecord()` consumes one TLS 1.3 record and submits generated output. On Close or Fatal the owner must close its own path.
 - `tlsclientTunnelCompleteTakeover()` releases retained TLS state and enters raw pass-through.
 
 TLS 1.3 callers must not use the immediate TLS 1.2 release API.
@@ -621,11 +621,15 @@ The connector can buffer the ClientHello until the actual socket connect complet
 
 On a live, continuing line, `TlsClient` immediately forwards every downstream transport `Est`, including
 repeated notifications in ordinary and takeover modes. TLS readiness depends on handshake completion.
-The dedicated takeover callback registered with `tlsclientTunnelEnableHandshakeTakeover()` runs once
-at the validated TLS record boundary. Completing the handshake never generates an extra `Est`.
+The completion callback registered with `tlsclientTunnelEnableHandshakeTakeover()`
+runs once inside TlsClient at the validated TLS record boundary. Later wire bytes
+stay outside BoringSSL. The owner can accept or reject the takeover. TlsClient
+checks that result on return. TLS completion and later Reality activation do
+not emit an extra `Est`.
 
 Payload may arrive after adjacent Init, before transport Est or TLS completion. Each line can retain
 up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+The node applies these limits to plaintext submitted during another write when the worker delivers it.
 Exceeding either limit closes the connection and releases retained buffers. After the handshake,
 `SSL_write()` processes queued plaintext in order without waiting for wire Resume. Local shaping can
 still delay the next write. New input waits behind the active head and older queued bytes.
@@ -653,11 +657,10 @@ reservations use the ordinary copying path. The hook preserves record padding an
 Port `RadkesvatPatches/record_write_buffer_callbacks.patch` after the record-padding patch on every BoringSSL update.
 The [BoringSSL update notes](my%20notes.txt) describe the API, symbol-prefix entry, ownership rules and required checks.
 
-If `SSL_write()` or BIO flushing fails:
-
-- line state is destroyed first
-- upstream `Finish` is sent
-- downstream `Finish` is sent
+A fatal TLS or BIO failure requests close from `TlsClient`. Its cleanup
+releases local state and the dispatcher sends `Finish` to any initialized
+neighbors. A received `Finish` continues only away from its sender. The
+node borrows the normal line.
 
 #### Downstream payload behavior
 
@@ -695,8 +698,8 @@ The observable policy is:
 
 - upstream normal `Finish`: free TLS state and forward `Finish` only to the next node
 - downstream raw transport `Finish`: free TLS state and forward `Finish` only to the previous node
-- an authenticated peer `close_notify` closes both directions immediately without a reply or failure warning
-- fatal TLS, certificate, record, `SSL_write()`, or BIO failure: close every initialized direction immediately
+- an authenticated peer `close_notify` requests close without a reply or failure warning
+- fatal TLS, certificate, record authentication, `SSL_write()` or BIO failures close every initialized direction
 - TLS 1.2 handshake takeover: release TLS state without closing the underlying line, then continue as raw pass-through
 - TLS 1.3 handshake takeover: retain TLS state during authenticated handoff, process complete post-handshake records,
   then release it only when the owner completes takeover

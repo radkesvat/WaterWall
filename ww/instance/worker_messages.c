@@ -170,13 +170,44 @@ static timed_worker_msg_t *getTimedWorkerMessage(WorkerMessageCallback cb, Worke
     return msg;
 }
 
+typedef struct
+{
+    WorkerMessageCleanupCallback   cleanup;
+    void                          *arg1, *arg2, *arg3;
+    worker_message_cancel_reason_e reason;
+} worker_cancel_t;
+
+static void invokeCancellation(void *context)
+{
+    worker_cancel_t *cancel = context;
+    cancel->cleanup(cancel->arg1, cancel->arg2, cancel->arg3, cancel->reason);
+}
+
+static void cancelMessage(WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2, void *arg3,
+                          worker_message_cancel_reason_e reason)
+{
+    if (cleanup == NULL)
+        return;
+
+    /* Synchronous refusal can run on a different worker, with its own
+     * stack and socket obligations. It cannot borrow the target's loop. */
+    worker_t *caller = tryGetCurrentWorker();
+    if (caller == NULL || caller->loop == NULL)
+    {
+        cleanup(arg1, arg2, arg3, reason);
+        return;
+    }
+    worker_cancel_t cancel = {cleanup, arg1, arg2, arg3, reason};
+    wloopInvokeControlCallback(caller->loop, invokeCancellation, &cancel);
+}
+
 static void runQueuedWorkerMessageCleanup(queued_worker_msg_t *msg, worker_message_cancel_reason_e reason)
 {
     if (msg != NULL && msg->cleanup != NULL)
     {
         WorkerMessageCleanupCallback cleanup = msg->cleanup;
         msg->cleanup                         = NULL;
-        cleanup(msg->base.arg1, msg->base.arg2, msg->base.arg3, reason);
+        cancelMessage(cleanup, msg->base.arg1, msg->base.arg2, msg->base.arg3, reason);
     }
 }
 
@@ -372,10 +403,7 @@ static bool workerMessageRejectUndeliverable(wid_t wid, WorkerMessageCleanupCall
          workerWIDForLog(getWID()),
          (unsigned long long) getTID());
 
-    if (cleanup != NULL)
-    {
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelTargetUnavailable);
-    }
+    cancelMessage(cleanup, arg1, arg2, arg3, kWorkerMessageCancelTargetUnavailable);
     return true;
 }
 
@@ -448,7 +476,10 @@ void workerMessagesCloseAdmissionAndDetach(worker_t *worker, wloop_t **loop, wor
     *loop  = worker->loop;
     *queue = worker->message_queue;
     if (*loop != NULL)
+    {
         (*loop)->message_owner = NULL;
+        (*loop)->on_boundary   = NULL;
+    }
     worker->loop          = NULL;
     worker->message_queue = NULL;
     mutexUnlock(&worker->control_mutex);
@@ -618,10 +649,7 @@ static worker_message_submit_result_e sendWorkerMessageForceQueueTransactional(w
     worker_t *worker = getWorker(wid);
     if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed)))
     {
-        if (refusal_cleanup != NULL)
-        {
-            refusal_cleanup(arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
-        }
+        cancelMessage(refusal_cleanup, arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
         return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
     }
 
@@ -846,10 +874,7 @@ static worker_message_submit_result_e sendWorkerMessageTimedTransactional(wid_t 
     worker_t *worker = getWorker(wid);
     if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed)))
     {
-        if (refusal_cleanup != NULL)
-        {
-            refusal_cleanup(arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
-        }
+        cancelMessage(refusal_cleanup, arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
         return retain_on_refusal ? kWorkerMessageSubmitRejectedCallerRetains : kWorkerMessageSubmitRejectedCleanupRan;
     }
 

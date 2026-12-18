@@ -1,14 +1,17 @@
 /*
  * Covers: keepalive splice.
  * Cases: testWatchdogTimeout, testWatchdogReplies, testWatchdogPauseAndEst, testWatchdogSettings,
- * testLargeFrameBoundaries, testOrdinaryAndLarge, testEncodeCloseAndLimits, testControlAndRejection; the
+ * testLargeFrameBoundaries, testOrdinaryAndLarge, testEncodeClose, testControlAndRejection; the
  * driver lists the remaining cases
  * CTest: waterwall.keepaliveclient_no_splice_unit; waterwall.keepaliveclient_splice_unit;
  * waterwall.keepaliveserver_no_splice_unit; waterwall.keepaliveserver_splice_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 #include "loggers/network_logger.h"
+#include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 
 #ifdef TEST_KEEPALIVE_SERVER
 #include "KeepAliveServer/interface.h"
@@ -17,11 +20,9 @@
 #define nodeCreate      keepaliveserverTunnelCreate
 #define nodeState       keepaliveserver_lstate_t
 #define framePrefix     kKeepAliveServerFramePrefixSize
-#define reentryBytes    kKeepAliveServerMaxReentryBytes
-#define reentryCharge   kKeepAliveServerMaxReentryCharge
 #define readChargeLimit kKeepAliveServerReadChargeLimit
-#define encode(t, l, b) keepaliveserverTunnelDownStreamPayload(t, l, b)
-#define decode(t, l, b) keepaliveserverTunnelUpStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelDownStreamPayload(t, l, b)
+#define decode(t, l, b) tunnelUpStreamPayload(t, l, b)
 #else
 #include "KeepAliveClient/interface.h"
 #include "KeepAliveClient/structure.h"
@@ -29,11 +30,9 @@
 #define nodeCreate      keepaliveclientTunnelCreate
 #define nodeState       keepaliveclient_lstate_t
 #define framePrefix     kKeepAliveFramePrefixSize
-#define reentryBytes    kKeepAliveMaxReentryBytes
-#define reentryCharge   kKeepAliveMaxReentryCharge
 #define readChargeLimit kKeepAliveReadChargeLimit
-#define encode(t, l, b) keepaliveclientTunnelUpStreamPayload(t, l, b)
-#define decode(t, l, b) keepaliveclientTunnelDownStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelUpStreamPayload(t, l, b)
+#define decode(t, l, b) tunnelDownStreamPayload(t, l, b)
 #endif
 
 #include <unistd.h>
@@ -54,10 +53,9 @@ static void captureDiagnostic(int level, const char *text, int length)
 }
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
-static tunnel_chain_t   chain;
+static tunnel_chain_t  *chain;
 static line_t          *line;
 static uint8_t          wire[2 * kExpectedChunkBytes + 1024], plain[2 * kExpectedChunkBytes + 1024];
 static size_t           wire_length, plain_length, measured_reads;
@@ -65,10 +63,10 @@ static unsigned         wire_calls, plain_calls, finishes, inits;
 static bool             measuring, fail_queue, inject_encode, inject_decode, close_output, require_splice;
 static sbuf_t          *expected_identity;
 static bool             pause_output;
-static unsigned         encode_overflow;
 static bool             inject_large_decode;
 static bool             inject_stream_suffix;
 static bool             inject_ping;
+static bool             queue_ranges;
 static unsigned         up_pauses, up_resumes, down_pauses, down_resumes;
 static unsigned         pause_wire_at;
 #ifndef TEST_KEEPALIVE_SERVER
@@ -145,16 +143,9 @@ static void init(tunnel_t *t, line_t *l)
 
 static void finish(tunnel_t *t, line_t *l)
 {
+    discard t;
+    twfRequire(lineIsAlive(l), "retired line received a second Finish");
     ++finishes;
-    if (t == prev)
-        lineDestroy(l);
-}
-
-static void closeFromOutput(line_t *l)
-{
-    /* The previous endpoint owns this normal line; close toward next only. */
-    tunnelUpStreamFin(node, l);
-    lineDestroy(l);
 }
 
 static void pauseControlOutput(line_t *l)
@@ -223,37 +214,49 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
         inject_encode = false;
         encode(node, l, ordinary("Z", 1));
     }
-    if (encode_overflow != 0)
-    {
-        unsigned mode   = encode_overflow;
-        encode_overflow = 0;
-        nodeState *ls   = lineGetState(l, node);
-        if (mode == 1)
-        {
-            sbuf_t *pending = bufferpoolGetBestFit(env.pool, reentryBytes, 128);
-            sbufSetLength(pending, reentryBytes);
-            memoryZero(sbufGetMutablePtr(pending), sbufGetLength(pending));
-            encode(node, l, pending);
-            twfRequire(bufferqueueGetLength(&ls->write_reentry) == reentryBytes,
-                       "encoder refused exact reentry byte limit");
-        }
-        else
-        {
-            const size_t active    = ls->write_active != NULL ? sbufGetQueueCharge(ls->write_active) : 0;
-            const size_t available = reentryCharge - active;
-            sbuf_t      *pending   = twfTrackAcquired(sbufCreateWithPadding(available - 128, 64));
-            sbufSetLength(pending, 1);
-            sbufWrite(pending, "Q", 1);
-            twfRequire(sbufGetQueueCharge(pending) == available, "charge fixture geometry changed");
-            encode(node, l, pending);
-            twfRequire(bufferqueueGetCharge(&ls->write_reentry) + active == reentryCharge &&
-                           (mode != 3 || ls->write_active != NULL),
-                       "encoder refused exact reentry charge limit");
-        }
-        encode(node, l, ordinary("X", 1));
-    }
     if (close_output)
-        closeFromOutput(l);
+        tunnelCloseFrom(t, l, NULL);
+}
+
+/* Each queued buffer has its own delivery decision. */
+typedef struct
+{
+    bool reject, committed, settled, delivered;
+} range_grant_t;
+
+static range_grant_t grants[2];
+
+static bool commitRange(void *context)
+{
+    range_grant_t *grant = context;
+    twfRequire(! grant->committed && ! grant->settled, "late or repeated range commit");
+    grant->committed = true;
+    return ! grant->reject;
+}
+
+static void settleRange(void *context, bool delivered)
+{
+    range_grant_t *grant = context;
+    twfRequire(! grant->settled && delivered == (grant->committed && ! grant->reject),
+               "range settled twice or reached the reader without a grant");
+    grant->settled   = true;
+    grant->delivered = delivered;
+}
+
+static void submitRange(line_t *l, sbuf_t *buf, range_grant_t *grant)
+{
+    const tunnel_payload_delivery_t delivery = {.context = grant, .commit = commitRange, .settle = settleRange};
+#ifdef TEST_KEEPALIVE_SERVER
+    tunnel_t  *sender   = prev;
+    const bool upstream = true;
+#else
+    tunnel_t  *sender   = next;
+    const bool upstream = false;
+#endif
+    bool                          marker = false;
+    const tunnel_payload_result_t result = tunnelSubmitPayload(sender, l, upstream, buf, &marker, &delivery);
+    twfRequire(result == kTunnelPayloadQueued && marker && ! grant->committed && ! grant->settled,
+               "reader entry or settlement escaped the FIFO");
 }
 
 static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -270,6 +273,24 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     plain_length += length;
     ++plain_calls;
     lineReuseBuffer(l, buf);
+    if (queue_ranges)
+    {
+        queue_ranges = false;
+        for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
+        {
+#ifdef TEST_KEEPALIVE_SERVER
+            tunnelDownStreamPause(prev, l);
+#else
+            tunnelUpStreamPause(next, l);
+#endif
+        }
+        const uint8_t frames[] = {0, 0, 0, 2, 1, 'B', 0, 0, 0, 2, 1, 'C'};
+        submitRange(l, ordinary(frames, 6), &grants[0]);
+        submitRange(l, ordinary(frames + 6, 6), &grants[1]);
+        nodeState *ls = lineGetState(l, node);
+        twfRequire(! finishes && plain_calls == 1 && spliceframereaderLength(&ls->input) == 0,
+                   "queued bytes reached the reader before delivery");
+    }
     if (pause_output)
     {
 #ifdef TEST_KEEPALIVE_SERVER
@@ -299,13 +320,12 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetLength(oversized, sizeof(nested));
         memoryCopy(sbufGetMutablePtr(oversized), nested, sizeof(nested));
         decode(node, l, oversized);
-        twfRequire(lineIsAlive(l), "nested input was refused before beneficial charge settlement");
         nodeState *ls = lineGetState(l, node);
-        twfRequire(plain_calls == 1 && spliceframereaderCharge(&ls->reader) <= readChargeLimit,
-                   "nested input reentered delivery or retained oversized storage");
+        twfRequire(plain_calls == 1 && spliceframereaderLength(&ls->input) == 0,
+                   "queued input entered the active reader");
     }
     if (close_output)
-        closeFromOutput(l);
+        tunnelCloseFrom(t, l, NULL);
 }
 
 static void setupWithSettings(const char *settings)
@@ -315,13 +335,12 @@ static void setupWithSettings(const char *settings)
     wire_calls = plain_calls = finishes = inits = 0;
     measuring = inject_encode = inject_decode = close_output = require_splice = false;
     pause_output                                                              = false;
-    encode_overflow                                                           = 0;
     inject_ping                                                               = false;
     inject_large_decode                                                       = false;
     inject_stream_suffix                                                      = false;
-    up_pauses = up_resumes = down_pauses = down_resumes                       = 0;
-    pause_wire_at                                                             = 0;
-    expected_identity                                                         = NULL;
+    up_pauses = up_resumes = down_pauses = down_resumes = 0;
+    pause_wire_at                                       = 0;
+    expected_identity                                   = NULL;
 #ifndef TEST_KEEPALIVE_SERVER
     inject_pong = false;
 #endif
@@ -341,12 +360,9 @@ static void setupWithSettings(const char *settings)
 #endif
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    memoryZero(&chain, sizeof(chain));
-    chain.supports_splice = WW_HAVE_SPLICE;
-    node->chain           = &chain;
-    prev->chain_index     = 0;
-    node->chain_index     = 1;
-    next->chain_index     = 2;
+    tunnel_t *path[]       = {prev, node, next};
+    chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnFinD = next->fnFinU = finish;
     next->fnInitU               = init;
     prev->fnEstD                = noop;
@@ -359,11 +375,9 @@ static void setupWithSettings(const char *settings)
     next->fnPayloadU = captureWire;
     prev->fnPayloadD = capturePlain;
 #endif
-    twfLinePoolSetup(&lines, node->lstate_size, 4);
-    line = twfLinePoolCreateLine(&lines);
+    line = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    lineRef(line);
-    tunnelUpStreamInit(node, line);
+    tunnelNextUpStreamInit(prev, line);
 }
 
 static void setup(void)
@@ -375,15 +389,12 @@ static void teardown(void)
 {
     fail_queue = false;
     if (lineIsAlive(line))
-    {
-        tunnelUpStreamFin(node, line);
-        lineDestroy(line);
-    }
+        tunnelCloseFrom(prev, line, NULL);
     twfRequireLineStateZeroed(line, node, "KeepAlive retained line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "KeepAlive leaked line references");
-    lineUnref(line);
+    twfReleaseObservedLine(line);
     twfRequireNoLeakedBuffers();
-    twfLinePoolTeardown(&lines);
+    twfChainDestroy(chain);
     tunnelDestroy(prev);
     tunnelDestroy(next);
 #ifdef TEST_KEEPALIVE_SERVER
@@ -400,14 +411,13 @@ static void teardown(void)
 static void testDatagramRefusal(void)
 {
     setup();
-    line_t *datagram = twfLinePoolCreateLine(&lines);
-    lineRef(datagram);
+    line_t *datagram = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(datagram), kAddressContextTransportUdp);
-    tunnelUpStreamInit(node, datagram);
+    tunnelNextUpStreamInit(prev, datagram);
     twfRequire(inits == 1 && finishes == 1 && ! lineIsAlive(datagram),
                "KeepAlive admitted a UDP-only line or failed to close toward its owner");
     twfRequireLineStateZeroed(datagram, node, "KeepAlive retained incompatible line state");
-    lineUnref(datagram);
+    twfReleaseObservedLine(datagram);
     teardown();
 }
 
@@ -431,6 +441,135 @@ static void tick(uint64_t now)
     keepaliveclient_tstate_t *ts = tunnelGetState(node);
     if (ts->worker_states[0].idle_table != NULL)
         localidletableTestRunExpiry(ts->worker_states[0].idle_table);
+}
+
+static unsigned queued_resumes;
+
+static void queueFeedback(tunnel_t *t, line_t *l)
+{
+    for (unsigned i = 0; i < queued_resumes; ++i)
+        tunnelPrevDownStreamResume(t, l);
+    twfRequire(down_resumes == 0, "feedback reentered the transport");
+}
+
+static void testWatchdogYield(void)
+{
+    for (unsigned i = kTunnelDispatchQuantum - 1; i <= kTunnelDispatchQuantum + 1; ++i)
+    {
+        watchdogSetup(true);
+        keepaliveclient_lstate_t *ls = lineGetState(line, node);
+        next->fnPauseU               = queueFeedback;
+        queued_resumes               = i;
+        tunnelNextUpStreamPause(prev, line);
+        twfRequire(down_resumes == min(i, kTunnelDispatchQuantum), "unexpected feedback delivery at yield");
+        tick(1010);
+        if (i > kTunnelDispatchQuantum)
+        {
+            twfRequire(wire_calls == 0 && ! ls->awaiting_pong && ls->pong_deadline_item == NULL &&
+                           ls->next_ping_at_ms == 1010 && ls->ping_item != NULL,
+                       "a pending delivery started an unsent ping deadline");
+            /* The real loop updates its monotonic clock while delivering the yield.
+             * Keep the idle heap on this fixture's synthetic deadline clock. */
+            keepaliveclient_tstate_t *ts = tunnelGetState(node);
+            localidletableTestSetNowMS(ts->worker_states[0].idle_table, 1010);
+            discard wloopProcessEvents(env.loop, 0);
+            localidletableTestSetNowMS(ts->worker_states[0].idle_table, 1010 + kKeepAlivePingRetryMs);
+            tick(1010 + kKeepAlivePingRetryMs);
+        }
+        twfRequireEqualU32(down_resumes, i, "lost feedback across worker yield");
+        twfRequireEqualU32(wire_calls, 1, "an expired probe was lost or duplicated across feedback");
+        twfRequire(ls->awaiting_pong && ls->pong_deadline_item != NULL, "probe lost its deadline item");
+        teardown();
+    }
+
+    watchdogSetup(true);
+    tick(1010);
+    keepaliveclient_lstate_t *ls = lineGetState(line, node);
+    next->fnPauseU               = queueFeedback;
+    queued_resumes               = kTunnelDispatchQuantum + 1;
+    tunnelNextUpStreamPause(prev, line);
+    /* Independent expiry retires its own slot immediately. One older
+     * Resume targets that slot, but this submitted output targets a live owner. */
+    tunnelPrevDownStreamPayload(node, line, ordinary("Z", 1));
+    twfRequire(plain_calls == 0 && linePendingDispatchCount(line) == 2, "output overtook feedback");
+    tick(1040);
+    twfRequire(lineIsAlive(line) && ! lineTunnelIsAttached(line, node) && ls->pong_deadline_item == NULL &&
+                   finishes == 0 && wire_calls == 1,
+               "deadline did not retire before queued Finish");
+    twfRequireLineStateZeroed(line, node, "independent expiry retained a borrowed slot");
+    keepaliveclient_tstate_t *ts = tunnelGetState(node);
+    localidletableTestSetNowMS(ts->worker_states[0].idle_table, 1040);
+    discard wloopProcessEvents(env.loop, 0);
+    twfRequire(! lineIsAlive(line), "deadline close did not retire this borrowed line");
+    twfRequireEqualU32(finishes, 2, "wrong terminal deliveries after deadline close");
+    twfRequireEqualU32(wire_calls, 1, "watchdog restarted after deadline");
+    twfRequireEqualU32(down_resumes, kTunnelDispatchQuantum, "feedback crossed a retired slot");
+    twfRequire(plain_calls == 1 && plain_length == 1 && plain[0] == 'Z',
+               "queued Finish overtook earlier output to the live owner");
+    twfRequire(localidletableGetItemCount(ts->worker_states[0].idle_table) == 0, "deadline retained an idle handle");
+    teardown();
+}
+
+static void captureSlowPing(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    captureWire(t, l, buf);
+    /* A nested timer installation can refresh the cached clock during the send. */
+    env.loop->cur_hrtime += 100 * 1000U;
+}
+
+static line_t *first_due;
+static bool    reply_at_deadline;
+
+static void captureSweepPing(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    captureWire(t, l, buf);
+    if (first_due == NULL)
+    {
+        first_due                              = l;
+        const uint8_t                   pong[] = {0, 0, 0, 1, 3};
+        const keepaliveclient_lstate_t *ls     = lineGetState(l, node);
+        if (reply_at_deadline)
+            setTime(ls->pong_deadline_ms);
+        tunnelPrevDownStreamPayload(t, l, ordinary(pong, sizeof(pong)));
+        return;
+    }
+
+    const keepaliveclient_lstate_t *first = lineGetState(first_due, node);
+    twfRequire(first_due != l && first->awaiting_pong && first->pong_deadline_item != NULL &&
+                   linePendingDispatchCount(first_due) != 0,
+               "queued Pong ran between due items in a single sweep");
+    /* A timer installation on this other line refreshes the loop clock. */
+    setTime(first->pong_deadline_ms + 1U);
+}
+
+static void testPongDuringSweep(bool at_deadline)
+{
+    watchdogSetup(true);
+    line_t *other = twfObservedLine(prev);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(other), kAddressContextTransportTcp);
+    tunnelNextUpStreamInit(prev, other);
+    tunnelPrevDownStreamEst(next, other);
+    keepaliveclient_tstate_t *ts    = tunnelGetState(node);
+    local_idle_table_t       *table = ts->worker_states[0].idle_table;
+    first_due                       = NULL;
+    reply_at_deadline               = at_deadline;
+    next->fnPayloadU                = captureSweepPing;
+    tick(1010);
+    twfRequire(wire_calls == 2 && first_due != NULL, "equal deadlines missed or repeated a probe");
+    line_t                         *second       = first_due == line ? other : line;
+    const keepaliveclient_lstate_t *first_state  = lineGetState(first_due, node);
+    const keepaliveclient_lstate_t *second_state = lineGetState(second, node);
+    twfRequire(lineIsAlive(first_due) == ! at_deadline && ! first_state->awaiting_pong &&
+                   first_state->pong_deadline_item == NULL && finishes == (at_deadline ? 2U : 0U),
+               "another ping changed the deadline decision for a queued Pong");
+    twfRequire(lineIsAlive(second) && second_state->awaiting_pong &&
+                   localidletableGetItemCount(table) == (at_deadline ? 2U : 3U),
+               "reply canceled the wrong line's watchdog or duplicated the ping");
+    if (lineIsAlive(other))
+        tunnelCloseFrom(prev, other, NULL);
+    twfRequireLineStateZeroed(other, node, "sibling retained KeepAlive state");
+    twfReleaseObservedLine(other);
+    teardown();
 }
 
 static void testFirstPingInterval(bool sensitive)
@@ -463,8 +602,12 @@ static void testFirstPingInterval(bool sensitive)
     {
         tick(2199);
         twfRequire(wire_calls == 2, "regular ping interval was shortened");
+        next->fnPayloadU = captureSlowPing;
         tick(2200);
         twfRequire(wire_calls == 3 && lineIsAlive(line), "regular pings stopped with the watchdog disabled");
+        next->fnPayloadU = captureWire;
+        tick(2300 + kKeepAlivePingRetryMs);
+        twfRequire(wire_calls == 4, "a send lasting one interval lost the recurring ping");
     }
     teardown();
 }
@@ -703,6 +846,30 @@ static void testLargeFrameBoundaries(void)
     }
 }
 
+static void testShortHeadroom(void)
+{
+    setup();
+    sbuf_t *buf = ordinary("A", 1);
+    buf->data   = buf->head;
+    sbufWrite(buf, "A", 1);
+    encode(node, line, buf);
+    twfRequire(wire_calls == 1 && wire_length == 6 && memoryCompare(wire, "\0\0\0\2\1A", 6) == 0,
+               "short ordinary headroom lost framing");
+#if WW_HAVE_SPLICE
+    uint8_t bytes[129];
+    memoryZero(bytes, sizeof(bytes));
+    bytes[128] = 'Z';
+    buf        = pipeBytes(bytes, sizeof(bytes), 128);
+    twfRequire(sbufGetHeadroom(buf) < framePrefix, "short pipe fixture still has sufficient headroom");
+    encode(node, line, buf);
+    twfRequire(wire_calls == 2 && wire_length == 6 + 5 + sizeof(bytes) &&
+                   memoryCompare(wire + 6, "\0\0\0\202\1", 5) == 0 &&
+                   memoryCompare(wire + 11, bytes, sizeof(bytes)) == 0,
+               "short pipe headroom lost prefix or body");
+#endif
+    teardown();
+}
+
 static void testOrdinaryAndLarge(void)
 {
     setup();
@@ -722,7 +889,7 @@ static void testOrdinaryAndLarge(void)
     teardown();
 }
 
-static void testEncodeCloseAndLimits(void)
+static void testEncodeClose(void)
 {
     setup();
     close_output     = true;
@@ -732,34 +899,107 @@ static void testEncodeCloseAndLimits(void)
     memoryFree(payload);
     twfRequire(! lineIsAlive(line) && wire_calls == 1, "large encoder continued or retained suffix after close");
     teardown();
+}
 
-    for (unsigned mode = 1; mode <= 3; ++mode)
+/* One delivery produces a long FIFO of reverse-direction replies. */
+static void testPingBurst(void)
+{
+    setup();
+    enum
     {
+        count = 4097
+    };
+    const uint8_t ping[] = {0, 0, 0, 1, 2};
+    const uint8_t pong[] = {0, 0, 0, 1, 3};
+    sbuf_t       *buf    = bufferpoolGetBestFit(env.pool, count * sizeof(ping), 128);
+    sbufSetLength(buf, count * sizeof(ping));
+    for (unsigned i = 0; i < count; ++i)
+        memoryCopy(sbufGetMutablePtr(buf) + i * sizeof(ping), ping, sizeof(ping));
+    decode(node, line, buf);
+    for (unsigned turn = 0; turn < count / kTunnelDispatchQuantum + 1 && wloopDeferPending(&env.worker.dispatch.wake);
+         ++turn)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(lineIsAlive(line) && ! finishes && wire_calls == count && wire_length == count * sizeof(pong) &&
+                   linePendingDispatchCount(line) == 0,
+               "queued Pong burst closed the line or lost replies");
+    for (unsigned i = 0; i < count; ++i)
+        twfRequire(memoryCompare(wire + i * sizeof(pong), pong, sizeof(pong)) == 0, "invalid Pong in burst");
+    teardown();
+}
+
+static void testDeferredReader(void)
+{
+    twfSetCase("KeepAlive processes independently queued frames after a yield");
+    const uint8_t first[] = {0, 0, 0, 2, 1, 'A'};
+    enum
+    {
+        kComplete,
+        kRejectFirst,
+        kRejectSecond,
+        kStop,
+        kRetire
+    };
+    for (unsigned mode = kComplete; mode <= kRetire; ++mode)
+    {
+#ifdef TEST_KEEPALIVE_SERVER
+        if (mode == kRetire)
+            continue;
         setup();
-        encode_overflow = mode;
-        if (mode == 3)
+#else
+        if (mode == kRetire)
         {
-            payload = memoryAllocate(kExpectedChunkBytes + 200000);
-            memoryZero(payload, kExpectedChunkBytes + 200000);
-            encode(node, line, ordinary(payload, kExpectedChunkBytes + 200000));
-            memoryFree(payload);
+            watchdogSetup(true);
+            tick(1010);
         }
         else
-            encode(node, line, ordinary("A", 1));
-        twfRequire(! lineIsAlive(line) && wire_calls == 1 && finishes == 2,
-                   "encoder overflow did not close and dispose queued input");
+            setup();
+#endif
+        queue_ranges = true;
+        grants[0]    = (range_grant_t) {.reject = mode == kRejectFirst};
+        grants[1]    = (range_grant_t) {.reject = mode == kRejectSecond};
+        decode(node, line, ordinary(first, sizeof(first)));
+        twfRequire(plain_calls == 1 && linePendingDispatchCount(line) == 2 &&
+                       wloopDeferPending(&env.worker.dispatch.wake),
+                   "queued frames lost their FIFO position");
+        if (mode == kStop)
+        {
+            tunnelDispatchQuiesce(&env.worker);
+            tunnelDispatchDrain(&env.worker);
+        }
+        else
+        {
+#ifndef TEST_KEEPALIVE_SERVER
+            if (mode == kRetire)
+            {
+                tick(1040);
+                twfRequire(! lineTunnelIsAttached(line, node), "deadline left the decoder attached");
+            }
+#endif
+            discard wloopProcessEvents(env.loop, 0);
+        }
+        const bool  active   = mode != kStop && mode != kRetire;
+        const char *expected = ! active ? "A" : mode == kRejectFirst ? "AC" : mode == kRejectSecond ? "AB" : "ABC";
+        for (unsigned i = 0; i < ARRAY_SIZE(grants); ++i)
+            twfRequire(grants[i].settled && grants[i].committed == active &&
+                           grants[i].delivered == (active && ! grants[i].reject),
+                       "wrong queued frame committed, canceled or settled");
+        twfRequire(plain_calls == strlen(expected) && plain_length == strlen(expected) &&
+                       memoryCompare(plain, expected, plain_length) == 0,
+                   "queued frame was lost or entered the reader after cancellation");
+        twfRequire(active ? lineIsAlive(line) : ! lineIsAlive(line) && finishes == 2,
+                   "canceled reader work escaped or repeated cleanup");
         teardown();
     }
 }
 
-static void testNestedChargeSettlement(void)
+static void testQueuedLargeAllocation(void)
 {
     setup();
     inject_large_decode   = true;
     const uint8_t first[] = {0, 0, 0, 2, 1, 'A'};
     decode(node, line, ordinary(first, sizeof(first)));
     twfRequire(lineIsAlive(line) && plain_calls == 2 && plain_length == 2 && memoryCompare(plain, "AB", 2) == 0,
-               "nested charge settlement changed ordered delivery");
+               "queued oversized buffer changed ordered delivery");
     teardown();
 }
 
@@ -782,9 +1022,9 @@ static void testIncrementalDelivery(void)
         {
             nodeState *ls = lineGetState(line, node);
             twfRequire(plain_calls == 1 && plain_length == 1 && plain[0] == 'A' &&
-                           spliceframereaderFrameRemaining(&ls->reader) == 2 &&
-                           spliceframereaderLength(&ls->reader) == framePrefix &&
-                           spliceframereaderCharge(&ls->reader) == 0,
+                           spliceframereaderFrameRemaining(&ls->input) == 2 &&
+                           spliceframereaderLength(&ls->input) == framePrefix &&
+                           spliceframereaderCharge(&ls->input) == 0,
                        "partial normal data waited for the rest of its frame or retained its source");
             /* Finishing now preserves the delivered prefix and releases the unfinished frame. */
         }
@@ -792,8 +1032,8 @@ static void testIncrementalDelivery(void)
         {
             nodeState *ls = lineGetState(line, node);
             twfRequire(plain_calls == 3 && plain_length == 4 && memoryCompare(plain, "ABCD", 4) == 0 &&
-                           ! spliceframereaderFrameActive(&ls->reader) && spliceframereaderLength(&ls->reader) == 0 &&
-                           spliceframereaderCharge(&ls->reader) == 0,
+                           ! spliceframereaderFrameActive(&ls->input) && spliceframereaderLength(&ls->input) == 0 &&
+                           spliceframereaderCharge(&ls->input) == 0,
                        "reentrant suffix lost current-frame progress or following-frame order");
         }
         else
@@ -812,8 +1052,8 @@ static void testFragmentedControl(void)
     const uint8_t first[] = {0, 0, 0, 3, 2, 'X'};
     decode(node, line, ordinary(first, sizeof(first)));
     nodeState *ls = lineGetState(line, node);
-    twfRequire(wire_calls == 0 && plain_calls == 0 && spliceframereaderFrameRemaining(&ls->reader) == 1 &&
-                   spliceframereaderCharge(&ls->reader) == 0,
+    twfRequire(wire_calls == 0 && plain_calls == 0 && spliceframereaderFrameRemaining(&ls->input) == 1 &&
+                   spliceframereaderCharge(&ls->input) == 0,
                "partial Ping replied early or retained its discarded body");
     const uint8_t last[] = {'Y', 0, 0, 0, 2, 1, 'Z'};
     decode(node, line, ordinary(last, sizeof(last)));
@@ -872,12 +1112,13 @@ static void testControlAndRejection(void)
     setTime(1000);
     tunnelDownStreamEst(node, line);
     tunnelDownStreamPause(node, line);
-    setTime(31000);
-    twfRequire(keepaliveclientSendPingFrame(node, line) && wire_calls == 2, "Pause delayed a due timer ping");
+    tick(31000);
+    twfRequire(wire_calls == 2, "Pause delayed a due timer ping");
     tunnelDownStreamResume(node, line);
-    twfRequire(keepaliveclientSendPingFrame(node, line) && wire_calls == 2, "Resume duplicated the due timer ping");
-    setTime(61000);
-    twfRequire(keepaliveclientSendPingFrame(node, line) && wire_calls == 3, "Resume changed regular ping behavior");
+    tick(31000);
+    twfRequire(wire_calls == 2, "Resume duplicated the due timer ping");
+    tick(61000);
+    twfRequire(wire_calls == 3, "Resume changed regular ping behavior");
 #endif
     const uint8_t invalid[] = {0, 0, 0, 0, 1};
     last_warning[0]         = '\0';
@@ -889,7 +1130,7 @@ static void testControlAndRejection(void)
     teardown();
 
     setup();
-    fail_queue = true;
+    fail_queue      = true;
     last_warning[0] = '\0';
     decode(node, line, ordinary(controls, 1));
     twfRequire(! lineIsAlive(line) && finishes == 2, "read admission failure did not close the line");
@@ -997,7 +1238,7 @@ static void testLargePipeFrame(void)
 {
     setup();
     independent_sources = true;
-    uint8_t *payload = memoryAllocate(kExpectedChunkBytes);
+    uint8_t *payload    = memoryAllocate(kExpectedChunkBytes);
     for (uint32_t i = 0; i < kExpectedChunkBytes; ++i)
         payload[i] = (uint8_t) (i * 17);
     encode(node, line, ordinary(payload, kExpectedChunkBytes));
@@ -1034,17 +1275,23 @@ int main(void)
 #ifndef TEST_KEEPALIVE_SERVER
     testFirstPingInterval(false);
     testFirstPingInterval(true);
+    testWatchdogYield();
     testWatchdogTimeout();
+    testPongDuringSweep(false);
+    testPongDuringSweep(true);
     testSeparatePingAndDeadlineItems();
     testWatchdogReplies();
     testWatchdogPauseAndEst();
     testWatchdogSettings();
 #endif
     testLargeFrameBoundaries();
+    testShortHeadroom();
     testOrdinaryAndLarge();
     testControlAndRejection();
-    testEncodeCloseAndLimits();
-    testNestedChargeSettlement();
+    testEncodeClose();
+    testPingBurst();
+    testQueuedLargeAllocation();
+    testDeferredReader();
 #if WW_HAVE_SPLICE
     testPipeControlDiscard();
     testPipes();

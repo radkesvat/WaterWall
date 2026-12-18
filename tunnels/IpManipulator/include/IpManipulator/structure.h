@@ -3,6 +3,7 @@
 #include "wwapi.h"
 
 #include "flow_table.h"
+#include "net/routed_payload.h"
 
 /*
  * True when a packet line may join a retained group owned by @p owner_wid.
@@ -138,11 +139,39 @@ typedef enum ipmanipulator_config_validation_e
     kIpManipulatorConfigRejectSniBlenderWithPortGhost
 } ipmanipulator_config_validation_e;
 
+/* The chain keeps the worker line. Each retained packet owns its own
+ * endpoints until handoff, even across a flow-table or worker transfer. */
 typedef struct ipmanipulator_captured_packet_s
 {
     line_t *line;
     sbuf_t *buf;
+    routing_context_t *route;
 } ipmanipulator_captured_packet_t;
+
+static inline ipmanipulator_captured_packet_t ipmanipulatorKeepPacket(line_t *line, sbuf_t *buf)
+{
+    return (ipmanipulator_captured_packet_t) {.line = line, .buf = buf, .route = lineCapturePayloadRoute(line)};
+}
+
+static inline void ipmanipulatorDiscardPacket(ipmanipulator_captured_packet_t *packet)
+{
+    if (packet->buf != NULL)
+        sbufDestroy(packet->buf);
+    lineDiscardPayloadRoute(packet->route);
+    *packet = (ipmanipulator_captured_packet_t) {0};
+}
+
+static inline void ipmanipulatorRecyclePacket(ipmanipulator_captured_packet_t *packet)
+{
+    if (packet->buf != NULL)
+        lineReuseBuffer(packet->line, packet->buf);
+    lineDiscardPayloadRoute(packet->route);
+    *packet = (ipmanipulator_captured_packet_t) {0};
+}
+
+/* Consumes both payload and route. A foreign replay always returns to
+ * normal egress on the packet owner. Any extra line hold stays with the caller. */
+bool ipmanipulatorReplayPacket(tunnel_t *t, ipmanipulator_captured_packet_t *packet, LineTaskFnWithBuf send);
 
 typedef enum ipmanipulator_delay_barrier_kind_e
 {
@@ -160,6 +189,7 @@ typedef struct ipmanipulator_ordered_output_s
 {
     line_t           *line;
     sbuf_t           *buf;
+    routing_context_t *route;
     LineTaskFnWithBuf send;
     uint64_t          due_ms;
 } ipmanipulator_ordered_output_t;
@@ -167,8 +197,7 @@ typedef struct ipmanipulator_ordered_output_s
 /*
  * A fixed-size per-flow FIFO used only while a stateful SNI transcript has
  * delayed output pending. Each retained line holds a reference until its packet is
- * forwarded or recycled, so a normal-line test fixture is as safe as the
- * persistent worker packet line used in production.
+ * forwarded or recycled. A worker packet line remains live across bypass.
  */
 typedef struct ipmanipulator_delay_barrier_s
 {
@@ -378,6 +407,7 @@ typedef enum ipmanipulator_smuggle_fin_queue_direction_e
 
 typedef struct ipmanipulator_smuggle_fin_queued_packet_s
 {
+    routing_context_t                          *route;
     sbuf_t                                     *buf;
     ipmanipulator_smuggle_fin_queue_direction_e direction;
 } ipmanipulator_smuggle_fin_queued_packet_t;
@@ -636,8 +666,6 @@ bool    parseClientHelloSni(const uint8_t *packet, uint32_t packet_length, sni_m
  */
 ipmanipulator_tls_clienthello_start_status_e ipmanipulatorInspectTlsPayloadClientHelloStart(
     const uint8_t *payload, uint32_t payload_len, uint32_t *tls_record_total_len_out);
-
-void ipmanipulatorForwardCapturedPacketNormal(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 sbuf_t                            *smugglesnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l);
 ipmanipulator_tls_capture_status_e ipmanipulatorCaptureTlsClientHello(tunnel_t *t, line_t *l, sbuf_t *buf,

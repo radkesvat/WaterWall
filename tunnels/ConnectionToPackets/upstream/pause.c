@@ -21,4 +21,5 @@ void ctpTunnelUpStreamPause(tunnel_t *t, line_t *l)
     // prev cannot accept downstream payload right now. TCP stops returning
     // receive credit so the window closes; UDP starts dropping.
     ls->read_paused = true;
+    udpIngressDrop(&ls->udp_ingress, l);
 }

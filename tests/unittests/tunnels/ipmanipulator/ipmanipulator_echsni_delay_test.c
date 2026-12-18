@@ -30,6 +30,7 @@
 
 #include "IpManipulator/structure.h"
 #include "devices/device_flow_affinity.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "iowatcher.h"
 #include "tricks/echsnitrick/trick.h"
@@ -165,7 +166,7 @@ static void recordForwardedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     require(forwarded_count < kMaxForwarded, "forwarded-packet capture overflow");
-    require(lineGetWID(l) == getWID(), "packet emitted on a non-owner worker");
+    require(lineIsOnCurrentWorker(l), "packet emitted on a non-owner worker");
 
     const uint8_t        *packet      = (const uint8_t *) sbufGetRawPtr(buf);
     const struct ip_hdr  *ip          = (const struct ip_hdr *) packet;
@@ -225,15 +226,8 @@ static void envSetup(test_env_t *env)
         workerMessagesInit(&env->workers[wid]);
         workerMessagesOpenAdmission(&env->workers[wid]);
 
-        env->lines[wid] = memoryAllocateZero(sizeof(*env->lines[wid]));
-        require(env->lines[wid] != NULL, "failed to allocate a packet line");
-        atomicStoreU32Relaxed(&env->lines[wid]->refc, 1);
-        memorySet(env->lines[wid]->active_tunnels_mask, 0xFF, sizeof(env->lines[wid]->active_tunnels_mask));
-        env->lines[wid]->alive = true;
-        env->lines[wid]->wid   = wid;
     }
     env->workers[2].wid = 2;
-    env->line           = env->lines[0];
 
     testWorkerRegistryInstallTable(&g_test_worker_registry, env->workers);
     GSTATE.workers_count                  = 2;
@@ -278,8 +272,6 @@ static void envTeardown(test_env_t *env)
     GSTATE.masterpool_messages = NULL;
     GSTATE.mtu_size            = 0;
 
-    memoryFree(env->lines[0]);
-    memoryFree(env->lines[1]);
     bufferpoolDestroy(env->buffer_pools[0]);
     bufferpoolDestroy(env->buffer_pools[1]);
     threadsafegenericpoolDestroy(env->wios_pools[0]);
@@ -312,14 +304,21 @@ static void resetCaptures(void)
 
 static test_fixture_t fixtureCreateWithSni(test_env_t *env, const char *configured_sni)
 {
-    tunnel_t *t    = memoryAllocateAlignedZero(sizeof(tunnel_t) + sizeof(ipmanipulator_tstate_t), kCpuLineCacheSize);
-    tunnel_t *next = memoryAllocateAlignedZero(sizeof(tunnel_t), kCpuLineCacheSize);
+    tunnel_t *t    = tunnelCreate(NULL, sizeof(ipmanipulator_tstate_t), 0);
+    tunnel_t *next = tunnelCreate(NULL, 0, 0);
 
     require(t != NULL && next != NULL, "failed to allocate the test tunnels");
 
-    t->tstate_size   = sizeof(ipmanipulator_tstate_t);
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
-    t->next          = next;
+    tunnel_t *previous                                  = tunnelCreate(NULL, 0, 0);
+    require(previous != NULL, "packet predecessor allocation failed");
+    tunnelBind(previous, t);
+    tunnelBind(t, next);
+    tunnel_t       *path[] = {previous, t, next};
+    tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
+    for (wid_t wid = 0; wid < 2; ++wid)
+        env->lines[wid] = tunnelchainGetWorkerPacketLine(chain, wid);
+    env->line        = env->lines[0];
     next->fnPayloadU = recordForwardedPacket;
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -373,8 +372,10 @@ static void fixtureDestroy(test_fixture_t *fixture)
     echsnitrickDestroyState(fixture->t);
     ipmanipulatorDestroyTlsCaptureState(fixture->t);
     memoryFree(state->trick_ech_sni_value);
-    memoryFreeAligned(fixture->next);
-    memoryFreeAligned(fixture->t);
+    twfChainDestroy(fixture->t->chain);
+    tunnelDestroy(fixture->t->prev);
+    tunnelDestroy(fixture->next);
+    tunnelDestroy(fixture->t);
     fixture->t    = NULL;
     fixture->next = NULL;
 }
@@ -687,7 +688,9 @@ static void replacePendingOriginalWorker(test_fixture_t *fixture, uint8_t index,
     require(lineIsOnCurrentWorker(pending->line), "ECH original replacement ran off the original owner worker");
 
     lineReuseBuffer(pending->line, pending->buf);
-    *pending = (ipmanipulator_captured_packet_t) {.line = foreign_line, .buf = foreign_buf};
+    // Keep the original route when injecting a foreign owner.
+    pending->line = foreign_line;
+    pending->buf  = foreign_buf;
     ipmanipulatorFlowShardUnlock(shard);
 }
 
@@ -890,9 +893,6 @@ static void testReaderSkewPreservesClientHello(test_env_t *env, bool opaque_pref
 {
     resetCaptures();
     test_fixture_t fixture = fixtureCreate(env);
-    tunnel_chain_t chain   = {
-          .workers_count = 2, .contains_packet_node = true, .finalized = true, .packet_lines = env->lines};
-    fixture.t->chain              = &chain;
     ipmanipulator_tstate_t *state = tunnelGetState(fixture.t);
     state->upstream_affinity      = packetAffinityCreate(fixture.t, consumeReaderPacket);
     state->trick_proto_swap_tcp_number = 253;
@@ -1575,7 +1575,7 @@ static void testDownstreamRstDuringSecondPhaseEmission(test_env_t *env)
     fixtureDestroy(&fixture);
 }
 
-static void killLineDuringFirstSecondPhaseEmission(uint32_t index)
+static void bypassDuringFirstSecondPhaseEmission(uint32_t index)
 {
     if (index != 2U)
     {
@@ -1583,11 +1583,11 @@ static void killLineDuringFirstSecondPhaseEmission(uint32_t index)
     }
 
     forward_hook = NULL;
-    require(forward_hook_fixture != NULL, "the phase-two line-death hook has no fixture");
-    forward_hook_fixture->line->alive = false;
+    require(forward_hook_fixture != NULL, "the phase-two bypass hook has no fixture");
+    tunnelBypassLine(forward_hook_fixture->t, forward_hook_fixture->line);
 }
 
-static void testDeadLineDuringSecondPhaseDrains(test_env_t *env)
+static void testBypassDuringSecondPhaseDrains(test_env_t *env)
 {
     resetCaptures();
 
@@ -1601,21 +1601,21 @@ static void testDeadLineDuringSecondPhaseDrains(test_env_t *env)
     runTimedMessage(0);
 
     forward_hook_fixture = &fixture;
-    forward_hook         = killLineDuringFirstSecondPhaseEmission;
+    forward_hook         = bypassDuringFirstSecondPhaseEmission;
     runTimedMessage(1);
     forward_hook_fixture = NULL;
     forward_hook         = NULL;
 
     ipmanipulator_echsni_flow_t flow = {0};
-    require(findClientFlow(&fixture, &flow), "line death removed the releasing ECH flow");
+    require(findClientFlow(&fixture, &flow), "packet bypass removed the releasing ECH flow");
     require(flow.phase == kIpManipulatorEchSniFlowPhasePassthrough,
-            "line death stranded the ECH flow in its releasing phase");
+            "packet bypass stranded the ECH flow in its releasing phase");
     for (uint8_t i = 0; i < flow.pending_original_count; ++i)
     {
-        require(flow.pending_original_packets[i].buf == NULL, "line death left a pending original undrained");
+        require(flow.pending_original_packets[i].buf == NULL, "packet bypass left a pending original undrained");
     }
 
-    fixture.line->alive = true;
+    require(lineIsAlive(fixture.line), "bypass destroyed the worker packet line");
     fixtureDestroy(&fixture);
 }
 
@@ -2180,7 +2180,7 @@ int main(void)
     testForeignWorkerReleaseDrainForwardsOnOwner(&env);
     testGracefulCloseDrainsForeignOriginalOnOwner(&env);
     testDownstreamRstDuringSecondPhaseEmission(&env);
-    testDeadLineDuringSecondPhaseDrains(&env);
+    testBypassDuringSecondPhaseDrains(&env);
     testCloseDuringFakeInnerEmission(&env);
     testDownstreamRstBeforeFirstRelease(&env);
     testDownstreamFinBetweenReleases(&env);

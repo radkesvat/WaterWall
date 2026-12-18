@@ -3,7 +3,7 @@
  * this suite.
  * Cases: testCompleteAndNonTlsPayloadsPassImmediately, testFragmentedHoldCancelsOnSecondSegment,
  * testCrossWorkerCompletionFailsOpenOnOwnerWorkers, testTimeoutFailsOpenAndPreservesPayload,
- * testDeadLineTimeoutRecycles, testStaleGenerationAndCleanup, testDroppedScheduleReleasesHold
+ * testBypassedTargetTimeoutRecycles, testStaleGenerationAndCleanup, testDroppedScheduleReleasesHold
  * CTest: waterwall.ipmanipulator_synfin_hold_unit
  */
 #include "IpManipulator/structure.h"
@@ -12,6 +12,7 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "TlsClient/interface.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "iowatcher.h"
 #include "tricks/synfinsni/trick.h"
@@ -49,6 +50,7 @@ typedef struct timed_message_s
 typedef struct captured_packet_s
 {
     uint16_t len;
+    uint16_t route_port;
     wid_t    wid;
     bool     checksum_requested;
     uint8_t  bytes[kMaxPacketLength];
@@ -162,7 +164,8 @@ static void captureUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     require(captured_packet_count < kMaxCaptured, "upstream packet capture overflow");
     captured_packet_t *capture = &captured_packets[captured_packet_count++];
     capture->len               = (uint16_t) sbufGetLength(buf);
-    capture->wid               = lineGetWID(l);
+    capture->wid                = lineGetWID(l);
+    capture->route_port         = l->routing_context.peer_source_port;
     capture->checksum_requested = sbufGetRecalculateChecksum(buf);
     require(capture->len <= kMaxPacketLength, "captured packet is too large");
     require(lineIsOnCurrentWorker(l), "upstream packet was emitted on a non-owner worker");
@@ -339,15 +342,8 @@ static void setupEnv(test_env_t *env)
         workerMessagesInit(&env->workers[wid]);
         workerMessagesOpenAdmission(&env->workers[wid]);
 
-        env->lines[wid] = memoryAllocateZero(sizeof(*env->lines[wid]));
-        require(env->lines[wid] != NULL, "failed to allocate a synfin-sni test line");
-        atomicStoreU32Relaxed(&env->lines[wid]->refc, 1);
-        memorySet(env->lines[wid]->active_tunnels_mask, 0xFF, sizeof(env->lines[wid]->active_tunnels_mask));
-        env->lines[wid]->alive = true;
-        env->lines[wid]->wid   = wid;
     }
     env->workers[2].wid = 2;
-    env->line           = env->lines[0];
 
     GSTATE.workers_count                  = 2;
     GSTATE.shortcut_buffer_pools          = env->buffer_pools;
@@ -365,8 +361,15 @@ static void setupEnv(test_env_t *env)
     env->t             = tunnelCreate(&node, sizeof(ipmanipulator_tstate_t), 0);
     env->sink          = tunnelCreate(&node, 0, 0);
     require(env->t != NULL && env->sink != NULL, "failed to create synfin-sni test tunnels");
-    env->t->next          = env->sink;
-    env->sink->prev       = env->t;
+    tunnel_t *previous = tunnelCreate(NULL, 0, 0);
+    require(previous != NULL, "packet predecessor allocation failed");
+    tunnelBind(previous, env->t);
+    tunnelBind(env->t, env->sink);
+    tunnel_t       *path[] = {previous, env->t, env->sink};
+    tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
+    for (wid_t wid = 0; wid < 2; ++wid)
+        env->lines[wid] = tunnelchainGetWorkerPacketLine(chain, wid);
+    env->line             = env->lines[0];
     env->sink->fnPayloadU = captureUpstream;
 
     ipmanipulator_tstate_t *state = tunnelGetState(env->t);
@@ -393,10 +396,10 @@ static void destroyEnv(test_env_t *env)
     synfinsnitrickDestroyState(env->t);
     require(atomicLoadU32Relaxed(&env->lines[0]->refc) == 1 && atomicLoadU32Relaxed(&env->lines[1]->refc) == 1,
             "synfin-sni leaked a line reference");
+    twfChainDestroy(env->t->chain);
+    tunnelDestroy(env->t->prev);
     tunnelDestroy(env->sink);
     tunnelDestroy(env->t);
-    memoryFree(env->lines[0]);
-    memoryFree(env->lines[1]);
 
     workerMessagesDestroy(&env->workers[0]);
     workerMessagesDestroy(&env->workers[1]);
@@ -577,8 +580,12 @@ static void testTimeoutFailsOpenAndPreservesPayload(void)
 
     uint8_t first[20];
     makeFragmentedClientHelloPrefix(first);
+    env.line->routing_context.peer_source_port = 2401;
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK, first, sizeof(first));
+    env.line->routing_context.peer_source_port = 2402;
     fireTimedMessage(0);
+    require(captured_packets[2].route_port == 2401 && env.line->routing_context.peer_source_port == 2402,
+            "timeout mixed a retained packet route with the worker's next packet");
 
     flow_snapshot_t flow = snapshotFlow(&env);
     require(captured_packet_count == 3, "hold timeout did not forward the retained segment");
@@ -594,7 +601,7 @@ static void testTimeoutFailsOpenAndPreservesPayload(void)
     destroyEnv(&env);
 }
 
-static void testDeadLineTimeoutRecycles(void)
+static void testBypassedTargetTimeoutRecycles(void)
 {
     test_env_t env;
     setupEnv(&env);
@@ -603,13 +610,13 @@ static void testDeadLineTimeoutRecycles(void)
     uint8_t first[20];
     makeFragmentedClientHelloPrefix(first);
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK, first, sizeof(first));
-    env.line->alive = false;
+    tunnelBypassLine(env.t, env.line);
     fireTimedMessage(0);
 
-    require(captured_packet_count == 2, "dead-line hold timeout forwarded a packet");
+    require(captured_packet_count == 2, "bypassed hold timeout forwarded a packet");
     require(snapshotFlow(&env).phase == kIpManipulatorSynfinFlowPhasePassthrough,
-            "dead-line hold timeout did not clear the hold");
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "dead-line hold timeout leaked a line reference");
+            "bypassed hold timeout did not clear the hold");
+    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "bypassed hold timeout leaked a line reference");
     destroyEnv(&env);
 }
 
@@ -680,7 +687,7 @@ int main(void)
     testFragmentedHoldCancelsOnSecondSegment();
     testCrossWorkerCompletionFailsOpenOnOwnerWorkers();
     testTimeoutFailsOpenAndPreservesPayload();
-    testDeadLineTimeoutRecycles();
+    testBypassedTargetTimeoutRecycles();
     testStaleGenerationAndCleanup();
     testDroppedScheduleReleasesHold();
 

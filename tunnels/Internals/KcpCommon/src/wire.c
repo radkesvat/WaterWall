@@ -41,10 +41,9 @@ sbuf_t *kcpCompactWireInput(buffer_pool_t *pool, sbuf_t *packet)
     /* A direct peer can return a whole flight before the current handoff unwinds.
      * Share the charge above the byte limit across that flight. A 4097-byte
      * datagram would otherwise retain an entire 32 or 64 KiB pool allocation. */
-    const size_t slack = (kKcpInputChargeLimit - kKcpInputByteLimit) / kKcpDefaultMaxDatagrams;
     const size_t size  = sbufGetLength(packet);
     if (size < kKcpEnvelopeSize || size > kKcpEnvelopeSize + kKcpMaximumPacketSize + kKcpFecOuterHeaderSize ||
-        sbufGetAllocationCharge(packet) <= size + slack)
+        sbufGetAllocationCharge(packet) <= size + kKcpFlightChargeSlack)
         return packet;
 
     /* The decoder consumes these ordinary bytes locally, without a prepend. */

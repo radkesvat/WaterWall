@@ -26,17 +26,6 @@ void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
         }
 
         assert(lineGetWID(l) == wid);
-        speedtestclient_lstate_t *ls                 = lineGetState(l, t);
-        const bool                upstream_init_sent = ls->upstream_init_sent;
-
-        lineRef(l);
-        state->owned_lines[stream_id] = NULL;
-        speedtestclientLinestateDestroy(ls);
-        if (upstream_init_sent)
-        {
-            tunnelNextUpStreamFinish(t, l);
-        }
-        lineDestroy(l);
-        lineUnref(l);
+        tunnelCloseFrom(t, l, speedtestclientReleaseStream);
     }
 }

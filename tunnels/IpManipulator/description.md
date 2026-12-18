@@ -48,7 +48,7 @@ filter and does not add generic UDP fragmentation.
 - Updates IPv4 header and TCP checksums in place for protocol swaps and simple TCP flag changes; size-changing or payload-crafting tricks request full checksum recalculation.
 - Can replace one outgoing TLS ClientHello packet with multiple shuffled IP fragments.
 
-This is a packet tunnel created with `packettunnelCreate()`, so normal stream-style `Init` and `Finish` callbacks are not part of its intended usage.
+This layer-3 transform runs on the chain’s persistent worker packet lines.
 
 ## Typical placement
 
@@ -186,12 +186,20 @@ Select a feature by its packet effect and deployment constraints. No one trick i
 
 #### Packet model
 
-`IpManipulator` only touches packet payload callbacks:
+`IpManipulator` processes packets in both directions.
 
 - upstream packet payload goes through `ipmanipulatorUpStreamPayload()`
 - downstream packet payload goes through `ipmanipulatorDownStreamPayload()`
 
-Normal stream-style callbacks such as `Init` and `Finish` are intentionally not supposed to run for this tunnel.
+Upstream `Init` reaches the ordinary next node and each distinct helper branch.
+`Est`, `Pause` and `Resume` pass through in their received direction. Either
+`Finish` retires the transform on that worker before forwarding. Delayed packets
+keep their original route and checksum request. Pending output for a retired
+worker is discarded. Other workers continue on their own packet lines.
+
+A synchronous batch below means the sender submits the packets in order
+without an extra timer. Older work, a direction change or a call on another
+line can still defer the receiving callbacks.
 
 ### Protocol-number swap
 

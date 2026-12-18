@@ -1,6 +1,7 @@
 
 add_library(ReverseClient STATIC
                     instance/create.c
+                    instance/prepair.c
                     instance/destroy.c
                     instance/api.c
                     instance/node.c
@@ -12,11 +13,6 @@ add_library(ReverseClient STATIC
                     common/activation.c
                     common/line_state.c
                     upstream/init.c
-                    upstream/est.c
-                    upstream/fin.c
-                    upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
@@ -26,7 +22,10 @@ add_library(ReverseClient STATIC
 )
 
 target_include_directories(ReverseClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(ReverseClient PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/ReverseClient)
+target_include_directories(ReverseClient PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/ReverseClient
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Bridge/include
+)
 
 target_link_libraries(ReverseClient ww)
 if(NOT APPLE)

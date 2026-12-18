@@ -332,6 +332,20 @@ static void beginClose(kcp_session_t *s, uint64_t now)
 
 static bool expire(kcp_session_t *s, uint64_t now);
 
+/* Both carrier datagrams and decoded records can queue before the next
+ * participant runs. Bound the tier overhead before that first handoff,
+ * preserving the selected buffer's prepend space for onward transforms. */
+static sbuf_t *deliveryBuffer(buffer_pool_t *pool, size_t size)
+{
+    const uint16_t    padding = bufferpoolGetLargeBufferPadding(pool);
+    buffer_pool_fit_t fit;
+    if (! bufferpoolQueryBestFit(pool, size, padding, &fit))
+        return NULL;
+    if (fit.pooled && fit.allocation_charge - size > kKcpFlightChargeSlack)
+        return sbufCreateWithPadding(size, fit.left_padding);
+    return bufferpoolGetBestFit(pool, size, padding);
+}
+
 static void emitOutput(kcp_session_t *s)
 {
     if (s->dead || s->quiesced || kcp_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
@@ -341,7 +355,7 @@ static void emitOutput(kcp_session_t *s)
     }
     kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
     s->output_bytes -= packet.size;
-    sbuf_t *buffer = bufferpoolTryGetBestFit(s->config.pool, packet.size, 0);
+    sbuf_t *buffer = deliveryBuffer(s->config.pool, packet.size);
     if (buffer == NULL)
     {
         LOGW("Kcp%s: aborting session: output buffer geometry refused (packet_bytes=%zu)",
@@ -593,9 +607,12 @@ static void receiveRecords(kcp_session_t *s)
             kcpSessionAbort(s, kKcpProtocolFailure);
             return;
         }
-        /* Small records must not pin a large allocation in the next node's queue.
-         * Preserve the former receive buffer's onward prepend headroom. */
-        sbuf_t   *buffer = bufferpoolGetBestFit(s->config.pool, peek, bufferpoolGetLargeBufferPadding(s->config.pool));
+        sbuf_t *buffer = deliveryBuffer(s->config.pool, (size_t) peek);
+        if (buffer == NULL)
+        {
+            kcpSessionAbort(s, kKcpCapacityFailure);
+            return;
+        }
         const int count  = ikcp_recv(s->kcp, (char *) sbufGetMutablePtr(buffer), (int) sbufGetWritableCapacity(buffer));
         if (count <= 0)
         {
@@ -864,7 +881,6 @@ static void drive(kcp_session_t *s)
 
 static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
 {
-    kcpSessionRetain(s);
     if (s->dead || s->quiesced || (! wire && s->closing))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
@@ -904,7 +920,6 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
             drive(s);
         }
     }
-    kcpSessionRelease(s);
 }
 
 void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
@@ -950,37 +965,31 @@ void kcpSessionAppFinish(kcp_session_t *s, void (*before_drain)(void *user))
 
 void kcpSessionStart(kcp_session_t *s)
 {
-    kcpSessionRetain(s);
     if (! s->dead && ! s->quiesced)
     {
         s->started = true;
         s->dirty   = true;
         drive(s);
     }
-    kcpSessionRelease(s);
 }
 
 void kcpSessionSetReady(kcp_session_t *s)
 {
-    kcpSessionRetain(s);
     if (! s->dead && ! s->quiesced)
     {
         markReady(s);
         drive(s);
     }
-    kcpSessionRelease(s);
 }
 
 void kcpSessionTick(kcp_session_t *s, uint64_t now)
 {
-    kcpSessionRetain(s);
     s->current_now = now;
     if (! s->dead && ! s->quiesced && s->started)
     {
         s->dirty = ! sendSettled(s);
         drive(s);
     }
-    kcpSessionRelease(s);
 }
 
 void kcpSessionQuiesce(kcp_session_t *s)

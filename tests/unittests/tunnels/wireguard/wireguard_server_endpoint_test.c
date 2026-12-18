@@ -3,6 +3,7 @@
  * CTest: waterwall.wireguard_server_endpoint_unit */
 #include "WireGuardServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 
@@ -144,7 +145,7 @@ static void testPendingOnCarrierLoss(server_t *state, line_t *line, buffer_pool_
     wireguardserverSendHeldInner(state, pending, binding->epoch, original_since);
     twfRequire(binding->pending == pending && binding->pending_since == original_since,
                "losing the key during release restarted the packet's retention deadline");
-    wireguardserverTunnelUpStreamFinish(state->tunnel, line);
+    tunnelCloseFrom(state->tunnel->prev, line, NULL);
     peer->last_initiation_tx -= (REKEY_TIMEOUT + 1) * 1000U;
     wireguardserverTick(&timer);
     twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
@@ -303,10 +304,12 @@ int main(void)
     tunnel_t *owner    = tunnelCreate(NULL, 0, 0);
     owner->fnEstD      = established;
     tunnel_t *server   = tunnelCreate(NULL, sizeof(server_t), sizeof(server_line_t));
+    server->fnInitU    = wireguardserverTunnelUpStreamInit;
+    server->fnFinU     = wireguardserverTunnelUpStreamFinish;
     server->fnPayloadU = wireguardserverTunnelUpStreamPayload;
     tunnelBind(owner, server);
-    tunnel_chain_t *chain = tunnelchainCreate(1);
-    server->chain         = chain;
+    tunnel_t       *path[]      = {owner, server};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
     server_t *state       = tunnelGetState(server);
     state->tunnel         = server;
     mutexInit(&state->bindings_lock);
@@ -344,17 +347,14 @@ int main(void)
     wireguardCommonLoop(&state->engine);
     twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, unbound) && server_output.count == 0,
                "unproven static peer admitted outbound recovery work");
-    twf_line_pool_t pool;
-    twfLinePoolSetup(&pool, server->lstate_size, 4);
     line_t *lines[2];
     for (unsigned i = 0; i < 2; ++i)
     {
-        lines[i] = twfLinePoolCreateLine(&pool);
-        lineRef(lines[i]);
+        lines[i] = twfObservedLine(owner);
         addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(lines[i]), "192.0.2.1", 26951, 17);
         lineGetRoutingContext(lines[i])->peer_source_port = (uint16_t) (26960 + i);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(lines[i]), IP_PROTO_UDP);
-        wireguardserverTunnelUpStreamInit(server, lines[i]);
+        tunnelNextUpStreamInit(owner, lines[i]);
         server_line_t *ls = lineGetState(lines[i], server);
         twfRequire(ls->ingress != NULL && ls->ingress->port == 26960 + i,
                    "ingress used the local listener port instead of the remote source port");
@@ -402,22 +402,20 @@ int main(void)
     exchange(server, lines[1], &client);
     testPendingOnCarrierLoss(state, lines[1], environment.pool, &client);
     wireguardserverClearBinding(state, state->binding_head);
-    wireguardserverTunnelUpStreamFinish(server, lines[0]);
+    tunnelCloseFrom(owner, lines[0], NULL);
     for (unsigned i = 0; i < 2; ++i)
     {
-        lineDestroy(lines[i]);
-        lineUnref(lines[i]);
+        twfReleaseObservedLine(lines[i]);
     }
     twfRequire(atomic_load(&state->ingress_count) == 0 && state->ingress_heads[0] == NULL,
                "borrowed ingress references did not settle");
-    twfLinePoolTeardown(&pool);
     wireguardDeviceDestroy(&client);
     binding_map_t_drop(&state->epochs);
     wireguardPrefixDestroy(&state->ranges);
     wireguardDeviceDestroy(&state->engine);
     memoryFree(state->ingress_heads);
     mutexDestroy(&state->bindings_lock);
-    memoryFree(chain);
+    twfChainDestroy(chain);
     tunnelDestroy(server);
     tunnelDestroy(owner);
     twfWorkerEnvTeardown(&environment);

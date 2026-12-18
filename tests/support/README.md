@@ -70,6 +70,14 @@ the previous mock owns the normal line, the transform/next borrow it, and a held
 observation reference enables teardown checks after logical death. Keep buffer
 ownership, callback direction, WID context and pool teardown ordering explicit.
 
+For a production constructor in that fixture, use `estFixtureBegin(f)`
+to register the worker, then `estFixtureBindNode(f, node)` with the
+constructed tunnel. This makes its actual metadata and padding part of the
+chain before creating the observed line. After terminal dispatch, return
+any observed companion lines first. Use `estFixtureReleaseLines(f)`, run the
+node's destructor, release its metadata and endpoints, then tear down the worker.
+[QUIC](../unittests/tunnels/quic/quic_node_test.c) checks both split roles.
+
 The `failure/` directory also owns the orderly-shutdown composition and the
 one-TU buffer-disposal probe. `protocols/` owns shared Est-ordering, fallback,
 HalfDuplex and UDP splice fixtures; `lwip/` owns raw-stack runtime setup.
@@ -80,6 +88,14 @@ family-specific parser state and expected callback sequences stay with the suite
 The proxy splice fixtures share allocation and syscall fault injection under
 `c/fixtures/protocols/`. Keep framing and callback expectations with the
 protocol under test.
+
+[adapter_feedback.h](c/fixtures/protocols/adapter_feedback.h) uses an
+unrelated managed line to leave a known FIFO suffix waiting for the
+fairness wake. Start it outside the callback under test. Post the adapter
+work through the real loop, observe the result across the yield and
+settle the helper line before releasing its chain. The ENet and GNS
+[pair cases](c/fixtures/protocols/reliable_pair_cases.h) exercise both
+ends of an association when a second Pause revokes a Resume in one wake.
 
 The [worker suite driver](../unittests/net/worker/worker_context_helpers_test.c)
 uses a suite-local runtime fixture and separate accessor, message, pipe,

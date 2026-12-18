@@ -1,11 +1,20 @@
 # TCP adapter admission and close
 
-The TCP adapter pause/close fixtures cover FIFO admission before reentrant Pause,
-capacity refusal for empty buffers, and nested Resume/Finish during write completion.
+The TCP adapter pause/close fixtures cover FIFO admission before Pause,
+capacity refusal for empty buffers and a Resume that submits more input and Finish.
 Real socketpair writes verify retained allocation charge across partial progress, the
-combined active/queued ceiling, FIFO suffix release and asynchronous write failure.
-A resolver/connector composition covers DNS and literal payload admission before Est;
-DNS completion and socket-connect timing are controlled while writes use real sockets.
+combined active/queued ceiling, FIFO suffix release and terminal write failure.
+Two messages in one wake fail a write and submit again before close notification.
+The drain case fails the second of three sends and inspects the active reservation.
+
+The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
+creates an unrelated line with a known FIFO suffix. Connector Est and listener
+Init run directly, in a real wake and ahead of the outstanding fairness wake.
+The [Mux case](tcp_listener_mux_startup.h) adds a child to an already pressured
+parent and counts even transient read starts. A resolver/connector composition
+covers DNS and literal payload admission before Est. The fixture controls DNS
+completion and socket-connect timing while writes use real sockets.
+
 Both adapters exercise bounded socket cleanup on normal Finish. The peer receives
 queued bytes before EOF and can still send input that the detached socket discards
 locally. Peer EOF, idle or absolute expiry, and worker stop release the descriptor.

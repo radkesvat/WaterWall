@@ -1,3 +1,4 @@
+#include "routed_payload.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -39,12 +40,11 @@ static void disturberDirectionLinestateInitialize(disturber_direction_lstate_t *
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts)
 {
-    ls->init_from_next = false;
     disturberDirectionLinestateInitialize(&ls->upstream, ts);
     disturberDirectionLinestateInitialize(&ls->downstream, ts);
 }
 
-void disturberLinestateDestroy(line_t *l, disturber_lstate_t *ls)
+void disturberLinestateDestroy(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(l == NULL || ! lineIsOnCurrentWorker(l)))
     {
@@ -54,15 +54,16 @@ void disturberLinestateDestroy(line_t *l, disturber_lstate_t *ls)
 
     assert(l != NULL && lineIsOnCurrentWorker(l));
 
+    disturber_lstate_t *ls = lineGetState(l, t);
     if (ls->upstream.held_payload != NULL)
     {
         lineReuseBuffer(l, ls->upstream.held_payload);
-        ls->upstream.held_payload = NULL;
+        lineDiscardPayloadRoute(ls->upstream.held_route);
     }
     if (ls->downstream.held_payload != NULL)
     {
         lineReuseBuffer(l, ls->downstream.held_payload);
-        ls->downstream.held_payload = NULL;
+        lineDiscardPayloadRoute(ls->downstream.held_route);
     }
     lineZeroState(ls, sizeof(*ls));
 }

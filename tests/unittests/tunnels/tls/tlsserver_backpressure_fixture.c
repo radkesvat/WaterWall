@@ -19,7 +19,6 @@ typedef struct mxb_tlsserver_private_s
     SSL     *client;
 } mxb_tlsserver_private_t;
 
-static mxb_fixture_t *g_mxb_tlsserver_fixture = NULL;
 
 static tlsrecordshaping_config_t mxbTlsServerShapingConfig(void)
 {
@@ -158,8 +157,6 @@ static void mxbTlsServerWireFinish(tunnel_t *wire, line_t *line)
     mxbRequire(mxbLineStateIsZero(line, fixture->mux), "MuxClient state survived the child owner's Finish");
     mxbRequire(mxbLineStateIsZero(line, fixture->tls), "TlsServer state survived the child owner's Finish");
     mxbRequire(lineIsAlive(line), "MuxClient borrowed child died before its true owner Finish");
-    fixture->child_owner_destroyed = true;
-    lineDestroy(line);
 }
 
 static void mxbTlsServerWireFlow(tunnel_t *wire, line_t *line)
@@ -168,24 +165,13 @@ static void mxbTlsServerWireFlow(tunnel_t *wire, line_t *line)
     discard line;
 }
 
-static void mxbTlsServerPlaintext(tunnel_t *tls, line_t *line, sbuf_t *buf)
-{
-    mxb_fixture_t *fixture = g_mxb_tlsserver_fixture;
-    mxbRequire(fixture != NULL && fixture->tls == tls, "TlsServer plaintext wrapper lost its fixture");
-    ++fixture->tls_plaintext_calls;
-    fixture->tls_plaintext_bytes += sbufGetLength(buf);
-    tlsserverTunnelDownStreamPayload(tls, line, buf);
-}
-
 void mxbTlsServerCreate(mxb_fixture_t *fixture)
 {
-    mxbRequire(g_mxb_tlsserver_fixture == NULL, "a TlsServer composition fixture is already active");
     fixture->tls  = tunnelCreate(NULL, sizeof(tlsserver_tstate_t), sizeof(tlsserver_lstate_t));
     fixture->wire = tunnelCreate(NULL, sizeof(mxb_fixture_t *), 0);
     mxbRequire(fixture->tls != NULL && fixture->wire != NULL, "failed to create TlsServer composition tunnels");
-    g_mxb_tlsserver_fixture = fixture;
 
-    fixture->tls->fnPayloadD = mxbTlsServerPlaintext;
+    fixture->tls->fnPayloadD = tlsserverTunnelDownStreamPayload;
     fixture->tls->fnFinD     = tlsserverTunnelDownStreamFinish;
     fixture->tls->fnPauseU   = tlsserverTunnelUpStreamPause;
     fixture->tls->fnResumeU  = tlsserverTunnelUpStreamResume;
@@ -245,17 +231,17 @@ void mxbTlsServerInitializeLine(mxb_fixture_t *fixture)
 
 void mxbTlsServerPauseWire(mxb_fixture_t *fixture)
 {
-    tlsserverTunnelUpStreamPause(fixture->tls, fixture->child);
+    tunnelNextUpStreamPause(fixture->wire, fixture->child);
 }
 
 void mxbTlsServerResumeWire(mxb_fixture_t *fixture)
 {
-    tlsserverTunnelUpStreamResume(fixture->tls, fixture->child);
+    tunnelNextUpStreamResume(fixture->wire, fixture->child);
 }
 
 bool mxbTlsServerForceReadyOutput(mxb_fixture_t *fixture)
 {
-    if (! lineIsAlive(fixture->child))
+    if (! lineCanStartWork(fixture->child, fixture->tls))
     {
         return false;
     }
@@ -266,8 +252,8 @@ bool mxbTlsServerForceReadyOutput(mxb_fixture_t *fixture)
     }
 
     tlsserverCancelShapedOutputTimer(ls);
-    bool output_ok = tlsserverDrainShapedOutput(fixture->tls, fixture->child, ls, true);
-    if (! lineIsAlive(fixture->child))
+    bool output_ok = tlsserverDrainShapedOutput(fixture->tls, fixture->child, ls, true, true);
+    if (! lineCanStartWork(fixture->child, fixture->tls))
     {
         return false;
     }
@@ -294,14 +280,7 @@ bool mxbTlsServerProducerPaused(const mxb_fixture_t *fixture)
 void mxbTlsServerDestroy(mxb_fixture_t *fixture)
 {
     mxb_tlsserver_private_t *private = fixture->tls_private;
-    if (fixture->child != NULL && lineIsAlive(fixture->child))
-    {
-        tlsserver_lstate_t *ls = lineGetState(fixture->child, fixture->tls);
-        if (ls->tunnel == fixture->tls)
-        {
-            tlsserverLinestateDestroy(ls);
-        }
-    }
+    mxbRequire(fixture->child == NULL, "TLS end retained its line");
     SSL_free(private->client);
     SSL_CTX_free(private->client_ctx);
     SSL_CTX_free(private->server_ctx);
@@ -312,5 +291,4 @@ void mxbTlsServerDestroy(mxb_fixture_t *fixture)
     tunnelDestroy(fixture->tls);
     fixture->wire           = NULL;
     fixture->tls            = NULL;
-    g_mxb_tlsserver_fixture = NULL;
 }

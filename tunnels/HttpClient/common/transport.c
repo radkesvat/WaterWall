@@ -33,17 +33,7 @@ bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t le
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 
-        /* Source Finish may arrive during the final request-header handoff.
-         * Keep the writer guard for nested input, but only a partial header
-         * still precludes synchronous completion on the borrowed line. */
-        if (ls->startup_in_progress && rem == chunk && ls->line_role == kHttpClientLineDirect &&
-            ls->split_role == kHttpClientSplitRoleNone)
-            ls->startup_in_progress = false;
-
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
-        {
-            return false;
-        }
+        tunnelNextUpStreamPayload(t, l, buf);
 
         if (UNLIKELY(! httpclientCanSendUpstream(ls)))
         {
@@ -78,10 +68,7 @@ bool httpclientSendRawUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t
         return httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false);
     }
 
-    if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
-    {
-        return false;
-    }
+    tunnelNextUpStreamPayload(t, l, buf);
 
     return httpclientCanSendUpstream(ls);
 }
@@ -105,78 +92,32 @@ bool httpclientForwardDownstreamPayload(tunnel_t *t, line_t *l, httpclient_lstat
         return true;
     }
     line_t *target = httpclientDownstreamTargetLine(ls, l);
-    if (! lineIsAlive(target))
+    if (target != l && ! lineCanStartWork(target, t))
     {
         lineReuseBuffer(l, buf);
         return false;
     }
-    bool target_alive = lineCallWithRefWithBuf(target, tunnelPrevDownStreamPayload, t, buf);
-    if (! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
-        return false;
-    /* The application can close while its independently owned carrier remains live. */
-    return (ls->line_role == kHttpClientLineCarrier && ls->prev_finished) ||
-           (target_alive && httpclientDownstreamTargetLine(ls, l) == target && ! ls->prev_finished);
-}
-
-static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, bool close_prev)
-{
-    /*
-     * A failed transport operation can mean a re-entrant Finish already
-     * destroyed the state while leaving the owner line alive. In that case the
-     * callback that received Finish owns propagation; reflecting another
-     * Finish from this unwinding failure path would violate the closed side.
-     */
-    if (UNLIKELY(! httpclientLinestateIsActive(ls)))
-    {
-        return;
-    }
-
-    lineRef(l);
-
-    bool send_next = ! ls->next_finished;
-    bool send_prev = close_prev && ! ls->prev_finished;
-
-    ls->next_finished     = true;
-    ls->prev_finished     = true;
-    ls->response_complete = true;
-
-    httpclientLinestateDestroy(ls);
-
-    if (send_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    if (lineIsAlive(l) && send_prev)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-
-    lineUnref(l);
+    tunnelPrevDownStreamPayload(t, target, buf);
+    return true;
 }
 
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     if (ls->line_role == kHttpClientLineCarrier)
-    {
         httpclientCarrierClose(t, l);
-        return;
+    else if (ls->line == l)
+    {
+        ls->prev_finished = true;
+        ls->next_finished = true;
+        tunnelCloseFrom(t, l, httpclientCleanupLine);
     }
-    httpclientTransportCloseDirections(t, l, ls, true);
-}
-
-void httpclientTransportCloseNextDirection(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
-{
-    assert(ls->line_role != kHttpClientLineCarrier);
-    httpclientTransportCloseDirections(t, l, ls, false);
 }
 
 bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     httpclient_tstate_t *ts = tunnelGetState(t);
 
-    if ((ts->websocket_enabled && (! ls->websocket_active || ls->websocket_close_received)) ||
-        ls->h1_write_in_progress || ls->pending_up_draining)
+    if ((ts->websocket_enabled && (! ls->websocket_active || ls->websocket_close_received)) || ls->pending_up_draining)
     {
         return true;
     }

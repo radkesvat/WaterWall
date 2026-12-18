@@ -12,6 +12,7 @@
  * CTest: waterwall.tlsclient_session_resumption_unit
  */
 #include "TlsClient/structure.h"
+#include "fixtures/managed_lines.h"
 
 #include "fixtures/worker_registry_fixture.h"
 #include "test_assert.h"
@@ -39,6 +40,7 @@ typedef struct session_fixture_s
     SSL_CTX                      *server_context;
     SSL                          *server;
     line_t                       *line;
+    tunnel_chain_t               *chain;
     sbuf_t                       *hello;
     SSL_new_session_cb            cache_callback;
     SSL_SESSION                  *sessions[12];
@@ -102,8 +104,7 @@ static void nextFinish(tunnel_t *t, line_t *line)
 static void prevFinish(tunnel_t *t, line_t *line)
 {
     discard t;
-    /* The fixture is the normal-line owner and retains its allocation until cleanup. */
-    line->alive = false;
+    discard line;
 }
 
 static void handshakeReady(tunnel_t *owner, line_t *line)
@@ -170,6 +171,7 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
             require(cJSON_AddItemToArray(alpns, cJSON_CreateString(protocol)), "failed to append large ALPN entry");
         }
     }
+    f->node.type               = (char *) "TlsClient";
     f->node.node_settings_json = f->settings;
     f->tls                     = tlsclientTunnelCreate(&f->node);
     f->prev                    = tunnelCreate(NULL, 0, 0);
@@ -192,6 +194,8 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
     f->next->fnFinU     = nextFinish;
     f->prev->fnPayloadD = prevPayload;
     f->prev->fnFinD     = prevFinish;
+    tunnel_t *path[]    = {f->prev, f->tls, f->next};
+    f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
     f->takeover         = takeover;
     if (takeover)
         require(tlsclientTunnelEnableHandshakeTakeover(f->tls, f->prev, handshakeReady),
@@ -214,17 +218,11 @@ static void connectionStart(session_fixture_t *f)
     BIO_set_mem_eof_return(wbio, -1);
     SSL_set_bio(f->server, rbio, wbio);
     SSL_set_accept_state(f->server);
-    /* This fixture owns the normal line; the production TlsClient borrows it. */
-    f->line = memoryAllocateCacheAlignedZero(sizeof(line_t) + f->tls->lstate_size);
-    require(f->line != NULL, "failed to allocate session fixture line");
-    atomic_init(&f->line->refc, 1);
-    memorySet(f->line->active_tunnels_mask, 0xFF, sizeof(f->line->active_tunnels_mask));
-    f->line->alive     = true;
-    f->line->wid       = 0;
+    f->line            = twfObservedLine(f->prev);
     f->plaintext_bytes = 0;
     f->ready_count     = 0;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
-    tlsclientTunnelUpStreamInit(f->tls, f->line);
+    tunnelNextUpStreamInit(f->prev, f->line);
     require(lineIsAlive(f->line) && f->hello != NULL, "ordinary Init failed to emit a ClientHello");
 }
 
@@ -232,12 +230,9 @@ static void connectionDestroy(session_fixture_t *f)
 {
     if (f->line != NULL)
     {
-        tlsclient_lstate_t *ls = lineGetState(f->line, f->tls);
-        if (ls->tunnel != NULL)
-            tlsclientLinestateDestroy(ls);
-        require(atomicLoadU32(&f->line->refc) == 1, "session connection leaked a line reference");
-        f->line->alive = false;
-        memoryFreeAligned(f->line);
+        if (lineIsAlive(f->line))
+            tunnelCloseFrom(f->prev, f->line, NULL);
+        twfReleaseObservedLine(f->line);
         f->line = NULL;
     }
     SSL_free(f->server);
@@ -250,6 +245,8 @@ static void connectionDestroy(session_fixture_t *f)
 static void fixtureDestroy(session_fixture_t *f)
 {
     connectionDestroy(f);
+    if (f->chain != NULL)
+        twfChainDestroy(f->chain);
     for (size_t i = 0; i < f->session_count; ++i)
         SSL_SESSION_free(f->sessions[i]);
     tlsclientTunnelDestroy(f->tls, wwLifecycleStartupRollback());
@@ -336,7 +333,7 @@ static void feedServerOutput(session_fixture_t *f)
                         kTlsClientPostHandshakeNeedMore,
                     "takeover drain rejected a genuine post-handshake ticket record");
         else
-            tlsclientTunnelDownStreamPayload(f->tls, f->line, record);
+            tunnelPrevDownStreamPayload(f->next, f->line, record);
     }
 }
 
@@ -379,7 +376,7 @@ static void exchangePayload(session_fixture_t *f)
     sbuf_t *payload = bufferpoolGetSmallBuffer(f->pools[0]);
     sbufWrite(payload, "ping", 4);
     sbufSetLength(payload, 4);
-    tlsclientTunnelUpStreamPayload(f->tls, f->line, payload);
+    tunnelNextUpStreamPayload(f->prev, f->line, payload);
     uint8_t received[4];
     require(SSL_read(f->server, received, sizeof(received)) == sizeof(received) &&
                 memoryCompare(received, "ping", sizeof(received)) == 0,

@@ -23,6 +23,7 @@
  * Every case is compiled in only when its tunnel target exists, so an optional
  * or platform-specific tunnel removes its own case and nothing else.
  */
+#include "loggers/internal_logger.h"
 #include "wwapi.h"
 
 #include "tunnels_abort_runtime_cases.h"
@@ -47,83 +48,88 @@ void testerclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 tunnel_t *speedlimitTunnelCreate(node_t *node);
 #endif
 
-static tunnel_t *createGuardedAdapter(node_t *node, adapter_edge_t edge)
+static int caseAdapterGuard(adapter_edge_t edge, bool payload)
 {
-    static char adapter_name[] = "AdapterGuardTest";
-
-    memset(node, 0, sizeof(*node));
-    node->name = adapter_name;
-    return adapterCreate(node, 0, 0, edge);
+    node_t    node    = {.name = (char *) "AdapterGuardTest"};
+    tunnel_t *adapter = adapterCreate(&node, 0, 0, edge);
+    if (! payload)
+        return tunnelsAbortPacketFinish(adapter, edge == kAdapterChainHead);
+    line_t *line = tunnelsAbortPacketLine(adapter, NULL);
+    if (line == NULL)
+        return kAbortCaseAllocationFailed;
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    if (edge == kAdapterChainHead)
+        tunnelNextUpStreamPayload(adapter->prev, line, buf);
+    else
+        tunnelPrevDownStreamPayload(adapter->next, line, buf);
+    return 0;
 }
 
 static int caseAdapterChainHeadFinish(void)
 {
-    node_t    node;
-    tunnel_t *adapter = createGuardedAdapter(&node, kAdapterChainHead);
-    adapter->fnFinU(adapter, NULL);
-    return 0;
+    return caseAdapterGuard(kAdapterChainHead, false);
 }
 
 static int caseAdapterChainHeadPayload(void)
 {
-    node_t    node;
-    tunnel_t *adapter = createGuardedAdapter(&node, kAdapterChainHead);
-    adapter->fnPayloadU(adapter, NULL, NULL);
-    return 0;
+    return caseAdapterGuard(kAdapterChainHead, true);
 }
 
 static int caseAdapterChainEndFinish(void)
 {
-    node_t    node;
-    tunnel_t *adapter = createGuardedAdapter(&node, kAdapterChainEnd);
-    adapter->fnFinD(adapter, NULL);
-    return 0;
+    return caseAdapterGuard(kAdapterChainEnd, false);
 }
 
 static int caseAdapterChainEndPayload(void)
 {
-    node_t    node;
-    tunnel_t *adapter = createGuardedAdapter(&node, kAdapterChainEnd);
-    adapter->fnPayloadD(adapter, NULL, NULL);
-    return 0;
+    return caseAdapterGuard(kAdapterChainEnd, true);
 }
 
-static void acceptFormerDefault(tunnel_t *t, line_t *l)
+static void acceptInit(tunnel_t *t, line_t *line)
 {
     discard t;
-    discard l;
+    discard line;
 }
 
-static int caseNormalDefaultReject(bool upstream)
+static int rejectReverseLifecycle(bool upstream, bool normal)
 {
     tunnel_t *t = tunnelCreate(NULL, 0, 0);
-    if (t == NULL)
-    {
+    line_t   *line = tunnelsAbortPacketLine(t, NULL);
+    if (line == NULL)
         return kAbortCaseAllocationFailed;
+    if (normal)
+    {
+        t->fnInitU = acceptInit;
+        line       = lineCreateForTunnel(t->prev, 0);
+        tunnelNextUpStreamInit(t->prev, line);
+        if (! lineCanStartWork(line, t))
+            return kAbortCaseAllocationFailed;
     }
-    tunnel_t neighbor = {.fnEstU = acceptFormerDefault, .fnInitD = acceptFormerDefault};
-    t->next           = &neighbor;
-    t->prev           = &neighbor;
     if (upstream)
-    {
-        t->fnEstU(t, NULL);
-    }
+        tunnelUpStreamEst(t, line);
     else
-    {
-        t->fnInitD(t, NULL);
-    }
-    tunnelDestroy(t);
+        tunnelDownStreamInit(t, line);
     return 0;
+}
+
+static int caseNormalUpstreamEst(void)
+{
+    return rejectReverseLifecycle(true, true);
+}
+
+static int caseNormalDownstreamInit(void)
+{
+    return rejectReverseLifecycle(false, true);
 }
 
 static int caseNormalDefaultUpstreamEst(void)
 {
-    return caseNormalDefaultReject(true);
+    return rejectReverseLifecycle(true, false);
 }
 
 static int caseNormalDefaultDownstreamInit(void)
 {
-    return caseNormalDefaultReject(false);
+    return rejectReverseLifecycle(false, false);
 }
 
 static int casePacketLifecycleAnchorFinish(bool upstream)
@@ -136,20 +142,7 @@ static int casePacketLifecycleAnchorFinish(bool upstream)
         return kAbortCaseAllocationFailed;
     }
 
-    // The Finish guards only read the worker ID, so the fixture needs no trailing line state.
-    line_t *line = memoryAllocateCacheAlignedZero(sizeof(*line));
-    if (upstream)
-    {
-        anchor->fnFinU(anchor, line);
-    }
-    else
-    {
-        anchor->fnFinD(anchor, line);
-    }
-
-    memoryFreeAligned(line);
-    tunnelDestroy(anchor);
-    return 0;
+    return tunnelsAbortPacketFinish(anchor, upstream);
 }
 
 static int casePacketLifecycleAnchorUpstreamFinish(void)
@@ -164,11 +157,13 @@ static int casePacketLifecycleAnchorDownstreamFinish(void)
 
 #if defined(WATERWALL_ABORT_TEST_HAS_TESTERCLIENT)
 // TesterClient is a chain head, so no previous tunnel can invoke this callback.
-// The callback discards both arguments before aborting.
 static int caseTesterClientDisabledUpstreamFinish(void)
 {
-    testerclientTunnelUpStreamFinish(NULL, NULL);
-    return 0;
+    tunnel_t *t = tunnelCreate(NULL, 0, 0);
+    if (t == NULL)
+        return kAbortCaseAllocationFailed;
+    t->fnFinU = testerclientTunnelUpStreamFinish;
+    return tunnelsAbortPacketFinish(t, true);
 }
 #endif
 
@@ -188,11 +183,10 @@ static int caseSpeedLimitDisabledDownstreamInit(void)
         return kAbortCaseAllocationFailed;
     }
 
-    // The registered guard must reject the callback before inspecting line state.
-    t->fnInitD(t, NULL);
-
-    tunnelDestroy(t);
-    cJSON_Delete(settings);
+    line_t *line = tunnelsAbortPacketLine(t, NULL);
+    if (line == NULL)
+        return kAbortCaseAllocationFailed;
+    tunnelDownStreamInit(t, line);
     return 0;
 }
 #endif
@@ -205,6 +199,8 @@ typedef struct abort_case_s
 } abort_case_t;
 
 static const abort_case_t kAbortCases[] = {
+    {"normal_invalid_upstream_est", caseNormalUpstreamEst},
+    {"normal_invalid_downstream_init", caseNormalDownstreamInit},
     {"normal_default_upstream_est", caseNormalDefaultUpstreamEst},
     {"normal_default_downstream_init", caseNormalDefaultDownstreamInit},
 #if defined(WATERWALL_ABORT_TEST_HAS_HTTPCLIENT)
@@ -249,12 +245,6 @@ static const abort_case_t kAbortCases[] = {
     {"adapter_chain_end_payload", caseAdapterChainEndPayload},
     {"packet_lifecycle_anchor_upstream_finish", casePacketLifecycleAnchorUpstreamFinish},
     {"packet_lifecycle_anchor_downstream_finish", casePacketLifecycleAnchorDownstreamFinish},
-#if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM)
-    {"packetstostream_packet_finish", tunnelsAbortPacketsToStreamPacketFinish},
-#endif
-#if defined(WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER)
-    {"wireguardserver_packet_finish", tunnelsAbortWireGuardServerPacketFinish},
-#endif
 #if defined(WATERWALL_ABORT_TEST_HAS_TESTERCLIENT)
     {"testerclient_disabled_upstream_finish", caseTesterClientDisabledUpstreamFinish},
 #endif
@@ -280,15 +270,20 @@ int main(int argc, char **argv)
     // Install worker zero for cases that need an owner worker or a finalized packet chain.
     GSTATE.workers_count = 1;
     testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerBindWID(0);
+    if (createInternalLogger(NULL, true) == NULL)
+        return kAbortCaseAllocationFailed;
 
-    for (size_t i = 0; i < (sizeof(kAbortCases) / sizeof(kAbortCases[0])); ++i)
-    {
+    int result = tunnelsAbortNamedPacketFinish(argv[1]);
+    for (size_t i = 0; result == kAbortCaseUnknownName && i < ARRAY_SIZE(kAbortCases); ++i)
         if (strcmp(argv[1], kAbortCases[i].name) == 0)
-        {
-            return kAbortCases[i].run();
-        }
-    }
+            result = kAbortCases[i].run();
+    if (result == kAbortCaseUnknownName)
+        fprintf(stderr, "unknown abort case: %s\n", argv[1]);
 
-    fprintf(stderr, "unknown abort case: %s\n", argv[1]);
-    return kAbortCaseUnknownName;
+    // The one-shot fixture intentionally lives until process exit.
+    // A setup failure or a returning guard must never be reported as
+    // exit 1 by a leak detector running on the failing path.
+    fflush(NULL);
+    _Exit(result);
 }

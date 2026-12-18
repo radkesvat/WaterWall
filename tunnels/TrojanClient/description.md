@@ -118,7 +118,7 @@ configuration error.
   Integer milliseconds from 0 through 4,294,967,295. The client waits up to 400 ms
   by default. If the first payload arrives sooner, it goes out immediately with
   the request. For a TCP service that sends a greeting first, set this to `0`
-  to send the request immediately after the next node's Init returns.
+  to send the request immediately after submitting Init to the next node.
 
 - `settings.protocol`
   Selects the Trojan command and the protocol placed in `line->dest_ctx`.
@@ -299,9 +299,11 @@ Empty TCP input does not trigger a request. Empty Trojan UDP datagrams are valid
 
 Direct TCP transport `Est` reaches the live application promptly, including repeated
 notifications, independently of protocol data and Pause. UDP carrier establishment
-maps once to its application. If the request remains unsent after the
-next node's `Init` returns and the line is still alive, the client starts its
-first-payload deadline. In UDP mode this is the TCP carrier's `Init`.
+maps once to its application. The client starts the deadline on the sending
+line as soon as it submits `Init` to the next node. In UDP mode, the carrier's
+`Init` may still be queued. A zero deadline submits the request immediately
+after `Init`. Data generated later by `Est` follows in order.
+
 `settings.first-payload-timeout-ms` defaults to **400**, accepts integers from **0** to
 **4,294,967,295**, and rejects other types and ranges. Zero disables deliberate waiting.
 Paused time counts. On direct TCP, expiry sends one header-only request even after
@@ -315,21 +317,22 @@ One ordinary output does not promise one syscall, TCP packet, or TLS record.
 
 Direct TCP and per-datagram upstream forwarding do not wait for Est or Resume and do
 not keep application output queues. Trojan has no success response; downstream TCP is opaque from Init.
-Once the complete initial TCP request is ready, the client destroys its setup state,
-cancels the timer and permanently bypasses itself before handing off that buffer.
-All later callbacks follow the same line directly through the neighbouring tunnels.
-After a reentrant `Init` returns, the client checks that its setup state is
-still active before starting the timer. UDP application and carrier lines remain active for framing,
-signal mapping and owned-carrier cleanup.
+The client records the TCP request as sent and cancels its timer before
+submitting the request. A nested application payload follows that request
+without a second header. After submission, the client releases its setup
+state and stays on the line to forward events transparently until Finish.
+UDP application and carrier lines remain active for framing and signal mapping.
 
 UDP application lines remain borrowed UDP-facing lines. The client creates one dependent,
 owned TCP carrier on the application's worker and maps Est, Pause/Resume and Finish to
 that association. The request uses `0.0.0.0:0`; each frame encodes its destination, length and CRLF.
-The UDP decoder finishes every complete datagram in an admitted input even when an earlier
-delivery causes Pause. Nested input joins the guarded parser FIFO behind older input;
-only incomplete framing/order state remains. Finish, malformed input or receiver refusal
-stops delivery and closes the affected association. Only this node's owned carrier is
-destroyed here; the application owner drains it during shutdown.
+The decoder submits up to 64 datagrams per pass. It keeps any remaining
+wire bytes in the bounded reader and resumes on the same worker after
+earlier deliveries settle. Later input follows those bytes in FIFO order.
+Pause does not interrupt an admitted batch. Finish, malformed input or
+a parser storage failure stops delivery and closes the association. Queued data for a
+retired receiver is discarded. The application owner drains its line
+during shutdown.
 
 ### Splice and retention
 
@@ -345,7 +348,7 @@ capacity requires it. Receive extraction preserves full onward padding.
 | UDP body | 65,535 bytes; empty bodies are valid |
 
 Equality passes; overflow or parser queue refusal closes the association. There is no
-retained decoded-output queue or 1,024-record limit on a synchronous batch. Fragment
+retained decoded-output queue or 1,024-record limit on an admitted batch. Fragment
 counts do not consume output slots. These are logical protocol limits, independent
 of buffer-pool size, RAM profile, and pipe capacity. Oversized local datagrams are
 dropped; malformed received frames close the association. Received source addresses are validated without changing the application destination.
@@ -359,16 +362,24 @@ one datagram: TCP may split the encoded frame into reads, but Trojan never trunc
 the payload or turns it into several application datagrams.
 
 UDP receive storage is compacted when the active head and queued input exceed
-8 MiB of queue-capacity charge. Complete accepted frames
-drain first; incomplete input and nested input settle before returning. Compaction
-preserves byte order and cached headers. These thresholds do not limit how many
-fragments a valid datagram may contain. If compact storage cannot fit the charge
-allowance, the association closes and releases its retained input.
+8 MiB of queue-capacity charge. Before yielding, waiting for more bytes
+or storing input while a wakeup is pending, the decoder checks this limit on the
+entire unread suffix. Compaction preserves byte order and cached headers.
+A valid datagram may span any number of fragments. If compact storage
+cannot fit the charge allowance, the association closes and releases its
+retained input.
 
 Splice requires `misc.splice`, a supported build and support from every node in the
 final chain, including internal helpers. `DomainResolver` supports splice. `TlsClient`
 still blocks splice for its entire chain. Keep TLS in ordinary deployment configurations;
 splice capability does not guarantee zero-copy or a measured speed increase.
+
+### Finish Behavior
+
+On TCP, the node forwards Finish away from its sender. On UDP, loss of
+either the application line or the owned carrier detaches both links and
+starts closure of the other line. Earlier submissions keep their order.
+Each line releases its own storage as its participants retire.
 
 ### Node Metadata
 

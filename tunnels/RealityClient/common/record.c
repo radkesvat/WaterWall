@@ -139,10 +139,6 @@ bool realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             realityclientHandlePeerAlert(t, l, alert);
             return false;
         }
-        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame) ||
-            ls->phase != kRealityClientPhaseRealityActive)
-        {
-            return false;
-        }
+        tunnelPrevDownStreamPayload(t, l, frame);
     }
 }

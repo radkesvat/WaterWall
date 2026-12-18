@@ -9,9 +9,6 @@ void httpproxyclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 void httpproxyclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b);
 void httpproxyclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void httpproxyclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void httpproxyclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
-void httpproxyclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b);
 void httpproxyclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void httpproxyclientTunnelDownStreamPause(tunnel_t *t, line_t *l);

@@ -6,11 +6,9 @@
  * The queue remains in the worker inventory until its lines are settled. */
 enum
 {
-    kTunnelDispatchQuantum        = 64,
-    kTunnelDispatchEntryLimit     = 4096,
-    kTunnelDispatchControlReserve = 2 * kMaxChainLen,
-    kTunnelDispatchByteLimit      = 16 * 1024 * 1024,
-    kTunnelDispatchChargeLimit    = 16 * 1024 * 1024
+    // Close passes at one eligible callback exit share this budget.
+    // Only the scheduled fairness wake can resume a yielded suffix.
+    kTunnelDispatchQuantum = 64
 };
 
 /* Only creator registration and Init delivery attach a normal participant. */

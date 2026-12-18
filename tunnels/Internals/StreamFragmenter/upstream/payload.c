@@ -168,7 +168,7 @@ void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         if (ts->timed)
         {
-            ls->exhausted = (! ts->wait_for_est || ls->est_received) && getHRTimeUs() >= ls->deadline_us;
+            ls->exhausted = ! ls->waiting_for_est && getHRTimeUs() >= ls->deadline_us;
             eligible      = ! ls->exhausted;
         }
         else
@@ -233,10 +233,10 @@ void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 cuts |= UINT64_C(1) << i;
     }
 
-    if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est)
+    if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est && ! wloopDeferPending(&ls->wake))
     {
-        streamfragmenterTryBypass(t, l);
         tunnelNextUpStreamPayload(t, l, buf);
+        streamfragmenterTryTransparent(t, l);
         return;
     }
     if (! streamfragmenterEnqueue(t, l, buf, cuts, kStreamFragmenterJobOrdinary))

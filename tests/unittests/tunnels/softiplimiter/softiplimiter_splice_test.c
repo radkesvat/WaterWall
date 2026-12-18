@@ -9,11 +9,12 @@
 #include "SoftIpLimiter/interface.h"
 #include "SoftIpLimiter/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 #include <unistd.h>
 
 static twf_worker_env_t env;
-static twf_line_pool_t  lines;
+static tunnel_chain_t  *chain;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static line_t          *line;
@@ -64,9 +65,8 @@ static sbuf_t *input(const void *data, uint32_t length, bool splice, uint32_t pr
 
 static void finish(tunnel_t *t, line_t *l)
 {
+    twfRequire((t == prev || t == next) && l == line, "identity limiter finished another line");
     ++finishes;
-    if (t == prev)
-        lineDestroy(l);
 }
 
 static void init(tunnel_t *t, line_t *l)
@@ -74,9 +74,9 @@ static void init(tunnel_t *t, line_t *l)
     discard t;
     ++inits;
     if (close_init)
-        node->fnFinD(node, l);
+        tunnelCloseFrom(t, l, NULL);
     else if (nested)
-        node->fnPayloadU(node, l, input("B", 1, WW_HAVE_SPLICE, 0));
+        tunnelUpStreamPayload(node, l, input("B", 1, WW_HAVE_SPLICE, 0));
 }
 
 static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -97,9 +97,9 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++payloads;
     lineReuseBuffer(l, buf);
     if (nested && payloads == 1)
-        node->fnPayloadU(node, l, input("C", 1, WW_HAVE_SPLICE, 0));
+        tunnelUpStreamPayload(node, l, input("C", 1, WW_HAVE_SPLICE, 0));
     if (close_payload)
-        node->fnFinD(node, l);
+        tunnelCloseFrom(t, l, NULL);
 }
 
 static void setup(const char *identifier, bool reject)
@@ -127,25 +127,23 @@ static void setup(const char *identifier, bool reject)
     next->fnInitU               = init;
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    twfLinePoolSetup(&lines, node->lstate_size, 4);
-    line = twfLinePoolCreateLine(&lines);
-    lineRef(line);
+    tunnel_t *path[] = {prev, node, next};
+    chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line             = twfObservedLine(prev);
     addresscontextSetIpAddress(lineGetSourceAddressContext(line), "192.0.2.1");
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    node->fnInitU(node, line);
+    tunnelNextUpStreamInit(prev, line);
 }
 
 static void teardown(void)
 {
     if (lineIsAlive(line))
-    {
-        node->fnFinU(node, line);
-        lineDestroy(line);
-    }
+        tunnelCloseFrom(prev, line, NULL);
+    twfRequire(finishes == 1, "identity limiter missed or reflected Finish");
     twfRequireLineStateZeroed(line, node, "identity limiter retained parser/reentry state after close");
     twfRequire(twfLineRefCount(line) == 1, "identity limiter leaked a line reference");
-    lineUnref(line);
-    twfLinePoolTeardown(&lines);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     node->onDestroy(node, wwLifecycleStartupRollback());
     tunnelDestroy(prev);
     tunnelDestroy(next);
@@ -168,19 +166,19 @@ static void testIdentity(bool trojan, bool splice, bool fragmented, bool reentry
     nested                     = reentry;
     if (fragmented)
     {
-        node->fnPayloadU(node, line, input(bytes, cut, splice, 0));
+        tunnelUpStreamPayload(node, line, input(bytes, cut, splice, 0));
         twfRequire(inits == 0 && payloads == 0, "partial identity initialized next prematurely");
-        node->fnPayloadU(node, line, input((const uint8_t *) bytes + cut, length - cut, splice, 4));
+        tunnelUpStreamPayload(node, line, input((const uint8_t *) bytes + cut, length - cut, splice, 4));
     }
     else
-        node->fnPayloadU(node, line, input(bytes, length, splice, 4));
+        tunnelUpStreamPayload(node, line, input(bytes, length, splice, 4));
     twfRequire(inits == 1 && received_length == length + (reentry ? 2 : 0), "identity replay changed length/order");
     twfRequire(memoryCompare(received, bytes, length) == 0, "identity replay changed wire bytes");
     if (reentry)
         twfRequire(memoryCompare(received + length, "BC", 2) == 0, "nested pipe input overtook initial replay");
     twfRequire(materialized == (splice ? length - 4 : 0), "early materialization did not consume full deliveries");
-    twfRequire(((softiplimiter_lstate_t *) lineGetState(line, node))->phase == kSoftIpLimiterPhaseEstablished,
-               "recognized identity was not admitted");
+    softiplimiter_lstate_t *ls = lineGetState(line, node);
+    twfRequire(ls->gate.opened && ls->admitted, "recognized identity was not admitted");
     materialized = 0;
     for (unsigned down = 0; down < 2; ++down)
     {
@@ -188,9 +186,9 @@ static void testIdentity(bool trojan, bool splice, bool fragmented, bool reentry
         sbuf_t *buf       = input("opaque bytes", 12, splice, 2);
         expected_identity = buf;
         if (down)
-            node->fnPayloadD(node, line, buf);
+            tunnelDownStreamPayload(node, line, buf);
         else
-            node->fnPayloadU(node, line, buf);
+            tunnelUpStreamPayload(node, line, buf);
         expected_identity = NULL;
     }
     twfRequire(materialized == 0, "ready identity limiter materialized opaque input");
@@ -200,20 +198,20 @@ static void testIdentity(bool trojan, bool splice, bool fragmented, bool reentry
 static void testPassthrough(bool splice)
 {
     setup("vless", false);
-    node->fnPayloadU(node, line, input("invalid protocol", 16, splice, 1));
+    tunnelUpStreamPayload(node, line, input("invalid protocol", 16, splice, 1));
     twfRequire(inits == 1 && received_length == 16 && memoryCompare(received, "invalid protocol", 16) == 0,
                "passthrough changed invalid initial wire bytes");
-    twfRequire(((softiplimiter_lstate_t *) lineGetState(line, node))->phase == kSoftIpLimiterPhasePassthrough,
-               "invalid identity did not select passthrough");
+    softiplimiter_lstate_t *ls = lineGetState(line, node);
+    twfRequire(ls->gate.opened && ! ls->admitted, "invalid identity did not select passthrough");
     for (unsigned down = 0; down < 2; ++down)
     {
         expect_down       = down;
         sbuf_t *buf       = input("tail", 4, splice, 0);
         expected_identity = buf;
         if (down)
-            node->fnPayloadD(node, line, buf);
+            tunnelDownStreamPayload(node, line, buf);
         else
-            node->fnPayloadU(node, line, buf);
+            tunnelUpStreamPayload(node, line, buf);
         expected_identity = NULL;
     }
     teardown();
@@ -224,7 +222,7 @@ static void testEmptyInitialInput(bool trojan, bool splice)
     setup(trojan ? "trojan" : "vless", false);
     softiplimiter_lstate_t *ls = lineGetState(line, node);
     for (unsigned i = 0; i < 8; ++i)
-        node->fnPayloadU(node, line, input("", 0, splice, 0));
+        tunnelUpStreamPayload(node, line, input("", 0, splice, 0));
     twfRequire(bs_doublequeue_t_is_empty(&ls->in_stream.q), "empty initial input retained buffers");
     twfRequire(inits == 0 && payloads == 0, "empty input changed initial identity state");
 
@@ -233,13 +231,13 @@ static void testEmptyInitialInput(bool trojan, bool splice)
     const char  trojan_bytes[] = "0123456789abcdef0123456789abcdef0123456789abcdef01234567\r\n";
     const void *bytes          = trojan ? (const void *) trojan_bytes : vless;
     uint32_t    length         = trojan ? sizeof(trojan_bytes) - 1 : sizeof(vless);
-    node->fnPayloadU(node, line, input(bytes, 1, splice, 0));
+    tunnelUpStreamPayload(node, line, input(bytes, 1, splice, 0));
     for (unsigned i = 0; i < 8; ++i)
-        node->fnPayloadU(node, line, input("", 0, splice, 0));
+        tunnelUpStreamPayload(node, line, input("", 0, splice, 0));
     twfRequire(bs_doublequeue_t_size(&ls->in_stream.q) == 1 && bufferstreamGetLength(&ls->in_stream) == 1,
                "empty fragmented input retained buffers");
     twfRequire(inits == 0 && payloads == 0, "empty fragmented input completed identity");
-    node->fnPayloadU(node, line, input((const uint8_t *) bytes + 1, length - 1, splice, 0));
+    tunnelUpStreamPayload(node, line, input((const uint8_t *) bytes + 1, length - 1, splice, 0));
     twfRequire(inits == 1 && received_length == length && memoryCompare(received, bytes, length) == 0,
                "empty input changed subsequent identity replay");
     teardown();
@@ -258,7 +256,7 @@ static void testClose(bool splice, unsigned kind)
         close_init = true;
     else
         close_payload = true;
-    node->fnPayloadU(node, line, input(bytes, sizeof(bytes), splice, 1));
+    tunnelUpStreamPayload(node, line, input(bytes, sizeof(bytes), splice, 1));
     twfRequire(! lineIsAlive(line), "identity rejection/reentrant close left connection alive");
     twfRequire(payloads == (kind == 3), "identity limiter sent data after rejection/Init close");
     teardown();
@@ -266,6 +264,7 @@ static void testClose(bool splice, unsigned kind)
 
 int main(void)
 {
+    twfSetCase("identity and forwarding");
     for (unsigned splice = 0; splice <= WW_HAVE_SPLICE; ++splice)
     {
         for (unsigned trojan = 0; trojan < 2; ++trojan)

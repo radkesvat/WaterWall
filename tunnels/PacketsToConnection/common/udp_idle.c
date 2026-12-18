@@ -13,6 +13,11 @@ static void ptcUdpIdleTimerCallback(wtimer_t *timer)
 
     ls->udp_idle_timer = NULL;
 
+    if (! lineCanStartWork(l, t))
+    {
+        lineUnref(l);
+        return;
+    }
     if (ptcNextGateEnter(t))
     {
         ptcCloseLineFromNetwork(t, l);
@@ -35,8 +40,7 @@ bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls)
     ptc_tstate_t *ts = tunnelGetState(ls->tunnel);
     if (ls->udp_idle_timer != NULL)
     {
-        wtimerReset(ls->udp_idle_timer, ts->udp_idle_timeout_ms);
-        return true;
+        return wtimerReset(ls->udp_idle_timer, ts->udp_idle_timeout_ms);
     }
 
     ls->udp_idle_timer = wtimerAdd(getCurrentWorkerLoop(), ptcUdpIdleTimerCallback, ts->udp_idle_timeout_ms, 1);

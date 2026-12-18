@@ -3,6 +3,59 @@
 /* Shared request/response progress. Callers retain the session; pumping
  * serializes reentry while each callback publishes its own direction first. */
 
+static void pumpReady(void *userdata);
+
+void hpsSchedulePump(hps_session_t *s)
+{
+    if (! wloopDeferPending(&s->wake) && ! wloopDefer(getCurrentWorkerLoop(), &s->wake, pumpReady, s))
+        hpsClose(s);
+}
+
+/* Each backlog write and the last pressure release need feedback from
+ * both lines. A child Init can queue a refusal or Pause across a yield. */
+bool hpsCanDrain(hps_session_t *s)
+{
+    if (! hpsIsActive(s) || (s->child && ! lineCanStartWork(s->child, s->t)))
+        return false;
+    if ((s->child && ! tunnelDispatchCanStartBatch(s->child)) || ! tunnelDispatchCanStartBatch(s->client))
+    {
+        /* Synchronous rejection must beat CONNECT acceptance. Once Init
+         * has run, resolve that choice before polling for a later dial
+         * error. A child reply may itself have queued client feedback. */
+        if (s->child_initializing && ! s->child_init_pending)
+        {
+            if (! tunnelAfterLinkedFeedback(s->client, s->child, &s->child_ready, pumpReady, s))
+                hpsClose(s);
+        }
+        else
+            hpsSchedulePump(s);
+        return false;
+    }
+    return true;
+}
+
+static void pumpReady(void *userdata)
+{
+    hps_session_t *s = userdata;
+    if (! hpsCanDrain(s))
+        return;
+    hpsRetain(s);
+    if (s->child_init_pending)
+    {
+        s->child_init_pending = false;
+        s->connect_at         = hpsNowMs(s);
+        tunnelSelectUpStreamInit(s->t, s->child, s->child_entry);
+        if (! hpsCanDrain(s))
+        {
+            hpsRelease(s);
+            return;
+        }
+    }
+    s->child_initializing = false;
+    hpsPump(s);
+    hpsRelease(s);
+}
+
 static uint64_t retained(hps_session_t *s)
 {
     uint64_t n = hpsPendingBytes(s);
@@ -19,16 +72,16 @@ static uint64_t retained(hps_session_t *s)
 
 void hpsFail(hps_session_t *s, unsigned status)
 {
-    if (! hpsIsActive(s))
+    if (s->phase == kHpsClosed)
         return;
     if (s->final_committed || s->phase == kHpsRelay || s->phase == kHpsFallback || s->phase == kHpsError)
     {
-        hpsClose(s, false);
+        hpsClose(s);
         return;
     }
     s->phase = kHpsError;
-    hpsCloseChild(s, false);
-    if (! hpsIsActive(s))
+    hpsCloseChild(s);
+    if (s->phase == kHpsClosed)
         return;
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -87,18 +140,18 @@ void hpsFail(hps_session_t *s, unsigned status)
                            : status == 405 ? "Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, CONNECT\r\n"
                                            : "");
     if (! hpsQueueOutput(s, kHpsDownstream, text, (size_t) n))
-        hpsClose(s, false);
+        hpsClose(s);
 }
 
 void hpsUpdatePressure(hps_session_t *s)
 {
-    if (! hpsIsActive(s) || hpsSettings(s)->workers[lineGetWID(s->client)].quiescing)
+    if (s->phase == kHpsClosed || hpsSettings(s)->workers[lineGetWID(s->client)].quiescing)
         return;
     /* No outward notification may overtake the active first-request remainder,
      * or enter a branch whose Init has not returned. */
     if ((s->directions[kHpsUpstream].receiving && ! s->protected_committed) || s->child_initializing)
         return;
-    for (unsigned d = 0; d < 2 && hpsIsActive(s); ++d)
+    for (unsigned d = 0; d < 2 && s->phase != kHpsClosed; ++d)
     {
         hps_direction_state_t *dir = &s->directions[d];
         /* Future requests cannot drain until the current response arrives. Reserve
@@ -115,9 +168,10 @@ void hpsUpdatePressure(hps_session_t *s)
             want = true;
         if (want == dir->read_paused || (d == kHpsDownstream && ! s->child))
             continue;
+        if (! want && ! hpsCanDrain(s))
+            continue;
         dir->read_paused = want;
         line_t *line     = d == kHpsUpstream ? s->client : s->child;
-        lineRef(line);
         if (d == kHpsUpstream)
         {
             if (want)
@@ -132,7 +186,6 @@ void hpsUpdatePressure(hps_session_t *s)
             else
                 tunnelUpStreamResume(s->child_entry, line);
         }
-        lineUnref(line);
         s->again = true;
     }
 }
@@ -140,20 +193,21 @@ void hpsUpdatePressure(hps_session_t *s)
 void hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b)
 {
     line_t *line = d == kHpsUpstream ? s->child : s->client;
-    lineRef(line);
     s->progress_at = hpsNowMs(s);
     if (d == kHpsUpstream)
         tunnelUpStreamPayload(s->child_entry, line, b);
     else
         tunnelPrevDownStreamPayload(s->t, line, b);
-    lineUnref(line);
 }
 
 static bool flush(hps_session_t *s, hps_direction_t d)
 {
     hps_direction_state_t *dir = &s->directions[d];
     /* Valid request bytes can select the outbound route that will later produce Est. */
-    if (! dir->output || dir->paused || (d == kHpsUpstream && (! s->child || s->child_initializing)))
+    if (! dir->output || dir->paused || s->child_initializing || (d == kHpsUpstream && ! s->child))
+        return false;
+    /* A terminal error has no further work to gate on receiver feedback. */
+    if (s->phase != kHpsError && ! hpsCanDrain(s))
         return false;
     sbuf_t *b   = dir->output;
     dir->output = NULL;
@@ -202,12 +256,12 @@ static bool admitDeferred(hps_session_t *s, hps_direction_t d)
 static bool drainRaw(hps_session_t *s, hps_direction_t d)
 {
     hps_direction_state_t *dir = &s->directions[d];
-    if (dir->paused || dir->output || (d == kHpsUpstream && (! s->child || s->child_initializing)))
+    if (dir->paused || dir->output || s->child_initializing || (d == kHpsUpstream && ! s->child))
         return false;
     /* Raw bytes need no working copy. Drain older working input first, then
      * hand off the charged remainder even if the other direction fills P. */
     sbuf_t **slot = dir->input ? &dir->input : &dir->deferred;
-    if (! *slot)
+    if (! *slot || ! hpsCanDrain(s))
         return false;
     sbuf_t *b = *slot;
     *slot     = NULL;
@@ -218,10 +272,13 @@ static bool drainRaw(hps_session_t *s, hps_direction_t d)
 static void finishRaw(hps_session_t *s)
 {
     const hps_direction_state_t *down = &s->directions[kHpsDownstream];
-    if (hpsIsActive(s) && s->child_eof && ! down->input && ! down->output && ! down->deferred && ! down->incoming)
-        hpsClose(s, false);
+    if (s->child_eof && ! down->input && ! down->output && ! down->deferred && ! down->incoming)
+        hpsClose(s);
 }
 
+/* Every client close publishes kHpsClosed before cleanup, even when
+ * called from a child and the client slot has to wait for the FIFO.
+ * The retained session therefore records local stops between steps. */
 void hpsPump(hps_session_t *s)
 {
     hps_direction_state_t *up   = &s->directions[kHpsUpstream];
@@ -235,23 +292,22 @@ void hpsPump(hps_session_t *s)
     do
     {
         s->again = false;
-        if (! hpsIsActive(s) || hpsSettings(s)->workers[lineGetWID(s->client)].quiescing)
+        if (s->phase == kHpsClosed || hpsSettings(s)->workers[lineGetWID(s->client)].quiescing)
             break;
         if (admitDeferred(s, kHpsDownstream))
             s->again = true;
-        /* A downstream admission failure moves to Error or clears both deferred buffers on close. */
+        if (s->phase == kHpsClosed)
+            break;
         if (admitDeferred(s, kHpsUpstream))
             s->again = true;
-        if (! hpsIsActive(s))
+        if (s->phase == kHpsClosed)
             break;
         if (flush(s, kHpsDownstream))
             s->again = true;
-        if (! hpsIsActive(s))
-            break;
         if (s->phase == kHpsError)
         {
             if (! down->output)
-                hpsClose(s, false);
+                hpsClose(s);
             break;
         }
         if (s->phase == kHpsRequest)
@@ -265,8 +321,6 @@ void hpsPump(hps_session_t *s)
             if (hpsProcessRequest(s))
                 s->again = true;
         }
-        if (! hpsIsActive(s))
-            break;
         if (s->phase == kHpsFallback)
         {
             if (! up->receiving && ! s->child_initializing)
@@ -274,18 +328,16 @@ void hpsPump(hps_session_t *s)
                 if (! s->child && ! s->child_eof)
                     hpsCreateChild(s, NULL, NULL);
                 hpsUpdatePressure(s); /* Reconcile current permission, including changes from Init. */
-                if (! hpsIsActive(s))
+                if (s->phase == kHpsClosed)
                     break;
                 if (flush(s, kHpsUpstream))
                     s->again = true;
-                for (unsigned d = 0; d < 2 && hpsIsActive(s); ++d)
+                for (unsigned d = 0; d < 2 && s->phase != kHpsClosed; ++d)
                     if (drainRaw(s, d))
                         s->again = true;
                 finishRaw(s);
             }
         }
-        if (! hpsIsActive(s))
-            break;
         if (s->phase == kHpsConnect && s->child && ! s->child_initializing && ! down->output)
         {
             char success[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -295,17 +347,13 @@ void hpsPump(hps_session_t *s)
                 hpsFail(s, 503);
             s->again = true;
         }
-        if (! hpsIsActive(s))
-            break;
         if (s->phase == kHpsRelay && ! down->output)
         {
-            for (unsigned d = 0; d < 2 && hpsIsActive(s); ++d)
+            for (unsigned d = 0; d < 2 && s->phase != kHpsClosed; ++d)
                 if (drainRaw(s, d))
                     s->again = true;
             finishRaw(s);
         }
-        if (! hpsIsActive(s))
-            break;
         if (s->phase == kHpsExchange)
         {
             bool needs_input = false;
@@ -321,12 +369,12 @@ void hpsPump(hps_session_t *s)
                 continue;
             if (flush(s, kHpsUpstream))
                 s->again = true;
-            if (! hpsIsActive(s) || s->phase != kHpsExchange)
+            if (s->phase != kHpsExchange)
                 continue;
             if (s->child && ! s->child_initializing && ! s->upload_stopped &&
                 hpsProcessBody(s, kHpsUpstream) == kHpsStepProgress)
                 s->again = true;
-            if (! hpsIsActive(s) || s->phase != kHpsExchange)
+            if (s->phase != kHpsExchange)
                 continue;
             if (! s->response_header)
             {
@@ -335,7 +383,7 @@ void hpsPump(hps_session_t *s)
                     s->again = true;
                 needs_input = step == kHpsStepNeedInput;
             }
-            if (! hpsIsActive(s) || s->phase != kHpsExchange)
+            if (s->phase != kHpsExchange)
                 continue;
             if (s->child_eof && down->body.kind == kHpsBodyEof && ! down->input && ! down->deferred && ! down->incoming)
                 down->body.kind = kHpsBodyDone;
@@ -356,7 +404,7 @@ void hpsPump(hps_session_t *s)
                 }
                 if (s->close_after || s->upload_stopped)
                 {
-                    hpsClose(s, false);
+                    hpsClose(s);
                     break;
                 }
                 if (up->body.kind == kHpsBodyDone && ! up->output && ! down->receiving)

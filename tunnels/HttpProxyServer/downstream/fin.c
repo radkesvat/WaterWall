@@ -5,17 +5,16 @@ void httpproxyserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;
     assert(ls->child);
-    if (! s)
+    if (s->child != l || ! hpsIsActive(s))
     {
-        /* Client Finish reached this detached child through another session. */
-        hpsClearLineState(l, t);
-        lineDestroy(l);
+        /* Retire only the old association. A replacement can already exist. */
+        hpsCleanupChild(t, l);
         return;
     }
     hpsRetain(s);
     if (s->phase == kHpsFallback && lineHasPeerWriteShutdown(l))
         lineMarkPeerWriteShutdown(s->client);
-    hpsCloseChild(s, true); /* The owned child is logically dead before any client-side continuation. */
+    hpsCleanupChild(t, l);
     s->child_eof = true;
     if (s->phase == kHpsFallback || s->phase == kHpsRelay)
     {

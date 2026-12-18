@@ -1,7 +1,53 @@
 # UDP socket association coverage
 
 The [UdpConnector socket-pool fixture](udpconnector_socket_pool_test.c) covers
-queue publication before Pause and an exact shared initialization/DNS capacity
+queue publication before Pause and an exact shared packet DNS capacity
 ceiling with empty datagrams. Its binding table and real socket peers also cover
 collision, worker/instance isolation, late replies, retirement and packet-mode
 multi-destination ownership. The source lists the exact CTest selection.
+
+The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
+can leave a real FIFO suffix across the next custom-event wake. Receive two
+datagrams before Est feedback, then change the live route. Check the original
+route and sender for each delivered datagram, or complete disposal on Pause,
+Finish or socket loss. Pause followed by Resume must still discard earlier
+input. A DNS completion must preserve its own pressure if a queued datagram
+opens another lookup. A poisoned shared socket rejects sends from all of its
+bindings before the close callback can retire the group.
+
+Use the real [managed line fixture](../../../support/c/fixtures/managed_lines.h)
+for flow. The source publishes a normal line and observes it through close.
+Most socket tests drive the private DomainResolver and connector through
+Init. The scoped-address and worker isolation cases isolate binding keys.
+Advertise the same allocation padding in every chain sharing the test
+process's splice inventory.
+
+The [listener fixture](udplistener_dynamic_endpoint_test.c) wraps the return
+of a stack-backed filtered input to check that the first refused packet
+settles once. Its dynamic cases close a generation handle from an active
+consumer callback and exercise delivery, cancellation, refusal and a
+competing Finish. The [Mux drain test](udplistener_mux_shutdown_order_test.c)
+substitutes the TCP destination offer of the framing stage. Mux creates its
+own parent, and the source and parent retire independently.
+
+The [DNS route tests](../domainresolver/domainresolver_udp_routes_test.c)
+intercept final writes and hold both kinds of resolver completion. They restore
+an earlier route before the DNS answer, then change it again before delayed
+connector Init. The fixed peer must survive both changes without charging
+for an extra route on each queued packet. For real
+datagrams, use the namespace probes
+[udp_listener_wildcard_reply_source](../../../cases/udp_listener_wildcard_reply_source/README.md)
+and [tcpudp_shared_port_probe](../../../cases/tcpudp_shared_port_probe/README.md).
+
+The isolated [DNS transport fixture](../../../domainresolver_transport_integration.py)
+also sends SOCKS datagrams through a payload-dependent Router to fixed numeric
+and named peers in the native and direct cases. Check both the receiving socket
+and the sender address in the SOCKS reply. The final request is canceled
+during an unanswered lookup.
+
+The same fixture
+compares two rejection points. A synchronous BlackHole after SOCKS Init
+must return one failure. A private DNS line runs on a later dispatch turn,
+so SOCKS admits the stream first. Rejection there must close that stream
+without any more replies. Both routes require zero DNS queries and no
+connection in the service backlog after shutdown.

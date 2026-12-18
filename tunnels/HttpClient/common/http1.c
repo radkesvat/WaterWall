@@ -197,7 +197,7 @@ static bool appendExtraHeaders(http1_header_t *out, const cJSON *extra, bool upg
     return true;
 }
 
-bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
+http1_header_t httpclientBuildHttp1RequestHeaders(tunnel_t *t, line_t *l)
 {
     httpclient_tstate_t *ts         = tunnelGetState(t);
     httpclient_lstate_t *ls         = lineGetState(l, t);
@@ -269,7 +269,7 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
         {
             LOGE("HttpClient: HTTP2-Settings is not initialized");
             memoryFree(out.data);
-            return false;
+            return (http1_header_t) {0};
         }
 
         if (! custom_upgrade)
@@ -331,35 +331,24 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
     if (! http1Append(&out, "\r\n"))
         goto too_large;
 
-    /* Init/Est and header output may synchronously admit body input. Keep it
-     * behind the complete opening header, including a synchronous 101 handoff. */
-    const bool startup_in_progress = ls->startup_in_progress;
-    ls->startup_in_progress        = true;
-    ls->h1_write_in_progress       = true;
-    bool ok                        = httpclientSendBytesUp(t, l, out.data, (uint32_t) out.length);
-    memoryFree(out.data);
-    if (! ok || ls->split_retiring)
-        return false;
-
-    ls->startup_in_progress = startup_in_progress;
-    if (split_mode && ls->split_role == kHttpClientSplitRoleUpload)
-    {
-        /* split.c releases the upload FIFO after both complete request headers. */
-        ls->split_upload_started = true;
-        return true;
-    }
-    ls->h1_write_in_progress = false;
-    if (custom_upgrade && ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
-        return httpclientTransportFinishCustomUpgrade(t, l, ls);
-
-    /* Ordinary HTTP/1 needs no response before releasing its startup FIFO.
-     * WebSocket and upgrade paths retain their existing readiness barriers. */
-    return httpclientTransportFlushPendingUp(t, l, ls);
+    return out;
 
 too_large:
     LOGE("HttpClient: request headers are too large");
     memoryFree(out.data);
-    return false;
+    return (http1_header_t) {0};
+}
+
+bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
+{
+    /* A direct opening submits the entire header under the Init frame.
+     * The independent split writer owns its cursor in split.c. */
+    http1_header_t out = httpclientBuildHttp1RequestHeaders(t, l);
+    if (out.data == NULL)
+        return false;
+    bool ok = httpclientSendBytesUp(t, l, out.data, (uint32_t) out.length);
+    memoryFree(out.data);
+    return ok;
 }
 
 bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
@@ -369,27 +358,30 @@ bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
 
 bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
     while (! ls->websocket_close_sent)
     {
-        sbuf_t *payload      = ls->h1_active_upload;
-        ls->h1_active_upload = NULL;
-        if (payload == NULL)
-            payload = bufferqueuePopFront(&ls->pending_up);
+        sbuf_t *payload = bufferqueuePopFront(&ls->pending_up);
         if (payload == NULL)
             break;
-        if (ls->websocket_active)
-        {
-            if (! httpclientTransportSendWebSocketData(t, l, ls, payload))
-                return false;
-            continue;
-        }
-        if (sbufGetLength(payload) == 0)
-        {
-            bufferpoolReuseBuffer(pool, payload);
-            continue;
-        }
+        if (ls->websocket_active ? ! httpclientTransportSendWebSocketData(t, l, ls, payload)
+                                 : ! httpclientTransportSendHttp1ChunkedPayload(t, l, payload))
+            return false;
+    }
+    return true;
+}
 
+bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload)
+{
+    httpclient_lstate_t *ls = lineGetState(l, t);
+    if (! httpclientCanSendUpstream(ls) || sbufGetLength(payload) == 0)
+    {
+        lineReuseBuffer(l, payload);
+        return httpclientCanSendUpstream(ls);
+    }
+
+    buffer_pool_t *pool = lineGetBufferPool(l);
+    do
+    {
         uint32_t body_len = min(sbufGetLength(payload), (uint32_t) kHttpClientHttp1ChunkBodyBytes);
         char     chunk_prefix[16];
         int      prefix_len = snprintf(chunk_prefix, sizeof(chunk_prefix), "%x\r\n", body_len);
@@ -409,7 +401,9 @@ bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lsta
         }
         else
         {
-            framed = bufferpoolGetBestFit(pool, framed_len, bufferpoolGetLargeBufferPadding(pool));
+            framed = ls->split_role == kHttpClientSplitRoleUpload ? httpDataBuffer(pool, framed_len)
+                                                                  : httpFrameBuffer(pool, framed_len);
+            sbufSetRecalculateChecksum(framed, sbufGetRecalculateChecksum(payload));
             sbufSetLength(framed, framed_len);
             sbufWrite(framed, chunk_prefix, prefix_len);
             memoryCopyLarge(sbufGetMutablePtr(framed) + prefix_len, sbufGetRawPtr(payload), body_len);
@@ -422,52 +416,15 @@ bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lsta
         }
         memoryCopy(sbufGetMutablePtr(framed) + framed_len - 2, "\r\n", 2);
 
-        /* A source Finish can take over this exact write during the
-         * handoff. A transport Finish instead releases the suffix. */
-        ls->h1_active_upload = payload;
+        /* No flow on this slot can take over the suffix. A split
+         * transport can still retire during its independent startup. */
         if (! httpclientSendRawUp(t, l, ls, framed))
-            return false;
-    }
-    return true;
-}
-
-bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload)
-{
-    httpclient_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(! httpclientCanSendUpstream(ls)))
-    {
-        lineReuseBuffer(l, payload);
-        return false;
-    }
-    if (sbufGetLength(payload) == 0)
-    {
-        lineReuseBuffer(l, payload);
-        return true;
-    }
-
-    if (ls->h1_write_in_progress)
-    {
-        size_t bytes  = sbufGetLength(payload);
-        size_t charge = sbufGetAllocationCharge(payload);
-        if (bytes > kHttpClientHttp1NestedMaxBytes || charge > kHttpClientHttp1NestedMaxCharge ||
-
-            bufferqueueGetLength(&ls->pending_up) > kHttpClientHttp1NestedMaxBytes - bytes ||
-            bufferqueueGetCharge(&ls->pending_up) > kHttpClientHttp1NestedMaxCharge - charge)
         {
-            lineReuseBuffer(l, payload);
-            LOGW("HttpClient: nested HTTP/1 payload limit exceeded");
+            if (payload != NULL)
+                bufferpoolReuseBuffer(pool, payload);
             return false;
         }
-        return httpclientQueuePendingUp(l, ls, payload);
-    }
-
-    /* A nested delivery must follow the entire older input, including its last
-     * chunk. These admitted batches finish within this synchronous dispatch. */
-    ls->h1_write_in_progress = true;
-    ls->h1_active_upload     = payload;
-    if (! httpclientTransportDrainHttp1Upload(t, l, ls))
-        return false;
-    ls->h1_write_in_progress = false;
+    } while (payload != NULL);
     return true;
 }
 
@@ -737,7 +694,13 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                          httpclientLogTextBytes(ts->upgrade_protocol));
                 }
                 memoryFree(header_text);
-                return httpclientTransportFinishCustomUpgrade(t, l, ls);
+                /* The response parser owns the coalesced tail. Uploads
+                 * submitted during its delivery wait for the raw handoff. */
+                assert(ls->line_role == kHttpClientLineDirect && ls->split_role == kHttpClientSplitRoleNone);
+                while (! bufferstreamIsEmpty(&ls->in_stream))
+                    if (! httpclientForwardDownstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
+                        return false;
+                return httpclientTransportFlushPendingUp(t, l, ls);
             }
 
             if (ls->runtime_proto == kHttpClientRuntimeWaitUpgrade && info.connection_upgrade &&

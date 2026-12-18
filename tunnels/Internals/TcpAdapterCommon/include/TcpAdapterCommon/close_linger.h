@@ -22,9 +22,10 @@ static inline bool tcpAdapterShouldLingerOnClose(const line_t *line, bool linger
  * receive-linger phase. Zero leaves input bounded only by the time limits.
  * The threshold may be crossed by one receive and does not bound kernel input.
  * The detached socket owns no line reference and stays in the supplied table
- * for shutdown drain. The table must outlive this socket cleanup.
+ * for shutdown drain. Expiry or Stop detaches the idle item before freeing
+ * the socket. Only the close callback releases the independent context.
  *
- * True means cleanup owns the socket, which may already have closed inline;
- * caller must not use it again. False leaves socket ownership unchanged and
+ * True transfers ownership even if the socket is already terminal. The
+ * caller must never use it again. False leaves socket ownership unchanged and
  * asks the caller to use ordinary close. Unsupported platforms return false. */
 bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes);

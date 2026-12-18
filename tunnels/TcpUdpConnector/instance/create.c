@@ -5,7 +5,6 @@
 static void tcpudpconnectorConfigureCallbacks(tunnel_t *t)
 {
     t->fnInitU    = &tcpudpconnectorTunnelUpStreamInit;
-    t->fnEstU     = &tcpudpconnectorTunnelUpStreamEst;
     t->fnFinU     = &tcpudpconnectorTunnelUpStreamFinish;
     t->fnPayloadU = &tcpudpconnectorTunnelUpStreamPayload;
     t->fnPauseU   = &tcpudpconnectorTunnelUpStreamPause;

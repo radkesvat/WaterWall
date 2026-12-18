@@ -7,11 +7,12 @@
 #include "MuxClient/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
+#include "net/tunnel_dispatch.h"
 #include "udplistener_shutdown_fixture.h"
 
 enum
 {
-    kShutdownLineCapacity = 8,
     kShutdownIdleHash     = 0x44
 };
 
@@ -37,25 +38,23 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     twfSetCase(case_name);
 
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
     twf_trace_t      trace = {0};
     twfWorkerEnvSetup(&env, 8192, kMuxFrameLength * 2U);
 
     tunnel_t *udp = udplistenerShutdownFixtureCreateTunnel();
-    tunnel_t *mux =
-        tunnelCreate(NULL, sizeof(muxclient_tstate_t) + sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
+    node_t    mux_node = {.type = (char *) "MuxClient", .required_padding_left = kMuxFrameLength * 2U};
+    tunnel_t *mux      = tunnelCreate(
+        &mux_node, sizeof(muxclient_tstate_t) + sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
     tunnel_t *next = twfCreateNextTunnel(&trace);
     twfRequire(udp != NULL && mux != NULL, "failed to create the UdpListener/MuxClient shutdown fixture");
 
-    udp->lstate_offset = 0;
-    mux->lstate_offset = udp->lstate_size;
     mux->fnInitU       = muxclientTunnelUpStreamInit;
     mux->fnFinU        = muxclientTunnelUpStreamFinish;
     tunnelBind(udp, mux);
     tunnelBind(mux, next);
 
-    const uint32_t aggregate_lstate_size = udp->lstate_size + mux->lstate_size;
-    twfLinePoolSetup(&lines, aggregate_lstate_size, kShutdownLineCapacity);
+    tunnel_t       *path[] = {udp, mux, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
 
     muxclient_tstate_t *ts            = tunnelGetState(mux);
     ts->concurrency_mode              = mode;
@@ -73,28 +72,14 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 
-    line_t *parent = twfLinePoolCreateLine(&lines);
-    lineRef(parent);
-    muxclient_lstate_t *parent_ls = lineGetState(parent, mux);
-    muxclientLinestateInitialize(mux, parent_ls, parent, false, 0);
-    muxclientRegisterParent(ts, parent_ls);
-
     if (mode == kConcurrencyModeFixedConnectionsCount)
     {
         ts->fixed_connections_count   = 1;
         ts->fixed_parent_lines        = memoryAllocateZero(sizeof(*ts->fixed_parent_lines));
         twfRequire(ts->fixed_parent_lines != NULL, "failed to allocate fixed Mux selection storage");
-        ts->fixed_parent_lines[0] = parent;
-    }
-    else
-    {
-        ts->worker_states[0].unsatisfied_line = parent;
     }
 
-    line_t *child = twfLinePoolCreateLine(&lines);
-    // Supply the stream offer at the seam that stands in for intervening framing.
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child), IP_PROTO_TCP);
-    lineRef(child);
+    line_t *child = twfObservedLine(udp);
 
     local_idle_table_t *idle_table = localIdleTableCreate(env.loop);
     twfRequire(idle_table != NULL, "failed to create the UdpListener owner inventory");
@@ -103,10 +88,19 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     twfRequire(udplistenerShutdownFixtureAttach(udp, child, idle_table, &socket, kShutdownIdleHash) != NULL,
                "failed to publish the UdpListener line before Init");
 
+    // Supply the stream offer at the seam that stands in for intervening framing.
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child), IP_PROTO_TCP);
     tunnelNextUpStreamInit(udp, child);
+    muxclient_lstate_t *parent_ls = ts->worker_states[0].owned_parents;
+    twfRequire(parent_ls != NULL && trace.next_init == 1 && lineCanStartWork(parent_ls->l, next),
+               "Mux did not publish and initialize its carrier");
+    line_t *parent = parent_ls->l;
+    lineRef(parent);
     twfRequire(parent_ls->children_count == 1, "the real Mux Init did not attach the UdpListener-owned child");
 
     muxclientTunnelOnWorkerQuiesce(mux, 0, wwLifecycleProcessShutdown());
+    tunnelDispatchQuiesce(&env.worker);
+    tunnelDispatchDrain(&env.worker);
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(socket.idle_tables[0] == NULL, "SocketManager retained the drained UdpListener inventory");
     twfRequire(! lineIsAlive(child), "UdpListener source drain left its owned child alive");
@@ -125,17 +119,16 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     twfRequireLineStateZeroed(child, udp, "UdpListener state survived source-owner drain");
     twfRequireLineStateZeroed(child, mux, "Mux borrowed-child state survived source-owner drain");
     twfRequireLineStateZeroed(parent, mux, "Mux parent state survived worker stop");
-    lineUnref(child);
-    lineUnref(parent);
-    twfRequireEqualU32(masterpoolGetCheckedOut(lines.master), 0, "shutdown retained a pooled line");
+    twfReleaseObservedLine(child);
+    twfReleaseObservedLine(parent);
     twfRequireNoLeakedBuffers();
 
     memoryFree(ts->fixed_parent_lines);
 
+    twfChainDestroy(chain);
     tunnelDestroy(next);
     tunnelDestroy(mux);
     tunnelDestroy(udp);
-    twfLinePoolTeardown(&lines);
     twfWorkerEnvTeardown(&env);
 }
 
@@ -144,7 +137,6 @@ static void caseUdpSourceDrainWithoutMux(void)
     twfSetCase("UdpListener source drain does not depend on a Mux neighbour");
 
     twf_worker_env_t env;
-    twf_line_pool_t  lines;
     twf_trace_t      trace = {0};
     twfWorkerEnvSetup(&env, 4096, 0);
 
@@ -152,16 +144,19 @@ static void caseUdpSourceDrainWithoutMux(void)
     tunnel_t *next = twfCreateNextTunnel(&trace);
     twfRequire(udp != NULL, "failed to create the UdpListener control fixture");
     tunnelBind(udp, next);
-    twfLinePoolSetup(&lines, udp->lstate_size, kShutdownLineCapacity);
+    tunnel_t       *path[] = {udp, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
 
-    line_t *line = twfLinePoolCreateLine(&lines);
-    lineRef(line);
+    line_t             *line       = twfObservedLine(udp);
     local_idle_table_t *idle_table = localIdleTableCreate(env.loop);
     twfRequire(idle_table != NULL, "failed to create the UdpListener control inventory");
     local_idle_table_t *idle_tables[1] = {idle_table};
     udpsock_t           socket         = {.io = NULL, .idle_tables = idle_tables};
     twfRequire(udplistenerShutdownFixtureAttach(udp, line, idle_table, &socket, kShutdownIdleHash) != NULL,
                "failed to publish the UdpListener control line");
+    tunnelNextUpStreamInit(udp, line);
+    tunnelDispatchQuiesce(&env.worker);
+    tunnelDispatchDrain(&env.worker);
 
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(! lineIsAlive(line), "non-Mux UdpListener source drain left its line alive");
@@ -169,11 +164,10 @@ static void caseUdpSourceDrainWithoutMux(void)
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequireEqualU32(trace.next_finish, 1, "repeated non-Mux source drain emitted another Finish");
 
-    lineUnref(line);
-    twfRequireEqualU32(masterpoolGetCheckedOut(lines.master), 0, "non-Mux source drain retained its line");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     tunnelDestroy(next);
     tunnelDestroy(udp);
-    twfLinePoolTeardown(&lines);
     twfWorkerEnvTeardown(&env);
 }
 

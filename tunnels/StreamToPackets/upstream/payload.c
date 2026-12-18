@@ -2,12 +2,110 @@
 
 #include "loggers/network_logger.h"
 
+static void streamtopacketsContinueInput(void *userdata);
+
+static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, ipv4stream_input_t *input)
+{
+    if (! input->paused)
+    {
+        input->paused = true;
+        tunnelPrevDownStreamPause(t, l);
+    }
+}
+
+static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_line, streamtopackets_lstate_t *ls)
+{
+    streamtopackets_tstate_t *ts    = tunnelGetState(t);
+    ipv4stream_input_t       *input = &ls->read_input;
+    for (unsigned sent = 0; input->draining;)
+    {
+        sbuf_t    *packet  = input->ready;
+        const bool resumed = packet != NULL;
+        input->ready       = NULL;
+        if (packet == NULL && ! streamtopacketsTryReadIPv4Packet(&ls->read_stream, &packet))
+        {
+            ipv4streamInputAdvance(input, &ls->read_stream);
+            continue;
+        }
+
+        const bool ping = ts->sensitive_mode && streamtopacketsFrameMatchesFillByte(packet, kSensitivePingByte);
+        if (! resumed && ! ping && ! streamtopacketsValidatePacket(ts->packet_validation_level, packet, "upstream"))
+        {
+            lineReuseBuffer(l, packet);
+            continue;
+        }
+
+        // Validated input establishes the epoch now. Its eventual handoff
+        // must independently verify that no other source has since won.
+        const uint64_t generation = streamtopacketsAuthorizeLine(t, l);
+        if (generation == 0)
+        {
+            lineReuseBuffer(l, packet);
+            bufferstreamEmpty(&ls->read_stream);
+            ipv4streamInputReset(input);
+            return;
+        }
+
+        if (sent == kIpv4StreamTurnPackets || ! tunnelDispatchCanStartBatch(l) ||
+            (ping ? bufferqueueGetEntryCount(&ls->writer.pending) != 0 : ! tunnelDispatchCanStartBatch(packet_line)))
+        {
+            input->ready = packet;
+            break;
+        }
+
+        ++sent;
+        if (ping)
+        {
+            lineReuseBuffer(l, packet);
+            streamtopacketsSendSensitivePong(t, l);
+        }
+        else
+            streamtopacketsForwardDecodedPacket(t, l, packet, generation);
+    }
+
+    if (! input->draining)
+    {
+        if (! input->paused || streamtopacketsPublishedGeneration(ts) != ls->source_generation)
+            return;
+        // A final packet can queue another read on this carrier.
+        if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
+        {
+            input->paused = false;
+            tunnelPrevDownStreamResume(t, l);
+            return;
+        }
+    }
+
+    if (! ipv4streamInputDefer(input, &ls->read_stream, t, l, streamtopacketsContinueInput))
+    {
+        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
+        return;
+    }
+    if (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || input->head != NULL)
+        streamtopacketsPauseReader(t, l, input);
+}
+
+static void streamtopacketsContinueInput(void *userdata)
+{
+    const ipv4stream_input_t *input = userdata;
+    tunnel_t                 *t     = input->owner;
+    line_t                   *l     = input->carrier;
+    if (! lineCanStartWork(l, t))
+        return;
+
+    // Reverse Finish waits for this deferred callback. A local close
+    // exits immediately and cancels any future input continuation.
+    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
+    streamtopacketsDrainInput(t, l, packet_line, lineGetState(l, t));
+}
+
 void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    streamtopackets_tstate_t *ts      = tunnelGetState(t);
-    streamtopackets_lstate_t *line_ls = lineGetState(l, t);
-
-    const ipv4stream_input_result_t admission = ipv4streamInputAdmit(&line_ls->read_input, &line_ls->read_stream, buf);
+    streamtopackets_tstate_t       *ts          = tunnelGetState(t);
+    streamtopackets_lstate_t       *line_ls     = lineGetState(l, t);
+    line_t                         *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
+    const ipv4stream_input_result_t admission   = ipv4streamInputAdmit(
+        &line_ls->read_input, &line_ls->read_stream, buf, packet_line, ts->sensitive_mode ? l : NULL);
     if (admission == kIpv4StreamInputRejected)
     {
         const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&line_ls->read_input.budget);
@@ -27,84 +125,25 @@ void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              incoming_charge,
              limits.charge);
         lineReuseBuffer(l, buf);
-        streamtopacketsUnregisterLine(t, l);
-        streamtopacketsLinestateDestroy(line_ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
         return;
     }
-    if (admission != kIpv4StreamInputDrain)
-        return;
-
-    lineRef(l);
-
-    while (true)
+    if (admission == kIpv4StreamInputQueued)
     {
-        sbuf_t *packet_buffer = NULL;
-
-        if (! streamtopacketsTryReadIPv4Packet(&(line_ls->read_stream), &packet_buffer))
+        ipv4stream_input_t *input = &line_ls->read_input;
+        /* UDP Pause discards subsequent datagrams. Several small reads
+         * can precede the first deferred source recheck. Use the existing
+         * FIFO for that burst, leaving half of each limit for in-flight
+         * input, including a full-size UDP datagram. Stream readers can
+         * stop immediately without losing bytes. */
+        if (addresscontextClassifyTransport(lineGetSourceAddressContext(l)) == kAddressContextTransportUdp)
         {
-            if (ipv4streamInputAdvance(&line_ls->read_input, &line_ls->read_stream))
-                continue;
-            break;
-        }
-
-        if (ts->sensitive_mode && streamtopacketsFrameMatchesFillByte(packet_buffer, kSensitivePingByte))
-        {
-            LOGD("StreamToPackets: received sensitive-mode ping, sending pong");
-            lineReuseBuffer(l, packet_buffer);
-
-            /*
-             * A valid heartbeat is protocol proof, so it activates a candidate
-             * and may trigger a source takeover. Authorize before replying.
-             * A ping is control traffic and never reaches a packet worker.
-             */
-            if (streamtopacketsAuthorizeLine(t, l) == 0)
-            {
-                LOGD("StreamToPackets: dropping a sensitive-mode ping from an unauthorized stream line");
-                /* This carrier is no longer authorized. Drop its pending input
-                 * while leaving retirement to its existing owner/eviction path. */
-                bufferstreamEmpty(&line_ls->read_stream);
-                ipv4streamInputReset(&line_ls->read_input);
-                lineUnref(l);
+            const buffer_budget_cost_t used = bufferbudgetGetUsage(&input->budget);
+            if (used.bytes < kIpv4StreamNestedBytes / 2 && used.charge < kIpv4StreamNestedCharge / 2)
                 return;
-            }
-
-            /* A reentrant Finish can retire the parser on this borrowed line. */
-            if (! streamtopacketsSendSensitivePong(t, l) || line_ls->read_stream.pool == NULL)
-            {
-                lineUnref(l);
-                return;
-            }
-            continue;
         }
-
-        if (! streamtopacketsValidatePacket(ts->packet_validation_level, packet_buffer, "upstream"))
-        {
-            // Malformed bytes and failed validation are never protocol proof, so
-            // they can neither activate a candidate nor trigger a takeover.
-            lineReuseBuffer(l, packet_buffer);
-            continue;
-        }
-
-        const uint64_t generation = streamtopacketsAuthorizeLine(t, l);
-
-        if (generation == 0)
-        {
-            LOGD("StreamToPackets: dropping a packet from a line that does not own the active source");
-            lineReuseBuffer(l, packet_buffer);
-            continue;
-        }
-
-        // Keep the stream worker and recheck source authorization before packet
-        // publication. Stateful packet consumers establish their own affinity.
-        streamtopacketsForwardDecodedPacket(t, l, packet_buffer, generation);
-
-        if (! lineIsAlive(l) || line_ls->read_stream.pool == NULL)
-        {
-            lineUnref(l);
-            return;
-        }
+        streamtopacketsPauseReader(t, l, input);
     }
-
-    lineUnref(l);
+    else if (admission == kIpv4StreamInputDrain)
+        streamtopacketsDrainInput(t, l, packet_line, line_ls);
 }

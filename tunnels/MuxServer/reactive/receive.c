@@ -1,11 +1,13 @@
-#include "structure.h"
+#include "MuxServer/parent.h"
 
+#include "MuxCommon/reactive/retention.h"
 #include "loggers/network_logger.h"
 
 // Paused children retain Data, and later Data queues behind already retained bytes.
 static bool childRetainsData(muxserver_lstate_t *child_ls)
 {
-    return child_ls->paused || bufferqueueGetEntryCount(&child_ls->pending_child_data) != 0;
+    return child_ls->paused || child_ls->deferred_close.line != NULL ||
+           bufferqueueGetEntryCount(&child_ls->pending_child_data) != 0;
 }
 
 /* The protocol above judges a client's first bytes as one payload, and a carrier read boundary
@@ -16,7 +18,8 @@ static bool childWaitsForWholeFrame(muxserver_lstate_t *child_ls)
 }
 
 static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *frame, sbuf_t *frame_buffer,
-                                 muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls, muxserver_lstate_t *child_ls)
+                                 mux_receive_batch_t *batch, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
+                                 muxserver_lstate_t *child_ls)
 {
     line_t *child_l = child_ls->l;
 
@@ -70,19 +73,11 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
         {
             muxserverRefreshChildIdle(t, child_ls);
         }
-        /* Even a writable sibling can lead back into the child whose close is
-         * submitting parent output. Keep its DATA in the ordinary child FIFO. */
-        if ((! child_ls->paused && muxserverDeferChildDelivery(t, child_ls)) || childRetainsData(child_ls))
-        {
-            lineRef(child_l);
-            const bool parent_alive = muxserverQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
-            if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
-                child_ls->close_state == kMuxServerChildCloseOpen && ! child_ls->paused &&
-                child_ls->deferred_close.line == NULL)
-                discard muxserverDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
-            lineUnref(child_l);
-            return lineIsAlive(parent_l);
-        }
+        /* A fresh batch can travel together. Older retained bytes, queued
+         * startup and sibling cleanup keep their existing FIFO position. */
+        if (childRetainsData(child_ls) ||
+            (! muxTakeFreshDelivery(batch, frame_buffer) && ! tunnelDispatchCanStartBatch(child_l)))
+            return muxserverQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
         tunnelNextUpStreamPayload(t, child_l, frame_buffer);
         break;
 
@@ -115,6 +110,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     muxserver_tstate_t *ts        = tunnelGetState(t);
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, t);
 
+    mux_receive_batch_t batch = {0};
     // Append before callbacks so nested input follows every older carrier byte.
     if (buf != NULL && UNLIKELY(! splicestreamPush(parent_ls->parent_state->read_stream, buf)))
     {
@@ -122,8 +118,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
         return;
     }
 
-    while (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && ! parent_ls->parent_finishing &&
-           ! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
+    while (muxserverParentActive(t, parent_l))
     {
         muxserver_parent_state_t *state  = parent_ls->parent_state;
         splice_stream_t          *stream = state->read_stream;
@@ -153,6 +148,8 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
             break;
         const bool finished = count == state->read_remaining;
         const bool deliver  = frame.flags == kMuxFlagData && ! state->discard_frame && count != 0;
+        if (deliver && ! child_ls->paused)
+            discard muxserverDeferChildDelivery(t, child_ls);
         // A retaining child takes the rest of this frame as one queue entry once it has arrived.
         if (deliver && ! finished && childWaitsForWholeFrame(child_ls))
         {
@@ -171,7 +168,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
             child_ls->first_data_delivered = true;
             sbuf_t *body                   = splicestreamMoveFrameChunk(
                 stream, bufferpoolGetSpliceBuffer(lineGetBufferPool(parent_l)), count, finished);
-            if (! processFrameForChild(t, parent_l, &frame, body, ts, parent_ls, child_ls))
+            if (! processFrameForChild(t, parent_l, &frame, body, &batch, ts, parent_ls, child_ls))
                 return;
             continue;
         }
@@ -200,17 +197,16 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 
         if (frame.flags == kMuxFlagOpen)
         {
-            if (! muxserverOpenChild(t, parent_l, frame.cid))
-                return;
+            muxserverOpenChild(t, parent_l, frame.cid);
             continue;
         }
 
-        if (child_ls != NULL && ! processFrameForChild(t, parent_l, &frame, NULL, ts, parent_ls, child_ls))
+        if (child_ls != NULL && ! processFrameForChild(t, parent_l, &frame, NULL, &batch, ts, parent_ls, child_ls))
             return;
     }
 
     // Ready DATA chunks drain before checking the retained carrier suffix.
-    if (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && isOverFlow(parent_ls->parent_state->read_stream))
+    if (muxserverOutputParent(t, parent_l) && isOverFlow(parent_ls->parent_state->read_stream))
         handleOverFlow(t, parent_l);
 }
 
@@ -223,7 +219,7 @@ void muxserverReactiveReceive(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     lineRef(parent_l);
     ++parent->parent_state->receive_depth;
     processParentPayload(t, parent_l, buf);
-    if (lineIsAlive(parent_l) && parent->parent_state != NULL && ! parent->parent_finishing)
+    if (muxserverOutputParent(t, parent_l))
     {
         assert(parent->parent_state->receive_depth != 0);
         --parent->parent_state->receive_depth;

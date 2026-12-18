@@ -172,7 +172,7 @@ bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings, cons
     }
     quic_tstate_t *state = tunnelGetState(t);
     *state               = (quic_tstate_t) {.config                 = config,
-                                            .workers                = memoryCalloc(getWorkersCount(), sizeof(quic_context_t *)),
+                                            .workers                = memoryCalloc(getWorkersCount(), sizeof(quic_worker_t)),
                                             .output                 = output,
                                             .max_bytes              = engine->max_buffered_bytes,
                                             .max_buffers            = engine->max_buffered_buffers,

@@ -146,33 +146,20 @@ static uint32_t headerclientBuildHeader(tunnel_t *t, line_t *l, uint8_t out[kHea
     }
 }
 
-static void headerclientCloseLineFromHeaderError(tunnel_t *t, line_t *l)
-{
-    lineRef(l);
-    tunnelNextUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
-    lineUnref(l);
-}
-
 void headerclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     uint8_t  header[kHeaderClientMaxHeaderSize];
     uint32_t header_len = headerclientBuildHeader(t, l, header);
-    if (UNLIKELY(header_len == 0))
+    if (UNLIKELY(header_len == 0 || header_len > t->node->required_padding_left || header_len > sbufGetHeadroom(buf)))
     {
-        LOGE("HeaderClient: could not build configured header");
+        LOGE("HeaderClient: could not build or prepend configured header");
         lineReuseBuffer(l, buf);
-        headerclientCloseLineFromHeaderError(t, l);
+        tunnelCloseFrom(t, l, headerclientLinestateDestroy);
         return;
     }
 
-    assert(sbufGetHeadroom(buf) >= header_len);
     sbufShiftLeft(buf, header_len);
     sbufWrite(buf, header, header_len);
-    if (t->lstate_size != 0)
-    {
-        headerclientLinestateDestroy(lineGetState(l, t));
-    }
-    tunnelBypassLine(t, l);
     tunnelNextUpStreamPayload(t, l, buf);
+    tunnelMakeTransparent(t, l, headerclientLinestateDestroy);
 }

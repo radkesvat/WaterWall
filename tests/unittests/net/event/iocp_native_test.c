@@ -18,7 +18,7 @@
 //
 // These exercise the invariants from iocp-implementation-plan.md that the wepoll
 // default backend cannot cover:
-//   * a read/accept callback that closes its socket synchronously is safe;
+//   * a read/accept callback retires its socket before deferred notification;
 //   * closing a listener from the first accept callback drains the other posted
 //     AcceptEx records (their cancellation completions) without callbacks;
 //   * destroying a loop with operations still posted drains the kernel before
@@ -50,12 +50,17 @@ int main(void)
 
 #include "wwapi.h"
 
+#ifdef WW_IOCP_TEST_TCP_ADAPTER
+#include "TcpAdapterCommon/adapter_io.h"
+#endif
+
 #include "async_dns.h"
 #include "buffer_pool_internal.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "iowatcher.h"
 #include "overlapio.h"
 #include "threadsafe_generic_pool.h"
+#include "werr.h"
 #include "wloop_internal.h"
 #include "wsocket.h"
 
@@ -748,6 +753,210 @@ static int failDirectStreamSendForClose(wio_t *io, const char *data, int length)
     return SOCKET_ERROR;
 }
 
+typedef enum owner_failure_e
+{
+    kDirectError,
+    kZeroSend,
+    kAssociationError,
+    kQueueRefusal,
+    kSendSubmissionError
+} owner_failure_t;
+
+typedef struct owner_write_s
+{
+    wio_t          *io;
+    owner_failure_t failure;
+    int             fd;
+    uint32_t        id;
+    bool            returned;
+    unsigned        closes;
+} owner_write_t;
+
+static int failOwnerSend(wio_t *io, const char *data, int length)
+{
+    owner_write_t *state = wioGetContext(io);
+    if (state->failure == kDirectError)
+        return failDirectStreamSendForClose(io, data, length);
+    if (state->failure == kZeroSend)
+        return 0;
+    // A blocked direct send makes the backend attempt registration, queue
+    // admission and an overlapped submission in that order.
+    WSASetLastError(WSAEWOULDBLOCK);
+    return SOCKET_ERROR;
+}
+
+static void ownerWriteClose(wio_t *io)
+{
+    owner_write_t *state = wioGetContext(io);
+    require(state->returned && state->closes++ == 0 && ! wloopCurrentThreadInNormalCallback(io->loop),
+            "IOCP write failure interrupted its owner callback or notified twice");
+    require(io == state->io && wioGetFD(io) == state->fd && wioGetID(io) == state->id &&
+                io->loop->ios.ptr[state->fd] == io && wioGet(io->loop, state->fd) == NULL,
+            "IOCP write failure lost terminal descriptor ownership");
+    wioFree(io);
+}
+
+static void failOwnerWrite(wevent_t *event)
+{
+    owner_write_t *state = weventGetUserdata(event);
+    wio_t         *io    = state->io;
+    require(wloopCurrentThreadInNormalCallback(io->loop) && currentThreadOwnsWorker(0),
+            "IOCP failure did not run in its owning loop");
+    int expected = WSAECONNRESET;
+    switch (state->failure)
+    {
+    case kAssociationError:
+        expected = ERROR_NOT_ENOUGH_MEMORY;
+        wioIocpTestFailNextAssociation(expected);
+        break;
+    case kQueueRefusal:
+        expected = WERR_OVER_LIMIT;
+        wioSetMaxWriteBufSize(io, 0);
+        break;
+    case kSendSubmissionError:
+        expected = WSAENETDOWN;
+        wioIocpTestFailNextSend(expected);
+        break;
+    default:
+        break;
+    }
+    wioIocpTestSetDirectStreamSendHook(failOwnerSend);
+    int result = wioWrite(io, makeFilledBuffer(event->loop->bufpool, 'x', 1));
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    require(result < 0 && wioIsClosed(io) && wioGetError(io) == expected && ! io->active &&
+                wioGetIocpLiveRecords(io) == 0 && wioGetWriteBufSize(io) == 0,
+            "owner IOCP failure left successful output, interest or a native record");
+    require(wioWrite(io, makeFilledBuffer(event->loop->bufpool, 'y', 1)) < 0 && wioRead(io) != 0 &&
+                wioGetError(io) == expected && wioGetFD(io) == state->fd && state->closes == 0,
+            "late IOCP operation replaced the terminal error or triggered a nested close");
+    wioFree(io);
+    state->returned = true;
+}
+
+static void testOwnerWriteFailure(env_t *env)
+{
+    wloop_t             *loop     = createRunningTestLoop(env, 0);
+    direct_write_state_t accepted = {0};
+    wio_t               *server   = wloopCreateTcpServer(loop, "127.0.0.1", 0, directWriteAccept);
+    require(server != NULL, "owner IOCP write failure listener setup failed");
+    wioSetContext(server, &accepted);
+    for (owner_failure_t mode = kDirectError; mode <= kSendSubmissionError; ++mode)
+    {
+        accepted.conn = NULL;
+        SOCKET client = connectClient(boundPort(server));
+        for (int i = 0; i < 200 && accepted.conn == NULL; ++i)
+            wloopProcessEvents(loop, 10);
+        require(accepted.conn != NULL, "owner IOCP write fixture never accepted a connection");
+        owner_write_t state = {
+            .io = accepted.conn, .failure = mode, .fd = wioGetFD(accepted.conn), .id = wioGetID(accepted.conn)};
+        wioSetContext(state.io, &state);
+        wioSetCallBackClose(state.io, ownerWriteClose);
+        warmLargeBufferCache(env->buffer_pool);
+        const uint32_t cached = largeBufferCacheCount(env->buffer_pool);
+        wevent_t       event  = {.cb = failOwnerWrite, .userdata = &state};
+        require(wloopPostEvent(loop, &event), "could not post the owner IOCP write");
+        for (int i = 0; i < 200 && ! state.returned; ++i)
+            wloopProcessEvents(loop, 10);
+        require(state.returned && state.closes == 1 && ! wioExists(loop, state.fd) &&
+                    largeBufferCacheCount(env->buffer_pool) == cached,
+                "owner IOCP close did not settle once at wake return");
+        closesocket(client);
+    }
+    wioClose(server);
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "owner IOCP failures left outstanding operations");
+    wloopDestroy(&loop);
+}
+
+#ifdef WW_IOCP_TEST_TCP_ADAPTER
+typedef struct adapter_failure_s
+{
+    adapter_write_queue_t queue;
+    size_t                charge;
+    int                   fd;
+    unsigned              closes;
+    bool                  finish;
+    bool                  returned;
+} adapter_failure_t;
+
+static int sendAdapterPrefix(wio_t *io, const char *data, int length)
+{
+    if (length == 1 && data[0] == 'A')
+        return send(wioGetFD(io), data, length, 0);
+    require(length == kAwqPauseThreshold && data[0] == 'B', "adapter drain changed the queued suffix");
+    return failDirectStreamSendForClose(io, data, length);
+}
+
+static void unexpectedAdapterWrite(wio_t *io)
+{
+    discard io;
+    require(false, "synchronous write completion reentered the adapter drain");
+}
+
+static void adapterFailureClose(wio_t *io)
+{
+    adapter_failure_t *state = wioGetContext(io);
+    require(state->returned && ! state->finish && state->closes++ == 0 && wioGetFD(io) == state->fd &&
+                awqGetUsage(&state->queue).charge == state->charge,
+            "adapter close lost its active reservation or interrupted the drain");
+    tcpAdapterDetach(io);
+    awqDestroy(&state->queue);
+}
+
+static void drainAdapterOnAccept(wio_t *io)
+{
+    adapter_failure_t *state = wioGetContext(io);
+    buffer_pool_t     *pool  = io->loop->bufpool;
+    state->fd                = wioGetFD(io);
+    wioSetCallBackClose(io, adapterFailureClose);
+    wioSetCallBackWrite(io, unexpectedAdapterWrite);
+    awqInit(&state->queue, true);
+    sbuf_t *buf = makeFilledBuffer(pool, 'A', 1);
+    require(awqAdmit(&state->queue, pool, &buf) == kAwqQueued, "adapter did not queue its first write");
+    buf           = makeFilledBuffer(pool, 'B', kAwqPauseThreshold);
+    state->charge = sbufGetQueueCharge(buf);
+    require(awqAdmit(&state->queue, pool, &buf) == kAwqQueuedPause, "adapter did not latch Pause");
+
+    wioIocpTestSetDirectStreamSendHook(sendAdapterPrefix);
+    const awq_write_result_t result = tcpAdapterDrainWrites(io, &state->queue, unexpectedAdapterWrite);
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    const buffer_budget_cost_t usage = awqGetUsage(&state->queue);
+    require(result == kAwqWriteFailed && wioIsClosed(io) && wioGetWriteBufSize(io) == 0 &&
+                usage.bytes == kAwqPauseThreshold && usage.charge == state->charge && ! awqTakeResume(&state->queue) &&
+                wioRead(io) != 0 && wioGetIocpLiveRecords(io) == 0 && state->closes == 0,
+            "failed adapter drain released pressure, started a receive or settled before callback exit");
+    if (state->finish)
+    {
+        // Incoming Finish detaches the adapter before pending close delivery.
+        tcpAdapterDetachAndFlush(io, &state->queue);
+        awqDestroy(&state->queue);
+    }
+    wioFree(io);
+    state->returned = true;
+}
+
+static void testAdapterWriteFailure(env_t *env, bool finish)
+{
+    wloop_t          *loop   = createRunningTestLoop(env, 0);
+    adapter_failure_t state  = {.finish = finish};
+    wio_t            *server = wloopCreateTcpServer(loop, "127.0.0.1", 0, drainAdapterOnAccept);
+    require(server != NULL, "adapter failure listener setup failed");
+    wioSetContext(server, &state);
+    SOCKET client = connectClient(boundPort(server));
+    for (int i = 0; i < 200 && ! state.returned; ++i)
+        wloopProcessEvents(loop, 10);
+    require(state.returned && state.closes == (finish ? 0U : 1U) && ! wioExists(loop, state.fd) &&
+                awqGetUsage(&state.queue).bytes == 0 && awqGetUsage(&state.queue).charge == 0,
+            "adapter Finish or close left a WIO or active reservation");
+    char byte;
+    require(recv(client, &byte, 1, 0) == 1 && byte == 'A' && recv(client, &byte, 1, 0) == 0,
+            "IOCP adapter did not deliver exactly its successful prefix");
+    closesocket(client);
+    wioClose(server);
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "adapter failure retained native operations");
+    wloopDestroy(&loop);
+}
+#endif
+
 static void crossLoopCloseTestWriteEvent(wevent_t *event)
 {
     cross_loop_close_state_t *state = weventGetUserdata(event);
@@ -798,8 +1007,10 @@ static void testCrossLoopCloseSettlement(env_t *env, bool immediate_error)
     discard wloopProcessEvents(loop_a, 0);
 
     require(state.result == (immediate_error ? -1 : 0), "cross-loop IOCP close handoff returned the wrong result");
-    require(state.close_callbacks == 0 && wioIsOpened(state.target),
-            "cross-loop IOCP close callback ran on the source call tree");
+    // Both loops have the same owning worker. It can retire B immediately,
+    // but A's return cannot run B's notification.
+    require(state.close_callbacks == 0 && wioIsClosed(state.target) == immediate_error && wioGetFD(state.target) >= 0,
+            "cross-loop IOCP write did not retain the notification for its owner loop");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "cross-loop IOCP write did not settle its buffer once");
 
@@ -1029,17 +1240,28 @@ typedef struct closer_state_s
 {
     wio_t *server;
     int    accepted;
+    int    closes;
 } closer_state_t;
+
+static void acceptClose(wio_t *io)
+{
+    closer_state_t *st = weventGetUserdata(io);
+    require(wioIsClosed(io) && wioGetFD(io) >= 0 && ! wloopCurrentThreadInNormalCallback(io->loop),
+            "AcceptEx close lost ownership or inherited normal callback authority");
+    require((io == st->server) == (st->closes == 1), "AcceptEx close order changed");
+    st->closes++;
+}
 
 static void closingAccept(wio_t *connio)
 {
     closer_state_t *st = weventGetUserdata(connio);
     require(st != NULL, "accepted io lost its inherited userdata");
     st->accepted++;
-    // Re-entrant close of both the accepted socket and the listener from inside
-    // the accept callback. The other posted AcceptEx records must drain safely.
+    wioSetCallBackClose(connio, acceptClose);
     wioClose(connio);
     wioClose(st->server);
+    require(st->closes == 0 && wioIsClosed(connio) && wioIsClosed(st->server),
+            "close interrupted an AcceptEx completion");
 }
 
 static void testCloseListenerFromAccept(env_t *env)
@@ -1052,21 +1274,29 @@ static void testCloseListenerFromAccept(env_t *env)
     require(server != NULL, "tcp server create failed");
     st.server = server;
     weventSetUserData(server, &st);
+    wioSetCallBackClose(server, acceptClose);
 
     uint16_t port   = boundPort(server);
     SOCKET   client = connectClient(port);
+    SOCKET   other  = connectClient(port);
+    // Queue two completions before one pending root. Closing from the first
+    // must retire the second as well as operations still owned by Windows.
+    for (unsigned attempt = 0; attempt < 200 && server->iocp_completed_head == server->iocp_completed_tail; ++attempt)
+        require(iowatcherPollEvents(loop, 10) >= 0, "could not capture the AcceptEx completion batch");
+    require(server->iocp_completed_head != server->iocp_completed_tail, "AcceptEx batch lacked its second completion");
 
     require(pumpUntilOnlyWakeOperationRemains(loop, 500),
             "closing the listener from accept_cb did not drain all AcceptEx records");
-    require(st.accepted == 1, "accept callback ran more than once after listener close");
+    require(st.accepted == 1 && st.closes == 2, "AcceptEx batch lost or duplicated a callback after listener close");
     require(wioGetIocpLiveRecords(server) == 0, "listener still holds live records after drain");
 
     closesocket(client);
+    closesocket(other);
     wloopDestroy(&loop);
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: a read callback that closes its socket synchronously is safe.
+// Test 3: a close requested by read waits until the completion returns.
 // ---------------------------------------------------------------------------
 
 typedef struct rclose_state_s
@@ -1080,7 +1310,8 @@ static void readThenClose(wio_t *io, sbuf_t *buf)
     rclose_state_t *st = weventGetUserdata(io);
     st->reads++;
     bufferpoolReuseBuffer(io->loop->bufpool, buf); // consume the buffer once
-    wioClose(io);                                  // re-entrant close from read_cb
+    wioClose(io);
+    require(st->closed == 0 && wioIsClosed(io) && wioGetFD(io) >= 0, "close interrupted a receive completion");
 }
 
 static void readCloseConnClose(wio_t *io)
@@ -1154,6 +1385,41 @@ static void readStopAccept(wio_t *connio)
     st->conn = connio;
     wioSetCallBackRead(connio, readStopRead);
     require(wioRead(connio) == 0, "failed to post read-stop test receive");
+}
+
+static void testReleaseReceiveWithoutClose(env_t *env, bool dequeue)
+{
+    wloop_t          *loop     = createRunningTestLoop(env, 0);
+    const size_t      baseline = masterpoolGetCheckedOut(env->wio_master);
+    read_stop_state_t st       = {0};
+    wio_t            *server   = wloopCreateTcpServer(loop, "127.0.0.1", 0, readStopAccept);
+    require(server != NULL, "release listener setup failed");
+    weventSetUserData(server, &st);
+    SOCKET client = connectClient(boundPort(server));
+    for (int i = 0; i < 200 && st.conn == NULL; ++i)
+        wloopProcessEvents(loop, 10);
+    require(st.conn != NULL && liveUncancelledReceives(st.conn) == 1, "release fixture lacks a posted receive");
+    if (dequeue)
+    {
+        require(send(client, "a", 1, 0) == 1, "could not feed the released receive");
+        for (int i = 0; i < 200 && ! st.conn->pending; ++i)
+            require(iowatcherPollEvents(loop, 10) >= 0, "receive dequeue failed");
+        require(st.conn->pending && st.conn->iocp_completed_head != NULL, "release did not cover pending dispatch");
+    }
+
+    const int fd = wioGetFD(st.conn);
+    wioReleaseNoClose(st.conn);
+    require(! wioExists(loop, fd), "live release retained the descriptor-table slot");
+    wioFree(server);
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500) && wloopProcessEvents(loop, 0) >= 0 && st.reads == 0 &&
+                masterpoolGetCheckedOut(env->wio_master) == baseline,
+            "released receive invoked a callback or retained native or pending ownership");
+    char byte;
+    require(send(fd, "b", 1, 0) == 1 && recv(client, &byte, 1, 0) == 1 && byte == 'b',
+            "release closed the externally retained socket");
+    closesocket(fd);
+    closesocket(client);
+    wloopDestroy(&loop);
 }
 
 static void testReadStopAfterDequeue(env_t *env)
@@ -1332,7 +1598,7 @@ static void testPendingFreeAndDescriptorReuse(env_t *env)
     wioFree(old_io);
     require(loop->ios.ptr[old_fd] == NULL, "zero-record wioFree left the descriptor-table entry attached");
     require(old_io->pending, "wioFree cleared a still-linked pending-list node");
-    require(old_io->iocp_deferred_finalize, "pending wioFree was not deferred");
+    require(old_io->destroy && old_io->closed && old_io->fd == -1, "pending wioFree was not deferred");
 
     wio_t *reused = NULL;
     for (int attempt = 0; attempt < 512; ++attempt)
@@ -1438,18 +1704,18 @@ static void testDescriptorCloseOwnership(env_t *env)
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: ConnectEx callback can wioFree its io, and descriptor reuse receives a
-// distinct wio_t while the popped connect record is still live.
+// Test 6: ConnectEx holds the descriptor through a callback-driven free. Only
+// after its notification may the same descriptor name a new WIO generation.
 // ---------------------------------------------------------------------------
 
 typedef struct connect_free_state_s
 {
     wloop_t    *loop;
-    const char *host;
     int         connected;
     int         closed;
     int         accepted;
-    bool        descriptor_reused;
+    int         old_fd;
+    uint32_t    old_id;
 } connect_free_state_t;
 
 static void connectFreeAccept(wio_t *connio)
@@ -1462,35 +1728,23 @@ static void connectFreeAccept(wio_t *connio)
 static void connectFreeClose(wio_t *io)
 {
     connect_free_state_t *st = weventGetUserdata(io);
+    require(io->pending && wioGetFD(io) == st->old_fd && wioGetID(io) == st->old_id &&
+                wioGet(st->loop, st->old_fd) == NULL,
+            "ConnectEx close notification lost the pending generation");
     st->closed++;
 }
 
 static void connectThenFree(wio_t *io)
 {
     connect_free_state_t *st     = weventGetUserdata(io);
-    int                   old_fd = wioGetFD(io);
-    uint32_t              old_id = wioGetID(io);
-    wio_t                *old_io = io;
+    st->old_fd                   = wioGetFD(io);
+    st->old_id                   = wioGetID(io);
     st->connected++;
 
-    // The connect record must remain live across this call so old_io cannot
-    // return to the pool while the dispatcher and pending loop still hold it.
     wioFree(io);
-
-    for (int attempt = 0; attempt < 512; ++attempt)
-    {
-        wio_t *candidate = wioCreateSocket(st->loop, st->host, 0, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
-        require(candidate != NULL, "failed to create descriptor-reuse candidate");
-        if (wioGetFD(candidate) == old_fd)
-        {
-            require(candidate != old_io, "descriptor reuse reinitialized the callback's live wio_t");
-            require(wioGetID(candidate) != old_id, "descriptor reuse kept the stale wio generation");
-            st->descriptor_reused = true;
-            wioFree(candidate);
-            break;
-        }
-        wioFree(candidate);
-    }
+    require(st->closed == 0 && wioIsClosed(io) && io->pending && wioGetIocpLiveRecords(io) == 1 &&
+                wioGetFD(io) == st->old_fd && wioGet(st->loop, st->old_fd) == NULL,
+            "ConnectEx callback lost its descriptor or its live native record");
 }
 
 static bool testConnectFreeFamily(env_t *env, const char *host, bool optional)
@@ -1498,7 +1752,7 @@ static bool testConnectFreeFamily(env_t *env, const char *host, bool optional)
     wloop_t *loop = createRunningTestLoop(env, 0);
     require(loop != NULL, "loop create failed");
 
-    connect_free_state_t st     = {.loop = loop, .host = host};
+    connect_free_state_t st     = {.loop = loop};
     wio_t               *server = wloopCreateTcpServer(loop, host, 0, connectFreeAccept);
     if (server == NULL && optional)
     {
@@ -1519,7 +1773,23 @@ static bool testConnectFreeFamily(env_t *env, const char *host, bool optional)
     require(st.connected == 1, "ConnectEx callback did not run exactly once");
     require(st.closed == 1, "connect callback wioFree did not close exactly once");
     require(st.accepted == 1, "ConnectEx connection was not accepted exactly once");
-    require(st.descriptor_reused, "could not exercise numeric descriptor reuse");
+    wio_t *candidates[512];
+    size_t count  = 0;
+    bool   reused = false;
+    while (! reused && count < ARRAY_SIZE(candidates))
+    {
+        wio_t *candidate = wioCreateSocket(loop, host, 0, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
+        require(candidate != NULL, "failed to create descriptor-reuse candidate");
+        candidates[count++] = candidate;
+        if (wioGetFD(candidate) == st.old_fd)
+        {
+            require(wioGetID(candidate) != st.old_id, "descriptor reuse kept the stale wio generation");
+            reused = true;
+        }
+    }
+    require(reused, "could not exercise numeric descriptor reuse");
+    while (count != 0)
+        wioFree(candidates[--count]);
 
     wioClose(server);
     require(pumpUntilOnlyWakeOperationRemains(loop, 500), "ConnectEx test operations did not drain");
@@ -2956,6 +3226,7 @@ static void sendThenFree(wio_t *io)
     send_free_state_t *st = weventGetUserdata(io);
     st->write_callbacks++;
     wioFree(io);
+    require(st->closed == 0 && wioIsClosed(io) && wioGetFD(io) >= 0, "close interrupted a send completion");
 }
 
 static void sendFreeAccept(wio_t *connio)
@@ -3490,6 +3761,7 @@ static int detachAssociatedSocket(void)
 
 int main(int argc, char **argv)
 {
+    testCaseSet("iocp_native_test");
     if (argc == 2 && strcmp(argv[1], "--detach-associated") == 0)
         return detachAssociatedSocket();
 
@@ -3516,12 +3788,19 @@ int main(int argc, char **argv)
     testTrackedUdpTruncation(&env);
     testCrossLoopNestedWriteAdmission(&env);
     testAcceptedCrossLoopWriteCallbackAuthority(&env);
+    testOwnerWriteFailure(&env);
+#ifdef WW_IOCP_TEST_TCP_ADAPTER
+    testAdapterWriteFailure(&env, false);
+    testAdapterWriteFailure(&env, true);
+#endif
     testCrossLoopCloseSettlement(&env, false);
     testCrossLoopCloseSettlement(&env, true);
     testNestedCrossLoopCloseUsesOwnerThread(&env);
     testEchoRoundTrip(&env);
     testCloseListenerFromAccept(&env);
     testReadCallbackCloses(&env);
+    testReleaseReceiveWithoutClose(&env, false);
+    testReleaseReceiveWithoutClose(&env, true);
     testReadStopAfterDequeue(&env);
     testTcpReadPause(&env, kResumePausedRead);
     testTcpReadPause(&env, kClosePausedRead);

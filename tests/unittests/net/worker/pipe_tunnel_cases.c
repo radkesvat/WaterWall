@@ -1,23 +1,37 @@
 /* Cross-worker pipe publication, private-pipe byte/identity transfer, paused receiver replay, cancellation,
  * and exact line settlement. Source lines are fixture-owned; companions are pipe-owned normal lines.
  * CTest: waterwall.worker_context_helpers_unit; see the driver for ordering and CLI. */
+#include "close_drain.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 #include "worker_fixture.h"
 
 static atomic_bool       g_pipe_stop_in_fast_check_seam;
+static atomic_bool       g_pipe_expire_drain;
 static atomic_uint       g_pipe_init_count;
 static atomic_uint       g_pipe_owned_finish_count;
 static atomic_uint       g_pipe_borrowed_finish_count;
 static atomic_uint       g_pipe_owned_payload_count;
 static atomic_uint       g_pipe_borrowed_payload_count;
-static _Atomic(line_t *) g_pipe_owned_line;
+static atomic_ptr_t      g_pipe_owned_line;
 static const line_mark_t kPipeMark = {.bytes = {0xFF, [kLineMarkSize - 1] = 0xAC}};
 
 static line_t *pipeTestCreateSourceLine(tunnel_chain_t *chain)
 {
-    line_t *line = lineCreate(tunnelchainGetLinePools(chain), 0);
+    tunnel_t *owner = chain->tunnels.tuns[0];
+    line_t   *line  = twfObservedLine(owner);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
+    routing_context_t *route = lineGetRoutingContext(line);
+    require(addresscontextSetIpAddressPortProtocol(&route->src_ctx, "192.0.2.1", 443, IPPROTO_TCP) &&
+                addresscontextSetObservedDomain(&route->src_ctx, (const uint8_t *) "source.test", 11),
+            "failed to prepare an observed source name");
+    route->local_listener_port = 443;
+    route->peer_source_port    = 53000;
+    lineAddAuthenticatedCredentials(line, "pipe-user", "test");
     lineSetMark(line, &kPipeMark);
+    tunnelNextUpStreamInit(owner, line);
+    require(lineCanStartWork(line, owner->next) && lineCanStartWork(line, owner->next->next),
+            "pipe source Init did not join both local slots");
     return line;
 }
 
@@ -30,17 +44,41 @@ void pipeTunnelAfterFastStopCheckTestSeam(tunnel_t *wrapper, line_t *source_line
     }
 }
 
+void pipeTunnelDrainStartedTestSeam(close_drain_t *finish);
+void pipeTunnelDrainStartedTestSeam(close_drain_t *finish)
+{
+    if (! atomicExchangeExplicit(&g_pipe_expire_drain, false, memory_order_acq_rel))
+        return;
+    /* Exercise the real one-shot expiry with the original deadline elapsed. */
+    finish->deadline_ms = 1;
+    require(wtimerReset(finish->timer, 1), "pipe deadline timer unavailable");
+}
+
+static void pipeTestClearChild(tunnel_t *t, line_t *line)
+{
+    require(*(uint8_t *) lineGetState(line, t) == 1, "pipe child slot not attached exactly once");
+    lineZeroState(lineGetState(line, t), t->lstate_size);
+}
+
 static void pipeTestOwnedInit(tunnel_t *t, line_t *line)
 {
-    discard t;
+    require(lineCanStartWork(line, t) && lineCanStartWork(line, t->prev), "pipe child joined without its wrapper");
+    *(uint8_t *) lineGetState(line, t) = 1;
+    if (line->dispatch_owner != t->prev)
+        return; // Local pre-migration child remains attached through Finish.
     require(currentThreadOwnsWorker(lineGetWID(line)), "pipe Init ran outside its target worker");
     require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == kAddressContextTransportBoth,
             "pipe Init changed the source line transport offer");
     const line_mark_t *mark = lineGetMark(line);
     require(mark != NULL && memoryCompare(mark->bytes, kPipeMark.bytes, kLineMarkSize) == 0,
             "cross-worker pipe Init lost the logical connection's mark");
-    atomicStoreExplicit(&g_pipe_owned_line, line, memory_order_release);
-    atomicAddExplicit(&g_pipe_init_count, 1, memory_order_relaxed);
+    const routing_context_t *route = lineGetRoutingContext(line);
+    require(addresscontextIsIp(&route->src_ctx) && route->src_ctx.domain_resolved && route->src_ctx.domain != NULL &&
+                stringCompare(route->src_ctx.domain, "source.test") == 0 && route->local_listener_port == 443 &&
+                route->peer_source_port == 53000 && lineHasAuthenticatedCredentials(line, "pipe-user", "test"),
+            "pipe Init lost ingress routing or identity");
+    atomicStorePtrExplicit(&g_pipe_owned_line, line, memory_order_release);
+    atomicAddExplicit(&g_pipe_init_count, 1, memory_order_release);
 }
 
 typedef struct pipe_payload_lifetime_s
@@ -97,8 +135,8 @@ static void pipeTestOwnedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     discard t;
     require(currentThreadOwnsWorker(lineGetWID(line)), "pipe owned Payload ran outside its target worker");
     pipeCheckPayload(buf);
-    atomicAddExplicit(&g_pipe_owned_payload_count, 1, memory_order_relaxed);
     sbufDestroy(buf);
+    atomicAddExplicit(&g_pipe_owned_payload_count, 1, memory_order_release);
 }
 
 static void pipeTestBorrowedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -134,11 +172,11 @@ static void pipeDownCallOnWorker(worker_t *worker, void *arg1, void *arg2, void 
 #endif
     if (call->finish)
     {
-        call->wrapper->fnFinD(call->wrapper, call->line);
+        tunnelCloseFrom(call->wrapper->next, call->line, pipeTestClearChild);
     }
     else
     {
-        call->wrapper->fnPayloadD(call->wrapper, call->line, call->payload);
+        tunnelPrevDownStreamPayload(call->wrapper->next, call->line, call->payload);
     }
     if (call->done != NULL)
     {
@@ -158,7 +196,9 @@ static void pipeWorkerStopCall(worker_t *worker, void *arg1, void *arg2, void *a
 
 static void pipeTestOwnedFinish(tunnel_t *t, line_t *line)
 {
-    discard t;
+    pipeTestClearChild(t, line);
+    if (line->dispatch_owner != t->prev)
+        return;
     require(currentThreadOwnsWorker(lineGetWID(line)), "pipe owned Finish ran outside its target worker");
     atomicAddExplicit(&g_pipe_owned_finish_count, 1, memory_order_relaxed);
 }
@@ -242,7 +282,7 @@ void testPipeToRejectsBadWorkers(void)
 
     memoryFreeAligned(foreign_line);
     memoryFreeAligned(owned_line);
-    tunnelDestroy(pipe_tunnel);
+    pipetunnelDestroy(pipe_tunnel, testShutdownContext());
 }
 
 static void requirePipeLineStateZero(tunnel_t *pipe_tunnel, line_t *line, const char *message)
@@ -319,6 +359,42 @@ static void testIngressContextCopy(tunnel_chain_t *chain)
     require(lineHasAuthenticatedCredentials(child, "ingress-user", "ingress-password"),
             "ingress copy lost the inherited identity after source teardown");
     lineDestroy(child);
+
+    // The source may borrow mutable storage from an accepted socket. An
+    // observed IP name is extra metadata, independent of the selected IP.
+    for (unsigned observed = 0; observed < 2; ++observed)
+    {
+        source                    = lineCreate(tunnelchainGetLinePools(chain), 0);
+        child                     = lineCreate(tunnelchainGetLinePools(chain), 0);
+        address_context_t *src    = lineGetSourceAddressContext(source);
+        address_context_t *saved  = lineGetSourceAddressContext(child);
+        char               name[] = "mutable.example";
+        if (observed)
+        {
+            require(addresscontextSetIpAddressPortProtocol(src, "2001:db8::11", 443, IPPROTO_TCP) &&
+                        addresscontextSetObservedDomain(src, (const uint8_t *) name, sizeof(name) - 1),
+                    "could not set observed source name");
+        }
+        else
+            addresscontextDomainSetConstMem(src, name, sizeof(name) - 1);
+        lineCopyIngressContext(child, source);
+        require(saved->domain != NULL && saved->domain != src->domain && ! saved->domain_constant &&
+                    addresscontextIsIp(saved) == (bool) observed,
+                "ingress copy did not own the original name and endpoint");
+        if (observed)
+            require(saved->domain_resolved && saved->port == 443 && ipAddrCmp(&saved->ip_address, &src->ip_address),
+                    "observed source name replaced its IP");
+        name[0] = 'X';
+        lineDestroy(source);
+        require(stringCompare(saved->domain, "mutable.example") == 0, "ingress retained mutable source storage");
+        lineDestroy(child);
+    }
+}
+
+static void pipeReleaseObserved(line_t *line)
+{
+    require(! lineIsAlive(line) && linePendingDispatchCount(line) == 0, "pipe participants survived retirement");
+    lineUnref(line);
 }
 
 void testPipePublicationIsLinearizedWithPreStop(void)
@@ -328,10 +404,10 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     atomicStoreRelaxed(&g_pipe_borrowed_finish_count, 0);
     atomicStoreRelaxed(&g_pipe_owned_payload_count, 0);
     atomicStoreRelaxed(&g_pipe_borrowed_payload_count, 0);
-    atomicStoreExplicit(&g_pipe_owned_line, NULL, memory_order_release);
+    atomicStorePtrExplicit(&g_pipe_owned_line, NULL, memory_order_release);
 
     tunnel_t *previous = tunnelCreate(NULL, 0, 0);
-    tunnel_t *child    = tunnelCreate(NULL, 0, 0);
+    tunnel_t *child    = tunnelCreate(NULL, 0, 1);
     require(previous != NULL && child != NULL, "failed to create pipe publication endpoints");
     child->fnInitU       = pipeTestOwnedInit;
     child->fnPayloadU    = pipeTestOwnedPayload;
@@ -343,16 +419,8 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(pipe_tunnel != NULL, "failed to create pipe publication tunnel");
     tunnelBind(previous, pipe_tunnel);
     tunnelBind(pipe_tunnel, child);
-    pipe_tunnel->lstate_offset = 0;
-    child->lstate_offset       = (uint32_t) (tunnelGetLineStateSize(pipe_tunnel) - tunnelGetLineStateSize(child));
-
-    tunnel_chain_t *chain = tunnelchainCreate(getWorkersCount());
-    require(chain != NULL, "failed to create pipe publication chain");
-    chain->sum_line_state_size = tunnelGetLineStateSize(pipe_tunnel);
-    previous->chain            = chain;
-    pipe_tunnel->chain         = chain;
-    child->chain               = chain;
-    tunnelchainFinalize(chain);
+    tunnel_t       *nodes[] = {previous, pipe_tunnel, child};
+    tunnel_chain_t *chain   = twfChainCreateForWorkers(nodes, ARRAY_SIZE(nodes), false, getWorkersCount());
 
     testIngressContextCopy(chain);
     pipe_tunnel->onStart(pipe_tunnel);
@@ -365,19 +433,20 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(! atomicLoadExplicit(&g_pipe_stop_in_fast_check_seam, memory_order_acquire),
             "pipe fast-check stop seam was not reached");
     requirePipeLineStateZero(pipe_tunnel, source, "stop-winning pipeTo published source line state");
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 0, "stop-winning pipeTo emitted Init");
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 0, "stop-winning pipeTo emitted Init");
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 1,
             "stop-winning pipeTo retained its staged owned line");
 
-    lineDestroy(source);
+    tunnelCloseFrom(previous, source, NULL);
+    pipeReleaseObserved(source);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0,
             "stop-winning pipe fixture retained its borrowed source line");
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     pipetunnelDestroy(pipe_tunnel, testShutdownContext());
     tunnelDestroy(previous);
 
     previous = tunnelCreate(NULL, 0, 0);
-    child    = tunnelCreate(NULL, 0, 0);
+    child    = tunnelCreate(NULL, 0, 1);
     require(previous != NULL && child != NULL, "failed to recreate pipe publication endpoints");
     child->fnInitU       = pipeTestOwnedInit;
     child->fnPayloadU    = pipeTestOwnedPayload;
@@ -388,16 +457,8 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(pipe_tunnel != NULL, "failed to recreate pipe publication tunnel");
     tunnelBind(previous, pipe_tunnel);
     tunnelBind(pipe_tunnel, child);
-    pipe_tunnel->lstate_offset = 0;
-    child->lstate_offset       = (uint32_t) (tunnelGetLineStateSize(pipe_tunnel) - tunnelGetLineStateSize(child));
-
-    chain = tunnelchainCreate(getWorkersCount());
-    require(chain != NULL, "failed to recreate pipe publication chain");
-    chain->sum_line_state_size = tunnelGetLineStateSize(pipe_tunnel);
-    previous->chain            = chain;
-    pipe_tunnel->chain         = chain;
-    child->chain               = chain;
-    tunnelchainFinalize(chain);
+    tunnel_t *second_nodes[] = {previous, pipe_tunnel, child};
+    chain = twfChainCreateForWorkers(second_nodes, ARRAY_SIZE(second_nodes), false, getWorkersCount());
     pipe_tunnel->onStart(pipe_tunnel);
 
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
@@ -429,10 +490,12 @@ void testPipePublicationIsLinearizedWithPreStop(void)
         workerMessagesEnqueueTestSetFailure(pipe_failures[failure_index]);
         require(! pipeTo(child, refused_source, 1), "pipe Init queue refusal was reported as admitted");
         requirePipeLineStateZero(pipe_tunnel, refused_source, "pipe Init refusal retained borrowed line state");
-        require(atomicLoadRelaxed(&g_pipe_init_count) == 0, "pipe Init refusal ran a late callback");
+        require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 0,
+                "pipe Init refusal ran a late callback");
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 1,
                 "pipe Init refusal retained its staged owned line or pair reference");
-        lineDestroy(refused_source);
+        tunnelCloseFrom(previous, refused_source, NULL);
+        pipeReleaseObserved(refused_source);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0,
                 "pipe Init refusal retained the borrowed source allocation");
     }
@@ -442,26 +505,30 @@ void testPipePublicationIsLinearizedWithPreStop(void)
 
     source = pipeTestCreateSourceLine(chain);
     require(pipeTo(child, source, 1), "publication-winning pipeTo rejected a valid pair");
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_init_count) != 1; ++attempt)
+    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 1;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 1, "publication-winning pipe Init did not reach worker 1");
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 1,
+            "publication-winning pipe Init did not reach worker 1");
 
     pipe_payload_lifetime_t up_lifetime;
-    pipe_tunnel->fnPayloadU(pipe_tunnel, source, pipeTestPayload(&up_lifetime));
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_owned_payload_count) != 1; ++attempt)
+    tunnelNextUpStreamPayload(previous, source, pipeTestPayload(&up_lifetime));
+    for (uint32_t attempt = 0;
+         attempt < 5000 && atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) != 1;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1,
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1,
             "pipe upstream Payload did not reach the owned line exactly once");
     require(atomicLoadRelaxed(&up_lifetime.releases) == 1, "pipe upstream Payload was not released exactly once");
 
     pipe_payload_lifetime_t down_lifetime;
     pipe_down_call_t        down_call = {
                .wrapper = pipe_tunnel,
-               .line    = atomicLoadExplicit(&g_pipe_owned_line, memory_order_acquire),
+               .line    = atomicLoadPtrExplicit(&g_pipe_owned_line, memory_order_acquire),
                .payload = pipeTestPayload(&down_lifetime),
                .finish  = false,
     };
@@ -479,12 +546,14 @@ void testPipePublicationIsLinearizedWithPreStop(void)
 
     line_t *upstream_finished_source = pipeTestCreateSourceLine(chain);
     require(pipeTo(child, upstream_finished_source, 1), "failed to create the upstream-Finish pipe pair");
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_init_count) != 2; ++attempt)
+    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 2;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 2, "upstream-Finish pair Init did not reach worker 1");
-    pipe_tunnel->fnFinU(pipe_tunnel, upstream_finished_source);
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 2,
+            "upstream-Finish pair Init did not reach worker 1");
+    tunnelCloseFrom(previous, upstream_finished_source, NULL);
     for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_owned_finish_count) != 1; ++attempt)
     {
         wwSleepMS(1);
@@ -493,21 +562,22 @@ void testPipePublicationIsLinearizedWithPreStop(void)
             "upstream Finish did not close the owned role exactly once");
     require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0,
             "upstream Finish reflected back toward its already-finished sender");
-    require(lineIsAlive(upstream_finished_source), "pipe destroyed its borrowed upstream-Finish line");
     requirePipeLineStateZero(
         pipe_tunnel, upstream_finished_source, "upstream Finish retained the borrowed line-state attachment");
-    lineDestroy(upstream_finished_source);
+    pipeReleaseObserved(upstream_finished_source);
 
     line_t *downstream_finished_source = pipeTestCreateSourceLine(chain);
     require(pipeTo(child, downstream_finished_source, 1), "failed to create the downstream-Finish pipe pair");
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_init_count) != 3; ++attempt)
+    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 3;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 3, "downstream-Finish pair Init did not reach worker 1");
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 3,
+            "downstream-Finish pair Init did not reach worker 1");
     pipe_down_call_t finish_call = {
         .wrapper = pipe_tunnel,
-        .line    = atomicLoadExplicit(&g_pipe_owned_line, memory_order_acquire),
+        .line    = atomicLoadPtrExplicit(&g_pipe_owned_line, memory_order_acquire),
         .finish  = true,
     };
     require(sendWorkerMessageForceQueueWithCleanup(
@@ -522,18 +592,19 @@ void testPipePublicationIsLinearizedWithPreStop(void)
             "downstream Finish did not close the borrowed role exactly once");
     require(atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1,
             "downstream Finish reflected back toward its already-finished sender");
-    require(lineIsAlive(downstream_finished_source), "pipe destroyed its borrowed downstream-Finish line");
     requirePipeLineStateZero(
         pipe_tunnel, downstream_finished_source, "downstream Finish retained the borrowed line-state attachment");
-    lineDestroy(downstream_finished_source);
+    pipeReleaseObserved(downstream_finished_source);
 
     line_t *worker_stop_source = pipeTestCreateSourceLine(chain);
     require(pipeTo(child, worker_stop_source, 1), "failed to create the worker-stop pipe pair");
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_init_count) != 4; ++attempt)
+    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 4;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 4, "worker-stop pair Init did not reach worker 1");
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 4,
+            "worker-stop pair Init did not reach worker 1");
     pipe_tunnel->onWorkerStop(pipe_tunnel, 0, testShutdownContext());
     require(sendWorkerMessageForceQueueWithCleanup(
                 1, (WorkerMessageCallback) pipeWorkerStopCall, NULL, pipe_tunnel, NULL, NULL),
@@ -552,12 +623,10 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     }
     require(atomicLoadRelaxed(&g_pipe_owned_finish_count) == 3 && atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 3,
             "worker-stop did not finish both roles of every live pipe pair exactly once");
-    require(lineIsAlive(worker_stop_source), "worker-stop destroyed its borrowed source line");
     requirePipeLineStateZero(pipe_tunnel, worker_stop_source, "worker-stop retained borrowed line state");
-    lineDestroy(worker_stop_source);
+    pipeReleaseObserved(worker_stop_source);
 
     pipe_tunnel->onStop(pipe_tunnel, testShutdownContext());
-    require(lineIsAlive(source), "pipe stop destroyed its borrowed source line");
     requirePipeLineStateZero(pipe_tunnel, source, "pipe stop retained the borrowed line-state attachment");
     require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 3,
             "pipe stop did not finish the borrowed role exactly once");
@@ -566,10 +635,10 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 1,
             "pipe stop did not reclaim its owned line and pair references");
 
-    lineDestroy(source);
+    pipeReleaseObserved(source);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0,
             "pipe publication fixture retained a line after final borrowed release");
-    tunnelchainDestroy(chain);
+    twfChainDestroy(chain);
     pipetunnelDestroy(pipe_tunnel, testShutdownContext());
     tunnelDestroy(previous);
 }
@@ -598,10 +667,10 @@ static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
     atomicStoreRelaxed(&g_pipe_borrowed_finish_count, 0);
     atomicStoreRelaxed(&g_pipe_owned_payload_count, 0);
     atomicStoreRelaxed(&g_pipe_borrowed_payload_count, 0);
-    atomicStoreExplicit(&g_pipe_owned_line, NULL, memory_order_release);
+    atomicStorePtrExplicit(&g_pipe_owned_line, NULL, memory_order_release);
 
     fixture->previous = tunnelCreate(NULL, 0, 0);
-    fixture->child    = tunnelCreate(NULL, 0, 0);
+    fixture->child    = tunnelCreate(NULL, 0, 1);
     require(fixture->previous != NULL && fixture->child != NULL, "failed to create pipe message endpoints");
     fixture->child->fnInitU       = pipeTestOwnedInit;
     fixture->child->fnPayloadU    = pipeTestOwnedPayload;
@@ -613,17 +682,8 @@ static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
     require(fixture->wrapper != NULL, "failed to create pipe message wrapper");
     tunnelBind(fixture->previous, fixture->wrapper);
     tunnelBind(fixture->wrapper, fixture->child);
-    fixture->wrapper->lstate_offset = 0;
-    fixture->child->lstate_offset =
-        (uint32_t) (tunnelGetLineStateSize(fixture->wrapper) - tunnelGetLineStateSize(fixture->child));
-
-    fixture->chain = tunnelchainCreate(getWorkersCount());
-    require(fixture->chain != NULL, "failed to create pipe message chain");
-    fixture->chain->sum_line_state_size = tunnelGetLineStateSize(fixture->wrapper);
-    fixture->previous->chain            = fixture->chain;
-    fixture->wrapper->chain             = fixture->chain;
-    fixture->child->chain               = fixture->chain;
-    tunnelchainFinalize(fixture->chain);
+    tunnel_t *nodes[] = {fixture->previous, fixture->wrapper, fixture->child};
+    fixture->chain    = twfChainCreateForWorkers(nodes, ARRAY_SIZE(nodes), false, getWorkersCount());
     fixture->wrapper->onStart(fixture->wrapper);
 
     fixture->borrowed = pipeTestCreateSourceLine(fixture->chain);
@@ -632,12 +692,14 @@ static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
 static void pipeMessageCasePublish(pipe_message_case_fixture_t *fixture)
 {
     require(pipeTo(fixture->child, fixture->borrowed, 1), "failed to publish the pipe message pair");
-    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadRelaxed(&g_pipe_init_count) != 1; ++attempt)
+    for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 1;
+         ++attempt)
     {
         wwSleepMS(1);
     }
-    require(atomicLoadRelaxed(&g_pipe_init_count) == 1, "pipe message pair Init did not reach worker 1");
-    fixture->owned = atomicLoadExplicit(&g_pipe_owned_line, memory_order_acquire);
+    require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 1,
+            "pipe message pair Init did not reach worker 1");
+    fixture->owned = atomicLoadPtrExplicit(&g_pipe_owned_line, memory_order_acquire);
     require(fixture->owned != NULL, "pipe message pair did not publish its owned line");
 }
 
@@ -659,16 +721,15 @@ static void pipeMessageCaseDrainAndDestroy(pipe_message_case_fixture_t *fixture)
             "failed to admit the pipe message worker drain");
     waitForAtomicBool(&worker_done, "pipe message worker drain did not complete");
 
-    require(lineIsAlive(fixture->borrowed), "pipe destroyed the borrowed message-case line");
     requirePipeLineStateZero(fixture->wrapper, fixture->borrowed, "pipe message case retained borrowed line state");
-    lineDestroy(fixture->borrowed);
+    pipeReleaseObserved(fixture->borrowed);
     require(masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 0,
             "pipe message case retained an owned line or pair reference");
 
     /* Repeated stop is intentionally harmless after both authoritative worker
      * inventories have been drained. */
     fixture->wrapper->onWorkerStop(fixture->wrapper, 0, testShutdownContext());
-    tunnelchainDestroy(fixture->chain);
+    twfChainDestroy(fixture->chain);
     pipetunnelDestroy(fixture->wrapper, testShutdownContext());
     tunnelDestroy(fixture->previous);
 }
@@ -707,11 +768,11 @@ static void pipeRunRefusalCase(bool upstream, bool finish, worker_message_enqueu
         workerMessagesEnqueueTestSetFailure(failure);
         if (finish)
         {
-            fixture.wrapper->fnFinU(fixture.wrapper, fixture.borrowed);
+            tunnelCloseFrom(fixture.previous, fixture.borrowed, NULL);
         }
         else
         {
-            fixture.wrapper->fnPayloadU(fixture.wrapper, fixture.borrowed, payload);
+            tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, payload);
         }
     }
     else
@@ -737,7 +798,7 @@ static void pipeRunRefusalCase(bool upstream, bool finish, worker_message_enqueu
     if (! finish)
     {
         require(atomicLoadRelaxed(&lifetime.releases) == 1, "refused pipe Payload was not recycled exactly once");
-        require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0 &&
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0,
                 "refused pipe Payload reached a user callback");
     }
@@ -765,11 +826,11 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
         waitForAtomicBool(&barrier.entered, "pipe late-dispatch barrier did not stop worker 1");
         if (finish)
         {
-            fixture.wrapper->fnFinU(fixture.wrapper, fixture.borrowed);
+            tunnelCloseFrom(fixture.previous, fixture.borrowed, NULL);
         }
         else
         {
-            fixture.wrapper->fnPayloadU(fixture.wrapper, fixture.borrowed, payload);
+            tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, payload);
         }
         fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
         atomicStoreExplicit(&barrier.release, true, memory_order_release);
@@ -818,7 +879,7 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
     if (! finish)
     {
         require(atomicLoadRelaxed(&lifetime.releases) == 1, "late pipe Payload was not recycled exactly once");
-        require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0 &&
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0,
                 "late pipe Payload crossed a terminal pair");
     }
@@ -827,8 +888,9 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
 
 static void pipeRequirePayloadBeforeOwnedFinish(tunnel_t *t, line_t *line)
 {
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1,
-            "upstream Finish reached the destination before its 32 queued bytes");
+    if (line->dispatch_owner == t->prev)
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1,
+                "upstream Finish reached the destination before its 32 queued bytes");
     pipeTestOwnedFinish(t, line);
 }
 
@@ -844,12 +906,11 @@ static void pipeSetReceiverPaused(void *worker, void *arg1, void *arg2, void *ar
 {
     discard                      arg3;
     pipe_message_case_fixture_t *fixture = arg1;
-    tunnel_t                    *wrapper = fixture->wrapper;
     const bool                   paused  = arg2 != NULL;
     if (((worker_t *) worker)->wid == 0)
-        (paused ? wrapper->fnPauseU : wrapper->fnResumeU)(wrapper, fixture->borrowed);
+        (paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)(fixture->previous, fixture->borrowed);
     else
-        (paused ? wrapper->fnPauseD : wrapper->fnResumeD)(wrapper, fixture->owned);
+        (paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume)(fixture->child, fixture->owned);
 }
 
 static void pipeFinishDownstreamSource(void *worker, void *arg1, void *arg2, void *arg3)
@@ -859,17 +920,30 @@ static void pipeFinishDownstreamSource(void *worker, void *arg1, void *arg2, voi
     pipe_message_case_fixture_t *fixture = arg1;
     tunnelPrevDownStreamPayload(fixture->child, fixture->owned, arg2);
     lineRef(fixture->owned);
-    tunnelPrevDownStreamFinish(fixture->child, fixture->owned);
-    require(! lineIsAlive(fixture->owned), "PipeTunnel did not destroy its owned line on Finish");
+    tunnelCloseFrom(fixture->child, fixture->owned, pipeTestClearChild);
+    /* Earlier reverse pressure can still precede Finish in this wake.
+     * The child must retire immediately, the owner by the next root. */
+    require(! lineCanStartWork(fixture->owned, fixture->child), "child remained active after local close");
+}
+
+static void pipeWaitNextBatch(void *worker, void *done, void *arg2, void *arg3)
+{
+    discard arg2;
+    discard arg3;
+    /* A message appended before dispatch can share the wake it observes.
+     * Post from the captured batch so the observer runs after its return. */
+    require(sendWorkerMessageForceQueueWithCleanup(
+                ((worker_t *) worker)->wid, (WorkerMessageCallback) pipeQueueBarrier, NULL, done, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "pipe next-batch barrier refused");
 }
 
 static void pipeWaitForQueue(wid_t wid)
 {
     atomic_bool done;
     atomic_init(&done, false);
-    require(
-        sendWorkerMessageForceQueueWithCleanup(wid, (WorkerMessageCallback) pipeQueueBarrier, NULL, &done, NULL, NULL),
-        "source-close completion refused");
+    require(sendWorkerMessageForceQueueWithCleanup(wid, pipeWaitNextBatch, NULL, &done, NULL, NULL),
+            "source-close completion refused");
     if (wid == 0)
     {
         for (unsigned attempt = 0; attempt < 64 && ! atomicLoadExplicit(&done, memory_order_acquire); ++attempt)
@@ -890,6 +964,38 @@ static void pipeOnWorker(wid_t wid, WorkerMessageCallback callback, void *arg1, 
     }
 }
 
+typedef struct pipe_replay_barrier_s
+{
+    wloop_deferred_t wake;
+    atomic_bool      done;
+} pipe_replay_barrier_t;
+
+static void pipeReplayBarrier(void *userdata)
+{
+    pipe_replay_barrier_t *barrier = userdata;
+    atomicStoreExplicit(&barrier->done, true, memory_order_release);
+}
+
+static void pipeResumeAndObserve(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    pipe_replay_barrier_t *barrier = arg2;
+    pipeSetReceiverPaused(worker, arg1, NULL, arg3);
+    require(wloopDefer(((worker_t *) worker)->loop, &barrier->wake, pipeReplayBarrier, barrier),
+            "receiver replay turn could not be observed");
+}
+
+/* Resume queues replay on the receiver loop so the first Pause it elicits
+ * is observable before the next write. A worker-message barrier alone does
+ * not order that loop's captured deferrals. */
+static void pipeResumeReceiver(wid_t wid, pipe_message_case_fixture_t *fixture)
+{
+    pipe_replay_barrier_t barrier = {0};
+    pipeOnWorker(wid, pipeResumeAndObserve, fixture, &barrier);
+    if (wid == 0)
+        discard wloopProcessEvents(getWorkerLoop(0), 0);
+    waitForAtomicBool(&barrier.done, "receiver replay turn missing");
+}
+
 static void pipeRunCanceledFinish(void)
 {
     pipe_message_case_fixture_t fixture;
@@ -899,7 +1005,7 @@ static void pipeRunCanceledFinish(void)
     /* Worker 0 has yet to dispatch the companion's payload and Finish. The owned
      * line must already be dead, and the borrowed transport is still attached. */
     pipeOnWorker(1, pipeFinishDownstreamSource, &fixture, pipeTestPayload(&lifetime));
-    lineUnref(fixture.owned);
+    pipeReleaseObserved(fixture.owned);
     fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
     fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
     workerMessagesCleanupPending(getWorker(0));
@@ -942,53 +1048,52 @@ static void pipeRunQueuedSourceClose(bool upstream)
 
     if (upstream)
     {
-        fixture.wrapper->fnPayloadU(fixture.wrapper, fixture.borrowed, payload);
-        lineRef(fixture.borrowed);
-        fixture.wrapper->fnFinU(fixture.wrapper, fixture.borrowed);
-        lineDestroy(fixture.borrowed);
+        tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, payload);
+        tunnelCloseFrom(fixture.previous, fixture.borrowed, NULL);
         pipeWaitForQueue(0); // Dispatch the reverse Pause after source detach, while worker 1 is blocked.
         atomicStoreExplicit(&barrier.release, true, memory_order_release);
         pipeWaitForQueue(1);
-        require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0 &&
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0 &&
                     atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0,
                 "source Finish bypassed the paused upstream receiver");
-        pipeOnWorker(1, pipeSetReceiverPaused, &fixture, NULL);
+        pipeResumeReceiver(1, &fixture);
         pipeWaitForQueue(0);
 
-        require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1 &&
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1 &&
                     atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0,
                 "upstream source close lost or duplicated callbacks");
         require(atomicLoadU32Relaxed(&fixture.borrowed->refc) == 1, "upstream source retained a pipe reference");
-        lineUnref(fixture.borrowed);
+        pipeReleaseObserved(fixture.borrowed);
     }
     else
     {
         require(sendWorkerMessageForceQueueWithCleanup(1, pipeFinishDownstreamSource, NULL, &fixture, payload, NULL),
                 "downstream source-close driver refused");
-        fixture.wrapper->fnPauseU(fixture.wrapper, fixture.borrowed);
+        tunnelNextUpStreamPause(fixture.previous, fixture.borrowed);
         atomicStoreExplicit(&barrier.release, true, memory_order_release);
-        pipeWaitForQueue(1); // The queued Pause follows source detach while worker 0 has yet to dispatch.
+        pipeWaitForQueue(1); // Source Finish has now settled, before worker 0 dispatches its payload.
+        require(! lineIsAlive(fixture.owned), "PipeTunnel did not retire the source on the original wake");
         pipeWaitForQueue(0);
         require(atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0,
                 "source Finish bypassed the paused downstream receiver");
-        pipeOnWorker(0, pipeSetReceiverPaused, &fixture, NULL);
+        pipeResumeReceiver(0, &fixture);
         pipeWaitForQueue(1);
 
         require(atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 1 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1 &&
-                    atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0 &&
+                    atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0 &&
                     atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0,
                 "downstream source close lost or duplicated callbacks");
         require(atomicLoadU32Relaxed(&fixture.owned->refc) == 1, "downstream source retained a pipe reference");
         lineUnref(fixture.owned);
-        lineDestroy(fixture.borrowed);
+        pipeReleaseObserved(fixture.borrowed);
     }
     require(atomicLoadRelaxed(&lifetime.releases) == 1, "source-close payload was not released once");
     require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0, "queued source close leaked lines");
-    tunnelchainDestroy(fixture.chain);
+    twfChainDestroy(fixture.chain);
     pipetunnelDestroy(fixture.wrapper, testShutdownContext());
     tunnelDestroy(fixture.previous);
 }
@@ -1040,9 +1145,9 @@ static void pipeSendNumberedBuffers(void *worker, void *arg1, void *arg2, void *
         sbufSetLength(buf, 1);
         sbufGetMutablePtr(buf)[0] = (uint8_t) i;
         if (((worker_t *) worker)->wid == 0)
-            fixture->wrapper->fnPayloadU(fixture->wrapper, fixture->borrowed, buf);
+            tunnelNextUpStreamPayload(fixture->previous, fixture->borrowed, buf);
         else
-            fixture->wrapper->fnPayloadD(fixture->wrapper, fixture->owned, buf);
+            tunnelPrevDownStreamPayload(fixture->child, fixture->owned, buf);
     }
 }
 
@@ -1096,12 +1201,12 @@ static void pipeRunReceiverReplay(bool upstream)
     pipeWaitForQueue(sender);
     require(atomicLoadRelaxed(&g_pipe_pressure_received) == 1, "a later message bypassed the parked FIFO");
 
-    pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, NULL);
+    pipeResumeReceiver(receiver, &fixture);
     pipeWaitForQueue(sender);
     require(atomicLoadRelaxed(&g_pipe_pressure_received) == 2 && atomicLoadRelaxed(&g_pipe_pressure_resumes) == 0,
             "a Pause from the replay callback failed to stop replay or released the producer");
 
-    pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, NULL);
+    pipeResumeReceiver(receiver, &fixture);
     if (upstream)
     {
         /* The previous Resume is queued on worker 0. Worker 1 reports fresh pressure before worker 0
@@ -1110,7 +1215,7 @@ static void pipeRunReceiverReplay(bool upstream)
         pipeWaitForQueue(sender);
         require(atomicLoadRelaxed(&g_pipe_pressure_resumes) == 0,
                 "stale Resume released the producer during a newer Pause");
-        pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, NULL);
+        pipeResumeReceiver(receiver, &fixture);
     }
     pipeWaitForQueue(sender);
     require(atomicLoadRelaxed(&g_pipe_pressure_received) == 4 && atomicLoadRelaxed(&g_pipe_pressure_resumes) == 1,
@@ -1121,9 +1226,9 @@ static void pipeRunReceiverReplay(bool upstream)
 static void pipeCloseDuringReplay(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     require(currentThreadOwnsWorker(lineGetWID(line)), "pipe replay close ran on the wrong worker");
-    atomicAddExplicit(&g_pipe_owned_payload_count, 1, memory_order_relaxed);
     sbufDestroy(buf);
-    tunnelPrevDownStreamFinish(t, line);
+    atomicAddExplicit(&g_pipe_owned_payload_count, 1, memory_order_release);
+    tunnelCloseFrom(t, line, pipeTestClearChild);
 }
 
 /* A retained splice body is released on receiver Finish during replay or worker stop. */
@@ -1139,16 +1244,17 @@ static void pipeRunParkedReceiverClose(bool close_during_replay)
     pipe_payload_lifetime_t lifetime;
     sbuf_t                 *first = sbufCreate(1);
     sbufSetLength(first, 1);
-    fixture.wrapper->fnPayloadU(fixture.wrapper, fixture.borrowed, first);
-    fixture.wrapper->fnPayloadU(fixture.wrapper, fixture.borrowed, pipeTestPayload(&lifetime));
+    tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, first);
+    tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, pipeTestPayload(&lifetime));
     pipeWaitForQueue(1);
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0 && atomicLoadRelaxed(&lifetime.releases) == 0,
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0 &&
+                atomicLoadRelaxed(&lifetime.releases) == 0,
             "paused receiver dispatched or released its parked payload");
     if (close_during_replay)
     {
-        pipeOnWorker(1, pipeSetReceiverPaused, &fixture, NULL);
+        pipeResumeReceiver(1, &fixture);
         pipeWaitForQueue(0);
-        require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1 &&
+        require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1 &&
                     atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1,
                 "receiver Finish during replay did not stop delivery and close its peer");
     }
@@ -1162,9 +1268,10 @@ static atomic_uint g_pipe_initial_pauses;
 static void pipeCountInitialPause(tunnel_t *t, line_t *line)
 {
     discard t;
-    require(lineIsOnCurrentWorker(line) && line == atomicLoadExplicit(&g_pipe_owned_line, memory_order_acquire),
+    require(lineIsOnCurrentWorker(line) && line == atomicLoadPtrExplicit(&g_pipe_owned_line, memory_order_acquire),
             "initial Pause reached the wrong line or preceded its Init");
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0, "initial Pause arrived after saved input");
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0,
+            "initial Pause arrived after saved input");
     atomicAddExplicit(&g_pipe_initial_pauses, 1, memory_order_relaxed);
 }
 
@@ -1178,8 +1285,7 @@ static void pipePublishWithInitialPressure(pipe_message_case_fixture_t *fixture,
                                            TunnelFlowRoutineInit init)
 {
     pipeMessageCaseCreate(fixture);
-    fixture->child->fnInitU = fixture->child->fnPauseU = fixture->child->fnResumeU = pipeRequireLiveSource;
-    tunnelUpStreamInit(fixture->wrapper, fixture->borrowed);
+    fixture->child->fnPauseU = fixture->child->fnResumeU = pipeRequireLiveSource;
     tunnelUpStreamPause(fixture->wrapper, fixture->borrowed);
     if (resumed_before_pipe)
         tunnelUpStreamResume(fixture->wrapper, fixture->borrowed);
@@ -1203,7 +1309,8 @@ static void pipeRunInitialTransportPressure(bool resumed_before_pipe, bool reply
     require(pipeReplayUpStreamPayload(fixture.child, fixture.borrowed, pipeTestPayload(&request)),
             "live initial replay lost its pipe attachment");
     pipeWaitForQueue(1);
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1 && atomicLoadRelaxed(&request.releases) == 1,
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1 &&
+                atomicLoadRelaxed(&request.releases) == 1,
             "pre-migration transport pressure blocked input to the companion");
 
     pipe_payload_lifetime_t reply;
@@ -1219,7 +1326,7 @@ static void pipeRunInitialTransportPressure(bool resumed_before_pipe, bool reply
             "return delivery ignored the transport's final pre-migration pressure");
     if (! resumed_before_pipe)
     {
-        tunnelUpStreamResume(fixture.wrapper, fixture.borrowed);
+        pipeResumeReceiver(0, &fixture);
         pipeWaitForQueue(1);
     }
     require(atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 1 &&
@@ -1232,10 +1339,7 @@ static void pipeRunInitialTransportPressure(bool resumed_before_pipe, bool reply
 static void pipeDeclineInInit(tunnel_t *t, line_t *line)
 {
     pipeTestOwnedInit(t, line);
-    lineRef(line);
-    tunnelPrevDownStreamFinish(t, line);
-    require(! lineIsAlive(line), "declined companion remained alive after Finish");
-    lineUnref(line);
+    tunnelCloseFrom(t, line, pipeTestClearChild);
 }
 
 static void pipeRunDeclinedInitialCompanion(void)
@@ -1251,7 +1355,7 @@ static void pipeRunDeclinedInitialCompanion(void)
 
 static void pipeFinishSourceOnPause(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamFinish(t, line);
+    tunnelCloseFrom(t, line, NULL);
 }
 
 static void pipeRunSourceFinishDuringInitialReplay(void)
@@ -1265,11 +1369,11 @@ static void pipeRunSourceFinishDuringInitialReplay(void)
     pipe_payload_lifetime_t replay;
     require(! pipeReplayUpStreamPayload(fixture.child, fixture.borrowed, pipeTestPayload(&replay)),
             "source Finish during replay permitted a second write on the retired pipe");
-    require(lineIsAlive(fixture.borrowed), "source Finish destroyed the borrowed line");
     pipeWaitForQueue(1);
-    pipeOnWorker(1, pipeSetReceiverPaused, &fixture, NULL);
+    pipeResumeReceiver(1, &fixture);
     pipeWaitForQueue(0);
-    require(atomicLoadRelaxed(&replay.releases) == 1 && atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1 &&
+    require(atomicLoadRelaxed(&replay.releases) == 1 &&
+                atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 1 &&
                 atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1 &&
                 atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0,
             "source Finish lost the admitted payload or sent Finish back to its source");
@@ -1285,17 +1389,237 @@ static void pipeRunQuiescedInitialReplay(void)
     pipe_payload_lifetime_t replay;
     require(! pipeReplayUpStreamPayload(fixture.child, fixture.borrowed, pipeTestPayload(&replay)),
             "terminal pipe remained eligible for initial replay");
-    require(lineIsAlive(fixture.borrowed), "initial replay destroyed the borrowed transport line");
     require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1, "initial replay did not finish its source once");
     require(atomicLoadRelaxed(&replay.releases) == 1, "retired pipe did not release its initial payload");
     pipeMessageCaseDrainAndDestroy(&fixture);
-    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0, "retired pipe forwarded its initial payload");
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 0,
+            "retired pipe forwarded its initial payload");
     require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1 && atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1,
             "retired pipe did not settle both sides exactly once");
 }
 
+static void pipeQuiesceBeforeReplay(tunnel_t *child, line_t *line, sbuf_t *buf)
+{
+    require(pipeTo(child, line, 1), "quiescence fixture could not publish the pipe");
+    /* A termination request can arrive between publication and replay.
+     * The child still owns this frame, including on refusal. */
+    child->prev->onQuiesceRequest(child->prev, testShutdownContext());
+    require(! pipeReplayUpStreamPayload(child, line, buf), "terminal pipe admitted an active child's replay");
+    require(lineCanStartWork(line, child), "wrapper closed its child inside replay");
+}
+
+static void pipeRunQuiescedMigration(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreate(&fixture);
+    fixture.child->fnPayloadU = pipeQuiesceBeforeReplay;
+    pipe_payload_lifetime_t input;
+    tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, pipeTestPayload(&input));
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "source-side replay settlement failed");
+    require(atomicLoadRelaxed(&input.releases) == 1 && atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1,
+            "refused child replay failed to settle the input and source once");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadRelaxed(&g_pipe_owned_finish_count) == atomicLoadRelaxed(&g_pipe_init_count),
+            "termination raced the child's actual Init");
+}
+
+static line_t *pipe_migration_source;
+
+/* A carrier can submit two reads on a service line before that line runs.
+ * The first read identifies a session on another worker. */
+static void pipeSubmitMigrationBatch(tunnel_t *owner, line_t *carrier)
+{
+    const unsigned lengths[] = {44, 3};
+    for (unsigned i = 0; i < ARRAY_SIZE(lengths); ++i)
+    {
+        sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(carrier));
+        memorySet(sbufGetMutablePtr(buf), 'A' + i, lengths[i]);
+        sbufSetLength(buf, lengths[i]);
+        tunnelNextUpStreamPayload(owner, pipe_migration_source, buf);
+    }
+}
+
+static void pipeMigrateDuringBatch(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    if (! pipeIsCompanion(t, line))
+    {
+        require(sbufGetLength(buf) == 44 && pipeTo(t, line, 1), "failed to migrate the first delivery");
+        require(pipeReplayUpStreamPayload(t, line, buf), "failed to admit the migration prefix");
+        return;
+    }
+    const unsigned index = atomicLoadRelaxed(&g_pipe_owned_payload_count);
+    require(index < 2 && sbufGetLength(buf) == (index == 0 ? 44 : 3),
+            "a queued carrier delivery overtook the migration prefix");
+    for (unsigned i = 0; i < sbufGetLength(buf); ++i)
+        require(sbufGetRawPtr(buf)[i] == 'A' + index, "migration changed carrier bytes");
+    lineReuseBuffer(line, buf);
+    atomicAddExplicit(&g_pipe_owned_payload_count, 1, memory_order_release);
+}
+
+static void pipeRunMigrationBatch(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreate(&fixture);
+    fixture.previous->fnEstD  = pipeSubmitMigrationBatch;
+    fixture.child->fnPayloadU = pipeMigrateDuringBatch;
+    pipe_migration_source     = fixture.borrowed;
+    line_t *carrier           = pipeTestCreateSourceLine(fixture.chain);
+    tunnelPrevDownStreamEst(fixture.wrapper, carrier);
+    pipeWaitForQueue(1);
+    require(atomicLoadExplicit(&g_pipe_owned_payload_count, memory_order_acquire) == 2,
+            "migration lost an admitted delivery");
+    tunnelCloseFrom(fixture.previous, carrier, NULL);
+    pipeReleaseObserved(carrier);
+    pipe_migration_source = NULL;
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static void pipeRunUnpaired(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreate(&fixture);
+    line_t *line = fixture.borrowed;
+    tunnelNextUpStreamPayload(fixture.previous, line, pipeTestPayload(NULL));
+    tunnelPrevDownStreamPayload(fixture.child, line, pipeTestPayload(NULL));
+    require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == 1 &&
+                atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 1,
+            "unpaired wrapper lost ordinary forwarding");
+    tunnelCloseFrom(fixture.child, line, pipeTestClearChild);
+    require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1, "local close did not cross the unpaired wrapper");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static void pipePublishReverse(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard                      worker;
+    discard                      arg2;
+    discard                      arg3;
+    pipe_message_case_fixture_t *fixture = arg1;
+    fixture->borrowed                    = pipeTestCreateSourceLine(fixture->chain);
+    require(pipeTo(fixture->child, fixture->borrowed, 0), "worker 0 refused the initial post");
+}
+
+static void pipeRunCanceledInit(void)
+{
+    /* Worker 0 does not run until explicitly stepped, so the accepted
+     * companion is in its inventory but has yet to register a creator. */
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreate(&fixture);
+    tunnelCloseFrom(fixture.previous, fixture.borrowed, NULL);
+    pipeReleaseObserved(fixture.borrowed);
+    pipeOnWorker(1, pipePublishReverse, &fixture, NULL);
+    fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+    workerMessagesCleanupPending(getWorker(0));
+    require(atomicLoadRelaxed(&g_pipe_init_count) == 0 && atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0 &&
+                masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 2,
+            "first-post cancellation ran child callbacks or bypassed owner settlement");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1 && atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0,
+            "canceled first post notified an uninitialized neighbor");
+}
+
+static void pipeRunStalledDrain(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseSetup(&fixture);
+    fixture.previous->fnPauseD = pipeRequireLiveSource;
+    pipeOnWorker(1, pipeSetReceiverPaused, &fixture, &fixture);
+    pipeWaitForQueue(0);
+    pipe_payload_lifetime_t lifetime;
+    tunnelNextUpStreamPayload(fixture.previous, fixture.borrowed, pipeTestPayload(&lifetime));
+    atomicStoreExplicit(&g_pipe_expire_drain, true, memory_order_release);
+    tunnelCloseFrom(fixture.previous, fixture.borrowed, NULL);
+    for (unsigned i = 0; i < 5000 && atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0; ++i)
+        wwSleepMS(1);
+    pipeWaitForQueue(1);
+    require(! atomicLoadRelaxed(&g_pipe_expire_drain) && atomicLoadRelaxed(&lifetime.releases) == 1 &&
+                atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1 &&
+                atomicLoadRelaxed(&g_pipe_owned_payload_count) == 0,
+            "an expired parked FIFO survived, dispatched or lost its release");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static atomic_uint g_pipe_datagrams;
+
+static void pipeTestDatagram(tunnel_t *t, line_t *line, sbuf_t *payload)
+{
+    discard                  t;
+    unsigned                 n     = atomicAddExplicit(&g_pipe_datagrams, 1, memory_order_relaxed);
+    const routing_context_t *route = lineGetRoutingContext(line);
+    require(n < 2 && sbufGetLength(payload) == n && route->local_listener_port == 100 + n &&
+                route->peer_source_port == 200 + n && route->src_ctx.port == 300 + n &&
+                route->dest_ctx.port == 400 + n && route->src_ctx.domain != NULL &&
+                stringCompare(route->src_ctx.domain, n ? "b.test" : "a.test") == 0 && route->dest_ctx.domain != NULL &&
+                stringCompare(route->dest_ctx.domain, n ? "d.test" : "c.test") == 0 &&
+                ! route->dest_ctx.domain_constant && ! route->src_ctx.domain_constant && route->dest_ctx.proto_udp,
+            "parked datagram lost its own names, ports, offer or boundary");
+    lineReuseBuffer(line, payload);
+}
+
+static void pipeSendDatagrams(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard                      arg2;
+    discard                      arg3;
+    pipe_message_case_fixture_t *fixture  = arg1;
+    bool                         upstream = ((worker_t *) worker)->wid == 0;
+    line_t                      *line     = upstream ? fixture->borrowed : fixture->owned;
+    routing_context_t           *route    = lineGetRoutingContext(line);
+    for (unsigned n = 0; n < 2; ++n)
+    {
+        char src[] = "a.test", dst[] = "c.test";
+        src[0] += n;
+        dst[0] += n;
+        addresscontextDomainSetConstMem(&route->src_ctx, src, 6);
+        addresscontextDomainSetConstMem(&route->dest_ctx, dst, 6);
+        route->local_listener_port = 100 + n;
+        route->peer_source_port    = 200 + n;
+        route->src_ctx.port        = 300 + n;
+        route->dest_ctx.port       = 400 + n;
+        addresscontextSetTransportOffer(&route->dest_ctx, kAddressContextTransportUdp);
+        sbuf_t *payload = sbufCreate(1);
+        sbufSetLength(payload, n);
+        if (n)
+            sbufGetMutablePtr(payload)[0] = 1;
+        if (upstream)
+            tunnelNextUpStreamPayload(fixture->previous, line, payload);
+        else
+            tunnelPrevDownStreamPayload(fixture->child, line, payload);
+        routingcontextReset(route);
+    }
+}
+
+static void pipeRunParkedDatagrams(bool upstream)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseSetup(&fixture);
+    const wid_t sender   = upstream ? 0 : 1;
+    const wid_t receiver = upstream ? 1 : 0;
+    atomicStoreRelaxed(&g_pipe_datagrams, 0);
+    fixture.child->fnPayloadU    = pipeTestDatagram;
+    fixture.previous->fnPayloadD = pipeTestDatagram;
+    fixture.child->fnPauseU = fixture.child->fnResumeU = pipeRequireLiveSource;
+    fixture.previous->fnPauseD = fixture.previous->fnResumeD = pipeRequireLiveSource;
+    pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
+    pipeWaitForQueue(sender);
+    pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
+    pipeWaitForQueue(receiver);
+    require(atomicLoadRelaxed(&g_pipe_datagrams) == 0, "receiver ignored Pause on datagrams");
+    pipeResumeReceiver(receiver, &fixture);
+    pipeWaitForQueue(sender);
+    require(atomicLoadRelaxed(&g_pipe_datagrams) == 2, "parked empty or nonempty datagram was lost");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
 void testPipePausedReceiverReplay(void)
 {
+    pipeRunUnpaired();
+    pipeRunMigrationBatch();
+    pipeRunQuiescedMigration();
+    pipeRunCanceledInit();
+    pipeRunStalledDrain();
+    pipeRunParkedDatagrams(true);
+    pipeRunParkedDatagrams(false);
     pipeRunReceiverReplay(true);
     pipeRunReceiverReplay(false);
     pipeRunParkedReceiverClose(true);

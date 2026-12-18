@@ -8,11 +8,12 @@ static bool decodeAndForward(tunnel_t *t, line_t *l, const encryptionserver_tsta
     {
         LOGW("EncryptionServer: failed to decrypt frame, closing line");
         lineReuseBuffer(l, frame);
-        encryptionserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
         return false;
     }
 
-    return lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame);
+    tunnelNextUpStreamPayload(t, l, frame);
+    return true;
 }
 
 void encryptionserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -26,13 +27,25 @@ void encryptionserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             LOGW("EncryptionServer: closing line: invalid encrypted datagram record");
             lineReuseBuffer(l, buf);
-            encryptionserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
             return;
         }
         discard decodeAndForward(t, l, ts, buf);
         return;
     }
 
+    if (sbufGetLength(buf) == 0)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
+    if (sbufGetLength(buf) > UINT32_MAX - bufferstreamGetLength(&ls->read_stream))
+    {
+        LOGW("EncryptionServer: receive stream geometry refused, closing line");
+        lineReuseBuffer(l, buf);
+        tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
+        return;
+    }
     bufferstreamPush(&ls->read_stream, buf);
 
     while (true)
@@ -43,6 +56,12 @@ void encryptionserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         if (read_result == kEncryptionFrameNeedMore)
         {
+            /* A split record must not pin the full coalesced delivery. */
+            if (! bufferstreamSettleRetained(&ls->read_stream, kEncryptionMaxTlsRecordBody + kEncryptionTlsHeaderSize))
+            {
+                LOGW("EncryptionServer: incomplete record geometry refused, closing line");
+                tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
+            }
             return;
         }
 
@@ -61,13 +80,11 @@ void encryptionserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  (unsigned) (kEncryptionNonceSize + kEncryptionTagSize),
                  ts->max_frame_payload + kEncryptionNonceSize + kEncryptionTagSize,
                  ts->max_frame_payload);
-            encryptionserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
             return;
         }
 
         if (! decodeAndForward(t, l, ts, frame_buffer))
-        {
             return;
-        }
     }
 }

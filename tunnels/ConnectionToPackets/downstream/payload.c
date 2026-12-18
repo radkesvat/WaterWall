@@ -87,9 +87,8 @@ static void ctpInjectPacketCleanup(void *arg1, void *arg2, void *arg3, worker_me
     discard           arg2;
     discard           arg3;
     ctp_inject_msg_t *msg = arg1;
-    tunnel_t         *t   = msg->tunnel;
-    if (t != NULL && currentThreadOwnsWorker(msg->wid))
-        ctpDrainTerminalLinesOnCurrentWorker(t, msg->wid);
+    // No stack input ran. Cancellation owns only detached storage and
+    // budget lifetime, even on a registered worker after tunnel teardown.
     ctpInjectMessageDestroy(msg);
 }
 

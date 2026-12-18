@@ -600,7 +600,9 @@ When the TUN device produces a packet:
   checksum before association; the direct pair omits header checksum verification
 - the TunDevice packet callback still forwards only exact IPv4 packets; ordinary
   IPv6 records reach that existing callback and follow its existing rejection
-- the packet is forwarded through the chosen adjacent tunnel using the worker's packet line
+- the device forwards each new packet to the selected neighbor on the worker's
+  packet line with an empty routing context. The next packet cannot inherit
+  a previous packet's endpoints
 
 If the device is down, the packet is dropped.
 

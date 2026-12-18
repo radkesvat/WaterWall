@@ -51,6 +51,9 @@ first_payload_window_arm_result_t firstPayloadWindowArm(first_payload_window_t *
     uint64_t now = wloopNowLoopRunTime(loop);
     if (now >= window->deadline_us)
     {
+        /* Elapsed deadlines skip wtimerAdd but require the same admission. */
+        if (wloopIsQuiescing(loop))
+            return kFirstPayloadWindowArmFailed;
         window->due = true;
         return kFirstPayloadWindowArmDue;
     }

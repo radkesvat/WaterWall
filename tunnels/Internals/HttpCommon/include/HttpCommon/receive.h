@@ -33,6 +33,9 @@ typedef enum http_receive_result_e
     kHttpReceiveRejected
 } http_receive_result_t;
 
+/* Split one owned delivery into receive slices. Clear *active when the
+ * last slice transfers. The caller retains any remaining suffix. */
+sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool);
 void httpReceiveInit(http_receive_t *receive);
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool);
 /* Takes input except on Rejected. Empty input is recycled immediately. */

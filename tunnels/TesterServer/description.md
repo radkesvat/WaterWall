@@ -325,6 +325,9 @@ In packet mode:
 
 #### Finish behavior
 
+A local verification or scheduling failure closes the normal stream.
+On a packet line it stops response production and leaves cleanup to worker Stop.
+
 In stream mode, normal success does not require `TesterServer` to send any `Finish` back toward the previous tunnel.
 If an upstream `Finish` does arrive after full request verification and after the full response sequence has already been
 sent, `TesterServer` only destroys its own per-line state locally.

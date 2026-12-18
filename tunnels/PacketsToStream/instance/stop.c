@@ -43,17 +43,10 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
     line_t *stream_line = ls->line;
 
     ls->recreation_queued = false;
-    packetstostreamResetOutputLineState(t, packet_line, ls);
-
-    if (stream_line == NULL)
-    {
-        return;
-    }
-
-    lineRef(stream_line);
-    tunnelNextUpStreamFinish(t, stream_line);
-    lineDestroy(stream_line);
-    lineUnref(stream_line);
+    if (stream_line != NULL)
+        tunnelCloseFrom(t, stream_line, packetstostreamDetachOutputLine);
+    else
+        packetstostreamResetOutputLineState(t, packet_line, ls);
 }
 
 void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -68,6 +61,7 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     {
         packetstostream_lstate_t *ls = lineGetState(packet_line, t);
         discard                   wloopDeferCancel(getWorkerLoop(wid), &ls->recreate_retry);
+        tunnelCancelFeedback(&ls->resume_feedback);
     }
 
     if (ts->worker_timers != NULL)

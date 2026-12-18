@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include "wwapi.h"
+
 /*
  * Shared contract between the tunnels_abort_runtime_test dispatcher and the
  * per-tunnel fixture translation units.
@@ -34,8 +36,9 @@ enum
  * and kLineStateSize enumerators exported by those headers would otherwise
  * collide.
  */
-int tunnelsAbortPacketsToStreamPacketFinish(void);
-int tunnelsAbortWireGuardServerPacketFinish(void);
+line_t *tunnelsAbortPacketLine(tunnel_t *target, tunnel_t *branch);
+int     tunnelsAbortPacketFinish(tunnel_t *t, bool upstream);
+int     tunnelsAbortNamedPacketFinish(const char *name);
 int tunnelsAbortKcpClientMtuCase(void);
 int tunnelsAbortKcpServerMtuCase(void);
 int tunnelsAbortRouterGeoipUnopenedDatabaseCase(void);

@@ -1,73 +1,34 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
+#include "tunnel_frame_reader.h"
 
 void udpovertcpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    udpovertcpserver_lstate_t *ls             = lineGetState(l, t);
-    const size_t               incoming_bytes = sbufGetLength(buf);
-    switch (spliceframereaderAdmit(&ls->reader, buf))
-    {
-    case kSpliceFrameDrain:
-        break;
-    case kSpliceFrameQueued:
-    case kSpliceFrameEmpty:
+    udpovertcpserver_lstate_t *ls = lineGetState(l, t);
+    if (! tunnelBeginFrameInput(t, l, &ls->input, buf, udpovertcpserverLinestateDestroy, "UdpOverTcpServer"))
         return;
-    case kSpliceFrameByteLimit:
-        LOGW("UdpOverTcpServer: closing line: decoder reentry byte limit exceeded "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%u)",
-             spliceframereaderLength(&ls->reader),
-             incoming_bytes,
-             (unsigned) kMaxReentryBytes);
-        udpovertcpserverCloseLine(t, l);
-        return;
-    case kSpliceFrameChargeLimit:
-        LOGW("UdpOverTcpServer: closing line: decoder reentry storage limit exceeded "
-             "(retained_bytes=%zu, retained_charge_bytes=%zu, charge_limit_bytes=%u)",
-             spliceframereaderLength(&ls->reader),
-             spliceframereaderCharge(&ls->reader),
-             (unsigned) kReadChargeLimit);
-        udpovertcpserverCloseLine(t, l);
-        return;
-    case kSpliceFramePushFailed:
-        LOGW("UdpOverTcpServer: closing line: decoder queue geometry refused "
-             "(retained_bytes=%zu, incoming_bytes=%zu)",
-             spliceframereaderLength(&ls->reader),
-             incoming_bytes);
-        udpovertcpserverCloseLine(t, l);
-        return;
-    }
-    lineRef(l);
     for (;;)
     {
-        const uint8_t *header = spliceframereaderPeekHeader(&ls->reader);
+        const uint8_t *header = spliceframereaderPeekHeader(&ls->input);
         if (header == NULL)
             break;
         uint16_t network_length;
         sbufByteCopy(&network_length, header, kHeaderSize);
         const uint32_t length = ntohs(network_length);
-        if (! spliceframereaderBodyReady(&ls->reader, length))
+        if (! spliceframereaderBodyReady(&ls->input, length))
             break;
-        sbuf_t *body = spliceframereaderTakeFrame(&ls->reader, length);
+        sbuf_t *body = spliceframereaderTakeFrame(&ls->input, length);
         tunnelNextUpStreamPayload(t, l, body);
-        if (! lineIsAlive(l) || ! spliceframereaderIsAttached(&ls->reader))
-        {
-            lineUnref(l);
-            return;
-        }
     }
     /* Draining leaves at most 65,536 bytes in an incomplete frame, including its two-byte header. */
-    assert(spliceframereaderLength(&ls->reader) < kHeaderSize + UINT16_MAX);
-    if (! spliceframereaderEndDrain(&ls->reader))
+    assert(spliceframereaderLength(&ls->input) < kHeaderSize + UINT16_MAX);
+    if (! spliceframereaderEndDrain(&ls->input))
     {
         LOGW("UdpOverTcpServer: closing line: incomplete frame storage limit exceeded "
              "(retained_bytes=%zu, retained_charge_bytes=%zu, charge_limit_bytes=%u)",
-             spliceframereaderLength(&ls->reader),
-             spliceframereaderCharge(&ls->reader),
+             spliceframereaderLength(&ls->input),
+             spliceframereaderCharge(&ls->input),
              (unsigned) kReadChargeLimit);
-        udpovertcpserverCloseLine(t, l);
-        lineUnref(l);
-        return;
+        tunnelCloseFrom(t, l, udpovertcpserverLinestateDestroy);
     }
-    lineUnref(l);
 }

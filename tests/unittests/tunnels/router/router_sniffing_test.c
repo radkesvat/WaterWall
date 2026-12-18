@@ -15,6 +15,7 @@
  */
 #include "Router/structure.h"
 
+#include "fixtures/single_worker.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -946,6 +947,47 @@ static void recordRouterFallbackInit(tunnel_t *t, line_t *l)
     ++gRouterFallbackInitCalls;
 }
 
+/* Classifier-only cases use bare storage. Init cases exercise a real
+ * creator, the Router slot and every eligible branch. */
+static void finishBranch(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+}
+
+static line_t *createRouterLine(tunnel_t *router)
+{
+    tunnel_t *owner = tunnelCreate(NULL, 0, 0);
+    require(owner != NULL, "could not allocate Router line owner");
+    tunnelBind(owner, router);
+    router->fnInitU                      = routerTunnelUpStreamInit;
+    router->fnFinU                       = routerTunnelUpStreamFinish;
+    router_tstate_t *ts                  = tunnelGetState(router);
+    tunnel_t        *nodes[kMaxChainLen] = {owner, router};
+    uint16_t         count               = 2;
+    if (router->next != NULL)
+        nodes[count++] = router->next;
+    for (uint32_t i = 0; i < ts->rules_count; ++i)
+    {
+        tunnel_t *entry = ts->rules[i].target_tunnel;
+        require(count < kMaxChainLen, "too many Router test branches");
+        tunnelBindDown(router, entry);
+        nodes[count++] = entry;
+    }
+    for (uint16_t i = 2; i < count; ++i)
+        nodes[i]->fnFinU = finishBranch;
+    twfChainCreate(nodes, count, false);
+    return twfObservedLine(owner);
+}
+
+static void destroyRouterLine(tunnel_t *router, line_t *line)
+{
+    tunnelCloseFrom(router->prev, line, NULL);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(router->chain);
+    tunnelDestroy(router->prev);
+}
+
 static void testResolverDnsConfig(void)
 {
     const char *valid[] = {"{\"resolver-dns\":true}", "{\"resolver-dns\":false}"};
@@ -1020,13 +1062,6 @@ static void testRouterInitMatchesResolverDns(void)
         {
             const bool         marked = (flags & 1U) != 0;
             const bool         wanted = (flags & 2U) != 0;
-            line_t            *line   = testLineCreate();
-            address_context_t *dest   = lineGetDestinationAddressContext(line);
-            require(addresscontextSetIpAddressPortProtocol(dest, "203.0.113.53", 53, protocols[protocol]),
-                    "failed to set resolver DNS Router destination");
-            addresscontextSetResolverDns(dest, marked);
-            dest->detected_protocols = kAddressContextProtocolTls;
-
             tunnel_t *router   = tunnelCreate(NULL, sizeof(router_tstate_t), sizeof(router_lstate_t));
             tunnel_t *target   = tunnelCreate(NULL, 0, 0);
             tunnel_t *fallback = tunnelCreate(NULL, 0, 0);
@@ -1036,8 +1071,6 @@ static void testRouterInitMatchesResolverDns(void)
             fallback->fnInitU = recordRouterFallbackInit;
 
             router_tstate_t *ts = tunnelGetState(router);
-            /* Both outcomes use explicit branches; this matcher fixture does
-             * not enter the owner-worker-only default-path bypass machinery. */
             ts->rules       = memoryAllocateZero(2 * sizeof(*ts->rules));
             ts->rules_count = 2;
             cJSON   *json   = parseJsonObject(wanted ? "{\"resolver-dns\":true}" : "{\"resolver-dns\":false}");
@@ -1053,7 +1086,14 @@ static void testRouterInitMatchesResolverDns(void)
 
             gRouterTargetInitCalls   = 0;
             gRouterFallbackInitCalls = 0;
-            routerTunnelUpStreamInit(router, line);
+            line_t            *line  = createRouterLine(router);
+            address_context_t *dest  = lineGetDestinationAddressContext(line);
+            require(addresscontextSetIpAddressPortProtocol(dest, "203.0.113.53", 53, protocols[protocol]),
+                    "failed to set resolver DNS Router destination");
+            addresscontextSetResolverDns(dest, marked);
+            dest->detected_protocols = kAddressContextProtocolTls;
+
+            tunnelNextUpStreamInit(router->prev, line);
             require(gRouterTargetInitCalls == (marked == wanted),
                     "resolver DNS route selected incorrectly during Init");
             require(gRouterFallbackInitCalls == (marked != wanted),
@@ -1063,8 +1103,7 @@ static void testRouterInitMatchesResolverDns(void)
             require(! addresscontextIsResolverDns(lineGetSourceAddressContext(line)),
                     "DNS destination marker contaminated source metadata");
 
-            routerLinestateDestroy(line, lineGetState(line, router));
-            testLineDestroy(line);
+            destroyRouterLine(router, line);
             routerRuleTableDestroy(ts);
             tunnelDestroy(fallback);
             tunnelDestroy(target);
@@ -1232,14 +1271,6 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
     {
         testCaseSet(cases[ci].name);
-        line_t *line = testLineCreate();
-        require(
-            addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.53", 53, IP_PROTO_TCP),
-            "failed to set ordered Router destination");
-        addresscontextSetResolverDns(&line->routing_context.dest_ctx, cases[ci].dns);
-        line_mark_t mark;
-        require(lineMarkParseHex("0123456789abcdef0123456789abcdef", &mark), "invalid fixture line mark");
-        lineSetMark(line, &mark);
         tunnel_t *router = tunnelCreate(NULL, sizeof(router_tstate_t), sizeof(router_lstate_t));
         require(router != NULL, "failed to create ordered Router fixture");
         router_tstate_t *ts    = tunnelGetState(router);
@@ -1263,7 +1294,15 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
         cJSON_Delete(rules);
 
         gRouterTargetInitCalls = 0;
-        routerTunnelUpStreamInit(router, line);
+        line_t *line           = createRouterLine(router);
+        require(
+            addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.53", 53, IP_PROTO_TCP),
+            "failed to set ordered Router destination");
+        addresscontextSetResolverDns(&line->routing_context.dest_ctx, cases[ci].dns);
+        line_mark_t mark;
+        require(lineMarkParseHex("0123456789abcdef0123456789abcdef", &mark), "invalid fixture line mark");
+        lineSetMark(line, &mark);
+        tunnelNextUpStreamInit(router->prev, line);
         require(lineGetMark(line) != NULL && memoryEqual(lineGetMark(line)->bytes, mark.bytes, kLineMarkSize),
                 "Router consumed or altered the mark during Init");
         router_lstate_t *ls = lineGetState(line, router);
@@ -1292,8 +1331,7 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
             requireDomain(&line->routing_context.dest_ctx, "selected.example.test");
         }
 
-        routerLinestateDestroy(line, ls);
-        testLineDestroy(line);
+        destroyRouterLine(router, line);
         for (uint32_t ri = 0; ri < ts->rules_count; ++ri)
             tunnelDestroy(ts->rules[ri].target_tunnel);
         routerRuleTableDestroy(ts);
@@ -1303,13 +1341,6 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
 
 static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
 {
-    line_t            *line = testLineCreate();
-    address_context_t *dest = lineGetDestinationAddressContext(line);
-    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
-    dest->detected_protocols = kAddressContextProtocolHttp1 | kAddressContextProtocolBittorrent;
-    addresscontextSetDestinationPinned(dest, true);
-    addresscontextSetResolverDns(dest, true);
-
     tunnel_t *router   = tunnelCreate(NULL, sizeof(router_tstate_t), sizeof(router_lstate_t));
     tunnel_t *fallback = tunnelCreate(NULL, 0, 0);
     require(router != NULL && fallback != NULL, "failed to allocate Router Init test tunnels");
@@ -1320,7 +1351,14 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     ts->sniffing_modes  = kRouterSniffHttp1;
 
     gRouterFallbackInitCalls = 0;
-    routerTunnelUpStreamInit(router, line);
+    line_t            *line  = createRouterLine(router);
+    address_context_t *dest  = lineGetDestinationAddressContext(line);
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+    dest->detected_protocols = kAddressContextProtocolHttp1 | kAddressContextProtocolBittorrent;
+    addresscontextSetDestinationPinned(dest, true);
+    addresscontextSetResolverDns(dest, true);
+
+    tunnelNextUpStreamInit(router->prev, line);
 
     router_lstate_t *ls = lineGetState(line, router);
     require(dest->detected_protocols == 0, "Router Init retained previous protocol observations");
@@ -1330,17 +1368,13 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     require(ls->input.pending == NULL, "Router upstream init left pending payload state");
     require(gRouterFallbackInitCalls == 0, "payload-dependent Router rule selection initialized a branch too early");
 
-    testLineDestroy(line);
+    destroyRouterLine(router, line);
     tunnelDestroy(fallback);
     tunnelDestroy(router);
 }
 
 static void testRouterInitCommitsStaticRoute(void)
 {
-    line_t *line = testLineCreate();
-    require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "198.51.100.10", 443, IP_PROTO_TCP),
-            "failed to set static Router destination");
-
     tunnel_t *router   = tunnelCreate(NULL, sizeof(router_tstate_t), sizeof(router_lstate_t));
     tunnel_t *target   = tunnelCreate(NULL, 0, 0);
     tunnel_t *fallback = tunnelCreate(NULL, 0, 0);
@@ -1358,14 +1392,18 @@ static void testRouterInitCommitsStaticRoute(void)
 
     gRouterTargetInitCalls   = 0;
     gRouterFallbackInitCalls = 0;
-    routerTunnelUpStreamInit(router, line);
+    line_t *line             = createRouterLine(router);
+    require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "198.51.100.10", 443, IP_PROTO_TCP),
+            "failed to set static Router destination");
+
+    tunnelNextUpStreamInit(router->prev, line);
 
     router_lstate_t *ls = lineGetState(line, router);
     require(gRouterTargetInitCalls == 1, "static Router target was not initialized during Init");
     require(gRouterFallbackInitCalls == 0, "static Router target fell through to the default branch");
     require(ls->selected == target, "static Router route was not committed before the first payload");
 
-    testLineDestroy(line);
+    destroyRouterLine(router, line);
     routerRuleTableDestroy(ts);
     tunnelDestroy(fallback);
     tunnelDestroy(target);
@@ -2336,6 +2374,7 @@ static void testAuthenticatedIdentityMatchesCredentialMarkers(void)
 int main(void)
 {
     testCaseSet("router_sniffing_test");
+    twfRuntimeSetup();
     testSniffingConfig();
 #ifdef ROUTER_ENABLE_QUIC_SNIFFING
     testQuicSniffingRejectsNonQuicPayload();
@@ -2387,5 +2426,6 @@ int main(void)
     testHttpUpgradeAttributeNeedMore();
     testPendingHttpUpgradeOnlyDelaysEligibleRules();
     testAuthenticatedIdentityMatchesCredentialMarkers();
+    twfRuntimeTeardown();
     return 0;
 }
