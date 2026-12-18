@@ -2113,6 +2113,9 @@ int main(void)
     caseIndependentLoss(&env, false);
     caseYield(&env);
     caseCallbackQuanta(&env);
+    caseFeedbackAcrossClose(&env, kCloseDuringFifo);
+    caseFeedbackAcrossClose(&env, kCloseDuringFeedback);
+    caseFeedbackAcrossClose(&env, kFeedbackOnly);
     caseSocketAndFifo(&env);
     caseDirectRouteExit(&env);
     caseDatagramRoute(&env);

@@ -1110,14 +1110,15 @@ static void drive(void *userdata)
         loop->on_boundary = NULL;
     if (! dispatch->stopping && ! cleanup && loop != NULL)
     {
-        if (dispatch->head != NULL || dispatch->aborts != NULL ||
-            (dispatch->decisions == 0 && hasFeedbackWaiters(&dispatch->feedback_ready)))
+        const bool feedback_ready = hasFeedbackWaiters(&dispatch->feedback_ready);
+        if (dispatch->head != NULL || dispatch->aborts != NULL || (dispatch->decisions == 0 && feedback_ready))
         {
             if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
                 dispatch->stopping = true;
         }
-        else if (hasFeedbackWaiters(&dispatch->feedback_ready))
-            loop->on_boundary = dispatchBoundary; // The next close pass can make these decisions eligible.
+        // A yielded FIFO can still have independent decisions waiting for the next close pass.
+        if (! dispatch->stopping && dispatch->decisions != 0 && feedback_ready)
+            loop->on_boundary = dispatchBoundary;
     }
     if (dispatch->head == NULL && dispatch->hops != NULL)
     {

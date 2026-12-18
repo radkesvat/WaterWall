@@ -7,16 +7,24 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+typedef enum
+{
+    kCloseDuringFifo,
+    kCloseDuringFeedback,
+    kFeedbackOnly
+} feedback_case_t;
+
 typedef struct
 {
     twf_worker_env_t *env;
     line_t           *carrier, *child, *quiet;
     tunnel_feedback_t inherited, reads, canceled, independent;
-    unsigned          submitted, delivered, decisions;
+    unsigned          submitted, delivered, requested_decisions, decisions;
     bool              returned, observed;
     wio_t            *first, *second;
     int               descriptors[2];
     unsigned          notifications;
+    feedback_case_t   feedback_case;
 } boundary_trace_t;
 
 static boundary_trace_t boundary;
@@ -215,6 +223,108 @@ static void caseCallbackQuanta(twf_worker_env_t *env)
     path[kB]->fnPayloadU = observeUp;
     path[kB]->fnResumeU  = tunnelDefaultUpStreamResume;
     wloopDestroy(&outer);
+}
+
+static void recordFeedbackClose(wio_t *io)
+{
+    // Submitting tunnel work here would rearm the dispatcher and hide a missed pass.
+    twfRequire(wioIsClosed(io) && ! wloopCurrentThreadInNormalCallback(boundary.env->loop),
+               "close notification ran under normal authority");
+    ++boundary.notifications;
+}
+
+static void retireFeedbackSocket(void)
+{
+    int pair[2];
+    twfRequire(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair failed");
+    wio_t *io = wioGet(boundary.env->loop, pair[0]);
+    twfRequire(wioIsOpened(io), "could not adopt feedback socket");
+    close(pair[1]);
+    wioSetCallBackClose(io, recordFeedbackClose);
+    wioFree(io);
+    twfRequire(wloopClosePending(boundary.env->loop), "socket close interrupted dispatch");
+}
+
+static void deliverBusyPause(tunnel_t *t, line_t *line)
+{
+    observeOwner();
+    twfRequire(t == path[kA] && line == boundary.carrier, "wrong busy receiver");
+    ++boundary.delivered;
+    if (boundary.feedback_case == kCloseDuringFifo && boundary.delivered % kTunnelDispatchQuantum == 0)
+        retireFeedbackSocket();
+}
+
+static void countQuietDecision(void *userdata)
+{
+    observeOwner();
+    twfRequire(userdata == boundary.quiet && tunnelDispatchCanStartBatch(boundary.quiet),
+               "quiet decision ran before close settlement");
+    if (boundary.feedback_case == kCloseDuringFifo)
+        twfRequire(boundary.notifications == 1 && boundary.delivered == kTunnelDispatchQuantum,
+                   "quiet decision missed the first close pass");
+    ++boundary.decisions;
+    if (boundary.feedback_case == kCloseDuringFeedback && boundary.decisions == 1)
+        retireFeedbackSocket();
+}
+
+static void submitFeedbackBurst(wevent_t *ev)
+{
+    tunnel_feedback_t *items = weventGetUserdata(ev);
+    if (boundary.submitted != 0)
+        tunnelNextUpStreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
+    for (unsigned i = 0; i < boundary.requested_decisions; ++i)
+        twfRequire(tunnelAfterFeedback(boundary.quiet, &items[i], countQuietDecision, boundary.quiet),
+                   "quiet decision refused");
+    boundary.returned = true;
+}
+
+static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
+{
+    const char *const cases[] = {
+        [kCloseDuringFifo]     = "quiet feedback after close with a yielded FIFO",
+        [kCloseDuringFeedback] = "a close during feedback shares both budgets",
+        [kFeedbackOnly]        = "exhausted feedback waits for the fairness wake",
+    };
+    twfSetCase(cases[mode]);
+
+    // With two full budgets of decisions, the last extra one must wait for the third turn.
+    tunnel_feedback_t items[2 * kTunnelDispatchQuantum + 1] = {0};
+
+    const unsigned quantum = kTunnelDispatchQuantum;
+    const unsigned busy    = mode == kFeedbackOnly ? 0 : 3 * quantum + 1;
+    const unsigned quiet   = mode == kCloseDuringFifo ? 1 : ARRAY_SIZE(items);
+    events                 = (twf_trace_t) {0};
+    boundary = (boundary_trace_t) {.env = env, .submitted = busy, .requested_decisions = quiet, .feedback_case = mode};
+    path[kA]->fnPauseD   = deliverBusyPause;
+    path[kB]->fnPayloadU = prepareBoundaryBurst;
+    boundary.carrier     = createLine(path[kA]);
+    boundary.quiet       = createLine(path[kA]);
+    tunnelNextUpStreamInit(path[kA], boundary.carrier);
+    tunnelNextUpStreamInit(path[kA], boundary.quiet);
+
+    wevent_t event = {.cb = submitFeedbackBurst, .userdata = items};
+    twfRequire(wloopPostEvent(env->loop, &event), "could not post feedback burst");
+    for (unsigned n = 0; n < max(busy, quiet); n += quantum)
+    {
+        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "failed to dispatch feedback burst");
+        const unsigned delivered = min(n + quantum, busy);
+        const unsigned decisions = min(n + quantum, quiet);
+        const unsigned closes    = mode == kCloseDuringFifo ? delivered / quantum : (mode == kCloseDuringFeedback);
+        twfRequire(boundary.notifications == closes && ! wloopClosePending(env->loop),
+                   "socket notification missed its close pass");
+        twfRequire(boundary.delivered == delivered && linePendingDispatchCount(boundary.carrier) == busy - delivered,
+                   "close pass granted another FIFO quantum");
+        twfRequire(linePendingDispatchCount(boundary.quiet) == 0, "quiet line acquired a backlog");
+        twfRequireEqualU32(boundary.decisions, decisions, "wrong feedback count after the worker turn");
+        twfRequire(wloopDeferPending(&env->worker.dispatch.wake) == (delivered < busy || decisions < quiet),
+                   "wrong fairness wake after feedback");
+    }
+    closeHere(path[kA], boundary.carrier);
+    closeHere(path[kA], boundary.quiet);
+    checkDeath(boundary.carrier);
+    checkDeath(boundary.quiet);
+    path[kA]->fnPauseD   = recordPause;
+    path[kB]->fnPayloadU = observeUp;
 }
 
 static void notifyTerminal(wio_t *io)
