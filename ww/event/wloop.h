@@ -460,7 +460,8 @@ typedef void (*wio_send_heartbeat_fn)(wio_t *io);
 WW_EXPORT void wioSetHeartBeat(wio_t *io, int interval_ms, wio_send_heartbeat_fn fn);
 
 // Nonblocking, poll IO events in the loop to call corresponding callback.
-// Registration failures retire the owned socket before returning.
+// A graceful drain refuses new reads, accepts and connects without interrupting
+// pending output. Backend registration errors retire the owned socket.
 // wioAdd(io, WW_READ) => accept => waccept_cb
 WW_EXPORT int wioAccept(wio_t *io);
 
@@ -552,7 +553,9 @@ WW_EXPORT void wioFree(wio_t *io);
 WW_EXPORT int wioCloseAsync(wio_t *io);
 
 //------------------high-level apis-------------------------------------------
-// wioGet -> wioSetReadBuf -> wioSetCallBackRead -> wioRead
+// wRead, wRecv, wRecvFrom, waccept and wconnect install a non-NULL callback
+// only after registration succeeds. An existing reader can still receive
+// data during graceful drain even when a new registration returns NULL.
 WW_EXPORT wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb);
 // wWrite, wSend and wSendTo return the original open WIO if it still belongs to this loop.
 // A synchronous callback may retire it, so a completed write can return NULL.
@@ -563,11 +566,8 @@ WW_EXPORT wio_t *wWrite(wloop_t *loop, int fd, sbuf_t *buf, wwrite_cb write_cb D
 WW_EXPORT void wClose(wloop_t *loop, int fd);
 
 // tcp
-// wioGet -> wioSetCallBackAccept -> wioAccept
 WW_EXPORT wio_t *waccept(wloop_t *loop, int listenfd, waccept_cb accept_cb);
-// wioGet -> wioSetCallBackConnect -> wioConnect
 WW_EXPORT wio_t *wconnect(wloop_t *loop, int connfd, wconnect_cb connect_cb);
-// wioGet -> wioSetReadBuf -> wioSetCallBackRead -> wioRead
 WW_EXPORT wio_t *wRecv(wloop_t *loop, int connfd, wread_cb read_cb);
 // wioGet -> wioSetCallBackWrite -> wioWrite
 WW_EXPORT wio_t *wSend(wloop_t *loop, int connfd, sbuf_t *buf, wwrite_cb write_cb DEFAULT(NULL));
@@ -577,7 +577,6 @@ WW_EXPORT void wioSetType(wio_t *io, wio_type_e type);
 WW_EXPORT void wioSetLocaladdr(wio_t *io, struct sockaddr *addr, int addrlen);
 WW_EXPORT void wioSetPeerAddr(wio_t *io, struct sockaddr *addr, int addrlen);
 // NOTE: must call wioSetPeerAddr before wRecvFrom/wSendTo
-// wioGet -> wioSetReadBuf -> wioSetCallBackRead -> wioRead
 WW_EXPORT wio_t *wRecvFrom(wloop_t *loop, int sockfd, wread_cb read_cb);
 // wioGet -> wioSetCallBackWrite -> wioWrite
 WW_EXPORT wio_t *wSendTo(wloop_t *loop, int sockfd, sbuf_t *buf, wwrite_cb write_cb DEFAULT(NULL));

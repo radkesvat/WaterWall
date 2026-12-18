@@ -2815,6 +2815,26 @@ static void testAdaptiveReadSpliceIsolation(void)
 #endif
 
 static unsigned int eof_close_calls;
+static unsigned int drain_read_calls;
+
+static void observeDrainRead(wio_t *io, sbuf_t *buf)
+{
+    require(sbufGetLength(buf) == 1 && sbufReadUI8(buf) == 'r', "draining reader received the wrong input");
+    ++drain_read_calls;
+    bufferpoolReuseBuffer(io->loop->bufpool, buf);
+}
+
+static void refusedDrainRead(wio_t *io, sbuf_t *buf)
+{
+    bufferpoolReuseBuffer(io->loop->bufpool, buf);
+    require(false, "a refused reader received input during graceful drain");
+}
+
+static void refusedDrainConnection(wio_t *io)
+{
+    discard io;
+    require(false, "a refused accept or connect callback ran during graceful drain");
+}
 
 static void observeEOFClose(wio_t *io)
 {
@@ -2842,8 +2862,9 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
     peer_shutdown_queries           = 0;
     wioSetPeerWriteShutdownDetection(io, detect_shutdown);
     wioSetCallBackClose(io, observeEOFClose);
-    eof_close_calls = 0;
-    require(wioRead(io) == 0, "failed to watch EOF fixture");
+    eof_close_calls  = 0;
+    drain_read_calls = 0;
+    require(wRead(env.loop, sockets[0], observeDrainRead) == io, "failed to watch EOF fixture");
 
     char   filler[4096];
     size_t filled = 0;
@@ -2868,12 +2889,28 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
             "EOF fixture output was not queued");
     if (close_before_eof)
     {
+        wioSetCallBackAccept(io, wioFree);
+        wioSetCallBackConnect(io, wioFree);
         require(wioClose(io) == 0 && wioIsOpened(io), "local close did not start a graceful drain");
         wtimer_t *timer = io->close_timer;
         require(timer != NULL, "graceful drain did not arm its timer");
         const uint64_t deadline = timer->next_timeout;
         require(wioClose(io) == 0 && io->close_timer == timer && timer->next_timeout == deadline && wioIsOpened(io),
                 "repeated close discarded accepted output or moved the original deadline");
+
+        // The existing reader can still receive input while queued output keeps the socket open.
+        require(wRead(env.loop, sockets[0], refusedDrainRead) == NULL && wioGetCallBackRead(io) == observeDrainRead,
+                "read registration during drain succeeded or replaced the original reader");
+        require(waccept(env.loop, sockets[0], refusedDrainConnection) == NULL && wioGetCallBackAccept(io) == wioFree,
+                "accept registration during drain succeeded or replaced the original callback");
+        require(wconnect(env.loop, sockets[0], refusedDrainConnection) == NULL && wioGetCallBackConnect(io) == wioFree,
+                "connect registration during drain succeeded or replaced the original callback");
+        require(send(sockets[1], "r", 1, MSG_DONTWAIT) == 1 && wloopProcessEvents(env.loop, 0) >= 0 &&
+                    drain_read_calls == 1,
+                "the original reader did not receive exactly one byte during graceful drain");
+        require(wioIsOpened(io) && io->close_timer == timer && timer->next_timeout == deadline &&
+                    wioGetWriteBufSize(io) == sizeof(sentinel),
+                "refused registrations disturbed the output drain or its deadline");
     }
     require(shutdown(sockets[1], SHUT_WR) == 0, "failed to send fixture EOF");
     require(wloopProcessEvents(env.loop, 0) >= 0 && wioHasReadEOF(io), "fixture EOF was not dispatched");

@@ -2430,12 +2430,12 @@ wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb)
     wio_t *io = wioGet(loop, fd);
     if (io == NULL || wioIsClosed(io))
         return NULL;
+    if (wioRead(io) != 0)
+        return NULL;
     if (read_cb)
     {
         io->read_cb = read_cb;
     }
-    if (wioRead(io) != 0)
-        return NULL;
     return io;
 }
 
@@ -2464,12 +2464,12 @@ wio_t *waccept(wloop_t *loop, int listenfd, waccept_cb accept_cb)
         // An unregistered descriptor remains caller-owned.
         return NULL;
     }
+    if (wioAccept(io) != 0)
+        return NULL;
     if (accept_cb)
     {
         io->accept_cb = accept_cb;
     }
-    if (wioAccept(io) != 0)
-        return NULL;
     return io;
 }
 
@@ -2481,12 +2481,12 @@ wio_t *wconnect(wloop_t *loop, int connfd, wconnect_cb connect_cb)
         // An unregistered descriptor remains caller-owned.
         return NULL;
     }
+    if (wioConnect(io) != 0)
+        return NULL;
     if (connect_cb)
     {
         io->connect_cb = connect_cb;
     }
-    if (wioConnect(io) != 0)
-        return NULL;
     return io;
 }
 
