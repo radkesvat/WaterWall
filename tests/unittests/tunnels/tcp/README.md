@@ -31,6 +31,13 @@ Finish and additional input sent after the peer receives EOF. The ordinary-close
 controls check descriptor and idle-entry removal with and without unread input,
 and confirm complete body and EOF when the receive queue is empty.
 
+`waterwall.tcpconnector_paused_eof` also checks a peer that speaks first.
+The fixture waits for the greeting to become readable before the event loop
+processes connect completion. It checks ordinary startup, Pause and Resume
+during connect both directly and behind a worker yield, and Pause held through
+Est. Each case must deliver one Est followed by the exact five greeting bytes,
+even if they arrive in separate payloads.
+
 `waterwall.tcp_close_linger_settings_unit` exercises both TCP constructors, both
 combined TCP/UDP constructors, and opposite values on the two endpoints of a
 single chain.

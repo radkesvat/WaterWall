@@ -11,6 +11,8 @@ void tcpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l)
     {
         lstate->read_paused = false;
         tcpconnectorApplyReadPreference(lstate);
-        discard wioRead(lstate->io);
+        // Connect completion installs onRecv before starting the first read.
+        if (wioIsConnected(lstate->io))
+            discard wioRead(lstate->io);
     }
 }

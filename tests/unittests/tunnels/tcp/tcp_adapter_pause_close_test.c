@@ -2,9 +2,10 @@
  * Covers: tcp adapter pause close.
  * Cases: runCapacityCase, runWriteCompletionCase, runActiveWriteChargeCase, runQueuedWriteFailureCase,
  * runCloseDiscardBudgetCase, runCloseDiscardFlushCase, runCloseLingerUncappedCase, runLateInitCase,
- * runResolverPreEstCase, runAcceptedInitPauseCase, runDirectionalPair, runReadPreferenceCase; remaining
- * scenario calls are explicit in main
+ * runResolverPreEstCase, runAcceptedInitPauseCase, runDirectionalPair, runReadPreferenceCase,
+ * runConnectorGreetingCase. Remaining scenario calls are explicit in main.
  * CTest: waterwall.tcpconnector_pause_close_unit; waterwall.tcplistener_pause_close_unit
+ * Loopback: waterwall.tcpconnector_paused_eof; waterwall.tcplistener_paused_eof
  * Organization: One source is compiled separately for TcpListener and TcpConnector. The shared
  * socketpair/send oracle compares the two ownership roles with the same Pause, write-completion and
  * charge cases.
@@ -40,6 +41,7 @@ typedef tcpconnector_tstate_t adapter_tstate_t;
 
 #include <fcntl.h>
 #include <linux/sockios.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -122,6 +124,7 @@ typedef struct tcp_progress_fixture_s
     int                 peer;
     unsigned            resumes, finishes;
     unsigned            init_calls, est_calls;
+    size_t              greeting_bytes;
     tunnel_t           *resolver;
     node_t              resolver_node;
 } tcp_progress_fixture_t;
@@ -512,7 +515,8 @@ static void progressResume(tunnel_t *t, line_t *line)
                "write progress resumed before all retained allocation charges were released");
     ++progress_fixture->resumes;
 }
-static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2])
+
+static void progressSetupTunnels(tcp_progress_fixture_t *fixture, bool with_resolver)
 {
     memoryZero(fixture, sizeof(*fixture));
     progress_fixture = fixture;
@@ -531,7 +535,13 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     }
 #else
     discard with_resolver;
+    ts->initial_idle_timeout_ms = ts->active_idle_timeout_ms = 60000;
 #endif
+}
+
+static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2])
+{
+    progressSetupTunnels(fixture, with_resolver);
     fixture->chain = bindAdapter(fixture->resolver);
     fixture->peer  = sockets[1];
     fixture->io    = wioGet(fixture->env.loop, sockets[0]);
@@ -541,7 +551,6 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     neighbor->fnPauseU          = onCapacityPause;
     neighbor->fnResumeU         = progressResume;
     neighbor->fnFinU            = progressFinish;
-    ts->initial_idle_timeout_ms = ts->active_idle_timeout_ms = 60000;
     struct sockaddr_in peer                                  = {
                                          .sin_family = AF_INET, .sin_port = htons(1234), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     wioSetPeerAddr(fixture->io, (struct sockaddr *) &peer, sizeof(peer));
@@ -1494,6 +1503,16 @@ static void runDirectWriteFailureReentryCase(bool finish_first)
 }
 
 #if ! defined(TCP_PAUSE_TEST_LISTENER) || defined(TCP_PAUSE_TEST_DIRECT)
+static int startLoopbackBackend(struct sockaddr_in *address)
+{
+    const int backend = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    socklen_t size    = sizeof(*address);
+    twfRequire(backend >= 0 && bind(backend, (struct sockaddr *) address, size) == 0 && listen(backend, 1) == 0 &&
+                   getsockname(backend, (struct sockaddr *) address, &size) == 0,
+               "failed to start private TCP backend");
+    return backend;
+}
+
 static LineDnsResolveFn connector_dns_callback;
 static line_t          *connector_dns_line;
 static tunnel_t        *connector_dns_tunnel;
@@ -1778,7 +1797,7 @@ int __wrap_socket(int domain, int type, int protocol)
     return fd;
 }
 
-static bool prepareLateInit(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
+static bool prepareLoopback(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
 {
     discard                                resolver;
     discard                                owner;
@@ -1786,6 +1805,123 @@ static bool prepareLateInit(tunnel_t *resolver, tunnel_t *owner, line_t *line, v
     tcpconnector_prepared_connection_t    *prepared = user_lstate;
     prepared->socket_options.fwmark                 = kFwMarkInvalid;
     return true;
+}
+
+static const char greeting[] = "HELLO";
+
+static void connectorGreeting(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    tcp_progress_fixture_t *fixture = progress_fixture;
+    twfRequire(t == neighbor && line == fixture->line && fixture->est_calls == 1,
+               "connector greeting arrived on the wrong line or before Est");
+    const size_t length = sbufGetLength(buf);
+    twfRequire(! sbufIsSplice(buf) && length <= sizeof(greeting) - 1 - fixture->greeting_bytes &&
+                   memoryEqual(sbufGetRawPtr(buf), greeting + fixture->greeting_bytes, length),
+               "connector changed or duplicated the greeting");
+    fixture->greeting_bytes += length;
+    lineReuseBuffer(line, buf);
+}
+
+static void startAndResumeConnector(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpStreamPause(t, line);
+    tunnelNextUpStreamResume(t, line);
+}
+
+typedef enum greeting_mode_e
+{
+    kGreetingOrdinary,
+    kGreetingEarlyResume,
+    kGreetingYieldedResume,
+    kGreetingHeldPause
+} greeting_mode_t;
+
+static void runConnectorGreetingCase(greeting_mode_t mode)
+{
+    static const char *const names[] = {
+        [kGreetingOrdinary]      = "connector delivers the first peer bytes after Est",
+        [kGreetingEarlyResume]   = "Resume during connect preserves the first peer bytes",
+        [kGreetingYieldedResume] = "yielded Resume during connect preserves the first peer bytes",
+        [kGreetingHeldPause]     = "Pause holds the first peer bytes across Est until Resume",
+    };
+    twfSetCase(names[mode]);
+    tcp_progress_fixture_t fixture;
+    progressSetupTunnels(&fixture, true);
+    twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare connector fixture wakeup");
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    const int          backend = startLoopbackBackend(&address);
+    domainresolverTunnelSetPrepareHook(
+        fixture.resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLoopback, NULL);
+    adapter_tstate_t *ts       = tunnelGetState(adapter);
+    ts->domain_resolver_tunnel = fixture.resolver;
+    adapter->fnInitU           = tcpconnectorTunnelUpStreamInit;
+    neighbor->fnEstD           = connectorEst;
+    neighbor->fnPayloadD       = connectorGreeting;
+    fixture.chain              = bindAdapter(fixture.resolver);
+    fixture.line               = twfObservedLine(neighbor);
+    address_context_t *dest    = lineGetDestinationAddressContext(fixture.line);
+    addresscontextSetIpAddress(dest, "127.0.0.1");
+    addresscontextSetPort(dest, ntohs(address.sin_port));
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+
+    if (mode == kGreetingYieldedResume)
+    {
+        // Reverse from the creator so Init, Pause and Resume wait behind the
+        // yielded FIFO. They all run after polling and before the next poll.
+        twf_adapter_yield_t test = {0};
+        twfAdapterYieldStart(&test, 1);
+        neighbor->fnResumeD = startAndResumeConnector;
+        tunnelDownStreamResume(neighbor, fixture.line);
+        twfRequire(linePendingDispatchCount(fixture.line) == 3, "connector startup missed the worker yield");
+        discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(linePendingDispatchCount(fixture.line) == 0, "connector startup did not drain");
+        twfAdapterYieldFinish(&test);
+    }
+    else if (mode == kGreetingEarlyResume)
+        startAndResumeConnector(neighbor, fixture.line);
+    else
+    {
+        tunnelNextUpStreamInit(neighbor, fixture.line);
+        if (mode == kGreetingHeldPause)
+            tunnelNextUpStreamPause(neighbor, fixture.line);
+    }
+
+    twfRequire(lineCanStartWork(fixture.line, adapter), "connector did not start");
+    adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
+    fixture.io           = ls->io;
+    neighbor->fnFinD     = progressFinish;
+    twfRequire(wioIsOpened(fixture.io) && ! wioIsConnected(fixture.io) && fixture.est_calls == 0 &&
+                   ls->read_paused == (mode == kGreetingHeldPause),
+               "unexpected pressure or connect completion before polling");
+    const bool early_read = (fixture.io->events & WW_READ) != 0;
+
+    // Wait for the peer and its greeting without dispatching connect readiness.
+    struct pollfd ready = {.fd = backend, .events = POLLIN};
+    twfRequire(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN), "backend did not receive a connection");
+    fixture.peer = accept4(backend, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    close(backend);
+    const size_t bytes = sizeof(greeting) - 1;
+    twfRequire(fixture.peer >= 0 && send(fixture.peer, greeting, bytes, 0) == (ssize_t) bytes,
+               "backend failed to send its greeting");
+    ready.fd = wioGetFD(fixture.io);
+    twfRequire(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN),
+               "greeting was not ready before the connect poll");
+    if (mode == kGreetingHeldPause)
+    {
+        for (unsigned i = 0; i < 32 && fixture.est_calls == 0; ++i)
+            discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(fixture.est_calls == 1 && fixture.greeting_bytes == 0 && ! (fixture.io->events & WW_READ),
+                   "connect completion ignored Pause");
+        tunnelNextUpStreamResume(neighbor, fixture.line);
+    }
+    for (unsigned i = 0; i < 32 && fixture.greeting_bytes < bytes; ++i)
+        discard wloopProcessEvents(fixture.env.loop, 0);
+    twfRequireEqualU32(fixture.est_calls, 1, "expected exactly one connector Est");
+    twfRequireEqualU32(fixture.greeting_bytes, bytes, "connector lost initial peer bytes");
+    twfRequire(! early_read, "connector armed reads before connect completion");
+    twfRequire(fixture.finishes == 0, "connector closed during the greeting");
+    progressTeardown(&fixture);
 }
 
 static void lateInitFinish(tunnel_t *t, line_t *line)
@@ -1814,7 +1950,7 @@ static void runLateInitCase(void)
         tunnel_t *resolver      = resolver_node.createHandle(&resolver_node);
         twfRequire(adapter != NULL && neighbor != NULL && resolver != NULL, "late Init fixture creation failed");
         domainresolverTunnelSetPrepareHook(
-            resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLateInit, NULL);
+            resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLoopback, NULL);
         adapter->fnInitU              = tcpconnectorTunnelUpStreamInit;
         neighbor->fnFinD              = lateInitFinish;
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
@@ -2068,13 +2204,7 @@ static void runDirectionalPair(direct_close_t mode)
     int                backend = -1;
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if (single || mode == kDirectReplay || mode == kDirectFinishDuringReplay)
-    {
-        backend        = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        socklen_t size = sizeof(address);
-        twfRequire(backend >= 0 && bind(backend, (struct sockaddr *) &address, size) == 0 && listen(backend, 1) == 0 &&
-                       getsockname(backend, (struct sockaddr *) &address, &size) == 0,
-                   "failed to start private direct TCP backend");
-    }
+        backend = startLoopbackBackend(&address);
 
     node_t source = nodeTcpListenerGet(), destination = nodeTcpConnectorGet();
     source.name = (char *) "in";
@@ -2565,6 +2695,12 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && stringCompare(argv[1], "--loopback") == 0)
     {
+#ifndef TCP_PAUSE_TEST_LISTENER
+        runConnectorGreetingCase(kGreetingOrdinary);
+        runConnectorGreetingCase(kGreetingYieldedResume);
+        runConnectorGreetingCase(kGreetingEarlyResume);
+        runConnectorGreetingCase(kGreetingHeldPause);
+#endif
 #ifdef TCP_PAUSE_TEST_DIRECT
         runDirectionalPair(kDirectReplay);
         runDirectionalPair(kDirectFinishDuringReplay);
