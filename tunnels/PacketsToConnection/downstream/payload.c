@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_write.h"
 
 enum
 {
@@ -72,12 +73,9 @@ static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls,
      * fail and there is no point at which the queues disagree about ownership.
      */
     ptcReserveWriteSlots(ls);
-
-    const uint16_t available = tcp_sndbuf(tpcb);
-
     ptcAckQueuePushBack(ls, buf, buf_len);
 
-    if (ls->write_paused || available == 0)
+    if (ls->write_paused)
     {
         return ptcQueueForRetryLocked(ls, tpcb, buf);
     }
@@ -89,11 +87,8 @@ static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls,
     err_t    err     = ERR_OK;
     while (written < buf_len)
     {
-        const uint16_t writable = tcp_sndbuf(tpcb);
-        if (writable == 0)
-            break;
-        const uint16_t write_len = (uint16_t) min((uint32_t) writable, buf_len - written);
-        err                      = tcp_write(tpcb, sbufGetRawPtr(buf) + written, write_len, TCP_WRITE_FLAG_COPY);
+        uint16_t write_len;
+        err = wwLwipBridgeWritePrefix(tpcb, sbufGetRawPtr(buf) + written, buf_len - written, &write_len);
         if (err != ERR_OK)
             break;
         written += write_len;

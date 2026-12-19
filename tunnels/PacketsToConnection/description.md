@@ -548,7 +548,7 @@ The shared packet line is not destroyed by these flow closes. It remains alive u
 
 TCP backpressure is integrated with Waterwall:
 
-- if lwIP cannot accept all downstream bytes, remaining data is queued
+- on `ERR_MEM` the bridge tries smaller writes and queues any remaining downstream bytes in order
 - upstream is paused with `tunnelNextUpStreamPause()`
 - lwIP sent callbacks flush the queue, and `tcp_poll` supplies bounded progress when the first write accepted nothing
 - upstream receives one `Resume` when the send window and queue have room after feedback

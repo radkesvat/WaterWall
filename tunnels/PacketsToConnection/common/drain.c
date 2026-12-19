@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_write.h"
 
 /*
  * A post-line TCP closer.  The normal line may be destroyed as soon as Finish
@@ -196,15 +197,9 @@ static ptc_drain_result_t ptcDrainAdvanceDeliveringLocked(ptc_tcp_drain_t *drain
 
     while (drain->written < drain->len)
     {
-        const uint16_t available = tcp_sndbuf(pcb);
-        if (available == 0)
-        {
-            break;
-        }
-
-        const uint32_t remaining = drain->len - drain->written;
-        const uint16_t amount    = (uint16_t) min((uint32_t) available, remaining);
-        const err_t    result    = tcp_write(pcb, drain->bytes + drain->written, amount, TCP_WRITE_FLAG_COPY);
+        uint16_t    amount;
+        const err_t result =
+            wwLwipBridgeWritePrefix(pcb, drain->bytes + drain->written, drain->len - drain->written, &amount);
 
         if (result == ERR_MEM)
         {

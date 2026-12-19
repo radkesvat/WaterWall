@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_write.h"
 
 /*
  * The acknowledgement queue and the pause queue are two views of the same
@@ -133,22 +134,14 @@ ptc_flush_result_t ptcFlushWriteQueue(ptc_lstate_t *ls)
     while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
     {
         /* Read before the pop: the pop is what shifts the suffix by one. */
-        sbuf_ack_t *ack       = ptcPauseAckRecordAt(ls, ptcFrontPauseAckIndexOf(ls));
-        sbuf_t     *buf       = bufferqueuePopFront(&ls->pause_queue);
-        uint32_t    buf_len   = sbufGetLength(buf);
-        uint16_t    available = tcp_sndbuf(tpcb);
+        sbuf_ack_t    *ack     = ptcPauseAckRecordAt(ls, ptcFrontPauseAckIndexOf(ls));
+        sbuf_t        *buf     = bufferqueuePopFront(&ls->pause_queue);
+        const uint32_t buf_len = sbufGetLength(buf);
 
         assert(ack->buf == buf);
 
-        if (available == 0)
-        {
-            ls->write_paused = true;
-            ptcPauseQueuePushFront(ls, buf);
-            break;
-        }
-
-        uint16_t write_len = (uint16_t) min((uint32_t) available, buf_len);
-        err_t    err       = tcp_write(tpcb, sbufGetMutablePtr(buf), write_len, TCP_WRITE_FLAG_COPY);
+        uint16_t    write_len;
+        const err_t err = wwLwipBridgeWritePrefix(tpcb, sbufGetRawPtr(buf), buf_len, &write_len);
 
         if (err == ERR_MEM)
         {

@@ -516,10 +516,9 @@ only admits fresh input.
   task, and withholds it entirely while the previous tunnel is paused, so that is the ordinary state rather than an
   exceptional one. The reset would have taken every unacknowledged outbound byte with it, which is precisely what the
   closer exists to prevent. Only a flow that never reached a connected state still closes, where the rule cannot apply.
-- A write lwIP refuses with `ERR_MEM` is retried from a `tcp_poll` callback installed for exactly as long as the write
-  stays blocked. `tcp_sent` alone was not enough: a first write that fails on an otherwise idle PCB leaves nothing
-  unacknowledged, so no acknowledgement was ever coming and the line stayed paused after the pressure cleared. Any other
-  write error is terminal and closes the flow once instead of being retried forever.
+- On `ERR_MEM`, the bridge tries smaller prefixes and keeps the remaining bytes in order.
+  While a write stays blocked, `tcp_poll` schedules retries even if no bytes are in flight
+  to trigger `tcp_sent`. Any other write error closes the flow once.
 - The active-open deadline is a cancellable per-line timer owned by that line's event worker, holding exactly one line
   reference. A successful connection cancels it immediately: a fire-and-forget delayed task would have kept its message
   and the line allocation behind it alive for the whole configured timeout, up to the ~49.7 days a `uint32_t`

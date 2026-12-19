@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_write.h"
 #include "port_registry.h"
 
 /*
@@ -226,19 +227,10 @@ ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
     {
         while (bufferqueueGetEntryCount(&ls->pending_queue) > 0)
         {
-            sbuf_t        *buf       = bufferqueuePopFront(&ls->pending_queue);
-            const uint32_t buf_len   = sbufGetLength(buf);
-            const uint16_t available = tcp_sndbuf(pcb);
-
-            if (available == 0)
-            {
-                bufferqueuePushFront(&ls->pending_queue, buf);
-                result = kCtpFlushRetryable;
-                break;
-            }
-
-            const uint16_t write_len = (uint16_t) min((uint32_t) available, buf_len);
-            const err_t    written   = tcp_write(pcb, sbufGetMutablePtr(buf), write_len, TCP_WRITE_FLAG_COPY);
+            sbuf_t        *buf     = bufferqueuePopFront(&ls->pending_queue);
+            const uint32_t buf_len = sbufGetLength(buf);
+            uint16_t       write_len;
+            const err_t    written = wwLwipBridgeWritePrefix(pcb, sbufGetRawPtr(buf), buf_len, &write_len);
 
             if (written != ERR_OK)
             {

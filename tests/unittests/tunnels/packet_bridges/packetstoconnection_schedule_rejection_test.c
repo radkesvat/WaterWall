@@ -3,7 +3,8 @@
  * below define this suite.
  * Cases: caseOwnerRetryRefusalPublishesAndDrainsOwnedLine, caseErrorClearsRouteBeforeTerminalClose,
  * caseCreditedDeliveryRefusalRollsBackCreditAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
- * caseResumeWaitsForDeliveryHeadroom, caseScaledSendCapacity, casePacketOutput including short pbuf refusal
+ * caseResumeWaitsForDeliveryHeadroom, caseScaledSendCapacity, caseSegmentPressure, casePacketOutput
+ * including short pbuf refusal
  * CTest: waterwall.packetstoconnection_schedule_rejection_unit
  */
 /* Real PTC callbacks must reconcile refused scheduled work inside their owner
@@ -14,6 +15,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 #include "fixtures/managed_lines.h"
+#include "tcp_write_peer.h"
 #include "wloop_internal.h"
 
 #include "lwip/bridge_limits.h"
@@ -52,12 +54,14 @@ static ptc_submit_expectation_t g_submit_expectation;
 static uint32_t                 g_schedule_calls;
 static uint32_t                 g_buffer_settlements;
 static ww_lwip_engine_t        *test_previous;
-static unsigned                 tcp_write_calls, tcp_write_fail_call;
+static unsigned                 tcp_write_calls, tcp_write_fail_from;
 err_t                           __real_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t length, u8_t flags);
 err_t                           __wrap_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t length, u8_t flags);
 err_t                           __wrap_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t length, u8_t flags)
 {
-    if (++tcp_write_calls == tcp_write_fail_call)
+    /* Hold the refusal through smaller attempts until the fixture frees capacity. */
+    ++tcp_write_calls;
+    if (tcp_write_fail_from != 0 && tcp_write_calls >= tcp_write_fail_from)
         return ERR_MEM;
     return __real_tcp_write(pcb, data, length, flags);
 }
@@ -622,11 +626,6 @@ static void caseResumeWaitsForDeliveryHeadroom(void)
     ptcFixtureTeardown(&fixture);
 }
 
-static uint8_t sendByte(uint32_t offset)
-{
-    return (uint8_t) ((offset * 19U) ^ (offset >> 8U));
-}
-
 static sbuf_t *sendBuffer(ptc_fixture_t *fixture, uint32_t offset, uint32_t length)
 {
     sbuf_t *buf = bufferpoolGetBestFit(fixture->env.pool, length, 0);
@@ -635,6 +634,52 @@ static sbuf_t *sendBuffer(ptc_fixture_t *fixture, uint32_t offset, uint32_t leng
     for (uint32_t i = 0; i < length; ++i)
         bytes[i] = sendByte(offset + i);
     return buf;
+}
+
+static void caseSegmentPressure(void)
+{
+    twfSetCase("PTC copies a prefix under segment pressure and drains the ordered suffix after Finish");
+    ptc_fixture_t fixture;
+    ptcFixtureSetup(&fixture);
+    ptc_tstate_t *ts = tunnelGetState(fixture.ptc);
+    mutexInit(&ts->drain_lock);
+    struct tcp_pcb           *pcb   = ptcAttachTestPcb(&fixture, 0);
+    ptc_lstate_t             *ls    = lineGetState(fixture.line, fixture.ptc);
+    interface_route_context_t route = {.engine = fixture.engine, .tunnel = fixture.ptc};
+    write_peer_t              peer  = {0};
+    enterEngine();
+    ls->route_ctx = &route;
+    attachWritePeer(&peer, &route.netif, pcb);
+    leaveEngine();
+
+    for (unsigned i = 0; i < kWriteCount; ++i)
+        tunnelPrevDownStreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
+    twfRequire(peer.received > 0 && peer.received < kWriteSize && ls->write_paused && ls->write_poll_armed,
+               "PTC initial write did not make partial progress");
+    const uint32_t first = peer.received;
+    enterEngine();
+    acknowledgeWrite(&peer, &route.netif);
+    leaveEngine();
+    twfRequire(peer.received > kWriteSize && ls->pending_bytes == kWriteTotal &&
+                   sbuf_ack_queue_t_front(&ls->ack_queue)->written == first,
+               "PTC lost ACK accounting or failed to admit a prefix of the next buffer");
+
+    lineRef(fixture.line);
+    tunnelCloseFrom(fixture.next, fixture.line, NULL);
+    twfRequire(! lineIsAlive(fixture.line) && route.drains != NULL && ts->drain_bytes == kWriteTotal - peer.received,
+               "PTC drain did not inherit just the unwritten suffix");
+    lineUnref(fixture.line);
+    fixture.line = NULL;
+    twfRequireNoLeakedBuffers();
+    enterEngine();
+    while (! peer.finished)
+        acknowledgeWrite(&peer, &route.netif);
+    ptcTcpDrainDestroyRoute(&route);
+    netif_remove(&route.netif);
+    leaveEngine();
+    twfRequire(ts->drain_count == 0 && ts->drain_bytes == 0 && ptcTcpPcbUsed() == 0, "PTC leaked drain resources");
+    mutexDestroy(&ts->drain_lock);
+    ptcFixtureTeardown(&fixture);
 }
 
 static void requireQueuedBytes(struct tcp_pcb *pcb, uint32_t expected)
@@ -677,9 +722,11 @@ static void caseScaledSendCapacity(unsigned mode)
     leaveEngine();
     ls->write_paused    = mode == 1;
     tcp_write_calls     = 0;
-    tcp_write_fail_call = mode == 3 ? 2 : 0;
+    tcp_write_fail_from = mode == 3 ? 2 : 0;
     tunnelPrevDownStreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, 0, length));
-    tcp_write_fail_call = 0;
+    tcp_write_fail_from = 0;
+    if (mode == 3)
+        twfRequire(tcp_write_calls <= 1 + 16, "PTC exceeded the prefix retry bound");
 
     const uint32_t admitted = mode == 0 ? length : mode == 2 ? 96U * 1024U : mode == 3 ? UINT16_MAX : 0;
     enterEngine();
@@ -995,6 +1042,9 @@ int main(void)
     caseErrorClearsRouteBeforeTerminalClose();
     caseCreditedDeliveryRefusalRollsBackCreditAndRetainsPbuf();
 
+    wwLwipEngineSharedCleanup();
+    startLimitedStack();
+    caseSegmentPressure();
     wwLwipEngineSharedCleanup();
     lwipTestRuntimeCleanup();
     puts("packetstoconnection_schedule_rejection_test: all cases passed");

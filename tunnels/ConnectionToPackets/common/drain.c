@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_write.h"
 
 /*
  * Finishing a TCP flow that still owes the peer bytes.
@@ -364,16 +365,9 @@ static ctp_drain_advance_result_t ctpDrainAdvanceDeliveringLocked(ctp_tcp_drain_
 
     while (drain->written < drain->len)
     {
-        const uint16_t available = tcp_sndbuf(pcb);
-
-        if (available == 0)
-        {
-            break;
-        }
-
-        const uint32_t remaining = drain->len - drain->written;
-        const uint16_t write_len = (uint16_t) min((uint32_t) available, remaining);
-        const err_t    written   = tcp_write(pcb, drain->bytes + drain->written, write_len, TCP_WRITE_FLAG_COPY);
+        uint16_t    write_len;
+        const err_t written =
+            wwLwipBridgeWritePrefix(pcb, drain->bytes + drain->written, drain->len - drain->written, &write_len);
 
         if (written == ERR_MEM)
         {

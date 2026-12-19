@@ -3,7 +3,8 @@
  * below define this suite.
  * Cases: caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
  * caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
- * caseTerminalPayloadReentry, caseOwnerClosesDuringDelivery, caseCreditWaitsForFeedback, caseStopOrdering
+ * caseTerminalPayloadReentry, caseOwnerClosesDuringDelivery, caseCreditWaitsForFeedback, caseStopOrdering,
+ * caseScaledSendCapacity, caseSegmentPressure
  * CTest: waterwall.connectiontopackets_schedule_rejection_unit
  */
 /* Real CTP owner-engine callbacks reconcile refused scheduled work without
@@ -14,6 +15,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 #include "fixtures/managed_lines.h"
+#include "tcp_write_peer.h"
 #include "wloop_internal.h"
 
 #include "lwip/bridge_limits.h"
@@ -53,12 +55,14 @@ static ctp_submit_expectation_t g_submit_expectation;
 static uint32_t                 g_schedule_calls;
 static uint32_t                 g_buffer_settlements;
 static ww_lwip_engine_t        *test_previous;
-static unsigned                 tcp_write_calls, tcp_write_fail_call, tcp_output_calls;
+static unsigned                 tcp_write_calls, tcp_write_fail_from, tcp_output_calls;
 err_t                           __real_tcp_write(struct tcp_pcb *, const void *, u16_t, u8_t);
 err_t                           __wrap_tcp_write(struct tcp_pcb *, const void *, u16_t, u8_t);
 err_t                           __wrap_tcp_write(struct tcp_pcb *pcb, const void *data, u16_t length, u8_t flags)
 {
-    if (++tcp_write_calls == tcp_write_fail_call)
+    /* Hold the refusal through smaller attempts until the fixture frees capacity. */
+    ++tcp_write_calls;
+    if (tcp_write_fail_from != 0 && tcp_write_calls >= tcp_write_fail_from)
         return ERR_MEM;
     return __real_tcp_write(pcb, data, length, flags);
 }
@@ -487,13 +491,6 @@ static void caseStopOrdering(bool node_first)
     ctpFixtureTeardown(&fixture);
 }
 
-/* Frozen O2 checks: normal 2 MiB snd_buf; 100 KiB FIFO head plus a
- * distinct follower; full flush, second-write ERR_MEM, and actual zero capacity. */
-static uint8_t sendByte(uint32_t offset)
-{
-    return (uint8_t) ((offset * 19U) ^ (offset >> 8U));
-}
-
 static sbuf_t *sendBuffer(ctp_fixture_t *fixture, uint32_t offset, uint32_t length)
 {
     sbuf_t *buf = bufferpoolGetBestFit(fixture->env.pool, length, 0);
@@ -501,6 +498,60 @@ static sbuf_t *sendBuffer(ctp_fixture_t *fixture, uint32_t offset, uint32_t leng
     for (uint32_t i = 0; i < length; ++i)
         sbufGetMutablePtr(buf)[i] = sendByte(offset + i);
     return buf;
+}
+
+static void caseSegmentPressure(void)
+{
+    twfSetCase("CTP copies a prefix under segment pressure and drains the ordered suffix after Finish");
+    ctp_fixture_t fixture;
+    ctpFixtureSetup(&fixture);
+    ctp_tstate_t *ts = tunnelGetState(fixture.ctp);
+    mutexInit(&ts->drain_lock);
+    struct tcp_pcb *pcb  = ctpAttachTestPcb(&fixture, 0);
+    ctp_lstate_t   *ls   = lineGetState(fixture.line, fixture.ctp);
+    ctp_netif_ctx_t ctx  = {.engine = fixture.engine, .tunnel = fixture.ctp};
+    write_peer_t    peer = {0};
+    enterEngine();
+    ls->netif_ctx = &ctx;
+    ls->connected = true;
+    attachWritePeer(&peer, &ctx.netif, pcb);
+    ls->flow_key = (ctp_flow_key_t) {.local_addr_network  = ip_2_ip4(&pcb->local_ip)->addr,
+                                     .remote_addr_network = ip_2_ip4(&pcb->remote_ip)->addr,
+                                     .local_port          = pcb->local_port,
+                                     .remote_port         = pcb->remote_port,
+                                     .protocol            = IP_PROTO_TCP};
+    twfRequire(ctpFlowRegister(fixture.ctp, ls, pcb, IP_PROTO_TCP), "CTP flow registration failed");
+    leaveEngine();
+
+    for (unsigned i = 0; i < kWriteCount; ++i)
+        tunnelNextUpStreamPayload(fixture.prev, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
+    twfRequire(peer.received > 0 && peer.received < kWriteSize && ls->write_blocked && ls->write_poll_armed,
+               "CTP initial write did not make partial progress");
+    enterEngine();
+    acknowledgeWrite(&peer, &ctx.netif);
+    leaveEngine();
+    twfRequire(peer.received > kWriteSize && bufferqueueGetLength(&ls->pending_queue) == kWriteTotal - peer.received,
+               "CTP failed to admit a prefix of the next buffer or lost its suffix");
+
+    lineRef(fixture.line);
+    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    twfRequire(! lineIsAlive(fixture.line) && ctx.drains != NULL && ts->drain_bytes == kWriteTotal - peer.received,
+               "CTP drain did not inherit just the unwritten suffix");
+    lineUnref(fixture.line);
+    fixture.line = NULL;
+    twfRequireNoLeakedBuffers();
+    enterEngine();
+    while (! peer.finished)
+        acknowledgeWrite(&peer, &ctx.netif);
+    ctpTcpDrainDestroyNetif(&ctx);
+    netif_remove(&ctx.netif);
+    leaveEngine();
+    twfRequire(ts->drain_count == 0 && ts->drain_bytes == 0 && ctpTcpPcbUsed() == 0 &&
+                   ctp_flow_map_t_is_empty(&ts->flows),
+               "CTP leaked drain resources");
+    ctp_flow_map_t_drop(&ts->flows);
+    mutexDestroy(&ts->drain_lock);
+    ctpFixtureTeardown(&fixture);
 }
 
 static void requireQueuedBytes(struct tcp_pcb *pcb, uint32_t expected)
@@ -519,6 +570,8 @@ static void requireQueuedBytes(struct tcp_pcb *pcb, uint32_t expected)
     twfRequireEqualU32(offset, expected, "CTP admitted the wrong byte count");
 }
 
+/* Exercise a full flush, sustained refusal from the second write and zero
+ * send capacity with a 100 KiB FIFO head and a distinct follower. */
 static void caseScaledSendCapacity(unsigned mode)
 {
     twfSetCase("CTP drains scaled TCP capacity, preserves refused prefix and resumes FIFO");
@@ -546,10 +599,14 @@ static void caseScaledSendCapacity(unsigned mode)
     if (mode == 2)
         pcb->snd_buf = 0;
     tcp_write_calls = tcp_output_calls = 0;
-    tcp_write_fail_call                = mode == 1 ? 2 : 0;
+    tcp_write_fail_from                = mode == 1 ? 2 : 0;
     const ctp_flush_result_t result    = ctpFlushPendingLocked(ls);
-    tcp_write_fail_call                = 0;
-    const uint32_t admitted            = mode == 0 ? length + later : mode == 1 ? UINT16_MAX : 0;
+    tcp_write_fail_from                = 0;
+    if (mode == 1)
+        twfRequire(tcp_write_calls <= 1 + 16, "CTP exceeded the prefix retry bound");
+    if (mode == 2)
+        twfRequire(tcp_write_calls == 0, "CTP attempted a write without send capacity");
+    const uint32_t admitted = mode == 0 ? length + later : mode == 1 ? UINT16_MAX : 0;
     requireQueuedBytes(pcb, admitted);
     twfRequire(tcp_output_calls == (admitted != 0 ? 1U : 0U), "CTP did not output the successful prefix exactly once");
     if (mode == 0)
@@ -892,6 +949,9 @@ int main(void)
     caseRefusalWithoutOrderlyHandoffAborts();
     caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf();
 
+    wwLwipEngineSharedCleanup();
+    startLimitedStack();
+    caseSegmentPressure();
     wwLwipEngineSharedCleanup();
     lwipTestRuntimeCleanup();
     puts("connectiontopackets_schedule_rejection_test: all cases passed");
