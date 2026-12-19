@@ -9,6 +9,7 @@
 #include "fixtures/worker_registry_fixture.h"
 #include "loggers/internal_logger.h"
 #include "test_assert.h"
+#include "wloop_internal.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -195,7 +196,7 @@ static void setupWorkers(void)
     GSTATE.workers_count         = kWorkers;
     GSTATE.ram_profile           = 1;
     GSTATE.shortcut_buffer_pools = fixture.pools;
-    testWorkerRegistryInstall(&fixture.registry);
+    testWorkerRegistryInstallForDispatch(&fixture.registry);
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
         testWorkerBindWID(wid);
@@ -383,7 +384,10 @@ static void checkOpeningSyn(line_t *line, const packet_t *syn, uint32_t source, 
 {
     const event_t expected[] = {{kOriginal, true}, {kReply, false}};
     fixture.trace_length     = 0;
+    wloopEnterOperation();
     sendPacket(line, syn, true);
+    requireTrace(expected, 1);
+    wloopLeaveOperation(getCurrentWorker()->loop);
     requireTrace(expected, ARRAY_SIZE(expected));
     requireReply(source, sequence, fake_checksum);
 }

@@ -158,6 +158,16 @@ static void fixtureTeardown(testerclient_fixture_t *fixture)
 {
     if (lineIsAlive(fixture->line))
         testerclientTunnelOnWorkerStop(fixture->tester, 0, wwLifecycleProcessShutdown());
+    // Destroying the queue detaches the loop needed by the owner's close.
+    if (fixture->env.worker.message_queue != NULL)
+    {
+        workerMessagesDestroy(&fixture->env.worker);
+        mutexDestroy(&fixture->env.worker.control_mutex);
+        twfRequireEqualU32(masterpoolGetCheckedOut(GSTATE.masterpool_messages), 0, "test retained a request message");
+        masterpoolMakeEmpty(GSTATE.masterpool_messages);
+        masterpoolDestroy(GSTATE.masterpool_messages);
+        GSTATE.masterpool_messages = NULL;
+    }
     if (! fixture->chain->contains_packet_node)
         twfReleaseObservedLine(fixture->line);
     twfChainDestroy(fixture->chain);
@@ -552,7 +562,8 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
         testWorkerBindWID(wid);
-        workerMessagesDestroy(getWorker(wid));
+        workerMessagesCloseAdmission(getWorker(wid));
+        workerMessagesCleanupPending(getWorker(wid));
         twfRequireEqualU32(twfLineRefCount(packet_lines[wid]), 1, "canceled packet start retained line references");
         tester->onWorkerStop(tester, wid, wwLifecycleProcessShutdown());
         twfRequireLineStateZeroed(packet_lines[wid], tester, "worker Stop left delayed packet-start state alive");
@@ -805,12 +816,7 @@ static void openRequestQueue(testerclient_fixture_t *fixture)
 static void closeRequestQueue(testerclient_fixture_t *fixture)
 {
     workerMessagesCloseAdmission(&fixture->env.worker);
-    workerMessagesDestroy(&fixture->env.worker);
-    mutexDestroy(&fixture->env.worker.control_mutex);
-    twfRequireEqualU32(masterpoolGetCheckedOut(GSTATE.masterpool_messages), 0, "test retained a request message");
-    masterpoolMakeEmpty(GSTATE.masterpool_messages);
-    masterpoolDestroy(GSTATE.masterpool_messages);
-    GSTATE.masterpool_messages = NULL;
+    workerMessagesCleanupPending(&fixture->env.worker);
 }
 
 static void pauseFirstPacket(tunnel_t *t, line_t *l, sbuf_t *buf)

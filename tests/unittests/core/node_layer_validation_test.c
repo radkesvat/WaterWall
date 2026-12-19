@@ -1623,7 +1623,7 @@ static void testPacketLineInitAndPayloadExecution(void)
     const wid_t saved_workers       = GSTATE.workers_count;
     GSTATE.workers_count            = 1;
     test_worker_registry_t registry = {0};
-    testWorkerRegistryInstall(&registry);
+    testWorkerRegistryInstallForDispatch(&registry);
     testWorkerBindWID(0);
     nodemanagerInitializeLineOnTargetWorker(&registry.slots[0], &t_head, pkt_line, NULL);
     require(ls->init_count == 1, "Init callback did not run exactly once");

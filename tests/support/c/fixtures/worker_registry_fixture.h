@@ -3,7 +3,7 @@
  * suite.
  * Setup: Opt-in fixture/header composition. The including suite owns setup, case publication, and cleanup;
  * this header has no independent CTest entry.
- * Cases: testWorkerRegistryInstall, testWorkerBindWID, testWorkerRegistryRestore,
+ * Cases: testWorkerRegistryInstall, testWorkerRegistryInstallForDispatch, testWorkerBindWID, testWorkerRegistryRestore,
  * testWorkerRegistryInstallTable
  * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network or
@@ -36,6 +36,7 @@
  */
 
 #include "global_state.h"
+#include "wloop.h"
 #include "worker.h"
 
 enum
@@ -47,6 +48,9 @@ typedef struct test_worker_registry_s
 {
     worker_t  slots[kTestWorkerRegistryMaxSlots];
     worker_t *saved_workers;
+    wloop_t  *loops[kTestWorkerRegistryMaxSlots];
+    wloop_t **saved_loops;
+    wid_t     loop_count;
     uint8_t   saved_flag_initialized;
     bool      installed;
 } test_worker_registry_t;
@@ -64,6 +68,7 @@ static inline void testWorkerRegistryInstall(test_worker_registry_t *registry)
 
     registry->saved_workers          = GSTATE.workers;
     registry->saved_flag_initialized = GSTATE.flag_initialized;
+    registry->loop_count             = 0;
     registry->installed              = true;
 
     const wid_t total = getWorkersCount();
@@ -76,6 +81,21 @@ static inline void testWorkerRegistryInstall(test_worker_registry_t *registry)
 
     GSTATE.workers          = registry->slots;
     GSTATE.flag_initialized = 1;
+}
+
+/* Synchronous tunnel dispatch needs a real callback boundary on every worker.
+ * The loops are never polled and own no I/O. Restore destroys them. */
+static inline void testWorkerRegistryInstallForDispatch(test_worker_registry_t *registry)
+{
+    testWorkerRegistryInstall(registry);
+    registry->saved_loops = GSTATE.shortcut_loops;
+    registry->loop_count  = getWorkersCount();
+    for (wid_t wid = 0; wid < registry->loop_count; ++wid)
+    {
+        registry->loops[wid]      = wloopCreate(0, NULL, wid);
+        registry->slots[wid].loop = registry->loops[wid];
+    }
+    GSTATE.shortcut_loops = registry->loops;
 }
 
 /**
@@ -91,6 +111,7 @@ static inline void testWorkerRegistryInstallTable(test_worker_registry_t *regist
 
     registry->saved_workers          = GSTATE.workers;
     registry->saved_flag_initialized = GSTATE.flag_initialized;
+    registry->loop_count             = 0;
     registry->installed              = true;
 
     GSTATE.workers          = workers;
@@ -108,6 +129,15 @@ static inline void testWorkerRegistryRestore(test_worker_registry_t *registry)
         return;
     }
 
+    if (registry->loop_count != 0)
+    {
+        for (wid_t wid = 0; wid < registry->loop_count; ++wid)
+        {
+            wloopDestroy(&registry->loops[wid]);
+            registry->slots[wid].loop = NULL;
+        }
+        GSTATE.shortcut_loops = registry->saved_loops;
+    }
     GSTATE.workers          = registry->saved_workers;
     GSTATE.flag_initialized = registry->saved_flag_initialized;
     registry->installed     = false;

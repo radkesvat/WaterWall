@@ -68,7 +68,7 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     GSTATE.workers_count            = 1;
     GSTATE.shortcut_buffer_pools    = pools;
     test_worker_registry_t registry = {0};
-    testWorkerRegistryInstall(&registry);
+    testWorkerRegistryInstallForDispatch(&registry);
     testWorkerBindWID(0);
 
     tunnel_t *t = tunnelCreate(NULL, sizeof(test_state_t), 0);

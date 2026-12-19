@@ -424,12 +424,13 @@ static void testOpaqueFlowModeResolution(void)
 int main(void)
 {
     testCaseSet("packet_tunnel_test");
-    worker_t worker         = {.wid = 0};
+    worker_t worker         = {.wid = 0, .loop = wloopCreate(0, NULL, 0)};
     GSTATE.workers          = &worker;
     GSTATE.workers_count    = 1;
     GSTATE.flag_initialized = true;
     workerBindCurrentThread(&worker);
     testPacketTunnelLifecycleCallbacksPassThrough();
+    wloopDestroy(&worker.loop);
     workerUnbindCurrentThread();
     GSTATE = (ww_global_state_t) {0};
     testFragmentPolicySettings();

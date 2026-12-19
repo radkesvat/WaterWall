@@ -302,7 +302,6 @@ static void fixtureCloseReceiver(speedtestserver_fixture_t *fixture)
 {
     tunnelCloseFrom(fixture->prev, fixture->line, NULL);
     twfRequireLineStateZeroed(fixture->line, fixture->speed, "receive cleanup retained SpeedTestServer state");
-    fixtureTeardownAfterClose(fixture);
 }
 
 static master_pool_t *fixtureOpenWorkerMessages(speedtestserver_fixture_t *fixture)
@@ -647,8 +646,10 @@ static void caseDataBurst(bool udp)
         discard wloopProcessEvents(f.env.loop, 0);
         twfRequireEqualU32(f.trace.prev_payload, 1 + i * (udp ? 32U : 1U), "unexpected download burst");
     }
-    fixtureCloseWorkerMessages(&f, messages);
+    workerMessagesCleanupPending(&f.env.worker);
     fixtureCloseReceiver(&f);
+    fixtureCloseWorkerMessages(&f, messages);
+    fixtureTeardownAfterClose(&f);
 }
 
 static void casePacingCounterBeyondMultiplyRange(uint64_t rate, bool saturated_delay)
@@ -680,8 +681,10 @@ static void casePacingCounterBeyondMultiplyRange(uint64_t rate, bool saturated_d
     if (saturated_delay)
         twfRequireEqualU32(g_last_delay_ms, UINT32_MAX, "large pacing delay was not safely saturated");
     twfRequireEqualU32(wloopNTimers(fixture.env.loop), 1, "paced send did not retain one timer");
-    fixtureCloseWorkerMessages(&fixture, messages);
+    workerMessagesCleanupPending(&fixture.env.worker);
     fixtureCloseReceiver(&fixture);
+    fixtureCloseWorkerMessages(&fixture, messages);
+    fixtureTeardownAfterClose(&fixture);
 }
 
 static void requireReceivedPair(const speedtestserver_lstate_t *ls, bool verify)
@@ -727,6 +730,7 @@ static void caseFragmentedSpliceReceive(bool verify)
         makeInputBytes(&fixture, frames + partial_length, (uint32_t) sizeof(frames) - partial_length, true));
     requireReceivedPair(ls, verify);
     fixtureCloseReceiver(&fixture);
+    fixtureTeardownAfterClose(&fixture);
 }
 #endif
 
@@ -750,6 +754,7 @@ static void caseOrdinaryUdpReceive(bool verify)
                    ls->receiver.out_of_order_packets == 2,
                "UDP loss and duplication should remain measurement results");
     fixtureCloseReceiver(&fixture);
+    fixtureTeardownAfterClose(&fixture);
 }
 
 static void caseTcpUpload(const speedtest_bad_frame_t *bad, unsigned trailing_bytes, bool splice)

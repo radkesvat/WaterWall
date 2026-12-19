@@ -23,7 +23,6 @@ typedef struct test_env_s
     master_pool_t         *splice_master;
     buffer_pool_t         *worker_pool;
     buffer_pool_t         *buffer_pools[1];
-    wloop_t               *loops[1];
     test_worker_registry_t worker_registry;
 } test_env_t;
 
@@ -160,15 +159,13 @@ static void envSetup(test_env_t *env)
             "failed to create test pools");
 
     env->buffer_pools[0]                  = env->worker_pool;
-    env->loops[0]                         = (wloop_t *) (void *) env;
     GSTATE.workers_count                  = 1;
     GSTATE.shortcut_buffer_pools          = env->buffer_pools;
-    GSTATE.shortcut_loops                 = env->loops;
     GSTATE.masterpool_buffer_pools_large  = env->large_master;
     GSTATE.masterpool_buffer_pools_small  = env->small_master;
     GSTATE.masterpool_buffer_pools_medium = env->medium_master;
 
-    testWorkerRegistryInstall(&env->worker_registry);
+    testWorkerRegistryInstallForDispatch(&env->worker_registry);
     testWorkerBindWID(0);
 }
 
@@ -176,7 +173,6 @@ static void envTeardown(test_env_t *env)
 {
     testWorkerUnbindWID();
     GSTATE.shortcut_buffer_pools          = NULL;
-    GSTATE.shortcut_loops                 = NULL;
     GSTATE.masterpool_buffer_pools_large  = NULL;
     GSTATE.masterpool_buffer_pools_small  = NULL;
     GSTATE.masterpool_buffer_pools_medium = NULL;

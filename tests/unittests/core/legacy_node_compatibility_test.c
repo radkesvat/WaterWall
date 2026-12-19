@@ -283,7 +283,7 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     const wid_t saved_workers       = GSTATE.workers_count;
     GSTATE.workers_count            = 1;
     test_worker_registry_t registry = {0};
-    testWorkerRegistryInstall(&registry);
+    testWorkerRegistryInstallForDispatch(&registry);
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     tunnelUpStreamPause(tunnel, packet);

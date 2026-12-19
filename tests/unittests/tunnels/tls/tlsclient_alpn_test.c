@@ -115,7 +115,7 @@ static void workerEnvSetup(tlsclient_test_worker_env_t *env)
     env->buffer_pools[0]         = env->pool;
     GSTATE.shortcut_buffer_pools = env->buffer_pools;
     GSTATE.workers_count         = 1;
-    testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerRegistryInstallForDispatch(&g_test_worker_registry);
     testWorkerBindWID(0);
 }
 

@@ -301,7 +301,7 @@ static void envSetup(test_env_t *env)
     GSTATE.masterpool_buffer_pools_medium = env->medium_master;
 
     GSTATE.workers_count = 2;
-    testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerRegistryInstallForDispatch(&g_test_worker_registry);
     testWorkerBindWID(0);
 
     require(globalstateInitializeSecureRandom(), "the operating system random source is unavailable");

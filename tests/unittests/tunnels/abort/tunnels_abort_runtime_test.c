@@ -269,7 +269,7 @@ int main(int argc, char **argv)
 
     // Install worker zero for cases that need an owner worker or a finalized packet chain.
     GSTATE.workers_count = 1;
-    testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerRegistryInstallForDispatch(&g_test_worker_registry);
     testWorkerBindWID(0);
     if (createInternalLogger(NULL, true) == NULL)
         return kAbortCaseAllocationFailed;

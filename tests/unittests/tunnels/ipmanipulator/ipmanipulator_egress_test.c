@@ -131,7 +131,7 @@ static void envSetup(test_env_t *env)
     GSTATE.masterpool_buffer_pools_medium = env->medium_master;
 
     GSTATE.workers_count = 1;
-    testWorkerRegistryInstall(&g_test_worker_registry);
+    testWorkerRegistryInstallForDispatch(&g_test_worker_registry);
     env->original_mtu = CORE_DEFAULT_MTU;
     CORE_DEFAULT_MTU  = 1500;
     testWorkerBindWID(0);

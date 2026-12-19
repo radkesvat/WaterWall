@@ -3,7 +3,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 
-/* Two registered event-worker identities and real buffer pools for synchronous
+/* Two registered workers with loops and buffer pools for synchronous
  * packet dispatch. The caller supplies any timer hooks. Use a worker-loop
  * fixture for queued messages, deferred wakes or autonomous producers. */
 typedef struct twf_packet_workers_s
@@ -24,7 +24,7 @@ static inline void twfPacketWorkersSetup(twf_packet_workers_t *env)
     twfRequire(env->large && env->medium && env->small, "packet master pools missing");
     GSTATE.workers_count         = ARRAY_SIZE(env->pools);
     GSTATE.shortcut_buffer_pools = env->pools;
-    testWorkerRegistryInstall(&env->registry);
+    testWorkerRegistryInstallForDispatch(&env->registry);
     for (wid_t wid = 0; wid < ARRAY_SIZE(env->pools); ++wid)
     {
         testWorkerBindWID(wid);

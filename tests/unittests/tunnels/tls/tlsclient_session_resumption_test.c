@@ -151,7 +151,7 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
     bufferpoolUpdateAllocationPaddings(f->pools[0], 96, 96, 96, 96);
     GSTATE.workers_count         = 1;
     GSTATE.shortcut_buffer_pools = f->pools;
-    testWorkerRegistryInstall(&f->registry);
+    testWorkerRegistryInstallForDispatch(&f->registry);
     testWorkerBindWID(0);
     active_fixture = f;
 

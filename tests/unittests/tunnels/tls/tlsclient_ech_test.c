@@ -131,7 +131,7 @@ static void fixtureEnvironment(ech_fixture_t *f)
     bufferpoolUpdateAllocationPaddings(f->pools[0], 96, 96, 96, 96);
     GSTATE.workers_count         = 1;
     GSTATE.shortcut_buffer_pools = f->pools;
-    testWorkerRegistryInstall(&f->registry);
+    testWorkerRegistryInstallForDispatch(&f->registry);
     testWorkerBindWID(0);
     active_fixture = f;
 }
