@@ -1198,69 +1198,45 @@ set(LIBS ${LIBS} libuuid)
 ################################################################################
 # LWIP Library Configuration
 ################################################################################
-# Updating lwIP may cause our patching to fail or be incorrect. Check with
-# https://github.com/heiher/lwip
-set(WW_LWIP_REVISION 77dcd25a72509eb83f72b033d219b1d40cd8eb95) # 2.2.1
+# SYNapse supplies the lwIP API and the generic TCP fixes. Keep the package
+# name for lwip_SOURCE_DIR and the existing stack targets.
+set(WW_LWIP_REVISION fcf0341df1a86bebc33ad6522bdb4a2170a658ac)
 CPMAddPackage(
     NAME lwip
-    GIT_REPOSITORY https://github.com/lwip-tcpip/lwip.git
+    GIT_REPOSITORY https://github.com/radkesvat/SYNapse.git
     GIT_TAG ${WW_LWIP_REVISION}
     DOWNLOAD_ONLY True
 )
 if(NOT lwip_ADDED)
-    message(FATAL_ERROR "LWIP library could not be downloaded")
+    message(FATAL_ERROR "SYNapse could not be downloaded")
 endif()
 
 set(LWIP_ORIGINAL_DIR ${lwip_SOURCE_DIR})
 set(LWIP_DIR ${CMAKE_BINARY_DIR}/patched-deps/lwip)
-set(WW_LWIP_PATCH_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/pretend_patch.cmake")
 set(WW_LWIP_PATCH_STAMP "${LWIP_DIR}/.waterwall-lwip-patch-stamp")
-file(SHA256 "${WW_LWIP_PATCH_RECIPE}" WW_LWIP_PATCH_RECIPE_SHA256)
-include("${WW_LWIP_PATCH_RECIPE}")
-set(WW_LWIP_UPSTREAM_TCP_INPUT_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/upstream_tcp_input_patch.cmake")
-file(SHA256 "${WW_LWIP_UPSTREAM_TCP_INPUT_RECIPE}" WW_LWIP_UPSTREAM_TCP_INPUT_RECIPE_SHA256)
-include("${WW_LWIP_UPSTREAM_TCP_INPUT_RECIPE}")
-set(WW_LWIP_ENGINE_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/engine_patch.cmake")
-file(SHA256 "${WW_LWIP_ENGINE_RECIPE}" WW_LWIP_ENGINE_RECIPE_SHA256)
-include("${WW_LWIP_ENGINE_RECIPE}")
-set(WW_LWIP_POOLS_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/shared_pools_patch.cmake")
-file(SHA256 "${WW_LWIP_POOLS_RECIPE}" WW_LWIP_POOLS_RECIPE_SHA256)
-include("${WW_LWIP_POOLS_RECIPE}")
-set(WW_LWIP_PORTS_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/port_registry_patch.cmake")
-file(SHA256 "${WW_LWIP_PORTS_RECIPE}" WW_LWIP_PORTS_RECIPE_SHA256)
-include("${WW_LWIP_PORTS_RECIPE}")
-set(WW_LWIP_TIMER_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/timer_patch.cmake")
-file(SHA256 "${WW_LWIP_TIMER_RECIPE}" WW_LWIP_TIMER_RECIPE_SHA256)
-include("${WW_LWIP_TIMER_RECIPE}")
-set(WW_LWIP_LIFECYCLE_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/lifecycle_patch.cmake")
-file(SHA256 "${WW_LWIP_LIFECYCLE_RECIPE}" WW_LWIP_LIFECYCLE_RECIPE_SHA256)
-include("${WW_LWIP_LIFECYCLE_RECIPE}")
-set(WW_LWIP_CHECKSUM_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/checksum_patch.cmake")
-file(SHA256 "${WW_LWIP_CHECKSUM_RECIPE}" WW_LWIP_CHECKSUM_RECIPE_SHA256)
-include("${WW_LWIP_CHECKSUM_RECIPE}")
-set(WW_LWIP_ACK_BATCH_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/ack_batch_patch.cmake")
-file(SHA256 "${WW_LWIP_ACK_BATCH_RECIPE}" WW_LWIP_ACK_BATCH_RECIPE_SHA256)
-include("${WW_LWIP_ACK_BATCH_RECIPE}")
-set(WW_LWIP_RECEIVE_BUDGET_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/receive_budget_patch.cmake")
-file(SHA256 "${WW_LWIP_RECEIVE_BUDGET_RECIPE}" WW_LWIP_RECEIVE_BUDGET_RECIPE_SHA256)
-include("${WW_LWIP_RECEIVE_BUDGET_RECIPE}")
-set(WW_LWIP_TCP_OUTPUT_TAIL_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/tcp_output_tail_patch.cmake")
-file(SHA256 "${WW_LWIP_TCP_OUTPUT_TAIL_RECIPE}" WW_LWIP_TCP_OUTPUT_TAIL_RECIPE_SHA256)
-include("${WW_LWIP_TCP_OUTPUT_TAIL_RECIPE}")
-set(WW_LWIP_TCP_TIMESTAMPS_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/tcp_timestamps_patch.cmake")
-file(SHA256 "${WW_LWIP_TCP_TIMESTAMPS_RECIPE}" WW_LWIP_TCP_TIMESTAMPS_RECIPE_SHA256)
-include("${WW_LWIP_TCP_TIMESTAMPS_RECIPE}")
-set(WW_LWIP_TCP_BOUND_MSS_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/tcp_bound_mss_patch.cmake")
-file(SHA256 "${WW_LWIP_TCP_BOUND_MSS_RECIPE}" WW_LWIP_TCP_BOUND_MSS_RECIPE_SHA256)
-include("${WW_LWIP_TCP_BOUND_MSS_RECIPE}")
-set(WW_LWIP_TCP_RACK_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/lwip/tcp_rack_patch.cmake")
-file(SHA256 "${WW_LWIP_TCP_RACK_RECIPE}" WW_LWIP_TCP_RACK_RECIPE_SHA256)
-include("${WW_LWIP_TCP_RACK_RECIPE}")
-set(WW_LWIP_EXPECTED_PATCH_STAMP
-    "revision=${WW_LWIP_REVISION}\nupstream-tcp-input-sha256=${WW_LWIP_UPSTREAM_TCP_INPUT_RECIPE_SHA256}\nrecipe-sha256=${WW_LWIP_PATCH_RECIPE_SHA256}\nengine-sha256=${WW_LWIP_ENGINE_RECIPE_SHA256}\npools-sha256=${WW_LWIP_POOLS_RECIPE_SHA256}\nports-sha256=${WW_LWIP_PORTS_RECIPE_SHA256}\ntimer-sha256=${WW_LWIP_TIMER_RECIPE_SHA256}\nlifecycle-sha256=${WW_LWIP_LIFECYCLE_RECIPE_SHA256}\nchecksum-sha256=${WW_LWIP_CHECKSUM_RECIPE_SHA256}\nack-batch-sha256=${WW_LWIP_ACK_BATCH_RECIPE_SHA256}\nreceive-budget-sha256=${WW_LWIP_RECEIVE_BUDGET_RECIPE_SHA256}\ntcp-output-tail-sha256=${WW_LWIP_TCP_OUTPUT_TAIL_RECIPE_SHA256}\ntcp-timestamps-sha256=${WW_LWIP_TCP_TIMESTAMPS_RECIPE_SHA256}\n")
-
-string(APPEND WW_LWIP_EXPECTED_PATCH_STAMP "tcp-bound-mss-sha256=${WW_LWIP_TCP_BOUND_MSS_RECIPE_SHA256}\n")
-string(APPEND WW_LWIP_EXPECTED_PATCH_STAMP "tcp-rack-sha256=${WW_LWIP_TCP_RACK_RECIPE_SHA256}\n")
+# Later recipes match text emitted by earlier ones. Use the same order for
+# inclusion, cache invalidation and application.
+set(WW_LWIP_PATCHES
+    pretend
+    engine
+    shared_pools
+    port_registry
+    timer
+    lifecycle
+    checksum
+    ack_batch
+    receive_budget
+    tcp_output_tail
+    tcp_bound_mss
+    tcp_rack
+)
+set(WW_LWIP_EXPECTED_PATCH_STAMP "revision=${WW_LWIP_REVISION}\n")
+foreach(patch IN LISTS WW_LWIP_PATCHES)
+    set(recipe "${CMAKE_CURRENT_SOURCE_DIR}/lwip/${patch}_patch.cmake")
+    include("${recipe}")
+    file(SHA256 "${recipe}" recipe_hash)
+    string(APPEND WW_LWIP_EXPECTED_PATCH_STAMP "${patch}-sha256=${recipe_hash}\n")
+endforeach()
 
 set(WW_LWIP_REBUILD TRUE)
 if(EXISTS "${WW_LWIP_PATCH_STAMP}")
@@ -1277,20 +1253,9 @@ if(WW_LWIP_REBUILD)
     file(REMOVE_RECURSE "${LWIP_DIR}")
     file(MAKE_DIRECTORY "${LWIP_DIR}")
     file(COPY "${LWIP_ORIGINAL_DIR}/" DESTINATION "${LWIP_DIR}" PATTERN ".git" EXCLUDE)
-    ww_apply_lwip_upstream_tcp_input_patch("${LWIP_DIR}")
-    ww_apply_lwip_pretend_patch("${LWIP_DIR}")
-    ww_apply_lwip_engine_patch("${LWIP_DIR}")
-    ww_apply_lwip_shared_pools_patch("${LWIP_DIR}")
-    ww_apply_lwip_ports_patch("${LWIP_DIR}")
-    ww_apply_lwip_timer_patch("${LWIP_DIR}")
-    ww_apply_lwip_lifecycle_patch("${LWIP_DIR}")
-    ww_apply_lwip_checksum_patch("${LWIP_DIR}")
-    ww_apply_lwip_ack_batch_patch("${LWIP_DIR}")
-    ww_apply_lwip_receive_budget_patch("${LWIP_DIR}")
-    ww_apply_lwip_tcp_output_tail_patch("${LWIP_DIR}")
-    ww_apply_lwip_tcp_timestamps_patch("${LWIP_DIR}")
-    ww_apply_lwip_tcp_bound_mss_patch("${LWIP_DIR}")
-    ww_apply_lwip_tcp_rack_patch("${LWIP_DIR}")
+    foreach(patch IN LISTS WW_LWIP_PATCHES)
+        cmake_language(CALL "ww_apply_lwip_${patch}_patch" "${LWIP_DIR}")
+    endforeach()
     file(WRITE "${WW_LWIP_PATCH_STAMP}" "${WW_LWIP_EXPECTED_PATCH_STAMP}")
 endif()
 

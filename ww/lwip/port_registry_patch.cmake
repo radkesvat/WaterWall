@@ -1,5 +1,5 @@
 # PCB-lifetime port occupancy and shared generated packet identifiers.
-function(ww_apply_lwip_ports_patch lwip_dir)
+function(ww_apply_lwip_port_registry_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp.c"
 [=[#include "lwip/opt.h"]=]
 [=[#include "lwip/opt.h"
@@ -277,17 +277,19 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
   }
 #endif
   return ret;]=])
+    # Keep one sequence for all generated IPv4 headers across engines.
+    # A short final TCP segment can still be part of a TUN GSO record.
     ww_lwip_replace_once("${lwip_dir}/src/core/ipv4/ip4.c"
-[=[    IPH_ID_SET(iphdr, lwip_htons(ww_ctx_ip_id));]=]
+[=[    if ((proto == IP_PROTO_TCP) && (p->tot_len <= IP4_MIN_MTU_LENGTH))]=]
 [=[#if WW_LWIP_WORKER_ENGINES
     IPH_ID_SET(iphdr, lwip_htons(wwLwipNextIpv4Id()));
 #else
-    IPH_ID_SET(iphdr, lwip_htons(ww_ctx_ip_id));
-#endif]=])
+    if ((proto == IP_PROTO_TCP) && (p->tot_len <= IP4_MIN_MTU_LENGTH))]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/ipv4/ip4.c"
-[=[    ++ww_ctx_ip_id;]=]
-[=[#if !WW_LWIP_WORKER_ENGINES
-    ++ww_ctx_ip_id;
+[=[      ++ww_ctx_ip_id;
+    }]=]
+[=[      ++ww_ctx_ip_id;
+    }
 #endif]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/ipv6/ip6_frag.c"
 [=[  ww_ctx_identification++;]=]

@@ -243,11 +243,12 @@ struct stats_ *wwLwipSharedStats(void);
   snapshot = *mem;
   SYS_ARCH_UNPROTECT(protection);
   mem = &snapshot;]=])
+    # Keep SYNapse's empty-record check and suppress ICMP during engine teardown.
     ww_lwip_replace_once("${lwip_dir}/src/core/ipv6/ip6_frag.c"
-[=[  iprh = (struct ip6_reass_helper *)ipr->p->payload;
-  if (iprh->start == 0) {]=]
-[=[  iprh = ipr->p != NULL ? (struct ip6_reass_helper *)ipr->p->payload : NULL;
-  if (iprh != NULL && iprh->start == 0
+[=[#if LWIP_ICMP6
+  if (ipr->p != NULL) {]=]
+[=[#if LWIP_ICMP6
+  if ((ipr->p != NULL)
 #if WW_LWIP_WORKER_ENGINES
       && !wwLwipEngineIsReleasing()
 #endif

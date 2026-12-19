@@ -10,6 +10,7 @@
 #include "fixtures/lwip/lwip_engine_test_runtime.h"
 #include "lwip/ip.h"
 #include "lwip/netif.h"
+#include "lwip/prot/tcp.h"
 #include "lwip/udp.h"
 
 struct capture
@@ -158,8 +159,21 @@ static void *run(void *argument)
         CHECK(delivered[owner] == family + 1);
         meet();
     }
-    /* Header-included output retains the caller's IPv4 identification. */
+    /* A short TCP tail still needs an ID from the shared sequence for TUN aggregation. */
     ipv6 = false;
+    memset(&captures[owner], 0, sizeof(captures[owner]));
+    uint8_t tail[21]   = {0};
+    tail[12]           = 0x50;
+    tail[13]           = TCP_ACK | TCP_PSH;
+    struct pbuf *small = pbuf_alloc(PBUF_IP, sizeof(tail), PBUF_RAM);
+    CHECK(small != NULL && pbuf_take(small, tail, sizeof(tail)) == ERR_OK);
+    CHECK(ip4_output_if(small, NULL, netif_ip4_addr(&receivers[owner]), 64, 0, IP_PROTO_TCP, &senders[owner]) ==
+          ERR_OK);
+    pbuf_free(small);
+    CHECK(captures[owner].count == 1 && captures[0].identification != captures[1].identification);
+    meet();
+
+    /* Header-included output retains the caller's IPv4 identification. */
     memset(&captures[owner], 0, sizeof(captures[owner]));
     uint8_t supplied[28] = {0x45};
     supplied[3]          = sizeof(supplied);

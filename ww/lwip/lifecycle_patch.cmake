@@ -3,18 +3,6 @@ function(ww_apply_lwip_lifecycle_patch lwip_dir)
 [=[#include "lwip/netif.h"]=]
 [=[#include "lwip/netif.h"
 #include "lwip/mem.h"]=])
-    ww_lwip_replace_once("${lwip_dir}/src/core/ipv4/dhcp.c"
-[=[  dhcp = netif_dhcp_data(netif);
-  LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("dhcp_start(netif=]=]
-[=[  dhcp = netif_dhcp_data(netif);
-  const u8_t ww_external = dhcp != NULL ? (dhcp->flags & DHCP_FLAG_EXTERNAL_MEM) : 0;
-  LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE | LWIP_DBG_STATE, ("dhcp_start(netif=]=])
-    ww_lwip_replace_once("${lwip_dir}/src/core/ipv4/dhcp.c"
-[=[  memset(dhcp, 0, sizeof(struct dhcp));
-  /* dhcp_set_state(&dhcp, DHCP_STATE_OFF); */]=]
-[=[  memset(dhcp, 0, sizeof(struct dhcp));
-  dhcp->flags = ww_external;
-  /* dhcp_set_state(&dhcp, DHCP_STATE_OFF); */]=])
     ww_lwip_replace_once("${lwip_dir}/src/include/lwip/autoip.h"
 [=[struct autoip
 {]=]

@@ -1,8 +1,10 @@
 function(ww_apply_lwip_timer_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/timeouts.c"
-[=[sys_check_timeouts(void)
+[=[u32_t
+sys_check_timeouts(void)
 {]=]
-[=[sys_check_timeouts(void)
+[=[u32_t
+sys_check_timeouts(void)
 {
 #if WW_LWIP_WORKER_ENGINES
   unsigned ww_dispatched = 0;
@@ -13,7 +15,7 @@ function(ww_apply_lwip_timer_patch lwip_dir)
     /* A callback can schedule another immediately due timeout. Bound each
        dispatch even in that case and let the owner loop schedule a new wake. */
     if (ww_dispatched++ == MEMP_NUM_SYS_TIMEOUT) {
-      return;
+      return sys_timeouts_sleeptime();
     }
 #endif
     PBUF_CHECK_FREE_OOSEQ();]=])

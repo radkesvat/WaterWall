@@ -512,47 +512,25 @@ ip_reass_remove_oldest_datagram(struct ip_hdr *fraghdr, int pbufs_needed, u8_t i
         "${lwip_dir}/src/core/ipv4/ip4_frag.c"
         [=[static int
 ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev)
-{
-  u16_t pbufs_freed = 0;
-  u16_t clen;
-  struct pbuf *p;
-  struct ip_reass_helper *iprh;
-
-  LWIP_ASSERT("prev != ipr", prev != ipr);
-  if (prev != NULL) {
-    LWIP_ASSERT("prev->next == ipr", prev->next == ipr);
-  }
-
-  MIB2_STATS_INC(mib2.ipreasmfails);
-#if LWIP_ICMP
-  iprh = (struct ip_reass_helper *)ipr->p->payload;
-  if (iprh->start == 0) {]=]
+{]=]
         [=[static int
 ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_reassdata *prev)
 {
   return ip_reass_free_complete_datagram_notify(ipr, prev, 1);
 }
 
-/* notify_timeout == 0 releases the datagram silently: no ICMP, no output
-   callback. Used by WaterWall's administrative purges, which are barriers and
-   teardown rather than anything the peer should hear about as a timeout. */
 static int
 ip_reass_free_complete_datagram_notify(struct ip_reassdata *ipr, struct ip_reassdata *prev, int notify_timeout)
-{
-  u16_t pbufs_freed = 0;
-  u16_t clen;
-  struct pbuf *p;
-  struct ip_reass_helper *iprh;
+{]=])
 
-  LWIP_ASSERT("prev != ipr", prev != ipr);
-  if (prev != NULL) {
-    LWIP_ASSERT("prev->next == ipr", prev->next == ipr);
-  }
-
-  MIB2_STATS_INC(mib2.ipreasmfails);
-#if LWIP_ICMP
-  iprh = (struct ip_reass_helper *)ipr->p->payload;
-  if (notify_timeout && (iprh->start == 0)) {]=])
+    ww_lwip_replace_once(
+        "${lwip_dir}/src/core/ipv4/ip4_frag.c"
+        [=[#if LWIP_ICMP
+  if (ipr->p != NULL) {
+    iprh = (struct ip_reass_helper *)ipr->p->payload;]=]
+        [=[#if LWIP_ICMP
+  if (notify_timeout && (ipr->p != NULL)) {
+    iprh = (struct ip_reass_helper *)ipr->p->payload;]=])
 
     ww_lwip_replace_once(
         "${lwip_dir}/src/core/ipv4/ip4_frag.c"

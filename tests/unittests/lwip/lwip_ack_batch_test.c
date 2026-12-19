@@ -980,7 +980,7 @@ static void retireQueuedConnections(void)
     stop(f);
 }
 
-static void failedOutput(void)
+static void failedOutput(unsigned refused_retries)
 {
     fixture_t *f = start(true);
     begin(f);
@@ -988,11 +988,16 @@ static void failedOutput(void)
     f->fail_output = true;
     end(f);
     expectAck(f, 1, f->peer_next, 65535 - 512);
+    for (unsigned i = 0; i < refused_retries; ++i)
+    {
+        tcp_fasttmr();
+        expectAck(f, 2 + i, f->peer_next, 65535 - 512);
+    }
     f->fail_output = false;
     tcp_fasttmr();
-    expectAck(f, 2, f->peer_next, 65535 - 512);
+    expectAck(f, 2 + refused_retries, f->peer_next, 65535 - 512);
     tcp_fasttmr();
-    CHECK(f->outputs == 2);
+    CHECK(f->outputs == 2 + refused_retries);
     stop(f);
 }
 
@@ -1061,7 +1066,8 @@ int main(void)
     testCaseSet("retire queued middle and head connections");
     retireQueuedConnections();
     testCaseSet("failed ACK output retry");
-    failedOutput();
+    failedOutput(0);
+    failedOutput(1);
     testCaseSet("concurrent engine isolation");
     CHECK(pthread_barrier_init(&rendezvous, NULL, 2) == 0);
     pthread_t threads[2];

@@ -340,6 +340,31 @@ static void timeoutAfterFailedRetransmit(void)
     stop(&f);
 }
 
+static void persistSplitKeepsFinLast(void)
+{
+    fixture_t f;
+    start(&f);
+    flow_t         *flow  = &f.flow[0];
+    struct tcp_pcb *pcb   = flow->pcb;
+    const uint32_t  first = writeSegments(flow, 1);
+    pcb->snd_wnd          = 200;
+    CHECK(tcp_output(pcb) == ERR_OK && flow->outputs == 0);
+    CHECK(tcp_shutdown(pcb, 0, 1) == ERR_OK);
+
+    /* The persist timer splits the queued final segment to fill the window. */
+    for (unsigned tick = 0; tick < 10 && flow->outputs == 0; ++tick)
+        tcp_slowtmr();
+    expectOutput(flow, 0, first, 200);
+    CHECK(flow->outputs == 1 && flow->output[0].flags == TCP_ACK);
+
+    inject(&f, 0, TCP_ACK, first + 200);
+    expectOutput(flow, 1, first + 200, TCP_MSS - 200);
+    CHECK(flow->output[1].flags == (TCP_ACK | TCP_PSH | TCP_FIN));
+    inject(&f, 0, TCP_ACK, first + TCP_MSS + 1);
+    CHECK(flow->outputs == 2 && pcb->unsent == NULL && requireTail(flow) == 0);
+    stop(&f);
+}
+
 static void splitPreservesSendHistory(void)
 {
     fixture_t f;
@@ -392,6 +417,8 @@ int main(void)
     retransmitAndFailure();
     testCaseSet("TCP timeout sends the oldest segment after failed fast retransmit across sequence wrap");
     timeoutAfterFailedRetransmit();
+    testCaseSet("TCP persist split sends FIN only after the final payload byte");
+    persistSplitKeepsFinLast();
     testCaseSet("TCP split preserves prior send history only for previously sent bytes");
     splitPreservesSendHistory();
     wwLwipEngineSharedCleanup();
