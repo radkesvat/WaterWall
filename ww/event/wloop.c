@@ -73,12 +73,14 @@ static bool wloopHasBoundaryWork(const wloop_t *loop)
 
 bool wloopClosePending(const wloop_t *loop)
 {
-    return loop != NULL && (loop->closing_head != NULL || notifying_loop == loop);
+    assert(loop != NULL);
+    return loop->closing_head != NULL || notifying_loop == loop;
 }
 
 static void wloopServiceBoundary(wloop_t *loop, bool normal)
 {
-    if (wloopInsideOperation() || loop == NULL || ! wloopHasBoundaryWork(loop))
+    assert(loop != NULL);
+    if (wloopInsideOperation() || ! wloopHasBoundaryWork(loop))
         return;
 
     servicing_boundary  = true;
@@ -122,7 +124,9 @@ static void wloopExitOperation(wloop_t *loop, bool normal)
 {
     assert(operation_depth != 0);
     --operation_depth;
-    wloopServiceBoundary(loop, normal);
+    // Lifecycle hooks can run without an attached loop. Always balance the depth.
+    if (loop != NULL)
+        wloopServiceBoundary(loop, normal);
 }
 
 void wloopLeaveOperation(wloop_t *loop)
@@ -787,8 +791,8 @@ void wloopDispatchWakeup(wloop_t *loop)
 
 bool wloopIOIsControl(const wio_t *io)
 {
-    return io != NULL && io->loop != NULL && io->io_slot == io->loop->eventfds[EVENTFDS_READ_INDEX] &&
-           io->read_cb == eventFDReadCB;
+    assert(io != NULL && io->loop != NULL);
+    return io->io_slot == io->loop->eventfds[EVENTFDS_READ_INDEX] && io->read_cb == eventFDReadCB;
 }
 
 #ifdef OS_UNIX
@@ -1148,7 +1152,8 @@ int wloopProcessEvents(wloop_t *loop, int timeout_ms)
 
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev)
 {
-    if (loop == NULL || ev == NULL)
+    assert(loop != NULL);
+    if (ev == NULL)
     {
         return false;
     }
@@ -1190,7 +1195,8 @@ unlock:
 
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev)
 {
-    if (loop == NULL || ev == NULL)
+    assert(loop != NULL);
+    if (ev == NULL)
     {
         return false;
     }
@@ -1414,11 +1420,7 @@ static bool wloopCleanup(wloop_t *loop)
 
 void wloopQuiesceNormalWork(wloop_t *loop)
 {
-    if (loop == NULL)
-    {
-        return;
-    }
-
+    assert(loop != NULL);
     assert(currentThreadOwnsWorker((wid_t) loop->wid));
     wloopBeginQuiesce(loop);
 
@@ -1569,6 +1571,8 @@ exit_loop:
 
 int wloopWakeup(wloop_t *loop)
 {
+    if (loop == NULL)
+        return -1;
     wevent_t ev;
     memoryZero(&ev, sizeof(ev));
     return wloopPostEvent(loop, &ev) ? 0 : -1;
@@ -1794,10 +1798,7 @@ void *wloopGetUserData(wloop_t *loop)
 
 widle_t *widleAdd(wloop_t *loop, widle_cb cb, uint32_t repeat)
 {
-    if (loop == NULL)
-    {
-        return NULL;
-    }
+    assert(loop != NULL);
     if (UNLIKELY(! loop->normal_admission_open))
     {
         return NULL;
@@ -1843,7 +1844,8 @@ static uint64_t wtimeoutNextDeadline(const wtimeout_t *timer, uint64_t now_us)
 static wtimer_t *wtimerAddTimeout(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat,
                                   bool exact_deadline)
 {
-    if (loop == NULL || timeout_ms == 0)
+    assert(loop != NULL);
+    if (timeout_ms == 0)
         return NULL;
     if (UNLIKELY(! loop->normal_admission_open))
     {
@@ -1957,7 +1959,8 @@ bool wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 wtimer_t *wtimerAddPeriod(wloop_t *loop, wtimer_cb cb, int8_t minute, int8_t hour, int8_t day, int8_t week,
                           int8_t month, uint32_t repeat)
 {
-    if (loop == NULL || minute > 59 || hour > 23 || day > 31 || week > 6 || month > 12)
+    assert(loop != NULL);
+    if (minute > 59 || hour > 23 || day > 31 || week > 6 || month > 12)
     {
         return NULL;
     }
@@ -2313,10 +2316,7 @@ int wioAdd(wio_t *io, wio_cb cb, int events)
         return -1;
 #endif
     wloop_t *loop = io->loop;
-    if (loop == NULL)
-    {
-        return -1;
-    }
+    assert(loop != NULL);
     if (! loop->normal_admission_open && ! wloopIOIsControl(io))
     {
         return -1;

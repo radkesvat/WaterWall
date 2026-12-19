@@ -1526,9 +1526,13 @@ static void testStopRacingSelfExit(env_t *env)
     }
 }
 
-/* A null loop is rejected instead of dereferenced. */
+/* Lifecycle hooks can finish without a loop and have no callback authority. */
 static void testNullLoop(void)
 {
+    wloopEnterOperation();
+    wloopLeaveOperation(NULL);
+    require(! wloopCurrentThreadInNormalCallback(NULL), "absent loop reported callback authority");
+    require(wloopWakeup(NULL) == -1, "wakeup accepted a missing loop");
     require(! wloopRequestQuiesce(NULL), "wloopRequestQuiesce(NULL) did not fail");
     require(! wloopQuiesceRequested(NULL), "wloopQuiesceRequested(NULL) did not report false");
 }

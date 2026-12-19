@@ -207,7 +207,7 @@ WW_EXPORT bool wloopIsQuiescing(const wloop_t *loop);
  * This transition is idempotent and does not publish a stop request. */
 WW_EXPORT void wloopBeginQuiesce(wloop_t *loop);
 
-/** Enter quiescence and cancel loop-owned pending normal work after dispatch returns. */
+/** On the owning worker, cancel a live loop's pending normal work after dispatch returns. */
 WW_EXPORT void wloopQuiesceNormalWork(wloop_t *loop);
 
 /** Whether the current call tree is inside a normal callback admitted by this exact loop. */
@@ -266,6 +266,8 @@ bool                      wloopTestWakeupPending(wloop_t *loop);
 wloop_test_wake_backend_e wloopTestWakeBackend(void);
 #endif
 
+// Idle and timer registration require a live, non-NULL loop. Closed admission
+// still returns NULL, as do invalid timeout or calendar parameters.
 // idle
 WW_EXPORT widle_t *widleAdd(wloop_t *loop, widle_cb cb, uint32_t repeat DEFAULT(INFINITE));
 WW_EXPORT void     widleDelete(widle_t *idle);

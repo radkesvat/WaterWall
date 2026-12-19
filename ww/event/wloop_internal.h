@@ -14,7 +14,7 @@ enum
     kNioReadDropped = -2
 };
 
-/* Internal non-owning task transport for event and worker plumbing. */
+/* Internal non-owning posts require a live destination loop through submission. */
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev);
 /* Cleanup roots accepted here are drained before the worker publishes Quiesced. */
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev);
@@ -28,7 +28,7 @@ void wloopDispatchWakeup(wloop_t *loop);
 wevent_t wioMakeDeferredEvent(const wio_t *io, wevent_cb cb);
 wio_t   *wioResolveDeferredEvent(const wevent_t *ev);
 
-/* The wake transport is control infrastructure and remains admissible while normal work closes. */
+/* Requires a valid WIO. The wake transport remains admissible while normal work closes. */
 bool wloopIOIsControl(const wio_t *io);
 void wloopRetireWakeReader(wio_t *io);
 
@@ -45,8 +45,10 @@ bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
 /* A synchronous write, direct traversal or cleanup can outlive a nested
  * callback. Save its loop independently of anything the callback can free. */
 void wloopEnterOperation(void);
+/* A lifecycle hook without an attached loop still owes one leave. */
 void wloopLeaveOperation(wloop_t *loop);
 void wloopRequestBoundary(wloop_t *loop);
+/* Inspect the live owner loop, including the batch currently being notified. */
 bool wloopClosePending(const wloop_t *loop);
 
 static inline sbuf_t *wioGetTcpReadBuffer(wio_t *io)

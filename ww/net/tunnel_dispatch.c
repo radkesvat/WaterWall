@@ -130,6 +130,7 @@ static tunnel_hop_key_t transitionKey(const line_t *line, const tunnel_t *t)
 static worker_t *dispatchWorker(const line_t *line)
 {
     worker_t *worker = getCurrentWorker();
+    assert(worker->loop != NULL);
     if (UNLIKELY(worker->wid != lineGetWID(line)))
     {
         LOGF(
@@ -852,7 +853,7 @@ static void deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line
         wloop_t                       *loop  = getCurrentWorker()->loop;
         if (input != NULL && input->kind == kTunnelFlowPayload && input->line == line && input->upstream == upstream)
             entry->payload_time_ms = input->payload_time_ms;
-        else if (loop != NULL)
+        else
             entry->payload_time_ms = wloopNowMonotonicMS(loop);
     }
     if (delivery != NULL)
@@ -961,7 +962,7 @@ bool tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_
     worker_t          *worker   = dispatchWorker(line);
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     wloop_t           *loop     = worker->loop;
-    if (dispatch->stopping || loop == NULL || wloopIsQuiescing(loop) || ! lineIsAlive(line) || line->aborting)
+    if (dispatch->stopping || wloopIsQuiescing(loop) || ! lineIsAlive(line) || line->aborting)
         return false;
     if (companion != NULL && (dispatchWorker(companion) != worker || ! lineIsAlive(companion) || companion->aborting))
         return false;
@@ -1078,7 +1079,7 @@ static void drive(void *userdata)
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     wloop_t           *loop     = worker->loop;
     assert(currentThreadOwnsWorker(worker->wid) && dispatch->active == NULL && ! dispatch->driving);
-    const bool cleanup = loop != NULL && wloopIsQuiescing(loop) && ! dispatch->stopping;
+    const bool cleanup = wloopIsQuiescing(loop) && ! dispatch->stopping;
     for (;;)
     {
         dispatch->driving = true;
@@ -1106,9 +1107,8 @@ static void drive(void *userdata)
         --dispatch->decisions;
         runFeedback(dispatch);
     }
-    if (loop != NULL)
-        loop->on_boundary = NULL;
-    if (! dispatch->stopping && ! cleanup && loop != NULL)
+    loop->on_boundary = NULL;
+    if (! dispatch->stopping && ! cleanup)
     {
         const bool feedback_ready = hasFeedbackWaiters(&dispatch->feedback_ready);
         if (dispatch->head != NULL || dispatch->aborts != NULL || (dispatch->decisions == 0 && feedback_ready))
@@ -1187,7 +1187,7 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_t *dispatch, tunnel_t 
          * reversal or Init would have no service turn. The stop request
          * itself does not change effective loop admission. */
         const wloop_t *loop         = getCurrentWorker()->loop;
-        const bool     final_output = ! finish && ! dispatch->stopping && loop != NULL && wloopIsQuiescing(loop);
+        const bool                     final_output = ! finish && ! dispatch->stopping && wloopIsQuiescing(loop);
         const tunnel_dispatch_frame_t *frame = dispatch->active;
         if (final_output && (kind != kTunnelFlowPayload || wait_init || line->is_packet_line || frame == NULL ||
                              frame->cleaning || frame->line == line || frame->upstream != upstream ||
@@ -1247,14 +1247,7 @@ static void leaveDispatch(worker_t *worker)
         (((dispatch->head != NULL || dispatch->aborts != NULL) && ! wloopDeferPending(&dispatch->wake)) ||
          hasFeedbackWaiters(&dispatch->feedback_ready)))
     {
-        if (loop != NULL)
-            loop->on_boundary = dispatchBoundary;
-        else
-        {
-            // Exclusive startup or a detached worker has no deferred turn.
-            dispatch->remaining = UINT_MAX;
-            drive(worker);
-        }
+        loop->on_boundary = dispatchBoundary;
     }
     wloopLeaveOperation(loop);
 }
@@ -1526,10 +1519,9 @@ tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool u
 void tunnelDispatchQuiesce(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
-    assert(dispatch->active == NULL && ! dispatch->driving);
+    assert(worker->loop != NULL && dispatch->active == NULL && ! dispatch->driving);
     dispatch->stopping = true;
-    if (worker->loop != NULL)
-        worker->loop->on_boundary = NULL;
+    worker->loop->on_boundary = NULL;
     cancelFeedbackQueue(&dispatch->feedback_ready);
     for (tunnel_dispatch_entry_t *it = dispatch->head; it != NULL; it = it->next)
         cancelFeedbackQueue(&it->line->feedback);
@@ -1540,7 +1532,7 @@ void tunnelDispatchQuiesce(worker_t *worker)
 void tunnelDispatchDrain(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
-    assert(dispatch->stopping && ! wloopDeferPending(&dispatch->wake));
+    assert(worker->loop != NULL && dispatch->stopping && ! wloopDeferPending(&dispatch->wake));
     dispatch->draining = true;
     wloopEnterOperation();
     drive(worker);
