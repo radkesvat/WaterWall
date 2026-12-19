@@ -24,9 +24,21 @@ local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t
     return table;
 }
 
-/* The socket and idle item have already detached. */
+/* A registered adapter owns the idle item until it detaches. The loop
+ * still owns descriptor release if the socket is already terminal. */
 void tcplistenerInitiateClose(tunnel_t *t, line_t *l)
 {
+    tcplistener_lstate_t *ls   = lineGetState(l, t);
+    tcplistener_tstate_t *ts   = tunnelGetState(t);
+    local_idle_item_t    *item = ls->idle_handle;
+    ls->idle_handle            = NULL;
+    if (UNLIKELY(! localidletableRemoveIdleItem(tcplistenerGetLineIdleTable(ts, l), item)))
+    {
+        LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
+        abortProgramNow(1);
+    }
+    tcpAdapterDetach(ls->io);
+    wioClose(ls->io);
     tunnelCloseFrom(t, l, tcplistenerLinestateDestroy);
 }
 
@@ -50,21 +62,7 @@ static void onClose(wio_t *io)
     tcplistener_lstate_t *ls = (tcplistener_lstate_t *) (weventGetUserdata(io));
     assert(ls != NULL && ls->io == io);
     LOGD("TcpListener: received close for FD:%x ", wioGetFD(io));
-    line_t               *l  = ls->line;
-    tunnel_t             *t  = ls->tunnel;
-    tcplistener_tstate_t *ts = tunnelGetState(t);
-
-    tcpAdapterDetach(io);
-    local_idle_item_t *idle_item = ls->idle_handle;
-    ls->idle_handle              = NULL;
-    bool removed                 = localidletableRemoveIdleItem(tcplistenerGetLineIdleTable(ts, l), idle_item);
-    if (! removed)
-    {
-        LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(io));
-        abortProgramNow(1);
-    }
-
-    tcplistenerInitiateClose(t, l);
+    tcplistenerInitiateClose(ls->tunnel, ls->line);
 }
 
 static void settleSocket(void *userdata)
@@ -73,17 +71,18 @@ static void settleSocket(void *userdata)
     if (ls->starting)
     {
         ls->starting = false;
-        if (wioIsClosed(ls->io))
-            return;
         tcplistenerApplyReadPreference(ls);
         if (! ls->read_paused)
-            discard wioRead(ls->io);
-        else if (ls->line->watch_paused_eof)
-            wioPauseTcpReadWatchingEOF(ls->io);
+        {
+            if (UNLIKELY(wioRead(ls->io) != 0))
+                return;
+        }
+        else if (ls->line->watch_paused_eof && wioPauseTcpReadWatchingEOF(ls->io) != 0)
+            return;
     }
 
     // An earlier queued reply can block the writer again before Resume.
-    if (wioIsOpened(ls->io) && wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
+    if (wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
         tunnelNextUpStreamResume(ls->tunnel, ls->line);
 }
 
@@ -158,7 +157,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     socketacceptresultDestroy(data);
 
     wioSetCallBackRead(io, onRecv);
-    wioSetCallBackClose(io, onClose);
+    wioSetCallBackTerminal(io, onClose);
     // wioSetReadTimeout(io, 1600 * 1000);
 
     ls->idle_handle = localidletableCreateItem(
@@ -168,7 +167,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
         LOGE("TcpListener: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
         tcpAdapterDetach(io);
         wioClose(io);
-        tcplistenerInitiateClose(t, l);
+        tunnelCloseFrom(t, l, tcplistenerLinestateDestroy);
         return;
     }
 
@@ -191,8 +190,8 @@ void tcplistenerOnWriteComplete(wio_t *io)
     awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(io));
     if (! wioCheckWriteComplete(io))
         return;
-    if (tcpAdapterDrainWrites(io, &ls->write_queue, tcplistenerOnWriteComplete) == kAwqWriteComplete &&
-        awqResumePending(&ls->write_queue))
+    const awq_write_result_t result = tcpAdapterDrainWrites(io, &ls->write_queue, tcplistenerOnWriteComplete);
+    if (result == kAwqWriteComplete && awqResumePending(&ls->write_queue))
         awaitSocketFeedback(ls);
 }
 
@@ -211,5 +210,5 @@ void tcplistenerOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
     LOGW("TcpListener: expired 1 tcp connection on FD:%x ", wioGetFD(ls->io));
     tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
     wioClose(ls->io);
-    tcplistenerInitiateClose(t, l);
+    tunnelCloseFrom(t, l, tcplistenerLinestateDestroy);
 }

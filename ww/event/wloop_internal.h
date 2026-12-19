@@ -48,8 +48,6 @@ void wloopEnterOperation(void);
 /* A lifecycle hook without an attached loop still owes one leave. */
 void wloopLeaveOperation(wloop_t *loop);
 void wloopRequestBoundary(wloop_t *loop);
-/* Inspect the live owner loop, including the batch currently being notified. */
-bool wloopClosePending(const wloop_t *loop);
 
 static inline sbuf_t *wioGetTcpReadBuffer(wio_t *io)
 {

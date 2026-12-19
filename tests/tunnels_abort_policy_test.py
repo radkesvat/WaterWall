@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 220
+EXPECTED_TOTAL_ABORTS = 218
 
 
 # ---------------------------------------------------------------------------
@@ -194,12 +194,8 @@ MANIFEST = [
      "runtime flow-callback invariant: TcpConnector upstream fin idle-table removal"),
     ("tunnels/TcpConnector/upstream/init.c", "tcpconnectorTunnelUpStreamInit", 1, "LOGF",
      "runtime flow-callback invariant: TcpConnector upstream init missing prepared connection settings"),
-    ("tunnels/TcpConnector/upstream/payload.c", "handleQueueOverflow", 1, "LOGF",
-     "runtime flow-callback invariant: TcpConnector upstream payload remove idle table"),
     ("tunnels/TcpListener/downstream/fin.c", "tcplistenerTunnelDownStreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: TcpListener downstream fin remove idle table"),
-    ("tunnels/TcpListener/downstream/payload.c", "handleQueueOverflow", 1, "LOGF",
-     "runtime flow-callback invariant: TcpListener downstream payload remove idle table"),
     ("tunnels/TlsClient/upstream/init.c", "tlsclientTunnelUpStreamInit", 1, "LOGF",
      "runtime flow-callback invariant: TlsClient upstream init unreachable branch"),
     ("tunnels/UdpConnector/upstream/init.c", "udpconnectorTunnelUpStreamInit", 2, "LOGF",
@@ -240,12 +236,12 @@ MANIFEST = [
      "helper/line-state invariant: PacketsToConn admitted packet publication line died"),
     ("tunnels/SoftIpLimiter/common/helpers.c", "softiplimiterTableAdmit", 1, "LOGF",
      "runtime identity invariant: expired admission generations must never be reused"),
-    ("tunnels/TcpConnector/common/helpers.c", "tcpconnectorOnClose", 1, "LOGF",
-     "helper/line-state invariant: TcpConnector helpers remove idle table"),
+    ("tunnels/TcpConnector/common/helpers.c", "tcpconnectorInitiateClose", 1, "LOGF",
+     "helper/line-state invariant: TcpConnector idle removal on socket loss or overflow"),
     ("tunnels/TcpConnector/common/line_state.c", "tcpconnectorLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: TcpConnector line_state live idle entry"),
-    ("tunnels/TcpListener/common/helpers.c", "onClose", 1, "LOGF",
-     "helper/line-state invariant: TcpListener helpers remove idle table"),
+    ("tunnels/TcpListener/common/helpers.c", "tcplistenerInitiateClose", 1, "LOGF",
+     "helper/line-state invariant: TcpListener idle removal on socket loss or overflow"),
     ("tunnels/TcpListener/common/line_state.c", "tcplistenerLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: TcpListener line_state live idle entry"),
     ("tunnels/TcpUdpConnector/common/helpers.c", "tcpudpconnectorGetSelectedUpStreamTunnel", 1, "LOGF",

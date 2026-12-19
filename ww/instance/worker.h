@@ -32,9 +32,7 @@ typedef struct tunnel_dispatch_s
     struct line_s                  *aborts;
     wloop_deferred_t                wake;
     size_t                          count;
-    // A close triggered by a delivery can require another pass on the same exit.
-    unsigned remaining, decisions;
-    bool     driving, stopping, draining;
+    bool                            driving, stopping, draining;
 } tunnel_dispatch_t;
 
 /**

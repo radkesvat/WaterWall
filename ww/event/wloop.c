@@ -43,7 +43,6 @@ static thread_local wloop_t *normal_callback_loop;
 static thread_local unsigned callback_root_depth;
 static thread_local unsigned operation_depth;
 static thread_local bool     servicing_boundary;
-static thread_local wloop_t *notifying_loop;
 static thread_local bool     processing_events;
 
 static wloop_status_e wloopLoadStatus(const wloop_t *loop)
@@ -71,42 +70,30 @@ static bool wloopHasBoundaryWork(const wloop_t *loop)
     return loop->closing_head != NULL || loop->on_boundary != NULL;
 }
 
-bool wloopClosePending(const wloop_t *loop)
-{
-    assert(loop != NULL);
-    return loop->closing_head != NULL || notifying_loop == loop;
-}
-
 static void wloopServiceBoundary(wloop_t *loop, bool normal)
 {
     assert(loop != NULL);
     if (wloopInsideOperation() || ! wloopHasBoundaryWork(loop))
         return;
 
-    servicing_boundary  = true;
-    bool     first_pass = true;
-    unsigned passes     = 0;
-    do
+    servicing_boundary = true;
+    if (loop->closing_head != NULL)
+        wioSettleCloseBatch(loop);
+    if (normal && loop->on_boundary != NULL)
     {
-        if (loop->closing_head != NULL)
-        {
-            notifying_loop = loop;
-            wioSettleCloseBatch(loop);
-            notifying_loop = NULL;
-        }
-        if (normal && loop->on_boundary != NULL)
-        {
-            void (*service)(wloop_t *, bool) = loop->on_boundary;
-            loop->on_boundary                = NULL;
-            service(loop, first_pass);
-            first_pass = false;
-        }
-        /* Take one more snapshot for closes requested by the first
-         * notifications or deliveries. Both passes share the same quantum.
-         * Do not let a chain of closes extend a poll turn indefinitely.
-         * Exclusive startup and teardown may never enter the poller again. */
-        ++passes;
-    } while (loop->closing_head != NULL && (passes < 2 || ! processing_events || ! loop->normal_admission_open));
+        void (*service)(wloop_t *) = loop->on_boundary;
+        loop->on_boundary          = NULL;
+        service(loop);
+    }
+
+    // Cleanup can close more descriptors. Limit the extra work during polling.
+    // Exclusive startup and teardown may never enter the poller again.
+    while (loop->closing_head != NULL)
+    {
+        wioSettleCloseBatch(loop);
+        if (processing_events && loop->normal_admission_open)
+            break;
+    }
     servicing_boundary = false;
 }
 

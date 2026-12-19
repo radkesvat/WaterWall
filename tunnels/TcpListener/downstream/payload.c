@@ -2,8 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-static void handleQueueOverflow(tunnel_t *t, line_t *l, tcplistener_tstate_t *ts, tcplistener_lstate_t *ls,
-                                size_t incoming_bytes, bool charge_known, size_t incoming_charge)
+static void logQueueOverflow(tcplistener_lstate_t *ls, size_t incoming_bytes, bool charge_known, size_t incoming_charge)
 {
     const buffer_budget_cost_t used = awqGetUsage(&ls->write_queue);
     if (charge_known)
@@ -22,31 +21,12 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, tcplistener_tstate_t *ts
              "(fd=%d, incoming_bytes=%zu)",
              wioGetFD(ls->io),
              incoming_bytes);
-
-    local_idle_item_t *idle_item = ls->idle_handle;
-    ls->idle_handle              = NULL;
-    bool removed                 = localidletableRemoveIdleItem(tcplistenerGetLineIdleTable(ts, l), idle_item);
-    if (! removed)
-    {
-        LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
-        abortProgramNow(1);
-    }
-    tcpAdapterDetach(ls->io);
-    wioClose(ls->io);
-    tcplistenerInitiateClose(t, l);
 }
 
 void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tcplistener_tstate_t *ts = tunnelGetState(t);
     tcplistener_lstate_t *ls = lineGetState(l, t);
-
-    // Earlier work in this batch may already have made the socket terminal.
-    if (UNLIKELY(wioIsClosed(ls->io)))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
 
     tcplistenerApplyReadPreference(ls);
     awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(ls->io));
@@ -56,7 +36,8 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     switch (awqAdmit(&ls->write_queue, lineGetBufferPool(l), &buf))
     {
     case kAwqOverflow:
-        handleQueueOverflow(t, l, ts, ls, incoming_bytes, charge_known, incoming_charge);
+        logQueueOverflow(ls, incoming_bytes, charge_known, incoming_charge);
+        tcplistenerInitiateClose(t, l);
         return;
     case kAwqQueuedPause:
         tunnelNextUpStreamPause(t, l);
@@ -68,19 +49,16 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         break;
     }
 
-    const uint32_t bytes = sbufGetLength(buf);
-    const int nwrite = wioWrite(ls->io, buf);
-    const awq_write_result_t result = awqAfterWrite(&ls->write_queue, nwrite, bytes, wioGetWriteBufSize(ls->io));
-    if (LIKELY(result != kAwqWriteFailed))
+    const awq_write_result_t result = tcpAdapterWrite(ls->io, &ls->write_queue, buf);
+    if (UNLIKELY(result == kAwqWriteFailed))
+        return;
+    localidletableKeepIdleItemForAtleast(
+        tcplistenerGetLineIdleTable(ts, l), ls->idle_handle, ts->active_idle_timeout_ms);
+    if (result == kAwqWriteBlocked)
     {
-        localidletableKeepIdleItemForAtleast(
-            tcplistenerGetLineIdleTable(ts, l), ls->idle_handle, ts->active_idle_timeout_ms);
-        if (result == kAwqWriteBlocked)
-        {
-            const bool notify = awqTakePause(&ls->write_queue);
-            wioSetCallBackWrite(ls->io, tcplistenerOnWriteComplete);
-            if (notify)
-                tunnelNextUpStreamPause(t, l);
-        }
+        const bool notify = awqTakePause(&ls->write_queue);
+        wioSetCallBackWrite(ls->io, tcplistenerOnWriteComplete);
+        if (notify)
+            tunnelNextUpStreamPause(t, l);
     }
 }

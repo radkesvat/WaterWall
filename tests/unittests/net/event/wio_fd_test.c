@@ -568,14 +568,30 @@ static void   freeInClose(wio_t *io)
     require(callback_io != NULL && callback_io != io, "closing WIO was pooled before its callback returned");
 }
 
-static void testCloseCallback(test_env_t *env)
+static void testCloseCallback(test_env_t *env, bool terminal_write)
 {
     int    sockets[2], other[2];
     wio_t *io = socketIO(env, sockets);
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, other) == 0, "failed to create callback sockets");
     callback_fd = other[0];
-    wioSetCallBackClose(io, freeInClose);
-    wioClose(io);
+    callback_io = NULL;
+    if (terminal_write)
+    {
+        require(shutdown(sockets[1], SHUT_RD) == 0, "could not stop peer reads");
+        wioSetCallBackTerminal(io, freeInClose);
+        sbuf_t *buf = bufferpoolGetSmallBuffer(env->buffers);
+        sbufAppendBytesInPlace(buf, "x", 1);
+        wloopEnterOperation();
+        require(wioWrite(io, buf) == kWioWriteTerminal && callback_io != NULL,
+                "terminal write returned before notifying its owner");
+        require(fcntl(sockets[0], F_GETFD) >= 0, "inline free released the descriptor inside the operation");
+        wloopLeaveOperation(env->loop);
+    }
+    else
+    {
+        wioSetCallBackClose(io, freeInClose);
+        wioClose(io);
+    }
     requireClosed(sockets[0]);
     require(fcntl(other[0], F_GETFD) >= 0, "outer close closed the callback's new socket");
     wioClose(callback_io);
@@ -3395,7 +3411,8 @@ int main(void)
     testOwnedDescriptor(&env);
     testNoClose(&env);
     testFileDescriptor(&env);
-    testCloseCallback(&env);
+    testCloseCallback(&env, false);
+    testCloseCallback(&env, true);
     testWriteCallbackResult(&env);
     teardown(&env);
     return 0;

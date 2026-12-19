@@ -298,10 +298,9 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
     ls->io = io;
     weventSetUserData(io, ls);
     wioSetCallBackConnect(io, tcpconnectorOnOutBoundConnected);
-    wioSetCallBackClose(io, tcpconnectorOnClose);
+    wioSetCallBackTerminal(io, tcpconnectorOnClose);
     wioSetConnectTimeout(io, kConnectTimeoutMs);
 
-    // A refused connect publishes terminal state and owes this slot a close notification.
     discard wioConnect(io);
     return;
 
@@ -309,7 +308,7 @@ fail_io:
     wioClose(io);
 fail:
     SAFE_CLOSESOCKET(sockfd);
-    tcpconnectorInitiateClose(t, l);
+    tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
     return;
 }
 
@@ -411,5 +410,5 @@ void tcpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     return;
 
 fail:
-    tcpconnectorInitiateClose(t, l);
+    tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
 }

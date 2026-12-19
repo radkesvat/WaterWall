@@ -121,8 +121,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     Neither release clears the other hold.
 11. Check nullable constructors before assigning callbacks or accessing state.
     Close external callback admission and quiesce before reclaiming reachable state.
-    A terminal WIO stops I/O immediately. Preserve or explicitly detach its
-    callback owner until non-nested close notification.
+    A terminal WIO stops I/O immediately. Its [terminal callback](WaterWall-Docs/docs/05-devguides/runtime/event-dispatch.mdx#wio-lifetime)
+    can retire the calling slot inline. Return on `kWioWriteTerminal` without
+    touching the slot. Preserve or detach deferred cleanup owners until notification.
 12. Line scheduling transfers any buffer on every result. With a cancellation
     callback, exactly one of task or cancellation runs. Cancellation may run
     synchronously, on a foreign or teardown thread, or after logical death.

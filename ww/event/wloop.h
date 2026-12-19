@@ -432,7 +432,12 @@ WW_EXPORT void wioSetCallBackAccept(wio_t *io, waccept_cb accept_cb);
 WW_EXPORT void wioSetCallBackConnect(wio_t *io, wconnect_cb connect_cb);
 WW_EXPORT void wioSetCallBackRead(wio_t *io, wread_cb read_cb);
 WW_EXPORT void wioSetCallBackWrite(wio_t *io, wwrite_cb write_cb);
+// One close owner per WIO. Ordinary cleanup runs at the outer callback exit.
+// Tunnel owners use Terminal instead. It runs once, synchronously under control
+// authority, with I/O disabled and the descriptor pinned. It can destroy the
+// calling adapter. Either setter replaces the owner or detaches it with NULL.
 WW_EXPORT void wioSetCallBackClose(wio_t *io, wclose_cb close_cb);
+WW_EXPORT void wioSetCallBackTerminal(wio_t *io, wclose_cb close_cb);
 // get callbacks
 WW_EXPORT waccept_cb  wioGetCallBackAccept(wio_t *io);
 WW_EXPORT wconnect_cb wioGetCallBackConnect(wio_t *io);
@@ -479,12 +484,21 @@ WW_EXPORT int wioRead(wio_t *io);
 WW_EXPORT void wioPauseTcpRead(wio_t *io);
 /** While a TCP source waits for a peer, report EOF if no unread bytes precede it.
  * Preserve any data for wioRead(). Arming the watch can close the socket. */
-WW_EXPORT void wioPauseTcpReadWatchingEOF(wio_t *io);
+WW_EXPORT int wioPauseTcpReadWatchingEOF(wio_t *io);
 #define wioReadStart(io) wioRead(io)
 #define wioReadStop(io)  wioDel(io, WW_READ)
 
 // wioReadStart => wread_cb => wioReadStop
 WW_EXPORT int wioReadOnce(wio_t *io);
+
+// A failed owner write that ran the terminal callback consumes the buffer
+// and returns this result. Return immediately without touching the old owner.
+// A refusal on an open socket does not run the callback.
+enum
+{
+    kWioWriteTerminal = -2
+};
+
 // During normal operation, WIO access, writes, close and associated callbacks belong to its
 // owning event worker. Foreign producers submit through the adapter's worker-message interface;
 // serialization or target-loop admission does not transfer WIO ownership. Exclusive startup,
@@ -525,6 +539,7 @@ WW_EXPORT int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after);
 //            send-buffer pressure (ENOBUFS); a successfully sent zero-length
 //            datagram also returns 0. Either way the buffer is consumed and
 //            must not be retried.
+//         kWioWriteTerminal: socket lost and terminal owner notified inline.
 //         -1: permanent error, invalid socket or refusal. A terminal socket
 //             preserves its original error.
 // Linux UDP splice sends validate total datagram size, retain prefix/body with MORE,
@@ -538,11 +553,10 @@ WW_EXPORT int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_ad
 WW_EXPORT int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr);
 
 // Owner-local close. Accepted output may drain under a single deadline. On
-// terminal close, new I/O stops immediately and the owner loop queues one
-// control notification. It runs after the outer callback, including its whole
-// batch, with the original descriptor still valid. A direct owner close outside
-// callbacks and protected operations may settle before returning. Keep the
-// callback context alive through notification or detach and settle it explicitly.
+// terminal close, I/O stops and a terminal owner runs immediately. The loop
+// settles a deferred close owner and releases the descriptor after the outer
+// callback or operation. A direct owner close may settle before returning.
+// Keep the owner valid until notified or detach and settle it explicitly.
 WW_EXPORT int wioClose(wio_t *io);
 // Record a terminal socket error for the close callback and discard any pending writes.
 WW_EXPORT int wioCloseWithError(wio_t *io, int error);

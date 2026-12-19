@@ -91,28 +91,14 @@ static void udpconnectorPacketDnsRequestUnlink(udpconnector_lstate_t *ls, udpcon
 static bool udpconnectorWriteUsingBinding(line_t *l, udpconnector_tstate_t *ts, udpconnector_lstate_t *ls,
                                           udpconnector_binding_t *binding, sbuf_t *buf)
 {
-    assert(udpconnectorBindingCanSend(binding));
+    assert(binding->active && wioIsOpened(binding->socket->io));
     assert(ls->idle_handle != NULL);
 
     localidletableKeepIdleItemForAtleast(udpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kUdpKeepExpireTime);
 
-    if (LIKELY(wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr) >= 0))
-        return true;
-
-    /* A direct DNS completion can have settled close on this write's
-     * return. Its request still pins the allocation, but all links are
-     * gone. Inside a callback a terminal socket still owns its bindings. */
-    if (ls->bindings_head == NULL)
-        return false;
-    udpconnector_pool_socket_t *sock = binding->socket;
-    if (! wioIsClosed(sock->io))
-        return true; // One datagram failed. The socket remains usable.
-
-    /* Stop admission on every affected line now, including sends which
-     * would otherwise select a different socket in packet balance mode.
-     * The close notification detaches their resources before any Finish. */
-    c_foreach(it, udpconnector_peer_binding_map, sock->peer_map) it.ref->second->ls->socket_lost = true;
-    return false;
+    /* A terminal write frees the binding and the DNS queue inline. A single
+     * dropped datagram leaves both available to the rest of the batch. */
+    return wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr) != kWioWriteTerminal;
 }
 
 static udpconnector_binding_t *udpconnectorSelectSendBinding(tunnel_t *t, line_t *l, udpconnector_tstate_t *ts,
@@ -122,7 +108,7 @@ static udpconnector_binding_t *udpconnectorSelectSendBinding(tunnel_t *t, line_t
     {
         udpconnector_binding_t *binding = ls->fixed_binding;
         assert(binding != NULL && binding->active);
-        return udpconnectorBindingCanSend(binding) ? binding : NULL;
+        return binding;
     }
 
     return udpconnectorAcquireBinding(t, l, ls, peer_addr);

@@ -328,8 +328,7 @@ udpconnector_worker_pool_t *udpconnectorGetLineWorkerPool(udpconnector_tstate_t 
 udpconnector_pool_socket_t *udpconnectorPoolSocketCreate(tunnel_t *t, udpconnector_worker_pool_t *pool, int family);
 void                        udpconnectorPoolSocketRetire(udpconnector_pool_socket_t *sock);
 
-/* Borrows an active binding; Closing refuses sends, Draining preserves them. */
-bool                    udpconnectorBindingCanSend(const udpconnector_binding_t *binding);
+/* A terminal socket detaches all bindings inline. Draining preserves existing bindings. */
 udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
                                                    const sockaddr_u *peer_addr);
 

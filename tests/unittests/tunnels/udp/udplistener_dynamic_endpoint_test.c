@@ -910,7 +910,7 @@ static void retireStaticFixtureSocket(wio_t *io)
 {
     udpsock_t *socket = weventGetUserdata(io);
     weventSetUserData(io, NULL);
-    wioSetCallBackClose(io, NULL);
+    wioSetCallBackTerminal(io, NULL);
     udpsockRetire(socket);
 }
 
@@ -942,7 +942,7 @@ static void testStaticSpliceRetirement(void)
         local_idle_table_t *tables[2] = {0};
         udpsock_t           socket = {.io = io, .idle_tables = tables, .listener_fd = wioGetFD(io), .owner_slot = &io};
         weventSetUserData(io, &socket);
-        wioSetCallBackClose(io, retireStaticFixtureSocket);
+        wioSetCallBackTerminal(io, retireStaticFixtureSocket);
         sockaddr_u peer;
         sockaddrSetIpAddressPort(&peer, "127.0.0.1", 32001);
         sockaddr_u local;
@@ -960,7 +960,7 @@ static void testStaticSpliceRetirement(void)
         }
         discard tosSetCurrentWorker(0);
         udp_test_retire_send = true;
-        twfRequire(wioWriteDatagram(io, udpTestSplicePayload(env.pools[0]), &peer) == -1,
+        twfRequire(wioWriteDatagram(io, udpTestSplicePayload(env.pools[0]), &peer) == kWioWriteTerminal,
                    "static retirement injection");
         twfRequire(io == NULL && socket.io == NULL && udpsockIsRetired(&socket),
                    "static WIO slots survived retirement");
@@ -1003,7 +1003,7 @@ static void testStaticSpliceRetirement(void)
     }
 }
 
-static void dynamicFinishBeforeNotification(wevent_t *event)
+static void dynamicCloseBeforeQueuedFinish(wevent_t *event)
 {
     udplistener_test_fixture_t     *fixture = weventGetUserdata(event);
     line_t                         *line    = fixture->accepted_line;
@@ -1012,13 +1012,14 @@ static void dynamicFinishBeforeNotification(wevent_t *event)
     twfRequire(ep != NULL && ep->line == line, "missing active dynamic association");
     wio_t *io = ep->wio;
     tunnelPrevDownStreamPayload(fixture->next, line, udpTestSplicePayload(fixture->env.pool));
-    twfRequire(wioIsClosed(io) && wioGetFD(io) >= 0 &&
-                   udplistenerFindDynamicEndpoint(fixture->listener, ep->handle) == NULL &&
+    twfRequire(wioIsClosed(io) && wioGetFD(io) >= 0 && weventGetUserdata(io) == NULL &&
+                   ! lineTunnelIsAttached(line, fixture->listener) && tunnelDispatchHasFeedback(line) &&
+                   udplistenerFindDynamicEndpoint(fixture->listener, fixture->reentrant_close_handle) == NULL &&
                    ! fixture->provider.get_line_info(fixture->listener, line, &(udplistener_dynamic_line_info_t) {0}),
-               "pending dynamic close still authorized endpoint reuse");
+               "terminal write did not retire the dynamic endpoint before queuing Finish");
     tunnelCloseFrom(fixture->next, line, NULL);
-    twfRequire(! lineIsAlive(line) && ep->line == NULL && fixture->accepted_finish_calls == 0,
-               "dynamic Finish failed to detach before notification");
+    twfRequire(! lineIsAlive(line) && fixture->accepted_finish_calls == 0,
+               "competing close reflected the pending upstream Finish");
 }
 
 static void testDynamicSpliceRetirement(bool finish_first)
@@ -1046,7 +1047,7 @@ static void testDynamicSpliceRetirement(bool finish_first)
     if (finish_first)
     {
         f.reentrant_close_handle = result.handle;
-        wevent_t event           = {.cb = dynamicFinishBeforeNotification, .userdata = &f};
+        wevent_t event           = {.cb = dynamicCloseBeforeQueuedFinish, .userdata = &f};
         twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0,
                    "failed to dispatch dynamic retirement");
     }

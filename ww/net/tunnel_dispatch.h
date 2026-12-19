@@ -6,7 +6,7 @@
  * The queue remains in the worker inventory until its lines are settled. */
 enum
 {
-    // Close passes at one eligible callback exit share this budget.
+    // Each eligible exit has separate budgets for deliveries and decisions.
     // Only the scheduled fairness wake can resume a yielded suffix.
     kTunnelDispatchQuantum = 64
 };

@@ -49,7 +49,7 @@ udplistener_dynamic_endpoint_t *udplistenerFindDynamicEndpoint(tunnel_t         
                                                                udplistener_dynamic_endpoint_handle_t handle)
 {
     udplistener_dynamic_endpoint_t *ep = lookupDynamicEndpoint(t, handle);
-    if (ep == NULL || ep->state == kDynamicEndpointRetiring || (ep->wio != NULL && wioIsClosed(ep->wio)))
+    if (ep == NULL || ep->state == kDynamicEndpointRetiring)
         return NULL;
     return ep;
 }
@@ -59,7 +59,6 @@ static void udplistenerOnDynamicEndpointClose(wio_t *io)
     udplistener_dynamic_endpoint_t *ep = weventGetUserdata(io);
     weventSetUserData(io, NULL);
     wioSetCallBackRead(io, NULL);
-    wioSetCallBackClose(io, NULL);
     ep->wio = NULL;
     udplistenerRetireDynamicEndpoint(ep);
 }
@@ -174,7 +173,7 @@ bool udplistenerDynamicEndpointOpen(tunnel_t *t, wid_t wid, const udplistener_dy
         return false;
     }
 
-    wioSetCallBackClose(wio, udplistenerOnDynamicEndpointClose);
+    wioSetCallBackTerminal(wio, udplistenerOnDynamicEndpointClose);
     res_out->handle           = ep->handle;
     res_out->bound_local_addr = ep->bound_local_addr;
     res_out->bound_local_port = ep->bound_local_port;
@@ -222,7 +221,7 @@ void udplistenerQuiesceDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
         ep->wio   = NULL;
         weventSetUserData(io, NULL);
         wioSetCallBackRead(io, NULL);
-        wioSetCallBackClose(io, NULL);
+        wioSetCallBackTerminal(io, NULL);
         wioClose(io);
     }
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ep->close_wake);
@@ -263,8 +262,9 @@ static void closeDynamicLine(void *userdata)
     tunnelCloseFrom(ep->tunnel, ep->line, udplistenerLinestateDestroy);
 }
 
-/* WIO close runs after the current callback returns. Worker Stop also
- * enters here and must settle the inventory even if a wake was canceled. */
+/* Terminal notification can run inside a downstream write. The listener
+ * retires immediately and its upstream Finish follows dispatch ordering.
+ * Worker Stop also settles the inventory after a canceled wake. */
 void udplistenerRetireDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
 {
     ep->state = kDynamicEndpointRetiring;

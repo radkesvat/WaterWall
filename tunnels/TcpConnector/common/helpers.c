@@ -29,9 +29,21 @@ local_idle_table_t *tcpconnectorGetLineIdleTable(tcpconnector_tstate_t *ts, line
     return table;
 }
 
-/* The socket and idle item have already detached. */
+/* A registered adapter owns the idle item until it detaches. The loop
+ * still owns descriptor release if the socket is already terminal. */
 void tcpconnectorInitiateClose(tunnel_t *t, line_t *l)
 {
+    tcpconnector_lstate_t *ls   = lineGetState(l, t);
+    tcpconnector_tstate_t *ts   = tunnelGetState(t);
+    local_idle_item_t     *item = ls->idle_handle;
+    ls->idle_handle             = NULL;
+    if (UNLIKELY(! localidletableRemoveIdleItem(tcpconnectorGetLineIdleTable(ts, l), item)))
+    {
+        LOGF("TcpConnector: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
+        abortProgramNow(1);
+    }
+    tcpAdapterDetach(ls->io);
+    wioClose(ls->io);
     tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
 }
 
@@ -40,26 +52,10 @@ void tcpconnectorOnClose(wio_t *io)
     tcpconnector_lstate_t *ls = (tcpconnector_lstate_t *) (weventGetUserdata(io));
     assert(ls != NULL && ls->io == io);
     LOGD("TcpConnector: received close for FD:%x ", wioGetFD(io));
-    tcpAdapterDetach(io);
-
-    line_t                *l  = ls->line;
-    tunnel_t              *t  = ls->tunnel;
-    tcpconnector_tstate_t *ts = tunnelGetState(t);
-
+    line_t *l = ls->line;
     if (lineIsFallback(l) && wioHasPeerWriteShutdown(io) && wioGetError(io) == 0)
-    {
         lineMarkPeerWriteShutdown(l);
-    }
-
-    local_idle_item_t *idle_item = ls->idle_handle;
-    ls->idle_handle              = NULL;
-    bool removed                 = localidletableRemoveIdleItem(tcpconnectorGetLineIdleTable(ts, l), idle_item);
-    if (! removed)
-    {
-        LOGF("TcpConnector: failed to remove idle item for FD:%x ", wioGetFD(io));
-        abortProgramNow(1);
-    }
-    tcpconnectorInitiateClose(t, l);
+    tcpconnectorInitiateClose(ls->tunnel, l);
 }
 
 static void onRecv(wio_t *io, sbuf_t *buf)
@@ -78,7 +74,7 @@ static void onRecv(wio_t *io, sbuf_t *buf)
 static void releaseWritePause(void *userdata)
 {
     tcpconnector_lstate_t *ls = userdata;
-    if (wioIsOpened(ls->io) && wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
+    if (wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
         tunnelPrevDownStreamResume(ls->tunnel, ls->line);
 }
 
@@ -114,17 +110,12 @@ void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
     }
 
     tcpconnectorApplyReadPreference(lstate);
-    if (! lstate->read_paused)
-    {
-        if (UNLIKELY(wioRead(lstate->io) != 0))
-        {
-            return;
-        }
-    }
+    if (! lstate->read_paused && wioRead(upstream_io) != 0)
+        return;
 
     const awq_write_result_t result =
         tcpAdapterDrainWrites(upstream_io, &lstate->write_queue, tcpconnectorOnWriteComplete);
-    if (UNLIKELY(result == kAwqWriteFailed || wioIsClosed(upstream_io)))
+    if (result == kAwqWriteFailed)
         return;
 
     // Transport readiness is independent of application write backpressure.
@@ -147,7 +138,8 @@ void tcpconnectorOnWriteComplete(wio_t *io)
     awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(io));
     if (! wioCheckWriteComplete(io))
         return;
-    if (tcpAdapterDrainWrites(io, &ls->write_queue, tcpconnectorOnWriteComplete) == kAwqWriteComplete)
+    const awq_write_result_t result = tcpAdapterDrainWrites(io, &ls->write_queue, tcpconnectorOnWriteComplete);
+    if (result == kAwqWriteComplete)
         resumeAfterWrites(ls);
 }
 
@@ -166,5 +158,5 @@ void tcpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
     LOGW("TcpConnector: expired 1 tcp connection on FD:%x ", wioGetFD(ls->io));
     tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
     wioClose(ls->io);
-    tcpconnectorInitiateClose(t, l);
+    tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
 }

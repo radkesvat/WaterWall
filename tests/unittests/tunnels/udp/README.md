@@ -12,8 +12,9 @@ datagrams before Est feedback, then change the live route. Check the original
 route and sender for each delivered datagram, or complete disposal on Pause,
 Finish or socket loss. Pause followed by Resume must still discard earlier
 input. A DNS completion must preserve its own pressure if a queued datagram
-opens another lookup. A poisoned shared socket rejects sends from all of its
-bindings before the close callback can retire the group.
+opens another lookup. A terminal write detaches every binding on the shared
+socket before returning. The failed line queues Finish and its siblings
+have pending cleanup even while the descriptor remains reserved.
 
 Use the real [managed line fixture](../../../support/c/fixtures/managed_lines.h)
 for flow. The source publishes a normal line and observes it through close.

@@ -227,10 +227,39 @@ static void caseCallbackQuanta(twf_worker_env_t *env)
 
 static void recordFeedbackClose(wio_t *io)
 {
-    // Submitting tunnel work here would rearm the dispatcher and hide a missed pass.
     twfRequire(wioIsClosed(io) && ! wloopCurrentThreadInNormalCallback(boundary.env->loop),
                "close notification ran under normal authority");
+    wioSetCallBackClose(io, NULL);
     ++boundary.notifications;
+}
+
+static void caseDetachedClose(twf_worker_env_t *env)
+{
+    twfSetCase("descriptor release alone does not block unrelated tunnel work");
+    boundary = (boundary_trace_t) {.env = env, .quiet = createLine(path[kA])};
+    tunnelNextUpStreamInit(path[kA], boundary.quiet);
+    int pair[2];
+    twfRequire(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair failed");
+    wio_t *first  = wioGet(env->loop, pair[0]);
+    wio_t *second = wioGet(env->loop, pair[1]);
+    twfRequire(first && second, "could not adopt both sockets");
+    wloopEnterOperation();
+    wioClose(first);
+    wioSetCallBackClose(second, recordFeedbackClose);
+    wioClose(second);
+    twfRequire(! tunnelDispatchHasFeedback(boundary.quiet) && tunnelDispatchCanStartBatch(boundary.quiet),
+               "pending socket cleanup blocked a quiet line");
+    wioSetCallBackClose(second, NULL);
+    twfRequire(! tunnelDispatchHasFeedback(boundary.quiet) && tunnelDispatchCanStartBatch(boundary.quiet) &&
+                   wioGetFD(first) == pair[0] && wioGetFD(second) == pair[1],
+               "detached sockets blocked a quiet line or released descriptors early");
+    wloopLeaveOperation(env->loop);
+    twfRequire(! boundary.notifications && wioGetFD(first) == -1 && wioGetFD(second) == -1,
+               "detached close notified the old owner or retained a descriptor");
+    wioFree(first);
+    wioFree(second);
+    closeHere(path[kA], boundary.quiet);
+    checkDeath(boundary.quiet);
 }
 
 static void retireFeedbackSocket(void)
@@ -241,8 +270,10 @@ static void retireFeedbackSocket(void)
     twfRequire(wioIsOpened(io), "could not adopt feedback socket");
     close(pair[1]);
     wioSetCallBackClose(io, recordFeedbackClose);
+    const unsigned before = boundary.notifications;
     wioFree(io);
-    twfRequire(wloopClosePending(boundary.env->loop), "socket close interrupted dispatch");
+    twfRequire(boundary.notifications == before && ! tunnelDispatchHasFeedback(boundary.quiet),
+               "socket cleanup interrupted dispatch or blocked unrelated feedback");
 }
 
 static void deliverBusyPause(tunnel_t *t, line_t *line)
@@ -258,10 +289,12 @@ static void countQuietDecision(void *userdata)
 {
     observeOwner();
     twfRequire(userdata == boundary.quiet && tunnelDispatchCanStartBatch(boundary.quiet),
-               "quiet decision ran before close settlement");
+               "quiet decision could not start a batch");
     if (boundary.feedback_case == kCloseDuringFifo)
-        twfRequire(boundary.notifications == 1 && boundary.delivered == kTunnelDispatchQuantum,
-                   "quiet decision missed the first close pass");
+        twfRequire(boundary.notifications == 0 && boundary.delivered == kTunnelDispatchQuantum,
+                   "quiet decision waited for cleanup after the FIFO yielded");
+    if (boundary.feedback_case == kCloseDuringFeedback && boundary.decisions == 1)
+        twfRequire(! boundary.notifications, "socket cleanup ran between ready decisions");
     ++boundary.decisions;
     if (boundary.feedback_case == kCloseDuringFeedback && boundary.decisions == 1)
         retireFeedbackSocket();
@@ -281,8 +314,8 @@ static void submitFeedbackBurst(wevent_t *ev)
 static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
 {
     const char *const cases[] = {
-        [kCloseDuringFifo]     = "quiet feedback after close with a yielded FIFO",
-        [kCloseDuringFeedback] = "a close during feedback shares both budgets",
+        [kCloseDuringFifo]     = "a quiet line can decide while a yielded FIFO awaits socket cleanup",
+        [kCloseDuringFeedback] = "socket cleanup leaves ready decisions and both budgets intact",
         [kFeedbackOnly]        = "exhausted feedback waits for the fairness wake",
     };
     twfSetCase(cases[mode]);
@@ -310,8 +343,7 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
         const unsigned delivered = min(n + quantum, busy);
         const unsigned decisions = min(n + quantum, quiet);
         const unsigned closes    = mode == kCloseDuringFifo ? delivered / quantum : (mode == kCloseDuringFeedback);
-        twfRequire(boundary.notifications == closes && ! wloopClosePending(env->loop),
-                   "socket notification missed its close pass");
+        twfRequire(boundary.notifications == closes, "socket notification missed its close pass");
         twfRequire(boundary.delivered == delivered && linePendingDispatchCount(boundary.carrier) == busy - delivered,
                    "close pass granted another FIFO quantum");
         twfRequire(linePendingDispatchCount(boundary.quiet) == 0, "quiet line acquired a backlog");
@@ -327,29 +359,33 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
     path[kB]->fnPayloadU = observeUp;
 }
 
-static void notifyTerminal(wio_t *io)
+static void retireSocketOwner(wio_t *io)
 {
-    const unsigned i  = boundary.notifications++;
-    const int      fd = wioGetFD(io);
-    twfRequire(i < 2 && fd == boundary.descriptors[i] && wioIsClosed(io) && ! wioIsOpened(io) &&
+    line_t   *line = wioGetContext(io);
+    const int fd   = wioGetFD(io);
+    twfRequire(line == boundary.carrier && fd == boundary.descriptors[0] && wioIsClosed(io) && ! wioIsOpened(io) &&
                    wioGet(boundary.env->loop, fd) == NULL && fcntl(fd, F_GETFD) != -1,
-               "notification lost its descriptor or allowed new work");
-    twfRequire(boundary.returned && ! wloopCurrentThreadInNormalCallback(boundary.env->loop) &&
-                   boundary.env->worker.dispatch.active == NULL && ! boundary.env->worker.dispatch.driving,
-               "notification interrupted active tunnel work or inherited normal authority");
-    if (i == 0)
-    {
-        twfRecord(&events, 'c');
-        closeHere(path[kB], boundary.carrier);
-        twfRequire(! admission.commits && ! admission.settlements,
-                   "the terminal owner drained the earlier grant inside its close callback");
-    }
-    else
-    {
-        twfRequire(admission.delivered && admission.settlements == 1, "second close interrupted grant settlement");
-        twfRecord(&events, 's');
-    }
-    wioFree(io);
+               "terminal owner lost its descriptor or allowed new work");
+    twfRequire(! boundary.returned && ! boundary.notifications &&
+                   ! wloopCurrentThreadInNormalCallback(boundary.env->loop),
+               "terminal notification was late, repeated or inherited normal authority");
+    ++boundary.notifications;
+    twfRecord(&events, 'c');
+    wioSetContext(io, NULL);
+    twfRequire(! tunnelDispatchHasFeedback(boundary.quiet) && ! tunnelDispatchCanStartBatch(boundary.quiet),
+               "an active terminal callback confused traversal and per-line feedback");
+    closeHere(path[kB], line);
+}
+
+static void observeSocketCleanup(wio_t *io)
+{
+    const int fd = wioGetFD(io);
+    twfRequire(boundary.notifications == 1 && fd == boundary.descriptors[1] && wioIsClosed(io) &&
+                   fcntl(fd, F_GETFD) != -1 && ! wloopCurrentThreadInNormalCallback(boundary.env->loop),
+               "deferred socket cleanup lost its descriptor or inherited normal authority");
+    twfRequire(admission.delivered && admission.settlements == 1, "socket cleanup interrupted grant settlement");
+    ++boundary.notifications;
+    twfRecord(&events, 's');
 }
 
 static void finalInput(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -366,11 +402,14 @@ static void requestTerminal(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     twfRequire(checkedInput(t, line, false, buf) == kTunnelPayloadQueued && admission.marker,
                "final payload was not admitted in order");
-    wioClose(boundary.first);
-    twfRequire(wioIsClosed(boundary.first) && ! boundary.notifications && ! admission.commits,
-               "terminal state or callback protection was lost");
-    checkProtectedState(t, line);
     twfRecord(&events, 't');
+    wioClose(boundary.first);
+    // The test owns an observation reference. B has retired and its reverse
+    // Finish must wait behind the final payload already addressed to A.
+    twfRequire(boundary.notifications == 1 && ! lineTunnelIsAttached(line, t) && ! admission.commits &&
+                   linePendingDispatchCount(line) == 2 && tunnelDispatchHasFeedback(line) &&
+                   wioGetFD(boundary.first) == boundary.descriptors[0],
+               "terminal owner did not retire inline or drained the reverse queue early");
     boundary.returned = true;
 }
 
@@ -378,7 +417,9 @@ static void requestTerminalInWake(wevent_t *ev)
 {
     discard ev;
     tunnelNextUpStreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'x'));
-    twfRequire(! boundary.notifications && ! admission.commits, "direct traversal exit interrupted a wake");
+    twfRequire(boundary.notifications == 1 && ! admission.commits &&
+                   wloopCurrentThreadInNormalCallback(boundary.env->loop),
+               "direct traversal exit interrupted a wake or lost normal authority");
     twfRecord(&events, 'w');
 }
 
@@ -395,17 +436,20 @@ static void caseSocketAndFifo(twf_worker_env_t *env)
     path[kB]->fnPayloadU = requestTerminal;
     for (unsigned wake = 0; wake < 2; ++wake)
     {
-        twfSetCase("a terminal socket cannot interrupt an earlier grant, its settlement or ordered Finish");
+        twfSetCase("terminal owner retires inline and reverse Finish follows the earlier grant");
         events    = (twf_trace_t) {0};
         admission = (admission_trace_t) {0};
         boundary  = (boundary_trace_t) {.env = env, .carrier = createLine(path[kA])};
         tunnelNextUpStreamInit(path[kA], boundary.carrier);
+        boundary.quiet = createLine(path[kA]);
+        tunnelNextUpStreamInit(path[kA], boundary.quiet);
         twfRequire(socketpair(AF_UNIX, SOCK_STREAM, 0, boundary.descriptors) == 0, "socketpair failed");
         boundary.first  = wioGet(env->loop, boundary.descriptors[0]);
         boundary.second = wioGet(env->loop, boundary.descriptors[1]);
         twfRequire(boundary.first && boundary.second, "missing socket owner");
-        wioSetCallBackClose(boundary.first, notifyTerminal);
-        wioSetCallBackClose(boundary.second, notifyTerminal);
+        wioSetContext(boundary.first, boundary.carrier);
+        wioSetCallBackTerminal(boundary.first, retireSocketOwner);
+        wioSetCallBackClose(boundary.second, observeSocketCleanup);
         if (wake)
         {
             wloop_deferred_t fresh = {0};
@@ -416,10 +460,14 @@ static void caseSocketAndFifo(twf_worker_env_t *env)
         }
         else
             tunnelNextUpStreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'x'));
-        twfRequireEqualText(events.seq, wake ? "twcxCDEAsd" : "tcxCDEAs", "final payload and Finish reordered");
+        // C, D and E can finish inline, while A must receive x before Finish.
+        twfRequireEqualText(events.seq, wake ? "tcCDEwxAsd" : "tcCDExAs", "final payload and Finish reordered");
         twfRequire(boundary.notifications == 2 && fcntl(boundary.descriptors[1], F_GETFD) == -1 && errno == EBADF,
                    "terminal descriptor release incomplete");
+        wioFree(boundary.first);
         checkDeath(boundary.carrier);
+        closeHere(path[kA], boundary.quiet);
+        checkDeath(boundary.quiet);
     }
     path[kA]->fnPayloadD = payloadDown;
     path[kB]->fnPayloadU = observeUp;

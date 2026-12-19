@@ -639,8 +639,9 @@ static inline bool tunnelNeighborIsAttached(tunnel_t *self, line_t *line, bool u
     return self->line_ops->neighbor_attached(self, line, upstream);
 }
 
-/* An independent producer needs a quiet line before its next write or
- * releasing a hold. A pending socket loss can still produce Finish. */
+/* HasFeedback tests this line's queued deliveries. CanStartBatch also
+ * requires a live line, open dispatch and no active traversal or FIFO drive.
+ * The producer still checks its own slot, resources and pressure. */
 bool tunnelDispatchHasFeedback(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
 

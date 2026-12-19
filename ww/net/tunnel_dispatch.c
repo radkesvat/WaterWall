@@ -427,16 +427,15 @@ static tunnel_t *resolveTarget(tunnel_t *start, const line_t *line, bool upstrea
 
 bool tunnelDispatchHasFeedback(const line_t *line)
 {
-    const worker_t *worker = dispatchWorker(line);
-    return linePendingDispatchCount(line) != 0 || wloopClosePending(worker->loop);
+    discard dispatchWorker(line);
+    return linePendingDispatchCount(line) != 0;
 }
 
 bool tunnelDispatchCanStartBatch(const line_t *line)
 {
-    const worker_t          *worker   = dispatchWorker(line);
-    const tunnel_dispatch_t *dispatch = &worker->dispatch;
+    const tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
     return ! dispatch->stopping && lineIsAlive(line) && ! line->aborting && dispatch->active == NULL &&
-           ! dispatch->driving && linePendingDispatchCount(line) == 0 && ! wloopClosePending(worker->loop);
+           ! dispatch->driving && linePendingDispatchCount(line) == 0;
 }
 
 static void discardPayload(line_t *line, sbuf_t *payload)
@@ -874,7 +873,7 @@ static void deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line
     appendEntry(dispatch, entry);
 }
 
-static void dispatchBoundary(wloop_t *loop, bool first_pass);
+static void dispatchBoundary(wloop_t *loop);
 
 /* A fresh worker or line starts zeroed. Park waiters beside their own
  * backlog, so a busy line does not block or repeatedly wake a quiet one. */
@@ -1080,10 +1079,13 @@ static void drive(void *userdata)
     wloop_t           *loop     = worker->loop;
     assert(currentThreadOwnsWorker(worker->wid) && dispatch->active == NULL && ! dispatch->driving);
     const bool cleanup = wloopIsQuiescing(loop) && ! dispatch->stopping;
+    /* A fresh root may decide for a quiet line while the FIFO awaits its wake. */
+    unsigned remaining = wloopDeferPending(&dispatch->wake) ? 0 : kTunnelDispatchQuantum;
+    unsigned decisions = kTunnelDispatchQuantum;
     for (;;)
     {
         dispatch->driving = true;
-        while ((dispatch->aborts != NULL || dispatch->head != NULL) && (dispatch->stopping || dispatch->remaining != 0))
+        while ((dispatch->aborts != NULL || dispatch->head != NULL) && (dispatch->stopping || remaining != 0))
         {
             /* Exclusive teardown can settle a late rejection or forward
              * final bytes. Never consume a previously queued ordinary event. */
@@ -1092,7 +1094,7 @@ static void drive(void *userdata)
                 (next->line->is_packet_line || next->kind != kTunnelFlowFin))
                 break;
             if (! dispatch->stopping)
-                --dispatch->remaining;
+                --remaining;
             if (dispatch->aborts != NULL)
                 settleAbort(dispatch);
             else
@@ -1101,24 +1103,17 @@ static void drive(void *userdata)
         dispatch->driving = false;
         /* A decision is an independent producer, so CanStartBatch must be
          * usable here. Its own submissions share this pass's remaining quota. */
-        if (dispatch->stopping || cleanup || dispatch->decisions == 0 ||
-            ! hasFeedbackWaiters(&dispatch->feedback_ready) || wloopClosePending(loop))
+        if (dispatch->stopping || cleanup || decisions == 0 || ! hasFeedbackWaiters(&dispatch->feedback_ready))
             break;
-        --dispatch->decisions;
+        --decisions;
         runFeedback(dispatch);
     }
     loop->on_boundary = NULL;
-    if (! dispatch->stopping && ! cleanup)
+    if (! dispatch->stopping && ! cleanup &&
+        (dispatch->head != NULL || dispatch->aborts != NULL || hasFeedbackWaiters(&dispatch->feedback_ready)))
     {
-        const bool feedback_ready = hasFeedbackWaiters(&dispatch->feedback_ready);
-        if (dispatch->head != NULL || dispatch->aborts != NULL || (dispatch->decisions == 0 && feedback_ready))
-        {
-            if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
-                dispatch->stopping = true;
-        }
-        // A yielded FIFO can still have independent decisions waiting for the next close pass.
-        if (! dispatch->stopping && dispatch->decisions != 0 && feedback_ready)
-            loop->on_boundary = dispatchBoundary;
+        if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
+            dispatch->stopping = true;
     }
     if (dispatch->head == NULL && dispatch->hops != NULL)
     {
@@ -1211,7 +1206,7 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_t *dispatch, tunnel_t 
     return delivered ? kTunnelPayloadInline : kTunnelPayloadRefused;
 }
 
-static void dispatchBoundary(wloop_t *loop, bool first_pass)
+static void dispatchBoundary(wloop_t *loop)
 {
     worker_t *worker = tryGetCurrentWorker();
     if (UNLIKELY(worker == NULL || worker->loop != loop))
@@ -1226,11 +1221,6 @@ static void dispatchBoundary(wloop_t *loop, bool first_pass)
         if (dispatch->draining)
             drive(worker);
         return;
-    }
-    if (first_pass)
-    {
-        dispatch->remaining = wloopDeferPending(&dispatch->wake) ? 0 : kTunnelDispatchQuantum;
-        dispatch->decisions = kTunnelDispatchQuantum;
     }
     if (wloopIsQuiescing(loop))
         drive(worker); // Only ordered cleanup, without granting normal authority.

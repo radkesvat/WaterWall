@@ -895,9 +895,9 @@ static void unexpectedAdapterWrite(wio_t *io)
 static void adapterFailureClose(wio_t *io)
 {
     adapter_failure_t *state = wioGetContext(io);
-    require(state->returned && ! state->finish && state->closes++ == 0 && wioGetFD(io) == state->fd &&
+    require(! state->returned && ! state->finish && state->closes++ == 0 && wioGetFD(io) == state->fd &&
                 awqGetUsage(&state->queue).charge == state->charge,
-            "adapter close lost its active reservation or interrupted the drain");
+            "terminal adapter close missed the active write reservation");
     tcpAdapterDetach(io);
     awqDestroy(&state->queue);
 }
@@ -907,7 +907,7 @@ static void drainAdapterOnAccept(wio_t *io)
     adapter_failure_t *state = wioGetContext(io);
     buffer_pool_t     *pool  = io->loop->bufpool;
     state->fd                = wioGetFD(io);
-    wioSetCallBackClose(io, adapterFailureClose);
+    wioSetCallBackTerminal(io, adapterFailureClose);
     wioSetCallBackWrite(io, unexpectedAdapterWrite);
     awqInit(&state->queue, true);
     sbuf_t *buf = makeFilledBuffer(pool, 'A', 1);
@@ -917,19 +917,22 @@ static void drainAdapterOnAccept(wio_t *io)
     require(awqAdmit(&state->queue, pool, &buf) == kAwqQueuedPause, "adapter did not latch Pause");
 
     wioIocpTestSetDirectStreamSendHook(sendAdapterPrefix);
-    const awq_write_result_t result = tcpAdapterDrainWrites(io, &state->queue, unexpectedAdapterWrite);
-    wioIocpTestSetDirectStreamSendHook(NULL);
-    const buffer_budget_cost_t usage = awqGetUsage(&state->queue);
-    require(result == kAwqWriteFailed && wioIsClosed(io) && wioGetWriteBufSize(io) == 0 &&
-                usage.bytes == kAwqPauseThreshold && usage.charge == state->charge && ! awqTakeResume(&state->queue) &&
-                wioRead(io) != 0 && wioGetIocpLiveRecords(io) == 0 && state->closes == 0,
-            "failed adapter drain released pressure, started a receive or settled before callback exit");
     if (state->finish)
     {
-        // Incoming Finish detaches the adapter before pending close delivery.
+        // Finish detaches the owner before flushing its remaining output.
         tcpAdapterDetachAndFlush(io, &state->queue);
         awqDestroy(&state->queue);
     }
+    else
+    {
+        require(tcpAdapterDrainWrites(io, &state->queue, unexpectedAdapterWrite) == kAwqWriteFailed &&
+                    state->closes == 1,
+                "failed drain returned before the terminal owner settled the queue");
+    }
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    require(wioIsClosed(io) && wioGetFD(io) == state->fd && wioGetWriteBufSize(io) == 0 && wioRead(io) != 0 &&
+                wioGetIocpLiveRecords(io) == 0,
+            "failed adapter drain released its descriptor early or started a receive");
     wioFree(io);
     state->returned = true;
 }

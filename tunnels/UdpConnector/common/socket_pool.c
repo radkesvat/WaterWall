@@ -245,10 +245,9 @@ udpconnector_pool_socket_t *udpconnectorPoolSocketCreate(tunnel_t *t, udpconnect
         return NULL;
     }
 
-    /* Event dispatch cannot interleave on this worker before the current
-     * callback returns. Install close ownership only after read arming has
-     * succeeded, then publish the fully usable socket in the pool registry. */
-    wioSetCallBackClose(io, udpconnectorOnSocketClose);
+    /* A failed read registration can close the WIO inline. The terminal
+     * owner requires a published socket, so install it only after success. */
+    wioSetCallBackTerminal(io, udpconnectorOnSocketClose);
     udpconnectorPoolSocketLink(sock);
 
     return sock;
@@ -267,7 +266,7 @@ void udpconnectorPoolSocketRetire(udpconnector_pool_socket_t *sock)
     if (sock->io != NULL)
     {
         weventSetUserData(sock->io, NULL);
-        wioSetCallBackClose(sock->io, NULL);
+        wioSetCallBackTerminal(sock->io, NULL);
         wioSetCallBackRead(sock->io, NULL);
         wioClose(sock->io);
         sock->io = NULL;
@@ -330,14 +329,6 @@ static void udpconnectorBindingMapErase(udpconnector_peer_binding_map_t *map, ud
     }
 }
 
-bool udpconnectorBindingCanSend(const udpconnector_binding_t *binding)
-{
-    assert(binding != NULL && binding->active && binding->socket != NULL);
-    /* A terminal WIO may still await its close callback. A healthy
-     * Draining socket continues to serve its existing bindings. */
-    return wioIsOpened(binding->socket->io);
-}
-
 udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
                                                    const sockaddr_u *peer_addr)
 {
@@ -358,7 +349,7 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
         {
             return NULL;
         }
-        return udpconnectorBindingCanSend(ls->fixed_binding) ? ls->fixed_binding : NULL;
+        return ls->fixed_binding;
     }
 
     const udpconnector_peer_binding_map_value *line_binding =
@@ -366,7 +357,7 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
     if (line_binding != NULL)
     {
         assert(line_binding->second != NULL && line_binding->second->active);
-        return udpconnectorBindingCanSend(line_binding->second) ? line_binding->second : NULL;
+        return line_binding->second;
     }
 
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
@@ -380,7 +371,7 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
 
     for (udpconnector_pool_socket_t *curr = sock_list; curr != NULL; curr = curr->next)
     {
-        if (curr->state != kUdpConnectorPoolSocketAccepting || ! wioIsOpened(curr->io))
+        if (curr->state != kUdpConnectorPoolSocketAccepting)
         {
             continue;
         }
@@ -547,9 +538,8 @@ void udpconnectorLinestateDestroy(tunnel_t *t, line_t *l)
 {
     assert(lineIsOnCurrentWorker(l));
     udpconnector_lstate_t *ls = lineGetState(l, t);
-    /* A source Finish can beat notification of a poisoned socket.
-     * The notification path already detached every binding if it won. */
-    if (! ls->socket_lost || ls->bindings_head != NULL)
+    /* A terminal socket detaches the entire group before requesting close. */
+    if (! ls->socket_lost)
         udpconnectorDetachResources(ls);
     lineZeroState(ls, sizeof(*ls));
 }
@@ -653,7 +643,6 @@ void udpconnectorOnSocketClose(wio_t *io)
     udpconnectorPoolSocketUnlink(sock);
 
     weventSetUserData(io, NULL);
-    wioSetCallBackClose(io, NULL);
     wioSetCallBackRead(io, NULL);
     sock->io = NULL;
 
@@ -680,8 +669,8 @@ void udpconnectorOnSocketClose(wio_t *io)
         udpconnector_retired_line_t *retired = memoryAllocate(sizeof(*retired));
         *retired                             = (udpconnector_retired_line_t) {.line = l, .next = retired_head};
         lineRef(l);
-        /* Stop sends from older queued input as well as late DNS results.
-         * Only managed cleanup may clear the slot. */
+        /* A failed write can reach here inside another line's Payload.
+         * Its siblings may have input ahead of their queued close. */
         ls->socket_lost = true;
         udpconnectorDetachResources(ls);
         retired_head   = retired;

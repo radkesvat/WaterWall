@@ -51,7 +51,8 @@ if(LINUX)
       else()
         target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=socket")
       endif()
-      target_link_options(${tcp_pause_target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=send" "-Wl,--wrap=wtimerAdd")
+      target_link_options(${tcp_pause_target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+        "-Wl,--wrap=send" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wioAdd")
       target_link_libraries(${tcp_pause_target} PRIVATE Tcp${tcp_side} ww ww_test_support)
       add_waterwall_unit_test(
         waterwall.tcp${tcp_side_lower}_pause_close_unit

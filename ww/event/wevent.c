@@ -143,6 +143,7 @@ bool wioReady(wio_t *io)
     io->read_cb    = NULL;
     io->write_cb   = NULL;
     io->close_cb   = NULL;
+    io->notify_terminal = 0;
     io->accept_cb  = NULL;
     io->connect_cb = NULL;
     // timers
@@ -303,8 +304,15 @@ int wioFailWrite(wio_t *io, int result)
             return -1;
     }
     else
+    {
+        assert(io->error != 0); // A fatal write cannot enter graceful output drain.
+        const bool terminal = io->notify_terminal;
         wioClose(io);
-    return result < 0 ? result : -1;
+        if (terminal)
+            return kWioWriteTerminal;
+    }
+    // A negative backend error must never impersonate a terminal notification.
+    return result < 0 && result != kWioWriteTerminal ? result : -1;
 }
 
 void wioCancelTimers(wio_t *io)
@@ -362,7 +370,10 @@ void wioFree(wio_t *io)
 static void wioNotifyClose(void *context)
 {
     wio_t *io = context;
-    io->close_cb(io);
+    wclose_cb notify = io->close_cb;
+    if (io->notify_terminal)
+        wioSetCallBackTerminal(io, NULL);
+    notify(io);
 }
 
 static void wioFinishClose(wio_t *io)
@@ -458,7 +469,16 @@ int wioClose(wio_t *io)
     else
         loop->closing_tail->close_next = io;
     loop->closing_tail = io;
-    wloopRequestBoundary(loop);
+    if (io->notify_terminal)
+    {
+        // Publish the slot loss before another producer can run. Keep descriptor
+        // release outside the callback even if the owner requests wioFree().
+        wloopEnterOperation();
+        wloopInvokeControlCallback(loop, wioNotifyClose, io);
+        wloopLeaveOperation(loop);
+    }
+    else
+        wloopRequestBoundary(loop);
     return 0;
 }
 
@@ -559,17 +579,19 @@ void wioPauseTcpRead(wio_t *io)
 #endif
 }
 
-void wioPauseTcpReadWatchingEOF(wio_t *io)
+int wioPauseTcpReadWatchingEOF(wio_t *io)
 {
     assert(io->io_type == WIO_TYPE_TCP);
     // Pause can arrive during Init, before the first read was armed.
-    if (wioRead(io) != 0)
-        return;
+    int result = wioRead(io);
+    if (result != 0)
+        return result;
     io->read_flags |= WIO_READ_WATCH_EOF;
 #ifdef EVENT_IOCP
     // Retain a completed data receive until Resume. An empty receive can finish now.
     io->iocp_read_paused = 1;
 #endif
+    return 0;
 }
 
 void wioHandleReadEOF(wio_t *io)
@@ -745,9 +767,20 @@ void wioSetCallBackWrite(wio_t *io, wwrite_cb write_cb)
 
 void wioSetCallBackClose(wio_t *io, wclose_cb close_cb)
 {
-    // NULL explicitly detaches an owner that settled cleanup elsewhere.
     if (! io->closed || close_cb == NULL)
+    {
+        io->close_cb        = close_cb;
+        io->notify_terminal = 0;
+    }
+}
+
+void wioSetCallBackTerminal(wio_t *io, wclose_cb close_cb)
+{
+    if (! io->closed || close_cb == NULL)
+    {
         io->close_cb = close_cb;
+        io->notify_terminal = close_cb != NULL;
+    }
 }
 
 static void wioNotifyAccept(void *context)

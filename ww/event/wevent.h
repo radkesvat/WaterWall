@@ -92,7 +92,7 @@ struct wloop_s
     // queue/loop detachment. Its gate closes before raw-event admission.
     struct worker_s *message_owner;
     // One-shot owner request. Standalone loops do not need a worker or a dispatcher.
-    void (*on_boundary)(wloop_t *loop, bool first_pass);
+    void (*on_boundary)(wloop_t *loop);
     // pendings: with priority as array.index
     wevent_t *pendings[WEVENT_PRIORITY_SIZE];
     // idles
@@ -206,6 +206,7 @@ struct wio_s
 #ifdef OS_WIN
     unsigned fd_is_socket : 1; // Capture the native close kind when the descriptor is adopted.
 #endif
+    unsigned notify_terminal : 1;   // The close owner runs inline when I/O becomes terminal.
     unsigned close_in_progress : 1; // Pins through cancellation, pending notification and descriptor release.
     unsigned borrowed : 1;          // A readiness watcher never owns its external descriptor.
     // public:

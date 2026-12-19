@@ -1888,7 +1888,12 @@ static void testRetiringSibling(unsigned mode, unsigned path)
     f.retirement_path     = path;
     f.on_finish           = sendOnRetiringSibling;
     udp_test_retire_send  = true;
+    wloopEnterOperation();
     tunnelNextUpStreamPayload(f.prev, a, udpTestSplicePayload(f.env.pool));
+    twfRequire(tunnelDispatchHasFeedback(a) && tunnelDispatchHasFeedback(b) && ! tunnelDispatchHasFeedback(other) &&
+                   tunnelDispatchCanStartBatch(other),
+               "shared socket loss must hold only the affected lines");
+    wloopLeaveOperation(f.env.loop);
     g_nested_retirement_send = false;
     twfRequire(! udp_test_retire_send, "retirement injection did not reach the shared sender");
     twfRequireEqualU32(f.sibling_actions, 1, "nested sibling action did not execute exactly once");
@@ -1929,10 +1934,11 @@ static void poisonAndFinish(wevent_t *event)
     twfRequire(second->bindings_head->socket->io == io, "expected a shared socket");
     udp_test_retire_send = true;
     tunnelNextUpStreamPayload(fixture->prev, a, udpTestSplicePayload(fixture->env.pool));
-    twfRequire(! udp_test_retire_send && wioIsClosed(io) && wioGetFD(io) >= 0 && first->socket_lost &&
-                   second->socket_lost && ! udpconnectorBindingCanSend(second->bindings_head) &&
-                   fixture->finish_calls == 0,
-               "poisoned shared socket was usable until its notification");
+    twfRequire(! udp_test_retire_send && wioIsClosed(io) && wioGetFD(io) >= 0 && weventGetUserdata(io) == NULL &&
+                   ! lineTunnelIsAttached(a, fixture->connector) && ! lineCanStartWork(b, fixture->connector) &&
+                   second->socket_lost && second->bindings_head == NULL && second->idle_handle == NULL &&
+                   tunnelDispatchHasFeedback(a) && tunnelDispatchHasFeedback(b) && fixture->finish_calls == 0,
+               "terminal write did not detach both lines and publish their pending work before returning");
 
     // Neither the old peer nor a new peer may borrow or replace the failed socket.
     g_nested_retirement_send = true;
@@ -1940,16 +1946,16 @@ static void poisonAndFinish(wevent_t *event)
     addresscontextSetPort(lineGetDestinationAddressContext(b), 20300);
     tunnelNextUpStreamPayload(fixture->prev, b, makeDatagram(fixture, "different peer"));
     g_nested_retirement_send = false;
-    twfRequire(second->bindings_count == 1, "poisoned line acquired a new binding");
+    twfRequire(second->bindings_count == 0, "poisoned line acquired a new binding");
 
     tunnelCloseFrom(fixture->prev, a, NULL);
-    twfRequire(! lineIsAlive(a) && lineIsAlive(b) && fixture->finish_calls == 0,
-               "source Finish did not win the race with a pending close");
+    twfRequire(! lineTunnelIsAttached(a, fixture->prev) && lineIsAlive(b) && fixture->finish_calls == 0,
+               "source close interrupted queued Finish or sibling cleanup");
 }
 
 static void testPoisonedSocketBatch(void)
 {
-    twfSetCase("UDP socket poisoning blocks later work before close notification");
+    twfSetCase("UDP terminal write retires shared bindings before the next submission");
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
     line_t *a = fixture.retirement_lines[0] = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
@@ -1986,9 +1992,13 @@ static void testSpliceRetirementDuringDnsFlush(void)
     cache->has_context = true;
     testQueueWrite(ls, &cache->pending_queue, udpTestSplicePayload(f.env.pool));
     testQueueWrite(ls, &cache->pending_queue, udpTestSplicePayload(f.env.pool));
+    g_capture_wio_write  = true;
     udp_test_retire_send = true;
     twfRequire(! udpconnectorTestFlushPacketDestinationQueue(f.connector, a, 0),
                "DNS queue continued after owner death");
+    g_capture_wio_write = false;
+    twfRequire(g_captured_wio_write_calls == 1 && g_captured_wio_write_result == kWioWriteTerminal,
+               "terminal UDP write lost its result or attempted to send the remaining queue");
     twfRequire(! udp_test_retire_send && ! lineIsAlive(a) && ! lineIsAlive(b),
                "failed DNS queue send did not retire both owners");
     twfRequireEqualU32(f.finish_calls, 2, "retirement reflected or duplicated Finish");

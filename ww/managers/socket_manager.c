@@ -175,7 +175,7 @@ static void detachListener(wio_t *io)
 {
     wioSetCallBackAccept(io, NULL);
     wioSetCallBackRead(io, NULL);
-    wioSetCallBackClose(io, NULL);
+    wioSetCallBackTerminal(io, NULL);
     weventSetUserData(io, NULL);
 }
 
@@ -218,8 +218,7 @@ static void onListenerSocketClose(wio_t *io)
     retireListener(endpoint);
 }
 
-/* Setup failure can close the socket before returning, or leave its
- * notification pending. Rollback must own retirement in either case. */
+/* Terminal notification may already have unpublished the endpoint. */
 static void closeListener(listener_endpoint_t *endpoint)
 {
     wio_t *io = endpoint->listen_io;
@@ -1748,7 +1747,7 @@ static bool publishEndpoint(endpoint_registry_t *reg, listener_endpoint_t *endpo
         endpoint->udp_socket->listener_fd = wioGetFD(io);
     }
     weventSetUserData(io, endpoint);
-    wioSetCallBackClose(io, onListenerSocketClose);
+    wioSetCallBackTerminal(io, onListenerSocketClose);
     return true;
 }
 
@@ -1877,8 +1876,6 @@ static listener_endpoint_t *createTcpListener(wloop_t *loop, socket_filter_t *fi
     if (! publishEndpoint(reg, endpoint, io))
         return NULL;
     wioSetCallBackAccept(io, callback);
-    /* Registration can fail before the close notification. Clear the
-     * authoritative slot before another filter can reuse this endpoint. */
     if (wioAccept(io) != 0)
     {
         closeListener(endpoint);
@@ -2668,16 +2665,10 @@ static void listenUdp(wloop_t *loop, endpoint_registry_t *reg)
 static void writeUdpDatagram(udpsock_t *socket, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
 {
     wio_t *io = socket->io;
-    int    result;
     if (local_addr->sa.sa_family == AF_UNSPEC || sockaddrCmpIP(wioGetLocaladdrU(io), local_addr))
-        result = wioWriteDatagram(io, buf, peer_addr);
+        discard wioWriteDatagram(io, buf, peer_addr);
     else
-        result = wioWriteDatagramFrom(io, buf, peer_addr, local_addr);
-
-    /* A failed datagram alone does not retire the socket. An incomplete
-     * assembly does. Publish the latter before the next worker message. */
-    if (UNLIKELY(result < 0 && socket->io != NULL && wioIsClosed(socket->io)))
-        udpsockRetire(socket);
+        discard wioWriteDatagramFrom(io, buf, peer_addr, local_addr);
 }
 
 static void runUdpWriteCallback(void *worker_ptr, void *arg1, void *arg2, void *arg3)

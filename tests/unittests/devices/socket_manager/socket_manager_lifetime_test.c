@@ -396,11 +396,13 @@ static void closeDuringDispatch(wevent_t *event)
 {
     listener_endpoint_t *endpoint = weventGetUserdata(event);
     wio_t               *io       = endpoint->listen_io;
-    /* A failed backend request and rollback can occur during the same
-     * captured wake. Rollback must detach callback ownership immediately. */
+    /* A backend failure must unpublish the endpoint before rollback or
+     * another message in this wake can try to use it. */
     wioClose(io);
-    require(wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0,
-            "terminal listener released its descriptor inside the callback");
+    require(wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0 &&
+                udpsockIsRetired(endpoint->udp_socket) && endpoint->listen_io == NULL &&
+                endpoint->udp_socket->io == NULL,
+            "terminal listener kept its endpoint published or released its descriptor early");
     socketmanagerCloseListenersForLoop(event->loop);
     require(udpsockIsRetired(endpoint->udp_socket) && endpoint->listen_io == NULL && endpoint->udp_socket->io == NULL &&
                 weventGetUserdata(io) == NULL && wioGetCallBackClose(io) == NULL && g_watched_closes == 0,
