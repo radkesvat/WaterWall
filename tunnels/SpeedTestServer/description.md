@@ -207,9 +207,11 @@ materialized when needed. UDP retains per-datagram handling. Generated output is
 ordinary memory; enabling splice does not make payload generation zero-copy.
 
 Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
-bytes, compacting before refusing excess storage. This is a queue accounting bound,
-not a limit on total process or kernel memory. Send tasks respect Pause and yield
-after at most 32 frames; pacing uses scheduled tasks rather than blocking sleeps.
+bytes, compacting before refusing excess storage. This bound applies only to the queue.
+
+Each send task respects `Pause` and sends at most one TCP `DATA` frame or 32 UDP
+`DATA` frames per stream. The next task runs on a later loop turn. A configured
+rate limit can delay it further. TCP keeps the configured `payload-size` per frame.
 
 ## Implementation details
 

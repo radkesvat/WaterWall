@@ -318,8 +318,11 @@ before sending one upstream `Init` to the next tunnel. It arms a `30000 ms` watc
 #### Establishment and request send
 
 On normal lines, request sending starts after the next tunnel's `Init` returns on a live line and flow control
-permits sending. Downstream `Est` reports transport readiness. The configured split-payload burst and delay
-govern request pacing.
+permits sending. Downstream `Est` reports transport readiness.
+
+By default, each task sends at most one request buffer, capped at the pool's large buffer size.
+The next task runs on a later loop turn without an added delay. With a positive `max-payload-size`,
+`split-payload-burst` and `split-payload-delay-ms` control pacing.
 
 On worker packet lines, the first downstream `Est` starts sending by default. Set `packet-start-immediately=true`
 to start after `Init` with the configured `packet-start-delay-ms`. The delay applies even if the next node sends

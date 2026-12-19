@@ -566,6 +566,24 @@ static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
     tunnelCloseFrom(owner, line, NULL);
 }
 
+static void caseDefaultStreamResponseTurns(void)
+{
+    twfSetCase("TesterServer yields between ordinary response buffers even without a Pause");
+    testerserver_borrowed_fixture_t f;
+    borrowedFixtureSetup(&f, "{\"chunk-count\":2}");
+    tunnelNextUpStreamInit(f.owner, f.line);
+    submitRequestChunk(f.owner, f.tester, f.line, 0);
+    submitRequestChunk(f.owner, f.tester, f.line, 1);
+    for (unsigned i = 1; i <= 2; ++i)
+    {
+        discard wloopProcessEvents(f.env.loops[0], 0);
+        twfRequireEqualU32(f.trace.prev_payload, i, "expected one response buffer per turn");
+    }
+    tunnelCloseFrom(f.owner, f.line, NULL);
+    tosRequireNoProcessApiCall();
+    borrowedFixtureTeardown(&f);
+}
+
 static void caseBorrowedFinishOnFinalResponse(void)
 {
     twfSetCase("testerserver owner finishes while accepting the final response byte");
@@ -1210,6 +1228,7 @@ int main(void)
     casePacketFailureDuringResponse();
     caseBorrowedResponseScheduleRefusalFinishesOwner();
     caseBorrowedDelayedSplitRefusalFinishesOwner();
+    caseDefaultStreamResponseTurns();
     caseBorrowedFinishOnFinalResponse();
     caseBorrowedSplitResumePreservesDelay();
     caseBorrowedSplitBurstAcrossYield();

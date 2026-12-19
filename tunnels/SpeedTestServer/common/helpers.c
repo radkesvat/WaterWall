@@ -481,7 +481,9 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         return;
     }
 
-    for (int burst = 0; burst < kSpeedTestServerMaxBurstFrames && tunnelDispatchCanStartBatch(l); ++burst)
+    // Several streams can share one worker wake before a carrier can send Pause.
+    const int burst_limit = ls->mode == kSpeedTestServerModeUdp ? kSpeedTestServerMaxBurstFrames : 1;
+    for (int burst = 0; burst < burst_limit && tunnelDispatchCanStartBatch(l); ++burst)
     {
         const uint64_t now_ms = speedtestserverNowMs();
         const uint64_t now_us = speedtestserverNowUs();

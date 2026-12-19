@@ -537,7 +537,9 @@ static void speedtestclientSendData(tunnel_t *t, line_t *l, speedtestclient_lsta
         ls->send_scheduled = false;
         return;
     }
-    for (int burst = 0; burst < kSpeedTestClientMaxBurstFrames && tunnelDispatchCanStartBatch(l); ++burst)
+    // Several streams can share one worker wake before a carrier can send Pause.
+    const int burst_limit = state->mode == kSpeedTestClientModeUdp ? kSpeedTestClientMaxBurstFrames : 1;
+    for (int burst = 0; burst < burst_limit && tunnelDispatchCanStartBatch(l); ++burst)
     {
         const uint64_t now_ms = speedtestclientNowMs();
         const uint64_t now_us = speedtestclientNowUs();

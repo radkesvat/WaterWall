@@ -317,6 +317,10 @@ In stream mode:
 - with `streaming-response=true`, response chunks are sent in order as request verification advances
 - upstream `Pause` and `Resume` toggle response sending for backpressure
 
+By default, each task sends at most one response buffer, capped at the pool's large buffer size.
+The next task runs on a later loop turn without an added delay. With a positive `max-payload-size`,
+`split-payload-burst` and `split-payload-delay-ms` control pacing.
+
 In packet mode:
 
 - one deterministic response packet is created per verified request packet

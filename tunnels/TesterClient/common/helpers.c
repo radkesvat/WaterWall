@@ -777,7 +777,9 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
         tunnelNextUpStreamPayload(t, l, buf);
         if (ts->packet_mode && ls->terminal_failure)
             break;
-        if (! ts->packet_mode && ts->max_payload_size > 0 && ++ls->split_payloads_sent >= ts->split_payload_burst)
+        // A transport on another line can still be waiting to deliver Pause.
+        // Yield after one stream buffer unless split mode specifies a burst.
+        if (! ts->packet_mode && (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst))
             break;
     }
 

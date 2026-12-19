@@ -631,6 +631,26 @@ static void caseUploadReportAfterBacklog(bool cancel)
     fixtureTeardownAfterClose(&fixture);
 }
 
+static void caseDataBurst(bool udp)
+{
+    twfSetCase("SpeedTestServer yields after one TCP DATA frame and keeps UDP bursts");
+    speedtestserver_fixture_t f;
+    fixtureSetup(&f);
+    master_pool_t *messages = fixtureOpenWorkerMessages(&f);
+    uint16_t       flags    = kSpeedTestServerFlagDownload | (udp ? kSpeedTestServerFlagUdp : 0);
+    tunnelNextUpStreamPayload(f.prev, f.line, makeHello(&f, flags));
+    twfRequireEqualU32(f.trace.prev_payload, 1, "expected one ACK before download");
+    speedtestserver_lstate_t *ls = lineGetState(f.line, f.speed);
+    ls->measure_end_ms           = speedtestserverNowMs() + 60000;
+    for (unsigned i = 1; i <= 2; ++i)
+    {
+        discard wloopProcessEvents(f.env.loop, 0);
+        twfRequireEqualU32(f.trace.prev_payload, 1 + i * (udp ? 32U : 1U), "unexpected download burst");
+    }
+    fixtureCloseWorkerMessages(&f, messages);
+    fixtureCloseReceiver(&f);
+}
+
 static void casePacingCounterBeyondMultiplyRange(uint64_t rate, bool saturated_delay)
 {
     twfSetCase("SpeedTestServer large byte count preserves pacing");
@@ -865,6 +885,8 @@ static void caseMalformedFrameLength(bool pipe_body)
 
 int main(void)
 {
+    caseDataBurst(false);
+    caseDataBurst(true);
     casePacingCounterBeyondMultiplyRange(8000000, false);
     casePacingCounterBeyondMultiplyRange(1, true);
     caseHelloStopsAfterSendAdmissionClosesLine();

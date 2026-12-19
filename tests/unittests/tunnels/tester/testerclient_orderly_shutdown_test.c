@@ -820,6 +820,29 @@ static void pauseFirstPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     tunnelPrevDownStreamPause(t, l);
 }
 
+static void caseDefaultStreamRequestTurns(void)
+{
+    twfSetCase("TesterClient yields between ordinary request buffers even without a Pause");
+    tosResetProcessApi(true);
+    testerclient_fixture_t f;
+    fixtureSetup(&f, false);
+    openRequestQueue(&f);
+    f.env.loop->status        = WLOOP_STATUS_RUNNING;
+    testerclient_lstate_t *ls = lineGetState(f.line, f.tester);
+    ls->request_complete      = false;
+    ls->request_ready         = true;
+    twfRequire(testerclientScheduleRequestSend(f.tester, f.line, ls), "request scheduling failed");
+    for (unsigned i = 1; i <= kTestChunkCount; ++i)
+    {
+        discard wloopProcessEvents(f.env.loop, 0);
+        twfRequireEqualU32(f.trace.next_payload, i, "expected one request buffer per turn");
+    }
+    twfRequire(ls->request_complete && ! ls->request_send_scheduled, "request sender did not settle");
+    tosRequireNoProcessApiCall();
+    closeRequestQueue(&f);
+    fixtureTeardown(&f);
+}
+
 static void caseQueuedPacketPause(void)
 {
     twfSetCase("testerclient waits for a queued packet Pause before replacing the sender");
@@ -1466,6 +1489,7 @@ int main(void)
 {
     casePacketResponseDuringPause(false);
     casePacketResponseDuringPause(true);
+    caseDefaultStreamRequestTurns();
     caseQueuedPacketPause();
     casePacketConsumerAffinity(true);
     casePacketConsumerAffinity(false);

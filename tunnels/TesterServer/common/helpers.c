@@ -970,7 +970,8 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         }
 
         tunnelPrevDownStreamPayload(t, l, buf);
-        if (ts->max_payload_size > 0 && ++ls->split_payloads_sent >= ts->split_payload_burst)
+        // Give other lines a turn to propagate pressure between ordinary responses.
+        if (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst)
             break;
     }
     if (ls->response_sent)

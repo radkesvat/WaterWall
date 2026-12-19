@@ -632,6 +632,33 @@ static void caseReportRejectionClosesOwnedLine(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseDataBurst(bool udp)
+{
+    twfSetCase("SpeedTestClient yields after one TCP DATA frame and keeps UDP bursts");
+    tosResetProcessApi(true);
+    speedtestclient_fixture_t f;
+    fixtureSetup(&f);
+    speedtestclient_tstate_t *state = tunnelGetState(f.speed);
+    state->mode                     = udp ? kSpeedTestClientModeUdp : kSpeedTestClientModeTcp;
+    state->upload                   = true;
+    state->payload_size             = 256;
+    line_t                   *line  = publishLine(&f, 0, true);
+    speedtestclient_lstate_t *ls    = lineGetState(line, f.speed);
+    ls->hello_sent                  = true;
+    ls->ack_received                = true;
+    ls->measure_end_ms              = speedtestclientNowMs() + 60000;
+    twfRequire(speedtestclientScheduleSend(f.speed, line, ls), "upload scheduling failed");
+    for (unsigned i = 1; i <= 2; ++i)
+    {
+        discard wloopProcessEvents(f.env.loops[0], 0);
+        twfRequireEqualU32(f.trace.next_payload, i * (udp ? 32U : 1U), "unexpected upload burst");
+    }
+    workerMessagesCleanupPending(&f.env.workers[0]);
+    drainWorker(&f, 0);
+    tosRequireNoProcessApiCall();
+    fixtureTeardown(&f);
+}
+
 static void casePacingCounterBeyondMultiplyRange(uint64_t rate, bool saturated_delay)
 {
     twfSetCase("SpeedTestClient large byte count preserves pacing");
@@ -1059,6 +1086,8 @@ int main(void)
     testSpliceInventoryInitialize(0);
     caseConstructorBandwidthBounds();
     caseConstructorTimeoutBounds();
+    caseDataBurst(false);
+    caseDataBurst(true);
     casePacingCounterBeyondMultiplyRange(8000000, false);
     casePacingCounterBeyondMultiplyRange(1, true);
     caseParallelStreamCompletion();
