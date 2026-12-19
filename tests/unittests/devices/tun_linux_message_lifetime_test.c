@@ -2370,39 +2370,7 @@ static void testPermanentReadErrorFailsTheDevice(int io_errno)
     destroyDevice(tdev);
 }
 
-// EAGAIN yields to the event loop with the device still up. Only the following
-// permanent error ends receive readiness. The in-flight check runs on read #2, before the routine has returned.
-static void testTransientReadErrorKeepsTheDeviceUp(void)
-{
-    resetReaderFixture(0);
-    resetShutdownRequests();
-    resetIoInjection();
-
-    tun_device_t *tdev =
-        createRawDevice("ww-lifetime-test", false, 1500, NULL, observeReadCallback, kDeviceFragmentPreserve);
-    require(tdev != NULL, "transient-read device create failed");
-    require(bringUpDevice(tdev), "transient-read device bring-up failed");
-
-    const injected_io_result_t reads[] = {
-        {.result = -1, .error = EAGAIN},
-        {.result = -1, .error = EIO},
-    };
-    armDeviceReads(reads, ARRAY_SIZE(reads));
-    in_flight_device     = tdev;
-    in_flight_check_call = 2;
-
-    runReaderUntilIdle();
-
-    require(observed_read_calls == 2, "EAGAIN did not yield until another readiness callback");
-    require(in_flight_checks_run == 1, "the in-flight recoverable-error check never ran");
-    require(tunLinuxLifecycleState(tdev) == kTunLifecycleFailed,
-            "the permanent read error after EAGAIN did not publish FAILED");
-    require(shutdown_request_calls == 1, "the permanent read error after EAGAIN did not request one shutdown");
-
-    resetIoInjection();
-    require(bringDownDevice(tdev), "bring-down after a transient read error failed");
-    destroyDevice(tdev);
-}
+static void testTransientReadErrorKeepsTheDeviceUp(int io_errno);
 
 // Queues packets on the current event worker without entering native I/O.
 static void queuePacketsForWriter(tun_device_t *tdev, unsigned int count)
@@ -2497,7 +2465,9 @@ static void testPermanentIoErrorsReachTheShutdownWrapper(void)
     testPermanentReadErrorFailsTheDevice(EIO);
     testPermanentReadErrorFailsTheDevice(EBADF);
     testPermanentReadErrorFailsTheDevice(0);
-    testTransientReadErrorKeepsTheDeviceUp();
+    testTransientReadErrorKeepsTheDeviceUp(EAGAIN);
+    testTransientReadErrorKeepsTheDeviceUp(ENOMEM);
+    testTransientReadErrorKeepsTheDeviceUp(ENOBUFS);
 
     testPermanentWriteErrorFailsTheDevice(EIO, "EIO");
     testPermanentWriteErrorFailsTheDevice(EBADF, "EBADF");
@@ -4270,6 +4240,54 @@ static void observeOrderedPacket(tun_device_t *device, void *userdata, sbuf_t *b
     require(currentThreadOwnsWorker(wid), "ordinary packet delivered outside its destination worker");
     ++test->seen[i];
     bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
+}
+
+static void testTransientReadErrorKeepsTheDeviceUp(int io_errno)
+{
+    resetReaderFixture(0);
+    resetShutdownRequests();
+    resetIoInjection();
+    resetCapturedMessages();
+
+    opaque_reader_case_t expected = {0};
+    tun_device_t        *tdev =
+        createRawDevice("ww-lifetime-test", false, 1500, &expected, observeOrderedPacket, kDeviceFragmentPreserve);
+    require(tdev != NULL && bringUpDevice(tdev), "transient read device startup failed");
+    uint8_t before[40], after[40];
+    makeOpaqueReaderPacket(before, IPPROTO_UDP, 1);
+    makeOpaqueReaderPacket(after, IPPROTO_UDP, 2);
+    expectOpaqueReader(&expected, before, sizeof(before), 0);
+    expectOpaqueReader(&expected, after, sizeof(after), 0);
+    const injected_io_result_t reads[] = {
+        {.result = sizeof(before), .bytes = before},
+        {.result = -1, .error = io_errno},
+        {.result = sizeof(after), .bytes = after},
+        {.result = -1, .error = EIO},
+    };
+    armDeviceReads(reads, ARRAY_SIZE(reads));
+    reader_ready_callback(&reader_io);
+    require(observed_read_calls == 2 && (reader_io.events & WW_READ) != 0 && tundeviceIsUp(tdev) &&
+                shutdown_request_calls == 0,
+            "transient read did not yield with receive readiness armed");
+    require(captured_message_count == 1, "transient error stranded the preceding packet");
+    deliverMessage(0, getCurrentWorker());
+    resetCapturedMessages();
+    require(expected.seen[0] == 1 && expected.seen[1] == 0, "missing packet preceding a transient read error");
+
+    in_flight_device     = tdev;
+    in_flight_check_call = 3;
+    runReaderUntilIdle();
+    require(in_flight_checks_run == 1 && observed_read_calls == ARRAY_SIZE(reads) && captured_message_count == 1,
+            "reader did not resume on the next readiness callback");
+    deliverMessage(0, getCurrentWorker());
+    resetCapturedMessages();
+    require(expected.seen[1] == 1, "missing packet following a transient read error");
+    require(tunLinuxLifecycleState(tdev) == kTunLifecycleFailed && shutdown_request_calls == 1,
+            "the permanent error after recovery did not fail the device and request one shutdown");
+
+    resetIoInjection();
+    require(bringDownDevice(tdev), "bring-down after a transient read error failed");
+    destroyDevice(tdev);
 }
 
 /* The fixture controls the submitted worker tokens. Inspect the actual FIFO

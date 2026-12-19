@@ -4,6 +4,7 @@
 #include "ipv4_packet_view.h"
 #include "loggers/internal_logger.h"
 #include "loggers/log_rate_limiter.h"
+#include "tun_io_error.h"
 #include "tun_linux_offload.h"
 #include "tun_linux_private.h"
 #include "wevent.h"
@@ -527,11 +528,12 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
                                    capacity + (tdev->checksum_offload_enabled ? kTunVirtioHeaderSize : 0));
         if (nread < 0)
         {
-            if (errno == EINTR)
+            const int read_errno = errno;
+            if (read_errno == EINTR)
                 continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            if (! tunIoErrnoIsTransient(read_errno))
             {
-                LOGE("TunDevice: receive failed for %s: %s", tdev->name, strerror(errno));
+                LOGE("TunDevice: receive failed for %s: %s", tdev->name, strerror(read_errno));
                 failed = true;
             }
             break;
@@ -613,7 +615,7 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
         if (! tunReaderPreparePacket(lane, packet))
             return true;
     }
-    /* EAGAIN, the read quantum, EOF and permanent errors all finish the
+    /* Transient errors, the read quantum, EOF and permanent errors all finish the
      * successfully read prefix. Stop leaves private buffers for CloseWait. */
     discard tunReaderFlushOrdinary(lane);
     return ! failed;
