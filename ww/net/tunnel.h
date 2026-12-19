@@ -94,8 +94,8 @@ typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
  * Other participants can keep working until their own retirement or Finish.
  * On receipt forward only away from the sender and clear local state. The
  * dispatcher retires the recipient and releases the final creator reference.
- * A handler may retire only its own slot. Communicate with other tunnels
- * exclusively through the directional dispatch helpers.
+ * A handler may retire only its own slot. Use directional dispatch helpers
+ * for every flow event. Never access a neighbor's private state or resources.
  * Future protocol work needs an independent line/session chosen before Init.
  *
  * Publish group retirement and detach associations before calling out. Defer a
