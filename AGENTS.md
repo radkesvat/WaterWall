@@ -136,6 +136,11 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
 15. Submit valid startup bytes after Init in order as flow control permits.
     A queued Init still needs its prepared state until delivery or cancellation.
     Justify every Est gate and prove Est can arrive without those bytes.
+16. [Test fixtures](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx#fixture-contracts)
+    must respect production preconditions, ownership, scheduling and teardown.
+    Fix invalid setup or expectations. Never weaken an invariant or add a runtime
+    guard or fallback solely to make a test pass. Preserve deliberate fault
+    injection and tests that verify a violated precondition is rejected.
 
 ## 4. Implementation
 
