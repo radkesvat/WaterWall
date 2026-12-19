@@ -314,23 +314,23 @@ err_t ptcTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
 
 void ptcWriteRetryTask(tunnel_t *t, line_t *l)
 {
-    ptc_lstate_t      *ls     = lineGetState(l, t);
-    ptc_flush_result_t result = kPtcFlushTerminal;
+    ptc_lstate_t *ls       = lineGetState(l, t);
+    ls->write_retry_queued = false;
+    /* A reset queues its own close behind accepted receive deliveries. An
+     * older poll must not retire the line and discard those bytes. */
+    if (ls->tcp_pcb == NULL)
+        return;
 
     ww_lwip_engine_t *previous;
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);
-    discard entered;
-    ls->write_retry_queued = false;
-    if (ls->tcp_pcb != NULL)
+    discard                  entered;
+    const ptc_flush_result_t result = ptcFlushWriteQueue(ls);
+    if (result == kPtcFlushTerminal)
     {
-        result = ptcFlushWriteQueue(ls);
-        if (result == kPtcFlushTerminal)
-        {
-            struct tcp_pcb *pcb = ls->tcp_pcb;
-            ptcDetachTcpPcbLocked(ls);
-            tcp_abort(pcb);
-        }
+        struct tcp_pcb *pcb = ls->tcp_pcb;
+        ptcDetachTcpPcbLocked(ls);
+        tcp_abort(pcb);
     }
     wwLwipEngineLeave(ls->engine, previous);
 

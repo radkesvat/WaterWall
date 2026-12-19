@@ -2,7 +2,7 @@
  * Covers: packetstoconnection receive batch; the explicit inputs, callbacks and expected results below
  * define this suite.
  * Cases: caseBatchAndPause, caseDeferredReceiveCreditAcks, caseReentryAndFin, caseCloseDuringDelivery,
- * caseBoundAndCancellation,
+ * caseBoundAndCancellation, caseDetachedReceiveCredit,
  * caseRefusalThenRetry, caseReusePadding, caseReuseFallback, caseReuseRefusal; the driver lists the
  * remaining cases
  * CTest: waterwall.packetstoconnection_receive_batch_unit
@@ -28,6 +28,7 @@ typedef struct fixture_s
     uint32_t                  delivered;
     unsigned                  payloads;
     unsigned                  finishes;
+    unsigned                  write_pauses;
     bool                      inject_on_init;
     bool                      close_on_init;
     bool                      close_on_payload;
@@ -275,6 +276,13 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l, NULL);
 }
 
+static void onWritePause(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
+    ++fixture->write_pauses;
+}
+
 static void onFinish(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -297,17 +305,21 @@ static void setup(fixture_t *f)
     twfRequire(f->ptc != NULL && f->next != NULL, "receive fixture tunnel allocation failed");
     f->next->fnInitU    = onInit;
     f->next->fnPayloadU = onPayload;
+    f->next->fnPauseU   = onWritePause;
     f->next->fnFinU     = onFinish;
     tunnelBind(f->ptc, f->next);
-    f->ptc->fnFinD         = ptcTunnelDownStreamFinish;
-    f->ptc->fnPauseD       = ptcTunnelDownStreamPause;
-    f->ptc->fnResumeD      = ptcTunnelDownStreamResume;
-    tunnel_t *path[]       = {f->ptc, f->next};
-    f->chain               = twfChainCreate(path, 2, true);
-    ptc_tstate_t *ts       = tunnelGetState(f->ptc);
-    ts->mtu                = 1500;
-    ts->owned_worker_count = 1;
-    ts->owned_lines        = memoryAllocateZero(sizeof(*ts->owned_lines));
+    f->ptc->fnPayloadD      = ptcTunnelDownStreamPayload;
+    f->ptc->fnFinD          = ptcTunnelDownStreamFinish;
+    f->ptc->fnPauseD        = ptcTunnelDownStreamPause;
+    f->ptc->fnResumeD       = ptcTunnelDownStreamResume;
+    tunnel_t *path[]        = {f->ptc, f->next};
+    f->chain                = twfChainCreate(path, 2, true);
+    ptc_tstate_t *ts        = tunnelGetState(f->ptc);
+    ts->mtu                 = 1500;
+    ts->max_pending_bytes   = kPtcDefaultMaxPendingBytes;
+    ts->max_pending_entries = kPtcMaxPendingEntries;
+    ts->owned_worker_count  = 1;
+    ts->owned_lines         = memoryAllocateZero(sizeof(*ts->owned_lines));
     twfRequire(ts->owned_lines != NULL, "receive fixture owner registry allocation failed");
     mutexInit(&ts->drain_lock);
     atomic_init(&ts->stopping, false);
@@ -529,23 +541,51 @@ static void caseReentryAndFin(void)
     teardown(&f);
 }
 
-static void caseDetachedReceiveCredit(bool paused)
+static void caseDetachedReceiveCredit(bool paused, bool retry_first)
 {
-    twfSetCase("PTC reset settles queued receive credit without scheduling another close");
+    twfSetCase(retry_first ? "PTC stale write retry leaves accepted input ahead of reset close"
+                           : "PTC reset settles queued receive credit without scheduling another close");
     fixture_t f;
     setup(&f);
+    ptc_lstate_t     *ls = lineGetState(f.line, f.ptc);
+    ww_lwip_engine_t *previous;
+    if (retry_first)
+    {
+        twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "retry fixture service Init failed");
+        enableCreditOutput(&f);
+        twfRequire(wwLwipEngineEnter(f.engine, &previous), "retry fixture engine entry failed");
+        ls->tcp_pcb->snd_buf = 0;
+        wwLwipEngineLeave(f.engine, previous);
+
+        sbuf_t *blocked = bufferpoolGetSmallBuffer(f.env.pool);
+        sbufSetLength(blocked, 1);
+        sbufGetMutablePtr(blocked)[0] = 42;
+        tunnelPrevDownStreamPayload(f.next, f.line, blocked);
+        twfRequire(f.write_pauses == 1 && ls->write_poll_armed, "blocked write did not arm a poll");
+        twfRequire(wwLwipEngineEnter(f.engine, &previous), "poll fixture engine entry failed");
+        for (unsigned tick = 0; tick < kPtcWritePollInterval; ++tick)
+            tcp_slowtmr();
+        wwLwipEngineLeave(f.engine, previous);
+        twfRequire(task_count == 1 && ls->write_retry_queued, "write retry was not queued first");
+    }
     submit(64);
     if (paused)
     {
         pauseService(&f);
         runTask();
     }
-    ptc_lstate_t     *ls = lineGetState(f.line, f.ptc);
-    ww_lwip_engine_t *previous;
+    lineRef(f.line);
     twfRequire(wwLwipEngineEnter(f.engine, &previous), "reset fixture engine entry failed");
     tcp_abort(ls->tcp_pcb);
     wwLwipEngineLeave(f.engine, previous);
     twfRequire(ls->tcp_pcb == NULL, "connection error did not detach its PCB");
+    if (retry_first)
+    {
+        twfRequireEqualU32(task_count, 3, "expected retry, delivery and close in that order");
+        runTask();
+        twfRequire(lineCanStartWork(f.line, f.ptc) && ! ls->write_retry_queued && f.finishes == 0,
+                   "stale retry retired the line before receive delivery");
+    }
     if (paused)
         tunnelPrevDownStreamResume(f.next, f.line);
     else
@@ -553,7 +593,6 @@ static void caseDetachedReceiveCredit(bool paused)
     twfRequire(f.delivered == f.submitted && ls->rx_uncredited == 0 && ls->read_paused_len == 0,
                "detached receive credit did not settle");
     twfRequireEqualU32(task_count, 1, "ordinary PCB detach scheduled a redundant invariant-failure close");
-    lineRef(f.line);
     runTask();
     twfRequire(! lineIsAlive(f.line) && f.finishes == 1, "reset close did not retire its owned line once");
     lineUnref(f.line);
@@ -869,8 +908,9 @@ int main(void)
     caseDeferredReceiveCreditAcks(false, true);
     caseDeferredReceiveCreditAcks(true, true);
     caseReentryAndFin();
-    caseDetachedReceiveCredit(false);
-    caseDetachedReceiveCredit(true);
+    caseDetachedReceiveCredit(false, false);
+    caseDetachedReceiveCredit(true, false);
+    caseDetachedReceiveCredit(false, true);
     caseCloseDuringDelivery(true);
     caseCloseDuringDelivery(false);
     caseBoundAndCancellation();
