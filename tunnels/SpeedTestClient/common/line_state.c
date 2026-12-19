@@ -17,6 +17,7 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
         .receiver_last_report_bytes      = 0,
         .next_send_sequence              = 0,
         .next_warmup_sequence            = 0,
+        .expected_warmup_sequence        = 0,
         .expected_recv_sequence          = 0,
         .last_transit_us                 = 0,
         .paced_bytes                     = 0,

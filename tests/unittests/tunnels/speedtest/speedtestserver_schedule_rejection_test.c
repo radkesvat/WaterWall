@@ -2,7 +2,8 @@
  * Covers: SpeedTestServer scheduling, fragmented splice input and optional payload verification;
  * define this suite.
  * Cases: schedule refusals, mixed ordinary/pipe fragments, coalesced frames, UDP verification modes,
- * malformed lengths, source Finish during ERROR and report expiry after deferred Finish on upload END.
+ * malformed lengths, source Finish during ERROR, report expiry after deferred Finish on upload END
+ * and trailing TCP input while the final download REPORT awaits feedback.
  * CTest: waterwall.speedtestserver_schedule_rejection_unit
  */
 /* A rejected Send admission must stop Hello handling before Report scheduling. */
@@ -11,6 +12,8 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "tcp_receive_cases.h"
+#include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 
 enum
@@ -27,7 +30,11 @@ typedef enum download_peer_e
     kPeerClosesOnEndBeforeYield,
     kPeerClosesOnReportBeforeYield,
     kPeerClosesBeforeUpload,
-    kPeerSendsUploadEnd
+    kPeerSendsUploadEnd,
+    kPeerPausesAfterUploadEnd,
+    kPeerSendsUploadEndWithHeader,
+    kPeerQueuesHeaderAfterUploadEnd,
+    kPeerQueuesHeaderAcrossYield
 } download_peer_t;
 
 typedef struct speedtestserver_fixture_s
@@ -42,6 +49,7 @@ typedef struct speedtestserver_fixture_s
     uint32_t         ends;
     uint32_t         download_reports;
     uint32_t         upload_reports;
+    uint32_t         errors;
     uint32_t         feedback;
 } speedtestserver_fixture_t;
 
@@ -353,10 +361,16 @@ static void caseSourceFinishesDuringError(void)
 
 static void yieldBeforeEnd(tunnel_t *relay, line_t *line, sbuf_t *buf)
 {
-    /* The final REPORT occupies the last slot of the dispatch turn. */
-    for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
+    if (tunnelPayloadIsReplay(relay, line))
+    {
+        tunnelNextUpStreamPayload(relay, line, buf);
+        return;
+    }
+    // Queue END behind the pauses so no input remains when it reaches the server.
+    // END and REPORT take the last two deliveries. Finish waits for the next turn.
+    for (unsigned i = 2; i < kTunnelDispatchQuantum; ++i)
         tunnelPrevDownStreamPause(relay, line);
-    tunnelNextUpStreamPayload(relay, line, buf);
+    tunnelUpStreamPayload(relay, line, buf);
 }
 
 static void forwardFinish(tunnel_t *relay, line_t *line)
@@ -384,7 +398,7 @@ static void caseEndStopsParsingBeforeOwnerFinish(bool pipe_body)
     fixture.trace.capture          = report_bytes;
     fixture.trace.capture_capacity = sizeof(report_bytes);
     fixture.relay->fnPayloadU                        = yieldBeforeEnd;
-    uint8_t end[2 * kSpeedTestServerFrameHeaderSize] = {0};
+    uint8_t end[kSpeedTestServerFrameHeaderSize];
     speedtestserverWriteHeader(
         end, kSpeedTestServerFrameEnd, kSpeedTestServerFlagUpload | kSpeedTestServerFlagTcp, 7, 0, 0, 0, 0, 0);
 
@@ -436,6 +450,12 @@ static void closeBeforeYield(tunnel_t *owner, line_t *line)
     tunnelCloseFrom(owner, line, NULL);
 }
 
+static bool peerSendsUploadEnd(download_peer_t peer)
+{
+    return peer == kPeerSendsUploadEnd || peer == kPeerPausesAfterUploadEnd || peer == kPeerSendsUploadEndWithHeader ||
+           peer == kPeerQueuesHeaderAfterUploadEnd || peer == kPeerQueuesHeaderAcrossYield;
+}
+
 static void receiveDownloadFinal(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
     speedtestserver_fixture_t *fixture = g_fixture;
@@ -444,6 +464,11 @@ static void receiveDownloadFinal(tunnel_t *owner, line_t *line, sbuf_t *buf)
                    sbufGetLength(buf) == kSpeedTestServerFrameHeaderSize + frame.payload_len,
                "incomplete download frame");
     twfPrevPayload(owner, line, buf);
+    if (frame.type == kSpeedTestServerFrameError)
+    {
+        ++fixture->errors;
+        return;
+    }
     if (frame.type == kSpeedTestServerFrameEnd)
     {
         ++fixture->ends;
@@ -468,24 +493,43 @@ static void receiveDownloadFinal(tunnel_t *owner, line_t *line, sbuf_t *buf)
         closeBeforeYield(owner, line);
         return;
     }
-    if (fixture->peer != kPeerSendsUploadEnd)
+    if (! peerSendsUploadEnd(fixture->peer))
     {
         tunnelCloseFrom(owner, line, NULL);
         return;
     }
-    if (fixture->download_reports == 1)
+    if (fixture->download_reports != 1)
+        return;
+
+    // Reply to the first REPORT while the sender still owns the final burst.
+    const uint16_t mode = (frame.flags & kSpeedTestServerFlagUdp) ? kSpeedTestServerFlagUdp : kSpeedTestServerFlagTcp;
+    uint8_t        end[2 * kSpeedTestServerFrameHeaderSize] = {0};
+    speedtestserverWriteHeader(end, kSpeedTestServerFrameEnd, kSpeedTestServerFlagUpload | mode, 7, 0, 0, 0, 0, 0);
+    if (fixture->peer == kPeerQueuesHeaderAcrossYield)
     {
-        // The upload can finish while the independent download task is repeating UDP reports.
-        uint8_t end[kSpeedTestServerFrameHeaderSize];
-        speedtestserverWriteHeader(
-            end, kSpeedTestServerFrameEnd, kSpeedTestServerFlagUpload | kSpeedTestServerFlagUdp, 7, 0, 0, 0, 0, 0);
-        tunnelNextUpStreamPayload(owner, line, makeInputBytes(fixture, end, sizeof(end), false));
+        // END takes the last delivery in this turn. The invalid header waits for the next turn.
+        for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
+            tunnelNextUpStreamPause(owner, line);
     }
+    const uint32_t header_size = kSpeedTestServerFrameHeaderSize;
+    const uint32_t length      = fixture->peer == kPeerSendsUploadEndWithHeader ? sizeof(end) : header_size;
+    tunnelNextUpStreamPayload(owner, line, makeInputBytes(fixture, end, length, false));
+    if (fixture->peer == kPeerQueuesHeaderAfterUploadEnd || fixture->peer == kPeerQueuesHeaderAcrossYield)
+        tunnelNextUpStreamPayload(owner, line, makeInputBytes(fixture, end + header_size, header_size, false));
+    else if (fixture->peer == kPeerPausesAfterUploadEnd)
+        tunnelNextUpStreamPause(owner, line);
 }
 
 static void caseDownloadFinish(bool udp, download_peer_t peer)
 {
-    twfSetCase("SpeedTestServer final download REPORT and peer Finish settle exactly once");
+    if (peer == kPeerSendsUploadEndWithHeader)
+        twfSetCase("SpeedTestServer rejects a header coalesced with the final upload END");
+    else if (peer == kPeerQueuesHeaderAfterUploadEnd)
+        twfSetCase("SpeedTestServer rejects a header queued after the final upload END");
+    else if (peer == kPeerQueuesHeaderAcrossYield)
+        twfSetCase("SpeedTestServer rejects a header after the final upload END across a yield");
+    else
+        twfSetCase("SpeedTestServer final download REPORT and peer Finish settle exactly once");
     speedtestserver_fixture_t fixture;
     fixtureSetup(&fixture);
     master_pool_t *messages = fixtureOpenWorkerMessages(&fixture);
@@ -493,12 +537,13 @@ static void caseDownloadFinish(bool udp, download_peer_t peer)
     uint16_t flags          = kSpeedTestServerFlagDownload;
     if (udp)
         flags |= kSpeedTestServerFlagUdp;
-    if (peer == kPeerClosesBeforeUpload || peer == kPeerSendsUploadEnd)
+    const bool local_close = peerSendsUploadEnd(peer);
+    if (peer == kPeerClosesBeforeUpload || local_close)
         flags |= kSpeedTestServerFlagUpload;
     tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeHello(&fixture, flags));
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "download HELLO did not send one ACK");
     fixture.prev->fnPayloadD = receiveDownloadFinal;
-    fixture.speed->fnPauseU  = countFeedback;
+    fixture.speed->fnPauseU  = local_close ? speedtestserverTunnelUpStreamPause : countFeedback;
 
     // Run the real sender at the end of its interval without generating a workload.
     speedtestserver_lstate_t *ls = lineGetState(fixture.line, fixture.speed);
@@ -507,10 +552,17 @@ static void caseDownloadFinish(bool udp, download_peer_t peer)
     ls->sender.bytes   = 256;
     ls->sender.packets = ls->next_send_sequence = 1;
     for (unsigned i = 0; i < 10 && lineIsAlive(fixture.line); ++i)
+    {
         twfRequire(wloopProcessEvents(fixture.env.loop, 10) >= 0, "could not run the download sender");
+        if (i == 0 && peer == kPeerQueuesHeaderAcrossYield)
+            twfRequire(lineIsAlive(fixture.line) && ls->receiver_finished && ls->download_report_sent &&
+                           ! ls->upload_report_sent && ls->send_scheduled && tunnelFeedbackPending(&ls->feedback),
+                       "server reported success before queued input crossed the yield");
+    }
     twfRequire(! lineIsAlive(fixture.line), "download did not settle");
-    const bool local_close = peer == kPeerSendsUploadEnd;
-    const bool complete    = local_close || peer == kPeerClosesOnReport || peer == kPeerClosesOnReportBeforeYield;
+    const bool valid_upload = peer == kPeerSendsUploadEnd || peer == kPeerPausesAfterUploadEnd;
+    const bool invalid      = local_close && ! valid_upload;
+    const bool complete     = valid_upload || peer == kPeerClosesOnReport || peer == kPeerClosesOnReportBeforeYield;
     const bool delayed     = peer == kPeerClosesOnEndBeforeYield || peer == kPeerClosesOnReportBeforeYield;
     unsigned   repeats     = udp ? kSpeedTestServerUdpFinalRepeats : 1;
     twfRequireEqualU32(fixture.feedback, delayed ? kTunnelDispatchQuantum : 0, "missing feedback before Finish");
@@ -518,14 +570,15 @@ static void caseDownloadFinish(bool udp, download_peer_t peer)
     twfRequireEqualU32(fixture.download_reports,
                        local_close ? repeats : peer != kPeerClosesOnEnd && peer != kPeerClosesOnEndBeforeYield,
                        "unexpected download REPORT count");
-    twfRequireEqualU32(fixture.upload_reports, local_close ? repeats : 0, "unexpected upload REPORT count");
+    twfRequireEqualU32(fixture.errors, invalid, "unexpected ERROR count");
+    twfRequireEqualU32(fixture.upload_reports, valid_upload ? repeats : 0, "unexpected upload REPORT count");
     twfRequireEqualU32(fixture.trace.prev_finish, local_close, "unexpected or reflected Finish");
     speedtestserver_tstate_t *state = tunnelGetState(fixture.speed);
     twfRequireEqualU32(atomicLoadRelaxed(&state->completed_streams),
                        complete,
                        "server lost or double-counted the final download REPORT");
-    twfRequire(state->aggregate_sender.bytes == (complete ? 256U : 0U) &&
-                   state->aggregate_sender.packets == (complete ? 1U : 0U),
+    twfRequire(state->aggregate_sender.bytes == (complete || invalid ? 256U : 0U) &&
+                   state->aggregate_sender.packets == (complete || invalid ? 1U : 0U),
                "download completion lost or duplicated its statistics");
     twfRequireLineStateZeroed(fixture.line, fixture.speed, "download retained server state");
     workerMessagesCleanupPending(&fixture.env.worker);
@@ -670,7 +723,116 @@ static void caseOrdinaryUdpReceive(bool verify)
     makeDataBytes(frame, 1, true, true);
     tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeInputBytes(&fixture, frame, sizeof(frame), false));
     requireReceivedPair(ls, verify);
+    makeDataBytes(frame, 3, true, false);
+    for (unsigned i = 0; i < 2; ++i)
+        tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeInputBytes(&fixture, frame, sizeof(frame), false));
+    twfRequire(lineIsAlive(fixture.line) && ls->receiver.lost_packets == 1 && ls->receiver.duplicate_packets == 1 &&
+                   ls->receiver.out_of_order_packets == 2,
+               "UDP loss and duplication should remain measurement results");
     fixtureCloseReceiver(&fixture);
+}
+
+static void caseTcpUpload(const speedtest_bad_frame_t *bad, unsigned trailing_bytes, bool splice)
+{
+    twfSetCase(bad != NULL ? bad->name : trailing_bytes ? "TCP bytes after upload END" : "TCP upload totals");
+    speedtestserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    speedtestserver_lstate_t *ls = fixturePrepareReceiver(&fixture, false, false);
+    ls->warmup_ms                = 10;
+
+    const uint16_t flags                                 = kSpeedTestServerFlagUpload | kSpeedTestServerFlagTcp;
+    uint8_t        frames[3 * kSpeedServerTestFrameSize] = {0};
+
+    speedtestserverWriteHeader(frames,
+                               kSpeedTestServerFrameData,
+                               flags | kSpeedTestServerFlagWarmup,
+                               7,
+                               kSpeedServerTestPayloadSize,
+                               0,
+                               0,
+                               0,
+                               0);
+    uint32_t length = kSpeedServerTestFrameSize;
+    if (bad == NULL || bad->type != kTestNextWarmup)
+    {
+        makeDataBytes(frames + length, 0, false, false);
+        length += kSpeedServerTestFrameSize;
+    }
+    if (bad != NULL && bad->type != kTestEnd)
+    {
+        const uint16_t data_flags = bad->type == kTestData ? flags : flags | kSpeedTestServerFlagWarmup;
+        speedtestserverWriteHeader(frames + length,
+                                   kSpeedTestServerFrameData,
+                                   data_flags,
+                                   7,
+                                   kSpeedServerTestPayloadSize,
+                                   bad->sequence,
+                                   0,
+                                   0,
+                                   0);
+        length += kSpeedServerTestFrameSize;
+    }
+    else
+    {
+        speedtestserverWriteHeader(frames + length,
+                                   kSpeedTestServerFrameEnd,
+                                   flags,
+                                   7,
+                                   0,
+                                   bad ? bad->sequence : 1,
+                                   0,
+                                   bad ? bad->bytes : kSpeedServerTestPayloadSize,
+                                   bad ? bad->packets : 1);
+        length += kSpeedTestServerFrameHeaderSize + trailing_bytes;
+    }
+    uint8_t reply[kSpeedTestServerFrameHeaderSize + kSpeedTestServerReportSize];
+    fixture.trace.capture          = reply;
+    fixture.trace.capture_capacity = sizeof(reply);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeInputBytes(&fixture, frames, length, splice));
+    const bool              success = bad == NULL && trailing_bytes == 0;
+    speedtestserver_frame_t response;
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_finish == 1 && fixture.trace.prev_payload == 1,
+               "TCP upload did not send one response and Finish");
+    twfRequire(speedtestserverReadHeader(reply, fixture.trace.capture_len, &response) &&
+                   response.type == (success ? kSpeedTestServerFrameReport : kSpeedTestServerFrameError),
+               "TCP upload sent the wrong terminal frame");
+    speedtestserver_tstate_t *state = tunnelGetState(fixture.speed);
+    twfRequireEqualU32(atomicLoadRelaxed(&state->completed_streams), success, "wrong upload completion count");
+    twfRequireNoLeakedBuffers();
+    fixtureTeardownAfterClose(&fixture);
+}
+
+static void caseDataAfterUploadEnd(void)
+{
+    twfSetCase("SpeedTestServer rejects upload DATA while download is still active");
+    speedtestserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    speedtestserver_lstate_t *ls = fixturePrepareReceiver(&fixture, false, false);
+    ls->download                 = true;
+    ls->sender_finished          = false;
+    uint8_t end[kSpeedTestServerFrameHeaderSize];
+    speedtestserverWriteHeader(
+        end, kSpeedTestServerFrameEnd, kSpeedTestServerFlagUpload | kSpeedTestServerFlagTcp, 7, 0, 0, 0, 0, 0);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeInputBytes(&fixture, end, sizeof(end), false));
+    twfRequire(lineIsAlive(fixture.line) && ls->upload_report_sent && ! ls->sender_finished,
+               "upload END interrupted the download");
+
+    uint8_t data[kSpeedServerTestFrameSize];
+    makeDataBytes(data, 0, false, false);
+    uint8_t reply[kSpeedTestServerFrameHeaderSize];
+    fixture.trace.capture          = reply;
+    fixture.trace.capture_capacity = sizeof(reply);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, makeInputBytes(&fixture, data, sizeof(data), false));
+    speedtestserver_frame_t error;
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_finish == 1 &&
+                   speedtestserverReadHeader(reply, fixture.trace.capture_len, &error) &&
+                   error.type == kSpeedTestServerFrameError,
+               "DATA after upload END did not fail the stream");
+    speedtestserver_tstate_t *state = tunnelGetState(fixture.speed);
+    twfRequire(state->aggregate_receiver.bytes == 0 && atomicLoadRelaxed(&state->completed_streams) == 0,
+               "late DATA changed upload totals or completed the stream");
+    twfRequireNoLeakedBuffers();
+    fixtureTeardownAfterClose(&fixture);
 }
 
 static void caseMalformedFrameLength(bool pipe_body)
@@ -708,11 +870,21 @@ int main(void)
     caseHelloStopsAfterSendAdmissionClosesLine();
     caseReportRejectionFinishesRealOwner();
     caseSourceFinishesDuringError();
+    caseTcpUpload(NULL, 0, false);
+    for (size_t i = 0; i < ARRAY_SIZE(bad_tcp_frames); ++i)
+        caseTcpUpload(&bad_tcp_frames[i], 0, false);
+    caseTcpUpload(NULL, 1, false);
+    caseDataAfterUploadEnd();
     caseDownloadFinish(false, kPeerClosesOnReport);
     caseDownloadFinish(false, kPeerClosesOnEnd);
     caseDownloadFinish(true, kPeerClosesOnReport);
     caseDownloadFinish(true, kPeerClosesBeforeUpload);
     caseDownloadFinish(true, kPeerSendsUploadEnd);
+    caseDownloadFinish(false, kPeerSendsUploadEnd);
+    caseDownloadFinish(false, kPeerPausesAfterUploadEnd);
+    caseDownloadFinish(false, kPeerSendsUploadEndWithHeader);
+    caseDownloadFinish(false, kPeerQueuesHeaderAfterUploadEnd);
+    caseDownloadFinish(false, kPeerQueuesHeaderAcrossYield);
     caseDownloadFinish(false, kPeerClosesOnEndBeforeYield);
     caseDownloadFinish(true, kPeerClosesOnEndBeforeYield);
     caseDownloadFinish(true, kPeerClosesOnReportBeforeYield);
@@ -723,6 +895,7 @@ int main(void)
     caseMalformedFrameLength(false);
     caseEndStopsParsingBeforeOwnerFinish(false);
 #if WW_HAVE_SPLICE
+    caseTcpUpload(NULL, 1, true);
     caseFragmentedSpliceReceive(false);
     caseFragmentedSpliceReceive(true);
     caseMalformedFrameLength(true);

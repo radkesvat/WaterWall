@@ -289,6 +289,14 @@ malformed frame lengths fail the line instead of allowing unbounded buffering.
 In UDP mode, each WaterWall payload buffer must contain exactly one speed-test frame. The server does not treat UDP
 payloads as a byte stream.
 
+In TCP mode, warmup and measured `DATA` each start at sequence zero.
+Gaps, duplicates and warmup after measured data fail the stream, even
+with `verify-payload=false`. Each `END` must match the next measured
+sequence number and the measured byte and packet totals. The server rejects
+any extra upload bytes received after upload `END`, even while the
+download is still running. It checks queued input before sending the
+upload `REPORT`.
+
 #### Finish behavior
 
 The server borrows each incoming line. It counts a stream once all

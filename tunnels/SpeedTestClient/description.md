@@ -341,6 +341,13 @@ The receiver tracks:
 At the end of each direction, the sender sends an `END` frame. The server sends final `REPORT` frames for upload and/or
 download. The client completes a stream only after all expected final reports are received.
 
+In TCP mode, warmup and measured `DATA` each start at sequence zero.
+Gaps, duplicates and warmup after measured data fail the stream, even
+with `verify-payload=false`. Each `END` must match the next measured
+sequence number and the measured byte and packet totals. Each direction
+can finish first. Its `REPORT` must follow its `END`. The client rejects
+any extra bytes received after the final required `REPORT` before closing.
+
 ### Node Metadata
 
 Source-backed metadata:

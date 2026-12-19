@@ -122,6 +122,7 @@ typedef struct speedtestclient_lstate_s
     uint64_t                receiver_last_report_bytes;
     uint64_t                next_send_sequence;
     uint64_t                next_warmup_sequence;
+    uint64_t                expected_warmup_sequence;
     uint64_t                expected_recv_sequence;
     uint64_t                last_transit_us;
     uint64_t                paced_bytes;

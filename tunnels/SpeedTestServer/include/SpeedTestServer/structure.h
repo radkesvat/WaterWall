@@ -86,6 +86,7 @@ typedef struct speedtestserver_tstate_s
 typedef struct speedtestserver_lstate_s
 {
     tunnel_feedback_t       feedback;
+    tunnel_feedback_t       upload_feedback;
     tunnel_t               *tunnel;
     line_t                 *line;
     splice_stream_t        *recv_stream;
@@ -109,6 +110,7 @@ typedef struct speedtestserver_lstate_s
     uint64_t                receiver_last_report_bytes;
     uint64_t                next_send_sequence;
     uint64_t                next_warmup_sequence;
+    uint64_t                expected_warmup_sequence;
     uint64_t                expected_recv_sequence;
     uint64_t                last_transit_us;
     uint64_t                paced_bytes;

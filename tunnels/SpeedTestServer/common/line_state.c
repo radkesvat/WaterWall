@@ -30,6 +30,7 @@ void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *
         .receiver_last_report_bytes = 0,
         .next_send_sequence         = 0,
         .next_warmup_sequence       = 0,
+        .expected_warmup_sequence   = 0,
         .expected_recv_sequence     = 0,
         .last_transit_us            = 0,
         .paced_bytes                = 0,
@@ -50,6 +51,7 @@ void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls)
 {
     tunnelCancelFeedback(&ls->feedback);
+    tunnelCancelFeedback(&ls->upload_feedback);
     splicestreamDestroy(ls->recv_stream);
 
     lineZeroState(ls, sizeof(*ls));

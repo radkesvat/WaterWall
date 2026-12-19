@@ -15,6 +15,7 @@
 #include "ev_memory.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "startup.h"
+#include "tcp_receive_cases.h"
 #include "tunnel_dispatch.h"
 #include "wthread.h"
 
@@ -714,7 +715,10 @@ static line_t *prepareReceiver(speedtestclient_fixture_t *fixture, bool verify_p
     state->download                 = true;
     state->verify_payload           = verify_payload;
     state->terminate_on_complete    = false;
-    return publishLine(fixture, 0, true);
+    line_t                   *line  = publishLine(fixture, 0, true);
+    speedtestclient_lstate_t *ls    = lineGetState(line, fixture->speed);
+    ls->hello_sent = ls->ack_received = true;
+    return line;
 }
 
 static sbuf_t *receiverInput(line_t *line, const uint8_t *bytes, uint32_t length, bool splice)
@@ -809,28 +813,114 @@ static void caseDatagramReceiverVerification(bool verify_payload)
     length = receiverDataFrame(wire, 31, 1, false, kSpeedTestClientModeUdp);
     tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
     twfRequire(lineIsAlive(line), "datagram reception unexpectedly closed the line");
-    requireReceiverStats(lineGetState(line, fixture.speed), verify_payload);
+    speedtestclient_lstate_t *ls = lineGetState(line, fixture.speed);
+    requireReceiverStats(ls, verify_payload);
+    length = receiverDataFrame(wire, 31, 3, true, kSpeedTestClientModeUdp);
+    for (unsigned i = 0; i < 2; ++i)
+        tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
+    twfRequire(lineIsAlive(line) && ls->receiver.lost_packets == 1 && ls->receiver.duplicate_packets == 1 &&
+                   ls->receiver.out_of_order_packets == 2,
+               "UDP loss and duplication should remain measurement results");
     twfRequireNoLeakedBuffers();
     drainWorker(&fixture, 0);
     tosRequireNoProcessApiCall();
     fixtureTeardown(&fixture);
 }
 
-static void caseTerminalFrameStopsParser(bool splice, bool success)
+static void caseBadTcpDownload(const speedtest_bad_frame_t *bad)
 {
-    twfSetCase(success ? "SpeedTestClient stops after the final TCP report"
-                       : "SpeedTestClient stops after a server error");
+    twfSetCase(bad->name);
+    speedtestclient_fixture_t fixture;
+    line_t                   *line  = prepareReceiver(&fixture, false, kSpeedTestClientModeTcp);
+    speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
+    state->warmup_ms                = 10;
+    const uint16_t flags            = kSpeedTestClientFlagDownload | kSpeedTestClientFlagTcp;
+    uint8_t        frames[3 * (kSpeedTestClientFrameHeaderSize + 256)] = {0};
+    speedtestclientWriteHeader(
+        frames, kSpeedTestClientFrameData, flags | kSpeedTestClientFlagWarmup, 0, 256, 0, 0, 0, 0);
+    uint32_t length = kSpeedTestClientFrameHeaderSize + 256;
+    if (bad->type != kTestNextWarmup)
+        length += receiverDataFrame(frames + length, 256, 0, true, kSpeedTestClientModeTcp);
+    if (bad->type == kTestEnd)
+    {
+        speedtestclientWriteHeader(
+            frames + length, kSpeedTestClientFrameEnd, flags, 0, 0, bad->sequence, 0, bad->bytes, bad->packets);
+        length += kSpeedTestClientFrameHeaderSize;
+    }
+    else
+    {
+        const uint16_t data_flags = bad->type == kTestData ? flags : flags | kSpeedTestClientFlagWarmup;
+        speedtestclientWriteHeader(
+            frames + length, kSpeedTestClientFrameData, data_flags, 0, 256, bad->sequence, 0, 0, 0);
+        length += kSpeedTestClientFrameHeaderSize + 256;
+    }
+    lineRef(line);
+    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, frames, length, false));
+    twfRequire(! lineIsAlive(line) && state->failed_streams == 1 && fixture.trace.next_finish == 1,
+               "invalid TCP download did not fail before REPORT");
+    twfRequireLineStateZeroed(line, fixture.speed, "failed TCP download retained parser state");
+    lineUnref(line);
+    twfRequireNoLeakedBuffers();
+    fixtureTeardown(&fixture);
+}
+
+typedef enum
+{
+    kCleanDownload,
+    kEarlyReport,
+    kDataAfterEnd,
+    kDuplicateEnd,
+    kTrailingByte,
+    kQueuedByte,
+    kQueuedPause,
+    kServerError
+} download_result_t;
+
+static void queueFinalReportAndByte(tunnel_t *next, line_t *line, sbuf_t *buf)
+{
+    tunnelPrevDownStreamPayload(next, line, buf);
+    const uint8_t extra = 0;
+    tunnelPrevDownStreamPayload(next, line, receiverInput(line, &extra, 1, false));
+}
+
+static void queueFinalReportAndPause(tunnel_t *next, line_t *line, sbuf_t *buf)
+{
+    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownStreamPause(next, line);
+}
+
+static void caseTerminalFrameStopsParser(bool splice, download_result_t result)
+{
+    twfSetCase("SpeedTestClient TCP download END and final REPORT");
     speedtestclient_fixture_t fixture;
     line_t                   *line  = prepareReceiver(&fixture, false, kSpeedTestClientModeTcp);
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
 
     const uint16_t flags = kSpeedTestClientFlagDownload | kSpeedTestClientFlagTcp;
-    // Leave another full header behind the terminal frame in the same delivery.
+    const bool     success = result == kCleanDownload || result == kQueuedPause;
+    uint32_t       length  = 0;
+
     uint8_t frames[3 * kSpeedTestClientFrameHeaderSize + kSpeedTestClientReportSize] = {0};
-    if (success)
+    if (result != kEarlyReport && result != kServerError)
     {
         speedtestclientWriteHeader(frames, kSpeedTestClientFrameEnd, flags, 0, 0, 0, 0, 0, 0);
-        speedtestclientWriteHeader(frames + kSpeedTestClientFrameHeaderSize,
+        length += kSpeedTestClientFrameHeaderSize;
+    }
+    if (result == kServerError)
+    {
+        speedtestclientWriteHeader(frames, kSpeedTestClientFrameError, flags, 0, 0, 0, 0, 0, 0);
+        length = 2 * kSpeedTestClientFrameHeaderSize;
+    }
+    else if (result == kDataAfterEnd)
+        length += receiverDataFrame(frames + length, 1, 0, true, kSpeedTestClientModeTcp);
+    else if (result == kDuplicateEnd)
+    {
+        speedtestclientWriteHeader(frames + length, kSpeedTestClientFrameEnd, flags, 0, 0, 0, 0, 0, 0);
+        length += kSpeedTestClientFrameHeaderSize;
+    }
+    else
+    {
+        speedtestclientWriteHeader(frames + length,
                                    kSpeedTestClientFrameReport,
                                    flags | kSpeedTestClientFlagSender,
                                    0,
@@ -839,12 +929,20 @@ static void caseTerminalFrameStopsParser(bool splice, bool success)
                                    0,
                                    0,
                                    0);
+        length += kSpeedTestClientFrameHeaderSize + kSpeedTestClientReportSize;
+        if (result == kTrailingByte)
+            ++length;
     }
-    else
-        speedtestclientWriteHeader(frames, kSpeedTestClientFrameError, flags, 0, 0, 0, 0, 0, 0);
 
     lineRef(line);
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, frames, sizeof(frames), splice));
+    if (result == kQueuedByte || result == kQueuedPause)
+    {
+        fixture.speed->fnPauseD  = speedtestclientTunnelDownStreamPause;
+        fixture.next->fnPayloadU = result == kQueuedByte ? queueFinalReportAndByte : queueFinalReportAndPause;
+        tunnelNextUpStreamPayload(fixture.speed, line, receiverInput(line, frames, length, splice));
+    }
+    else
+        tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, frames, length, splice));
     twfRequire(! lineIsAlive(line) && state->owned_lines[0] == NULL,
                "terminal frame left the owned line alive or published");
     twfRequireLineStateZeroed(line, fixture.speed, "terminal frame retained parser state");
@@ -980,14 +1078,23 @@ int main(void)
     caseDatagramReceiverVerification(false);
     caseDatagramReceiverVerification(true);
     caseMalformedReceiverLengthClosesLine(false);
-    caseTerminalFrameStopsParser(false, true);
-    caseTerminalFrameStopsParser(false, false);
+    for (size_t i = 0; i < ARRAY_SIZE(bad_tcp_frames); ++i)
+        caseBadTcpDownload(&bad_tcp_frames[i]);
+    caseTerminalFrameStopsParser(false, kCleanDownload);
+    caseTerminalFrameStopsParser(false, kEarlyReport);
+    caseTerminalFrameStopsParser(false, kDataAfterEnd);
+    caseTerminalFrameStopsParser(false, kDuplicateEnd);
+    caseTerminalFrameStopsParser(false, kTrailingByte);
+    caseTerminalFrameStopsParser(false, kQueuedByte);
+    caseTerminalFrameStopsParser(false, kQueuedPause);
+    caseTerminalFrameStopsParser(false, kServerError);
 #if WW_HAVE_SPLICE
     caseFragmentedReceiverFrames(false, true);
     caseFragmentedReceiverFrames(true, true);
     caseMalformedReceiverLengthClosesLine(true);
-    caseTerminalFrameStopsParser(true, true);
-    caseTerminalFrameStopsParser(true, false);
+    caseTerminalFrameStopsParser(true, kCleanDownload);
+    caseTerminalFrameStopsParser(true, kTrailingByte);
+    caseTerminalFrameStopsParser(true, kServerError);
 #endif
     puts("SpeedTestClient orderly shutdown tests passed");
     return 0;

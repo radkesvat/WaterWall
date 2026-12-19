@@ -718,6 +718,8 @@ static void speedtestclientHandleData(tunnel_t *t, line_t *l, const speedtestcli
 
     if (frame->flags & kSpeedTestClientFlagWarmup)
     {
+        if (state->mode == kSpeedTestClientModeTcp)
+            ++ls->expected_warmup_sequence;
         if (state->verify_payload)
         {
             discard speedtestclientVerifyPattern(
@@ -823,6 +825,38 @@ static void speedtestclientHandleReport(tunnel_t *t, line_t *l, const speedtestc
          target->jitter_us / 1000.0);
 }
 
+static bool speedtestclientTcpFrameInOrder(const speedtestclient_lstate_t *ls, const speedtestclient_frame_t *frame)
+{
+    const speedtestclient_tstate_t *state = tunnelGetState(ls->tunnel);
+    if (frame->type == kSpeedTestClientFrameError)
+        return true;
+    if (frame->type == kSpeedTestClientFrameAck)
+        return ls->hello_sent && ! ls->ack_received;
+    if (! ls->ack_received)
+        return false;
+
+    switch (frame->type)
+    {
+    case kSpeedTestClientFrameData:
+        if (ls->receiver_finished)
+            return false;
+        if (frame->flags & kSpeedTestClientFlagWarmup)
+            return state->warmup_ms != 0 && ls->expected_recv_sequence == 0 &&
+                   frame->sequence == ls->expected_warmup_sequence;
+        return frame->sequence == ls->expected_recv_sequence;
+    case kSpeedTestClientFrameEnd:
+        return ! ls->receiver_finished && frame->sequence == ls->expected_recv_sequence &&
+               frame->aux1 == ls->receiver.bytes && frame->aux2 == ls->receiver.packets;
+    case kSpeedTestClientFrameReport:
+        // Upload and download can finish in either order. Each REPORT follows its own END.
+        if (frame->flags & kSpeedTestClientFlagSender)
+            return ls->receiver_finished && ! ls->remote_sender_report_received;
+        return ls->sender_finished && ! ls->remote_receiver_report_received;
+    default:
+        return false;
+    }
+}
+
 /* False stops the parser immediately, even while the transport still owes Finish. */
 static bool speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame)
 {
@@ -908,6 +942,13 @@ void speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    if (ls->received_reports == ls->expected_reports && sbufGetLength(buf) != 0)
+    {
+        lineReuseBuffer(l, buf);
+        speedtestclientFailLine(t, l, "unexpected bytes after final REPORT");
+        return;
+    }
+
     if (! splicestreamPush(ls->recv_stream, buf))
     {
         speedtestclientFailLine(t, l, "failed to retain stream input");
@@ -926,6 +967,11 @@ void speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
+        if (! speedtestclientTcpFrameInOrder(ls, &frame))
+        {
+            speedtestclientFailLine(t, l, "invalid TCP frame order or END totals");
+            return;
+        }
         if (splicestreamBodyBytes(ls->recv_stream) < frame.payload_len)
         {
             break;
@@ -1112,6 +1158,24 @@ static bool speedtestclientTryComplete(tunnel_t *t, line_t *l)
         return false;
     }
 
+    const speedtestclient_tstate_t *state = tunnelGetState(t);
+    if (state->mode == kSpeedTestClientModeTcp)
+    {
+        if (splicestreamLength(ls->recv_stream) != 0)
+        {
+            speedtestclientFailLine(t, l, "unexpected bytes after final REPORT");
+            return true;
+        }
+        if (linePendingDispatchCount(l) != 0)
+        {
+            // Both directions have ended. Replace any remaining sender decision with
+            // the completion check so queued input can still fail the stream.
+            tunnelCancelFeedback(&ls->feedback);
+            if (! tunnelAfterFeedback(l, &ls->feedback, speedtestclientEndSettled, ls))
+                speedtestclientFailLine(t, l, "failed to settle final REPORT");
+            return true;
+        }
+    }
     tunnelCloseFrom(t, l, speedtestclientComplete);
     return true;
 }

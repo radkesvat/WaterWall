@@ -417,14 +417,14 @@ static bool speedtestserverShouldWaitForPace(speedtestserver_lstate_t *ls, uint6
     return true;
 }
 
-static bool speedtestserverTryComplete(tunnel_t *t, line_t *l);
+static void speedtestserverTryComplete(tunnel_t *t, line_t *l);
 
 static void speedtestserverBurstSettled(void *userdata)
 {
     speedtestserver_lstate_t *ls = userdata;
     ls->send_scheduled           = false;
     if (ls->sender_finished)
-        discard speedtestserverTryComplete(ls->tunnel, ls->line);
+        speedtestserverTryComplete(ls->tunnel, ls->line);
     else
         discard speedtestserverScheduleSend(ls->tunnel, ls->line, ls);
 }
@@ -671,6 +671,8 @@ static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestser
 
     if (frame->flags & kSpeedTestServerFlagWarmup)
     {
+        if (ls->mode == kSpeedTestServerModeTcp)
+            ++ls->expected_warmup_sequence;
         if (ls->verify_payload)
         {
             discard speedtestserverVerifyPattern(
@@ -712,6 +714,15 @@ static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestser
     speedtestserverUpdateJitter(&ls->receiver, ls, frame);
 }
 
+static void speedtestserverFinishUpload(void *userdata)
+{
+    speedtestserver_lstate_t *ls = userdata;
+    tunnel_t                 *t  = ls->tunnel;
+    line_t                   *l  = ls->line;
+    if (speedtestserverSendReport(t, l, ls, false))
+        speedtestserverTryComplete(t, l);
+}
+
 static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserver_frame_t *frame)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
@@ -721,7 +732,21 @@ static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserv
         return true;
     }
 
-    if (frame->sequence > ls->expected_recv_sequence)
+    if (ls->mode == kSpeedTestServerModeTcp)
+    {
+        if (frame->sequence != ls->expected_recv_sequence || frame->aux1 != ls->receiver.bytes ||
+            frame->aux2 != ls->receiver.packets)
+        {
+            speedtestserverFailLine(t, l, "upload END does not match received DATA");
+            return false;
+        }
+        if (splicestreamLength(ls->recv_stream) != 0)
+        {
+            speedtestserverFailLine(t, l, "unexpected bytes after upload END");
+            return false;
+        }
+    }
+    else if (frame->sequence > ls->expected_recv_sequence)
     {
         ls->receiver.lost_packets += frame->sequence - ls->expected_recv_sequence;
         ls->expected_recv_sequence = frame->sequence;
@@ -729,11 +754,16 @@ static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserv
 
     ls->receiver_finished = true;
     speedtestserverLogInterval(t, l, ls, true);
-    if (! speedtestserverSendReport(t, l, ls, false))
+    // Let already queued input reach the receiver before committing its REPORT.
+    // The download sender can have its own decision pending on this line.
+    if (ls->mode == kSpeedTestServerModeTcp && linePendingDispatchCount(l) != 0)
     {
-        return true;
+        if (! tunnelAfterFeedback(l, &ls->upload_feedback, speedtestserverFinishUpload, ls))
+            speedtestserverFailLine(t, l, "failed to settle upload END");
     }
-    return ! speedtestserverTryComplete(t, l);
+    else
+        speedtestserverFinishUpload(ls);
+    return false;
 }
 
 static bool speedtestserverHandleHello(tunnel_t *t, line_t *l, const speedtestserver_frame_t *frame)
@@ -742,6 +772,11 @@ static bool speedtestserverHandleHello(tunnel_t *t, line_t *l, const speedtestse
 
     if (ls->hello_received)
     {
+        if (ls->mode == kSpeedTestServerModeTcp)
+        {
+            speedtestserverFailLine(t, l, "duplicate TCP HELLO");
+            return false;
+        }
         speedtestserverSendAck(t, l, ls);
         return true;
     }
@@ -872,6 +907,15 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
+    if (ls->mode == kSpeedTestServerModeTcp && ls->hello_received && ls->upload && ls->receiver_finished)
+    {
+        const bool extra = sbufGetLength(buf) != 0;
+        lineReuseBuffer(l, buf);
+        if (extra)
+            speedtestserverFailLine(t, l, "unexpected bytes after upload END");
+        return;
+    }
+
     if (ls->mode == kSpeedTestServerModeUdp)
     {
         buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
@@ -914,6 +958,16 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
+        if (frame.type == kSpeedTestServerFrameData)
+        {
+            const bool warmup = (frame.flags & kSpeedTestServerFlagWarmup) != 0;
+            if ((warmup && (ls->warmup_ms == 0 || ls->expected_recv_sequence != 0)) ||
+                frame.sequence != (warmup ? ls->expected_warmup_sequence : ls->expected_recv_sequence))
+            {
+                speedtestserverFailLine(t, l, "out-of-order TCP upload DATA");
+                return;
+            }
+        }
         if (splicestreamBodyBytes(ls->recv_stream) < frame.payload_len)
         {
             speedtestserverBoundReceiveStorage(t, l, ls);
@@ -1007,16 +1061,12 @@ void speedtestserverReleaseStream(tunnel_t *t, line_t *l)
     speedtestserverLinestateDestroy(ls);
 }
 
-static bool speedtestserverTryComplete(tunnel_t *t, line_t *l)
+static void speedtestserverTryComplete(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
     if (! ls->send_scheduled && speedtestserverReportsComplete(ls))
-    {
         tunnelCloseFrom(t, l, speedtestserverReleaseStream);
-        return true;
-    }
-    return false;
 }
 
 void speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason)
