@@ -542,7 +542,7 @@ static line_task_cancel_reason_e lineTaskUnavailableReason(const line_t *line)
  * @param arg2 Unused.
  * @param arg3 Unused.
  */
-static void lineRunScheduledTaskNoBuf(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void lineRunScheduledTaskNoBuf(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard arg2;
     discard arg3;
@@ -573,7 +573,7 @@ static void lineRunScheduledTaskNoBuf(worker_t *worker, void *arg1, void *arg2, 
  * @param arg2 Optional captured route owned by the task.
  * @param arg3 Unused.
  */
-static void lineRunScheduledTaskWithBuf(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void lineRunScheduledTaskWithBuf(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard arg3;
 
@@ -624,7 +624,7 @@ line_task_submit_result_e lineScheduleTask(line_t *const line, LineTaskFnNoBuf t
     /* A refusal may synchronously cancel, free msg, and destroy line. Only the
      * captured target and generic submission result remain valid afterward. */
     const worker_message_submit_result_e result = sendWorkerMessageForceQueueWithCleanup(
-        target_wid, (WorkerMessageCallback) lineRunScheduledTaskNoBuf, lineCleanupScheduledTask, msg, NULL, NULL);
+        target_wid, lineRunScheduledTaskNoBuf, lineCleanupScheduledTask, msg, NULL, NULL);
     return lineMapQueuedTaskSubmitResult(result);
 }
 
@@ -638,14 +638,8 @@ line_task_submit_result_e lineScheduleDelayedTask(line_t *const line, LineTaskFn
     line_task_msg_t *msg = lineTaskMessageCreate(line, t, on_cancel);
     msg->callback.no_buf = task;
 
-    const worker_message_submit_result_e result =
-        sendWorkerMessageTimedWithCleanup(target_wid,
-                                          (WorkerMessageCallback) lineRunScheduledTaskNoBuf,
-                                          lineCleanupScheduledTask,
-                                          delay_ms,
-                                          (void *) msg,
-                                          NULL,
-                                          NULL);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        target_wid, lineRunScheduledTaskNoBuf, lineCleanupScheduledTask, delay_ms, (void *) msg, NULL, NULL);
     const line_task_submit_result_e mapped = lineMapQueuedTaskSubmitResult(result);
     if (mapped == kLineTaskSubmitAcceptedAsync && timer_is_direct)
     {
@@ -668,23 +662,12 @@ static line_task_submit_result_e lineScheduleBufferedTask(line_t *line, LineTask
 
     if (delay_ms == 0)
     {
-        const worker_message_submit_result_e queued =
-            sendWorkerMessageForceQueueWithCleanup(target_wid,
-                                                   (WorkerMessageCallback) lineRunScheduledTaskWithBuf,
-                                                   lineCleanupScheduledTask,
-                                                   msg,
-                                                   route,
-                                                   NULL);
+        const worker_message_submit_result_e queued = sendWorkerMessageForceQueueWithCleanup(
+            target_wid, lineRunScheduledTaskWithBuf, lineCleanupScheduledTask, msg, route, NULL);
         return lineMapQueuedTaskSubmitResult(queued);
     }
-    const worker_message_submit_result_e result =
-        sendWorkerMessageTimedWithCleanup(target_wid,
-                                          (WorkerMessageCallback) lineRunScheduledTaskWithBuf,
-                                          lineCleanupScheduledTask,
-                                          delay_ms,
-                                          (void *) msg,
-                                          route,
-                                          NULL);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        target_wid, lineRunScheduledTaskWithBuf, lineCleanupScheduledTask, delay_ms, (void *) msg, route, NULL);
     const line_task_submit_result_e mapped = lineMapQueuedTaskSubmitResult(result);
     if (mapped == kLineTaskSubmitAcceptedAsync && timer_is_direct)
     {

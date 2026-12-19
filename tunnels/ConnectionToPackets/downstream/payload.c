@@ -92,10 +92,11 @@ static void ctpInjectPacketCleanup(void *arg1, void *arg2, void *arg3, worker_me
     ctpInjectMessageDestroy(msg);
 }
 
-static void ctpInjectPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ctpInjectPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
-    discard arg2;
-    discard arg3;
+    worker_t *worker = worker_arg;
+    discard   arg2;
+    discard   arg3;
 
     ctp_inject_msg_t *msg = arg1;
     tunnel_t         *t   = msg->tunnel;
@@ -166,8 +167,7 @@ static bool ctpInjectPublish(tunnel_t *t, const ctp_flow_key_t *flow_key, uint64
      * The cleanup callback releases the message if the queue refuses it.
      */
     if (sendWorkerMessageForceQueueRetainOnRefusal(
-            wid, (WorkerMessageCallback) ctpInjectPacketOnWorker, ctpInjectPacketCleanup, msg, NULL, NULL) ==
-        kWorkerMessageSubmitAccepted)
+            wid, ctpInjectPacketOnWorker, ctpInjectPacketCleanup, msg, NULL, NULL) == kWorkerMessageSubmitAccepted)
     {
         return true;
     }

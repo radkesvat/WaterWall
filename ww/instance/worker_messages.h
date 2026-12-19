@@ -3,7 +3,8 @@
 #include "master_pool.h"
 #include "worker.h"
 
-// real callback signature: worker_t*, void* arg1, void* arg2, void* arg3
+/* The first argument points to the receiving worker_t. Convert it inside
+ * the callback so that registration requires no function pointer cast. */
 typedef void (*WorkerMessageCallback)(void *, void *, void *, void *);
 
 typedef enum worker_message_cancel_reason_e

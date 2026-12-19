@@ -95,17 +95,17 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
 
 /* The default route keeps only the original sbuf and the budget pointer.
  * An explicit route also owns its names and the reservation class. */
-static void ctpEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ctpEmitPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, false, sbufGetAllocationCharge(arg2), NULL);
 }
 
-static void ctpEmitRecoveryPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ctpEmitRecoveryPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, true, sbufGetAllocationCharge(arg2), NULL);
 }
 
-static void ctpEmitRoutedPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ctpEmitRoutedPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     ctp_output_route_t *output = arg1;
     ctpEmitPacketOnWorkerClass(worker, output->tunnel, arg2, arg3, output->recovery, output->charge, &output->route);
@@ -236,17 +236,16 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
 
     const wid_t packet_wid = ctpSelectPacketWorkerLocked(ctx, sbufGetMutablePtr(buf), sbufGetLength(buf));
 
-    WorkerMessageCallback callback =
-        (WorkerMessageCallback) (recovery_reserved ? ctpEmitRecoveryPacketOnWorker : ctpEmitPacketOnWorker);
-    WorkerMessageCleanupCallback cleanup = recovery_reserved ? ctpEmitRecoveryPacketCleanup : ctpEmitPacketCleanup;
-    void                        *context = t;
+    WorkerMessageCallback        callback = recovery_reserved ? ctpEmitRecoveryPacketOnWorker : ctpEmitPacketOnWorker;
+    WorkerMessageCleanupCallback cleanup  = recovery_reserved ? ctpEmitRecoveryPacketCleanup : ctpEmitPacketCleanup;
+    void                        *context  = t;
     if (extra != 0)
     {
         ctp_output_route_t *output = memoryAllocate(sizeof(*output));
         *output                    = (ctp_output_route_t) {
                                .tunnel = t, .route = routingcontextSnapshot(route), .charge = charge, .recovery = recovery_reserved};
         context  = output;
-        callback = (WorkerMessageCallback) ctpEmitRoutedPacketOnWorker;
+        callback = ctpEmitRoutedPacketOnWorker;
         cleanup  = ctpEmitRoutedPacketCleanup;
     }
     if (sendWorkerMessageForceQueueWithCleanup(packet_wid, callback, cleanup, context, buf, ts->handoff_budget) !=

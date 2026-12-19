@@ -545,7 +545,7 @@ static void tunWindowsReaderRequestShutdown(bool failed)
     }
 }
 
-static void tunWindowsReaderRun(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void tunWindowsReaderRun(void *worker_arg, void *arg1, void *arg2, void *arg3);
 
 static void tunWindowsReaderCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
@@ -565,12 +565,9 @@ static bool tunWindowsReaderSchedule(tun_windows_reader_t *reader)
     if (atomicExchangeExplicit(&reader->pending, true, memory_order_acq_rel))
         return true;
     discard atomicIncExplicit(&reader->references, memory_order_relaxed);
-    return sendWorkerMessageForceQueueWithCleanup(reader->wid,
-                                                  (WorkerMessageCallback) tunWindowsReaderRun,
-                                                  tunWindowsReaderCancelled,
-                                                  reader,
-                                                  NULL,
-                                                  NULL) == kWorkerMessageSubmitAccepted;
+    return sendWorkerMessageForceQueueWithCleanup(
+               reader->wid, tunWindowsReaderRun, tunWindowsReaderCancelled, reader, NULL, NULL) ==
+           kWorkerMessageSubmitAccepted;
 }
 
 static VOID CALLBACK tunWindowsReaderReady(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WAIT wait,
@@ -591,8 +588,9 @@ static VOID CALLBACK tunWindowsReaderReady(PTP_CALLBACK_INSTANCE instance, PVOID
     tunWindowsReaderRequestShutdown(failed);
 }
 
-static void tunWindowsReaderRun(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void tunWindowsReaderRun(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t             *worker = worker_arg;
     discard               arg2;
     discard               arg3;
     tun_windows_reader_t *reader = arg1;

@@ -287,7 +287,7 @@ static void tunReaderDetach(tun_worker_reader_t *lane)
     }
 }
 
-static void tunReaderMessage(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void tunReaderMessage(void *worker_arg, void *arg1, void *arg2, void *arg3);
 static void tunReaderMessageCancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard              arg3;
@@ -308,12 +308,9 @@ static bool tunReaderSchedule(tun_worker_reader_t *lane, bool required)
     if (atomicExchangeExplicit(&lane->scheduled, true, memory_order_acq_rel))
         return true;
     atomicIncExplicit(&lane->generation->references, memory_order_relaxed);
-    return sendWorkerMessageForceQueueWithCleanup(lane->wid,
-                                                  (WorkerMessageCallback) tunReaderMessage,
-                                                  tunReaderMessageCancel,
-                                                  lane,
-                                                  required ? lane : NULL,
-                                                  NULL) == kWorkerMessageSubmitAccepted;
+    return sendWorkerMessageForceQueueWithCleanup(
+               lane->wid, tunReaderMessage, tunReaderMessageCancel, lane, required ? lane : NULL, NULL) ==
+           kWorkerMessageSubmitAccepted;
 }
 
 void tunReaderCapacityReady(void *context)
@@ -697,8 +694,9 @@ static void tunReaderOnReady(wio_t *io)
         tunReaderRun(lane, getCurrentWorker());
 }
 
-static void tunReaderMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void tunReaderMessage(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                *worker = worker_arg;
     discard                  arg2;
     discard                  arg3;
     tun_worker_reader_t     *lane       = arg1;

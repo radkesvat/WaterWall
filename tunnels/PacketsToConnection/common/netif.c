@@ -4,7 +4,7 @@
 
 #include "loggers/network_logger.h"
 
-static void  ptcEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void  ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3);
 static err_t ptcCreateTcpListener(interface_route_context_t *route_ctx);
 static err_t ptcCreateUdpListener(interface_route_context_t *route_ctx);
 
@@ -146,8 +146,9 @@ static bool ptcQueueScopedOutput(interface_route_context_t *route, sbuf_t *buf, 
     return true;
 }
 
-static void ptcEmitPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t            *worker = worker_arg;
     tunnel_t            *t      = arg1;
     sbuf_t              *buf    = arg2;
     ptc_output_record_t *record = arg3;
@@ -480,8 +481,8 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
         record->epoch = captured_epoch;
         record->route = routingcontextSnapshot(&packet_line->routing_context);
     }
-    const worker_message_submit_result_e queued = sendWorkerMessageForceQueueWithCleanup(
-        packet_wid, (WorkerMessageCallback) ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, record);
+    const worker_message_submit_result_e queued =
+        sendWorkerMessageForceQueueWithCleanup(packet_wid, ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, record);
     quiescenceGateLeave(&state->output_gate);
     return queued == kWorkerMessageSubmitAccepted ? ERR_OK : ERR_MEM;
 }

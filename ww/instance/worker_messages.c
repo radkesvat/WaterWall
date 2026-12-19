@@ -841,7 +841,7 @@ static bool setupTimedTaskChecked(worker_t *worker, void *arg1, void *arg2, void
     return true;
 }
 
-static void setupTimedTask(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void setupTimedTask(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard setupTimedTaskChecked(worker, arg1, arg2, arg3, false);
 }
@@ -893,18 +893,11 @@ static worker_message_submit_result_e sendWorkerMessageTimedTransactional(wid_t 
     }
 
     const worker_message_submit_result_e setup_result =
-        retain_on_refusal ? sendWorkerMessageForceQueueRetainOnRefusal(wid,
-                                                                       (WorkerMessageCallback) setupTimedTask,
-                                                                       cleanupQueuedTimedWorkerMessage,
-                                                                       (void *) delay_ms_uiptr,
-                                                                       msg,
-                                                                       worker)
-                          : sendWorkerMessageForceQueueWithCleanup(wid,
-                                                                   (WorkerMessageCallback) setupTimedTask,
-                                                                   cleanupQueuedTimedWorkerMessage,
-                                                                   (void *) delay_ms_uiptr,
-                                                                   msg,
-                                                                   worker);
+        retain_on_refusal
+            ? sendWorkerMessageForceQueueRetainOnRefusal(
+                  wid, setupTimedTask, cleanupQueuedTimedWorkerMessage, (void *) delay_ms_uiptr, msg, worker)
+            : sendWorkerMessageForceQueueWithCleanup(
+                  wid, setupTimedTask, cleanupQueuedTimedWorkerMessage, (void *) delay_ms_uiptr, msg, worker);
     if (UNLIKELY(setup_result != kWorkerMessageSubmitAccepted))
     {
         if (retain_on_refusal)

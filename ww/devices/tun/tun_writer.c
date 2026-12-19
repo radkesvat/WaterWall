@@ -104,7 +104,7 @@ static void tunWriterDiscardQueue(tun_writer_generation_t *generation, tun_write
     }
 }
 
-static void tunWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void tunWriterDrain(void *worker_arg, void *arg1, void *arg2, void *arg3);
 
 static void tunWriterDrainCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
@@ -123,8 +123,8 @@ static bool tunWriterSchedule(tun_writer_generation_t *generation, tun_writer_qu
 {
     queue->scheduled = true;
     discard                              atomicIncExplicit(&generation->references, memory_order_relaxed);
-    const worker_message_submit_result_e result = sendWorkerMessageForceQueueWithCleanup(
-        wid, (WorkerMessageCallback) tunWriterDrain, tunWriterDrainCancelled, generation, queue, NULL);
+    const worker_message_submit_result_e result =
+        sendWorkerMessageForceQueueWithCleanup(wid, tunWriterDrain, tunWriterDrainCancelled, generation, queue, NULL);
     if (result == kWorkerMessageSubmitAccepted)
         return true;
     assert(result == kWorkerMessageSubmitRejectedCleanupRan);
@@ -132,8 +132,9 @@ static bool tunWriterSchedule(tun_writer_generation_t *generation, tun_writer_qu
     return false;
 }
 
-static void tunWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void tunWriterDrain(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                *worker = worker_arg;
     discard                  arg3;
     tun_writer_generation_t *generation = arg1;
     tun_writer_queue_t      *queue      = arg2;
