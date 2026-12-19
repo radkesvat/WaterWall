@@ -58,7 +58,10 @@ bool tundeviceEnableTrustedChecksums(tun_device_t *tdev)
            tdev->offload_scratch_padding >= kTunVirtioHeaderSize && tdev->offload_scratch_charge > 0 &&
            tdev->reader_session->worker_queues != NULL);
     assert(deviceReaderSessionOutputWakeFd(tdev->reader_session) >= 0);
-    return tundeviceEnableTrustedReceiveChecksums(tdev);
+    if (! tundeviceEnableTrustedReceiveChecksums(tdev))
+        return false;
+    tdev->partial_transmit_checksums = true;
+    return true;
 }
 
 bool tundeviceEnableTrustedReceiveChecksums(tun_device_t *tdev)
@@ -66,7 +69,7 @@ bool tundeviceEnableTrustedReceiveChecksums(tun_device_t *tdev)
     assert(tdev != NULL && tunLifecycleLoad(&tdev->lifecycle) == kTunLifecycleDown);
     assert(tdev->reader == NULL);
     deviceFragAffinityTrustIpv4HeaderChecksum(tdev->reader_session->frag_affinity);
-    tdev->trusted_checksums = true;
+    tdev->trusted_receive_checksums = true;
     return true;
 }
 #endif

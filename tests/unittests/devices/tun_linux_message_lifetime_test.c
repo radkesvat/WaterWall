@@ -880,6 +880,10 @@ ssize_t __wrap_writev(int fd, const struct iovec *iov, int iovcnt)
             require(observed_writev_calls < injected_write_count,
                     "the GSO writer continued after a permanent descriptor error");
             const unsigned int index = observed_writev_calls++;
+            if (injected_writes[index].bytes != NULL)
+                require(injected_writes[index].result == (ssize_t) (iov[0].iov_len + iov[1].iov_len) &&
+                            memoryEqual(iov[1].iov_base, injected_writes[index].bytes, iov[1].iov_len),
+                        "virtio writer changed a complete packet under receive-only trust");
             checkInFlightExpectations(index + 1);
             return applyInjectedIoResult(&injected_writes[index]);
         }
@@ -3958,6 +3962,53 @@ static void testTrustedRawWriterKeepsCompleteChecksums(void)
     destroyDevice(tdev);
 }
 
+static void testReceiveOnlyVirtioWriter(bool gso_requested)
+{
+    resetShutdownRequests();
+    resetIoInjection();
+    resetGsoSetup();
+    resetReaderFixture(0);
+    tun_device_t *tdev = tundeviceCreate("ww-lifetime-test",
+                                         gso_requested,
+                                         true,
+                                         1500,
+                                         NULL,
+                                         observeReadCallback,
+                                         kDeviceFragmentPreserve,
+                                         kDeviceOpaqueFlowSpread);
+    require(tdev && tundeviceEnableTrustedReceiveChecksums(tdev) && bringUpDevice(tdev),
+            "receive-only virtio setup failed");
+    require(active_offload_mask == (unsigned long) (TUN_F_CSUM | (gso_requested ? TUN_F_TSO4 : 0)),
+            "receive-only fixture did not negotiate the requested capabilities");
+
+    /* Two compatible segments must remain separate, with zero virtio metadata
+     * and their original transport checksums, even when TSO is available. */
+    uint8_t              records[2][kGsoFixtureRecordLength];
+    injected_io_result_t writes[2];
+    for (unsigned i = 0; i < ARRAY_SIZE(records); ++i)
+    {
+        makeSmallGsoRecord(records[i]);
+        uint8_t *ip = records[i] + kTunVirtioHeaderSize;
+        PUT_BE16(ip + 4, 0x1234 + i);
+        PUT_BE32(ip + 24, 1000 + 3 * i);
+        ip[33] = 0x10;
+        require(calcFullPacketChecksum(ip, kGsoFixtureIpLength) && gsoSegmentChecksumsValid(ip, kGsoFixtureIpLength),
+                "receive-only writer checksum fixture failed");
+        sbuf_t *buf = bufferpoolGetSmallBuffer(getWorkerBufferPool(0));
+        memoryCopy(sbufGetMutablePtr(buf), ip, kGsoFixtureIpLength);
+        sbufSetLength(buf, kGsoFixtureIpLength);
+        require(queueWriterPacket(tdev, buf), "receive-only writer queue failed");
+        writes[i] = (injected_io_result_t) {.result = kGsoFixtureRecordLength, .bytes = ip};
+    }
+    armDeviceWrites(writes, ARRAY_SIZE(writes));
+    runWriterMessages();
+    require(observed_writev_calls == 2 && shutdown_request_calls == 0,
+            "receive-only trust activated transmit aggregation or failed the device");
+    resetIoInjection();
+    require(bringDownDevice(tdev), "receive-only writer shutdown");
+    destroyDevice(tdev);
+}
+
 static void testWriterBatch(bool gso_requested, unsigned count, unsigned capacity, unsigned fault)
 {
     resetShutdownRequests();
@@ -5060,6 +5111,7 @@ int main(void)
         testTrustedHandoff(gso_requested, false, true);
         testGsoWriterFramingAndPacketOutcomes(gso_requested);
         testTrustedWriterOutcomes(gso_requested);
+        testReceiveOnlyVirtioWriter(gso_requested);
     }
     testGsoWorkerSegmentationOwnsAggregate();
     testGsoSmallMssContinuationPreservesOrdinaryFifo();

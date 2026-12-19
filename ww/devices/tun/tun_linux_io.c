@@ -314,7 +314,7 @@ static bool tunWriteOrdinary(tun_device_t *tdev, buffer_pool_t *pool, sbuf_t *bu
     {
         uint8_t metadata[kTunVirtioHeaderSize] = {0};
 #ifdef OS_LINUX
-        if (tdev->trusted_checksums &&
+        if (tdev->partial_transmit_checksums &&
             ! tunLinuxOffloadEncodeWrite(sbufGetMutablePtr(buf), (uint32_t) packet_length, metadata))
         {
             if (atomicLogRateLimiterShouldLog(&tun_write_packet_failure_log, kTunPacketFailureLogIntervalMs))
@@ -362,7 +362,7 @@ bool tunWriteBatch(void *context, worker_t *worker, sbuf_t **batch, size_t count
 #ifdef OS_LINUX
         tun_linux_gso_write_t record;
         const bool            coalesce =
-            tdev->gso_enabled && tdev->trusted_checksums && ! atomicLoadRelaxed(&tdev->gso_write_disabled);
+            tdev->gso_enabled && tdev->partial_transmit_checksums && ! atomicLoadRelaxed(&tdev->gso_write_disabled);
         const unsigned members =
             coalesce ? tunLinuxGsoBuildWrite(batch + offset, (unsigned) (count - offset), tunDeviceMtu(tdev), &record)
                      : 1;

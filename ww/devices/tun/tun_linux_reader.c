@@ -109,8 +109,8 @@ static bool tunOffloadWorkStep(device_reader_session_t *session, void *context, 
      * Delivery uses the same selected worker and FIFO as segmented input. */
     tun_device_t *device = session->device;
     assert(work->plan.action != kTunLinuxOffloadSegment || (device->gso_enabled && work->output_charge > 0));
-    const bool intact_tcp_gso =
-        work->plan.action == kTunLinuxOffloadSegment && device->trusted_checksums && work->plan.transport_assured;
+    const bool intact_tcp_gso = work->plan.action == kTunLinuxOffloadSegment && device->trusted_receive_checksums &&
+                                work->plan.transport_assured;
     if (work->plan.action != kTunLinuxOffloadSegment || intact_tcp_gso)
     {
         assert(work->plan.transport_assured || work->plan.action == kTunLinuxOffloadChecksum);
@@ -570,7 +570,7 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
             const tun_linux_offload_reject_t reject =
                 tunLinuxOffloadPreflight(metadata, ip, sbufGetLength(reader->scratch), tdev->mtu, &plan);
             if (reject != kTunLinuxOffloadAccept ||
-                (tdev->trusted_checksums && ! tunLinuxOffloadTrustInput(metadata, ip, &plan)))
+                (tdev->trusted_receive_checksums && ! tunLinuxOffloadTrustInput(metadata, ip, &plan)))
             {
                 tunOffloadCountReject(tdev,
                                       reader,

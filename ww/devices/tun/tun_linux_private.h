@@ -61,7 +61,8 @@ struct tun_device_s
     atomic_ptr_t                    reader_notify;
     uint16_t                        queue_count;
     int                             queue_fds[UINT8_MAX + 1U];
-    bool                            trusted_checksums;
+    bool                            trusted_receive_checksums;
+    bool                            partial_transmit_checksums;
     atomic_bool                     gso_write_disabled;
     /* Validated before publication; each active reader owns its actual scratch. */
     uint32_t offload_scratch_capacity;
