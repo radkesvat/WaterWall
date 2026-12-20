@@ -215,7 +215,7 @@ static void enableCreditOutput(fixture_t *f)
     netif_set_link_up(&f->route.netif);
     ptc_lstate_t   *ls  = lineGetState(f->line, f->ptc);
     struct tcp_pcb *pcb = ls->tcp_pcb;
-    twfRequire(tcp_bind_netif(pcb, &f->route.netif) == ERR_OK, "credit fixture netif binding failed");
+    twfRequire(tcp_bind_netif_checked(pcb, &f->route.netif) == ERR_OK, "credit fixture netif binding failed");
     IP_ADDR4(&pcb->local_ip, 192, 0, 2, 1);
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 2);
     pcb->local_port              = 8000;
@@ -226,8 +226,8 @@ static void enableCreditOutput(fixture_t *f)
     pcb->rcv_wnd                 = TCP_WND;
     pcb->rcv_ann_wnd             = TCP_WND;
     pcb->rcv_ann_right_edge      = pcb->rcv_nxt + TCP_WND;
-    pcb->ww_rcv_advertised_edge  = pcb->rcv_ann_right_edge;
-    pcb->ww_rcv_advertised_valid = 1;
+    pcb->rcv_advertised_edge     = pcb->rcv_ann_right_edge;
+    pcb->rcv_advertised_valid    = 1;
     pcb->rcv_scale               = 7;
     tcp_set_flags(pcb, TF_WND_SCALE);
     TCP_REG_ACTIVE(pcb);

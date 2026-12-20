@@ -69,7 +69,7 @@ bool ptcReturnReceiveCreditLocked(ptc_lstate_t *ls, uint32_t amount)
      * Resume runs. Settle those bytes without returning credit to a dead peer. */
     if (ls->tcp_pcb != NULL && amount > 0)
     {
-        wwLwipTcpRecved(ls->tcp_pcb, amount);
+        tcp_recved32(ls->tcp_pcb, amount);
     }
 
     ls->rx_uncredited -= amount;

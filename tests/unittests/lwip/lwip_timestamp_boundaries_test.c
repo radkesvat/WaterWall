@@ -194,7 +194,7 @@ static fixture_t *start(uint16_t mss, uint16_t window, bool timestamps, uint32_t
     netif_set_up(&f->netif);
     netif_set_link_up(&f->netif);
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     tcp_arg(f->pcb, f);
     struct tcp_pcb *listener = tcp_listen(f->pcb);
@@ -222,7 +222,7 @@ static void stop(fixture_t *f)
     wwLwipEngineLeave(f->engine, f->previous);
     wwLwipEngineDestroy(f->engine);
     CHECK(wwLwipEngineCurrent() == NULL);
-    CHECK(wwLwipSharedStats()->memp[MEMP_TCP_SEG]->used == 0 && wwLwipSharedStats()->mem.used == 0);
+    CHECK(lwip_instance_shared_stats()->memp[MEMP_TCP_SEG]->used == 0 && lwip_instance_shared_stats()->mem.used == 0);
 }
 
 static void timestampEcho(uint32_t timestamp)

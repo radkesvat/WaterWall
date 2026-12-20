@@ -220,7 +220,7 @@ static flow_t *openFlow(fixture_t *f, unsigned index, bool scaled, uint32_t init
     flow->peer_next = initial;
     flow->pcb       = tcp_new();
     CHECK(flow->pcb != NULL && flow->pcb->ww_receive_previous == NULL);
-    CHECK(tcp_bind_netif(flow->pcb, &f->netif) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(flow->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(flow->pcb, IP_ADDR_ANY, (uint16_t) (local_port + index)) == ERR_OK);
     tcp_arg(flow->pcb, flow);
     tcp_recv(flow->pcb, receive);
@@ -348,7 +348,7 @@ static void heldCreditAndReopen(uint32_t initial)
     CHECK(tcp_output(flow->pcb) == ERR_OK);
     CHECK(flow->last_window == 0);
     /* Some delivered credit is available, but held debt still exceeds share. */
-    wwLwipTcpRecved(flow->pcb, 1024U * 1024U);
+    tcp_recved32(flow->pcb, 1024U * 1024U);
     CHECK(flow->pcb->rcv_wnd == 1024U * 1024U && flow->last_window == 0);
     leave(&f);
     const unsigned before = flow->ack_outputs;
@@ -359,7 +359,7 @@ static void heldCreditAndReopen(uint32_t initial)
     CHECK(flow->ack_outputs > before);
     expectWindow(flow, 1024U * 1024U);
     enter(&f);
-    wwLwipTcpRecved(flow->pcb, 3U * 1024U * 1024U);
+    tcp_recved32(flow->pcb, 3U * 1024U * 1024U);
     CHECK(flow->pcb->rcv_wnd == TCP_WND);
     leave(&f);
     sendAck(&f, 0);
@@ -380,7 +380,7 @@ static void failedGrant(void)
     start(&f, 0);
     joinFlows(&f, 0, 6);
     flow_t        *flow      = &f.flow[5];
-    const uint32_t committed = flow->pcb->ww_rcv_advertised_edge;
+    const uint32_t committed = flow->pcb->rcv_advertised_edge;
     const uint32_t logical   = flow->pcb->rcv_ann_right_edge;
     expectWindow(flow, aggregate_size / 6);
     flow->fail_output = true;
@@ -390,13 +390,13 @@ static void failedGrant(void)
     leave(&f);
     /* A larger grant may have been attempted, but was not accepted by output. */
     sendAck(&f, 5);
-    CHECK(flow->pcb->ww_rcv_advertised_edge == committed);
+    CHECK(flow->pcb->rcv_advertised_edge == committed);
     CHECK(flow->pcb->rcv_ann_right_edge == logical);
     joinFlows(&f, 0, 5);
     flow->fail_output = false;
     sendAck(&f, 5);
     expectWindow(flow, aggregate_size / 6);
-    CHECK(flow->pcb->ww_rcv_advertised_edge == flow->last_edge);
+    CHECK(flow->pcb->rcv_advertised_edge == flow->last_edge);
     stop(&f);
     wwLwipEngineSharedCleanup();
 }
@@ -421,7 +421,7 @@ static void refusedCreditAndFloor(void)
     CHECK(flow->received == 1460 && flow->pcb->refused_data == NULL);
     /* Replay consumed the pbuf once; it did not return application credit. */
     CHECK(flow->pcb->rcv_wnd == TCP_WND - 1460);
-    wwLwipTcpRecved(flow->pcb, 1460);
+    tcp_recved32(flow->pcb, 1460);
     CHECK(flow->pcb->rcv_wnd == TCP_WND);
     leave(&f);
     sendAck(&f, 0);
@@ -459,7 +459,7 @@ static void batchRetirementAndReopen(void)
     {
         inject(&f, i, TCP_ACK, 512);
         f.flow[i].peer_next += 512;
-        CHECK(f.flow[i].pcb->ww_ack_previous != NULL);
+        CHECK(f.flow[i].pcb->ack_previous != NULL);
     }
     const unsigned pending_acks  = f.flow[0].ack_outputs;
     const unsigned survivor_acks = f.flow[1].ack_outputs;
@@ -481,12 +481,12 @@ static void batchRetirementAndReopen(void)
     wwLwipEngineEndAckBatch(f.engine);
 
     CHECK(f.flow[0].pcb == NULL && f.flow[0].ack_outputs == retired_acks);
-    CHECK(f.flow[1].ack_outputs == survivor_acks + 1 && f.flow[1].pcb->ww_ack_previous == NULL);
-    CHECK(flow->ack_outputs == before + 1 && flow->pcb->ww_ack_previous == NULL);
+    CHECK(f.flow[1].ack_outputs == survivor_acks + 1 && f.flow[1].pcb->ack_previous == NULL);
+    CHECK(flow->ack_outputs == before + 1 && flow->pcb->ack_previous == NULL);
     expectWindow(flow, minimum_share);
     CHECK(flow->pcb->rcv_wnd == TCP_WND - minimum_share);
     enter(&f);
-    wwLwipTcpRecved(flow->pcb, minimum_share);
+    tcp_recved32(flow->pcb, minimum_share);
     leave(&f);
     expectWindow(flow, 2U * minimum_share);
     stop(&f);
@@ -503,7 +503,7 @@ static void passiveAndUnscaled(void)
     flow->scaled        = true;
     flow->peer_next     = UINT32_MAX - 1024U;
     struct tcp_pcb *pcb = tcp_new();
-    CHECK(pcb != NULL && tcp_bind_netif(pcb, &f.netif) == ERR_OK);
+    CHECK(pcb != NULL && tcp_bind_netif_checked(pcb, &f.netif) == ERR_OK);
     CHECK(tcp_bind(pcb, IP_ADDR_ANY, local_port) == ERR_OK);
     tcp_arg(pcb, flow);
     f.listener = tcp_listen(pcb);

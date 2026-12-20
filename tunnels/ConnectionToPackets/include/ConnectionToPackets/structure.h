@@ -302,7 +302,7 @@ enum
  * One ordinary lwIP netif per event worker. All of them carry the same
  * configured virtual source address: a flow is only ever injected into the
  * netif of the worker that owns its normal line, and every pcb is pinned to its
- * netif with tcp_bind_netif()/udp_bind_netif(), so lwIP never has to
+ * netif with tcp_bind_netif_checked()/udp_bind_netif_checked(), so lwIP never has to
  * disambiguate them by address.
  */
 struct ctp_netif_ctx_s

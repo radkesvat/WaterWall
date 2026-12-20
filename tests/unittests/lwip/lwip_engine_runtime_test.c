@@ -151,7 +151,7 @@ static struct tcp_pcb *connectPcb(probe_t *probe, bool established)
 {
     struct tcp_pcb *pcb = tcp_new();
     CHECK(pcb != NULL);
-    CHECK(tcp_bind_netif(pcb, &probe->netif) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(pcb, &probe->netif) == ERR_OK);
     ip_addr_t peer;
     IP_ADDR4(&peer, 10, 0, 0, 2);
     CHECK(tcp_connect(pcb, &peer, 80, NULL) == ERR_OK);
@@ -281,19 +281,19 @@ static void setup(void *worker_ptr, void *argument, void *unused1, void *unused2
      * Another configuration using this worker does not opt this scope into lwIP. */
     packetBatchBegin(&receive_batch);
     CHECK(wwLwipEngineEnter(probe->engine, &previous));
-    CHECK(wwLwipEngineDeferAck(poll) == 0 && poll->flags == ordinary_flags && poll->ww_ack_previous == NULL);
+    CHECK(tcp_ack_batch_defer(poll) == 0 && poll->flags == ordinary_flags && poll->ack_previous == NULL);
     wwLwipEngineLeave(probe->engine, previous);
     packetBatchEnd(&receive_batch);
     packetBatchBegin(&receive_batch);
     CHECK(wwLwipEngineJoinReceiveBatch(probe->engine));
     CHECK(! wwLwipEngineJoinReceiveBatch(probe->engine));
     CHECK(wwLwipEngineEnter(probe->engine, &previous));
-    CHECK(wwLwipEngineDeferAck(poll) == 1 && poll->ww_ack_previous != NULL);
+    CHECK(tcp_ack_batch_defer(poll) == 1 && poll->ack_previous != NULL);
     wwLwipEngineLeave(probe->engine, previous);
     packetBatchEnd(&receive_batch);
     CHECK(wwLwipEngineCurrent() == NULL);
     CHECK(wwLwipEngineEnter(probe->engine, &previous));
-    CHECK(poll->ww_ack_previous == NULL && (poll->flags & (TF_ACK_DELAY | TF_ACK_NOW)) == 0);
+    CHECK(poll->ack_previous == NULL && (poll->flags & (TF_ACK_DELAY | TF_ACK_NOW)) == 0);
     struct tcp_pcb *tw   = connectPcb(probe, true);
     probe->timewait_port = tw->local_port;
     CHECK(tcp_close(tw) == ERR_OK);

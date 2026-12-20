@@ -235,7 +235,7 @@ static void activeOpen(bool peer_timestamps)
     IP_ADDR4(&local, 10, 0, 0, 1);
     IP_ADDR4(&peer, 203, 0, 113, 9);
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, &local, local_port) == ERR_OK);
     tcp_arg(f->pcb, f);
     CHECK(tcp_connect(f->pcb, &peer, peer_port, connected) == ERR_OK);
@@ -257,7 +257,7 @@ static void passiveOpen(bool lose_first_syn_ack)
 {
     fixture_t *f = start();
     f->pcb       = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, local_port) == ERR_OK);
     tcp_arg(f->pcb, f);
     struct tcp_pcb *listener = tcp_listen(f->pcb);

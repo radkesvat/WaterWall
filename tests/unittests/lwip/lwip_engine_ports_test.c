@@ -214,12 +214,12 @@ static void connectedPcbReuse(void)
             if (transport == kWwLwipTcp)
             {
                 tcp[i] = tcp_new();
-                CHECK(tcp[i] != NULL && tcp_bind_netif(tcp[i], &interfaces[owner]) == ERR_OK);
+                CHECK(tcp[i] != NULL && tcp_bind_netif_checked(tcp[i], &interfaces[owner]) == ERR_OK);
             }
             else
             {
                 udp[i] = udp_new();
-                CHECK(udp[i] != NULL && udp_bind_netif(udp[i], &interfaces[owner]) == ERR_OK);
+                CHECK(udp[i] != NULL && udp_bind_netif_checked(udp[i], &interfaces[owner]) == ERR_OK);
             }
         }
         if (transport == kWwLwipTcp)
@@ -269,7 +269,7 @@ static struct tcp_pcb *makeTimeWait(ww_lwip_engine_t *engine)
     IP_ADDR4(&peer, 10, 0, 0, 2);
     struct tcp_pcb *pcb = tcp_new();
     CHECK(pcb != NULL);
-    CHECK(tcp_bind_netif(pcb, &interfaces[owner]) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(pcb, &interfaces[owner]) == ERR_OK);
     ip_addr_t local;
     IP_ADDR4(&local, 10, 0, 0, 1);
     CHECK(wwLwipTcpBindConnected(pcb, &local, &peer, 80) == ERR_OK);
@@ -381,7 +381,7 @@ static void detailedChecks(ww_lwip_engine_t *engine)
     IP_ADDR4(&peer, 10, 0, 0, 2);
     tcp = tcp_new();
     CHECK(tcp != NULL);
-    CHECK(tcp_bind_netif(tcp, &interfaces[owner]) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(tcp, &interfaces[owner]) == ERR_OK);
     CHECK(tcp_connect(tcp, &peer, 80, NULL) == ERR_MEM);
     CHECK(tcp->local_port == 0 && tcp->ww_tracked_port == 0);
     tcp_abort(tcp);
@@ -389,7 +389,7 @@ static void detailedChecks(ww_lwip_engine_t *engine)
     CHECK(tcp != NULL);
     ip_addr_t scoped_local;
     IP_ADDR4(&scoped_local, 10, 0, 0, 1);
-    CHECK(tcp_bind_netif(tcp, &interfaces[owner]) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(tcp, &interfaces[owner]) == ERR_OK);
     CHECK(wwLwipTcpBindConnected(tcp, &scoped_local, &peer, 80) == ERR_OK);
     const uint16_t failed_port = tcp->local_port;
     CHECK(tcp_connect(tcp, &peer, 80, NULL) == ERR_MEM);
@@ -434,14 +434,14 @@ static void detailedChecks(ww_lwip_engine_t *engine)
         CHECK(udp_bind(head ? b : a, IP_ADDR_ANY, 49152) == ERR_OK);
         CHECK(udp_bind(head ? a : b, IP_ADDR_ANY, 49153) == ERR_OK);
         uint16_t old_port = a->local_port;
-        CHECK(udp_bind_netif(a, &interfaces[owner]) == ERR_OK);
+        CHECK(udp_bind_netif_checked(a, &interfaces[owner]) == ERR_OK);
         CHECK(udp_bind(a, NULL, 0) == ERR_OK);
         CHECK(a->local_port == 0 && a->ww_tracked_port == 0);
         CHECK(wwLwipTestPortOccupancy(kWwLwipUdp, old_port) == 0);
         CHECK(udp_pcbs == (head ? a : b));
         CHECK(udp_pcbs->next == (head ? b : a) && udp_pcbs->next->next == NULL);
         CHECK(udp_bind(a, NULL, 0) == ERR_USE);
-        CHECK(udp_bind_netif(b, &interfaces[owner]) == ERR_OK);
+        CHECK(udp_bind_netif_checked(b, &interfaces[owner]) == ERR_OK);
         old_port = b->local_port;
         CHECK(udp_bind(b, NULL, 0) == ERR_USE);
         CHECK(b->local_port == old_port && b->pretend_netif_idx == NETIF_NO_INDEX);
@@ -452,7 +452,7 @@ static void detailedChecks(ww_lwip_engine_t *engine)
     }
     a = udp_new();
     CHECK(a != NULL);
-    CHECK(udp_bind_netif(a, &interfaces[owner]) == ERR_OK);
+    CHECK(udp_bind_netif_checked(a, &interfaces[owner]) == ERR_OK);
     CHECK(udp_bind(a, NULL, 0) == ERR_OK);
     udp_recv(a, acceptChild, NULL);
     inject(engine, 49152, 0, 0, 0, kUdpInvalidChecksum);
@@ -511,8 +511,8 @@ static void *run(void *argument)
     tcp = tcp_new();
     udp = udp_new();
     CHECK(tcp != NULL && udp != NULL);
-    CHECK(tcp_bind_netif(tcp, &interfaces[owner]) == ERR_OK);
-    CHECK(udp_bind_netif(udp, &interfaces[owner]) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(tcp, &interfaces[owner]) == ERR_OK);
+    CHECK(udp_bind_netif_checked(udp, &interfaces[owner]) == ERR_OK);
     CHECK(wwLwipTcpBindConnected(tcp, &local, IP_ADDR_ANY, 80) == ERR_VAL);
     CHECK(wwLwipUdpBindConnected(udp, &local, IP_ADDR_ANY, 80) == ERR_VAL);
     CHECK(wwLwipTcpBindConnected(tcp, &local, &peer, 80) == ERR_OK);

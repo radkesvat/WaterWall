@@ -70,7 +70,7 @@ void ctpTcpReturnReceiveCreditLocked(ctp_lstate_t *ls, uint32_t amount)
     assert(amount <= ls->rx_uncredited);
 
     if (amount > 0)
-        wwLwipTcpRecved(ls->tcp_pcb, amount);
+        tcp_recved32(ls->tcp_pcb, amount);
     ls->rx_uncredited -= amount;
 }
 
@@ -131,7 +131,7 @@ bool ctpTcpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
     ip_addr_t local_ip;
     ipAddrCopyFromIp4(local_ip, ts->source_ip);
 
-    const err_t netif_error = tcp_bind_netif(pcb, &ctx->netif);
+    const err_t netif_error = tcp_bind_netif_checked(pcb, &ctx->netif);
     if (netif_error != ERR_OK)
     {
         LOGE("ConnectionToPackets: refusing TCP flow: netif binding failed (lwip_error=%d)", (int) netif_error);

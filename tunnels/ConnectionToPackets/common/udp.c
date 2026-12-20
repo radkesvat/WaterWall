@@ -56,7 +56,7 @@ bool ctpUdpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
     ip_addr_t local_ip;
     ipAddrCopyFromIp4(local_ip, ts->source_ip);
 
-    const err_t netif_error = udp_bind_netif(pcb, &ctx->netif);
+    const err_t netif_error = udp_bind_netif_checked(pcb, &ctx->netif);
     if (netif_error != ERR_OK)
     {
         LOGE("ConnectionToPackets: refusing UDP flow: netif binding failed (lwip_error=%d)", (int) netif_error);

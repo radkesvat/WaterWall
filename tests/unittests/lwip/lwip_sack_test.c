@@ -210,7 +210,7 @@ static fixture_t *start(uint32_t initial_sequence, permission_t permission, bool
     netif_set_up(&f->netif);
     netif_set_link_up(&f->netif);
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     tcp_arg(f->pcb, f);
     tcp_recv(f->pcb, receive);
@@ -322,8 +322,8 @@ static void gapRanges(uint32_t initial_sequence)
 static void sackAtReceiveWindowEdge(void)
 {
     fixture_t     *f    = start(100, permission_valid, false);
-    const uint32_t edge = f->pcb->ww_rcv_advertised_edge;
-    CHECK(f->pcb->ww_rcv_advertised_valid && edge == f->peer_next + f->pcb->rcv_wnd);
+    const uint32_t edge = f->pcb->rcv_advertised_edge;
+    CHECK(f->pcb->rcv_advertised_valid && edge == f->peer_next + f->pcb->rcv_wnd);
     inject(f, edge - 32, TCP_ACK, 64, permission_none);
     expectAck(f, 1, f->peer_next, 1);
     expectRange(f, 0, edge - 32, edge);

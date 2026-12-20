@@ -511,7 +511,8 @@ static err_t trustedNetifInit(struct netif *netif)
 static void testTrustedTcpInput(struct netif *netif, unsigned mode, const ip_addr_t *local, const ip_addr_t *remote)
 {
     struct tcp_pcb *tcp = tcp_new();
-    require(tcp && tcp_bind_netif(tcp, netif) == ERR_OK && tcp_bind(tcp, local, (u16_t) (9300 + mode)) == ERR_OK,
+    require(tcp && tcp_bind_netif_checked(tcp, netif) == ERR_OK &&
+                tcp_bind(tcp, local, (u16_t) (9300 + mode)) == ERR_OK,
             "receive policy TCP listener bind");
     struct tcp_pcb *listener = tcp_listen(tcp);
     require(listener != NULL, "receive policy TCP listen");
@@ -576,7 +577,8 @@ static void testReceiveVerificationBoundaries(struct netif *netif, unsigned mode
             store16(packet + 10, (uint16_t) ~rawOracle(packet, ihl));
         }
         struct udp_pcb *udp = udp_new_ip_type(ipv6 ? IPADDR_TYPE_V6 : IPADDR_TYPE_V4);
-        require(udp && udp_bind_netif(udp, netif) == ERR_OK && udp_bind(udp, &local, (u16_t) (9400 + mode)) == ERR_OK,
+        require(udp && udp_bind_netif_checked(udp, netif) == ERR_OK &&
+                    udp_bind(udp, &local, (u16_t) (9400 + mode)) == ERR_OK,
                 "receive boundary UDP bind");
         if (! ipv6)
             udp_setflags(udp, UDP_FLAGS_UDPLITE);
@@ -631,7 +633,7 @@ static void testTrustedProtocols(void)
                         (netif->ww_trusted_receive_checksums != 0) == trusted_rx,
                     "receive and transmit checksum policies were coupled");
             struct tcp_pcb *tcp = tcp_new();
-            require(tcp && tcp_bind_netif(tcp, netif) == ERR_OK &&
+            require(tcp && tcp_bind_netif_checked(tcp, netif) == ERR_OK &&
                         tcp_bind(tcp, &local, (u16_t) (9100 + mode)) == ERR_OK,
                     "checksum policy TCP bind");
             tcp->remote_ip   = remote;
@@ -688,7 +690,7 @@ static void testTrustedProtocols(void)
             tcp_abort(tcp); /* RST goes through the selected netif policy. */
 
             struct udp_pcb *udp = udp_new();
-            require(udp && udp_bind_netif(udp, netif) == ERR_OK && udp_bind(udp, &local, 9200 + mode) == ERR_OK,
+            require(udp && udp_bind_netif_checked(udp, netif) == ERR_OK && udp_bind(udp, &local, 9200 + mode) == ERR_OK,
                     "trusted UDP bind");
             udp_recv(udp, receiveUdp, NULL);
             const unsigned lengths[] = {0, 1, 1472, 1473, 1801};

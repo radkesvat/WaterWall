@@ -43,7 +43,13 @@
 #define WW_LWIP_DYNAMIC_POOLS 1
 #endif
 
-#define WW_LWIP_WORKER_ENGINES 1
+/* Each owner drives an independent raw stack. Packet and control-block
+ * pools share the process capacity budget. Timers stay local. */
+#define LWIP_MULTI_INSTANCE         1
+#define LWIP_INSTANCE_SHARED_MEMORY 1
+#define LWIP_INSTANCE_EXTRA_NETIFS  1
+#define LWIP_TCP_ACK_BATCH          1
+
 #if defined(_MSC_VER)
 #define WW_LWIP_THREAD_LOCAL __declspec(thread)
 #else
@@ -55,6 +61,8 @@ extern "C"
 {
 #endif
     struct ip_addr;
+    uint16_t wwLwipNextIpv4Id(void);
+    uint32_t wwLwipNextIpv6Id(void);
     uint16_t wwLwipChecksum(const void *data, int length);
     uint32_t wwLwipTcpIsn(const struct ip_addr *local_ip, uint16_t local_port, const struct ip_addr *remote_ip,
                           uint16_t remote_port);
@@ -62,6 +70,11 @@ extern "C"
 }
 #endif
 #define LWIP_HOOK_TCP_ISN wwLwipTcpIsn
+/* Even a short TCP segment may be part of a TUN GSO record. */
+#define LWIP_HOOK_IP4_ID()                      wwLwipNextIpv4Id()
+#define LWIP_HOOK_IP6_FRAG_ID()                 wwLwipNextIpv6Id()
+#define LWIP_HOOK_TCP_ACK_BATCH_BLOCKED(pcb)    wwTcpRackInRecovery(pcb)
+#define LWIP_HOOK_TCP_WND_UPDATE_THRESHOLD(pcb) LWIP_MIN(65536U, TCP_WND_MAX(pcb) / 4U)
 
 // remove some duplicate definitions from lwip
 #ifdef TCP_MSS
@@ -148,12 +161,12 @@ extern "C"
 
 #define LWIP_DBG_TYPES_ON (LWIP_DBG_ON | LWIP_DBG_TRACE | LWIP_DBG_STATE | LWIP_DBG_FRESH | LWIP_DBG_HALT)
 
-/* ---------- Memory options ---------- */
-/* MEM_ALIGNMENT: should be set to the alignment of the CPU for which
-   lwIP is compiled. 4 byte alignment -> define MEM_ALIGNMENT to 4, 2
-   byte alignment -> define MEM_ALIGNMENT to 2. */
-/* MSVC port: intel processors don't need 4-byte alignment,
-   but are faster that way! */
+    /* ---------- Memory options ---------- */
+    /* MEM_ALIGNMENT: should be set to the alignment of the CPU for which
+       lwIP is compiled. 4 byte alignment -> define MEM_ALIGNMENT to 4, 2
+       byte alignment -> define MEM_ALIGNMENT to 2. */
+    /* MSVC port: intel processors don't need 4-byte alignment,
+       but are faster that way! */
 #define MEM_ALIGNMENT     16U     // 4U
 
     /* MEM_SIZE applies to the upstream internal heap. Production MEM_USE_POOLS
@@ -444,26 +457,12 @@ extern "C"
 #define LWIP_UDPLITE          LWIP_UDP
 #define UDP_TTL               255
 
-    /* ---------- RAW options ---------- */
-    /*
-     * Intentionally disabled, and intentionally not merely defaulted off.
-     *
-     * WaterWall's exact-netif identity work - index plus non-reusable generation on
-     * every PCB, with a removal preflight - covers TCP and UDP. The patched IP_PCB
-     * carries `netif_generation` for RAW PCBs too, but upstream RAW bind, input,
-     * send, disconnect and address-change paths still match on the one-byte index
-     * alone, so a RAW PCB can outlive its netif and then answer for whatever
-     * interface inherits that index. No node in this project opens a RAW PCB.
-     *
-     * Turning this on therefore needs the same treatment TCP and UDP got, including
-     * netconn/socket error propagation and forced-index-reuse tests - not a flag
-     * flip. The guard below is what makes that a build failure rather than a silent
-     * regression, and it is why exact-netif test coverage never claims RAW.
-     */
+    /* The bridge only exposes TCP and UDP. The port registry and
+     * transparent interception paths have no RAW endpoint contract. */
 #define LWIP_RAW              0
 
 #if LWIP_RAW
-#error "LWIP_RAW is unsupported: RAW PCBs lack the exact-netif generation checks TCP and UDP have"
+#error "WaterWall does not support RAW endpoints"
 #endif
 
     /* ---------- Statistics options ---------- */
@@ -519,20 +518,7 @@ extern "C"
 /* The following defines must be done even in OPTTEST mode: */
 
 void wwLwipEngineAssertCurrent(void);
-void wwLwipEngineAssertOwner(const void *owner);
 #define LWIP_ASSERT_CORE_LOCKED() wwLwipEngineAssertCurrent()
-#define WW_LWIP_ASSERT_PCB_OWNER(pcb)                                                                                  \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if ((pcb) != NULL)                                                                                             \
-            wwLwipEngineAssertOwner((pcb)->ww_engine);                                                                 \
-    } while (0)
-#define WW_LWIP_ASSERT_NETIF_OWNER(netif)                                                                              \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        if ((netif) != NULL)                                                                                           \
-            wwLwipEngineAssertOwner((netif)->ww_engine);                                                               \
-    } while (0)
 #ifndef LWIP_PLATFORM_ASSERT
 /* Define LWIP_PLATFORM_ASSERT to something to catch missing stdio.h includes */
 void lwip_example_app_platform_assert(const char *msg, int line, const char *file);

@@ -232,7 +232,7 @@ static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt
     netif_set_up(&f->netif);
     netif_set_link_up(&f->netif);
     struct tcp_pcb *pcb = tcp_new();
-    CHECK(pcb != NULL && tcp_bind_netif(pcb, &f->netif) == ERR_OK);
+    CHECK(pcb != NULL && tcp_bind_netif_checked(pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     struct tcp_pcb *listener = tcp_listen(pcb);
     CHECK(listener != NULL);

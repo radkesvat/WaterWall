@@ -1,8 +1,8 @@
-# Scoped checksum policy layered after the pinned engine/lifetime patches.
+# WaterWall checksum policy for trusted packet paths.
 function(ww_apply_lwip_checksum_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/include/lwip/netif.h"
-[=[  u8_t ww_removing;]=]
-[=[  u8_t ww_removing;
+[=[  u8_t removing;]=]
+[=[  u8_t removing;
   /* Independent immutable direct-pair receive and transmit policies. */
   u8_t ww_trusted_receive_checksums;
   u8_t ww_partial_transport_checksum;]=])

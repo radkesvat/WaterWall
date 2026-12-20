@@ -219,9 +219,9 @@ static void ptcDestroyUdpFlowPcbs(interface_route_context_t *route)
     {
         struct udp_pcb *next = pcb->next;
         if (pcb != route->udp_pcb && pcb->netif_idx == netif_get_index(&route->netif) &&
-            pcb->netif_generation == route->netif.ww_generation &&
+            pcb->netif_generation == route->netif.generation &&
             pcb->pretend_netif_idx == netif_get_index(&route->netif) &&
-            pcb->pretend_netif_generation == route->netif.ww_generation)
+            pcb->pretend_netif_generation == route->netif.generation)
         {
             udp_recv(pcb, NULL, NULL);
             udp_remove(pcb);
@@ -352,7 +352,7 @@ static err_t ptcCreateTcpListener(interface_route_context_t *route_ctx)
         return ERR_MEM;
     }
 
-    err = tcp_bind_netif(original_pcb, &route_ctx->netif);
+    err = tcp_bind_netif_checked(original_pcb, &route_ctx->netif);
     if (err != ERR_OK)
     {
         if (tcp_close(original_pcb) != ERR_OK)
@@ -402,7 +402,7 @@ static err_t ptcCreateUdpListener(interface_route_context_t *route_ctx)
         return ERR_MEM;
     }
 
-    err = udp_bind_netif(pcb, &route_ctx->netif);
+    err = udp_bind_netif_checked(pcb, &route_ctx->netif);
     if (err != ERR_OK)
     {
         udp_remove(pcb);

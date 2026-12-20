@@ -175,7 +175,7 @@ static void start(fixture_t *f)
     {
         flow_t *flow = &f->flow[i];
         flow->pcb    = tcp_new();
-        CHECK(flow->pcb != NULL && tcp_bind_netif(flow->pcb, &f->netif) == ERR_OK);
+        CHECK(flow->pcb != NULL && tcp_bind_netif_checked(flow->pcb, &f->netif) == ERR_OK);
         CHECK(tcp_bind(flow->pcb, IP_ADDR_ANY, (uint16_t) (1234 + i)) == ERR_OK);
         tcp_arg(flow->pcb, flow);
         tcp_err(flow->pcb, lost);
@@ -202,7 +202,7 @@ static void stop(fixture_t *f)
     }
     wwLwipEngineLeave(f->engine, f->previous);
     wwLwipEngineDestroy(f->engine);
-    CHECK(wwLwipSharedStats()->memp[MEMP_TCP_SEG]->used == 0 && wwLwipSharedStats()->mem.used == 0);
+    CHECK(lwip_instance_shared_stats()->memp[MEMP_TCP_SEG]->used == 0 && lwip_instance_shared_stats()->mem.used == 0);
 }
 
 static uint32_t writeSegments(flow_t *flow, unsigned segments)

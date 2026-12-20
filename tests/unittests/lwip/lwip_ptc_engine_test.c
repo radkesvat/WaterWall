@@ -84,7 +84,7 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         CHECK(route != NULL && probes[wid].undelivered_udp[i] == (i == 0 ? 1U : 0U));
 #endif
         const uint8_t     index      = netif_get_index(&route->netif);
-        const uint32_t    generation = route->netif.ww_generation;
+        const uint32_t    generation = route->netif.generation;
         ww_lwip_engine_t *engine     = route->engine;
         ptcTunnelOnWorkerStop(fixtures[i].ptc, wid, context);
         CHECK(lineIsAlive(tunnelchainGetWorkerPacketLine(fixtures[i].chain, wid)));
@@ -612,7 +612,7 @@ static unsigned routeChildCount(interface_route_context_t *route)
     CHECK(wwLwipEngineEnter(route->engine, &previous));
     for (struct udp_pcb *pcb = udp_pcbs; pcb != NULL; pcb = pcb->next)
         if (pcb != route->udp_pcb && pcb->netif_idx == netif_get_index(&route->netif) &&
-            pcb->netif_generation == route->netif.ww_generation)
+            pcb->netif_generation == route->netif.generation)
             ++count;
     wwLwipEngineLeave(route->engine, previous);
     return count;

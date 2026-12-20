@@ -126,8 +126,8 @@ static void *run(void *argument)
     CHECK(sender != NULL && receiver != NULL);
     CHECK(udp_bind(sender, IP_ANY_TYPE, 0) == ERR_OK);
     CHECK(udp_bind(receiver, IP_ANY_TYPE, 6000) == ERR_OK);
-    CHECK(udp_bind_netif(sender, &senders[owner]) == ERR_OK);
-    CHECK(udp_bind_netif(receiver, &receivers[owner]) == ERR_OK);
+    CHECK(udp_bind_netif_checked(sender, &senders[owner]) == ERR_OK);
+    CHECK(udp_bind_netif_checked(receiver, &receivers[owner]) == ERR_OK);
     udp_recv(receiver, received, NULL);
     for (unsigned family = 0; family < 2; ++family)
     {

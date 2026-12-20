@@ -10,10 +10,10 @@
  * CTest: waterwall.lwip_engine_isolation_unit
  */
 #include "engine.h"
-#include "engine_internal.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/ip.h"
 #include "lwip/netif.h"
+#include "lwip/priv/instance.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/timeouts.h"
 #include "lwip/udp.h"
@@ -40,7 +40,7 @@ static unsigned          sent[2];
 static unsigned          timed[2];
 static ww_lwip_engine_t *engines[2];
 
-static void checkModuleAccessGuard(bool enter, enum ww_lwip_state_module module)
+static void checkModuleAccessGuard(bool enter, enum lwip_module_id module)
 {
     /* Fork before starting workers: each expected fatal access gets a private
      * engine copy and cannot leave the shared fixture partially initialized. */
@@ -60,7 +60,7 @@ static void checkModuleAccessGuard(bool enter, enum ww_lwip_state_module module)
             if (engine == NULL || ! wwLwipEngineEnter(engine, &previous))
                 _exit(2);
         }
-        (void) wwLwipModuleState(module);
+        (void) lwip_instance_state(module);
         _exit(1);
     }
     int status;
@@ -183,12 +183,12 @@ static void *run(void *arg)
     struct udp_pcb *udp = udp_new();
     CHECK(udp != NULL);
     CHECK(udp_bind(udp, IP_ADDR_ANY, 4321) == ERR_OK);
-    CHECK(udp_bind_netif(udp, &interfaces[owner]) == ERR_OK);
+    CHECK(udp_bind_netif_checked(udp, &interfaces[owner]) == ERR_OK);
     udp_recv(udp, receiveUdp, NULL);
     struct tcp_pcb *tcp = tcp_new();
     CHECK(tcp != NULL);
     CHECK(tcp_bind(tcp, IP_ADDR_ANY, 1234) == ERR_OK);
-    CHECK(tcp_bind_netif(tcp, &interfaces[owner]) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(tcp, &interfaces[owner]) == ERR_OK);
     struct tcp_pcb *listener = tcp_listen(tcp);
     CHECK(listener != NULL);
     meet();
@@ -196,8 +196,8 @@ static void *run(void *arg)
     CHECK(! wwLwipEngineEnter(engines[1 - owner], &foreign_previous));
     CHECK(wwLwipEngineCurrent() == engine);
     CHECK(interfaces[0].num == interfaces[1].num);
-    CHECK(interfaces[0].ww_generation == interfaces[1].ww_generation);
-    CHECK(udp_bind_netif(udp, &interfaces[1 - owner]) == ERR_ARG);
+    CHECK(interfaces[0].generation == interfaces[1].generation);
+    CHECK(udp_bind_netif_checked(udp, &interfaces[1 - owner]) == ERR_ARG);
     CHECK(udp->netif_idx == netif_get_index(&interfaces[owner]));
     inject(engine, true);
     CHECK(tcp_active_pcbs != NULL && tcp_active_pcbs->next == NULL);
@@ -242,9 +242,9 @@ int main(void)
 {
     testCaseSet("lwip_engine_isolation_test");
     wwLwipEngineSharedInit();
-    checkModuleAccessGuard(false, kWwLwipState_tcp);
-    checkModuleAccessGuard(true, kWwLwipStateCount);
-    checkModuleAccessGuard(true, (enum ww_lwip_state_module) - 1);
+    checkModuleAccessGuard(false, LWIP_MODULE_tcp);
+    checkModuleAccessGuard(true, LWIP_MODULE_COUNT);
+    checkModuleAccessGuard(true, (enum lwip_module_id) - 1);
     CHECK(pthread_barrier_init(&rendezvous, NULL, 2) == 0);
     pthread_t threads[2];
     for (uintptr_t i = 0; i < 2; ++i)

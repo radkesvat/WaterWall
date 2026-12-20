@@ -3,6 +3,7 @@
 #include "lwip/ip.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/priv/instance.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/tcp.h"
 #include <stdint.h>
@@ -36,11 +37,11 @@ static inline int wwLwipPartialTransportOutput(const struct netif *netif, const 
  * exact bound netif lifetime in the already selected owner engine. */
 static inline int wwLwipTcpChecksumOnCopy(const struct tcp_pcb *pcb)
 {
-    WW_LWIP_ASSERT_PCB_OWNER(pcb);
+    LWIP_ASSERT_OWNER(pcb);
     if (pcb->netif_idx != NETIF_NO_INDEX && IP_IS_V4_VAL(pcb->local_ip) && IP_IS_V4_VAL(pcb->remote_ip))
     {
         const struct netif *netif = netif_get_by_index(pcb->netif_idx);
-        if (netif != NULL && netif->ww_generation == pcb->netif_generation && netif->ww_partial_transport_checksum)
+        if (netif != NULL && netif->generation == pcb->netif_generation && netif->ww_partial_transport_checksum)
         {
             return 0;
         }

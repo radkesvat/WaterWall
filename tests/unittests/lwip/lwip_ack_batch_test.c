@@ -228,8 +228,8 @@ static void expectAdvertisement(fixture_t *f)
     CHECK((f->last_flags & (TCP_ACK | TCP_RST)) == TCP_ACK);
     const unsigned scale =
         (f->last_flags & TCP_SYN) == 0 && (f->pcb->flags & TF_WND_SCALE) != 0 ? f->pcb->rcv_scale : 0;
-    CHECK(f->pcb->ww_rcv_advertised_valid);
-    CHECK(f->pcb->ww_rcv_advertised_edge == f->last_ack + ((uint32_t) f->last_window << scale));
+    CHECK(f->pcb->rcv_advertised_valid);
+    CHECK(f->pcb->rcv_advertised_edge == f->last_ack + ((uint32_t) f->last_window << scale));
 }
 
 static void begin(fixture_t *f)
@@ -251,8 +251,8 @@ static void end(fixture_t *f)
 static void connectPeer(fixture_t *f, uint16_t port)
 {
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
-    CHECK(! f->pcb->ww_rcv_advertised_valid);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
+    CHECK(! f->pcb->rcv_advertised_valid);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, port) == ERR_OK);
     tcp_arg(f->pcb, f);
     tcp_err(f->pcb, lost);
@@ -263,7 +263,7 @@ static void connectPeer(fixture_t *f, uint16_t port)
     CHECK(tcp_connect(f->pcb, &peer, 80, NULL) == ERR_OK);
     CHECK(f->outputs == 1 && f->last_flags == TCP_SYN);
     CHECK(f->offered_scale == 7);
-    CHECK(! f->pcb->ww_rcv_advertised_valid);
+    CHECK(! f->pcb->rcv_advertised_valid);
     inject(f, f->initial_peer_sequence, TCP_SYN | TCP_ACK, 0);
     f->peer_next = f->initial_peer_sequence + 1U;
     CHECK(f->pcb->state == ESTABLISHED);
@@ -435,7 +435,7 @@ static void drainReceiveWindow(fixture_t *f)
         expectAck(f, expected_outputs, f->peer_next, (uint16_t) (f->pcb->rcv_wnd >> (f->scaled_handshake ? 7 : 0)));
         expectAdvertisement(f);
     }
-    CHECK(f->pcb->ww_rcv_advertised_edge == f->peer_next);
+    CHECK(f->pcb->rcv_advertised_edge == f->peer_next);
 }
 
 static void receiveBytes(fixture_t *f, uint32_t amount)
@@ -468,7 +468,7 @@ static void standaloneWindowUpdates(void)
             fixture_t *f = startAt(false, scaled != 0, false, failed ? UINT32_MAX - 32768U : 100U);
             receiveBytes(f, threshold);
             const unsigned before = f->outputs;
-            const uint32_t edge   = f->pcb->ww_rcv_advertised_edge;
+            const uint32_t edge   = f->pcb->rcv_advertised_edge;
             tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
             CHECK(f->outputs == before);
             tcp_fasttmr();
@@ -480,7 +480,7 @@ static void standaloneWindowUpdates(void)
             expectAck(f, before + 1, f->peer_next, (uint16_t) (capacity >> (scaled ? 7 : 0)));
             if (failed)
             {
-                CHECK(f->pcb->ww_rcv_advertised_edge == edge && (f->pcb->flags & TF_ACK_NOW) != 0);
+                CHECK(f->pcb->rcv_advertised_edge == edge && (f->pcb->flags & TF_ACK_NOW) != 0);
                 f->fail_output = false;
                 tcp_fasttmr();
                 expectAck(f, before + 2, f->peer_next, (uint16_t) (capacity >> (scaled ? 7 : 0)));
@@ -510,7 +510,7 @@ static void guardedWindowUpdates(void)
         fixture_t     *f         = startAt(false, scaled != 0, false, UINT32_MAX - 32768U);
         receiveBytes(f, capacity - remaining);
         const unsigned before = f->outputs;
-        CHECK(f->pcb->ww_rcv_advertised_edge - f->peer_next == remaining);
+        CHECK(f->pcb->rcv_advertised_edge - f->peer_next == remaining);
         /* Near-closed space must be replenished at the original threshold,
          * without waiting for another round trip or a delayed-ACK timer. */
         tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
@@ -524,7 +524,7 @@ static void guardedWindowUpdates(void)
     fixture_t *f = startWithScale(false, true);
     receiveBytes(f, TCP_WND_UPDATE_THRESHOLD);
     unsigned before                 = f->outputs;
-    f->pcb->ww_rcv_advertised_valid = 0;
+    f->pcb->rcv_advertised_valid    = 0;
     tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
     expectAck(f, before + 1, f->peer_next, TCP_WND >> 7);
     expectAdvertisement(f);
@@ -584,8 +584,8 @@ static void rackWindowUpdate(void)
 {
     fixture_t     *f      = startRackRecovery();
     const unsigned before = f->outputs;
-    CHECK(f->pcb->ww_rcv_advertised_edge - f->peer_next > 65536U);
-    wwLwipTcpRecved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
+    CHECK(f->pcb->rcv_advertised_edge - f->peer_next > 65536U);
+    tcp_recved32(f->pcb, TCP_WND_UPDATE_THRESHOLD);
     expectAck(f, before + 1, f->peer_next, TCP_WND >> 7);
     expectAdvertisement(f);
     stop(f);
@@ -619,7 +619,7 @@ static void wideReceiveCredit(void)
     end(f);
     unsigned before = f->outputs;
     begin(f);
-    wwLwipTcpRecved(f->pcb, f->received);
+    tcp_recved32(f->pcb, f->received);
     CHECK(f->outputs == before && f->pcb->rcv_wnd == TCP_WND);
     end(f);
     expectAck(f, ++before, f->peer_next, TCP_WND >> 7);
@@ -628,15 +628,15 @@ static void wideReceiveCredit(void)
 
     f = startWithScale(false, true);
     drainReceiveWindow(f);
-    const uint32_t closed_edge = f->pcb->ww_rcv_advertised_edge;
+    const uint32_t closed_edge = f->pcb->rcv_advertised_edge;
     before                     = f->outputs;
     begin(f);
     f->fail_output = true;
-    wwLwipTcpRecved(f->pcb, TCP_WND);
+    tcp_recved32(f->pcb, TCP_WND);
     /* Reopening a closed wire window still bypasses an active batch. The
      * complete update retains the ordinary output-failure retry obligation. */
     expectAck(f, ++before, f->peer_next, TCP_WND >> 7);
-    CHECK(f->pcb->ww_rcv_advertised_edge == closed_edge && (f->pcb->flags & TF_ACK_NOW) != 0);
+    CHECK(f->pcb->rcv_advertised_edge == closed_edge && (f->pcb->flags & TF_ACK_NOW) != 0);
     f->fail_output = false;
     tcp_fasttmr();
     expectAck(f, ++before, f->peer_next, TCP_WND >> 7);
@@ -668,15 +668,14 @@ static void quantizedZeroAndWrap(void)
     {
         fixture_t *f = startAt(false, true, false, i == 2 ? UINT32_MAX - 31U : 100U);
         if (i == 2)
-            CHECK(f->pcb->ww_rcv_advertised_edge < f->peer_next &&
-                  TCP_SEQ_GT(f->pcb->ww_rcv_advertised_edge, f->peer_next));
+            CHECK(f->pcb->rcv_advertised_edge < f->peer_next && TCP_SEQ_GT(f->pcb->rcv_advertised_edge, f->peer_next));
         leaveQuantizedZero(f, small_credit[i]);
         const unsigned before = f->outputs;
         begin(f);
         CHECK(tcp_keepalive(f->pcb) == ERR_OK);
         expectAck(f, before + 1, f->peer_next, 0);
         expectAdvertisement(f);
-        CHECK(f->pcb->ww_rcv_advertised_edge == f->peer_next);
+        CHECK(f->pcb->rcv_advertised_edge == f->peer_next);
         tcp_recved(f->pcb, 1460);
         CHECK(f->outputs == before + 1);
         tcp_recved(f->pcb, 4380);
@@ -694,14 +693,14 @@ static void failedAdvertisementAndRetry(void)
     {
         fixture_t *f = startWithScale(false, scaled != 0);
         drainReceiveWindow(f);
-        const uint32_t closed_edge = f->pcb->ww_rcv_advertised_edge;
+        const uint32_t closed_edge = f->pcb->rcv_advertised_edge;
         unsigned       before      = f->outputs;
         begin(f);
         tcp_recved(f->pcb, 1460);
         f->fail_output = true;
         tcp_recved(f->pcb, 4380);
         expectAck(f, ++before, f->peer_next, (uint16_t) (5840U >> (scaled ? 7 : 0)));
-        CHECK(f->pcb->ww_rcv_advertised_edge == closed_edge && (f->pcb->flags & TF_ACK_NOW) != 0);
+        CHECK(f->pcb->rcv_advertised_edge == closed_edge && (f->pcb->flags & TF_ACK_NOW) != 0);
         f->fail_output = false;
         tcp_fasttmr();
         expectAck(f, ++before, f->peer_next, (uint16_t) (5840U >> (scaled ? 7 : 0)));
@@ -712,7 +711,7 @@ static void failedAdvertisementAndRetry(void)
 
         f = startWithScale(false, scaled != 0);
         drainReceiveWindow(f);
-        const uint32_t piggyback_closed_edge = f->pcb->ww_rcv_advertised_edge;
+        const uint32_t piggyback_closed_edge = f->pcb->rcv_advertised_edge;
         before                               = f->outputs;
         begin(f);
         tcp_recved(f->pcb, 1460);
@@ -720,7 +719,7 @@ static void failedAdvertisementAndRetry(void)
         f->fail_output = true;
         CHECK(tcp_output(f->pcb) == ERR_IF);
         CHECK(f->outputs == ++before && f->last_payload == 5);
-        CHECK(f->pcb->ww_rcv_advertised_edge == piggyback_closed_edge);
+        CHECK(f->pcb->rcv_advertised_edge == piggyback_closed_edge);
         f->fail_output = false;
         /* Upstream intended-edge accounting already advanced for the failed
          * segment. Reach its unchanged update threshold with fresh credit. */
@@ -738,29 +737,29 @@ static void outputPathAdvertisements(void)
 {
     fixture_t *f = startWithScale(false, true);
     leaveQuantizedZero(f, 127);
-    uint32_t edge   = f->pcb->ww_rcv_advertised_edge;
+    uint32_t edge   = f->pcb->rcv_advertised_edge;
     unsigned before = f->outputs;
     CHECK(f->outputs == before && f->pcb->rcv_ann_wnd == 127);
 
     CHECK(tcp_output(f->pcb) == ERR_OK && tcp_zero_window_probe(f->pcb) == ERR_OK);
-    CHECK(f->outputs == before && f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->outputs == before && f->pcb->rcv_advertised_edge == edge);
     f->fail_allocation = true;
     CHECK(tcp_send_empty_ack(f->pcb) == ERR_BUF && f->allocation_refusals == 1);
     f->fail_allocation = false;
-    CHECK(f->outputs == before && f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->outputs == before && f->pcb->rcv_advertised_edge == edge);
     netif_set_down(&f->netif);
-    CHECK(tcp_bind_netif(f->pcb, NULL) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(f->pcb, NULL) == ERR_OK);
     CHECK(tcp_keepalive(f->pcb) == ERR_RTE);
-    CHECK(f->outputs == before && f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->outputs == before && f->pcb->rcv_advertised_edge == edge);
     netif_set_up(&f->netif);
-    CHECK(tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
 
     f->clobber_output = true;
     CHECK(tcp_send_empty_ack(f->pcb) == ERR_OK);
     f->clobber_output = false;
     expectAck(f, ++before, f->peer_next, 0);
     expectAdvertisement(f);
-    CHECK(f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->pcb->rcv_advertised_edge == edge);
 
     tcp_rst(f->pcb,
             f->pcb->snd_nxt,
@@ -770,18 +769,18 @@ static void outputPathAdvertisements(void)
             f->pcb->local_port,
             f->pcb->remote_port);
     CHECK(f->outputs == ++before && (f->last_flags & TCP_RST) != 0);
-    CHECK(f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->pcb->rcv_advertised_edge == edge);
     tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
     expectAck(f, ++before, f->peer_next, (TCP_WND_UPDATE_THRESHOLD + 127U) >> 7);
     expectAdvertisement(f);
-    edge = f->pcb->ww_rcv_advertised_edge;
+    edge = f->pcb->rcv_advertised_edge;
 
     begin(f);
     tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
     CHECK(f->outputs == before);
     f->fail_output = true;
     CHECK(tcp_keepalive(f->pcb) == ERR_IF && f->outputs == ++before);
-    CHECK(f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->pcb->rcv_advertised_edge == edge);
     f->fail_output = false;
     CHECK(tcp_keepalive(f->pcb) == ERR_OK);
     expectAck(f, ++before, f->peer_next, (2U * TCP_WND_UPDATE_THRESHOLD + 127U) >> 7);
@@ -790,11 +789,11 @@ static void outputPathAdvertisements(void)
     CHECK(f->outputs == before);
 
     CHECK(tcp_write(f->pcb, "probe", 5, TCP_WRITE_FLAG_COPY) == ERR_OK);
-    edge = f->pcb->ww_rcv_advertised_edge;
+    edge = f->pcb->rcv_advertised_edge;
     tcp_recved(f->pcb, 127);
     f->fail_output = true;
     CHECK(tcp_zero_window_probe(f->pcb) == ERR_IF && f->outputs == ++before);
-    CHECK(f->pcb->ww_rcv_advertised_edge == edge);
+    CHECK(f->pcb->rcv_advertised_edge == edge);
     f->fail_output = false;
     CHECK(tcp_zero_window_probe(f->pcb) == ERR_OK && f->outputs == ++before && f->last_payload == 1);
     expectAdvertisement(f);
@@ -807,7 +806,7 @@ static void synWindowAdvertisement(void)
     tcp_abort(f->pcb);
     CHECK(f->pcb == NULL);
     struct tcp_pcb *listener = tcp_new();
-    CHECK(listener != NULL && tcp_bind_netif(listener, &f->netif) == ERR_OK);
+    CHECK(listener != NULL && tcp_bind_netif_checked(listener, &f->netif) == ERR_OK);
     CHECK(tcp_bind(listener, IP_ADDR_ANY, 1235) == ERR_OK);
     listener = tcp_listen(listener);
     CHECK(listener != NULL);
@@ -819,7 +818,7 @@ static void synWindowAdvertisement(void)
     CHECK(f->pcb != NULL && f->pcb->state == SYN_RCVD && f->pcb->local_port == 1235);
     CHECK(f->outputs == 1 && f->last_flags == (TCP_SYN | TCP_ACK) && f->last_window == UINT16_MAX);
     expectAdvertisement(f);
-    CHECK(f->pcb->ww_rcv_advertised_edge == 101U + UINT16_MAX);
+    CHECK(f->pcb->rcv_advertised_edge == 101U + UINT16_MAX);
     CHECK(tcp_close(listener) == ERR_OK);
     stop(f);
 }
@@ -879,7 +878,7 @@ static void gapRecovery(void)
                 inject(f, f->peer_next + 512, TCP_ACK, 256);
                 CHECK(f->pcb->ooseq != NULL);
                 CHECK((f->pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW)) == 0);
-                CHECK((f->pcb->ww_ack_previous != NULL) == (batching && queued));
+                CHECK((f->pcb->ack_previous != NULL) == (batching && queued));
                 unsigned outputs = f->outputs;
                 /* Both partial gap progress and complete gap closure ACK
                  * immediately, including a trimmed duplicate prefix. */

@@ -169,7 +169,7 @@ static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
             {
                 struct tcp_pcb *next = pcb->next;
                 if (pcb->pretend_netif_idx == netif_get_index(&route->netif) &&
-                    pcb->pretend_netif_generation == route->netif.ww_generation &&
+                    pcb->pretend_netif_generation == route->netif.generation &&
                     matches(&pcb->remote_ip, &retire->network, &retire->mask))
                     tcp_abort(pcb);
                 pcb = next;
@@ -180,7 +180,7 @@ static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
         {
             struct udp_pcb *next = pcb->next;
             if (pcb != route->udp_pcb && pcb->pretend_netif_idx == netif_get_index(&route->netif) &&
-                pcb->pretend_netif_generation == route->netif.ww_generation &&
+                pcb->pretend_netif_generation == route->netif.generation &&
                 matches(&pcb->remote_ip, &retire->network, &retire->mask))
             {
                 udp_recv(pcb, NULL, NULL);

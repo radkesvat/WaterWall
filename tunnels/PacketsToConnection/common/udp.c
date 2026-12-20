@@ -17,7 +17,7 @@ void ptcUdpAccept(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr
         return;
     }
 
-    if (udp_bind_netif(upcb, &route_ctx->netif) != ERR_OK)
+    if (udp_bind_netif_checked(upcb, &route_ctx->netif) != ERR_OK)
     {
         udp_remove(upcb);
         return;

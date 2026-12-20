@@ -239,7 +239,8 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     struct tcp_pcb *pcb = tcp_new();
     ip_addr_t       peer;
     IP_ADDR4(&peer, 10, 0, 0, 2);
-    twfRequire(pcb != NULL && tcp_bind_netif(pcb, &ctx->netif) == ERR_OK && tcp_connect(pcb, &peer, 80, NULL) == ERR_OK,
+    twfRequire(pcb != NULL && tcp_bind_netif_checked(pcb, &ctx->netif) == ERR_OK &&
+                   tcp_connect(pcb, &peer, 80, NULL) == ERR_OK,
                "recovery TCP open");
     uint8_t packet[40];
     makeAck(packet, pcb->local_port, 100, pcb->snd_nxt, TCP_SYN | TCP_ACK);

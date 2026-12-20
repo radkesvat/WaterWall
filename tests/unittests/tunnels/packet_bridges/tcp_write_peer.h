@@ -84,7 +84,7 @@ static void attachWritePeer(write_peer_t *peer, struct netif *netif, struct tcp_
                "write fixture netif allocation failed");
     netif_set_up(netif);
     netif_set_link_up(netif);
-    twfRequire(tcp_bind_netif(pcb, netif) == ERR_OK, "write fixture netif binding failed");
+    twfRequire(tcp_bind_netif_checked(pcb, netif) == ERR_OK, "write fixture netif binding failed");
     IP_ADDR4(&pcb->local_ip, 192, 0, 2, 1);
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 2);
     pcb->local_port  = 8000;

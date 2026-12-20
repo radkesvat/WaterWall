@@ -33,7 +33,6 @@ bool              wwLwipEngineEnter(ww_lwip_engine_t *engine, ww_lwip_engine_t *
 void              wwLwipEngineLeave(ww_lwip_engine_t *engine, ww_lwip_engine_t *previous);
 ww_lwip_engine_t *wwLwipEngineCurrent(void);
 void              wwLwipEngineAssertCurrent(void);
-bool              wwLwipEngineOwnsNetif(const struct netif *netif);
 int               wwLwipEngineInput(ww_lwip_engine_t *engine, struct pbuf *packet, struct netif *netif);
 void              wwLwipEngineCheckTimeouts(ww_lwip_engine_t *engine);
 size_t            wwLwipEngineControlSize(void);
@@ -51,12 +50,6 @@ void wwLwipEngineEndAckBatch(ww_lwip_engine_t *engine);
  * only on first participation; no scope or an existing join returns false.
  * The engine remains alive through the synchronous receive boundary. */
 bool wwLwipEngineJoinReceiveBatch(ww_lwip_engine_t *engine);
-
-/* Return one accepted receive delivery's credit while its owner engine is
- * entered. Unlike tcp_recved(), this accepts the complete scaled-window amount
- * and evaluates window-update ACK policy once, without intermediate 16-bit
- * advertisements. It does not delay a required window update or open a batch. */
-void wwLwipTcpRecved(struct tcp_pcb *pcb, uint32_t length);
 
 /* Implemented by the worker runtime; context selection never grants ownership. */
 bool wwLwipEngineOwnerIsCurrent(uint8_t owner, const struct wloop_s *loop);

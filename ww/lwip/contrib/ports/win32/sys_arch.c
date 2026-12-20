@@ -80,7 +80,7 @@ static LONGLONG sys_get_ms_longlong(void)
 {
     LONGLONG      ret;
     LARGE_INTEGER now;
-#if NO_SYS && ! WW_LWIP_WORKER_ENGINES
+#if NO_SYS && ! LWIP_MULTI_INSTANCE
     if (! SYS_INITIALIZED())
     {
         sys_init();
@@ -120,7 +120,7 @@ InitSysArchProtect(void)
 
 sys_prot_t sys_arch_protect(void)
 {
-#if NO_SYS && ! WW_LWIP_WORKER_ENGINES
+#if NO_SYS && ! LWIP_MULTI_INSTANCE
     if (! SYS_INITIALIZED())
     {
         sys_init();

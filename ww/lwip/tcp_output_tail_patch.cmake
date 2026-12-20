@@ -4,7 +4,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/include/lwip/tcp.h"
 [=[  struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */]=]
 [=[  struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
   /* Last member of unacked, or NULL when that queue is empty. */
   struct tcp_seg *ww_unacked_tail;
 #endif]=])
@@ -12,7 +12,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[#include <string.h>]=]
 [=[#include <string.h>
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
 #include <assert.h>
 #endif]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
@@ -22,7 +22,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     for (; useg->next != NULL; useg = useg->next);
   }]=]
 [=[  /* useg should point to last segment on unacked queue */
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
   useg = pcb->ww_unacked_tail;
   assert((useg == NULL) == (pcb->unacked == NULL));
   assert(useg == NULL || useg->next == NULL);
@@ -34,7 +34,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
 #endif]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[      /* do not queue empty segments on the unacked list */]=]
-[=[#if WW_LWIP_WORKER_ENGINES
+[=[#if LWIP_MULTI_INSTANCE
       /* First insert and tail append update useg; sorted recovery insertion
          before the existing tail leaves it unchanged. */
       pcb->ww_unacked_tail = useg;
@@ -46,16 +46,16 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[          pcb->unacked = rseg->next;]=]
 [=[          pcb->unacked = rseg->next;
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
           if (pcb->unacked == NULL) {
             pcb->ww_unacked_tail = NULL;
           }
 #endif]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
-[=[    ww_ctx_recv_acked = (tcpwnd_size_t)(ww_ctx_recv_acked + next->len);
+[=[    tcp_in.recv_acked = (tcpwnd_size_t)(tcp_in.recv_acked + next->len);
     tcp_seg_free(next);]=]
-[=[    ww_ctx_recv_acked = (tcpwnd_size_t)(ww_ctx_recv_acked + next->len);
-#if WW_LWIP_WORKER_ENGINES
+[=[    tcp_in.recv_acked = (tcpwnd_size_t)(tcp_in.recv_acked + next->len);
+#if LWIP_MULTI_INSTANCE
     if (pcb->ww_unacked_tail == next) {
       pcb->ww_unacked_tail = NULL;
     }
@@ -67,7 +67,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[  pcb->unacked = seg->next;]=]
 [=[  pcb->unacked = seg->next;
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
   if (pcb->unacked == NULL) {
     pcb->ww_unacked_tail = NULL;
   }
@@ -76,7 +76,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[  pcb->unacked = NULL;]=]
 [=[  pcb->unacked = NULL;
-#if WW_LWIP_WORKER_ENGINES
+#if LWIP_MULTI_INSTANCE
   pcb->ww_unacked_tail = NULL;
 #endif]=])
 
@@ -86,7 +86,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
 [=[    if (pcb->unacked != NULL) {
       tcp_segs_free(pcb->unacked);
     }]=]
-[=[#if WW_LWIP_WORKER_ENGINES
+[=[#if LWIP_MULTI_INSTANCE
     pcb->ww_unacked_tail = NULL;
 #endif
     if (pcb->unacked != NULL) {
@@ -96,7 +96,7 @@ function(ww_apply_lwip_tcp_output_tail_patch lwip_dir)
 [=[    tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;]=]
-[=[#if WW_LWIP_WORKER_ENGINES
+[=[#if LWIP_MULTI_INSTANCE
     pcb->ww_unacked_tail = NULL;
 #endif
     tcp_segs_free(pcb->unsent);

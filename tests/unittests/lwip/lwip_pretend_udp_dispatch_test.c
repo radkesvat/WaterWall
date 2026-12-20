@@ -203,7 +203,7 @@ static void acceptPretendChild(void *argument, struct udp_pcb *child, struct pbu
     if (! fixtureExpect(
             fixture, (child->flags & UDP_FLAGS_CONNECTED) != 0, "listener scan created an unconnected child") ||
         ! fixtureExpect(fixture,
-                        udp_bind_netif(child, &fixture->netif) == ERR_OK,
+                        udp_bind_netif_checked(child, &fixture->netif) == ERR_OK,
                         "could not retain the child on the pretend netif"))
     {
         udp_recv(child, discardUnexpectedChildDatagram, fixture);
@@ -367,7 +367,7 @@ static bool setupFixture(udp_dispatch_fixture_t *fixture)
     fixture->listener = udp_new_ip_type(IPADDR_TYPE_ANY);
     if (! fixtureExpect(fixture, fixture->listener != NULL, "failed to allocate the wildcard pretend listener") ||
         ! fixtureExpect(fixture,
-                        udp_bind_netif(fixture->listener, &fixture->netif) == ERR_OK,
+                        udp_bind_netif_checked(fixture->listener, &fixture->netif) == ERR_OK,
                         "failed to bind the listener to the pretend netif") ||
         ! fixtureExpect(
             fixture, udp_bind(fixture->listener, NULL, 0) == ERR_OK, "failed to bind the wildcard pretend listener"))
@@ -405,13 +405,13 @@ static void cleanupFixture(udp_dispatch_fixture_t *fixture)
         fixture->listener = NULL;
     }
     fixtureExpect(fixture, udp_pcbs == NULL, "fixture cleanup left UDP PCBs attached");
-    if (fixture->netif.ww_generation != 0)
+    if (fixture->netif.generation != 0)
     {
         const u8_t netif_index = netif_get_index(&fixture->netif);
 
         netif_remove(&fixture->netif);
         fixtureExpect(fixture, netif_get_by_index(netif_index) == NULL, "fixture cleanup left the netif attached");
-        fixture->netif.ww_generation = 0;
+        fixture->netif.generation = 0;
     }
 }
 

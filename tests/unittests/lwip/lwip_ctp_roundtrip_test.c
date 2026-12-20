@@ -133,7 +133,7 @@ static void queueStaleUdpReply(line_t *line)
     local.u_addr.ip4.addr = ls->flow_key.local_addr_network;
     IP_SET_TYPE_VAL(remote, IPADDR_TYPE_V4);
     remote.u_addr.ip4.addr = ls->flow_key.remote_addr_network;
-    CHECK(udp_bind_netif(ls->udp_pcb, &ls->netif_ctx->netif) == ERR_OK);
+    CHECK(udp_bind_netif_checked(ls->udp_pcb, &ls->netif_ctx->netif) == ERR_OK);
     CHECK(udp_bind(ls->udp_pcb, &local, ls->flow_key.local_port) == ERR_OK);
     CHECK(udp_connect(ls->udp_pcb, &remote, ls->flow_key.remote_port) == ERR_OK);
     CHECK(ctpFlowRegister(ctp, ls, ls->udp_pcb, IP_PROTO_UDP));

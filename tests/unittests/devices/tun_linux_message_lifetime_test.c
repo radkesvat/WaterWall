@@ -4972,7 +4972,7 @@ static void testSameWorkerTunBurstCoalescesTcpAcks(test_env_t *env)
     netif_set_up(&probe.netif);
     netif_set_link_up(&probe.netif);
     probe.pcb = tcp_new();
-    require(probe.pcb != NULL && tcp_bind_netif(probe.pcb, &probe.netif) == ERR_OK &&
+    require(probe.pcb != NULL && tcp_bind_netif_checked(probe.pcb, &probe.netif) == ERR_OK &&
                 tcp_bind(probe.pcb, IP_ADDR_ANY, 1234) == ERR_OK,
             "TCP fixture bind failed");
     tcp_arg(probe.pcb, &probe);

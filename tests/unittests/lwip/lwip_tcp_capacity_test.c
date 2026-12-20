@@ -14,7 +14,6 @@
 #include "lwip/netif.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/stats.h"
-#include "shared_pools.h"
 
 typedef struct
 {
@@ -235,7 +234,7 @@ static void start(fixture_t *f, bool scale)
     netif_set_up(&f->netif);
     netif_set_link_up(&f->netif);
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     tcp_arg(f->pcb, f);
     tcp_recv(f->pcb, receive);
@@ -258,7 +257,7 @@ static void stop(fixture_t *f)
     wwLwipEngineLeave(f->engine, f->previous);
     wwLwipEngineDestroy(f->engine);
     CHECK(wwLwipEngineCurrent() == NULL);
-    CHECK(wwLwipSharedStats()->memp[MEMP_TCP_SEG]->used == 0 && wwLwipSharedStats()->mem.used == 0);
+    CHECK(lwip_instance_shared_stats()->memp[MEMP_TCP_SEG]->used == 0 && lwip_instance_shared_stats()->mem.used == 0);
 }
 
 static void sendCapacity(void)

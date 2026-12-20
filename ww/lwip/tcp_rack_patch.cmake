@@ -76,21 +76,21 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
     # Use timestamp echoes only on connections that negotiated timestamps.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[          /* Advance to next option (6 bytes already read) */
-          ww_ctx_tcp_optidx += LWIP_TCP_OPT_LEN_TS - 6;]=]
+          tcp_in.tcp_optidx += LWIP_TCP_OPT_LEN_TS - 6;]=]
 [=[#if WW_LWIP_TCP_RACK
           {
             u32_t tsecr = (u32_t)tcp_get_next_optbyte() << 24;
             tsecr |= (u32_t)tcp_get_next_optbyte() << 16;
             tsecr |= (u32_t)tcp_get_next_optbyte() << 8;
             tsecr |= (u32_t)tcp_get_next_optbyte();
-            if ((ww_ctx_flags & TCP_ACK) && (pcb->flags & TF_TIMESTAMP)) {
+            if ((tcp_in.flags & TCP_ACK) && (pcb->flags & TF_TIMESTAMP)) {
               pcb->ww_rack_ts_ecr = tsecr;
               pcb->ww_rack_state |= WW_TCP_RACK_ECR_VALID;
             }
           }
 #else
           /* Advance to next option (6 bytes already read) */
-          ww_ctx_tcp_optidx += LWIP_TCP_OPT_LEN_TS - 6;
+          tcp_in.tcp_optidx += LWIP_TCP_OPT_LEN_TS - 6;
 #endif]=])
 
     # Received SACK blocks. A malformed option stops parsing like the other options.
@@ -102,7 +102,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 #if WW_LWIP_TCP_RACK
         case WW_TCP_OPT_SACK:
           data = tcp_get_next_optbyte();
-          if (data < 10 || ((data - 2) % 8) != 0 || (ww_ctx_tcp_optidx - 2 + data) > ww_ctx_tcphdr_optlen) {
+          if (data < 10 || ((data - 2) % 8) != 0 || (tcp_in.tcp_optidx - 2 + data) > tcp_in.tcphdr_optlen) {
             LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad SACK length\n"));
             return;
           }
@@ -136,16 +136,16 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[    /* (From Stevens TCP/IP Illustrated Vol II, p970.) Its only a]=]
 [=[#if WW_LWIP_TCP_RACK
     const int ww_rack = wwTcpRackActive(pcb);
-    const int ww_rack_ack = ww_rack && TCP_SEQ_BETWEEN(ww_ctx_ackno, pcb->lastack, pcb->snd_nxt);
+    const int ww_rack_ack = ww_rack && TCP_SEQ_BETWEEN(tcp_in.ackno, pcb->lastack, pcb->snd_nxt);
     int ww_rack_dup_ack = 0;
     if (ww_rack_ack) {
       /* The wire advertisement can change even when lwIP keeps its send window. */
       ww_rack_dup_ack = (pcb->ww_rack_state & WW_TCP_RACK_ACK_WND_VALID) &&
-          ww_ctx_ackno == pcb->lastack && ww_ctx_tcplen == 0 &&
-          ww_ctx_tcphdr->wnd == pcb->ww_rack_ack_wnd;
-      pcb->ww_rack_ack_wnd = ww_ctx_tcphdr->wnd;
+          tcp_in.ackno == pcb->lastack && tcp_in.tcplen == 0 &&
+          tcp_in.tcphdr->wnd == pcb->ww_rack_ack_wnd;
+      pcb->ww_rack_ack_wnd = tcp_in.tcphdr->wnd;
       pcb->ww_rack_state |= WW_TCP_RACK_ACK_WND_VALID;
-      wwTcpRackOnAck(pcb, ww_ctx_ackno);
+      wwTcpRackOnAck(pcb, tcp_in.ackno);
     }
 #endif
     /* (From Stevens TCP/IP Illustrated Vol II, p970.) Its only a]=])
@@ -171,13 +171,13 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
         if (pcb->cwnd < pcb->ssthresh) {]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
-[=[    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ww_ctx_ackno %"U32_F"\n",]=]
+[=[    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"]=]
 [=[#if WW_LWIP_TCP_RACK
     if (ww_rack_ack) {
       wwTcpRackAfterAck(pcb, ww_rack_dup_ack);
     }
 #endif
-    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ww_ctx_ackno %"U32_F"\n",]=])
+    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[#include "lwip/priv/tcp_priv.h"]=]
@@ -236,12 +236,12 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[  NETIF_RESET_HINTS(netif);
-#if WW_LWIP_WORKER_ENGINES
-  ww_tcp_commit_advertisement(pcb, ww_advertised, err);
+#if LWIP_TCP_ACK_BATCH
+  tcp_commit_advertisement(pcb, &advertised, err);
 #endif]=]
 [=[  NETIF_RESET_HINTS(netif);
-#if WW_LWIP_WORKER_ENGINES
-  ww_tcp_commit_advertisement(pcb, ww_advertised, err);
+#if LWIP_TCP_ACK_BATCH
+  tcp_commit_advertisement(pcb, &advertised, err);
 #endif
 #if WW_LWIP_TCP_RACK
   if (err == ERR_OK) {
@@ -360,9 +360,9 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[#include "lwip/priv/tcp_priv.h"
 #include "tcp_rack.h"]=])
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp.c"
-[=[      pcb->last_timer = ww_ctx_tcp_timer_ctr;
+[=[      pcb->last_timer = tcp_timer_ctr;
       /* send delayed ACKs */]=]
-[=[      pcb->last_timer = ww_ctx_tcp_timer_ctr;
+[=[      pcb->last_timer = tcp_timer_ctr;
 #if WW_LWIP_TCP_RACK
       if (wwTcpRackOnTimer(pcb)) {
         tcp_output(pcb);

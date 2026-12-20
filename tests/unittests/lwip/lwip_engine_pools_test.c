@@ -26,6 +26,7 @@
 #include "lwip/stats.h"
 #include "lwip/sys.h"
 #include "lwip/tcp.h"
+#include "lwip/timeouts.h"
 #include "lwip/udp.h"
 
 static pthread_barrier_t  rendezvous;
@@ -224,6 +225,12 @@ static void fragment6(ww_lwip_engine_t *engine, unsigned ident, unsigned offset)
     CHECK(wwLwipEngineInput(engine, p, &interfaces[owner]) == ERR_OK);
 }
 
+static void unusedTimeout(void *argument)
+{
+    (void) argument;
+    CHECK(false);
+}
+
 static void *run(void *argument)
 {
     owner                  = (unsigned) (uintptr_t) argument;
@@ -245,19 +252,17 @@ static void *run(void *argument)
     netif_set_up(&interfaces[owner]);
     meet();
     /* Mandatory timers leave bounded private capacity, independent of the other engine. */
-    void    *timeouts[MEMP_NUM_SYS_TIMEOUT];
     unsigned timeout_count = 0;
-    void    *timeout;
-    while ((timeout = wwLwipTimeoutAlloc()) != NULL)
+    while (sys_timeout_try(1000, unusedTimeout, engine) == ERR_OK)
     {
+        ++timeout_count;
         CHECK(timeout_count < MEMP_NUM_SYS_TIMEOUT);
-        timeouts[timeout_count++] = timeout;
     }
     CHECK(timeout_count > 0 && timeout_count < MEMP_NUM_SYS_TIMEOUT);
     meet();
-    CHECK(wwLwipTimeoutAlloc() == NULL);
+    CHECK(sys_timeout_try(1000, unusedTimeout, engine) == ERR_MEM);
     for (unsigned i = 0; i < timeout_count; ++i)
-        wwLwipTimeoutFree(timeouts[i]);
+        sys_untimeout(unusedTimeout, engine);
     meet();
     cacheHotPath();
     concurrentCachePressure();
@@ -307,7 +312,7 @@ static void *run(void *argument)
         mem_free(allocation);
     }
     meet();
-    CHECK(wwLwipSharedStats()->mem.used == 0);
+    CHECK(lwip_instance_shared_stats()->mem.used == 0);
     struct pbuf_custom custom = {0};
     unsigned char      storage[64];
     custom.custom_free_function = customFree;

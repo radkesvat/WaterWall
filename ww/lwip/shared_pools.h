@@ -8,7 +8,3 @@
 bool           wwLwipReassemblyReserve(unsigned family, uint16_t count);
 void           wwLwipReassemblyRelease(unsigned family, uint16_t count);
 uint16_t       wwLwipReassemblyUsage(unsigned family);
-struct stats_ *wwLwipSharedStats(void);
-
-void wwLwipReassemblyCleanup4(void);
-void wwLwipReassemblyCleanup6(void);

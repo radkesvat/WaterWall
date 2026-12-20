@@ -1198,7 +1198,7 @@ set(LIBS ${LIBS} libuuid)
 ################################################################################
 # LWIP Library Configuration
 ################################################################################
-# SYNapse supplies the lwIP API and the generic TCP fixes. Keep the package
+# SYNapse supplies raw stack instances and ACK batching. Keep the package
 # name for lwip_SOURCE_DIR and the existing stack targets.
 set(WW_LWIP_REVISION fcf0341df1a86bebc33ad6522bdb4a2170a658ac)
 CPMAddPackage(
@@ -1218,16 +1218,11 @@ set(WW_LWIP_PATCH_STAMP "${LWIP_DIR}/.waterwall-lwip-patch-stamp")
 # inclusion, cache invalidation and application.
 set(WW_LWIP_PATCHES
     pretend
-    engine
     shared_pools
     port_registry
-    timer
-    lifecycle
     checksum
-    ack_batch
     receive_budget
     tcp_output_tail
-    tcp_bound_mss
     tcp_rack
 )
 set(WW_LWIP_EXPECTED_PATCH_STAMP "revision=${WW_LWIP_REVISION}\n")

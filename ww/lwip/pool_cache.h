@@ -9,7 +9,7 @@ struct memp_desc;
 #define WW_LWIP_POOL_CACHE_ENABLED 0
 #else
 #define WW_LWIP_POOL_CACHE_ENABLED                                                                                     \
-    (WW_LWIP_WORKER_ENGINES && MEM_USE_POOLS && ! MEMP_MEM_MALLOC && ! MEMP_OVERFLOW_CHECK && ! MEMP_SANITY_CHECK)
+    (LWIP_MULTI_INSTANCE && MEM_USE_POOLS && ! MEMP_MEM_MALLOC && ! MEMP_OVERFLOW_CHECK && ! MEMP_SANITY_CHECK)
 #endif
 
 void wwLwipPoolCacheRegisterRxPool(const struct memp_desc *pool);

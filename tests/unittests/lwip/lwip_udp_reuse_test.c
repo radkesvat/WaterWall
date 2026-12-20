@@ -11,8 +11,8 @@
 #include "fixtures/lwip/lwip_engine_test_runtime.h"
 #include "lwip/ip.h"
 #include "lwip/netif.h"
+#include "lwip/stats.h"
 #include "lwip/udp.h"
-#include "shared_pools.h"
 
 #if ! SO_REUSE || ! SO_REUSE_RXTOALL
 #error "The private stack and UDP reuse fixture must both enable reuse fan-out"
@@ -134,7 +134,7 @@ static struct udp_pcb *ordinaryRecipient(fixture_t *f)
     struct udp_pcb *pcb = udp_new();
     CHECK(pcb != NULL);
     ip_set_option(pcb, SOF_REUSEADDR);
-    CHECK(udp_bind_netif(pcb, &f->netif) == ERR_OK && udp_bind(pcb, IP_ADDR_ANY, 5353) == ERR_OK);
+    CHECK(udp_bind_netif_checked(pcb, &f->netif) == ERR_OK && udp_bind(pcb, IP_ADDR_ANY, 5353) == ERR_OK);
     CHECK(pcb->pretend_netif_idx == NETIF_NO_INDEX);
     udp_recv(pcb, receive, f);
     return pcb;
@@ -160,7 +160,7 @@ static void start(fixture_t *f, bool pretend)
     {
         netif_set_flags(&f->netif, NETIF_FLAG_PRETEND_UDP);
         f->listener = udp_new();
-        CHECK(f->listener != NULL && udp_bind_netif(f->listener, &f->netif) == ERR_OK);
+        CHECK(f->listener != NULL && udp_bind_netif_checked(f->listener, &f->netif) == ERR_OK);
         CHECK(udp_bind(f->listener, NULL, 0) == ERR_OK);
         udp_recv(f->listener, acceptChild, f);
         inject(f, UDP_HLEN + sizeof(payload) - 1);
@@ -189,7 +189,7 @@ static void stop(fixture_t *f)
     wwLwipEngineLeave(f->engine, f->previous);
     wwLwipEngineDestroy(f->engine);
     active = NULL;
-    CHECK(wwLwipSharedStats()->memp[MEMP_PBUF_POOL]->used == 0 && wwLwipSharedStats()->mem.used == 0);
+    CHECK(lwip_instance_shared_stats()->memp[MEMP_PBUF_POOL]->used == 0 && lwip_instance_shared_stats()->mem.used == 0);
 }
 
 static void deliveryCase(bool pretend, bool refuse, uint16_t udp_length)

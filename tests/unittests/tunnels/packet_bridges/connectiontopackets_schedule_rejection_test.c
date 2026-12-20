@@ -856,7 +856,7 @@ static void caseReceiveCredit(uint32_t amount, bool expect_update, bool fail_onc
                "CTP credit fixture netif allocation failed");
     netif_set_up(&netif);
     netif_set_link_up(&netif);
-    twfRequire(tcp_bind_netif(pcb, &netif) == ERR_OK, "CTP credit fixture netif binding failed");
+    twfRequire(tcp_bind_netif_checked(pcb, &netif) == ERR_OK, "CTP credit fixture netif binding failed");
     IP_ADDR4(&pcb->local_ip, 192, 0, 2, 1);
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 2);
     pcb->local_port         = 8000;
@@ -873,7 +873,7 @@ static void caseReceiveCredit(uint32_t amount, bool expect_update, bool fail_onc
     tcp_ack_now(pcb);
     twfRequire(tcp_output(pcb) == ERR_OK && output.acknowledgments == 1,
                "CTP credit fixture failed to advertise its initial window");
-    const uint32_t initial_advertised_edge = pcb->ww_rcv_advertised_edge;
+    const uint32_t initial_advertised_edge = pcb->rcv_advertised_edge;
     output                                 = (credit_output_t) {.fail_once = fail_once};
     ls->rx_uncredited                      = amount;
     ls->read_paused_len                    = amount;
@@ -895,7 +895,7 @@ static void caseReceiveCredit(uint32_t amount, bool expect_update, bool fail_onc
                    "CTP Resume advertised an incomplete or incorrect final window");
     else
     {
-        twfRequire(pcb->ww_rcv_advertised_edge == initial_advertised_edge,
+        twfRequire(pcb->rcv_advertised_edge == initial_advertised_edge,
                    "CTP Resume published a wire advertisement without sending an ACK");
         if (amount != 0)
         {

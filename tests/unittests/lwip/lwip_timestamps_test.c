@@ -173,7 +173,7 @@ static fixture_t *start(uint32_t initial_sequence, uint32_t timestamp)
     netif_set_up(&f->netif);
     netif_set_link_up(&f->netif);
     f->pcb = tcp_new();
-    CHECK(f->pcb != NULL && tcp_bind_netif(f->pcb, &f->netif) == ERR_OK);
+    CHECK(f->pcb != NULL && tcp_bind_netif_checked(f->pcb, &f->netif) == ERR_OK);
     CHECK(tcp_bind(f->pcb, IP_ADDR_ANY, 1234) == ERR_OK);
     tcp_arg(f->pcb, f);
     struct tcp_pcb *listener = tcp_listen(f->pcb);
