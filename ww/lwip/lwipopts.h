@@ -73,7 +73,6 @@ extern "C"
 /* Even a short TCP segment may be part of a TUN GSO record. */
 #define LWIP_HOOK_IP4_ID()                      wwLwipNextIpv4Id()
 #define LWIP_HOOK_IP6_FRAG_ID()                 wwLwipNextIpv6Id()
-#define LWIP_HOOK_TCP_ACK_BATCH_BLOCKED(pcb)    wwTcpRackInRecovery(pcb)
 #define LWIP_HOOK_TCP_WND_UPDATE_THRESHOLD(pcb) LWIP_MIN(65536U, TCP_WND_MAX(pcb) / 4U)
 
 // remove some duplicate definitions from lwip
@@ -356,10 +355,10 @@ extern "C"
        retransmissions. This helps avoid slow iOS loss recovery on packet tunnels. */
 #define LWIP_TCP_TIMESTAMPS   1
 
-    /* SACK peers use time-based loss detection (RACK, RFC 8985) instead of the
-       three-duplicate-ACK rule, with one congestion response per recovery episode and
-       timestamp undo of spurious recoveries. See ww/lwip/tcp_rack.h. */
-#define WW_LWIP_TCP_RACK      (LWIP_TCP_SACK_OUT && LWIP_TCP_TIMESTAMPS)
+    /* SYNapse tracks incoming SACK blocks and schedules recovery per worker.
+     * Peers without SACK keep classic fast retransmit. */
+#define LWIP_TCP_SACK_IN           1
+#define LWIP_TCP_RACK              1
 
     /* Per-connection send capacity; payload storage still comes from the bounded
        process-wide pools in lwippools.h and can apply backpressure earlier. */

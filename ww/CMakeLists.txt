@@ -1198,7 +1198,7 @@ set(LIBS ${LIBS} libuuid)
 ################################################################################
 # LWIP Library Configuration
 ################################################################################
-# SYNapse supplies raw stack instances and ACK batching. Keep the package
+# SYNapse supplies raw stacks, ACK batching and loss recovery. Keep the package
 # name for lwip_SOURCE_DIR and the existing stack targets.
 set(WW_LWIP_REVISION 437219cc5efa8589f14f5f0909f88b48dfc6ea13)
 CPMAddPackage(
@@ -1223,7 +1223,6 @@ set(WW_LWIP_PATCHES
     checksum
     receive_budget
     tcp_output_tail
-    tcp_rack
 )
 set(WW_LWIP_EXPECTED_PATCH_STAMP "revision=${WW_LWIP_REVISION}\n")
 foreach(patch IN LISTS WW_LWIP_PATCHES)
@@ -1339,7 +1338,7 @@ target_include_directories(ww_packet_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ne
 target_link_libraries(ww_packet_batch PUBLIC waterwall_runtime_options waterwall_cpu_options)
 target_link_libraries(ww PUBLIC ww_packet_batch)
 
-add_library(ww_lwip STATIC ${lwipnoapps_SRCS} lwip/engine.c lwip/shared_pools.c lwip/port_registry.c lwip/pool_cache.c lwip/capacity.c lwip/tcp_rack.c)
+add_library(ww_lwip STATIC ${lwipnoapps_SRCS} lwip/engine.c lwip/shared_pools.c lwip/port_registry.c lwip/pool_cache.c lwip/capacity.c)
 target_link_libraries(ww_lwip PUBLIC ww_packet_batch)
 target_include_directories(ww_lwip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libc)
 # Source-local engine modules must not merge their private macro namespaces.
@@ -1348,7 +1347,7 @@ set_target_properties(ww_lwip PROPERTIES UNITY_BUILD OFF)
 # Private small-capacity raw build for shared-limit and concurrency regression tests.
 if(WW_BUILD_UNIT_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(ww_lwip_engine_test STATIC EXCLUDE_FROM_ALL
-        ${lwipnoapps_SRCS} lwip/engine.c lwip/shared_pools.c lwip/port_registry.c lwip/pool_cache.c lwip/capacity.c lwip/tcp_rack.c
+        ${lwipnoapps_SRCS} lwip/engine.c lwip/shared_pools.c lwip/port_registry.c lwip/pool_cache.c lwip/capacity.c
         ${LWIP_CONTRIB_DIR}/ports/unix/port/sys_arch.c)
     target_include_directories(ww_lwip_engine_test PUBLIC ${LWIP_INCLUDE_DIRS})
     target_include_directories(ww_lwip_engine_test PRIVATE

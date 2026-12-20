@@ -12,7 +12,7 @@
 #include "lwip/ip.h"
 #include "lwip/netif.h"
 #include "lwip/priv/tcp_priv.h"
-#include "tcp_rack.h"
+#include "lwip/priv/tcp_rack.h"
 
 enum
 {
@@ -575,7 +575,7 @@ static fixture_t *startRackRecovery(void)
     const uint32_t sack[] = {first + sizeof(payload), f->pcb->snd_nxt};
     atomic_store(&clock_ms, 1140);
     injectWithAck(f, f->peer_next, TCP_ACK, 0, first, sack);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) != 0 && (f->pcb->flags & (TF_INFR | TF_RTO)) == 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_RECOVERY) != 0 && (f->pcb->flags & (TF_INFR | TF_RTO)) == 0);
     CHECK(f->outputs == before + 5 && f->last_payload == sizeof(payload));
     return f;
 }
@@ -603,7 +603,7 @@ static void rackRecoveryAcks(void)
     CHECK(f->outputs == before && (f->pcb->flags & TF_ACK_DELAY) != 0);
     injectWithAck(f, f->peer_next, TCP_ACK, received, ack, NULL);
     f->peer_next += received;
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_RECOVERY) != 0);
     expectAck(f, before + 1, f->peer_next, (TCP_WND - f->received) >> 7);
     end(f);
     CHECK(f->outputs == before + 1);

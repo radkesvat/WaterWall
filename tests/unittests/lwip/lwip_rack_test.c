@@ -1,5 +1,5 @@
 /*
- * Covers: sender-side RACK loss detection for SACK peers (ww/lwip/tcp_rack.c).
+ * Covers: sender-side RACK loss detection for SACK peers (SYNapse src/core/tcp_rack.c).
  * Setup: a private raw engine, a real passive IPv4/TCP handshake negotiating SACK and timestamps,
  *        a recording MTU-1500 netif and the shared test clock.
  * Checks: reordering inside the reordering window is not retransmitted even after three SACKed
@@ -17,7 +17,7 @@
 #include "lwip/ip.h"
 #include "lwip/netif.h"
 #include "lwip/priv/tcp_priv.h"
-#include "tcp_rack.h"
+#include "lwip/priv/tcp_rack.h"
 
 enum
 {
@@ -47,6 +47,7 @@ typedef struct
 } fixture_t;
 
 static fixture_t fixture;
+static const struct tcp_sack_blocks no_sacks = {0};
 
 static void put16(uint8_t *p, uint16_t value)
 {
@@ -246,7 +247,7 @@ static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt
     setClock(1000);
     ack(f, f->pcb->snd_nxt, f->sent[f->outputs - 1].tsval, NULL, 0);
     CHECK(f->pcb->state == ESTABLISHED);
-    CHECK(((f->pcb->flags & TF_SACK) != 0) == sack && wwTcpRackActive(f->pcb) == (int) sack);
+    CHECK(((f->pcb->flags & TF_SACK) != 0) == sack && tcp_rack_active(f->pcb) == (int) sack);
     CHECK(((f->pcb->flags & TF_TIMESTAMP) != 0) == timestamps);
     CHECK(tcp_close(listener) == ERR_OK);
     /* Segments are mss minus the timestamp option; Nagle would hold the last one. */
@@ -318,7 +319,7 @@ static void firstSample(fixture_t *f, uint32_t base, uint32_t tsval)
 {
     setClock(1000 + rtt_ms);
     ack(f, segStart(f, base, 1), tsval, NULL, 0);
-    CHECK(f->pcb->ww_rack_min_rtt_ms == rtt_ms && f->pcb->ww_rack_srtt_ms == rtt_ms);
+    CHECK(f->pcb->rack_min_rtt_ms == rtt_ms && f->pcb->rack_srtt_ms == rtt_ms);
 }
 
 static void sackRange(fixture_t *f, uint32_t base, unsigned hole, unsigned from, unsigned to, uint32_t tsval)
@@ -331,14 +332,14 @@ static void firstDelayedAckDoesNotLearnReordering(void)
 {
     fixture_t *f = start(true);
     /* Model a data flight without a forward ACK marker, as after an active open. */
-    f->pcb->ww_rack_state &= (u16_t) ~WW_TCP_RACK_FACK_VALID;
-    f->pcb->ww_rack_fack = 0;
+    f->pcb->rack_state &= (u16_t) ~TCP_RACK_FACK_VALID;
+    f->pcb->rack_fack = 0;
     f->pcb->lastack = f->pcb->snd_nxt = f->pcb->snd_lbb = f->pcb->snd_wl2 = 0x90000000U;
     const uint32_t base                                                   = sendSegments(f, 3);
     setClock(1000 + rtt_ms);
     ack(f, segStart(f, base, 2), 1000, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_FACK_VALID | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_FACK_VALID);
-    CHECK(f->pcb->ww_rack_fack == segStart(f, base, 2));
+    CHECK((f->pcb->rack_state & (TCP_RACK_FACK_VALID | TCP_RACK_REORDERED)) == TCP_RACK_FACK_VALID);
+    CHECK(f->pcb->rack_fack == segStart(f, base, 2));
     stop(f);
 }
 
@@ -354,15 +355,15 @@ static void olderSendCanUpdateDeliveryRtt(void)
     const uint32_t blocks[] = {segStart(f, base, 3), segStart(f, base, 4), segStart(f, base, 1), segStart(f, base, 2)};
     setClock(1110);
     ack(f, base, 0, blocks, 2);
-    CHECK(f->pcb->ww_rack_rtt_ms == 100 && f->pcb->ww_rack_xmit_ms == 1010);
+    CHECK(f->pcb->rack_rtt_ms == 100 && f->pcb->rack_xmit_ms == 1010);
     CHECK(f->outputs == 0);
 
     /* The older delivery raises RTT to 125 ms without changing the send-order marker.
        The first packet therefore gets until 1000 + 125 + 25 ms to arrive. */
     setClock(1125);
     sackRange(f, base, 0, 1, 4, 0);
-    CHECK(f->pcb->ww_rack_rtt_ms == 125 && f->pcb->ww_rack_xmit_ms == 1010);
-    CHECK(f->pcb->ww_rack_end_seq == segStart(f, base, 4) && f->outputs == 0);
+    CHECK(f->pcb->rack_rtt_ms == 125 && f->pcb->rack_xmit_ms == 1010);
+    CHECK(f->pcb->rack_end_seq == segStart(f, base, 4) && f->outputs == 0);
     setClock(1149);
     tcp_fasttmr();
     CHECK(f->outputs == 0);
@@ -385,7 +386,7 @@ static void reorderingIsNotLoss(void)
     sackRange(f, base, 1, 2, 3, tsval);
     setClock(1000 + rtt_ms + 3);
     ack(f, segStart(f, base, 3), tsval, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_REORDERED) != 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_REORDERED) != 0);
     CHECK(f->outputs == 0 || dataRetransmissions(f, segStart(f, base, 1)) == 0);
     const tcpwnd_size_t cwnd = f->pcb->cwnd;
     /* Segment 3 is late; 4..6 are SACKed. Classic lwIP retransmits on the third duplicate. */
@@ -395,12 +396,12 @@ static void reorderingIsNotLoss(void)
         setClock(1000 + rtt_ms + top);
         sackRange(f, base, 3, 4, top, tsval);
     }
-    CHECK(f->pcb->ww_rack_sacked_out == 3 && dataRetransmissions(f, segStart(f, base, 3)) == 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) == 0 && f->pcb->cwnd >= cwnd);
+    CHECK(f->pcb->rack_sacked_out == 3 && dataRetransmissions(f, segStart(f, base, 3)) == 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_RECOVERY) == 0 && f->pcb->cwnd >= cwnd);
     /* The late segment arrives inside the window: no retransmission, no reduction. */
     setClock(1000 + rtt_ms + 10);
     ack(f, segStart(f, base, 7), tsval, NULL, 0);
-    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 0 && f->pcb->ww_rack_sacked_out == 0);
+    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 0 && f->pcb->rack_sacked_out == 0);
     stop(f);
 }
 
@@ -417,19 +418,19 @@ static void twoHolesOneReduction(void)
     setClock(1000 + rtt_ms + 2);
     f->outputs = 0;
     ack(f, segStart(f, base, 1), 0, blocks, 2);
-    CHECK(f->pcb->ww_rack_sacked_out == 6);
+    CHECK(f->pcb->rack_sacked_out == 6);
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && dataRetransmissions(f, segStart(f, base, 5)) == 1);
-    CHECK(dataRetransmissions(f, segStart(f, base, 9)) == 0 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) == 0);
+    CHECK(dataRetransmissions(f, segStart(f, base, 9)) == 0 && (f->pcb->rack_state & TCP_RACK_RECOVERY));
+    CHECK((f->pcb->rack_state & TCP_RACK_UNDO_PENDING) == 0);
     const tcpwnd_size_t ssthresh = f->pcb->ssthresh;
     CHECK(ssthresh == LWIP_MAX(LWIP_MIN(before, f->pcb->snd_wnd) / 2, 2U * f->pcb->mss));
     const uint32_t retransmitted_ts = f->sent[0].tsval;
     setClock(1000 + 2 * rtt_ms + 3);
     ack(f, segStart(f, base, 5), retransmitted_ts, blocks + 2, 1);
-    CHECK(f->pcb->ssthresh == ssthresh && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+    CHECK(f->pcb->ssthresh == ssthresh && (f->pcb->rack_state & TCP_RACK_RECOVERY) != 0);
     setClock(1000 + 2 * rtt_ms + 4);
     ack(f, segStart(f, base, segments), retransmitted_ts, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) == 0 && f->pcb->ssthresh == ssthresh);
+    CHECK((f->pcb->rack_state & TCP_RACK_RECOVERY) == 0 && f->pcb->ssthresh == ssthresh);
     stop(f);
 }
 
@@ -470,7 +471,7 @@ static void recoverySpendsAllowanceOnRetransmissions(void)
     {
         CHECK(f->sent[i].seq == segStart(f, base, expected[i]) && f->sent[i].len == f->seglen);
     }
-    CHECK(f->pcb->ww_rack_prr_credit == f->pcb->mss - f->seglen);
+    CHECK(f->pcb->rack_prr_credit == f->pcb->mss - f->seglen);
 
     /* If ACKs stop, RTO requeues the first outstanding sequence ahead of later data. */
     f->outputs  = 0;
@@ -525,7 +526,7 @@ static void timerMarksExpiredHole(void)
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 0);
     setClock(1000 + rtt_ms + 1 + rtt_ms / 4);
     tcp_fasttmr();
-    CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
+    CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && (f->pcb->rack_state & TCP_RACK_RECOVERY));
     stop(f);
 }
 
@@ -539,77 +540,72 @@ static void lossScanUsesLatestSendTime(void)
     struct tcp_hdr fresh_header = {.seqno = lwip_htonl(200)};
 
     struct tcp_seg fresh = {.tcphdr = &fresh_header, .len = 100};
-    struct tcp_seg older = {
-        .tcphdr = &older_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
-    struct tcp_seg next = {
-        .next = &older, .tcphdr = &next_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
+    struct tcp_seg older = {.tcphdr = &older_header, .len = 100, .rack_xmit_ms = 190, .rack_flags = TCP_SEG_SENT};
+    struct tcp_seg next  = {
+         .next = &older, .tcphdr = &next_header, .len = 100, .rack_xmit_ms = 190, .rack_flags = TCP_SEG_SENT};
     struct tcp_seg retry = {
-        .next = &next, .tcphdr = &retry_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
-    struct tcp_pcb pcb = {.flags              = TF_SACK,
-                          .lastack            = retry_start,
-                          .snd_nxt            = 200,
-                          .cwnd               = 400,
-                          .mss                = 100,
-                          .snd_wnd            = 400,
-                          .unacked            = &retry,
-                          .ww_rack_min_rtt_ms = 20,
-                          .ww_rack_srtt_ms    = 25};
+        .next = &next, .tcphdr = &retry_header, .len = 100, .rack_xmit_ms = 190, .rack_flags = TCP_SEG_SENT};
+    struct tcp_pcb pcb = {.flags           = TF_SACK,
+                          .lastack         = retry_start,
+                          .snd_nxt         = 200,
+                          .cwnd            = 400,
+                          .mss             = 100,
+                          .snd_wnd         = 400,
+                          .unacked         = &retry,
+                          .rack_min_rtt_ms = 20,
+                          .rack_srtt_ms    = 25};
 
-    wwTcpRackOnTransmit(&pcb, &retry, 200);
-    wwTcpRackOnTransmit(&pcb, &next, 210);
-    wwTcpRackOnTransmit(&pcb, &fresh, 211);
+    tcp_rack_on_transmit(&pcb, &retry, 200);
+    tcp_rack_on_transmit(&pcb, &next, 210);
+    tcp_rack_on_transmit(&pcb, &fresh, 211);
     older.next  = &fresh;
     pcb.snd_nxt = 300;
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RETRANS_BOUND_VALID) != 0);
-    CHECK(pcb.ww_rack_retransmit_high_seq == 200);
+    CHECK((pcb.rack_state & TCP_RACK_RETRANS_BOUND_VALID) != 0);
+    CHECK(pcb.rack_retransmit_high_seq == 200);
 
     /* Removing the delivered retry must leave the scan able to reach the older
        transmission, even though the next queue entry was retransmitted later. */
     setClock(225);
-    wwTcpRackOnAck(&pcb, 0);
+    tcp_rack_on_ack(&pcb, 0, &no_sacks);
     pcb.lastack = 0;
     pcb.unacked = &next;
-    wwTcpRackAfterAck(&pcb, 0);
-    CHECK((older.ww_rack_flags & WW_TCP_SEG_LOST) != 0 && pcb.ww_rack_lost_bytes == older.len);
-    CHECK(((next.ww_rack_flags | fresh.ww_rack_flags) & WW_TCP_SEG_LOST) == 0);
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+    tcp_rack_after_ack(&pcb, 0, &no_sacks);
+    CHECK((older.rack_flags & TCP_SEG_LOST) != 0 && pcb.rack_lost_bytes == older.len);
+    CHECK(((next.rack_flags | fresh.rack_flags) & TCP_SEG_LOST) == 0);
+    CHECK((pcb.rack_state & TCP_RACK_RECOVERY) != 0);
 
     setClock(250);
-    wwTcpRackOnAck(&pcb, 200);
+    tcp_rack_on_ack(&pcb, 200, &no_sacks);
     pcb.lastack = 200;
     pcb.unacked = &fresh;
-    wwTcpRackAfterAck(&pcb, 0);
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RETRANS_BOUND_VALID) == 0);
-    CHECK(pcb.ww_rack_lost_bytes == 0 && (fresh.ww_rack_flags & WW_TCP_SEG_LOST) == 0);
+    tcp_rack_after_ack(&pcb, 0, &no_sacks);
+    CHECK((pcb.rack_state & TCP_RACK_RETRANS_BOUND_VALID) == 0);
+    CHECK(pcb.rack_lost_bytes == 0 && (fresh.rack_flags & TCP_SEG_LOST) == 0);
 }
 
 static void ackOfRetryConsumesUndoDecision(void)
 {
     const uint32_t first  = UINT32_MAX - 49U;
     struct tcp_hdr header = {.seqno = lwip_htonl(first)};
-    struct tcp_seg retry  = {.tcphdr          = &header,
-                             .len             = 100,
-                             .flags           = TF_SEG_OPTS_TS,
-                             .ww_rack_xmit_ms = 100,
-                             .ww_rack_flags   = WW_TCP_SEG_SENT};
-    struct tcp_pcb pcb    = {.flags         = TF_SACK | TF_TIMESTAMP,
-                             .lastack       = first,
-                             .snd_nxt       = first + retry.len,
-                             .unacked       = &retry,
-                             .ww_rack_state = WW_TCP_RACK_RECOVERY};
+    struct tcp_seg retry  = {
+         .tcphdr = &header, .len = 100, .flags = TF_SEG_OPTS_TS, .rack_xmit_ms = 100, .rack_flags = TCP_SEG_SENT};
+    struct tcp_pcb pcb = {.flags      = TF_SACK | TF_TIMESTAMP,
+                          .lastack    = first,
+                          .snd_nxt    = first + retry.len,
+                          .unacked    = &retry,
+                          .rack_state = TCP_RACK_RECOVERY};
 
-    wwTcpRackOnTransmit(&pcb, &retry, 200);
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0 && pcb.ww_rack_undo_end_seq == pcb.snd_nxt);
-    pcb.ww_rack_ts_ecr = 200;
-    pcb.ww_rack_state |= WW_TCP_RACK_ECR_VALID;
+    tcp_rack_on_transmit(&pcb, &retry, 200);
+    CHECK((pcb.rack_state & TCP_RACK_UNDO_PENDING) != 0 && pcb.rack_undo_end_seq == pcb.snd_nxt);
+    pcb.rack_ts_ecr = 200;
+    pcb.rack_state |= TCP_RACK_ECR_VALID;
     setClock(300);
-    wwTcpRackOnAck(&pcb, first + retry.len / 2U);
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0);
+    tcp_rack_on_ack(&pcb, first + retry.len / 2U, &no_sacks);
+    CHECK((pcb.rack_state & TCP_RACK_UNDO_PENDING) != 0);
     pcb.lastack = first + retry.len / 2U;
-    wwTcpRackOnAck(&pcb, pcb.snd_nxt);
-    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) == 0);
-    CHECK((pcb.ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED)) ==
-          (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED));
+    tcp_rack_on_ack(&pcb, pcb.snd_nxt, &no_sacks);
+    CHECK((pcb.rack_state & TCP_RACK_UNDO_PENDING) == 0);
+    CHECK((pcb.rack_state & (TCP_RACK_RECOVERY | TCP_RACK_STAMPED)) == (TCP_RACK_RECOVERY | TCP_RACK_STAMPED));
 }
 
 /* The original of a retransmitted segment arrives: the echo predates the retransmission. */
@@ -622,7 +618,7 @@ static void spuriousRecoveryIsUndone(void)
     sackRange(f, base, 1, 2, 3, 0);
     setClock(1000 + rtt_ms + 2);
     ack(f, segStart(f, base, 3), 1000, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_REORDERED) != 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_REORDERED) != 0);
 
     const tcpwnd_size_t cwnd     = f->pcb->cwnd;
     const tcpwnd_size_t ssthresh = f->pcb->ssthresh;
@@ -633,14 +629,14 @@ static void spuriousRecoveryIsUndone(void)
     CHECK(f->outputs == 0);
     setClock(sack_time + rtt_ms / 4);
     tcp_fasttmr();
-    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 1 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
+    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 1 && (f->pcb->rack_state & TCP_RACK_RECOVERY));
     const uint32_t retransmitted_ts = f->sent[0].tsval;
     CHECK(retransmitted_ts == sack_time + rtt_ms / 4);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0 && f->pcb->ww_rack_retrans_stamp == retransmitted_ts);
+    CHECK((f->pcb->rack_state & TCP_RACK_UNDO_PENDING) != 0 && f->pcb->rack_retrans_stamp == retransmitted_ts);
     /* The late original fills the hole; the receiver echoes the original's older value. */
     setClock(retransmitted_ts + 1);
     ack(f, segStart(f, base, 7), 1000, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_REORDERED);
+    CHECK((f->pcb->rack_state & (TCP_RACK_RECOVERY | TCP_RACK_REORDERED)) == TCP_RACK_REORDERED);
     CHECK(f->pcb->cwnd >= cwnd && f->pcb->ssthresh == ssthresh);
 
     /* The first undo widens the original 25 ms window to 50 ms. */
@@ -663,15 +659,15 @@ static void timestampUndoWidensShortReorderingWindow(void)
     const uint32_t base = sendBurst(f);
     setClock(1002);
     ack(f, segStart(f, base, 1), 1000, NULL, 0);
-    CHECK(f->pcb->ww_rack_min_rtt_ms == 2);
+    CHECK(f->pcb->rack_min_rtt_ms == 2);
 
     sackRange(f, base, 1, 2, 3, 0);
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_UNDO_PENDING) != 0);
     setClock(1003);
     ack(f, segStart(f, base, 3), 1000, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_REORDERED);
-    CHECK(f->pcb->ww_rack_min_rtt_ms == 2 && f->pcb->ww_rack_reo_steps == 2);
+    CHECK((f->pcb->rack_state & (TCP_RACK_RECOVERY | TCP_RACK_REORDERED)) == TCP_RACK_REORDERED);
+    CHECK(f->pcb->rack_min_rtt_ms == 2 && f->pcb->rack_reo_steps == 2);
 
     /* A 4 ms delivery sample plus (2 ms * 2) / 4 gives a 5 ms loss deadline. */
     setClock(1004);
@@ -695,7 +691,39 @@ static void renegingResendsTheHead(void)
     f->outputs = 0;
     sackRange(f, base, 1, 1, 4, 0);
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1);
-    CHECK(f->pcb->ww_rack_sacked_out == 0 && f->pcb->ww_rack_sacked_bytes == 0);
+    CHECK(f->pcb->rack_sacked_out == 0 && f->pcb->rack_sacked_bytes == 0);
+    stop(f);
+}
+
+static void recordNextWake(ww_lwip_engine_t *engine, void *argument)
+{
+    uint32_t *delay = argument;
+    CHECK(wwLwipEngineCurrent() == NULL);
+    *delay = wwLwipEngineNextTimeout(engine);
+}
+
+/* Use the worker's wake callback and timeout entry point. Calling tcp_fasttmr()
+ * directly would hide a probe delayed until the 250 ms TCP maintenance tick. */
+static void engineWakesForTailProbe(void)
+{
+    fixture_t     *f     = startWithOptions(true, true, 10);
+    const uint32_t base  = sendSegments(f, 2);
+    uint32_t       delay = 0;
+    setClock(1010);
+    ack(f, segStart(f, base, 1), 1000, NULL, 0);
+    f->outputs = 0;
+    wwLwipEngineSetWake(f->engine, recordNextWake, &delay);
+    wwLwipEngineLeave(f->engine, f->previous);
+    CHECK(delay == 20);
+    setClock(1029);
+    wwLwipEngineCheckTimeouts(f->engine);
+    CHECK(f->outputs == 0 && delay == 1);
+    setClock(1030);
+    wwLwipEngineCheckTimeouts(f->engine);
+    CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 1)) == 1);
+    CHECK(delay > 1);
+    wwLwipEngineSetWake(f->engine, NULL, NULL);
+    CHECK(wwLwipEngineEnter(f->engine, &f->previous));
     stop(f);
 }
 
@@ -714,17 +742,17 @@ static void tailLossProbe(void)
     setClock(1000 + rtt_ms + 2 * rtt_ms + 1);
     tcp_fasttmr();
     CHECK(dataRetransmissions(f, segStart(f, base, segments - 1)) == 1 && f->outputs == 1);
-    CHECK(f->pcb->ww_rack_probe_bytes == f->seglen);
+    CHECK(f->pcb->rack_probe_bytes == f->seglen);
     const uint32_t probe_ts = f->sent[0].tsval;
     setClock(probe_ts + rtt_ms);
     ack(f, segStart(f, base, 2), 1000, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) != 0);
-    setClock(probe_ts + rtt_ms + 2 * f->pcb->ww_rack_srtt_ms + 1);
+    CHECK((f->pcb->rack_state & TCP_RACK_PROBED) != 0);
+    setClock(probe_ts + rtt_ms + 2 * f->pcb->rack_srtt_ms + 1);
     tcp_fasttmr();
     CHECK(f->outputs == 1);
     ack(f, segStart(f, base, segments), probe_ts, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) == 0);
-    CHECK(f->pcb->ww_rack_probe_bytes == 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_PROBED) == 0);
+    CHECK(f->pcb->rack_probe_bytes == 0);
     stop(f);
 }
 
@@ -736,7 +764,7 @@ static uint32_t probeSingleTail(fixture_t *f, uint32_t base)
     setClock(probe_time);
     tcp_fasttmr();
     CHECK(f->outputs == 1 && f->sent[0].seq == segStart(f, base, 1));
-    CHECK(f->pcb->ww_rack_probe_bytes == f->seglen);
+    CHECK(f->pcb->rack_probe_bytes == f->seglen);
     return probe_time;
 }
 
@@ -762,8 +790,8 @@ static void tailProbeCongestionResponse(enum probe_feedback feedback)
     {
         setClock(probe_ts + rtt_ms);
         ack(f, probe_end, probe_ts, NULL, 0);
-        CHECK(f->pcb->lastack == probe_end && f->pcb->ww_rack_probe_bytes == 0);
-        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) != 0 && f->pcb->ssthresh == threshold);
+        CHECK(f->pcb->lastack == probe_end && f->pcb->rack_probe_bytes == 0);
+        CHECK((f->pcb->rack_state & TCP_RACK_PROBE_UNRESOLVED) != 0 && f->pcb->ssthresh == threshold);
     }
 
     if (feedback == PROBE_WINDOW_CHANGED || feedback == PROBE_DUPLICATE_ACK_AFTER_WINDOW_CHANGED)
@@ -772,7 +800,7 @@ static void tailProbeCongestionResponse(enum probe_feedback feedback)
         f->peer_window = 32000;
         ack(f, probe_end, 1000, NULL, 0);
         CHECK(f->pcb->snd_wnd == UINT16_MAX);
-        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) != 0);
+        CHECK((f->pcb->rack_state & TCP_RACK_PROBE_UNRESOLVED) != 0);
     }
 
     const bool duplicate_reported = feedback == PROBE_DUPLICATE_ACK || feedback == PROBE_DUPLICATE_SACK ||
@@ -783,7 +811,7 @@ static void tailProbeCongestionResponse(enum probe_feedback feedback)
         const unsigned blocks      = feedback == PROBE_DUPLICATE_SACK ? 1U : 0U;
         setClock(probe_ts + rtt_ms + 2);
         ack(f, probe_end, 1000, blocks != 0 ? duplicate : NULL, blocks);
-        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
+        CHECK((f->pcb->rack_state & TCP_RACK_PROBE_UNRESOLVED) == 0);
     }
 
     const tcpwnd_size_t previous_cwnd = f->pcb->cwnd;
@@ -792,8 +820,8 @@ static void tailProbeCongestionResponse(enum probe_feedback feedback)
     CHECK(sendSegments(f, 1) == probe_end);
     setClock(later_send + rtt_ms);
     ack(f, segStart(f, base, 3), later_send, NULL, 0);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
-    CHECK(f->pcb->ww_rack_probe_bytes == 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_PROBE_UNRESOLVED) == 0);
+    CHECK(f->pcb->rack_probe_bytes == 0);
     if (! duplicate_reported)
     {
         CHECK(f->pcb->ssthresh < threshold && f->pcb->cwnd < previous_cwnd);
@@ -847,15 +875,15 @@ static void probeNeedsFreshRttSample(bool timestamps)
     ack(f, probe_end, 1000, NULL, 0);
     if (! timestamps)
     {
-        CHECK(f->pcb->ww_rack_rtt_ms == delay);
+        CHECK(f->pcb->rack_rtt_ms == delay);
     }
-    CHECK(f->pcb->ww_rack_min_rtt_ms == rtt_ms && f->pcb->ww_rack_srtt_ms == rtt_ms);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_FRESH_RTT) == 0);
+    CHECK(f->pcb->rack_min_rtt_ms == rtt_ms && f->pcb->rack_srtt_ms == rtt_ms);
+    CHECK((f->pcb->rack_state & TCP_RACK_PROBE_FRESH_RTT) == 0);
     /* Confirm both copies arrived so an unresolved probe cannot block the next test. */
     const uint32_t duplicate[] = {segStart(f, base, 1), probe_end};
     setClock(probe_ts + delay + 1);
     ack(f, probe_end, 1000, duplicate, 1);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
+    CHECK((f->pcb->rack_state & TCP_RACK_PROBE_UNRESOLVED) == 0);
 
     const uint32_t send_time = probe_ts + delay + 2;
     setClock(send_time);
@@ -865,14 +893,14 @@ static void probeNeedsFreshRttSample(bool timestamps)
     tcp_fasttmr();
     CHECK(f->outputs == 0);
     ack(f, segStart(f, base, 3), send_time, NULL, 0);
-    CHECK(f->pcb->ww_rack_srtt_ms > rtt_ms);
+    CHECK(f->pcb->rack_srtt_ms > rtt_ms);
 
     /* A new sample makes a subsequent probe eligible. */
     const uint32_t new_send_time = send_time + 3 * rtt_ms + 1;
     setClock(new_send_time);
     const uint32_t tail = sendSegments(f, 1);
     f->outputs          = 0;
-    setClock(new_send_time + 2 * f->pcb->ww_rack_srtt_ms);
+    setClock(new_send_time + 2 * f->pcb->rack_srtt_ms);
     tcp_fasttmr();
     CHECK(f->outputs == 1 && dataRetransmissions(f, tail) == 1);
     stop(f);
@@ -886,7 +914,7 @@ static void singleSegmentProbeFallsBackToRto(void)
     const uint32_t ack_time = 1000 + rtt_ms;
     setClock(ack_time);
     ack(f, tail_seq, 1000, NULL, 0);
-    CHECK(f->pcb->ww_rack_srtt_ms == rtt_ms);
+    CHECK(f->pcb->rack_srtt_ms == rtt_ms);
     CHECK(f->pcb->unacked != NULL && f->pcb->unacked->next == NULL);
     CHECK(f->pcb->unsent == NULL);
 
@@ -907,7 +935,7 @@ static void singleSegmentProbeFallsBackToRto(void)
         tcp_tmr();
     }
     CHECK(f->pcb->nrtx == 1 && dataRetransmissions(f, tail_seq) == 2);
-    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_PROBED | WW_TCP_RACK_PROBE_UNRESOLVED)) == 0);
+    CHECK((f->pcb->rack_state & (TCP_RACK_PROBED | TCP_RACK_PROBE_UNRESOLVED)) == 0);
     stop(f);
 }
 
@@ -925,8 +953,8 @@ static void deliveryAtClockBoundary(void)
         CHECK(f->sent[0].tsval == timings[i].sent_at);
         setClock(timings[i].acked_at);
         ack(f, segStart(f, base, 1), timings[i].sent_at, NULL, 0);
-        CHECK(f->pcb->unacked == NULL && f->pcb->ww_rack_min_rtt_ms == timings[i].expected_rtt);
-        CHECK(f->pcb->ww_rack_rtt_ms == timings[i].expected_rtt);
+        CHECK(f->pcb->unacked == NULL && f->pcb->rack_min_rtt_ms == timings[i].expected_rtt);
+        CHECK(f->pcb->rack_rtt_ms == timings[i].expected_rtt);
         stop(f);
     }
 }
@@ -945,8 +973,8 @@ static void staleDeliveryMarkerDoesNotSurviveLongIdle(void)
     f->outputs           = 0;
     setClock(later_send + 150);
     ack(f, segStart(f, later, 1), later_send, NULL, 0);
-    CHECK(f->outputs == 0 && f->pcb->ww_rack_lost_bytes == 0);
-    CHECK(f->pcb->ww_rack_xmit_ms == later_send && f->pcb->ww_rack_end_seq == segStart(f, later, 1));
+    CHECK(f->outputs == 0 && f->pcb->rack_lost_bytes == 0);
+    CHECK(f->pcb->rack_xmit_ms == later_send && f->pcb->rack_end_seq == segStart(f, later, 1));
     stop(f);
 }
 
@@ -959,12 +987,12 @@ static void invalidSackIsIgnored(void)
     setClock(1000 + rtt_ms + 1);
     injectFull(f, TCP_ACK, segStart(f, base, 1), 0, NULL, 0, false, true, 9);
     injectFull(f, TCP_ACK, segStart(f, base, 1), 0, NULL, 0, false, true, 11);
-    CHECK(f->pcb->ww_rack_sacked_out == 0);
+    CHECK(f->pcb->rack_sacked_out == 0);
     const uint32_t beyond[2] = {f->pcb->snd_nxt, f->pcb->snd_nxt + 4U * f->pcb->mss};
     ack(f, segStart(f, base, 1), 0, beyond, 1);
     const uint32_t below[2] = {base, segStart(f, base, 1)};
     ack(f, segStart(f, base, 1), 0, below, 1);
-    CHECK(f->pcb->ww_rack_sacked_out == 0 && f->pcb->ww_rack_sacked_bytes == 0);
+    CHECK(f->pcb->rack_sacked_out == 0 && f->pcb->rack_sacked_bytes == 0);
     stop(f);
 }
 
@@ -979,9 +1007,8 @@ static void rejectedAckLeavesRecoveryIntact(void)
     setClock(1000 + rtt_ms + 1);
     sackRange(f, base, 1, 4, 7, 0);
     CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 1)) == 1);
-    CHECK((pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED)) ==
-          (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED));
-    CHECK(pcb->ww_rack_sacked_out == 3 && pcb->ww_rack_lost_bytes == 2 * f->seglen);
+    CHECK((pcb->rack_state & (TCP_RACK_RECOVERY | TCP_RACK_STAMPED)) == (TCP_RACK_RECOVERY | TCP_RACK_STAMPED));
+    CHECK(pcb->rack_sacked_out == 3 && pcb->rack_lost_bytes == 2 * f->seglen);
 
     const uint32_t       retry_ts = f->sent[0].tsval;
     const struct tcp_pcb before   = *pcb;
@@ -991,17 +1018,16 @@ static void rejectedAckLeavesRecoveryIntact(void)
     ack(f, before.snd_nxt + 1U, retry_ts - 1U, NULL, 0);
     CHECK(f->outputs == 1 && f->sent[0].len == 0 && (f->sent[0].flags & TCP_ACK));
     CHECK(pcb->lastack == before.lastack && pcb->unacked == before.unacked);
-    CHECK(pcb->ww_rack_sacked_out == before.ww_rack_sacked_out);
-    CHECK(pcb->ww_rack_sacked_bytes == before.ww_rack_sacked_bytes);
-    CHECK(pcb->ww_rack_lost_bytes == before.ww_rack_lost_bytes);
-    CHECK(pcb->ww_rack_progress_ms == before.ww_rack_progress_ms && pcb->ww_rack_fack == before.ww_rack_fack);
-    CHECK(pcb->ww_rack_xmit_ms == before.ww_rack_xmit_ms && pcb->ww_rack_end_seq == before.ww_rack_end_seq);
-    CHECK(pcb->ww_rack_rtt_ms == before.ww_rack_rtt_ms && pcb->ww_rack_srtt_ms == before.ww_rack_srtt_ms);
-    CHECK(pcb->ww_rack_delivered == before.ww_rack_delivered &&
-          pcb->ww_rack_prr_delivered == before.ww_rack_prr_delivered);
-    CHECK(pcb->ww_rack_prr_credit == before.ww_rack_prr_credit && pcb->ww_rack_prr_out == before.ww_rack_prr_out);
-    CHECK((pcb->ww_rack_state & ~WW_TCP_RACK_ECR_VALID) == (before.ww_rack_state & ~WW_TCP_RACK_ECR_VALID));
-    CHECK(pcb->ww_rack_reo_steps == before.ww_rack_reo_steps);
+    CHECK(pcb->rack_sacked_out == before.rack_sacked_out);
+    CHECK(pcb->rack_sacked_bytes == before.rack_sacked_bytes);
+    CHECK(pcb->rack_lost_bytes == before.rack_lost_bytes);
+    CHECK(pcb->rack_progress_ms == before.rack_progress_ms && pcb->rack_fack == before.rack_fack);
+    CHECK(pcb->rack_xmit_ms == before.rack_xmit_ms && pcb->rack_end_seq == before.rack_end_seq);
+    CHECK(pcb->rack_rtt_ms == before.rack_rtt_ms && pcb->rack_srtt_ms == before.rack_srtt_ms);
+    CHECK(pcb->rack_delivered == before.rack_delivered && pcb->rack_prr_delivered == before.rack_prr_delivered);
+    CHECK(pcb->rack_prr_credit == before.rack_prr_credit && pcb->rack_prr_out == before.rack_prr_out);
+    CHECK((pcb->rack_state & ~TCP_RACK_ECR_VALID) == (before.rack_state & ~TCP_RACK_ECR_VALID));
+    CHECK(pcb->rack_reo_steps == before.rack_reo_steps);
     CHECK(pcb->cwnd == before.cwnd && pcb->ssthresh == before.ssthresh);
     CHECK(pcb->rtime == before.rtime && pcb->rto == before.rto && pcb->nrtx == before.nrtx);
 
@@ -1011,15 +1037,15 @@ static void rejectedAckLeavesRecoveryIntact(void)
     setClock(retry_ts + 2);
     ack(f, base, retry_ts, fresh_sack, 1);
     CHECK(f->outputs == 0 && pcb->lastack == before.lastack);
-    CHECK(pcb->ww_rack_sacked_out == before.ww_rack_sacked_out);
-    CHECK(pcb->ww_rack_progress_ms == before.ww_rack_progress_ms);
-    CHECK(pcb->ww_rack_prr_credit == before.ww_rack_prr_credit);
+    CHECK(pcb->rack_sacked_out == before.rack_sacked_out);
+    CHECK(pcb->rack_progress_ms == before.rack_progress_ms);
+    CHECK(pcb->rack_prr_credit == before.rack_prr_credit);
 
     /* A repeated, in-range cumulative ACK with that same SACK still grants credit. */
     setClock(retry_ts + 3);
     ack(f, before.lastack, retry_ts, fresh_sack, 1);
-    CHECK(pcb->lastack == before.lastack && pcb->ww_rack_sacked_out == before.ww_rack_sacked_out + 1);
-    CHECK(pcb->ww_rack_prr_delivered == before.ww_rack_prr_delivered + f->seglen);
+    CHECK(pcb->lastack == before.lastack && pcb->rack_sacked_out == before.rack_sacked_out + 1);
+    CHECK(pcb->rack_prr_delivered == before.rack_prr_delivered + f->seglen);
     CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 2)) == 1);
     stop(f);
 }
@@ -1044,7 +1070,7 @@ static void withoutSackKeepsFastRetransmit(void)
 
 int main(void)
 {
-    CHECK(WW_LWIP_TCP_RACK == 1);
+    CHECK(LWIP_TCP_RACK == 1);
     wwLwipEngineSharedInit();
     testCaseSet("the first in-order delayed ACK establishes the forward ACK marker");
     firstDelayedAckDoesNotLearnReordering();
@@ -1070,6 +1096,8 @@ int main(void)
     timestampUndoWidensShortReorderingWindow();
     testCaseSet("reneging resends the head");
     renegingResendsTheHead();
+    testCaseSet("the worker wakes for a 20 ms tail probe between maintenance ticks");
+    engineWakesForTailProbe();
     testCaseSet("a tail loss probe after two smoothed RTTs, once");
     tailLossProbe();
     testCaseSet("an ACK past a repaired tail triggers one congestion response");
