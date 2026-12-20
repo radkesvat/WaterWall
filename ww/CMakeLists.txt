@@ -1200,7 +1200,7 @@ set(LIBS ${LIBS} libuuid)
 ################################################################################
 # SYNapse supplies raw stacks, ACK batching and loss recovery. Keep the package
 # name for lwip_SOURCE_DIR and the existing stack targets.
-set(WW_LWIP_REVISION 437219cc5efa8589f14f5f0909f88b48dfc6ea13)
+set(WW_LWIP_REVISION 1010bca8e3fbc6d62cceead810104a9891d59905)
 CPMAddPackage(
     NAME lwip
     GIT_REPOSITORY https://github.com/radkesvat/SYNapse.git
