@@ -70,25 +70,13 @@ typedef struct tlsrecordshaping_decision_s
     bool     outcome_selected;
 } tlsrecordshaping_decision_t;
 
-typedef struct tlsrecordshaping_metadata_node_s tlsrecordshaping_metadata_node_t;
-typedef struct tlsrecordshaping_output_node_s   tlsrecordshaping_output_node_t;
-
 typedef struct tlsrecordshaping_output_queue_s
 {
-    buffer_stream_t                   ciphertext_stream;
-    tlsrecordshaping_metadata_node_t *metadata_head;
-    tlsrecordshaping_metadata_node_t *metadata_tail;
-    tlsrecordshaping_metadata_node_t *pending_metadata_head;
-    tlsrecordshaping_metadata_node_t *pending_metadata_tail;
-    tlsrecordshaping_output_node_t   *output_head;
-    tlsrecordshaping_output_node_t   *output_tail;
-    size_t                            metadata_count;
-    size_t                            pending_metadata_count;
-    size_t                            output_count;
-    buffer_budget_t                   budget;
-    tunnel_feedback_wait_t            wire_ready;
-    uint64_t                          previous_release_at_ms;
-    bool                              initialized;
+    buffer_stream_t                    ciphertext_stream;
+    struct tlsrecordshaping_storage_s *storage;
+    buffer_budget_t                    budget;
+    tunnel_feedback_wait_t             wire_ready;
+    bool                               initialized;
 } tlsrecordshaping_output_queue_t;
 
 bool tlsrecordshapingParse(const cJSON *settings, tlsrecordshaping_sender_role_t sender_role,

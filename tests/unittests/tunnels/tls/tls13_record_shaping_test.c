@@ -1,7 +1,7 @@
 /*
  * Covers: tls13 record shaping.
  * Cases: testAbsentAndNormalization, testDeterministicBoundariesAndScope, testInvalidConfigurations,
- * testOutputFramingAndDeadlines, testOutputStorage, testOutputMetadataMismatch
+ * testOutputFramingAndDeadlines, testOutputQueueReuse, testOutputStorage, testOutputMetadataMismatch
  * CTest: waterwall.tls13_record_shaping_unit
  */
 #include "TlsRecordShapingCommon/record_shaping.h"
@@ -316,6 +316,67 @@ static void testOutputFramingAndDeadlines(void)
     destroyPool(&pool);
 }
 
+static void testOutputQueueReuse(void)
+{
+    shaping_pool_t                  pool = createPool();
+    tlsrecordshaping_output_queue_t queue;
+    tlsrecordshapingOutputQueueInitialize(&queue, pool.pool);
+    char    error[kTlsRecordShapingErrorSize];
+    uint8_t wire[64];
+    size_t  length = 0;
+    for (uint8_t marker = 1; marker <= 3; ++marker)
+        length += appendRecord(wire + length, 4, marker);
+
+    /* Two padding decisions and a header with no preceding padding callback. */
+    require(tlsrecordshapingOutputQueuePushPendingMetadata(&queue, 10) &&
+                tlsrecordshapingOutputQueuePushPendingMetadata(&queue, 20) &&
+                ! tlsrecordshapingOutputQueueCommitMetadata(&queue, kTlsRecordShapingMaxDelayMs + 1) &&
+                tlsrecordshapingOutputQueueCommitMetadata(&queue, 0) &&
+                tlsrecordshapingOutputQueueCommitMetadata(&queue, 0) &&
+                tlsrecordshapingOutputQueueCommitMetadata(&queue, 30),
+            "header callbacks did not preserve the pending decisions");
+    require(tlsrecordshapingOutputQueueFeed(&queue, makeBuffer(pool.pool, wire, length), 100, error), error);
+    require(tlsrecordshapingOutputQueueFinishFeed(&queue, error), error);
+    uint32_t delay;
+    for (uint8_t marker = 1; marker <= 2; ++marker)
+    {
+        require(tlsrecordshapingOutputQueueNextDelay(&queue, 100, &delay) && delay == 10U * marker,
+                "pending decisions were committed out of order");
+        sbuf_t *record = tlsrecordshapingOutputQueuePopReady(&queue, 100 + delay, false);
+        require(record != NULL && sbufGetRawPtr(record)[5] == marker, "header decision matched the wrong record");
+        bufferpoolReuseBuffer(pool.pool, record);
+    }
+    require(tlsrecordshapingOutputQueueNextDelay(&queue, 120, &delay) && delay == 10,
+            "missing padding callback lost its fallback delay");
+
+    /* Refill a partially drained ring. Timer refusal clears this wrapped
+     * suffix, but the next write must still wait for its own deadline. */
+    for (uint8_t marker = 4; marker <= 6; ++marker)
+    {
+        if (marker == 6)
+            tlsrecordshapingOutputQueueClearDelays(&queue);
+        length = appendRecord(wire, 4, marker);
+        require(tlsrecordshapingOutputQueuePushMetadata(&queue, 5), "missing delay on refill");
+        require(tlsrecordshapingOutputQueueFeed(&queue, makeBuffer(pool.pool, wire, length), 120, error), error);
+    }
+    for (uint8_t marker = 3; marker <= 5; ++marker)
+    {
+        sbuf_t *record = tlsrecordshapingOutputQueuePopReady(&queue, 120, false);
+        require(record != NULL && sbufGetRawPtr(record)[5] == marker, "timer refusal lost or reordered a record");
+        bufferpoolReuseBuffer(pool.pool, record);
+    }
+    require(tlsrecordshapingOutputQueuePeekReady(&queue, 124) == NULL &&
+                tlsrecordshapingOutputQueuePeekReady(&queue, 125) != NULL,
+            "a later write inherited the canceled deadline");
+    sbuf_t *last = tlsrecordshapingOutputQueuePopReady(&queue, 120, true);
+    require(last != NULL && sbufGetRawPtr(last)[5] == 6, "forced drain lost the last record");
+    require(tlsrecordshapingOutputQueuePushMetadata(&queue, 0), "missing delay after drain");
+    require(tlsrecordshapingOutputQueueFeed(&queue, last, 120, error), error);
+    require(tlsrecordshapingOutputQueuePeekReady(&queue, 120) != NULL, "empty queue retained a deadline");
+    tlsrecordshapingOutputQueueDestroy(&queue);
+    destroyPool(&pool);
+}
+
 static void testOutputStorage(void)
 {
     shaping_pool_t                  pool = createPool();
@@ -393,6 +454,7 @@ int main(void)
     testDeterministicBoundariesAndScope();
     testInvalidConfigurations();
     testOutputFramingAndDeadlines();
+    testOutputQueueReuse();
     testOutputStorage();
     testOutputMetadataMismatch();
     return 0;
