@@ -1082,20 +1082,50 @@ static void caseMembershipChangeRemapsOnlyAffectedFlows(void)
     fixtureTeardown();
 }
 
-static void caseRendezvousScoreIgnoresOrderAndPointers(void)
+static void requireRendezvousWinner(uint64_t flow, line_t *expected, uint64_t line_id)
 {
-    twfSetCase("the rendezvous score depends only on the flow hash and line id");
+    streamtopackets_selected_line_t selected;
+    twfRequire(streamtopacketsSelectReturnLine(g_fixture.s2p, flow, &selected), "no return carrier selected");
+    twfRequire(selected.line == expected && selected.line_id == line_id && selected.wid == lineGetWID(expected),
+               "rendezvous selection changed the winning carrier");
+    lineUnref(selected.line);
+}
 
-    // Pure function: two different registration orders that produce the same
-    // {flow, line_id} pairs must produce the same winner.
-    const uint64_t flow = UINT64_C(0x0123456789ABCDEF);
+static void caseRendezvousAcrossRegistryGrowthAndRemoval(void)
+{
+    twfSetCase("carrier identity survives registry growth and removal of a different line");
+    tosResetProcessApi(true);
+    fixtureSetup();
 
-    twfRequire(streamtopacketsRendezvousScore(flow, 1) == streamtopacketsRendezvousScore(flow, 1),
-               "the rendezvous score is not deterministic");
-    twfRequire(streamtopacketsRendezvousScore(flow, 1) != streamtopacketsRendezvousScore(flow, 2),
-               "two line ids collapsed to one score");
-    twfRequire(streamtopacketsRendezvousScore(flow, 1) != streamtopacketsRendezvousScore(flow + 1U, 1),
-               "two flows collapsed to one score");
+    // Index the fixture by registration ID. For IDs 1..16 the two highest
+    // scores for flow hash 0 are 4 and 5, and for hash 8 they are 16 and 13.
+    line_t *lines[17] = {0};
+    for (unsigned id = 1; id < ARRAY_SIZE(lines); ++id)
+    {
+        lines[id] = openStreamLine("10.0.0.1", (wid_t) (id % kTestWorkers));
+        validateLine(lines[id], (uint16_t) (40000U + id));
+    }
+    requireRendezvousWinner(0, lines[4], 4);
+    requireRendezvousWinner(8, lines[16], 16);
+
+    // Removing ID 4 moves ID 16 into its slot. Both authorization and
+    // pressure updates must still find the moved line on its owner worker.
+    closeStreamLine(lines[4]);
+    lines[4] = NULL;
+    requireRendezvousWinner(0, lines[5], 5);
+    const wid_t previous = tosSetCurrentWorker(lineGetWID(lines[16]));
+    twfRequire(streamtopacketsAuthorizeLine(g_fixture.s2p, lines[16]) == 1, "moved carrier lost its source epoch");
+    tunnelNextUpstreamPause(g_fixture.prev, lines[16]);
+    requireRendezvousWinner(8, lines[13], 13);
+    tunnelNextUpstreamResume(g_fixture.prev, lines[16]);
+    requireRendezvousWinner(8, lines[16], 16);
+    discard tosSetCurrentWorker(previous);
+
+    for (unsigned id = 1; id < ARRAY_SIZE(lines); ++id)
+        if (lines[id] != NULL)
+            closeStreamLine(lines[id]);
+    twfRequireNoLeakedBuffers();
+    fixtureTeardown();
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1174,7 @@ static void caseValidatedSecondSourceTakesOver(void)
     line_t *a1     = openStreamLine("10.0.0.1", 0);
     line_t *a2     = openStreamLine("10.0.0.1", 2);
     line_t *a_idle = openStreamLine("10.0.0.1", 3);
+    line_t *b_idle = openStreamLine("10.0.0.9", 2);
     line_t *b1     = openStreamLine("10.0.0.9", 1);
 
     lineRef(a1);
@@ -1188,6 +1219,10 @@ static void caseValidatedSecondSourceTakesOver(void)
     twfRequire(g_last_prev_line == b1, "return traffic did not follow the new source");
     twfRequireNoLeakedBuffers();
 
+    twfRequire(lineIsTracked(b_idle) && ! lineIsActive(b_idle), "takeover lost the new source's idle candidate");
+    validateLine(b_idle, 41001);
+    twfRequire(lineGeneration(b_idle) == lineGeneration(b1), "surviving candidate failed to join the new epoch");
+    closeStreamLine(b_idle);
     closeStreamLine(b1);
     twfReleaseObservedLine(a1);
     twfReleaseObservedLine(a2);
@@ -1852,7 +1887,7 @@ int main(void)
     caseSameSourceLinesJoinOneGeneration();
     caseSelectionIsStableSymmetricAndPauseAware();
     caseMembershipChangeRemapsOnlyAffectedFlows();
-    caseRendezvousScoreIgnoresOrderAndPointers();
+    caseRendezvousAcrossRegistryGrowthAndRemoval();
     caseInvalidSecondSourceCannotTakeOver();
     caseValidatedSecondSourceTakesOver();
     caseNaturalFinishBetweenEvictionPosts();

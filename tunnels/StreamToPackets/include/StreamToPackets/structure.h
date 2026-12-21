@@ -26,47 +26,39 @@ typedef struct streamtopackets_source_key_s
     ip_addr_t ip;
 } streamtopackets_source_key_t;
 
-typedef enum streamtopackets_line_status_e
-{
-    // Tracked but not selectable: it has not produced a valid IPv4 packet or a
-    // valid sensitive-mode heartbeat yet.
-    kStreamToPacketsLineCandidate = 0,
-    // Validated and owned by the current source generation.
-    kStreamToPacketsLineActive
-} streamtopackets_line_status_t;
-
-/*
- * One registry node per tracked stream line, owned by tunnel state rather than by
- * the line, so a takeover running on another worker never mutates a foreign
- * line's state. Nodes are only ever read or written under the registry lock.
- */
+/* Entries belong to the tunnel. A takeover can move or remove them without
+ * touching a foreign worker's line state. Only use them under lines_lock. */
 typedef struct streamtopackets_line_entry_s
 {
-    struct streamtopackets_line_entry_s *prev;
-    struct streamtopackets_line_entry_s *next;
-    line_t                              *line;
-    streamtopackets_source_key_t         source;
-    uint64_t                             line_id;
-    uint64_t                             source_generation;
-    wid_t                                wid;
-    streamtopackets_line_status_t        status;
-    bool                                 paused;
+    line_t                      *line;
+    uint64_t                     line_id;
+    uint64_t                     rendezvous_key;
+    uint64_t                     source_generation; // Zero until validation.
+    streamtopackets_source_key_t source;
+    wid_t                        wid;
+    bool                         paused;
 } streamtopackets_line_entry_t;
+
+#define i_type streamtopackets_lines_t, streamtopackets_line_entry_t
+#include "stc/vec.h"
+
+#define i_type streamtopackets_index_t, uint64_t, isize_t
+#include "stc/hmap.h"
 
 typedef struct streamtopackets_tstate_s
 {
     streamtopackets_packet_validation_level_t packet_validation_level;
     bool                                      sensitive_mode;
 
-    // Registry of tracked stream lines and the single active source owner.
-    wrwlock_t                     lines_lock;
-    streamtopackets_line_entry_t *lines_head;        /* protected by lines_lock */
-    streamtopackets_source_key_t  active_source;     /* protected by lines_lock */
-    bool                          active_source_set; /* protected by lines_lock */
-    bool                          stopping;          /* protected by lines_lock */
-    uint64_t                      active_generation; /* protected by lines_lock; zero means none */
-    uint64_t                      next_line_id;      /* protected by lines_lock */
-    uint64_t                      next_generation;   /* protected by lines_lock */
+    // lines_lock protects the dense registry, its line ID index and the active owner.
+    wrwlock_t                    lines_lock;
+    streamtopackets_lines_t      lines;
+    streamtopackets_index_t      line_index;
+    streamtopackets_source_key_t active_source;
+    bool                         stopping;
+    uint64_t                     active_generation; // Zero when no source owns the node.
+    uint64_t                     next_line_id;
+    uint64_t                     next_generation;
 
     /*
      * Release-published mirror of active_generation, acquire-loaded by queued
@@ -195,6 +187,5 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l);
 void     streamtopacketsUnregisterLine(tunnel_t *t, line_t *l);
 void     streamtopacketsSetLinePaused(tunnel_t *t, line_t *l, bool paused);
 bool     streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopackets_selected_line_t *out);
-uint64_t streamtopacketsRendezvousScore(uint64_t flow_hash, uint64_t line_id);
 void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_id, uint64_t generation, sbuf_t *buf);
 void streamtopacketsQueueSelectedWrite(tunnel_t *t, streamtopackets_selected_line_t *selected, sbuf_t *buf);

@@ -14,14 +14,14 @@ void streamtopacketsBeforeRetainTestSeam(void);
  * are spread across them by per-flow rendezvous hashing. A validated line from a
  * different IP takes ownership and closes every old-source line.
  *
- * Two pieces of state express that:
+ * The dense vector holds all tracked carriers for return selection. The index
+ * maps each line ID to its slot for per-packet authorization. Both are protected
+ * by lines_lock. Entry addresses can change on insert or removal and must never
+ * escape the lock.
  *
- *   - the registry, a doubly linked list of heap nodes protected by lines_lock.
- *     Nodes are owned by tunnel state, never by a line, so a takeover running on
- *     one worker never writes another worker's line state;
- *   - published_generation, the release-published epoch token. Publishing it is
- *     the linearization point of a takeover: work that already entered its final
- *     callback may finish, queued work from the old epoch may not start.
+ * Publishing the new generation is the linearization point of a takeover.
+ * Work that already entered its final callback may finish. Queued work from
+ * the old epoch may not start.
  *
  * No inter-tunnel callback ever runs while lines_lock is held.
  */
@@ -34,19 +34,6 @@ static uint64_t streamtopacketsMix64(uint64_t value)
     value *= UINT64_C(0x94D049BB133111EB);
     value ^= value >> 31U;
     return value;
-}
-
-/*
- * Rendezvous ("highest random weight") score of one flow against one line.
- *
- * The identity is line_id, which is unique for the lifetime of the tunnel
- * instance. Pointers, WIDs, list positions, ports and queue depths are all
- * deliberately excluded: they either repeat after a reuse or make the winner
- * depend on something other than the flow.
- */
-uint64_t streamtopacketsRendezvousScore(uint64_t flow_hash, uint64_t line_id)
-{
-    return streamtopacketsMix64(flow_hash ^ streamtopacketsMix64(line_id));
 }
 
 static void streamtopacketsSourceKeyFromLine(line_t *l, streamtopackets_source_key_t *out)
@@ -106,47 +93,42 @@ static streamtopackets_line_entry_t *streamtopacketsFindEntryLocked(streamtopack
 {
     assert(line_id != 0);
 
-    for (streamtopackets_line_entry_t *entry = ts->lines_head; entry != NULL; entry = entry->next)
+    streamtopackets_line_entry_t *entry;
+    if (ts->lines.size == 1)
     {
-        if (entry->line == l && entry->line_id == line_id)
-        {
-            return entry;
-        }
-    }
-
-    return NULL;
-}
-
-static void streamtopacketsUnlinkEntryLocked(streamtopackets_tstate_t *ts, streamtopackets_line_entry_t *entry)
-{
-    if (entry->prev != NULL)
-    {
-        entry->prev->next = entry->next;
+        entry = ts->lines.data;
     }
     else
     {
-        ts->lines_head = entry->next;
+        const streamtopackets_index_t_value *slot = streamtopackets_index_t_get(&ts->line_index, line_id);
+        if (slot == NULL)
+            return NULL;
+        entry = streamtopackets_lines_t_at_mut(&ts->lines, slot->second);
     }
+    return entry->line == l && entry->line_id == line_id ? entry : NULL;
+}
 
-    if (entry->next != NULL)
+// Fill the hole with the last entry. Rendezvous scores never depend on slot order.
+static void streamtopacketsRemoveEntryLocked(streamtopackets_tstate_t *ts, streamtopackets_line_entry_t *entry)
+{
+    streamtopackets_index_t_erase(&ts->line_index, entry->line_id);
+    const streamtopackets_line_entry_t *last = streamtopackets_lines_t_back(&ts->lines);
+    if (entry != last)
     {
-        entry->next->prev = entry->prev;
+        isize_t *slot = streamtopackets_index_t_at_mut(&ts->line_index, last->line_id);
+        *entry        = *last;
+        *slot         = entry - ts->lines.data;
     }
-
-    entry->prev = NULL;
-    entry->next = NULL;
+    streamtopackets_lines_t_pop(&ts->lines);
 }
 
 static bool streamtopacketsHasActiveEntryLocked(const streamtopackets_tstate_t *ts)
 {
-    for (const streamtopackets_line_entry_t *entry = ts->lines_head; entry != NULL; entry = entry->next)
+    c_foreach(it, streamtopackets_lines_t, ts->lines)
     {
-        if (entry->status == kStreamToPacketsLineActive && entry->source_generation == ts->active_generation)
-        {
+        if (it.ref->source_generation == ts->active_generation)
             return true;
-        }
     }
-
     return false;
 }
 
@@ -164,7 +146,6 @@ static void streamtopacketsPublishGenerationLocked(streamtopackets_tstate_t *ts)
 static void streamtopacketsClearOwnerLocked(streamtopackets_tstate_t *ts)
 {
     memoryZero(&ts->active_source, sizeof(ts->active_source));
-    ts->active_source_set = false;
     ts->active_generation = 0;
     streamtopacketsPublishGenerationLocked(ts);
 }
@@ -181,8 +162,8 @@ bool streamtopacketsOwnershipInitialize(streamtopackets_tstate_t *ts)
         return false;
     }
 
-    ts->lines_head        = NULL;
-    ts->active_source_set = false;
+    ts->lines             = streamtopackets_lines_t_init();
+    ts->line_index        = streamtopackets_index_t_init();
     ts->stopping          = false;
     ts->active_generation = 0;
     ts->next_line_id      = 0;
@@ -213,15 +194,18 @@ void streamtopacketsOwnershipDestroy(tunnel_t *t)
     streamtopackets_tstate_t *ts = tunnelGetState(t);
 
     rwlockWriteLock(&ts->lines_lock);
-    if (UNLIKELY(ts->lines_head != NULL))
+    if (UNLIKELY(ts->lines.size != 0))
     {
-        void *line = ts->lines_head->line;
+        void *line = ts->lines.data[0].line;
         rwlockWriteUnlock(&ts->lines_lock);
 
         LOGF("StreamToPackets: tunnel destruction found an undrained borrowed stream line %p", line);
         abortProgramNow(1);
     }
 
+    assert(streamtopackets_index_t_is_empty(&ts->line_index));
+    streamtopackets_index_t_drop(&ts->line_index);
+    streamtopackets_lines_t_drop(&ts->lines);
     streamtopacketsClearOwnerLocked(ts);
     rwlockWriteUnlock(&ts->lines_lock);
 
@@ -235,9 +219,8 @@ void streamtopacketsOwnershipDestroy(tunnel_t *t)
  */
 bool streamtopacketsRegisterCandidateLine(tunnel_t *t, line_t *l)
 {
-    streamtopackets_tstate_t     *ts    = tunnelGetState(t);
-    streamtopackets_lstate_t     *ls    = lineGetState(l, t);
-    streamtopackets_line_entry_t *entry = memoryAllocate(sizeof(*entry));
+    streamtopackets_tstate_t *ts = tunnelGetState(t);
+    streamtopackets_lstate_t *ls = lineGetState(l, t);
 
     streamtopackets_source_key_t source;
     streamtopacketsSourceKeyFromLine(l, &source);
@@ -247,29 +230,28 @@ bool streamtopacketsRegisterCandidateLine(tunnel_t *t, line_t *l)
     if (UNLIKELY(ts->stopping))
     {
         rwlockWriteUnlock(&ts->lines_lock);
-        memoryFree(entry);
         LOGD("StreamToPackets: refusing to track a new stream line while stopping");
         return false;
     }
 
-    *entry = (streamtopackets_line_entry_t) {.prev              = NULL,
-                                             .next              = ts->lines_head,
-                                             .line              = l,
-                                             .source            = source,
-                                             .line_id           = streamtopacketsNextToken(&ts->next_line_id),
-                                             .source_generation = 0,
-                                             .wid               = lineGetWID(l),
-                                             .status            = kStreamToPacketsLineCandidate,
-                                             .paused            = false};
+    const uint64_t line_id = streamtopacketsNextToken(&ts->next_line_id);
 
-    if (ts->lines_head != NULL)
+    const streamtopackets_line_entry_t entry = {
+        .line           = l,
+        .line_id        = line_id,
+        .rendezvous_key = streamtopacketsMix64(line_id),
+        .source         = source,
+        .wid            = lineGetWID(l),
+    };
+    if (UNLIKELY(! streamtopackets_index_t_insert(&ts->line_index, line_id, ts->lines.size).inserted))
     {
-        ts->lines_head->prev = entry;
+        LOGF("StreamToPackets: duplicate line ID in carrier registry");
+        abortProgramNow(1);
     }
-    ts->lines_head = entry;
+    streamtopackets_lines_t_push(&ts->lines, entry);
 
     // This line's state belongs to this worker, so it is safe to publish here.
-    ls->line_id           = entry->line_id;
+    ls->line_id           = line_id;
     ls->source_generation = 0;
     ls->tracked           = true;
     ls->active            = false;
@@ -279,37 +261,22 @@ bool streamtopacketsRegisterCandidateLine(tunnel_t *t, line_t *l)
     return true;
 }
 
-/*
- * Collects every tracked line whose source differs from @p source, detaching its
- * registry node and retaining its line for the eviction.
- * The caller queues a close task per node after releasing the registry lock.
- */
-static streamtopackets_line_entry_t *streamtopacketsDetachForeignSourceLocked(
-    streamtopackets_tstate_t *ts, const streamtopackets_source_key_t *source)
+/* Scan backward so any entry moved into a vacant slot has already been
+ * checked. Finish must take this lock before the carrier can be reclaimed. */
+static size_t streamtopacketsDetachForeignSourceLocked(streamtopackets_tstate_t *ts, line_t **evicted)
 {
-    streamtopackets_line_entry_t *evicted = NULL;
-    streamtopackets_line_entry_t *entry   = ts->lines_head;
-
-    while (entry != NULL)
+    size_t count = 0;
+    for (isize_t i = ts->lines.size; i > 0; --i)
     {
-        streamtopackets_line_entry_t *following = entry->next;
-
-        if (! streamtopacketsSourceKeyEquals(&entry->source, source))
+        streamtopackets_line_entry_t *entry = streamtopackets_lines_t_at_mut(&ts->lines, i - 1);
+        if (! streamtopacketsSourceKeyEquals(&entry->source, &ts->active_source))
         {
-            streamtopacketsUnlinkEntryLocked(ts, entry);
-
-            // Finish must take this lock to unregister. Other slots on the
-            // same line can already be retiring on its owner worker.
             lineRetainAllocation(entry->line);
-
-            entry->next = evicted;
-            evicted     = entry;
+            evicted[count++] = entry->line;
+            streamtopacketsRemoveEntryLocked(ts, entry);
         }
-
-        entry = following;
     }
-
-    return evicted;
+    return count;
 }
 
 // Releases an evicted line's local state and asks its owner to close it. Must
@@ -400,16 +367,12 @@ static void streamtopacketsRecoverFailedEvictionClose(tunnel_t *t, line_t *l, wi
     }
 }
 
-static void streamtopacketsQueueEvictedCloses(tunnel_t *t, streamtopackets_line_entry_t *evicted)
+static void streamtopacketsQueueEvictedCloses(tunnel_t *t, line_t **evicted, size_t count)
 {
-    while (evicted != NULL)
+    while (count != 0)
     {
-        streamtopackets_line_entry_t *node = evicted;
-        line_t                       *l    = node->line;
-        const wid_t                   wid  = node->wid;
-
-        evicted = node->next;
-        memoryFree(node);
+        line_t     *l   = evicted[--count];
+        const wid_t wid = lineGetWID(l);
 
         LOGD("StreamToPackets: closing evicted stream line %p on worker %u", (void *) l, (unsigned int) wid);
 
@@ -421,12 +384,12 @@ static void streamtopacketsQueueEvictedCloses(tunnel_t *t, streamtopackets_line_
             lineUnref(l);
         }
     }
+    memoryFree(evicted);
 }
 
 static void streamtopacketsActivateEntryLocked(streamtopackets_tstate_t *ts, streamtopackets_line_entry_t *entry,
                                                streamtopackets_lstate_t *ls)
 {
-    entry->status            = kStreamToPacketsLineActive;
     entry->source_generation = ts->active_generation;
 
     ls->active            = true;
@@ -437,8 +400,7 @@ static void streamtopacketsActivateEntryLocked(streamtopackets_tstate_t *ts, str
 static bool streamtopacketsEntryStillOwnsLocked(const streamtopackets_tstate_t     *ts,
                                                 const streamtopackets_line_entry_t *entry)
 {
-    return entry != NULL && entry->status == kStreamToPacketsLineActive && ts->active_source_set &&
-           ts->active_generation != 0 && entry->source_generation == ts->active_generation &&
+    return entry != NULL && ts->active_generation != 0 && entry->source_generation == ts->active_generation &&
            streamtopacketsSourceKeyEquals(&entry->source, &ts->active_source);
 }
 
@@ -458,10 +420,9 @@ static bool streamtopacketsEntryStillOwnsLocked(const streamtopackets_tstate_t  
  */
 uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
 {
-    streamtopackets_tstate_t     *ts      = tunnelGetState(t);
-    streamtopackets_lstate_t     *ls      = lineGetState(l, t);
-    streamtopackets_line_entry_t *evicted = NULL;
-    uint64_t                      generation;
+    streamtopackets_tstate_t *ts = tunnelGetState(t);
+    streamtopackets_lstate_t *ls = lineGetState(l, t);
+    uint64_t                  generation;
 
     assert(ls->tracked);
 
@@ -497,8 +458,7 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
         return 0;
     }
 
-    // Activation sets the registry status and owner-worker active flag together.
-    assert(entry->status == kStreamToPacketsLineCandidate);
+    assert(entry->source_generation == 0);
 
     if (UNLIKELY(ts->stopping))
     {
@@ -513,11 +473,10 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
         return 0;
     }
 
-    if (! ts->active_source_set)
+    if (ts->active_generation == 0)
     {
         // No owner: this validated candidate establishes a fresh epoch.
         ts->active_source     = entry->source;
-        ts->active_source_set = true;
         ts->active_generation = streamtopacketsNextToken(&ts->next_generation);
         streamtopacketsActivateEntryLocked(ts, entry, ls);
         streamtopacketsPublishGenerationLocked(ts);
@@ -546,18 +505,20 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
      * candidates), publish the new generation as the takeover linearization
      * point, and only then - outside the lock - queue their closes.
      */
-    evicted               = streamtopacketsDetachForeignSourceLocked(ts, &entry->source);
     ts->active_source     = entry->source;
-    ts->active_source_set = true;
     ts->active_generation = streamtopacketsNextToken(&ts->next_generation);
     streamtopacketsActivateEntryLocked(ts, entry, ls);
+
+    // Detaching can move the newly activated entry. Only its copied source is stable.
+    line_t     **evicted = memoryAllocate((size_t) ts->lines.size * sizeof(*evicted));
+    const size_t count   = streamtopacketsDetachForeignSourceLocked(ts, evicted);
     streamtopacketsPublishGenerationLocked(ts);
 
     generation = ts->active_generation;
     rwlockWriteUnlock(&ts->lines_lock);
 
     LOGI("StreamToPackets: a validated new source took ownership, generation %llu", (unsigned long long) generation);
-    streamtopacketsQueueEvictedCloses(t, evicted);
+    streamtopacketsQueueEvictedCloses(t, evicted, count);
 
     return generation;
 }
@@ -580,11 +541,10 @@ void streamtopacketsUnregisterLine(tunnel_t *t, line_t *l)
     // A takeover can detach the entry before this worker receives Finish.
     if (entry != NULL)
     {
-        streamtopacketsUnlinkEntryLocked(ts, entry);
-        memoryFree(entry);
+        streamtopacketsRemoveEntryLocked(ts, entry);
     }
 
-    if (ts->active_source_set && ! streamtopacketsHasActiveEntryLocked(ts))
+    if (ts->active_generation != 0 && ! streamtopacketsHasActiveEntryLocked(ts))
     {
         // The last active line of this epoch is gone. Publishing zero makes every
         // queued write stale rather than letting it reach an ownerless pool.
@@ -645,32 +605,30 @@ void streamtopacketsSetLinePaused(tunnel_t *t, line_t *l, bool paused)
  *
  * On success the caller owns one temporary reference on out->line and must
  * release it exactly once. The winner is decided by score alone, with line_id as
- * a deterministic tie-break, so it never depends on list order.
+ * a deterministic tie-break, so it never depends on slot order.
  */
 bool streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopackets_selected_line_t *out)
 {
-    streamtopackets_tstate_t     *ts         = tunnelGetState(t);
-    streamtopackets_line_entry_t *best       = NULL;
-    uint64_t                      best_score = 0;
+    streamtopackets_tstate_t           *ts         = tunnelGetState(t);
+    const streamtopackets_line_entry_t *best       = NULL;
+    uint64_t                            best_score = 0;
 
     rwlockReadLock(&ts->lines_lock);
 
-    if (! ts->active_source_set || ts->active_generation == 0)
+    if (ts->active_generation == 0)
     {
         rwlockReadUnlock(&ts->lines_lock);
         return false;
     }
 
-    for (streamtopackets_line_entry_t *entry = ts->lines_head; entry != NULL; entry = entry->next)
+    c_foreach(it, streamtopackets_lines_t, ts->lines)
     {
-        if (entry->status != kStreamToPacketsLineActive || entry->paused ||
-            entry->source_generation != ts->active_generation ||
-            ! streamtopacketsSourceKeyEquals(&entry->source, &ts->active_source))
-        {
+        const streamtopackets_line_entry_t *entry = it.ref;
+        if (entry->paused || ! streamtopacketsEntryStillOwnsLocked(ts, entry))
             continue;
-        }
 
-        const uint64_t score = streamtopacketsRendezvousScore(flow_hash, entry->line_id);
+        // Only the flow varies per packet. The line's mixed ID is immutable.
+        const uint64_t score = streamtopacketsMix64(flow_hash ^ entry->rendezvous_key);
 
         if (best == NULL || score > best_score || (score == best_score && entry->line_id > best->line_id))
         {

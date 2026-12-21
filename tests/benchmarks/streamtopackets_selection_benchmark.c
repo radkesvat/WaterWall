@@ -1,18 +1,13 @@
 /*
- * Diagnostic benchmark for StreamToPackets return-line selection.
+ * Diagnostic benchmark for StreamToPackets authorization and return-line selection.
  *
- * Selection scans the active pool under the registry read lock and picks the
- * rendezvous winner, which is O(active_lines) per return packet. The expected
- * pool is small, so the linear scan is the clearest correct implementation; this
- * target exists so that assumption can be re-checked with numbers before anyone
- * replaces the list with a reference-counted snapshot.
+ * Selection scans the carrier vector under the registry read lock to find
+ * the rendezvous winner. Each return packet visits all tracked carriers,
+ * even though ingress authorization can look up one line by ID.
  *
- * It measures the whole published entry point - read lock, registry traversal,
- * every membership filter, the rendezvous scoring and the reference the winner
- * is handed back with - because those are what a return packet actually pays.
- * The second half puts several threads on that path at once while a writer
- * repeatedly takes ownership, which is the case where a shared/exclusive lock
- * can starve someone.
+ * The selection measurement includes the read lock, membership checks,
+ * scoring, and retaining and releasing the winning line. The contention
+ * phase runs several readers while a writer pauses and resumes one carrier.
  *
  * It is deliberately excluded from normal builds and from CTest: wall-clock
  * results are machine-specific and are not a correctness threshold.
@@ -83,14 +78,15 @@ static line_t *benchmarkLineCreate(uint32_t lstate_size, const char *source_ip)
 
 static void fixtureSetup(selection_fixture_t *fixture, uint32_t count, const char *source_ip)
 {
-    requireOrExit(count <= kMaxPoolSize, "benchmark pool size is out of range");
+    requireOrExit(count > 0 && count <= kMaxPoolSize, "benchmark pool size is out of range");
 
     memoryZero(fixture, sizeof(*fixture));
     fixture->tunnel = tunnelCreate(NULL, sizeof(streamtopackets_tstate_t), sizeof(streamtopackets_lstate_t));
     requireOrExit(fixture->tunnel != NULL, "failed to create the benchmark tunnel");
     fixture->count = count;
 
-    streamtopacketsOwnershipInitialize(tunnelGetState(fixture->tunnel));
+    requireOrExit(streamtopacketsOwnershipInitialize(tunnelGetState(fixture->tunnel)),
+                  "failed to initialize the carrier registry");
 
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -120,14 +116,25 @@ static void fixtureTeardown(selection_fixture_t *fixture)
 
 static void benchmarkPoolSizes(uint64_t iterations)
 {
-    printf("Uncontended selection, %llu iterations per pool size\n", (unsigned long long) iterations);
+    printf("Uncontended authorization and selection, %llu iterations per pool size\n", (unsigned long long) iterations);
 
     for (uint32_t p = 0; p < sizeof(kPoolSizes) / sizeof(kPoolSizes[0]); ++p)
     {
         selection_fixture_t fixture;
         fixtureSetup(&fixture, kPoolSizes[p], "10.0.0.1");
 
+        // All carriers joined the first generation. Cycle through each power-of-two pool.
+        const uint32_t mask = fixture.count - 1U;
+        requireOrExit((fixture.count & mask) == 0, "round-robin pool size must be a power of two");
+        uint64_t       authorized = 0;
+        const uint64_t auth_start = nowNanoseconds();
+        for (uint64_t i = 0; i < iterations; ++i)
+            authorized += streamtopacketsAuthorizeLine(fixture.tunnel, fixture.lines[i & mask]);
+        const uint64_t auth_ns = nowNanoseconds() - auth_start;
+        requireOrExit(authorized == iterations, "authorization lost an active carrier");
+
         uint64_t       selected = 0;
+        uint64_t       checksum = 0;
         const uint64_t started  = nowNanoseconds();
 
         for (uint64_t i = 0; i < iterations; ++i)
@@ -138,16 +145,20 @@ static void benchmarkPoolSizes(uint64_t iterations)
             if (streamtopacketsSelectReturnLine(fixture.tunnel, i * UINT64_C(0x9E3779B97F4A7C15), &out))
             {
                 ++selected;
+                checksum = checksum * UINT64_C(0x9E3779B97F4A7C15) + out.line_id;
                 lineUnref(out.line);
             }
         }
 
         const uint64_t elapsed_ns = nowNanoseconds() - started;
+        requireOrExit(selected == iterations, "return selection lost an active pool");
 
-        printf("  pool=%2u  %8.2f ns/selection  (%llu selected)\n",
+        printf("  pool=%2u  %8.2f ns/authorization  %8.2f ns/selection  (%llu selected, checksum %llu)\n",
                (unsigned int) kPoolSizes[p],
+               (double) auth_ns / (double) iterations,
                (double) elapsed_ns / (double) iterations,
-               (unsigned long long) selected);
+               (unsigned long long) selected,
+               (unsigned long long) checksum);
 
         fixtureTeardown(&fixture);
     }
@@ -248,7 +259,7 @@ static void benchmarkContention(uint64_t duration_ms)
 
     const uint64_t reader_selections = atomicLoadRelaxed(&g_contention.reader_selections);
 
-    printf("\n%u readers over a %u-line pool against a continuous writer for %llums\n",
+    printf("\n%u readers and one continuous writer share a pool of %u lines for %llu ms\n",
            (unsigned int) kContentionReaders,
            (unsigned int) kContentionPoolSize,
            (unsigned long long) duration_ms);
