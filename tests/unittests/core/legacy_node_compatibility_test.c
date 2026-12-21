@@ -242,7 +242,7 @@ static void driveWorkerStage(worker_stage_driver_t *driver, unsigned int command
 static void observeForward(tunnel_t *t, line_t *line)
 {
     discard t;
-    line->watch_paused_eof = true;
+    line->watch_eof_while_paused = true;
 }
 
 static void observeInit(tunnel_t *t, line_t *line)
@@ -295,7 +295,7 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
     tunnelUpstreamPause(tunnel, packet);
-    require(packet->watch_paused_eof, "external node could not forward a flow event");
+    require(packet->watch_eof_while_paused, "external node could not forward a flow event");
     /* A header-only relay needs the host for both the transition and
      * admission checks during cleanup. Keep its packet role independent. */
     line_t *line = lineCreateForTunnel(&owner, 0);
@@ -304,12 +304,12 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
             "taking the observer reference changed the owner or lost the creator reference");
     tunnelNextUpstreamInit(&owner, line);
-    require(line->watch_paused_eof && tunnelIsTransparentForLine(tunnel, line) &&
+    require(line->watch_eof_while_paused && tunnelIsTransparentForLine(tunnel, line) &&
                 lineTunnelIsAttached(line, &observer) && tunnelIsEnabledForLine(tunnel, packet),
             "external node could not settle its protocol on one normal line");
-    line->watch_paused_eof = false;
+    line->watch_eof_while_paused = false;
     tunnelCloseFrom(&owner, line, NULL);
-    require(line->watch_paused_eof && ! lineIsAlive(line) && ! is_alive(line) &&
+    require(line->watch_eof_while_paused && ! lineIsAlive(line) && ! is_alive(line) &&
                 atomicLoadU32Relaxed(&line->allocation_refs) == 1,
             "external relay lost Finish or disagreed with the host about retirement and the remaining observer");
     lineUnref(line);

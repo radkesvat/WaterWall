@@ -213,7 +213,7 @@ static void testDenseSlots(void)
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
-        require(! line->watch_paused_eof && ! line->wants_datagram_peer,
+        require(! line->watch_eof_while_paused && ! line->wants_datagram_peer,
                 "new or recycled line inherited an adapter request");
         require(line->selected_route == NULL && ! line->init_queued && ! line->aborting,
                 "new or recycled line inherited a route or pending dispatch state");
@@ -265,11 +265,11 @@ static void testDenseSlots(void)
         // prove creation clears the flags without invoking owner-only setters.
         line->prefer_ordinary_read_upstream   = true;
         line->prefer_ordinary_read_downstream = true;
-        line->fallback_mode          = true;
-        line->peer_write_shutdown    = true;
+        line->fallback_mode                   = true;
+        line->peer_write_shutdown             = true;
         line->has_mark                        = true;
-        line->watch_paused_eof       = true;
-        line->wants_datagram_peer    = true;
+        line->watch_eof_while_paused          = true;
+        line->wants_datagram_peer             = true;
         lineReleaseUnregistered(line);
         require(masterpoolGetCheckedOut(master) == 0, "dense line was not returned to its pool");
     }

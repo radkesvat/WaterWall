@@ -91,7 +91,7 @@ typedef struct line_s
     uint8_t user_count;                          // Number of occupied entries at the start of user_auths.
     uint8_t prefer_ordinary_read_upstream : 1;   // Prefer in-memory reads over splice from the listener toward next.
     uint8_t prefer_ordinary_read_downstream : 1; // Prefer in-memory reads over splice from the connector toward prev.
-    uint8_t watch_paused_eof : 1;                // Ask the listener to detect disconnects even while reads are paused.
+    uint8_t watch_eof_while_paused : 1;          // Ask TcpListener to report EOF during Pause if no data is pending.
     uint8_t fallback_mode : 1;                   // Use fallback rules when choosing and closing the TCP connection.
     uint8_t peer_write_shutdown : 1;             // The TCP peer stopped sending but may still receive.
     uint8_t wants_datagram_peer : 1;             // Ask UdpConnector to save the sender with each reply.

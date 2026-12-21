@@ -86,8 +86,8 @@ static void fixturePause(tunnel_t *t, line_t *line)
 
 static void fixtureCleanup(tunnel_t *t, line_t *line)
 {
-    line->watch_paused_eof = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t) &&
-                             tunnelNeighborIsAttached(t, line, false) && tunnelNeighborIsAttached(t, line, true);
+    line->watch_eof_while_paused = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t) &&
+                                   tunnelNeighborIsAttached(t, line, false) && tunnelNeighborIsAttached(t, line, true);
 }
 
 static void fixtureInit(tunnel_t *t, line_t *line)

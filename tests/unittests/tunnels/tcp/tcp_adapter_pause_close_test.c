@@ -1666,7 +1666,7 @@ static void runReadRegistrationFailure(bool watch_eof)
 #ifdef TCP_PAUSE_TEST_LISTENER
     if (watch_eof)
     {
-        fixture.line->watch_paused_eof = true;
+        fixture.line->watch_eof_while_paused = true;
         pauseAdapter(fixture.line);
     }
     else

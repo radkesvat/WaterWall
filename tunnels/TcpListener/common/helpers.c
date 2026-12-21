@@ -77,7 +77,7 @@ static void settleSocket(void *userdata)
             if (UNLIKELY(wioRead(ls->io) != 0))
                 return;
         }
-        else if (ls->line->watch_paused_eof && wioPauseTcpReadWatchingEOF(ls->io) != 0)
+        else if (ls->line->watch_eof_while_paused && wioPauseTcpReadWatchingEOF(ls->io) != 0)
             return;
     }
 
