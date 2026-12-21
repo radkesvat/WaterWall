@@ -117,6 +117,7 @@ static uint32_t countOpenFileDescriptors(void)
 enum
 {
     kTestLargeBuffer = 8192,
+    kEstReplyCount   = 16,
 };
 
 typedef struct test_fixture_s
@@ -291,9 +292,10 @@ static void prevDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     fixture->last_payload_len       = len;
     if (fixture->check_receive_order)
     {
-        const uint32_t i = fixture->payload_calls;
-        twfRequire(i <= 2 && len == 1 && fixture->last_payload_data[0] == "AB"[i - 1] &&
-                       fixture->last_sender.port == 20000 + i && lineGetDestinationAddressContext(l)->port == 21000 + i,
+        const uint32_t i = fixture->payload_calls - 1;
+        twfRequire(i < kEstReplyCount && len == 1 && fixture->last_payload_data[0] == (char) ('A' + i) &&
+                       fixture->last_sender.port == 20001 + i % 2 &&
+                       lineGetDestinationAddressContext(l)->port == 21001 + i,
                    "Est feedback changed datagram order, route, or sender");
     }
     lineReuseBuffer(l, buf);
@@ -667,13 +669,16 @@ static void receiveBeforeEstFeedback(wevent_t *event)
     line_t                *line    = fixture->reentrant_close_line;
     udpconnector_lstate_t *ls      = lineGetState(line, fixture->connector);
     wio_t                 *io      = ls->bindings_head->socket->io;
-    for (unsigned i = 0; i < 2; ++i)
+    /* Alternate the two senders while the first datagram's feedback is
+     * armed. Ring growth must preserve each datagram's own route. */
+    for (unsigned i = 0; i < kEstReplyCount; ++i)
     {
         sockaddr_u from;
-        twfRequire(sockaddrSetIpAddressPort(&from, "127.0.0.1", 20001 + i) == 0, "prepare datagram source");
+        const char message[] = {(char) ('A' + i), '\0'};
+        twfRequire(sockaddrSetIpAddressPort(&from, "127.0.0.1", 20001 + i % 2) == 0, "prepare datagram source");
         wioSetPeerAddr(io, &from.sa, sockaddrLen(&from));
         addresscontextSetPort(lineGetDestinationAddressContext(line), 21001 + i);
-        wioHandleRead(io, makeDatagram(fixture, i == 0 ? "A" : "B"));
+        wioHandleRead(io, makeDatagram(fixture, message));
     }
     // Even an empty datagram consumes retained allocation charge.
     wioHandleRead(io, twfTrackAcquired(sbufCreateWithPadding(8U << 20, 32)));
@@ -741,7 +746,8 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
                    "the second UDP reply overtook a parked first reply");
         tunnelUnblockDownstreamPayload(fixture.prev, line);
     }
-    twfRequireEqualU32(fixture.payload_calls, mode == kEstDeliver ? 2 : 0, "incorrect UDP startup delivery count");
+    twfRequireEqualU32(
+        fixture.payload_calls, mode == kEstDeliver ? kEstReplyCount : 0, "incorrect UDP startup delivery count");
     if (mode == kEstFinish || mode == kEstSocketLoss || mode == kEstQuiesce)
     {
         twfRequire(! lineIsAlive(line) && fixture.finish_calls == (mode != kEstFinish),
