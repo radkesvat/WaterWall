@@ -983,6 +983,7 @@ int main(void)
         caseOpenDataClose(true, i);
     }
     caseServerFlowControlSettings();
+    caseCreditHandshakeOrder();
     caseCreditRejectionAndReuse();
     caseCreditReplyAndFinishInInit();
     caseCreditDetachedFirstRequest();

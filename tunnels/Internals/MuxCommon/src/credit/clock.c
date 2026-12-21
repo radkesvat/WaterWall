@@ -23,9 +23,11 @@ static void muxRemoveDeadline(mux_credit_parent_t *p)
     if (p->due_prev != NULL)
         p->due_prev->due_next = p->due_next;
     else
-        p->config.worker->due = p->due_next;
+        p->config.worker->due_head = p->due_next;
     if (p->due_next != NULL)
         p->due_next->due_prev = p->due_prev;
+    else
+        p->config.worker->due_tail = p->due_prev;
     p->due_prev = NULL;
     p->due_next = NULL;
     p->deadline = 0;
@@ -35,7 +37,7 @@ static void muxDeadlineExpired(wtimer_t *timer);
 
 static bool muxArmDeadline(mux_credit_worker_t *worker)
 {
-    mux_credit_parent_t *head = worker->due;
+    mux_credit_parent_t *head = worker->due_head;
     if (head == NULL)
     {
         wtimerDeleteAndClear(&worker->timer);
@@ -72,7 +74,7 @@ static void muxDeadlineExpired(wtimer_t *timer)
 
     for (unsigned n = 0; n < 64 && ! worker->quiesced; ++n)
     {
-        mux_credit_parent_t *p = worker->due;
+        mux_credit_parent_t *p = worker->due_head;
         if (p == NULL || p->deadline > muxNow(p))
             break;
         muxRemoveDeadline(p);
@@ -80,7 +82,7 @@ static void muxDeadlineExpired(wtimer_t *timer)
         muxCreditPump(p);
     }
     if (! muxArmDeadline(worker))
-        muxCreditDefer(worker->due);
+        muxCreditDefer(worker->due_head);
 }
 
 bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
@@ -94,13 +96,19 @@ bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
     muxRemoveDeadline(p);
     if (deadline != 0)
     {
-        // Keep equal deadlines in submission order, including rearmed parents.
-        mux_credit_parent_t *prev = NULL;
-        mux_credit_parent_t *next = worker->due;
-        while (next != NULL && next->deadline <= deadline)
+        // A batch of parents often arms the same deadline. Append in
+        // submission order and search only for an earlier insertion.
+        mux_credit_parent_t *prev = worker->due_tail;
+        mux_credit_parent_t *next = NULL;
+        if (prev != NULL && prev->deadline > deadline)
         {
-            prev = next;
-            next = next->due_next;
+            prev = NULL;
+            next = worker->due_head;
+            while (next->deadline <= deadline)
+            {
+                prev = next;
+                next = next->due_next;
+            }
         }
         p->deadline = deadline;
         p->due_prev = prev;
@@ -108,9 +116,11 @@ bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
         if (prev != NULL)
             prev->due_next = p;
         else
-            worker->due = p;
+            worker->due_head = p;
         if (next != NULL)
             next->due_prev = p;
+        else
+            worker->due_tail = p;
     }
     if (muxArmDeadline(worker))
         return true;
@@ -134,7 +144,7 @@ void muxCreditUnlink(mux_credit_parent_t *p)
     p->next = NULL;
 
     if (! muxArmDeadline(worker))
-        muxCreditDefer(worker->due);
+        muxCreditDefer(worker->due_head);
 }
 
 void muxCreditQuiesce(mux_credit_worker_t *worker)
@@ -149,5 +159,5 @@ void muxCreditQuiesce(mux_credit_worker_t *worker)
             discard wloopDeferCancel(p->loop, &p->wake);
         muxRemoveDeadline(p);
     }
-    assert(worker->due == NULL);
+    assert(worker->due_head == NULL && worker->due_tail == NULL);
 }

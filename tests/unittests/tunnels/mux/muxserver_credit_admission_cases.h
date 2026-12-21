@@ -47,6 +47,46 @@ static void requireCreditFrame(const muxserver_admission_fixture_t *fixture, uin
     twfRequire(frame.cid == cid && frame.flags == flags && frame.length == length, "unexpected server frame");
 }
 
+static void caseCreditHandshakeOrder(void)
+{
+    twfSetCase("Credit Mux orders handshakes before a closing session and can replace a canceled tail");
+    muxserver_admission_fixture_t f;
+    fixtureSetup(&f, 256);
+    muxserver_tstate_t  *ts     = tunnelGetState(f.mux);
+    mux_credit_worker_t *worker = &ts->worker_states[0].credit;
+
+    // The peer has not confirmed Close. The 30-second deadline stays
+    // behind both new 10-second handshakes, even though it was armed first.
+    line_t             *closing = createCreditParent(&f, 1);
+    muxserver_lstate_t *parent  = lineGetState(closing, f.mux);
+    sendFrame(&f, closing, 1, kMuxFlagOpen, 0);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(parent, 1);
+    twfRequire(child != NULL, "missing service for the closing session");
+    tunnelCloseFrom(f.next, child->l, NULL);
+    muxTestSettle();
+    requireCreditFrame(&f, 0, 1, kMuxFlagClose, 0);
+
+    line_t             *first  = fixtureCreateParent(&f);
+    line_t             *second = fixtureCreateParent(&f);
+    muxserver_lstate_t *next   = lineGetState(first, f.mux);
+    twfRequire(worker->due_head == next->parent_state->credit && worker->due_tail == parent->parent_state->credit,
+               "a handshake waited behind the closing session");
+    tunnelCloseFrom(f.prev, closing, NULL);
+    line_t *last = fixtureCreateParent(&f);
+
+    // Closing a parent cancels just its deadline. Each remaining parent
+    // must still become the next one covered by the shared timer.
+    tunnelCloseFrom(f.prev, first, NULL);
+    next = lineGetState(second, f.mux);
+    twfRequire(worker->timer && worker->due_head == next->parent_state->credit, "skipped an older handshake");
+    tunnelCloseFrom(f.prev, second, NULL);
+    next = lineGetState(last, f.mux);
+    twfRequire(worker->timer && worker->due_head == next->parent_state->credit, "lost the replacement handshake");
+    tunnelCloseFrom(f.prev, last, NULL);
+    twfRequire(! worker->timer && ! worker->due_head && ! worker->due_tail, "last handshake left a timer or parent");
+    fixtureTeardown(&f);
+}
+
 static void caseCreditRejectionAndReuse(void)
 {
     twfSetCase("MuxServer with Credit Mux refuses a fresh Open while retaining its slot for crossed DATA until DONE");

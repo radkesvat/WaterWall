@@ -9,8 +9,8 @@ void muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
         muxserver_worker_state_t      *worker_state = &ts->worker_states[wid];
-        if (UNLIKELY(worker_state->credit.parents != NULL || worker_state->credit.due != NULL ||
-                     worker_state->credit.timer != NULL))
+        if (UNLIKELY(worker_state->credit.parents != NULL || worker_state->credit.due_head != NULL ||
+                     worker_state->credit.due_tail != NULL || worker_state->credit.timer != NULL))
         {
             LOGF("MuxServer: destroy observed live Credit Mux parents or pending deadlines on worker %u", wid);
             abortProgramNow(1);

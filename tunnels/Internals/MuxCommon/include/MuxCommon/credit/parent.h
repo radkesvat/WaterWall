@@ -12,7 +12,7 @@ typedef struct mux_credit_parent_s mux_credit_parent_t;
 typedef struct mux_credit_worker_s
 {
     mux_credit_parent_t *parents;
-    mux_credit_parent_t *due;
+    mux_credit_parent_t *due_head, *due_tail;
     wtimer_t            *timer;
     uint64_t             deadline;
     bool                 quiesced;

@@ -345,7 +345,8 @@ static void teardown(void)
         tunnelCloseFrom(f.mux, f.parent, releaseParent);
     }
     muxCreditQuiesce(&f.worker);
-    twfRequire(! f.worker.parents && ! f.worker.due && ! f.worker.timer, "engine left a worker callback armed");
+    twfRequire(! f.worker.parents && ! f.worker.due_head && ! f.worker.due_tail && ! f.worker.timer,
+               "engine left a worker callback armed");
     muxParentOutputDestroy(&f.output, f.env.pool);
     splicestreamDestroy(f.stream);
     splicestreamDestroy(f.capture);
