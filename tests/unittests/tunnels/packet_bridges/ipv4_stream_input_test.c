@@ -52,7 +52,7 @@ typedef struct input_fixture_s
     uint32_t          resumes;
     bool              close_on_resume;
     uint32_t          delivered_at_resume;
-    bool              check_routes;
+    uint32_t          packets_per_route;
     callback_action_t action;
     bool              active_overflow_armed;
 } input_fixture_t;
@@ -190,8 +190,8 @@ static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     buildPacket(expected, f.delivered);
     twfRequire(sbufGetLength(buf) == kPacketBytes && memoryEqual(sbufGetRawPtr(buf), expected, kPacketBytes),
                "decoded packet bytes or FIFO sequence changed");
-    if (f.check_routes)
-        twfRequire(line->routing_context.peer_source_port == (f.delivered < 2 ? 3001 : 3002),
+    if (f.packets_per_route != 0)
+        twfRequire(line->routing_context.peer_source_port == 3001 + f.delivered / f.packets_per_route,
                    "a deferred packet used another delivery's route");
     ++f.delivered;
     lineReuseBuffer(line, buf);
@@ -445,7 +445,7 @@ static void testDeferredRoutes(void)
 {
     twfSetCase("each partial drain and queued read preserve its packet route");
     fixtureSetup();
-    f.check_routes                                  = true;
+    f.packets_per_route                             = 2;
     f.packet_line->routing_context.peer_source_port = 3001;
     receive(makeInput(0, 0, 2 * kPacketBytes));
     f.packet_line->routing_context.peer_source_port = 3002;
@@ -494,16 +494,24 @@ static void testDatagramReadBurst(void)
 {
     twfSetCase("a UDP receive burst fits before the first packet ownership recheck");
     fixtureSetupWithProtocol(IP_PROTO_UDP);
-    /* A paused UdpListener drops the next datagram. The socket worker can
-     * deliver several reads before the parser's deferred callback runs. */
-    for (unsigned i = 0; i < 16; ++i)
+    f.packets_per_route = 1;
+    /* A paused UdpListener drops the next datagram. Fill the small ring,
+     * then wrap and grow it on the next burst before the deferred drain. */
+    for (unsigned count = 16; count <= 17; ++count)
     {
-        twfRequire(f.pauses == 0, "reader pressure discarded a short UDP burst");
-        receive(makeInput(i, 0, kPacketBytes));
+        const uint32_t first = f.delivered;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            twfRequire(f.pauses == 0, "reader pressure discarded a short UDP burst");
+            f.packet_line->routing_context.peer_source_port = (uint16_t) (3001 + first + i);
+            receive(makeInput(first + i, 0, kPacketBytes));
+        }
+        twfRequire(f.delivered == first && f.pauses == 0, "UDP burst bypassed ownership or filled the parser");
+        drainInput();
+        twfRequire(f.delivered == first + count && f.resumes == 0, "UDP burst was reordered or spuriously resumed");
     }
-    twfRequire(f.delivered == 0 && f.pauses == 0, "UDP burst bypassed ownership or filled the parser");
-    drainInput();
-    twfRequire(f.delivered == 16 && f.resumes == 0, "UDP burst was reordered or spuriously resumed");
+    twfRequire(ipv4stream_batch_queue_t_capacity(&parserState()->read_input.pending) == 0,
+               "a drained UDP burst retained an oversized ring");
     fixtureTeardown();
 
     twfSetCase("UDP reader pauses at either high watermark and resumes after ordered drain");

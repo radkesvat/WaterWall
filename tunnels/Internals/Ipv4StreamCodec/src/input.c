@@ -2,9 +2,21 @@
 
 #include "wwapi.h"
 
-static size_t ipv4streamRouteCharge(const ipv4stream_batch_t *batch)
+/* Each admitted read has at least one byte. Even the largest possible
+ * power-of-two ring with a spare slot fits STC's signed allocation size. */
+_Static_assert(kIpv4StreamNestedBytes <= PTRDIFF_MAX / (2 * sizeof(ipv4stream_batch_t)),
+               "IPv4 pending input ring exceeds STC allocation range");
+
+enum
 {
-    size_t charge = sizeof(*batch);
+    kIpv4StreamCachedPendingReads = 15 // One active read and a 16-slot ring with one spare.
+};
+
+static size_t ipv4streamBatchCharge(const ipv4stream_batch_t *batch)
+{
+    /* Charge one pointer of queue overhead per read, even while active.
+     * Admission and Pause thresholds must be independent of ring capacity. */
+    size_t charge = sizeof(*batch) + sizeof(void *);
     if (batch->packet_route != NULL)
         charge += routingcontextSnapshotCharge(batch->packet_route);
     if (batch->reply_route != NULL)
@@ -44,13 +56,12 @@ void ipv4streamInputDestroy(ipv4stream_input_t *input)
         discard wloopDeferCancel(getCurrentWorkerLoop(), &input->wake);
     if (input->ready != NULL)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), input->ready);
-    while (input->head != NULL)
+    while (ipv4streamInputHasPending(input))
     {
-        ipv4stream_batch_t *batch = input->head;
-        input->head               = batch->next;
-        ipv4streamReleaseBatch(input, batch);
-        memoryFree(batch);
+        ipv4stream_batch_t batch = ipv4stream_batch_queue_t_pull(&input->pending);
+        ipv4streamReleaseBatch(input, &batch);
     }
+    ipv4stream_batch_queue_t_drop(&input->pending);
     ipv4streamReleaseBatch(input, &input->active);
     bufferbudgetAssertEmpty(&input->budget);
     *input = (ipv4stream_input_t) {0};
@@ -78,7 +89,7 @@ ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer
                                 .reply_route  = reply_line == NULL ? NULL : lineCapturePayloadRoute(reply_line)};
     if (! input->draining)
     {
-        assert(input->head == NULL && input->active.packet_route == NULL);
+        assert(! ipv4streamInputHasPending(input) && input->active.packet_route == NULL);
         // Reuse the reader hold while accepting a fresh, full-size read.
         // Its parser takes over any pending release of the previous hold.
         if (input->paused)
@@ -89,7 +100,7 @@ ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer
         return kIpv4StreamInputDrain;
     }
 
-    const size_t               extra = ipv4streamRouteCharge(&batch);
+    const size_t               extra = ipv4streamBatchCharge(&batch);
     const buffer_budget_cost_t cost  = bufferbudgetGetCost(buf);
     if (cost.charge > SIZE_MAX - extra ||
         ! bufferbudgetTryAcquire(&input->budget, (buffer_budget_cost_t) {cost.bytes, cost.charge + extra}))
@@ -97,15 +108,9 @@ ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer
         ipv4streamReleaseBatch(input, &batch);
         return kIpv4StreamInputRejected;
     }
-    batch.cost                  = (buffer_budget_cost_t) {cost.bytes, cost.charge + extra};
-    batch.buf                   = buf;
-    ipv4stream_batch_t *pending = memoryAllocate(sizeof(*pending));
-    *pending                    = batch;
-    if (input->tail != NULL)
-        input->tail->next = pending;
-    else
-        input->head = pending;
-    input->tail = pending;
+    batch.cost = (buffer_budget_cost_t) {cost.bytes, cost.charge + extra};
+    batch.buf  = buf;
+    ipv4stream_batch_queue_t_push(&input->pending, batch);
     return kIpv4StreamInputQueued;
 }
 
@@ -117,19 +122,15 @@ void ipv4streamInputAdvance(ipv4stream_input_t *input, buffer_stream_t *stream)
     assert(settled);
     discard settled;
     ipv4streamReleaseBatch(input, &input->active);
-    if (input->head != NULL)
+    if (ipv4streamInputHasPending(input))
     {
-        ipv4stream_batch_t *next = input->head;
-        input->head              = next->next;
-        if (input->head == NULL)
-            input->tail = NULL;
-        input->active = *next;
-        memoryFree(next);
-        input->active.next = NULL;
+        input->active = ipv4stream_batch_queue_t_pull(&input->pending);
         bufferstreamPush(stream, input->active.buf);
         input->active.buf = NULL;
         return;
     }
+    if (ipv4stream_batch_queue_t_capacity(&input->pending) > kIpv4StreamCachedPendingReads)
+        ipv4stream_batch_queue_t_take(&input->pending, ipv4stream_batch_queue_t_init());
     input->draining = false;
 }
 
@@ -141,7 +142,7 @@ bool ipv4streamInputDefer(ipv4stream_input_t *input, buffer_stream_t *stream, tu
     {
         const size_t bytes  = bufferstreamGetLength(stream);
         const size_t charge = bufferstreamGetCharge(stream);
-        const size_t extra  = ipv4streamRouteCharge(&input->active);
+        const size_t extra  = ipv4streamBatchCharge(&input->active);
         if (bytes > kIpv4StreamDeferredBytes || charge > kIpv4StreamDeferredCharge ||
             extra > kIpv4StreamDeferredCharge - charge)
             return false;

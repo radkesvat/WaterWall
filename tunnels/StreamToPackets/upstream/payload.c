@@ -82,7 +82,7 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         tunnelCloseFrom(t, l, streamtopacketsRetireLine);
         return;
     }
-    if (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || input->head != NULL)
+    if (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || ipv4streamInputHasPending(input))
         streamtopacketsPauseReader(t, l, input);
 }
 

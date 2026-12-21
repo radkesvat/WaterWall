@@ -19,29 +19,37 @@ enum
  * independent packet route and, for heartbeat replies, its carrier route. */
 typedef struct ipv4stream_batch_s
 {
-    struct ipv4stream_batch_s *next;
-    sbuf_t                    *buf;
-    routing_context_t         *packet_route;
-    routing_context_t         *reply_route;
-    buffer_budget_cost_t       cost;
+    sbuf_t              *buf;
+    routing_context_t   *packet_route;
+    routing_context_t   *reply_route;
+    buffer_budget_cost_t cost;
 } ipv4stream_batch_t;
+
+#define i_type ipv4stream_batch_queue_t
+#define i_key  ipv4stream_batch_t
+#define i_opt  c_no_clone
+#include "stc/queue.h"
 
 /* The node owns execution and pressure. A deferred callback lives in the
  * parser slot and is canceled before its carrier detaches. The popped nested
  * batch keeps its charge until its last complete packet has been handed off. */
 typedef struct ipv4stream_input_s
 {
-    ipv4stream_batch_t *head;
-    ipv4stream_batch_t *tail;
-    ipv4stream_batch_t  active;
-    buffer_budget_t     budget;
-    wloop_deferred_t    wake;
-    tunnel_t           *owner;
-    line_t             *carrier;
-    sbuf_t             *ready;
-    bool                draining;
-    bool                paused;
+    ipv4stream_batch_queue_t pending;
+    ipv4stream_batch_t       active;
+    buffer_budget_t          budget;
+    wloop_deferred_t         wake;
+    tunnel_t                *owner;
+    line_t                  *carrier;
+    sbuf_t                  *ready;
+    bool                     draining;
+    bool                     paused;
 } ipv4stream_input_t;
+
+static inline bool ipv4streamInputHasPending(const ipv4stream_input_t *input)
+{
+    return ! ipv4stream_batch_queue_t_is_empty(&input->pending);
+}
 
 typedef enum ipv4stream_input_result_e
 {
