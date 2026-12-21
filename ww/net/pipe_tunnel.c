@@ -17,7 +17,8 @@ typedef struct pipe_pair_s pipe_pair_t;
 
 enum
 {
-    kPipeReplayEntries = 64
+    kPipeReplayEntries    = 64,
+    kPipeCachedRouteSlots = 16
 };
 
 #ifdef WW_PIPE_TUNNEL_TEST_SEAM
@@ -54,10 +55,21 @@ typedef struct pipetunnel_state_s
  * payload, and its identity selects the route among mixed deliveries. */
 typedef struct pipe_route_s
 {
-    struct pipe_route_s *next;
-    sbuf_t              *payload;
-    routing_context_t   *route;
+    sbuf_t            *payload;
+    routing_context_t *route;
 } pipe_route_t;
+
+#define i_type           pipe_route_queue_t
+#define i_key            pipe_route_t
+#define i_opt            c_no_clone
+#define i_keydrop(entry) lineDiscardPayloadRoute((entry)->route)
+#include "stc/queue.h"
+
+/* BufferQueue charges at least the header and alignment per accepted
+ * buffer. Even if every entry has a route, STC's power-of-two ring and
+ * spare slot fit its signed allocation size after buffer admission. */
+_Static_assert(SIZE_MAX / (sizeof(sbuf_t) + kSbufAllocationAlignment) <= PTRDIFF_MAX / (2 * sizeof(pipe_route_t)),
+               "PipeTunnel route ring cannot represent the payload queue");
 
 typedef struct pipe_flow_s
 {
@@ -71,7 +83,7 @@ typedef struct pipe_flow_s
     bool                   resume_pending;
     wloop_deferred_t       wake;
     tunnel_feedback_wait_t delivery;
-    pipe_route_t          *routes, *last_route;
+    pipe_route_queue_t     routes;
     buffer_queue_t         pending;
     close_drain_t          finish;
     pipe_pair_t           *pair;
@@ -266,14 +278,7 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
     pipe_flow_t *incoming = line == pair->owned_line ? &pair->up : &pair->down;
     pipeCancelWake(incoming);
     closeDrainEnd(&incoming->finish);
-    while (incoming->routes != NULL)
-    {
-        pipe_route_t *saved = incoming->routes;
-        incoming->routes    = saved->next;
-        lineDiscardPayloadRoute(saved->route);
-        memoryFree(saved);
-    }
-    incoming->last_route = NULL;
+    pipe_route_queue_t_drop(&incoming->routes);
     bufferqueueDestroy(&incoming->pending);
     pipetunnel_line_state_t *ls = lineGetState(line, pair->wrapper);
     assert(ls->pair == pair);
@@ -502,13 +507,9 @@ static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_conte
     {
         if (route != NULL)
         {
-            pipe_route_t *saved = memoryAllocate(sizeof(*saved));
-            *saved              = (pipe_route_t) {.payload = payload, .route = route};
-            if (flow->last_route == NULL)
-                flow->routes = saved;
-            else
-                flow->last_route->next = saved;
-            flow->last_route = saved;
+            /* Debug admission can replace an ordinary buffer. Match the
+             * queued identity when stream pieces precede this datagram. */
+            pipe_route_queue_t_push(&flow->routes, (pipe_route_t) {.payload = payload, .route = route});
         }
         if (! flow->paused)
             pipeScheduleReplay(flow);
@@ -734,15 +735,14 @@ static void pipeReplay(void *userdata)
 
         sbuf_t            *payload;
         routing_context_t *route = NULL;
-        pipe_route_t      *saved = flow->routes;
-        if (saved != NULL && saved->payload == bufferqueueFront(&flow->pending))
+        if (! pipe_route_queue_t_is_empty(&flow->routes) &&
+            pipe_route_queue_t_front(&flow->routes)->payload == bufferqueueFront(&flow->pending))
         {
-            payload      = bufferqueuePopFront(&flow->pending);
-            flow->routes = saved->next;
-            if (flow->routes == NULL)
-                flow->last_route = NULL;
-            route = saved->route;
-            memoryFree(saved);
+            payload = bufferqueuePopFront(&flow->pending);
+            route   = pipe_route_queue_t_pull(&flow->routes).route;
+            if (pipe_route_queue_t_is_empty(&flow->routes) &&
+                pipe_route_queue_t_capacity(&flow->routes) >= kPipeCachedRouteSlots)
+                pipe_route_queue_t_take(&flow->routes, pipe_route_queue_t_init());
         }
         else
             payload = tunnelPopStreamPiece(line, flow == &pair->up, &flow->pending);

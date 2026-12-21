@@ -1701,24 +1701,37 @@ static void pipeRunStalledDrain(void)
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
-static atomic_uint g_pipe_datagrams;
+enum
+{
+    kPipeParkedInputs = 18,
+    kPipeStreamIndex  = 6
+};
+static atomic_uint g_pipe_parked_deliveries;
 
-static void pipeTestDatagram(tunnel_t *t, line_t *line, sbuf_t *payload)
+static void pipeCheckParkedPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
     discard                  t;
-    unsigned                 n     = atomicAddExplicit(&g_pipe_datagrams, 1, memory_order_relaxed);
+    unsigned                 n     = atomicAddExplicit(&g_pipe_parked_deliveries, 1, memory_order_relaxed);
     const routing_context_t *route = lineGetRoutingContext(line);
-    require(n < 2 && sbufGetLength(payload) == n && route->local_listener_port == 100 + n &&
-                route->peer_source_port == 200 + n && route->src_ctx.port == 300 + n &&
-                route->dest_ctx.port == 400 + n && route->src_ctx.domain != NULL &&
-                stringCompare(route->src_ctx.domain, n ? "b.test" : "a.test") == 0 && route->dest_ctx.domain != NULL &&
-                stringCompare(route->dest_ctx.domain, n ? "d.test" : "c.test") == 0 &&
-                ! route->dest_ctx.domain_constant && ! route->src_ctx.domain_constant && route->dest_ctx.proto_udp,
-            "parked datagram lost its own names, ports, offer or boundary");
+    require(n < kPipeParkedInputs && sbufGetLength(payload) == (n == 0 ? 0U : 1U) &&
+                (n == 0 || sbufGetRawPtr(payload)[0] == n),
+            "mixed pipe replay lost payload order or the empty datagram");
+    if (n == kPipeStreamIndex)
+        require(route->local_listener_port == 443 && route->peer_source_port == 53000,
+                "stream input consumed a parked datagram's route");
+    else
+        require(route->local_listener_port == 100 + n && route->peer_source_port == 200 + n &&
+                    route->src_ctx.port == 300 + n && route->dest_ctx.port == 400 + n &&
+                    route->src_ctx.domain != NULL &&
+                    stringCompare(route->src_ctx.domain, n % 2 ? "b.test" : "a.test") == 0 &&
+                    route->dest_ctx.domain != NULL &&
+                    stringCompare(route->dest_ctx.domain, n % 2 ? "d.test" : "c.test") == 0 &&
+                    ! route->dest_ctx.domain_constant && ! route->src_ctx.domain_constant && route->dest_ctx.proto_udp,
+                "parked datagram lost its own names, ports or offer");
     lineReuseBuffer(line, payload);
 }
 
-static void pipeSendDatagrams(void *worker, void *arg1, void *arg2, void *arg3)
+static void pipeSendMixedPayloads(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard                      arg2;
     discard                      arg3;
@@ -1726,22 +1739,25 @@ static void pipeSendDatagrams(void *worker, void *arg1, void *arg2, void *arg3)
     bool                         upstream = ((worker_t *) worker)->wid == 0;
     line_t                      *line     = upstream ? fixture->borrowed : fixture->owned;
     routing_context_t           *route    = lineGetRoutingContext(line);
-    for (unsigned n = 0; n < 2; ++n)
+    /* A stream between routed datagrams must leave the next route in
+     * place, including after the parked queue grows. */
+    for (unsigned n = 0; n < kPipeParkedInputs; ++n)
     {
         char src[] = "a.test", dst[] = "c.test";
-        src[0] += n;
-        dst[0] += n;
+        src[0] += n % 2;
+        dst[0] += n % 2;
         addresscontextDomainSetConstMem(&route->src_ctx, src, 6);
         addresscontextDomainSetConstMem(&route->dest_ctx, dst, 6);
         route->local_listener_port = 100 + n;
         route->peer_source_port    = 200 + n;
         route->src_ctx.port        = 300 + n;
         route->dest_ctx.port       = 400 + n;
-        addresscontextSetTransportOffer(&route->dest_ctx, kAddressContextTransportUdp);
+        addresscontextSetTransportOffer(
+            &route->dest_ctx, n == kPipeStreamIndex ? kAddressContextTransportTcp : kAddressContextTransportUdp);
         sbuf_t *payload = sbufCreate(1);
-        sbufSetLength(payload, n);
+        sbufSetLength(payload, n == 0 ? 0 : 1);
         if (n)
-            sbufGetMutablePtr(payload)[0] = 1;
+            sbufGetMutablePtr(payload)[0] = (uint8_t) n;
         if (upstream)
             tunnelNextUpstreamPayload(fixture->previous, line, payload);
         else
@@ -1756,24 +1772,31 @@ static void pipeRunParkedDatagrams(bool upstream)
     pipeMessageCaseSetup(&fixture);
     const wid_t sender   = upstream ? 0 : 1;
     const wid_t receiver = upstream ? 1 : 0;
-    atomicStoreRelaxed(&g_pipe_datagrams, 0);
-    fixture.child->fnPayloadU    = pipeTestDatagram;
-    fixture.previous->fnPayloadD = pipeTestDatagram;
+    atomicStoreRelaxed(&g_pipe_parked_deliveries, 0);
+    fixture.child->fnPayloadU    = pipeCheckParkedPayload;
+    fixture.previous->fnPayloadD = pipeCheckParkedPayload;
     fixture.child->fnPauseU = fixture.child->fnResumeU = pipeRequireLiveSource;
     fixture.previous->fnPauseD = fixture.previous->fnResumeD = pipeRequireLiveSource;
     pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
     pipeWaitForQueue(sender);
-    pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
+    pipeOnWorker(sender, pipeSendMixedPayloads, &fixture, NULL);
     pipeWaitForQueue(receiver);
-    require(atomicLoadRelaxed(&g_pipe_datagrams) == 0, "receiver ignored Pause on datagrams");
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0, "receiver ignored Pause on datagrams");
     pipeOnWorker(receiver, pipeSetReceiverBlocked, &fixture, &fixture);
     pipeResumeReceiver(receiver, &fixture);
-    require(atomicLoadRelaxed(&g_pipe_datagrams) == 0, "blocked receiver lost the empty datagram");
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0, "blocked receiver lost the empty datagram");
     pipeOnWorker(receiver, pipeSetReceiverBlocked, &fixture, NULL);
     pipeWaitForTurn(receiver);
     pipeWaitForQueue(sender);
-    require(atomicLoadRelaxed(&g_pipe_datagrams) == 2, "parked empty or nonempty datagram was lost");
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs, "parked payload was lost");
+
+    /* Leave another batch parked for owner-worker cleanup. */
+    pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
+    pipeWaitForQueue(sender);
+    pipeOnWorker(sender, pipeSendMixedPayloads, &fixture, NULL);
+    pipeWaitForQueue(receiver);
     pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs, "Stop delivered a parked payload");
 }
 
 void testPipePausedReceiverReplay(void)
