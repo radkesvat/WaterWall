@@ -63,6 +63,9 @@ struct packet_affinity_s
     size_t                  charge;
     unsigned                packets;
     unsigned                workers;
+    /* All destinations reuse empty records under the admission lock.
+     * The packet limit bounds queued, executing and idle records together. */
+    packet_affinity_record_t     *free_records;
     log_rate_limiter_t            capacity_drops;
     packet_affinity_drop_sample_t last_capacity_drop;
     packet_affinity_queue_t queues[];
@@ -93,13 +96,15 @@ static void packetAffinityLogCapacityDrop(const packet_affinity_t *affinity, log
 
 static void packetAffinityReleaseRecord(packet_affinity_t *affinity, packet_affinity_record_t *record)
 {
+    routingcontextReset(&record->route);
+    record->buf = NULL;
     mutexLock(&affinity->lock);
     assert(affinity->packets > 0 && affinity->charge >= record->charge);
     --affinity->packets;
     affinity->charge -= record->charge;
+    record->next           = affinity->free_records;
+    affinity->free_records = record;
     mutexUnlock(&affinity->lock);
-    routingcontextReset(&record->route);
-    memoryFree(record);
 }
 
 static void packetAffinityCancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
@@ -259,6 +264,12 @@ void packetAffinityDestroy(packet_affinity_t *affinity)
         }
     }
     assert(affinity->packets == 0 && affinity->charge == 0);
+    while (affinity->free_records != NULL)
+    {
+        packet_affinity_record_t *record = affinity->free_records;
+        affinity->free_records           = record->next;
+        memoryFree(record);
+    }
     packetAffinityLogCapacityDrop(
         affinity, logRateLimiterFlush(&affinity->capacity_drops), affinity->last_capacity_drop);
     deviceFragAffinityDestroy(affinity->fragments);
@@ -302,12 +313,16 @@ static void packetAffinityPublish(packet_affinity_t *affinity, line_t *source_li
         lineReuseBuffer(source_line, buf);
         return;
     }
-    packet_affinity_record_t *record = memoryAllocate(sizeof(*record));
-    *record                          = (packet_affinity_record_t) {
-                                 .buf    = buf,
-                                 .charge = charge,
-                                 .token  = token,
-                                 .route  = staged_route == NULL ? routingcontextSnapshot(route) : *staged_route,
+    packet_affinity_record_t *record = affinity->free_records;
+    if (record != NULL)
+        affinity->free_records = record->next;
+    else
+        record = memoryAllocate(sizeof(*record));
+    *record = (packet_affinity_record_t) {
+        .buf    = buf,
+        .charge = charge,
+        .token  = token,
+        .route  = staged_route == NULL ? routingcontextSnapshot(route) : *staged_route,
     };
     memoryFree(staged_route);
     if (queue->tail != NULL)

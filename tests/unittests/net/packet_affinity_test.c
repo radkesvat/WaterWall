@@ -339,6 +339,7 @@ static void caseSettlement(unsigned mode)
     {
         /* Admission closes before execution; cleanup runs on a foreign thread
          * identity and must not invoke the decoder or borrow either pool. */
+        submitRoutedPacket(&fixture, 1, makePacket(6, 2, false, false));
         workerMessagesCloseAdmission(&fixture.env.workers[2]);
         testWorkerUnbindWID();
         workerMessagesCleanupPending(&fixture.env.workers[2]);
@@ -359,6 +360,20 @@ static void caseSettlement(unsigned mode)
     }
     twfRequire(fixture.delivered == (mode == 3 ? 1U : 0U),
                "refused/canceled/bypassed-target packet reached a continuation");
+    if (mode == 1)
+    {
+        /* Reuse both canceled records on different destinations. A stale
+         * link would let the first worker consume the second worker's packet. */
+        fixture.check_routes = true;
+        submitRoutedPacket(&fixture, 0, makePacket(17, 1, false, false));
+        submitRoutedPacket(&fixture, 1, makePacket(17, 3, false, false));
+        tosPumpWorker(&fixture.env, 1);
+        twfRequire(fixture.delivered == 1 && fixture.last_wid == 1 && ! fixture.requested,
+                   "reused packet inherited a canceled route, checksum request or queue link");
+        tosPumpWorker(&fixture.env, 3);
+        twfRequire(fixture.delivered == 2 && fixture.last_wid == 3 && ! fixture.requested,
+                   "canceled packet state crossed destination queues");
+    }
     tunnelDestroy(previous);
     tunnelDestroy(next);
     teardown(&fixture);
@@ -437,13 +452,15 @@ static void caseBoundsAndQuantum(void)
                    strstr(capacity_logs, "last_packet_bytes=36") && strstr(capacity_logs, "last_queued_packets=512") &&
                    strstr(capacity_logs, "packet_limit=512"),
                "packet-count refusal omitted action, sampled evidence or effective bound");
+    /* A popped record still occupies its slot until the continuation returns. */
+    fixture.nested = identifiedPacket(2, 514);
     tosPumpWorker(&fixture.env, 2);
     twfRequire(fixture.delivered == 512 && posts == 2, "drain did not yield after its packet quantum");
     twfRequire(fixture.batch_begins == 2 && fixture.batch_ends == 2, "each quantum needs its own packet batch");
     for (unsigned i = 0; i < 512; ++i)
         twfRequire(fixture.ids[i] == i, "yield reordered accepted packets");
     teardown(&fixture);
-    twfRequire(strstr(capacity_logs, "total_drops=2") != NULL,
+    twfRequire(strstr(capacity_logs, "total_drops=3") != NULL,
                "suppressed capacity refusals were lost instead of reported by the final summary");
 
     setup(&fixture, 4);
