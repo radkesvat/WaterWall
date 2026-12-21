@@ -5,7 +5,9 @@
 #include "wloop_internal.h"
 
 /* There is one route per whole datagram, including a prepared head which
- * still awaits a grant. A split stream always uses the live line context. */
+ * still awaits a grant. A split stream always uses the live line context.
+ * This linked route FIFO was faster than an STC queue for bursts of 1 and
+ * 128 packets in the benchmarks. See tests/benchmarks/README.md. */
 struct traffic_shaper_route_s
 {
     routing_context_t       route;

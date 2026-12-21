@@ -30,6 +30,8 @@ typedef struct packet_affinity_record_s
     routing_context_t                route;
 } packet_affinity_record_t;
 
+/* In packet burst benchmarks, linked FIFOs with shared record reuse were
+ * faster than per-destination STC deques. See tests/benchmarks/README.md. */
 typedef struct packet_affinity_queue_s
 {
     packet_affinity_t        *affinity;

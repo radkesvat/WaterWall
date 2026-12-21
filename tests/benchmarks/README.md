@@ -124,6 +124,55 @@ controls stayed within the 1 ns regression allowance. The ring keeps one
 slot empty, so at power-of-two depths starting at four it can reserve
 twice as many slots. Direct writes still require no queue allocation.
 
+## Carrier indexes and queued records
+
+These are local Release comparisons against `6f7f6bd03` on a Linux x64
+guest (Ryzen 9 7900X, GCC 11.4). Each candidate ran separately on one
+pinned CPU with alternating order. The registry used the production preset.
+Other comparisons used temporary drivers built from the native fixtures.
+The table gives median nanoseconds per operation in the listed order.
+The workloads isolate queue or lookup costs and exclude network throughput.
+
+| Decision and workload | Baseline | Candidate |
+| --- | ---: | ---: |
+| **Keep** IPv4 input ring, admit and consume 1 / 16 reads | 47.76 / 59.56 | 47.39 / 49.43 |
+| **Keep** shared packet-affinity record reuse, local / one remote / three remote destinations | 85.10 / 90.95 / 119.29 | 82.79 / 90.39 / 117.45 |
+| **Defer** per-destination STC deques for the same affinity paths | 85.10 / 90.95 / 119.29 | 88.45 / 102.31 / 125.59 |
+| **Keep** StreamToPackets ID lookup, 1 / 4 / 16 / 64 carriers | 6.59 / 6.65 / 8.70 / 24.13 | 6.55 / 8.25 / 8.26 / 8.15 |
+| **Keep** vector selection with precomputed line keys, same pools | 9.44 / 25.94 / 61.08 / 171.64 | 9.34 / 21.25 / 48.84 / 132.56 |
+| **Keep** Credit Mux tail, schedule and cancel equal deadlines for 1 / 16 / 256 parents | 54.89 / 11.24 / 214.52 | 55.29 / 7.04 / 4.76 |
+| **Keep** TLS shaping rings, immediate client 8 / delayed server 8 / delayed server 1,024 records | 33.77 / 48.47 / 45.62 | 26.03 / 36.92 / 31.05 |
+| **Keep** inline first UDP datagram plus ring, hold and pop 1 / 2 / 16 datagrams | 45.73 / 44.03 / 41.62 | 43.71 / 43.44 / 42.86 |
+| **Keep** WireGuardServer inner output, offer and drain 2 / 64 / 256 packets | 707.86 / 122.21 / 121.98 | 717.28 / 120.59 / 119.80 |
+| **Keep** WireGuardServer ingress replies, same depths | 735.21 / 171.68 / 173.48 | 739.83 / 172.11 / 171.57 |
+| **Defer** traffic shaper route ring, 1 / 128 packets and 8 stream buffers | 299.93 / 171.83 / 150.54 | 306.49 / 183.61 / 153.13 |
+| **Keep** PipeTunnel route ring, park and pop 1 / 16 datagrams | 48.37 / 45.60 | 42.20 / 42.61 |
+
+- Seven pairs measured thread CPU time for IPv4, UDP and PipeTunnel over
+  1,048,576 reads per size after 1,000 warm-up bursts. Inputs were 64 bytes
+  with numeric routes, including one empty datagram in each PipeTunnel burst
+  of 16. The PipeTunnel comparison excluded worker messaging and dispatch.
+  IPv4 and PipeTunnel won every burst pair. UDP won every singleton pair
+  but lost 3% at depth 16, within the 5% control allowance.
+- Seven pairs used 262,144 Credit Mux schedule/cancel operations per size.
+  At 256 parents, increasing deadlines fell from 254 to 46 ns. Mixed and
+  decreasing deadlines remained within the control allowance. The tail
+  keeps constant-time cancellation without a second scheduling index.
+- Five pairs timed one million registry calls per size. Winner checksums
+  matched. Both operations won all pairs at 16 and 64 carriers. Four-carrier
+  lookup cost 1.60 ns more, within the 2 ns allowance. A separate two-second
+  contention check verified progress for both readers and the writer.
+- Five pairs timed 131,072 deferred WireGuardServer packets per case.
+  Offers improved in three of four 64/256-packet cases. Full offer and drain
+  times stayed within the 5% allowance, including shallow queues.
+- Six rounds measured elapsed time for packet affinity, TLS and the shaper.
+  Affinity rotated all six variant orders over 2,048 bursts of 512 local,
+  512 remote or 510 distributed packets, with four logical workers on one
+  thread. The median paired geometric mean fell 2.1% with reuse and rose
+  7.1% with deques. TLS used 524,288 synthetic 256-byte records per case
+  and fell 26.2% across the three paths. The shaper used 262,144 records
+  per case and rose 3.6% across its two packet paths.
+
 ## WireGuardClient queue budget measurements
 
 Three alternating pairs (`A/B`, `B/A`, `A/B`, fresh process per sample)
