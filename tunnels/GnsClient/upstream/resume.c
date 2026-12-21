@@ -1,6 +1,6 @@
 #include "GnsClient/structure.h"
 
-void gnsclientTunnelUpStreamResume(tunnel_t *t, line_t *line)
+void gnsclientTunnelUpstreamResume(tunnel_t *t, line_t *line)
 {
     gnsEndpointSetApplicationPaused(t, line, false);
 }

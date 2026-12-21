@@ -167,16 +167,16 @@ void routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_
 {
     if (datagrams)
         tunnelSnapshotPayloadRoute(t, line, applySelection);
-    tunnelSelectUpStreamInit(t, line, entry);
+    tunnelSelectUpstreamInit(t, line, entry);
     if (input->pending_pause)
     {
         input->pending_pause = false;
-        tunnelUpStreamPause(entry, line);
+        tunnelUpstreamPause(entry, line);
     }
 
     sbuf_t *stream = routerinputDetachFirst(input);
     if (stream != NULL)
-        tunnelUpStreamPayload(entry, line, stream);
+        tunnelUpstreamPayload(entry, line, stream);
     else
     {
         sbuf_t *out;
@@ -185,7 +185,7 @@ void routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_
             routing_context_t live = line->routing_context;
             line->routing_context  = takeRoute(input);
             applySelection(&line->routing_context, &live);
-            tunnelUpStreamPayload(entry, line, out);
+            tunnelUpstreamPayload(entry, line, out);
             routingcontextReset(&line->routing_context);
             line->routing_context = live;
         }

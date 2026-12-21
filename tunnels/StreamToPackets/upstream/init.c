@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void streamtopacketsTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     streamtopackets_lstate_t *line_ls = lineGetState(l, t);
 
@@ -22,5 +22,5 @@ void streamtopacketsTunnelUpStreamInit(tunnel_t *t, line_t *l)
     // A selected write may originate on another worker. Its registry token
     // names this immutable route until Finish retires the association.
     line_ls->writer.route = lineCapturePayloadRoute(l);
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

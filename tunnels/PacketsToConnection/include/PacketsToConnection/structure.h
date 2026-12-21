@@ -317,18 +317,18 @@ void ptcTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ptcTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ptcTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void ptcTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void ptcTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void ptcTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcTunnelUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void ptcTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void ptcTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void ptcTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ptcTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void ptcTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void ptcTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void ptcTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void ptcTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ptcTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void ptcTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 /* Initializes state and retains one line reference until LinestateDestroy. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb);

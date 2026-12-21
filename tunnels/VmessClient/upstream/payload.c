@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void vmessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessclient_tstate_t *ts     = tunnelGetState(t);
     vmessclient_lstate_t *ls     = lineGetState(l, t);

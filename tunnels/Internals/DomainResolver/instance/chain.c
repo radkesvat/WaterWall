@@ -71,7 +71,7 @@ static tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
         return NULL;
     ((domainresolver_dns_head_t *) tunnelGetState(head))->owner = owner;
     head->fnEstD                                                = domainresolverDnsHeadEst;
-    head->fnFinD                                                = domainresolverDnsHeadFinish;
+    head->fnFinishD                                             = domainresolverDnsHeadFinish;
     head->fnPayloadD                                            = domainresolverDnsHeadPayload;
     head->fnPauseD                                              = domainresolverDnsHeadPause;
     head->fnResumeD                                             = domainresolverDnsHeadResume;

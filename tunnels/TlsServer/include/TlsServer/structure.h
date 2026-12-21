@@ -50,7 +50,7 @@ typedef struct tlsserver_lstate_s
     wtimer_t                       *handshake_deadline_timer;
     wtimer_t                       *shaping_output_timer;
     wloop_deferred_t                output_wake;
-    tunnel_feedback_t               release;
+    tunnel_feedback_wait_t          release;
     fallback_replay_t               fallback;
     buffer_budget_t                 fallback_budget;
     buffer_stream_t                 fallback_probe;
@@ -107,17 +107,17 @@ WW_EXPORT api_result_t tlsserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void tlsserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void tlsserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tlsserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void tlsserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void tlsserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void tlsserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tlsserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void tlsserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
+void tlsserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void tlsserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void tlsserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void tlsserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tlsserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void tlsserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 bool tlsserverLinestateInitialize(tlsserver_lstate_t *ls, SSL_CTX *ssl_ctx, buffer_pool_t *pool,
                                   const tlsrecordshaping_config_t *record_shaping, bool verbose);

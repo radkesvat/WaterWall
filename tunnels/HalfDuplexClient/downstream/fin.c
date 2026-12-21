@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
+void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *child)
 {
     halfduplexclient_pair_t *pair   = halfduplexclientGetPair(t, child);
     const bool               upload = child == pair->upload;
@@ -29,13 +29,13 @@ void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
     }
     if (pair->main == NULL)
     {
-        if ((pair->upload == NULL && pair->download == NULL) || pair->intro == kHalfDuplexIntroPending)
+        if ((pair->upload == NULL && pair->download == NULL) || pair->intro_phase == kHalfDuplexIntroPending)
             halfduplexclientEndPair(pair, NULL);
         else
             halfduplexclientSchedulePump(pair);
         return;
     }
-    if (upload && pair->intro == kHalfDuplexUploadIntroSent)
+    if (upload && pair->intro_phase == kHalfDuplexBothIntrosPrepared)
     {
         // Retiring upload releases only its own hold. Keep the download
         // attached for the response tail and repeated read notifications.

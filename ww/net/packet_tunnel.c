@@ -55,23 +55,23 @@ bool packettunnelCanEnqueueDownstreamInline(const tunnel_t *producer, const line
            sink->node != NULL && sink->node->layer_group == kNodeLayer3 &&
            (sink->node->flags & kNodeFlagPacketPayloadEnqueueOnly) != 0 &&
            tunnelchainIsWorkerPacketLine(producer->chain, packet_line) && lineIsOnCurrentWorker(packet_line) &&
-           tunnelIsActiveForLine(sink, packet_line);
+           tunnelIsEnabledForLine(sink, packet_line);
 }
 
-static void packettunnelDefaultUpStreamEst(tunnel_t *self, line_t *line)
+static void packettunnelDefaultUpstreamEst(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamEst(self, line);
+    tunnelNextUpstreamEst(self, line);
 }
 
-static void packettunnelDefaultDownStreamInit(tunnel_t *self, line_t *line)
+static void packettunnelDefaultDownstreamInit(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL);
-    tunnelPrevDownStreamInit(self, line);
+    tunnelPrevDownstreamInit(self, line);
 }
 
 // Default upstream payload function
-static void packettunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static void packettunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     discard self;
     discard line;
@@ -81,7 +81,7 @@ static void packettunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbu
 }
 
 // Default downstream payload function
-static void packettunnelDefaultDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static void packettunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     discard self;
     discard line;
@@ -132,10 +132,10 @@ tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_siz
 
     // Packet lifecycle callbacks pass through in both directions. Dispatch checks the exact line's role.
     // Payload handling remains mandatory in both directions and fails loudly until overridden.
-    t->fnEstU     = packettunnelDefaultUpStreamEst;
-    t->fnInitD    = packettunnelDefaultDownStreamInit;
-    t->fnPayloadU = packettunnelDefaultUpStreamPayload;
-    t->fnPayloadD = packettunnelDefaultDownStreamPayload;
+    t->fnEstU     = packettunnelDefaultUpstreamEst;
+    t->fnInitD    = packettunnelDefaultDownstreamInit;
+    t->fnPayloadU = packettunnelDefaultUpstreamPayload;
+    t->fnPayloadD = packettunnelDefaultDownstreamPayload;
 
     return t;
 }
@@ -158,8 +158,8 @@ bool packettunnelConfigureLifecycleAnchor(tunnel_t *t, const char *name, TunnelF
     t->fnInitD   = packettunnelLifecycleAnchorAbsorb;
     t->fnEstU    = packettunnelLifecycleAnchorAbsorb;
     t->fnEstD    = packettunnelLifecycleAnchorAbsorb;
-    t->fnFinU    = packettunnelLifecycleAnchorUpstreamFinish;
-    t->fnFinD    = packettunnelLifecycleAnchorDownstreamFinish;
+    t->fnFinishU = packettunnelLifecycleAnchorUpstreamFinish;
+    t->fnFinishD = packettunnelLifecycleAnchorDownstreamFinish;
     t->fnPauseU  = packettunnelLifecycleAnchorAbsorb;
     t->fnPauseD  = packettunnelLifecycleAnchorAbsorb;
     t->fnResumeU = packettunnelLifecycleAnchorAbsorb;
@@ -176,12 +176,12 @@ bool packettunnelLifecycleAnchorBind(tunnel_t *t)
     if (anchor->direction == kPacketLifecycleAnchorPublishUpstream)
     {
         anchor->publication_tunnel   = t->next;
-        anchor->publication_callback = t->next != NULL && t->next->fnPayloadU != NULL ? tunnelUpStreamPayload : NULL;
+        anchor->publication_callback = t->next != NULL && t->next->fnPayloadU != NULL ? tunnelUpstreamPayload : NULL;
     }
     else
     {
         anchor->publication_tunnel   = t->prev;
-        anchor->publication_callback = t->prev != NULL && t->prev->fnPayloadD != NULL ? tunnelDownStreamPayload : NULL;
+        anchor->publication_callback = t->prev != NULL && t->prev->fnPayloadD != NULL ? tunnelDownstreamPayload : NULL;
     }
 
     return anchor->publication_tunnel != NULL && anchor->publication_callback != NULL;

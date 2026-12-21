@@ -148,9 +148,9 @@ static void speedlimitForward(void *context, sbuf_t *buffer)
     speedlimit_direction_t *direction = context;
     speedlimit_lstate_t    *state     = direction->state;
     if (direction->upstream)
-        tunnelNextUpStreamPayload(state->tunnel, state->line, buffer);
+        tunnelNextUpstreamPayload(state->tunnel, state->line, buffer);
     else
-        tunnelPrevDownStreamPayload(state->tunnel, state->line, buffer);
+        tunnelPrevDownstreamPayload(state->tunnel, state->line, buffer);
 }
 
 static void speedlimitPressure(void *context, bool paused)
@@ -160,16 +160,16 @@ static void speedlimitPressure(void *context, bool paused)
     if (direction->upstream)
     {
         if (paused)
-            tunnelPrevDownStreamPause(state->tunnel, state->line);
+            tunnelPrevDownstreamPause(state->tunnel, state->line);
         else
-            tunnelPrevDownStreamResume(state->tunnel, state->line);
+            tunnelPrevDownstreamResume(state->tunnel, state->line);
     }
     else
     {
         if (paused)
-            tunnelNextUpStreamPause(state->tunnel, state->line);
+            tunnelNextUpstreamPause(state->tunnel, state->line);
         else
-            tunnelNextUpStreamResume(state->tunnel, state->line);
+            tunnelNextUpstreamResume(state->tunnel, state->line);
     }
 }
 

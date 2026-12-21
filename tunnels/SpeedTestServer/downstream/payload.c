@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
     discard l;

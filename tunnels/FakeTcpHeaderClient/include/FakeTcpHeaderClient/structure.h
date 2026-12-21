@@ -20,5 +20,5 @@ typedef struct faketcpheaderclient_tstate_s
 
 WW_EXPORT tunnel_t *faketcpheaderclientCreate(node_t *node);
 
-void faketcpheaderclientUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void faketcpheaderclientDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void faketcpheaderclientUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void faketcpheaderclientDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

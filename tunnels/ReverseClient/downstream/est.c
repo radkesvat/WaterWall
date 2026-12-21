@@ -2,18 +2,13 @@
 
 #include "loggers/network_logger.h"
 
-void reverseclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
     reverseclient_pair_t         *pair   = ((reverseclient_lstate_t *) lineGetState(l, t))->pair;
     reverseclient_worker_state_t *worker = &ts->workers[lineGetWID(l)];
 
-    if (pair->closing)
-        return;
-    lineMarkEstablished(l);
-    if (l == pair->destination_line)
-        return;
-    if (pair->phase != kReverseClientPairConnecting)
+    if (pair->closing || l == pair->destination_line || pair->phase != kReverseClientPairConnecting)
     {
         return;
     }

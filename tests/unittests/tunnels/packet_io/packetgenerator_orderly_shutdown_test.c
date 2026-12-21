@@ -89,14 +89,14 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->sender, fixture->next);
 
-    fixture->sender->fnEstD    = packetgeneratorTunnelDownStreamEst;
-    fixture->sender->fnPauseD  = packetgeneratorTunnelDownStreamPause;
-    fixture->sender->fnResumeD = packetgeneratorTunnelDownStreamResume;
-    fixture->sender->fnFinD    = packetgeneratorTunnelDownStreamFinish;
+    fixture->sender->fnEstD    = packetgeneratorTunnelDownstreamEst;
+    fixture->sender->fnPauseD  = packetgeneratorTunnelDownstreamPause;
+    fixture->sender->fnResumeD = packetgeneratorTunnelDownstreamResume;
+    fixture->sender->fnFinishD = packetgeneratorTunnelDownstreamFinish;
     tunnel_t *path[]           = {fixture->sender, fixture->next};
     fixture->chain             = twfChainCreate(path, ARRAY_SIZE(path), true);
     fixture->packet_line       = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
-    tunnelNextUpStreamInit(fixture->sender, fixture->packet_line);
+    tunnelNextUpstreamInit(fixture->sender, fixture->packet_line);
 
     packetgenerator_tstate_t *state = tunnelGetState(fixture->sender);
     state->duration_ms              = kTestDurationMs;
@@ -136,7 +136,7 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
 static void fixtureTeardown(packetgenerator_fixture_t *fixture)
 {
     packetgeneratorTunnelOnWorkerQuiesce(fixture->sender, 0, wwLifecycleProcessShutdown());
-    twfRequire(! linePendingDispatchCount(fixture->packet_line), "packet dispatcher retained work");
+    twfRequire(! lineRunnableEventCount(fixture->packet_line), "packet dispatcher retained work");
     twfRequire(lineIsAlive(fixture->packet_line), "worker released its packet line");
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->next);
@@ -187,7 +187,7 @@ static void caseDownstreamFinishCancelsPendingTimer(void)
     twfRequire(slot->timer != NULL, "the pending packet must have armed its timer");
     twfRequireEqualU32((uint32_t) fixture.env.loop->ntimers, 1, "the worker loop must own the pending timer");
 
-    tunnelPrevDownStreamFinish(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamFinish(fixture.next, fixture.packet_line);
 
     tosRequireNoProcessApiCall();
     twfRequire(slot->stopped, "downstream Finish must stop this worker");
@@ -213,8 +213,8 @@ static void finishSenderDuringPayload(tunnel_t *next, line_t *l, sbuf_t *buf)
 {
     twfNextPayload(next, l, buf);
     for (unsigned i = 0; i < g_feedback_count; ++i)
-        tunnelPrevDownStreamEst(next, l);
-    tunnelPrevDownStreamFinish(next, l);
+        tunnelPrevDownstreamEst(next, l);
+    tunnelPrevDownstreamFinish(next, l);
 }
 
 static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_packet)
@@ -246,7 +246,7 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
     twfRequireEqualU32(atomicLoadRelaxed(&state->completed_workers), 0, "producer completed before delayed Finish");
     if (feedback >= kTunnelDispatchQuantum)
     {
-        twfRequire(! slot->stopped && linePendingDispatchCount(fixture.packet_line) != 0,
+        twfRequire(! slot->stopped && lineRunnableEventCount(fixture.packet_line) != 0,
                    "Finish did not span a dispatch turn");
         discard wloopProcessEvents(fixture.env.loop, 0);
     }
@@ -273,9 +273,9 @@ static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
     if (twfTrace(next)->next_payload == 1)
     {
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-            tunnelPrevDownStreamEst(next, packet);
-        tunnelPrevDownStreamPause(next, packet);
-        tunnelPrevDownStreamPause(next, packet);
+            tunnelPrevDownstreamEst(next, packet);
+        tunnelPrevDownstreamPause(next, packet);
+        tunnelPrevDownstreamPause(next, packet);
     }
 }
 
@@ -289,17 +289,17 @@ static void casePauseAndResume(bool stop)
     slot->packet_index_begin              = 0;
     state->schedule_start_ms              = 0;
     fixture.next->fnPayloadU              = pauseFromFirstPacket;
-    tunnelPrevDownStreamPause(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamPause(fixture.next, fixture.packet_line);
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "startup ignored an early Pause");
-    tunnelPrevDownStreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownStreamResume(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer sent ahead of queued Pause");
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer resumed without permission");
-    tunnelPrevDownStreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownStreamResume(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
     if (stop)
         packetgeneratorTunnelOnWorkerQuiesce(fixture.sender, 0, wwLifecycleProcessShutdown());
     discard wloopProcessEvents(fixture.env.loop, 0);

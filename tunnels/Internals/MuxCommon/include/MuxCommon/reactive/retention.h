@@ -20,8 +20,8 @@ static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, line_t *chil
     };
     const size_t cost = sbufGetQueueCharge(buf);
     if (batch->submitted >= kMaxDeliveries || cost > kMaxCharge - batch->charge ||
-        ! tunnelPayloadFits(child, upstream, buf) ||
-        (tunnelPayloadPending(child, upstream) && ! tunnelDispatchHasFeedback(child)))
+        ! tunnelPayloadFitsQueue(child, upstream, buf) ||
+        (tunnelPayloadPending(child, upstream) && ! tunnelDispatchHasRunnableEntries(child)))
         return false;
     ++batch->submitted;
     batch->charge += cost;

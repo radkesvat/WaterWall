@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void loggertunnelTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void loggertunnelTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
-    tunnelPrevDownStreamResume(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }

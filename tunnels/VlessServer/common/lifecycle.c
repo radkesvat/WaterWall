@@ -47,7 +47,7 @@ void vlessserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
     const bool tcp = ls->phase == kVlessServerPhaseTcp;
     vlessserverCleanup(t, l);
     if (tcp)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
 }
 
 void vlessserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
@@ -56,7 +56,7 @@ void vlessserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
     const bool                  client = ls->line_kind == kVlessServerLineKindClient;
     vlessserverCleanup(t, l);
     if (client)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 
 void vlessserverCloseLineBidirectional(tunnel_t *t, line_t *l)

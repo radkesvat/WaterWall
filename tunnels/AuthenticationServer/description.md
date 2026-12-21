@@ -1979,7 +1979,7 @@ previous tunnel.
 
 Producer envelopes execute store mutations before reads under their selected state lock. Correlate replies by ID;
 response order need not match input order. On upstream payload, it buffers bytes, extracts every complete outer message, processes each contained request frame,
-and sends one combined response message downstream with `tunnelPrevDownStreamPayload()`.
+and sends one combined response message downstream with `tunnelPrevDownstreamPayload()`.
 
 The server borrows the stream. Upstream `Finish` detaches the subscription,
 invalidates the session, cancels deferred output and releases parser and

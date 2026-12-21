@@ -34,11 +34,11 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
         }
 
         sbufSetLength(data_buf, n);
-        tunnelPrevDownStreamPayload(t, l, data_buf);
+        tunnelPrevDownstreamPayload(t, l, data_buf);
     }
 }
 
-void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsclient_tstate_t *ts = tunnelGetState(t);
     tlsclient_lstate_t *ls = lineGetState(l, t);
@@ -51,7 +51,7 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->takeover_phase == kTlsClientTakeoverDrain || ls->takeover_phase == kTlsClientTakeoverPassthrough)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 

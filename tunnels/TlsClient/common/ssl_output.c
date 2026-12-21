@@ -56,9 +56,9 @@ bool tlsclientSendWire(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *b
     /* During takeover, protocol output and owner controls must enter the
      * same upstream FIFO. A queued owner write has not reached next yet. */
     if (ls->takeover_phase == kTlsClientTakeoverDrain)
-        tunnelUpStreamPayload(t, l, buf);
+        tunnelUpstreamPayload(t, l, buf);
     else
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     return ! independent || (lineCanStartWork(l, t) && ! ls->resources_released);
 }
 

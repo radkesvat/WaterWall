@@ -1,12 +1,12 @@
 #include "structure.h"
 
-void domainresolverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
     if (ls->stream)
     {
         assert(ls->phase == kDomainResolverPhaseOpen);
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         return;
     }
 
@@ -23,5 +23,5 @@ void domainresolverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }

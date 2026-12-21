@@ -31,7 +31,7 @@ static void releaseHttp2Source(void *userdata)
         return;
     ls->source_paused = false;
     if (! ls->prev_paused)
-        tunnelNextUpStreamResume(t, target);
+        tunnelNextUpstreamResume(t, target);
 }
 
 /* DATA leaving the provider can still be queued on the wire. Keep its
@@ -45,7 +45,7 @@ static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpser
     {
         ls->source_paused = true;
         if (! ls->prev_paused)
-            tunnelNextUpStreamPause(t, httpserverUpstreamTargetLine(ls, l));
+            tunnelNextUpstreamPause(t, httpserverUpstreamTargetLine(ls, l));
     }
     else if (ls->source_paused && ! ls->h2_output.waiting && pending < kHttpServerHttp2ResumeDataBytes)
         return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->source_resume, releaseHttp2Source, ls);
@@ -74,7 +74,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
         }
         if (ls->h2_output.waiting)
             return true;
-        if (ls->prev_paused || tunnelDeliveryPending(l, false) || written >= kTunnelPayloadHandoff || frames >= 64)
+        if (ls->prev_paused || tunnelDeliveryPending(l, false) || written >= kTunnelPayloadHandoffBytes || frames >= 64)
             return h2OutputWait(&ls->h2_output, l, false, ls->prev_paused, httpserverResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);

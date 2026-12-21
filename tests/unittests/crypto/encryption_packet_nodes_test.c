@@ -188,10 +188,10 @@ static void testCallbacks(void)
     tunnel_chain_t *cc = twfChainCreate(client_path, ARRAY_SIZE(client_path), true);
     tunnel_chain_t *sc = twfChainCreate(server_path, ARRAY_SIZE(server_path), true);
     line_t         *cl = tunnelchainGetWorkerPacketLine(cc, 0), *sl = tunnelchainGetWorkerPacketLine(sc, 0);
-    tunnelNextUpStreamInit(cp, cl);
-    tunnelPrevDownStreamInit(sn, sl);
-    tunnelNextUpStreamEst(sp, sl);
-    tunnelPrevDownStreamEst(cn, cl);
+    tunnelNextUpstreamInit(cp, cl);
+    tunnelPrevDownstreamInit(sn, sl);
+    tunnelNextUpstreamEst(sp, sl);
+    tunnelPrevDownstreamEst(cn, cl);
     require(strcmp(trace.seq, "IiEe") == 0, "packet lifecycle startup lost a direction");
     for (unsigned direction = 0; direction < 2; ++direction)
     {
@@ -208,15 +208,15 @@ static void testCallbacks(void)
         }
         const unsigned before = deliveries;
         if (direction == 0)
-            tunnelUpStreamPayload(client, cl, buf);
+            tunnelUpstreamPayload(client, cl, buf);
         else
-            tunnelDownStreamPayload(server, sl, buf);
+            tunnelDownstreamPayload(server, sl, buf);
         buf = takeReceived();
         require(sbufGetLength(buf) == 136, "packet encode did not add exactly forty bytes");
         if (direction == 0)
-            tunnelUpStreamPayload(server, sl, buf);
+            tunnelUpstreamPayload(server, sl, buf);
         else
-            tunnelDownStreamPayload(client, cl, buf);
+            tunnelDownstreamPayload(client, cl, buf);
         buf = takeReceived();
         require(sbufGetLength(buf) == sizeof(original) && memoryEqual(sbufGetRawPtr(buf), original, sizeof(original)),
                 "node packet roundtrip changed data");
@@ -226,30 +226,30 @@ static void testCallbacks(void)
         lineReuseBuffer(direction == 0 ? sl : cl, buf);
     }
 
-    tunnelUpStreamPayload(client, cl, packet());
+    tunnelUpstreamPayload(client, cl, packet());
     sbuf_t *buf = takeReceived();
     sbufGetMutablePtr(buf)[sbufGetLength(buf) - 1] ^= 1;
     sbufSetRecalculateChecksum(buf, true);
     const unsigned before = deliveries;
-    tunnelUpStreamPayload(server, sl, buf);
+    tunnelUpstreamPayload(server, sl, buf);
     require(received == NULL && deliveries == before && lineIsAlive(cl) && lineIsAlive(sl) &&
                 twfLineRefCount(cl) == 1 && twfLineRefCount(sl) == 1,
             "bad authentication forwarded or destroyed packet line");
     buf = packet();
     PUT_BE16(sbufGetMutablePtr(buf) + 6, 0x2000);
-    tunnelDownStreamPayload(server, sl, buf);
+    tunnelDownstreamPayload(server, sl, buf);
     require(received == NULL && deliveries == before && lineIsAlive(cl) && lineIsAlive(sl),
             "fragment forwarded or closed packet line");
-    tunnelUpStreamPayload(client, cl, packet());
-    tunnelDownStreamPayload(client, cl, takeReceived());
+    tunnelUpstreamPayload(client, cl, packet());
+    tunnelDownstreamPayload(client, cl, takeReceived());
     require(received == NULL && deliveries == before + 1 && lineIsAlive(cl) && lineIsAlive(sl),
             "upload packet authenticated with download direction key");
     /* An authentication failure must not poison later independent packets. */
-    tunnelUpStreamPayload(client, cl, packet());
-    tunnelUpStreamPayload(server, sl, takeReceived());
+    tunnelUpstreamPayload(client, cl, packet());
+    tunnelUpstreamPayload(server, sl, takeReceived());
     lineReuseBuffer(sl, takeReceived());
-    tunnelNextUpStreamFinish(cp, cl);
-    tunnelPrevDownStreamFinish(sn, sl);
+    tunnelNextUpstreamFinish(cp, cl);
+    tunnelPrevDownstreamFinish(sn, sl);
     require(strcmp(trace.seq, "IiEeFf") == 0 && lineIsAlive(cl) && lineIsAlive(sl),
             "packet Finish lost direction or destroyed a chain-owned line");
     twfChainDestroy(cc);

@@ -1,8 +1,8 @@
 #pragma once
 #include "structure.h"
 
-void tcpbitchangetrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf);
-void tcpbitchangetrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf);
+void tcpbitchangetrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf);
+void tcpbitchangetrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf);
 
 /*
  * Direction-specific action queries. trick_tcp_bit_changes combines both

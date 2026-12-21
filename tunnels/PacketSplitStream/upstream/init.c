@@ -1,8 +1,8 @@
 #include "structure.h"
 
-void packetsplitstreamTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void packetsplitstreamTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     packetsplitstream_tstate_t *ts = tunnelGetState(t);
-    tunnelUpStreamInit(ts->up_tunnel, l);
-    tunnelUpStreamInit(ts->down_tunnel, l);
+    tunnelUpstreamInit(ts->up_tunnel, l);
+    tunnelUpstreamInit(ts->down_tunnel, l);
 }

@@ -1,7 +1,7 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-void connectionfisherserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
     if (UNLIKELY(sbufGetLength(buf) == 0))
@@ -40,9 +40,9 @@ void connectionfisherserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t 
             return;
     }
 
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (ls->pending_next_pause)
-        tunnelNextUpStreamPause(t, l);
-    tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPause(t, l);
+    tunnelNextUpstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l, connectionfisherserverLinestateDestroy);
 }

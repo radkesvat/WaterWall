@@ -78,17 +78,17 @@ void     muxclientAcknowledgePong(muxclient_parent_state_t *state);
 uint64_t muxclientUnansweredPingMS(const muxclient_tstate_t *ts, const muxclient_parent_state_t *state, uint64_t now);
 void     muxclientRetireUnresponsiveParent(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t **slot);
 
-void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void muxclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void muxclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void muxclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void muxclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void muxclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void muxclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void muxclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void muxclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);

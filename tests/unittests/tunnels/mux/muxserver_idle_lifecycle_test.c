@@ -64,7 +64,7 @@ static void submitFrame(muxserver_idle_fixture_t *fixture, mux_cid_t cid, uint8_
     {
         memorySet(sbufGetMutablePtr(frame) + kMuxFrameLength, body, length);
     }
-    tunnelNextUpStreamPayload(fixture->prev, fixture->parent_l, frame);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->parent_l, frame);
 }
 
 static void sendFrame(muxserver_idle_fixture_t *fixture, mux_cid_t cid, uint8_t flags, uint32_t length, uint8_t body)
@@ -78,7 +78,7 @@ static void startIdleParent(muxserver_idle_fixture_t *fixture)
 {
     fixture->parent_l = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent_l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, fixture->parent_l);
+    tunnelNextUpstreamInit(fixture->prev, fixture->parent_l);
 }
 
 static void closeIdleParent(muxserver_idle_fixture_t *fixture)
@@ -202,7 +202,7 @@ static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool two_opens)
         sbufSetLength(frames, 2 * kMuxFrameLength);
         writeFrameHeader(sbufGetMutablePtr(frames), 0, kMuxFlagOpen, 122);
         writeFrameHeader(sbufGetMutablePtr(frames) + kMuxFrameLength, 0, kMuxFlagOpen, 123);
-        tunnelNextUpStreamPayload(fixture.prev, parent, frames);
+        tunnelNextUpstreamPayload(fixture.prev, parent, frames);
         live_children += 2;
     }
     else
@@ -324,12 +324,12 @@ static void caseIdleActivityAndSiblingIsolation(void)
     localidletableTestSetNowMS(table, initial_deadline - 1U);
     localidletableKeepIdleItemForAtleast(table, sibling_ls->child_idle_item, 1000U);
 
-    tunnelPrevDownStreamEst(fixture.next, child_ls->l);
+    tunnelPrevDownstreamEst(fixture.next, child_ls->l);
     sendFrame(&fixture, 401, kMuxFlagFlowPause, 0, 0);
     sendFrame(&fixture, 401, kMuxFlagFlowResume, 0, 0);
     sendFrame(&fixture, 401, kMuxFlagData, 0, 0);
     sbuf_t *empty = bufferpoolGetLargeBuffer(fixture.env.pool);
-    tunnelPrevDownStreamPayload(fixture.next, child_ls->l, empty);
+    tunnelPrevDownstreamPayload(fixture.next, child_ls->l, empty);
     twfRequire(! child_ls->child_has_payload_activity &&
                    localidletableTestGetDeadline(child_ls->child_idle_item) == initial_deadline,
                "Init/Est/flow control or zero-length Data promoted the idle phase");
@@ -343,7 +343,7 @@ static void caseIdleActivityAndSiblingIsolation(void)
     sbuf_t *outgoing = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(outgoing, 1);
     sbufGetMutablePtr(outgoing)[0] = 0x42;
-    tunnelPrevDownStreamPayload(fixture.next, child_ls->l, outgoing);
+    tunnelPrevDownstreamPayload(fixture.next, child_ls->l, outgoing);
     const uint64_t refreshed_deadline = localidletableTestGetDeadline(child_ls->child_idle_item);
     twfRequire(refreshed_deadline > first_active_deadline, "repeated nonempty activity did not extend the deadline");
 
@@ -380,7 +380,7 @@ static void caseOutgoingDataIndependentlyPromotes(void)
     sbuf_t *payload = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(payload, 1);
     sbufGetMutablePtr(payload)[0] = 0x71;
-    tunnelPrevDownStreamPayload(fixture.next, child_ls->l, payload);
+    tunnelPrevDownstreamPayload(fixture.next, child_ls->l, payload);
     twfRequire(child_ls->child_has_payload_activity &&
                    localidletableTestGetDeadline(child_ls->child_idle_item) > initial_deadline,
                "first nonempty outgoing Data did not promote active idle");
@@ -470,7 +470,7 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
         sbuf_t *buf = bufferpoolGetLargeBuffer(fixture.env.pool);
         sbufSetLength(buf, 1);
         sbufWriteUI8(buf, 0x71);
-        tunnelPrevDownStreamPayload(fixture.next, child->l, buf);
+        tunnelPrevDownstreamPayload(fixture.next, child->l, buf);
     }
 
     twfRequireEqualU32(fixture.trace.len, 0, "quiesced payload emitted MUX callbacks");
@@ -501,7 +501,7 @@ static void shutdownChildFinish(tunnel_t *t, line_t *child_l)
     if (g_shutdown_parent)
     {
         g_shutdown_parent = false;
-        tunnelDownStreamPause(g_idle_fixture->prev, g_idle_fixture->parent_l);
+        tunnelDownstreamPause(g_idle_fixture->prev, g_idle_fixture->parent_l);
     }
 
     if (g_shutdown_sibling != NULL)
@@ -541,11 +541,11 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     }
     twfRequireEqualU32(ts->worker_states[0].detached_registry.count, 1, "mixed fixture lost detached child");
     memoryZero(&fixture.trace, sizeof(fixture.trace));
-    fixture.next->fnFinU = shutdownChildFinish;
+    fixture.next->fnFinishU = shutdownChildFinish;
     fixture.prev->fnPauseD = shutdownParent;
     muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
-    tunnelPrevDownStreamResume(fixture.next, children[0]);
-    tunnelPrevDownStreamResume(fixture.next, children[3]);
+    tunnelPrevDownstreamResume(fixture.next, children[0]);
+    tunnelPrevDownstreamResume(fixture.next, children[3]);
     if (order == 1)
     {
         closeIdleParent(&fixture);
@@ -652,7 +652,7 @@ static void caseWorkerDrainIsLocal(void)
         testWorkerBindWID(wid);
         parents[wid] = twfObservedLine(prev);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parents[wid]), IP_PROTO_TCP);
-        tunnelNextUpStreamInit(prev, parents[wid]);
+        tunnelNextUpstreamInit(prev, parents[wid]);
         children[wid]              = twfObservedLine(mux);
         muxserver_lstate_t *parent = lineGetState(parents[wid], mux);
         muxserver_lstate_t *child  = lineGetState(children[wid], mux);
@@ -662,7 +662,7 @@ static void caseWorkerDrainIsLocal(void)
         twfRequire(muxserverEnsureChildIdleTable(mux, child->l), "failed to create the worker's child idle table");
         muxserverArmChildIdle(mux, child);
         muxJoinConnection(parent, child);
-        tunnelNextUpStreamInit(mux, children[wid]);
+        tunnelNextUpstreamInit(mux, children[wid]);
     }
     testWorkerBindWID(0);
     muxserverTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());

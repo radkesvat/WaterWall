@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void tcplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void tcplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     tcplistener_lstate_t *lstate = lineGetState(l, t);
 

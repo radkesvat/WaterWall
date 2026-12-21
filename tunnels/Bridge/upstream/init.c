@@ -1,12 +1,12 @@
 #include "structure.h"
 
-void bridgeTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void bridgeTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     const bridge_tstate_t *state = tunnelGetState(t);
     tunnel_t              *peer  = state->pair_tun;
     if (l->is_packet_line)
     {
-        tunnelPrevDownStreamInit(peer, l);
+        tunnelPrevDownstreamInit(peer, l);
         return;
     }
 
@@ -15,7 +15,7 @@ void bridgeTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (peer->next == l->creator)
     {
         if (t->next != NULL)
-            tunnelNextUpStreamInit(t, l);
+            tunnelNextUpstreamInit(t, l);
         else
             tunnelCloseFrom(t, l, NULL);
         return;
@@ -25,5 +25,5 @@ void bridgeTunnelUpStreamInit(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l, NULL);
         return;
     }
-    tunnelSelectUpStreamInit(t, l, peer->prev);
+    tunnelSelectUpstreamInit(t, l, peer->prev);
 }

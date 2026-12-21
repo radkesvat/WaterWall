@@ -28,7 +28,7 @@ static void disturberForwardScheduledUpstreamPayload(tunnel_t *t, line_t *l, sbu
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void disturberForwardScheduledDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -40,7 +40,7 @@ static void disturberForwardScheduledDownstreamPayload(tunnel_t *t, line_t *l, s
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static LineTaskFnWithBuf disturberGetForwardPayloadFn(disturber_payload_direction_e direction)
@@ -121,7 +121,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
     disturber_lstate_t           *ls     = lineGetState(l, t);
     disturber_direction_lstate_t *dir_ls = disturberGetDirectionState(ls, direction);
     LineTaskFnWithBuf             forward =
-        direction == kDisturberPayloadDirectionUpstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
+        direction == kDisturberPayloadDirectionUpstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload;
     const char *dir_name = disturberDirectionName(direction);
 
     if (! dir_ls->publication_open)

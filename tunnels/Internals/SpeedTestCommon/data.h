@@ -53,7 +53,7 @@ static inline sbuf_t *speedtestDataPiece(speedtest_data_t *data, line_t *line, u
                                          bool verify, uint32_t seed)
 {
     assert(data->offset < size);
-    const uint32_t length = min(size - data->offset, (uint32_t) kTunnelPayloadHandoff);
+    const uint32_t length = min(size - data->offset, (uint32_t) kTunnelPayloadHandoffBytes);
     sbuf_t        *buf    = speedtestBuffer(line, header + length);
     uint8_t       *body   = sbufGetMutablePtr(buf) + header;
     if (verify)

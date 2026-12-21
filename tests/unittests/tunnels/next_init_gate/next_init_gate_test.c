@@ -44,13 +44,13 @@ static void retire(tunnel_t *t, line_t *l)
 static void finishUp(tunnel_t *t, line_t *l)
 {
     retire(t, l);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }
 
 static void finishDown(tunnel_t *t, line_t *l)
 {
     retire(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }
 
 static void handOff(tunnel_t *t, line_t *l)
@@ -71,7 +71,7 @@ static void gatePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     gate_state_t *state = lineGetState(l, t);
     if (state->gate.opened)
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         return;
     }
     if (sbufGetLength(buf) == 0)
@@ -88,27 +88,27 @@ static void gatePause(tunnel_t *t, line_t *l)
 {
     gate_state_t *state = lineGetState(l, t);
     if (nextinitgateSignal(&state->gate, true))
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
 }
 
 static void gateResume(tunnel_t *t, line_t *l)
 {
     gate_state_t *state = lineGetState(l, t);
     if (nextinitgateSignal(&state->gate, false))
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
 }
 
 static void signalGate(est_fixture_t *f, bool paused)
 {
     if (paused)
-        tunnelUpStreamPause(f->node, f->line);
+        tunnelUpstreamPause(f->node, f->line);
     else
-        tunnelUpStreamResume(f->node, f->line);
+        tunnelUpstreamResume(f->node, f->line);
 }
 
 static void submit(est_fixture_t *f, const char *bytes)
 {
-    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, bytes, strlen(bytes)));
+    tunnelUpstreamPayload(f->node, f->line, estBytes(f->line, bytes, strlen(bytes)));
 }
 
 static void paused(tunnel_t *t, line_t *l)
@@ -149,11 +149,11 @@ static void setup(est_fixture_t *f)
     estFixtureSetup(f, 0, sizeof(gate_state_t));
     f->node->fnInitU    = gateInit;
     f->node->fnPayloadU = gatePayload;
-    f->node->fnFinU     = finishUp;
-    f->node->fnFinD     = finishDown;
+    f->node->fnFinishU  = finishUp;
+    f->node->fnFinishD  = finishDown;
     f->node->fnPauseU   = gatePause;
     f->node->fnResumeU  = gateResume;
-    tunnelNextUpStreamInit(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
     twfRequire(! gateState(f)->gate.opened, "new gate is not waiting for next Init");
     handoff_after_open = false;
     f->on_init         = initialized;
@@ -178,7 +178,7 @@ static void openReady(est_fixture_t *f, const char *first)
 {
     const uint32_t refs = twfLineRefCount(f->line);
     submit(f, first == NULL ? "" : first);
-    twfRequire(gateState(f)->gate.opened && f->init_count == 1 && linePendingDispatchCount(f->line) == 0,
+    twfRequire(gateState(f)->gate.opened && f->init_count == 1 && lineRunnableEventCount(f->line) == 0,
                "startup did not initialize next exactly once or left pending input");
     twfRequire(twfLineRefCount(f->line) == refs, "startup leaked a line reference");
 }
@@ -322,7 +322,7 @@ static void closeHere(est_fixture_t *f, unsigned point)
     if (close_owner)
         tunnelCloseFrom(f->next, f->line, NULL);
     else
-        tunnelUpStreamResume(f->node, f->line);
+        tunnelUpstreamResume(f->node, f->line);
 }
 
 static void closingInit(est_fixture_t *f, line_t *l)

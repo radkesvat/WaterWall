@@ -10,14 +10,14 @@ extern int tlsclientDecompressBrotliCert(SSL *ssl, CRYPTO_BUFFER **out, size_t u
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &tlsclientTunnelUpStreamInit;
-    t->fnFinU     = &tlsclientTunnelUpStreamFinish;
-    t->fnPayloadU = &tlsclientTunnelUpStreamPayload;
-    t->fnEstD     = &tlsclientTunnelDownStreamEst;
-    t->fnFinD     = &tlsclientTunnelDownStreamFinish;
-    t->fnPayloadD = &tlsclientTunnelDownStreamPayload;
-    t->fnPauseD   = &tlsclientTunnelDownStreamPause;
-    t->fnResumeD  = &tlsclientTunnelDownStreamResume;
+    t->fnInitU    = &tlsclientTunnelUpstreamInit;
+    t->fnFinishU  = &tlsclientTunnelUpstreamFinish;
+    t->fnPayloadU = &tlsclientTunnelUpstreamPayload;
+    t->fnEstD     = &tlsclientTunnelDownstreamEst;
+    t->fnFinishD  = &tlsclientTunnelDownstreamFinish;
+    t->fnPayloadD = &tlsclientTunnelDownstreamPayload;
+    t->fnPauseD   = &tlsclientTunnelDownstreamPause;
+    t->fnResumeD  = &tlsclientTunnelDownstreamResume;
 
     t->onDestroy = &tlsclientTunnelDestroy;
 }

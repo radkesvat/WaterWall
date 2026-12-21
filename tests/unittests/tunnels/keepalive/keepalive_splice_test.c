@@ -21,8 +21,8 @@
 #define nodeState       keepaliveserver_lstate_t
 #define framePrefix     kKeepAliveServerFramePrefixSize
 #define readChargeLimit kKeepAliveServerReadChargeLimit
-#define encode(t, l, b) tunnelDownStreamPayload(t, l, b)
-#define decode(t, l, b) tunnelUpStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelDownstreamPayload(t, l, b)
+#define decode(t, l, b) tunnelUpstreamPayload(t, l, b)
 #else
 #include "KeepAliveClient/interface.h"
 #include "KeepAliveClient/structure.h"
@@ -31,8 +31,8 @@
 #define nodeState       keepaliveclient_lstate_t
 #define framePrefix     kKeepAliveFramePrefixSize
 #define readChargeLimit kKeepAliveReadChargeLimit
-#define encode(t, l, b) tunnelUpStreamPayload(t, l, b)
-#define decode(t, l, b) tunnelDownStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelUpstreamPayload(t, l, b)
+#define decode(t, l, b) tunnelDownstreamPayload(t, l, b)
 #endif
 
 #include <unistd.h>
@@ -151,9 +151,9 @@ static void finish(tunnel_t *t, line_t *l)
 static void pauseControlOutput(line_t *l)
 {
 #ifdef TEST_KEEPALIVE_SERVER
-    tunnelUpStreamPause(node, l);
+    tunnelUpstreamPause(node, l);
 #else
-    tunnelDownStreamPause(node, l);
+    tunnelDownstreamPause(node, l);
 #endif
 }
 
@@ -279,9 +279,9 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         {
 #ifdef TEST_KEEPALIVE_SERVER
-            tunnelDownStreamPause(prev, l);
+            tunnelDownstreamPause(prev, l);
 #else
-            tunnelUpStreamPause(next, l);
+            tunnelUpstreamPause(next, l);
 #endif
         }
         const uint8_t frames[] = {0, 0, 0, 2, 1, 'B', 0, 0, 0, 2, 1, 'C'};
@@ -294,9 +294,9 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_KEEPALIVE_SERVER
-        tunnelDownStreamPause(node, l);
+        tunnelDownstreamPause(node, l);
 #else
-        tunnelUpStreamPause(node, l);
+        tunnelUpstreamPause(node, l);
 #endif
     }
     if (inject_decode)
@@ -364,7 +364,7 @@ static void setupWithSettings(const char *settings)
     tunnel_t *path[]       = {prev, node, next};
     chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
     chain->supports_splice = WW_HAVE_SPLICE;
-    prev->fnFinD = next->fnFinU = finish;
+    prev->fnFinishD = next->fnFinishU = finish;
     next->fnInitU               = init;
     prev->fnEstD                = noop;
     prev->fnPauseD = next->fnPauseU = countPause;
@@ -378,7 +378,7 @@ static void setupWithSettings(const char *settings)
 #endif
     line = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 }
 
 static void setup(void)
@@ -414,7 +414,7 @@ static void testDatagramRefusal(void)
     setup();
     line_t *datagram = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(datagram), kAddressContextTransportUdp);
-    tunnelNextUpStreamInit(prev, datagram);
+    tunnelNextUpstreamInit(prev, datagram);
     twfRequire(inits == 1 && finishes == 1 && ! lineIsAlive(datagram),
                "KeepAlive admitted a UDP-only line or failed to close toward its owner");
     twfRequireLineStateZeroed(datagram, node, "KeepAlive retained incompatible line state");
@@ -433,7 +433,7 @@ static void watchdogSetup(bool establish)
     setupWithSettings("{\"ping-interval\":10,\"sensitive-mode\":true,\"tolerance-ms\":30}");
     setTime(1000);
     if (establish)
-        tunnelDownStreamEst(node, line);
+        tunnelDownstreamEst(node, line);
 }
 
 static void tick(uint64_t now)
@@ -449,7 +449,7 @@ static unsigned queued_resumes;
 static void queueFeedback(tunnel_t *t, line_t *l)
 {
     for (unsigned i = 0; i < queued_resumes; ++i)
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     twfRequire(down_resumes == 0, "feedback reentered the transport");
 }
 
@@ -472,7 +472,7 @@ static void testWatchdogYield(void)
         keepaliveclient_lstate_t *ls = lineGetState(line, node);
         next->fnPauseU               = queueFeedback;
         queued_resumes               = i;
-        tunnelNextUpStreamPause(prev, line);
+        tunnelNextUpstreamPause(prev, line);
         twfRequire(down_resumes == min(i, kTunnelDispatchQuantum), "unexpected feedback delivery at yield");
         tick(1010);
         if (i > kTunnelDispatchQuantum)
@@ -499,11 +499,11 @@ static void testWatchdogYield(void)
     keepaliveclient_lstate_t *ls = lineGetState(line, node);
     next->fnPauseU               = queueFeedback;
     queued_resumes               = kTunnelDispatchQuantum + 1;
-    tunnelNextUpStreamPause(prev, line);
+    tunnelNextUpstreamPause(prev, line);
     /* Independent expiry retires its own slot immediately. One older
      * Resume targets that slot, but this submitted output targets a live owner. */
-    tunnelPrevDownStreamPayload(node, line, ordinary("Z", 1));
-    twfRequire(plain_calls == 0 && linePendingDispatchCount(line) == 2, "output overtook feedback");
+    tunnelPrevDownstreamPayload(node, line, ordinary("Z", 1));
+    twfRequire(plain_calls == 0 && lineRunnableEventCount(line) == 2, "output overtook feedback");
     tick(1040);
     twfRequire(lineIsAlive(line) && ! lineTunnelIsAttached(line, node) && ls->pong_deadline_item == NULL &&
                    finishes == 0 && wire_calls == 1,
@@ -542,13 +542,13 @@ static void captureSweepPing(tunnel_t *t, line_t *l, sbuf_t *buf)
         const keepaliveclient_lstate_t *ls     = lineGetState(l, node);
         if (reply_at_deadline)
             setTime(ls->pong_deadline_ms);
-        tunnelPrevDownStreamPayload(t, l, ordinary(pong, sizeof(pong)));
+        tunnelPrevDownstreamPayload(t, l, ordinary(pong, sizeof(pong)));
         return;
     }
 
     const keepaliveclient_lstate_t *first = lineGetState(first_due, node);
     twfRequire(first_due != l && first->awaiting_pong && first->pong_deadline_item != NULL &&
-                   linePendingDispatchCount(first_due) != 0,
+                   lineRunnableEventCount(first_due) != 0,
                "queued Pong ran between due items in a single sweep");
     /* A timer installation on this other line refreshes the loop clock. */
     setTime(first->pong_deadline_ms + 1U);
@@ -559,8 +559,8 @@ static void testPongDuringSweep(bool at_deadline)
     watchdogSetup(true);
     line_t *other = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(other), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(prev, other);
-    tunnelPrevDownStreamEst(next, other);
+    tunnelNextUpstreamInit(prev, other);
+    tunnelPrevDownstreamEst(next, other);
     keepaliveclient_tstate_t *ts    = tunnelGetState(node);
     local_idle_table_t       *table = ts->worker_states[0].idle_table;
     first_due                       = NULL;
@@ -591,15 +591,15 @@ static void testFirstPingInterval(bool sensitive)
     keepaliveclient_lstate_t *ls = lineGetState(line, node);
     tick(2000);
     twfRequire(wire_calls == 0 && lineIsAlive(line), "first ping ran before transport Est");
-    tunnelDownStreamEst(node, line);
+    tunnelDownstreamEst(node, line);
     tick(2000);
     twfRequire(wire_calls == 0 && ! ls->awaiting_pong, "Est triggered an immediate first ping");
     encode(node, line, ordinary("A", 1));
     twfRequire(wire_calls == 1 && lineIsAlive(line), "waiting for the first ping blocked application data");
     setTime(2050);
-    tunnelUpStreamPause(node, line);
-    tunnelDownStreamPause(node, line);
-    tunnelDownStreamEst(node, line);
+    tunnelUpstreamPause(node, line);
+    tunnelDownstreamPause(node, line);
+    tunnelDownstreamEst(node, line);
     tick(2099);
     twfRequire(wire_calls == 1 && ! ls->awaiting_pong && ls->pong_deadline_ms == 0 && lineIsAlive(line),
                "first ping escaped its interval or its unsent deadline closed the line");
@@ -607,7 +607,7 @@ static void testFirstPingInterval(bool sensitive)
     twfRequire(wire_calls == 2 && ls->awaiting_pong == sensitive && lineIsAlive(line) &&
                    memoryCompare(wire + wire_length - 5, "\0\0\0\1\2", 5) == 0,
                "Pause delayed the due first ping");
-    tunnelDownStreamResume(node, line);
+    tunnelDownstreamResume(node, line);
     tick(2109);
     twfRequire(wire_calls == 2 && lineIsAlive(line), "Resume changed the new ping's deadline or interval");
     if (! sensitive)
@@ -647,7 +647,7 @@ static void testSeparatePingAndDeadlineItems(void)
 {
     setupWithSettings("{\"ping-interval\":1000,\"sensitive-mode\":true,\"tolerance-ms\":90000}");
     setTime(1000);
-    tunnelDownStreamEst(node, line);
+    tunnelDownstreamEst(node, line);
     keepaliveclient_tstate_t *ts    = tunnelGetState(node);
     keepaliveclient_lstate_t *ls    = lineGetState(line, node);
     local_idle_table_t       *table = ts->worker_states[0].idle_table;
@@ -677,9 +677,9 @@ static void testSeparatePingAndDeadlineItems(void)
 
     setupWithSettings("{\"ping-interval\":1000,\"sensitive-mode\":true,\"tolerance-ms\":100}");
     setTime(1000);
-    tunnelDownStreamEst(node, line);
+    tunnelDownstreamEst(node, line);
     tick(2000);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     tick(2099);
     twfRequire(lineIsAlive(line), "short watchdog expired early");
     tick(2100);
@@ -704,7 +704,7 @@ static void testWatchdogReplies(void)
         decode(node, line, ordinary(pong + i, 1));
 #endif
     }
-    tunnelDownStreamEst(node, line); /* Repeated Est must not postpone the next ping. */
+    tunnelDownstreamEst(node, line); /* Repeated Est must not postpone the next ping. */
     tick(1019);
     twfRequire(wire_calls == 1, "timely pong accelerated the ping interval");
     tick(1020);
@@ -742,15 +742,15 @@ static void testWatchdogPauseAndEst(void)
     watchdogSetup(false);
     tick(2000);
     twfRequire(wire_calls == 0 && lineIsAlive(line), "watchdog ran before transport Est");
-    tunnelDownStreamEst(node, line);
+    tunnelDownstreamEst(node, line);
     tick(2010);
     twfRequire(wire_calls == 1, "watchdog did not start after Est");
     setTime(2020);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     setTime(2030);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     setTime(2035);
-    tunnelUpStreamPause(node, line);
+    tunnelUpstreamPause(node, line);
     tick(2039);
     twfRequire(lineIsAlive(line) && wire_calls == 1, "paused watchdog expired before its deadline");
     tick(2040);
@@ -760,18 +760,18 @@ static void testWatchdogPauseAndEst(void)
     watchdogSetup(true);
     tick(1010);
     setTime(1015);
-    tunnelUpStreamPause(node, line);
-    tunnelDownStreamPause(node, line);
+    tunnelUpstreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     const uint8_t pong[] = {0, 0, 0, 1, 3};
     decode(node, line, ordinary(pong, sizeof(pong)));
     tick(1020);
     twfRequire(wire_calls == 2 && lineIsAlive(line), "Pause delayed the next ping after a timely Pong");
     setTime(1025);
-    tunnelDownStreamResume(node, line);
+    tunnelDownstreamResume(node, line);
     tick(1025);
     twfRequire(wire_calls == 2, "Resume duplicated the outstanding probe");
     setTime(1030);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     tick(1049);
     twfRequire(lineIsAlive(line), "partial Resume shortened the watchdog deadline");
     tick(1050);
@@ -798,13 +798,13 @@ static void testWatchdogSettings(void)
         memoryFree(config.type);
     }
     setTime(1000);
-    tunnelDownStreamEst(node, line);
-    tunnelUpStreamPause(node, line);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamEst(node, line);
+    tunnelUpstreamPause(node, line);
+    tunnelDownstreamPause(node, line);
     tick(1010);
     tick(1000000);
     twfRequire(lineIsAlive(line) && wire_calls == 2, "Pause suppressed due probes or elapsed intervals caused a burst");
-    tunnelDownStreamResume(node, line);
+    tunnelDownstreamResume(node, line);
     tick(1000000);
     twfRequire(wire_calls == 2, "Resume duplicated the latest timer probe");
     tick(1000010);
@@ -932,7 +932,7 @@ static void testPingBurst(void)
          ++turn)
         discard wloopProcessEvents(env.loop, 0);
     twfRequire(lineIsAlive(line) && ! finishes && wire_calls == count && wire_length == count * sizeof(pong) &&
-                   linePendingDispatchCount(line) == 0,
+                   lineRunnableEventCount(line) == 0,
                "queued Pong burst closed the line or lost replies");
     for (unsigned i = 0; i < count; ++i)
         twfRequire(memoryCompare(wire + i * sizeof(pong), pong, sizeof(pong)) == 0, "invalid Pong in burst");
@@ -970,7 +970,7 @@ static void testDeferredReader(void)
         grants[0]    = (range_grant_t) {.reject = mode == kRejectFirst};
         grants[1]    = (range_grant_t) {.reject = mode == kRejectSecond};
         decode(node, line, ordinary(first, sizeof(first)));
-        twfRequire(plain_calls == 1 && linePendingDispatchCount(line) == 2 &&
+        twfRequire(plain_calls == 1 && lineRunnableEventCount(line) == 2 &&
                        wloopDeferPending(&env.worker.dispatch.wake),
                    "queued frames lost their FIFO position");
         if (mode == kStop)
@@ -1089,8 +1089,8 @@ static void testAdvisoryControlReplies(void)
         setup();
         for (unsigned i = 0; i < 2; ++i)
         {
-            tunnelUpStreamPause(node, line);
-            tunnelDownStreamPause(node, line);
+            tunnelUpstreamPause(node, line);
+            tunnelDownstreamPause(node, line);
         }
         twfRequire(up_pauses == 2 && down_pauses == 2, "repeated Pause did not relay transparently");
         pause_wire_at = 1;
@@ -1107,12 +1107,12 @@ static void testAdvisoryControlReplies(void)
                        "Pause or nested input delayed, duplicated or lost control replies");
             for (unsigned i = 0; i < 2; ++i)
             {
-                tunnelUpStreamResume(node, line);
-                tunnelDownStreamResume(node, line);
+                tunnelUpstreamResume(node, line);
+                tunnelDownstreamResume(node, line);
             }
             twfRequire(up_resumes == 2 && down_resumes == 2 && wire_calls == 3,
                        "repeated Resume failed to relay or duplicated a control reply");
-            twfRequire(tunnelIsActiveForLine(node, line), "ongoing framing was bypassed");
+            twfRequire(tunnelIsEnabledForLine(node, line), "ongoing framing was bypassed");
         }
         teardown();
     }
@@ -1128,11 +1128,11 @@ static void testControlAndRejection(void)
                "ping, pong, unknown or empty normal frame changed behavior");
 #ifndef TEST_KEEPALIVE_SERVER
     setTime(1000);
-    tunnelDownStreamEst(node, line);
-    tunnelDownStreamPause(node, line);
+    tunnelDownstreamEst(node, line);
+    tunnelDownstreamPause(node, line);
     tick(31000);
     twfRequire(wire_calls == 2, "Pause delayed a due timer ping");
-    tunnelDownStreamResume(node, line);
+    tunnelDownstreamResume(node, line);
     tick(31000);
     twfRequire(wire_calls == 2, "Resume duplicated the due timer ping");
     tick(61000);

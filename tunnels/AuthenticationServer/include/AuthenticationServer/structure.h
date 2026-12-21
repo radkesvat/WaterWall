@@ -129,18 +129,18 @@ typedef struct authenticationserver_lstate_s
     uint8_t                        session_token[64];
     size_t                         reserved_charge;
     authenticationserver_tstate_t *response_owner;
-    buffer_stream_t read_stream;
-    buffer_queue_t  response_queue;
-    buffer_budget_t             response_budget;
-    buffer_budget_reservation_t active_response_cost;
-    sbuf_t                     *active_response;
-    buffer_pool_t              *pool;
+    buffer_stream_t                read_stream;
+    buffer_queue_t                 response_queue;
+    buffer_budget_t                response_budget;
+    buffer_budget_reservation_t    active_response_cost;
+    sbuf_t                        *active_response;
+    buffer_pool_t                 *pool;
     wloop_deferred_t               response_wake;
-    tunnel_feedback_t              response_delivery;
+    tunnel_feedback_wait_t         response_delivery;
     tunnel_t                      *response_tunnel;
     line_t                        *response_line;
     bool                           response_paused;
-    bool                        response_draining;
+    bool                           response_draining;
     bool                           reject_further_input;
 } authenticationserver_lstate_t;
 
@@ -209,17 +209,17 @@ WW_EXPORT api_result_t authenticationserverTunnelApi(tunnel_t *instance, sbuf_t 
 void authenticationserverTunnelOnStart(tunnel_t *t);
 void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void authenticationserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void authenticationserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void authenticationserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void authenticationserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void authenticationserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void authenticationserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void authenticationserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void authenticationserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void authenticationserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void authenticationserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void authenticationserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void authenticationserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void authenticationserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void authenticationserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void authenticationserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, buffer_pool_t *pool);
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls);

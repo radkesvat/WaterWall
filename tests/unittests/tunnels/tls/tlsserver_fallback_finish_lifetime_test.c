@@ -39,10 +39,10 @@ static void injectTlsNonterminal(fallback_finish_fixture_t *fallback, line_t *li
 {
     tunnel_t *node = fallback->node;
 
-    tunnelDownStreamPayload(node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
-    tunnelDownStreamEst(node, line);
-    tunnelDownStreamPause(node, line);
-    tunnelDownStreamResume(node, line);
+    tunnelDownstreamPayload(node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
+    tunnelDownstreamEst(node, line);
+    tunnelDownstreamPause(node, line);
+    tunnelDownstreamResume(node, line);
 }
 
 static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
@@ -54,7 +54,7 @@ static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *l
 
 static void injectTlsPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelDownStreamPause(fallback->node, line);
+    tunnelDownstreamPause(fallback->node, line);
 }
 
 static uint8_t payloadPatternByte(uint32_t index)
@@ -291,10 +291,10 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
                "a due batch ran through Pause or retried its timer");
-    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
     twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
-    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
     twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
@@ -307,14 +307,14 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
 
 static void injectTlsInitPayload(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelUpStreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-init"));
+    tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-init"));
     twfRequireEqualU32(fallback->payload_calls, 0, "fallback drained before Init returned");
     twfRequire(! g_fallback_finish_task.pending, "Init scheduled a fallback drain");
 }
 
 static void injectTlsPausePayload(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelUpStreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-pause"));
+    tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-pause"));
     twfRequireEqualU32(fallback->payload_calls, 0, "Pause replay released the startup FIFO too early");
     twfRequire(! g_fallback_finish_task.pending, "Pause replay scheduled a fallback drain");
 }
@@ -323,7 +323,7 @@ static void injectTlsNestedPayload(fallback_finish_fixture_t *fallback, line_t *
 {
     fallback->inject_during_payload = NULL;
     const uint32_t calls            = fallback->payload_calls;
-    tunnelUpStreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-nested"));
+    tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-nested"));
     twfRequireEqualU32(fallback->payload_calls, calls, "zero-delay fallback recursively entered a busy branch");
     twfRequire(! g_fallback_finish_task.pending, "zero-delay nested fallback Payload scheduled a task");
 }
@@ -334,7 +334,7 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
                            : "TlsServer busy slot delivers Init and Pause input after its transcript");
     tlsserver_fallback_fixture_t fixture;
     fixtureSetupWithDelay(&fixture, 0, false);
-    tunnelNextUpStreamPause(fixture.prev, fixture.line);
+    tunnelNextUpstreamPause(fixture.prev, fixture.line);
     fixture.fallback.inject_during_init  = injectTlsInitPayload;
     fixture.fallback.inject_during_pause = injectTlsPausePayload;
 
@@ -346,7 +346,7 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
         twfRequire(tlsserverStartFallback(fixture.node, fixture.line, ls), "TLS fallback selection failed");
     }
     else
-        tunnelNextUpStreamPayload(fixture.prev, fixture.line, probe);
+        tunnelNextUpstreamPayload(fixture.prev, fixture.line, probe);
     twfRequireEqualU32(fixture.fallback.payload_calls, independent ? 1 : 3, "unexpected startup batch count");
     twfRequireEqualText((const char *) fixture.fallback.received,
                         "first-init-pause",
@@ -367,7 +367,7 @@ static void caseZeroDelayPreservesOrder(bool initial_batch)
     fixture.fallback.inject_during_payload = injectTlsNestedPayload;
     if (initial_batch)
     {
-        tunnelNextUpStreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "first"));
+        tunnelNextUpstreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "first"));
     }
     else
     {
@@ -420,7 +420,7 @@ static void caseAlreadyPausedCloseFlushesLocalBatch(void)
     fixtureSetup(&fixture);
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.node);
 
-    tunnelDownStreamPause(fixture.node, fixture.line);
+    tunnelDownstreamPause(fixture.node, fixture.line);
     twfRequire(tlsserverSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "final")),
                "paused fallback payload was not retained locally");
@@ -548,10 +548,9 @@ static void caseFallbackPendingCeilingClosesLine(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseEstablishedLineStillForwardsTransportEst(bool fallback)
+static void caseRepeatedTransportEst(bool fallback)
 {
-    twfSetCase(fallback ? "TlsServer relays every fallback Est on a marked line"
-                        : "TlsServer relays every protected Est on a marked line");
+    twfSetCase(fallback ? "TlsServer relays every fallback Est" : "TlsServer relays every protected Est");
     tlsserver_fallback_fixture_t fixture;
     fixtureSetupWithDelay(&fixture, 7, fallback);
     if (! fallback)
@@ -560,10 +559,8 @@ static void caseEstablishedLineStillForwardsTransportEst(bool fallback)
         twfRequire(tlsserverStartProtectedBranch(fixture.node, fixture.line, ls), "protected branch Init failed");
     }
     tunnel_t *branch = fallback ? fixture.fallback.fallback : fixture.protected_next;
-    // A mapped downstream endpoint (for example Fisher) may mark before forwarding.
-    lineMarkEstablished(fixture.line);
-    tunnelPrevDownStreamEst(branch, fixture.line);
-    tunnelPrevDownStreamEst(branch, fixture.line);
+    tunnelPrevDownstreamEst(branch, fixture.line);
+    tunnelPrevDownstreamEst(branch, fixture.line);
     twfRequireEqualU32(fixture.trace.prev_est, 2, "TlsServer did not relay both transport Est notifications");
     closeFromPreviousOwner(&fixture);
     releaseOwnerReference(&fixture);
@@ -572,8 +569,8 @@ static void caseEstablishedLineStillForwardsTransportEst(bool fallback)
 
 int main(void)
 {
-    caseEstablishedLineStillForwardsTransportEst(false);
-    caseEstablishedLineStillForwardsTransportEst(true);
+    caseRepeatedTransportEst(false);
+    caseRepeatedTransportEst(true);
     caseNoPendingPayload();
     casePendingFifoFlushAndDeadTask();
     caseReentrantNonterminalCallbacksAreAbsorbed();

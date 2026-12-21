@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void muxclientTunnelUpStreamFinish(tunnel_t *t, line_t *child_l)
+void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *child_l)
 {
 
     muxclient_tstate_t *ts       = tunnelGetState(t);

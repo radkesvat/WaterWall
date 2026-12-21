@@ -59,16 +59,16 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
 
     halfduplexserver_tstate_t *ts = tunnelGetState(t);
 
-    t->fnInitU    = &halfduplexserverTunnelUpStreamInit;
-    t->fnFinU     = &halfduplexserverTunnelUpStreamFinish;
-    t->fnPayloadU = &halfduplexserverTunnelUpStreamPayload;
-    t->fnPauseU   = &halfduplexserverTunnelUpStreamPause;
-    t->fnResumeU  = &halfduplexserverTunnelUpStreamResume;
-    t->fnEstD     = &halfduplexserverTunnelDownStreamEst;
-    t->fnFinD     = &halfduplexserverTunnelDownStreamFinish;
-    t->fnPayloadD = &halfduplexserverTunnelDownStreamPayload;
-    t->fnPauseD   = &halfduplexserverTunnelDownStreamPause;
-    t->fnResumeD  = &halfduplexserverTunnelDownStreamResume;
+    t->fnInitU    = &halfduplexserverTunnelUpstreamInit;
+    t->fnFinishU  = &halfduplexserverTunnelUpstreamFinish;
+    t->fnPayloadU = &halfduplexserverTunnelUpstreamPayload;
+    t->fnPauseU   = &halfduplexserverTunnelUpstreamPause;
+    t->fnResumeU  = &halfduplexserverTunnelUpstreamResume;
+    t->fnEstD     = &halfduplexserverTunnelDownstreamEst;
+    t->fnFinishD  = &halfduplexserverTunnelDownstreamFinish;
+    t->fnPayloadD = &halfduplexserverTunnelDownstreamPayload;
+    t->fnPauseD   = &halfduplexserverTunnelDownstreamPause;
+    t->fnResumeD  = &halfduplexserverTunnelDownstreamResume;
 
     t->onChain   = &halfduplexserverTunnelOnChain;
     t->onDestroy = &halfduplexserverTunnelDestroy;

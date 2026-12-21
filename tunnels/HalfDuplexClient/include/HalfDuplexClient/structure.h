@@ -21,12 +21,12 @@ typedef struct halfduplexclient_tstate_s
     struct halfduplexclient_pair_s *pairs[];
 } halfduplexclient_tstate_t;
 
-typedef enum halfduplexclient_intro_e
+typedef enum halfduplexclient_intro_phase_e
 {
     kHalfDuplexIntroPending,
-    kHalfDuplexDownloadIntroSent,
-    kHalfDuplexUploadIntroSent
-} halfduplexclient_intro_t;
+    kHalfDuplexDownloadIntroPrepared,
+    kHalfDuplexBothIntrosPrepared
+} halfduplexclient_intro_phase_t;
 
 typedef struct halfduplexclient_pair_s
 {
@@ -42,8 +42,8 @@ typedef struct halfduplexclient_pair_s
     struct halfduplexclient_pair_s  *next;
     struct halfduplexclient_pair_s **link;
     wloop_deferred_t                 wake;
-    tunnel_feedback_t                delivery;
-    halfduplexclient_intro_t         intro;
+    tunnel_feedback_wait_t           delivery;
+    halfduplexclient_intro_phase_t   intro_phase;
     bool                             ending;
     bool                             upload_paused;
     bool                             download_paused;
@@ -70,17 +70,17 @@ WW_EXPORT api_result_t halfduplexclientTunnelApi(tunnel_t *instance, sbuf_t *mes
 
 void halfduplexclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void halfduplexclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void halfduplexclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void halfduplexclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void halfduplexclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void halfduplexclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 static inline halfduplexclient_pair_t *halfduplexclientGetPair(tunnel_t *t, line_t *line)
 {

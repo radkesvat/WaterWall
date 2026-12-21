@@ -159,7 +159,7 @@ static bool startCandidate(tunnel_t *t, line_t *l, uint64_t now)
     return true;
 }
 
-void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     streamfragmenter_lstate_t       *ls       = lineGetState(l, t);
     const streamfragmenter_tstate_t *ts       = tunnelGetState(t);
@@ -235,9 +235,9 @@ void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est &&
         ! tunnelFeedbackPending(&ls->handoff) && ! wloopDeferPending(&ls->wake) &&
-        tunnelNextPayloadFits(t, l, true, buf))
+        tunnelNeighborPayloadFits(t, l, true, buf))
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         streamfragmenterTryTransparent(t, l);
         return;
     }

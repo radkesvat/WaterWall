@@ -153,8 +153,8 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
         // Ready server-first data precedes Finish. A blocked receiver
         // cancels its own remainder. No future callback owns this queue.
         while (bufferqueueGetEntryCount(&spare->pending_payloads) &&
-               tunnelPayloadFits(application, false, bufferqueueFront(&spare->pending_payloads)))
-            tunnelPrevDownStreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
+               tunnelPayloadFitsQueue(application, false, bufferqueueFront(&spare->pending_payloads)))
+            tunnelPrevDownstreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
     }
     bufferqueueDestroy(&spare->pending_payloads);
     bufferbudgetAssertEmpty(&spare->pending_budget);
@@ -319,8 +319,8 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
         abortProgramNow(1);
     }
 
-    tunnelNextUpStreamInit(t, carrier);
-    if (tunnelDispatchHasFeedback(carrier) &&
+    tunnelNextUpstreamInit(t, carrier);
+    if (tunnelDispatchHasRunnableEntries(carrier) &&
         ! tunnelAfterFeedback(carrier, &pool->open_feedback, preconnectclientInitSettled, spare))
         preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
 }

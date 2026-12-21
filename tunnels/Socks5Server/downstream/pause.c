@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void socks5serverTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void socks5serverTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "downstream Pause");
     socks5server_lstate_t *ls = lineGetState(l, t);
@@ -8,9 +8,9 @@ void socks5serverTunnelDownStreamPause(tunnel_t *t, line_t *l)
     {
         if (ls->phase != kSocks5ServerPhaseConnectStarting && ls->phase != kSocks5ServerPhaseTcpEstablished)
             return;
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
         return;
     }
     if (ls->kind == kSocks5ServerLineKindNone)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
 }

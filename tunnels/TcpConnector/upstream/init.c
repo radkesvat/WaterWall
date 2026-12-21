@@ -376,7 +376,7 @@ bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
     return true;
 }
 
-void tcpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     tcpconnector_tstate_t                    *ts = tunnelGetState(t);
     tcpconnector_lstate_t                    *ls = lineGetState(l, t);

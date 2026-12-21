@@ -113,12 +113,12 @@ static void disconnect(unsigned i)
 static void serverFinished(tunnel_t *t, line_t *l)
 {
     if (owner(l) >= 0)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 static void established(tunnel_t *t, line_t *l)
 {
     if (owner(l) >= 0)
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
 }
 static sbuf_t *faultClockMetadata(sbuf_t *b)
 {
@@ -291,16 +291,16 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         (last_response == kAuthenticationClientResponseTypeOk && pause_before_ack))
     {
         pause_before_session = pause_before_ack = false;
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     }
-    tunnelPrevDownStreamPayload(t, l, b);
+    tunnelPrevDownstreamPayload(t, l, b);
     in_server = previous_clock;
 }
 static void serverPayload(line_t *l, sbuf_t *b)
 {
     const bool previous = in_server;
     in_server           = true;
-    tunnelUpStreamPayload(server, l, b);
+    tunnelUpstreamPayload(server, l, b);
     in_server = previous;
 }
 
@@ -504,7 +504,7 @@ static void setup(unsigned users)
     transport->fnPayloadU      = input;
     transport->fnPayloadD      = output;
     transport->fnEstD          = established;
-    transport->fnFinD          = serverFinished;
+    transport->fnFinishD       = serverFinished;
     in_server                  = true;
     server                     = authTestPeerCreate();
     in_server                  = false;
@@ -524,11 +524,11 @@ static void startWithMultiplier(unsigned i, uint32_t multiplier)
     require(t != NULL && clients[i] == NULL, "duplicate client startup");
     endpoints[i]                      = NULL;
     clients[i]                        = t;
-    t->fnPauseD                       = authenticationclientTunnelDownStreamPause;
-    t->fnResumeD                      = authenticationclientTunnelDownStreamResume;
-    t->fnFinD                         = authenticationclientTunnelDownStreamFinish;
-    t->fnEstD                         = authenticationclientTunnelDownStreamEst;
-    t->fnPayloadD                     = authenticationclientTunnelDownStreamPayload;
+    t->fnPauseD                       = authenticationclientTunnelDownstreamPause;
+    t->fnResumeD                      = authenticationclientTunnelDownstreamResume;
+    t->fnFinishD                      = authenticationclientTunnelDownstreamFinish;
+    t->fnEstD                         = authenticationclientTunnelDownstreamEst;
+    t->fnPayloadD                     = authenticationclientTunnelDownstreamPayload;
     authenticationclient_tstate_t *ts = state(i);
     mutexInit(&ts->control_mutex);
     rwlockinit(&ts->users_lock);
@@ -627,7 +627,7 @@ static void testLossAndOrdering(void)
     require(authenticationclientIsReady(clients[0]), "fresh reenrollment failed");
     char enrolled_epoch[65];
     memoryCopy(enrolled_epoch, state(0)->accounting_epoch, sizeof(enrolled_epoch));
-    tunnelDownStreamPayload(clients[0], state(0)->control_line, sbufDuplicate(saved_session));
+    tunnelDownstreamPayload(clients[0], state(0)->control_line, sbufDuplicate(saved_session));
     require(stringCompare(enrolled_epoch, state(0)->accounting_epoch) == 0,
             "stale initial reply replaced the established epoch");
     traffic(0, 10);
@@ -669,7 +669,7 @@ static void testLossAndOrdering(void)
     pump(1);
     pump(1);
     require(held_request != NULL && state(0)->pending_batch != NULL, "push was not held");
-    tunnelDownStreamPayload(clients[0], state(0)->control_line, sbufDuplicate(saved_ack));
+    tunnelDownstreamPayload(clients[0], state(0)->control_line, sbufDuplicate(saved_ack));
     require(state(0)->pending_batch != NULL && local(0, true) == 20, "stale ACK settled the current batch");
     sbuf_t *pending = held_request;
     held_request    = NULL;
@@ -792,7 +792,7 @@ static void testRequiredPullBeforeQueuedPush(void)
             "reconnect pull was not held by write pressure");
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    tunnelPrevDownStreamResume(transport, state(0)->control_line);
+    tunnelPrevDownstreamResume(transport, state(0)->control_line);
     require(pushes == 0 && state(0)->pull_in_flight, "queued push bypassed reconnect refresh");
     deliverHeldRequest();
     require(pushes == 0 && state(0)->progress_timer != NULL, "catch-up did not yield after capture");
@@ -807,7 +807,7 @@ static void testRequiredPullBeforeQueuedPush(void)
     traffic(0, 7);
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    tunnelPrevDownStreamResume(transport, state(0)->control_line);
+    tunnelPrevDownstreamResume(transport, state(0)->control_line);
     require(pushes == 2 && state(0)->pull_in_flight, "queued push bypassed post-ACK refresh");
     deliverHeldRequest();
     require(pushes == 3 && authTestPeerStats(server, 42).traffic.u == 22 && local(0, true) == 22,
@@ -905,7 +905,7 @@ static void rawBatch(line_t *l, const uint8_t token[64], const char *text)
 static void initRawServerLine(line_t *line)
 {
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(transport, line);
+    tunnelNextUpstreamInit(transport, line);
 }
 
 static void testStaleFullObjectRejected(void)
@@ -2207,7 +2207,7 @@ static void testCachedAdmissionAndRejection(void)
     memoryCopy(sbufGetMutablePtr(stale) + 29, denial, sizeof(denial) - 1);
     const authenticationclient_failure_t failure_before_stale      = state(0)->last_failure;
     const uint64_t                       failure_time_before_stale = state(0)->last_failure_ms;
-    tunnelDownStreamPayload(clients[0], state(0)->control_line, stale);
+    tunnelDownstreamPayload(clients[0], state(0)->control_line, stale);
     require(authenticationclientCanAuthenticate(clients[0]) && ! state(0)->auth_rejected,
             "stale rejection toggled availability");
     require(state(0)->last_failure == failure_before_stale && state(0)->last_failure_ms == failure_time_before_stale,
@@ -2934,7 +2934,7 @@ static void testOfflineControllerExpiry(void)
         require(lineIsAlive(line), "controller did not admit loaded account");
         disconnect(0);
         if (idle == 2)
-            tunnelDownStreamPause(controller, line);
+            tunnelDownstreamPause(controller, line);
         authTestControllerPayload(controller, line);
         require(lineIsAlive(line) && local(0, false) == (idle == 2 ? 0 : 1),
                 "controller arrival queued/forwarding charge failed offline");
@@ -3600,7 +3600,7 @@ static void testStatsRefusalRecovery(void)
         pump(30000);
         require(ts->authenticated && ts->stats_push_refused && ts->pending_batch != NULL && ts->write_paused,
                 "successful Session cleared refusal before its matching ACK");
-        tunnelPrevDownStreamResume(transport, ts->control_line);
+        tunnelPrevDownstreamResume(transport, ts->control_line);
         for (unsigned i = 0; i < 4; ++i)
             pump(1);
         require(! ts->stats_push_refused && ts->pending_batch == NULL && ts->next_batch_sequence == sequence + 2 &&
@@ -3635,12 +3635,12 @@ static void testFirstUseDuringPausedCatchup(void)
     authenticationclient_tstate_t *ts = state(0);
     require(ts->catchup_entries_count == 1 && ts->progress_timer != NULL && pushes == 0,
             "reconnect did not yield after capturing the first account");
-    tunnelPrevDownStreamPause(transport, ts->control_line);
+    tunnelPrevDownstreamPause(transport, ts->control_line);
     user_handle_t other = {.generation = atomicLoadU64(&ts->users_generation), .user_id = 43};
     require(authenticationclientUserAddTraffic(clients[0], &other, 7, 0), "second account first use failed");
     pump(1);
     require(pushes == 0 && ts->push_requested, "paused first use was not retained");
-    tunnelPrevDownStreamResume(transport, ts->control_line);
+    tunnelPrevDownstreamResume(transport, ts->control_line);
     for (unsigned i = 0; i < 4; ++i)
         pump(1);
     require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 10 &&
@@ -3707,7 +3707,7 @@ static void testSynchronousPagesYield(void)
     for (unsigned i = 0; i < 8; ++i)
     {
         authenticationclientResumeSync(clients[0]);
-        tunnelPrevDownStreamResume(transport, ts->control_line);
+        tunnelPrevDownstreamResume(transport, ts->control_line);
     }
     authenticationclientRequestPull(clients[0]);
     require(page_requests == 1 && ts->pull_requested && ts->staging.position == 128,

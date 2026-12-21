@@ -2,13 +2,13 @@
 
 #include "loggers/network_logger.h"
 
-void halfduplexserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void halfduplexserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     halfduplexserver_lstate_t *ls = lineGetState(l, t);
 
     if (LIKELY(ls->download_line != NULL))
     {
-        tunnelPrevDownStreamPayload(ls->download_tunnel, ls->download_line, buf);
+        tunnelPrevDownstreamPayload(ls->download_tunnel, ls->download_line, buf);
     }
     else
     {

@@ -591,7 +591,7 @@ static void ctpResumeWriter(void *userdata)
         ctpPrevGateEnter(t))
     {
         ls->write_paused = false;
-        tunnelPrevDownStreamResume(t, ls->line);
+        tunnelPrevDownstreamResume(t, ls->line);
         ctpPrevGateLeave(t);
     }
 }
@@ -610,7 +610,7 @@ static void ctpDeliverHeldDatagram(void *userdata)
         udpIngressDrop(&ls->udp_ingress, ls->line);
         return;
     }
-    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownStreamPayload, ctpDeliverHeldDatagram, ls);
+    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
     ctpPrevGateLeave(t);
 }
 
@@ -645,12 +645,12 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbuf_t *piece =
             wwLwipBridgeReceive(&ls->feedback_credit, l, false, buf, ls->read_paused && ls->read_paused_len != 0);
         if (piece != NULL)
-            tunnelPrevDownStreamPayload(t, l, piece);
+            tunnelPrevDownstreamPayload(t, l, piece);
         if (lineCanStartWork(l, t))
             ctpAwaitFeedback(ls);
     }
     else if (! udpIngressDefer(&ls->udp_ingress, l, false, buf, ctpDeliverHeldDatagram, ls))
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     ctpPrevGateLeave(t);
 }
 
@@ -693,7 +693,7 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
     {
         return;
     }
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
     ctpPrevGateLeave(t);
     // The task keeps the allocation. A direct Finish clears the association.
     ctpApplyWriteBackpressure(t, l);
@@ -769,7 +769,7 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
         ls->write_paused = true;
         if (ctpPrevGateEnter(t))
         {
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
             ctpPrevGateLeave(t);
         }
         return;

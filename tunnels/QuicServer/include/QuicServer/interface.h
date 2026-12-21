@@ -11,14 +11,14 @@ void quicserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t 
 void quicserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void quicserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void quicserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void quicserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void quicserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void quicserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void quicserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void quicserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void quicserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void quicserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void quicserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void quicserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void quicserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void quicserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void quicserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void quicserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void quicserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void quicserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void quicserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void quicserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void quicserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void quicserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

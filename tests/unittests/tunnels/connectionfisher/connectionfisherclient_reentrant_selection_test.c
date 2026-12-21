@@ -28,8 +28,8 @@ typedef struct race_s
     line_t          *main, *child[kCandidates];
     unsigned         inits, probes, child_finish[kCandidates], main_finish, est;
     unsigned         pause, resume, peer_pause, peer_resume, pressure_action, pressure_burst;
-    unsigned         transport, deadline_refusal;
-    bool             answer, send_on_est, close_on_est, refuse_every_init;
+    unsigned         deadline_refusal;
+    bool             est_on_init, block_probes, answer, send_on_est, close_on_est, refuse_every_init;
     bool             sibling_close, sibling_entered, close_winner, fatal_reply;
     bool             pressure_on_write, echo_response, close_on_write, inject_input;
     char             sent[32], received[32];
@@ -69,12 +69,12 @@ static sbuf_t *bytes(const char *text)
 
 static void reply(line_t *line, const char *text)
 {
-    tunnelPrevDownStreamPayload(f.next, line, bytes(text));
+    tunnelPrevDownstreamPayload(f.next, line, bytes(text));
 }
 
 static void sendInput(const char *text)
 {
-    tunnelNextUpStreamPayload(f.owner, f.main, bytes(text));
+    tunnelNextUpstreamPayload(f.owner, f.main, bytes(text));
 }
 
 static void nextInit(tunnel_t *t, line_t *line)
@@ -105,12 +105,12 @@ static void nextInit(tunnel_t *t, line_t *line)
                        "candidate backlink missing during Init");
         }
     }
+    if (f.block_probes)
+        tunnelBlockUpstreamPayload(t, line);
     if (f.refuse_every_init)
         tunnelCloseFrom(t, line, NULL);
-    else if (f.transport == 1)
-        tunnelPrevDownStreamEst(t, line);
-    else if (f.transport == 2)
-        lineMarkEstablished(line);
+    else if (f.est_on_init)
+        tunnelPrevDownstreamEst(t, line);
 }
 
 static unsigned candidateIndex(line_t *line)
@@ -185,8 +185,8 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         f.pressure_on_write = false;
         for (unsigned i = 0; i < f.pressure_burst; ++i)
-            tunnelPrevDownStreamResume(t, line);
-        tunnelPrevDownStreamPause(t, line);
+            tunnelPrevDownstreamResume(t, line);
+        tunnelPrevDownstreamPause(t, line);
     }
 }
 
@@ -206,7 +206,7 @@ static void nextResume(tunnel_t *t, line_t *line)
 
 static void ownerEst(tunnel_t *t, line_t *line)
 {
-    twfRequire(line == f.main && ++f.est == 1 && lineIsEstablished(line), "duplicate or wrong main Est");
+    twfRequire(line == f.main && ++f.est == 1, "duplicate or wrong main Est");
     if (f.close_on_est)
         tunnelCloseFrom(t, line, NULL);
     else if (f.send_on_est)
@@ -230,13 +230,13 @@ static void ownerFinish(tunnel_t *t, line_t *line)
 static void ownerPause(tunnel_t *t, line_t *line)
 {
     ++f.pause;
-    twfRequire(line == f.main && state(line)->prev_pause_sent, "source Pause preceded protocol hold");
+    twfRequire(line == f.main && state(line)->pause_sent_to_prev, "source Pause preceded protocol hold");
     if (f.pressure_action == 1)
     {
         f.pressure_action = 0;
         twfRequire(bufferqueueGetEntryCount(&state(line)->pending_up) == 1, "Pause preceded admission");
         sendInput("B");
-        tunnelPrevDownStreamResume(f.next, f.child[kWinner]);
+        tunnelPrevDownstreamResume(f.next, f.child[kWinner]);
     }
     else if (f.pressure_action == 2)
         tunnelCloseFrom(t, line, NULL);
@@ -245,14 +245,14 @@ static void ownerPause(tunnel_t *t, line_t *line)
 static void ownerResume(tunnel_t *t, line_t *line)
 {
     ++f.resume;
-    twfRequire(line == f.main && ! state(line)->prev_pause_sent &&
+    twfRequire(line == f.main && ! state(line)->pause_sent_to_prev &&
                    bufferqueueGetEntryCount(&state(line)->pending_up) == 0,
                "source Resume preceded independent backlog settlement");
     if (f.pressure_action == 3)
     {
         f.pressure_action = 0;
         sendInput("C");
-        tunnelPrevDownStreamPause(f.next, f.child[kWinner]);
+        tunnelPrevDownstreamPause(f.next, f.child[kWinner]);
     }
     else if (f.pressure_action == 4)
         tunnelCloseFrom(t, line, NULL);
@@ -270,12 +270,12 @@ static void setup(void)
     twfRequire(f.client && f.owner && f.next, "could not construct race");
     f.owner->fnEstD     = ownerEst;
     f.owner->fnPayloadD = ownerPayload;
-    f.owner->fnFinD     = ownerFinish;
+    f.owner->fnFinishD  = ownerFinish;
     f.owner->fnPauseD   = ownerPause;
     f.owner->fnResumeD  = ownerResume;
     f.next->fnInitU     = nextInit;
     f.next->fnPayloadU  = nextPayload;
-    f.next->fnFinU      = nextFinish;
+    f.next->fnFinishU   = nextFinish;
     f.next->fnPauseU    = nextPause;
     f.next->fnResumeU   = nextResume;
     tunnelBind(f.owner, f.client);
@@ -288,7 +288,7 @@ static void setup(void)
 
 static void start(void)
 {
-    tunnelNextUpStreamInit(f.owner, f.main);
+    tunnelNextUpstreamInit(f.owner, f.main);
     twfRequire(f.inits == kCandidates && f.probes == (f.refuse_every_init ? 0U : kCandidates),
                "candidate Init, probe or refusal was lost");
 }
@@ -359,36 +359,69 @@ static void testReciprocalClose(void)
 
 static void testStartup(void)
 {
-    twfSetCase("Fisher early and already-established carriers emit one main Est");
-    for (unsigned mode = 1; mode <= 2; ++mode)
+    twfSetCase("Fisher maps Est from candidate Init to the application once");
+    for (unsigned close = 0; close < 2; ++close)
     {
-        for (unsigned close = 0; close < 2; ++close)
-        {
-            setup();
-            f.transport    = mode;
-            f.answer       = true;
-            f.send_on_est  = true;
-            f.close_on_est = close != 0;
-            start();
-            turn();
-            twfRequire(f.est == 1 && f.env.loop->ntimers == 0 && f.main_finish == 0,
-                       "selection retained a timer, lost Est or reflected Finish");
-            if (close)
-                twfRequire(! lineIsAlive(f.main) && f.sent_count == 0 && f.received_count == 0,
-                           "owner close during Est admitted later application output");
-            else
-                twfRequire(state(f.main)->selected_child == f.child[kWinner] && stringCompare(f.sent, "A") == 0 &&
-                               stringCompare(f.received, "X") == 0,
-                           "earliest valid response lost or a late reply changed the winner");
-            teardown();
-        }
+        setup();
+        f.est_on_init  = true;
+        f.answer       = true;
+        f.send_on_est  = true;
+        f.close_on_est = close != 0;
+        start();
+        turn();
+        twfRequire(f.est == 1 && f.env.loop->ntimers == 0 && f.main_finish == 0,
+                   "selection retained a timer, lost Est or reflected Finish");
+        if (close)
+            twfRequire(! lineIsAlive(f.main) && f.sent_count == 0 && f.received_count == 0,
+                       "owner close during Est admitted later application output");
+        else
+            twfRequire(state(f.main)->selected_child == f.child[kWinner] && stringCompare(f.sent, "A") == 0 &&
+                           stringCompare(f.received, "X") == 0,
+                       "earliest valid response lost or a late reply changed the winner");
+        teardown();
     }
+}
 
+static void queueWinnerThenLoserEst(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+    // Both events wait for this frame. Selection detaches the loser before its Est arrives.
+    reply(f.child[kWinner], "FISH!X");
+    tunnelPrevDownstreamEst(f.next, f.child[kLoser]);
+}
+
+static void testSelectionBeforeEst(void)
+{
+    twfSetCase("Fisher forwards data before Est and ignores a detached candidate's queued Est");
     setup();
-    f.transport = 2;
     start();
+    sendInput("A");
+    f.owner->fnPauseU = queueWinnerThenLoserEst;
+    tunnelUpstreamPause(f.owner, f.main);
     turn();
-    twfRequire(f.est == 1 && ! state(f.main)->selected_child, "already-established carrier waited for a valid reply");
+    twfRequire(! f.est && state(f.main)->selected_child == f.child[kWinner] && stringCompare(f.sent, "A") == 0 &&
+                   stringCompare(f.received, "X") == 0,
+               "selection or a detached candidate fabricated Est, or missing Est blocked application bytes");
+    tunnelPrevDownstreamEst(f.next, f.child[kWinner]);
+    tunnelPrevDownstreamEst(f.next, f.child[kWinner]);
+    twfRequire(f.est == 1, "the selected child's late Est did not reach the application exactly once");
+    teardown();
+}
+
+static void testBlockedProbes(void)
+{
+    twfSetCase("Fisher reports Est while the transport holds all probes");
+    setup();
+    f.block_probes = true;
+    f.est_on_init  = true;
+    tunnelNextUpstreamInit(f.owner, f.main);
+    twfRequire(f.inits == kCandidates && f.probes == 0 && f.est == 1 && ! state(f.main)->selected_child,
+               "blocked probe delayed transport Est or selected a child");
+    for (unsigned i = 0; i < kCandidates; ++i)
+        tunnelUnblockUpstreamPayload(f.next, f.child[i]);
+    turn();
+    twfRequire(f.probes == kCandidates && f.est == 1, "unblocking probes lost input or repeated Est");
     teardown();
 }
 
@@ -419,7 +452,7 @@ static void testFailureAndStop(void)
 
     setup();
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.main), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(f.owner, f.main);
+    tunnelNextUpstreamInit(f.owner, f.main);
     twfRequire(f.inits == 0 && f.main_finish == 1 && ! lineIsAlive(f.main), "UDP offer started a TCP race");
     teardown();
 }
@@ -432,13 +465,13 @@ enum
 static void startBehindFeedback(tunnel_t *t, line_t *line)
 {
     for (unsigned i = 0; i < kStartupFeedback; ++i)
-        tunnelDownStreamResume(t, line);
-    tunnelNextUpStreamInit(t, line);
+        tunnelDownstreamResume(t, line);
+    tunnelNextUpstreamInit(t, line);
     for (unsigned i = 0; i < kCandidates; ++i)
     {
         line_t *child = state(line)->child_lines[i];
         twfRequire(lineCanStartWork(child, f.client) && ! lineTunnelIsAttached(child, f.next) &&
-                       linePendingDispatchCount(child) == 2,
+                       lineRunnableEventCount(child) == 2,
                    "backlogged candidate lost its queued Init or probe");
     }
 }
@@ -452,17 +485,19 @@ static void consumeFiller(tunnel_t *t, line_t *line)
 
 static void testBackloggedInit(void)
 {
-    twfSetCase("Fisher preserves every candidate Init and probe behind earlier feedback");
+    twfSetCase("Fisher preserves candidate Init, probe and Est behind earlier feedback");
     setup();
+    f.est_on_init      = true;
     f.owner->fnPauseU  = startBehindFeedback;
     f.owner->fnResumeD = consumeFiller;
-    tunnelUpStreamPause(f.owner, f.main);
-    twfRequire(f.resume == kTunnelDispatchQuantum && f.inits == 0 && f.probes == 0,
-               "candidate Init overtook earlier feedback");
-    for (unsigned i = 0; i <= (kStartupFeedback + 2 * kCandidates) / kTunnelDispatchQuantum; ++i)
+    tunnelUpstreamPause(f.owner, f.main);
+    twfRequire(f.resume == kTunnelDispatchQuantum && f.inits == 0 && f.probes == 0 && f.est == 0,
+               "candidate Init or Est overtook earlier feedback");
+    for (unsigned i = 0; i <= (kStartupFeedback + 3 * kCandidates + 1) / kTunnelDispatchQuantum; ++i)
         turn();
-    twfRequire(f.inits == kCandidates && f.probes == kCandidates && ! f.main_finish && f.resume == kStartupFeedback,
-               "backlogged race lost feedback, candidate Init or probe");
+    twfRequire(f.inits == kCandidates && f.probes == kCandidates && ! f.main_finish && f.resume == kStartupFeedback &&
+                   f.est == 1 && ! state(f.main)->selected_child,
+               "backlogged race lost feedback, candidate Init, probe or early Est");
     teardown();
 }
 
@@ -482,12 +517,12 @@ static void testOwnerLossAgainstReply(void)
         if (upstream)
         {
             f.owner->fnPauseU = queueWinnerAndClose;
-            tunnelUpStreamPause(f.owner, f.main);
+            tunnelUpstreamPause(f.owner, f.main);
         }
         else
         {
             f.owner->fnPauseD = queueWinnerAndClose;
-            tunnelDownStreamPause(f.owner, f.main);
+            tunnelDownstreamPause(f.owner, f.main);
         }
         twfRequire(! lineIsAlive(f.main) && f.main_finish == 0 && f.received_count == 0 &&
                        f.child_finish[kWinner] == 1 && f.child_finish[kLoser] == 1 && f.child_finish[kSibling] == 1,
@@ -502,26 +537,27 @@ static void testPressureAndOrdering(void)
     setup();
     start();
     f.send_on_est = true;
-    tunnelPrevDownStreamEst(f.next, f.child[kWinner]);
-    tunnelPrevDownStreamEst(f.next, f.child[kLoser]);
+    tunnelPrevDownstreamEst(f.next, f.child[kLoser]);
+    twfRequire(f.est == 1, "an associated candidate's Est waited for selection");
+    tunnelPrevDownstreamEst(f.next, f.child[kWinner]);
     twfRequire(f.est == 1 && f.sent_count == 0 && ! state(f.main)->selected_child,
                "transport Est waited for selection or let application data through");
-    tunnelPrevDownStreamPause(f.next, f.child[kWinner]);
-    tunnelNextUpStreamPause(f.owner, f.main);
+    tunnelPrevDownstreamPause(f.next, f.child[kWinner]);
+    tunnelNextUpstreamPause(f.owner, f.main);
     twfRequire(f.peer_pause == 0, "source reply pressure stalled probe exchange");
     reply(f.child[kWinner], "FISH!X");
     sendInput("B");
     turn();
     twfRequire(f.sent_count == 0 && f.pause == 1 && f.resume == 0 && f.peer_pause == 1,
                "selection ignored one side of pressure");
-    tunnelNextUpStreamResume(f.owner, f.main);
+    tunnelNextUpstreamResume(f.owner, f.main);
     twfRequire(f.peer_resume == 1, "reply Resume missed the selected carrier");
     f.pressure_on_write = f.inject_input = f.echo_response = true;
-    tunnelPrevDownStreamResume(f.next, f.child[kWinner]);
+    tunnelPrevDownstreamResume(f.next, f.child[kWinner]);
     turn();
     twfRequire(stringCompare(f.sent, "A") == 0 && stringCompare(f.received, "XY") == 0 && f.pause == 1 && f.resume == 0,
                "independent replay passed a Pause or displaced the coalesced body");
-    tunnelPrevDownStreamResume(f.next, f.child[kWinner]);
+    tunnelPrevDownstreamResume(f.next, f.child[kWinner]);
     turn();
     twfRequire(stringCompare(f.sent, "ABC") == 0 && f.pause == 1 && f.resume == 1,
                "nested application bytes overtook backlog or released pressure twice");
@@ -537,7 +573,7 @@ static void testPressureReentry(void)
         start();
         f.send_on_est     = true;
         f.pressure_action = close == 1 ? 2 : 1;
-        tunnelPrevDownStreamEst(f.next, f.child[kWinner]);
+        tunnelPrevDownstreamEst(f.next, f.child[kWinner]);
         twfRequire(f.sent_count == 0 && f.pause == 1 && f.resume == 0,
                    "preselection Resume released application pressure");
         if (close != 1)
@@ -552,7 +588,7 @@ static void testPressureReentry(void)
             {
                 twfRequire(stringCompare(f.sent, "ABC") == 0 && f.pause == 2 && f.resume == 1,
                            "Resume reentry lost FIFO or skipped transport pressure");
-                tunnelPrevDownStreamResume(f.next, f.child[kWinner]);
+                tunnelPrevDownstreamResume(f.next, f.child[kWinner]);
                 turn();
                 twfRequire(f.resume == 2, "remaining transport hold never released");
             }
@@ -579,7 +615,7 @@ static void testBlockedWinner(void)
         tunnelBlockUpstreamPayload(f.next, winner);
         turn();
         turn();
-        twfRequire(tunnelPayloadPending(winner, true) && ! tunnelDispatchHasFeedback(winner) &&
+        twfRequire(tunnelPayloadPending(winner, true) && ! tunnelDispatchHasRunnableEntries(winner) &&
                        ! wloopDeferPending(&state(winner)->wake) && f.resume == 0 && f.sent_count == 0 &&
                        bufferqueueGetEntryCount(&state(f.main)->pending_up) == count - 1,
                    "blocked handoff resumed the source, popped a suffix or polled");
@@ -628,9 +664,9 @@ static void testFinalWriteFeedback(void)
         twfRequire(f.resume == 0 && f.pause == 1 && f.sent_count == 1,
                    "final write released source while transport feedback was pending");
         turn();
-        twfRequire(f.resume == 0 && state(f.child[kWinner])->next_paused,
+        twfRequire(f.resume == 0 && state(f.child[kWinner])->pause_from_next,
                    "transport Pause did not preserve the source hold");
-        tunnelPrevDownStreamResume(f.next, f.child[kWinner]);
+        tunnelPrevDownstreamResume(f.next, f.child[kWinner]);
         turn();
         twfRequire(f.resume == 1 && f.sent_count == 1, "final Resume waited for new input");
         teardown();
@@ -645,7 +681,7 @@ static void testPendingBudget(void)
     sbuf_t *buf = bufferpoolGetBestFit(f.env.pool, kConnectionFisherMaxPendingUpBytes, 0);
     sbufSetLength(buf, kConnectionFisherMaxPendingUpBytes);
     memoryZero(sbufGetMutablePtr(buf), kConnectionFisherMaxPendingUpBytes);
-    tunnelNextUpStreamPayload(f.owner, f.main, buf);
+    tunnelNextUpstreamPayload(f.owner, f.main, buf);
     sendInput("");
     twfRequire(lineIsAlive(f.main) && bufferqueueGetEntryCount(&state(f.main)->pending_up) == 1,
                "inclusive backlog was rejected or empty input retained");
@@ -675,8 +711,8 @@ static void testSourceFinishDrainsWinner(void)
         line_t *winner = f.child[kWinner];
         if (mode != kEmpty)
             sendInput("A");
-        tunnelPrevDownStreamPause(f.next, winner);
-        tunnelNextUpStreamPause(f.owner, f.main);
+        tunnelPrevDownstreamPause(f.next, winner);
+        tunnelNextUpstreamPause(f.owner, f.main);
         reply(winner, "FISH!");
         if (mode != kEmpty)
             sendInput("B");
@@ -691,7 +727,7 @@ static void testSourceFinishDrainsWinner(void)
                            f.sent_count == 0 && f.peer_resume == 1 && inventory()->drains == drain,
                        "main Finish dropped, blocked or forwarded a paused winner backlog");
             const uint64_t deadline = drain->deadline_ms;
-            tunnelPrevDownStreamPause(f.next, winner);
+            tunnelPrevDownstreamPause(f.next, winner);
             twfRequire(drain->deadline_ms == deadline, "duplicate Pause restarted the drain deadline");
             if (mode == kCloseBeforeResume)
                 tunnelCloseFrom(f.next, winner, NULL);
@@ -701,7 +737,7 @@ static void testSourceFinishDrainsWinner(void)
             {
                 f.close_on_write    = mode == kCloseOnWrite;
                 f.pressure_on_write = mode == kDeadline;
-                tunnelPrevDownStreamResume(f.next, winner);
+                tunnelPrevDownstreamResume(f.next, winner);
                 turn();
             }
             if (mode == kDeadline)
@@ -741,6 +777,8 @@ int main(void)
 {
     testReciprocalClose();
     testStartup();
+    testSelectionBeforeEst();
+    testBlockedProbes();
     testFailureAndStop();
     testBackloggedInit();
     testOwnerLossAgainstReply();

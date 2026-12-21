@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void preconnectserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 

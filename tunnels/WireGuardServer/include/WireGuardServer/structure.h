@@ -40,7 +40,7 @@ typedef struct wireguardserver_delivery_s wireguardserver_delivery_t;
 typedef struct wireguardserver_queue_s
 {
     wloop_deferred_t            wake;
-    tunnel_feedback_t           writable;
+    tunnel_feedback_wait_t      writable;
     wireguardserver_delivery_t *head, *tail;
 } wireguardserver_queue_t;
 

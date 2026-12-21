@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void authenticationclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("AuthenticationClient: UpStreamInit is disabled; this node owns its control line");
+    LOGF("AuthenticationClient: UpstreamInit is disabled; this node owns its control line");
     abortProgramNow(1);
 }

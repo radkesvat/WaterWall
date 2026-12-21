@@ -117,7 +117,7 @@ static void recordResume(tunnel_t *t, line_t *line)
 static void recordFinish(tunnel_t *t, line_t *line)
 {
     recordEvent(t, line, kFinish);
-    require(! tunnelIsActiveForLine(fixture.synreply, line),
+    require(! tunnelIsEnabledForLine(fixture.synreply, line),
             "Finish reached a neighbour before SynReply bypassed the line");
 }
 
@@ -134,9 +134,9 @@ static void sendPacket(line_t *line, const packet_t *packet, bool upstream)
     fixture.incoming_upstream = upstream;
 
     if (upstream)
-        tunnelNextUpStreamPayload(fixture.prev, line, buf);
+        tunnelNextUpstreamPayload(fixture.prev, line, buf);
     else
-        tunnelPrevDownStreamPayload(fixture.next, line, buf);
+        tunnelPrevDownstreamPayload(fixture.next, line, buf);
 
     require(fixture.incoming == NULL, "original packet was not forwarded");
 }
@@ -169,7 +169,7 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         else if (fixture.finish_during_payload)
         {
             fixture.finish_during_payload = false;
-            tunnelPrevDownStreamFinish(t, line);
+            tunnelPrevDownstreamFinish(t, line);
         }
         return;
     }
@@ -278,7 +278,7 @@ static void setupChain(const char *settings)
     fixture.prev->fnEstD = fixture.next->fnEstU = recordEst;
     fixture.prev->fnPauseD = fixture.next->fnPauseU = recordPause;
     fixture.prev->fnResumeD = fixture.next->fnResumeU = recordResume;
-    fixture.prev->fnFinD = fixture.next->fnFinU = recordFinish;
+    fixture.prev->fnFinishD = fixture.next->fnFinishU = recordFinish;
     tunnelBind(fixture.prev, fixture.synreply);
     tunnelBind(fixture.synreply, fixture.next);
 
@@ -639,19 +639,19 @@ static void checkLifecycle(void)
     line_t *line = tunnelchainGetWorkerPacketLine(fixture.chain, 0);
     testCaseSet("lifecycle forwarding in both directions");
     fixture.trace_length = 0;
-    tunnelNextUpStreamInit(fixture.prev, line);
-    tunnelPrevDownStreamInit(fixture.next, line);
-    tunnelNextUpStreamEst(fixture.prev, line);
-    tunnelPrevDownStreamEst(fixture.next, line);
+    tunnelNextUpstreamInit(fixture.prev, line);
+    tunnelPrevDownstreamInit(fixture.next, line);
+    tunnelNextUpstreamEst(fixture.prev, line);
+    tunnelPrevDownstreamEst(fixture.next, line);
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpStreamPause(fixture.prev, line);
-        tunnelPrevDownStreamPause(fixture.next, line);
+        tunnelNextUpstreamPause(fixture.prev, line);
+        tunnelPrevDownstreamPause(fixture.next, line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpStreamResume(fixture.prev, line);
-        tunnelPrevDownStreamResume(fixture.next, line);
+        tunnelNextUpstreamResume(fixture.prev, line);
+        tunnelPrevDownstreamResume(fixture.next, line);
     }
     const event_t signals[] = {{kInit, true},
                                {kInit, false},
@@ -685,7 +685,7 @@ static void checkLifecycle(void)
     checkOpeningSyn(other, &second, kSecondTarget, 7494, false);
     testCaseSet("upstream Finish relays to next on the packet line");
     fixture.trace_length = 0;
-    tunnelNextUpStreamFinish(fixture.prev, other);
+    tunnelNextUpstreamFinish(fixture.prev, other);
     const event_t finished[] = {{kFinish, true}};
     requireTrace(finished, ARRAY_SIZE(finished));
     require(lineIsAlive(other), "upstream Finish retired the worker packet line");

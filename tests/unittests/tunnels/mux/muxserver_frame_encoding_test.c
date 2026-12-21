@@ -180,7 +180,7 @@ static void caseDownstreamFraming(uint32_t payload_length, uint32_t expected_fra
     muxserver_fixture_t fixture;
     fixtureSetup(&fixture, payload_length + (kTestMaxFrames * kMuxFrameLength));
 
-    tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
+    tunnelPrevDownstreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
     muxTestSettle();
 
     frame_view_t frames[kTestMaxFrames];
@@ -191,7 +191,7 @@ static void caseDownstreamFraming(uint32_t payload_length, uint32_t expected_fra
 
     // A second payload must produce the same framing; MuxServer never emits an Open frame.
     fixture.trace.capture_len = 0;
-    tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
+    tunnelPrevDownstreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
     muxTestSettle();
 
     frame_count = parseFrames(fixture.capture, fixture.trace.capture_len, frames, kTestMaxFrames);
@@ -243,7 +243,7 @@ static void caseLargeCompleteBatchIsDrained(void)
 
     writeFrameHeader(raw + offset, 17, kMuxFlagData, kTestChildCid);
     memset(raw + offset + kMuxFrameLength, 0x5a, 3);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, batch);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, batch);
     muxTestSettle();
 
     twfRequire(lineIsAlive(fixture.parent_l), "the parent line was closed by a batch of complete frames");
@@ -262,7 +262,7 @@ static void caseLargeCompleteBatchIsDrained(void)
     sbuf_t *tail = bufferpoolGetSmallBuffer(fixture.env.pool);
     memset(sbufGetMutablePtr(tail), 0x5a, 14);
     sbufSetLength(tail, 14);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, tail);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, tail);
     twfRequire(fixture.trace.next_payload == kBatchFrames + 2U &&
                    splicestreamLength(parent->parent_state->read_stream) == 0,
                "partial frame after a large complete batch lost its remaining bytes");
@@ -321,7 +321,7 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
         sbufSetLength(input, fragments[i]);
         sbufWrite(input, wire + offset, fragments[i]);
         offset += fragments[i];
-        tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, input);
+        tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, input);
         if (i < 2)
             twfRequire(fixture.trace.next_payload == 0, "incomplete header reached a child");
     }
@@ -337,7 +337,7 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
         twfRequire(empty_only ? bufferqueueGetCharge(&child_ls->pending_child_data) == 0
                               : bufferqueueGetCharge(&child_ls->pending_child_data) > 0,
                    "child retention charge does not match stored data");
-        tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+        tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     }
     muxTestSettle();
     twfRequire(fixture.trace.next_payload_bytes == payload_bytes, "DATA delivery changed byte count");
@@ -364,7 +364,7 @@ static void sendParsedTinyServerData(muxserver_fixture_t *fixture, uint32_t payl
     uint32_t offset = appendInputFrame(raw, 0, kTestChildCid, kMuxFlagData, payload_length, 0x41);
     offset          = appendInputFrame(raw, offset, kTestChildCid + 1000U, kMuxFlagData, 1, 0x52);
     twfRequireEqualU32(offset, batch_length, "the tiny-frame parser batch has the wrong size");
-    tunnelNextUpStreamPayload(fixture->prev, fixture->parent_l, batch);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->parent_l, batch);
 }
 
 static void caseParsedTinyFrameUsesAllocationCharge(uint32_t payload_length, const char *case_name)
@@ -455,7 +455,7 @@ static void caseParsedTinyFrameTransfersToDetachedAccounting(void)
                        "tiny-frame parent loss did not transfer the exact detached charge");
     twfRequireEqualU32(registry->count, 1, "tiny-frame parent loss lost detached child accounting");
 
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(fixture.child_l), "tiny-frame detached drain left the owned child alive");
     requireEqualCharge(
@@ -523,7 +523,7 @@ static void caseConfiguredResumeThresholdControlsFlowResume(void)
     twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, kSecond)),
                "queueing the second paused MuxServer child payload failed");
 
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
 
     twfRequireEqualText(fixture.trace.seq, "PPp", "MuxServer sent FlowResume above its configured threshold");
@@ -546,18 +546,18 @@ static void casePerParentAdmissionRejectsWithClose(bool blocked)
     ts->limits.max_children = 1;
 
     if (blocked)
-        tunnelNextUpStreamPause(fixture.prev, fixture.parent_l);
+        tunnelNextUpstreamPause(fixture.prev, fixture.parent_l);
 
     const mux_cid_t rejected_cid = kTestChildCid + 100U;
     sbuf_t         *open         = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(open, kMuxFrameLength);
     writeFrameHeader(sbufGetMutablePtr(open), 0, kMuxFlagOpen, rejected_cid);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, open);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, open);
 
     if (blocked)
     {
         twfRequire(fixture.trace.prev_payload == 0, "rejected Open reply bypassed Pause");
-        tunnelNextUpStreamResume(fixture.prev, fixture.parent_l);
+        tunnelNextUpstreamResume(fixture.prev, fixture.parent_l);
         muxTestSettle();
     }
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
@@ -587,7 +587,7 @@ static void caseDuplicateOpenClosesParent(void)
     sbufSetLength(open, kMuxFrameLength);
     writeFrameHeader(sbufGetMutablePtr(open), 0, kMuxFlagOpen, kTestChildCid);
 
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, open);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, open);
     twfRequire(! lineIsAlive(fixture.child_l), "duplicate Open left the owned child alive");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "duplicate Open did not close the parent toward its owner");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "duplicate Open did not finish the admitted child");
@@ -629,14 +629,14 @@ static void caseChildIdlePromotionAndImmediateRemoval(void)
 
     const uint64_t initial_deadline = child_ls->child_idle_item->expire_at_ms;
     sbuf_t        *empty            = bufferpoolGetLargeBuffer(fixture.env.pool);
-    tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, empty);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.child_l, empty);
     twfRequire(! child_ls->child_has_payload_activity && child_ls->child_idle_item->expire_at_ms == initial_deadline,
                "zero-length Data promoted or refreshed the child idle timeout");
 
     sbuf_t *payload = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(payload, 1);
     sbufGetMutablePtr(payload)[0] = 0x42;
-    tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, payload);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.child_l, payload);
     twfRequire(child_ls->child_has_payload_activity && child_ls->child_idle_item->expire_at_ms > initial_deadline,
                "nonempty payload did not promote the child to the active idle timeout");
 
@@ -692,7 +692,7 @@ static void casePeerCloseDropsLateFramesAndKeepsSiblingProgress(void)
     offset          = appendInputFrame(raw, offset, kSiblingCid, kMuxFlagData, kSibling, 0x52);
     twfRequireEqualU32(offset, kBatchBytes, "the mixed MuxServer input batch has the wrong size");
 
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, batch);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, batch);
 
     twfRequire(lineIsAlive(fixture.parent_l), "late terminal frames killed the borrowed parent");
     twfRequire(lineIsAlive(fixture.child_l), "late control frames killed the terminal owned child");
@@ -721,7 +721,7 @@ static void casePeerCloseDropsLateFramesAndKeepsSiblingProgress(void)
                        "late terminal server Data was delivered or sibling bytes were lost");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "duplicate server Close completed the blocked child early");
 
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(fixture.child_l), "server terminal drain left its owned child alive");
     twfRequireEqualU32(fixture.trace.next_payload, 2, "server retained pre-Close payload was not delivered once");
@@ -919,7 +919,7 @@ static void casePooledRetainedFrames(bool separate)
         sbufSetLength(batch, offset + kMuxFrameLength + 4097);
         if (separate || i == 47)
         {
-            tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, batch);
+            tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, batch);
             batch = NULL;
         }
     }
@@ -928,7 +928,7 @@ static void casePooledRetainedFrames(bool separate)
     twfRequire(bufferqueueGetCharge(&child->pending_child_data) < 48 * (MEDIUM_BUFFER_SIZE_RAM_HIGH + 512),
                "paused queue did not replace large receive allocations with pooled storage");
     twfRequire(pooled_frame_count == 0, "pooled queue crossed Pause");
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(pooled_frame_count == 48 && bufferqueueGetCharge(&child->pending_child_data) == 0,
                "pooled queue did not drain");
@@ -963,7 +963,7 @@ static void caseUnpausedFrameKeepsReceiveAllocation(void)
         raw[kMuxFrameLength + i] = patternByte(i);
     sbufSetLength(buf, kMuxFrameLength + 4097);
     expected_forwarded_buffer = buf;
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, buf);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, buf);
     twfRequire(expected_forwarded_buffer == NULL, "unpaused frame was held instead of forwarded");
     fixtureTeardown(&fixture);
     g_pool_size = kTestLargeBufferSize;
@@ -993,17 +993,17 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
     memorySet(second_raw + frame_bytes - first_bytes + kMuxFrameLength, 'x', 10000);
     sbufSetLength(first, first_bytes);
     sbufSetLength(second, frame_bytes - first_bytes + trailing);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, first);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, first);
     twfRequire(bufferqueueGetEntryCount(&child->pending_child_data) == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == first_bytes - kMuxFrameLength,
                "incomplete DATA body left the parser for the paused child queue");
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, second);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, second);
     twfRequire(fixture.trace.next_payload == 0 && bufferqueueGetEntryCount(&child->pending_child_data) == 1 &&
                    bufferqueueGetLength(&child->pending_child_data) == 4097,
                "completed frame crossed Pause or was not retained as one entry");
     twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 10000,
                "incomplete DATA for the paused child left the parser");
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(fixture.trace.next_payload_bytes == 14097 && bufferqueueGetCharge(&child->pending_child_data) == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
@@ -1024,7 +1024,7 @@ static void caseKeepaliveReply(bool enabled, bool paused)
     muxserver_tstate_t *ts = tunnelGetState(f.mux);
     ts->keepalive          = enabled;
     if (paused)
-        tunnelNextUpStreamPause(f.prev, f.parent_l);
+        tunnelNextUpstreamPause(f.prev, f.parent_l);
     const uint32_t tokens[] = {kTestChildCid, UINT32_MAX, 0};
     for (size_t i = 0; i < ARRAY_SIZE(tokens); ++i)
     {
@@ -1035,14 +1035,14 @@ static void caseKeepaliveReply(bool enabled, bool paused)
             sbuf_t *buf = bufferpoolGetSmallBuffer(f.env.pool);
             sbufSetLength(buf, 4);
             sbufWrite(buf, header.bytes + part * 4, 4);
-            tunnelNextUpStreamPayload(f.prev, f.parent_l, buf);
+            tunnelNextUpstreamPayload(f.prev, f.parent_l, buf);
         }
     }
     twfRequire(f.trace.next_payload == 0 && f.trace.next_init == 0, "parent Ping reached a child");
     if (paused)
     {
         twfRequire(f.trace.capture_len == 0, "Pong replies escaped Pause");
-        tunnelNextUpStreamResume(f.prev, f.parent_l);
+        tunnelNextUpstreamResume(f.prev, f.parent_l);
         muxTestSettle();
     }
     frame_view_t frames[3];
@@ -1076,7 +1076,7 @@ static void caseKeepaliveTerminalReply(bool malformed)
     writeFrameHeader(sbufGetMutablePtr(buf), malformed ? 1U : 0U, kMuxFlagPing, kTestChildCid);
     if (malformed)
         sbufGetMutablePtr(buf)[kMuxFrameLength] = 0;
-    tunnelNextUpStreamPayload(f.prev, f.parent_l, buf);
+    tunnelNextUpstreamPayload(f.prev, f.parent_l, buf);
     twfRequire(! lineIsAlive(f.child_l), "terminal Ping retained owned child");
     twfRequireEqualU32(f.trace.prev_finish, malformed ? 1 : 0, "Pong callback reflected Finish to its sender");
     twfRequireLineStateZeroed(f.parent_l, f.mux, "terminal Ping retained parent state");

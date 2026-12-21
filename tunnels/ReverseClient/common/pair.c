@@ -219,7 +219,7 @@ void reverseclientTrySendHandshake(reverseclient_pair_t *pair)
         return;
     }
 
-    if (tunnelDispatchHasFeedback(pair->transport_line))
+    if (tunnelDispatchHasRunnableEntries(pair->transport_line))
     {
         reverseclientScheduleWake(pair);
         return;
@@ -231,7 +231,7 @@ void reverseclientTrySendHandshake(reverseclient_pair_t *pair)
     sbufSetLength(buf, ts->handshake_length);
     // Activation and repeated Resume must see that this handoff has been submitted.
     pair->handshake = kReverseHandshakeSent;
-    tunnelNextUpStreamPayload(pair->t, pair->transport_line, buf);
+    tunnelNextUpstreamPayload(pair->t, pair->transport_line, buf);
 }
 
 static void reverseclientOpenSettled(void *userdata)
@@ -251,7 +251,7 @@ static void reverseclientInitSettled(void *userdata)
     reverseclientTrySendHandshake(pair);
     // The handshake itself may trigger immediate refusal. A paused
     // handshake stays with the pair and never blocks the opening window.
-    if (! tunnelDispatchHasFeedback(transport))
+    if (! tunnelDispatchHasRunnableEntries(transport))
         reverseclientOpenSettled(pair);
     else if (! tunnelAfterFeedback(transport, &state->open_feedback, reverseclientOpenSettled, pair))
         reverseclientClosePair(pair, kReverseClientCloseInternal);
@@ -314,8 +314,8 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
     // Only the owner message or retry timer starts a pair. A rejected
     // Init queues Finish until that callback returns. Pair cleanup cancels
     // this record before either creator slot retires.
-    tunnelNextUpStreamInit(t, transport);
-    if (! tunnelDispatchHasFeedback(transport))
+    tunnelNextUpstreamInit(t, transport);
+    if (! tunnelDispatchHasRunnableEntries(transport))
         reverseclientInitSettled(pair);
     else if (! tunnelAfterFeedback(transport, &state->open_feedback, reverseclientInitSettled, pair))
         reverseclientClosePair(pair, kReverseClientCloseInternal);

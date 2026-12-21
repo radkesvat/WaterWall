@@ -20,7 +20,7 @@ static sbuf_t *takeStartupTail(halfduplexserver_lstate_t *ls)
     if (bufferqueueGetEntryCount(&ls->startup_pending) == 1)
         return bufferqueuePopFront(&ls->startup_pending);
     const size_t length = bufferqueueGetLength(&ls->startup_pending);
-    assert(length <= kTunnelPayloadHandoff);
+    assert(length <= kTunnelPayloadHandoffBytes);
     sbuf_t *tail = bufferpoolGetBestFit(ls->startup_pool, length, bufferpoolGetLargeBufferPadding(ls->startup_pool));
     sbuf_t *entry;
     while ((entry = bufferqueuePopFront(&ls->startup_pending)) != NULL)
@@ -68,11 +68,11 @@ static void replayStartup(void *userdata)
             return;
         }
         line_t *companion = NULL;
-        if (! draining && ls->upload_line != NULL && tunnelDispatchHasFeedback(ls->upload_line))
+        if (! draining && ls->upload_line != NULL && tunnelDispatchHasRunnableEntries(ls->upload_line))
             companion = ls->upload_line;
-        else if (! draining && ls->download_line != NULL && tunnelDispatchHasFeedback(ls->download_line))
+        else if (! draining && ls->download_line != NULL && tunnelDispatchHasRunnableEntries(ls->download_line))
             companion = ls->download_line;
-        if (companion != NULL || tunnelDispatchHasFeedback(main))
+        if (companion != NULL || tunnelDispatchHasRunnableEntries(main))
         {
             const bool waiting = tunnelAfterLinkedFeedback(main, companion, &ls->startup_feedback, replayStartup, ls);
             discard    waiting; // Worker Stop owns the service if quiescence refuses.
@@ -87,7 +87,7 @@ static void replayStartup(void *userdata)
             else if (! ls->next_paused && ls->source_paused)
             {
                 ls->source_paused = false;
-                tunnelPrevDownStreamResume(ls->upload_tunnel, ls->upload_line);
+                tunnelPrevDownstreamResume(ls->upload_tunnel, ls->upload_line);
             }
             break;
         }
@@ -97,7 +97,7 @@ static void replayStartup(void *userdata)
                 halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
             break;
         }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff)
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes)
         {
             halfduplexserverScheduleStartup(t, main);
             return;
@@ -106,7 +106,7 @@ static void replayStartup(void *userdata)
         sbuf_t *buf;
         if (ls->startup_initial != NULL)
             buf = tunnelTakeStreamPiece(main, true, &ls->startup_initial);
-        else if (draining || bufferqueueGetLength(&ls->startup_pending) > kTunnelPayloadHandoff)
+        else if (draining || bufferqueueGetLength(&ls->startup_pending) > kTunnelPayloadHandoffBytes)
             buf = tunnelPopStreamPiece(main, true, &ls->startup_pending);
         else
         {
@@ -116,7 +116,7 @@ static void replayStartup(void *userdata)
             ls->startup_active = false;
         }
         bytes += sbufGetLength(buf);
-        tunnelNextUpStreamPayload(t, main, buf);
+        tunnelNextUpstreamPayload(t, main, buf);
     }
 }
 

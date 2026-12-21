@@ -59,7 +59,7 @@ static void pumpReady(void *userdata)
     {
         s->child_init_pending = false;
         s->connect_at         = hpsNowMs(s);
-        tunnelSelectUpStreamInit(s->t, s->child, s->child_entry);
+        tunnelSelectUpstreamInit(s->t, s->child, s->child_entry);
         if (! hpsCanDrain(s))
         {
             hpsRelease(s);
@@ -190,16 +190,16 @@ void hpsUpdatePressure(hps_session_t *s)
         if (d == kHpsUpstream)
         {
             if (want)
-                tunnelPrevDownStreamPause(s->t, line);
+                tunnelPrevDownstreamPause(s->t, line);
             else
-                tunnelPrevDownStreamResume(s->t, line);
+                tunnelPrevDownstreamResume(s->t, line);
         }
         else
         {
             if (want)
-                tunnelUpStreamPause(s->child_entry, line);
+                tunnelUpstreamPause(s->child_entry, line);
             else
-                tunnelUpStreamResume(s->child_entry, line);
+                tunnelUpstreamResume(s->child_entry, line);
         }
         s->again = true;
     }
@@ -210,9 +210,9 @@ void hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b)
     line_t *line = d == kHpsUpstream ? s->child : s->client;
     s->progress_at = hpsNowMs(s);
     if (d == kHpsUpstream)
-        tunnelUpStreamPayload(s->child_entry, line, b);
+        tunnelUpstreamPayload(s->child_entry, line, b);
     else
-        tunnelPrevDownStreamPayload(s->t, line, b);
+        tunnelPrevDownstreamPayload(s->t, line, b);
 }
 
 static bool flush(hps_session_t *s, hps_direction_t d)

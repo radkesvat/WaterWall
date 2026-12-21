@@ -28,7 +28,7 @@ static tunnel_chain_t  *chain;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static line_t          *line;
-static uint8_t          received[2 * kTunnelPayloadHandoff + 32];
+static uint8_t          received[2 * kTunnelPayloadHandoffBytes + 32];
 static size_t           received_length, materialized;
 static unsigned         payloads, pauses, resumes, finishes;
 static bool upstream, measuring, expect_splice, expect_ordinary, pause_output, close_output, close_resume, inject_input;
@@ -116,25 +116,25 @@ static sbuf_t *input(const void *data, uint32_t length, bool splice, uint32_t pr
 static void submit(sbuf_t *buf)
 {
     if (upstream)
-        tunnelUpStreamPayload(node, line, buf);
+        tunnelUpstreamPayload(node, line, buf);
     else
-        tunnelDownStreamPayload(node, line, buf);
+        tunnelDownstreamPayload(node, line, buf);
 }
 
 static void pauseConsumer(void)
 {
     if (upstream)
-        tunnelDownStreamPause(node, line);
+        tunnelDownstreamPause(node, line);
     else
-        tunnelUpStreamPause(node, line);
+        tunnelUpstreamPause(node, line);
 }
 
 static void resumeConsumer(void)
 {
     if (upstream)
-        tunnelDownStreamResume(node, line);
+        tunnelDownstreamResume(node, line);
     else
-        tunnelUpStreamResume(node, line);
+        tunnelUpstreamResume(node, line);
 }
 
 static void finish(tunnel_t *t, line_t *l)
@@ -186,9 +186,9 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (probe_final_reentry)
         {
             probe_final_reentry = false;
-            const size_t before = linePendingDispatchCount(l);
+            const size_t before = lineRunnableEventCount(l);
             submit(ordinary("X", 1));
-            twfRequire(linePendingDispatchCount(l) == before + 1,
+            twfRequire(lineRunnableEventCount(l) == before + 1,
                        "new input reentered the limiter during its final drain");
         }
     }
@@ -263,7 +263,7 @@ static void setupWithProtocols(bool up, const char *work_mode, const char *limit
     twfRequire(node && prev && next, "construct limiter fixture");
     prev->fnPayloadD = next->fnPayloadU = receive;
     next->fnInitU                       = init;
-    prev->fnFinD = next->fnFinU = finish;
+    prev->fnFinishD = next->fnFinishU = finish;
     prev->fnPauseD = next->fnPauseU = pauseSource;
     prev->fnResumeD = next->fnResumeU = resumeSource;
     tunnelBind(prev, node);
@@ -276,7 +276,7 @@ static void setupWithProtocols(bool up, const char *work_mode, const char *limit
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source);
     if (destination != 0)
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), destination);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 }
 
 static void setup(bool up, const char *work_mode, const char *limit_mode)
@@ -703,9 +703,9 @@ static void testFinishDrain(bool up, bool receiver_closes)
     submit(ordinary("CDEFGH", 6));
     sbuf_t *toward_source = ordinary("retired", 7);
     if (up)
-        tunnelPrevDownStreamPayload(next, line, toward_source);
+        tunnelPrevDownstreamPayload(next, line, toward_source);
     else
-        tunnelNextUpStreamPayload(prev, line, toward_source);
+        tunnelNextUpstreamPayload(prev, line, toward_source);
     twfRequire(trafficshaperPending(up ? &state()->down : &state()->up) == 1, "setup did not retain both directions");
     unsigned pauses_before = pauses;
     pause_output           = true;
@@ -764,9 +764,9 @@ static void testWorkerPacketStop(void)
     setupWithProtocols(true, "pause", "per-line", 0, IP_PROTO_TCP, true);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     next->fnInitU  = packetInit;
-    tunnelNextUpStreamInit(prev, packet);
-    tunnelPrevDownStreamPause(next, packet);
-    tunnelNextUpStreamPayload(prev, packet, ordinary("queued", 6));
+    tunnelNextUpstreamInit(prev, packet);
+    tunnelPrevDownstreamPause(next, packet);
+    tunnelNextUpstreamPayload(prev, packet, ordinary("queued", 6));
     speedlimit_lstate_t *packet_state = lineGetState(packet, node);
     twfRequire(trafficshaperPending(&packet_state->up) == 1, "packet output was not retained");
     speedlimitTunnelWorkerQuiesce(node, 0, NULL);
@@ -791,7 +791,7 @@ static void testReleaseAcrossYield(bool up, unsigned count)
                "final write lost its local hold");
     if (count > kTunnelDispatchQuantum)
     {
-        twfRequire(! shaper->externally_paused && linePendingDispatchCount(line) == 1,
+        twfRequire(! shaper->externally_paused && lineRunnableEventCount(line) == 1,
                    "final Pause did not wait for the next turn");
         tick();
         twfRequire(shaper->locally_paused && resumes == 0 && timer() != NULL,
@@ -850,7 +850,7 @@ static void testLargePacedWrite(bool up, bool terminal)
     twfSetCase("queued stream output uses bounded handoffs, including orderly Finish");
     setup(up, "pause", "per-line");
     tokens(0);
-    const uint32_t length = 2 * kTunnelPayloadHandoff + 7;
+    const uint32_t length = 2 * kTunnelPayloadHandoffBytes + 7;
     sbuf_t        *buf    = bufferpoolGetBestFit(env.pool, length, kPadding);
     sbufSetLength(buf, length);
     for (unsigned i = 0; i < length; ++i)
@@ -862,8 +862,8 @@ static void testLargePacedWrite(bool up, bool terminal)
     {
         tokens(length);
         tick();
-        twfRequire(received_length == kTunnelPayloadHandoff && ! resumes &&
-                       bufferqueueGetLength(queue()) == length - kTunnelPayloadHandoff,
+        twfRequire(received_length == kTunnelPayloadHandoffBytes && ! resumes &&
+                       bufferqueueGetLength(queue()) == length - kTunnelPayloadHandoffBytes,
                    "a paced output turn consumed an oversized handoff");
         tick();
         tick();

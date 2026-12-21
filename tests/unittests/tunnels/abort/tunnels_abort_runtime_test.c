@@ -42,7 +42,7 @@ static test_worker_registry_t g_test_worker_registry;
 // through their owning tunnel's structure.h so this translation unit stays free
 // of per-tunnel state-size enumerators.
 #if defined(WATERWALL_ABORT_TEST_HAS_TESTERCLIENT)
-void testerclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
+void testerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_SPEEDLIMIT)
 tunnel_t *speedlimitTunnelCreate(node_t *node);
@@ -59,9 +59,9 @@ static int caseAdapterGuard(adapter_edge_t edge, bool payload)
         return kAbortCaseAllocationFailed;
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     if (edge == kAdapterChainHead)
-        tunnelNextUpStreamPayload(adapter->prev, line, buf);
+        tunnelNextUpstreamPayload(adapter->prev, line, buf);
     else
-        tunnelPrevDownStreamPayload(adapter->next, line, buf);
+        tunnelPrevDownstreamPayload(adapter->next, line, buf);
     return 0;
 }
 
@@ -101,14 +101,14 @@ static int rejectReverseLifecycle(bool upstream, bool normal)
     {
         t->fnInitU = acceptInit;
         line       = lineCreateForTunnel(t->prev, 0);
-        tunnelNextUpStreamInit(t->prev, line);
+        tunnelNextUpstreamInit(t->prev, line);
         if (! lineCanStartWork(line, t))
             return kAbortCaseAllocationFailed;
     }
     if (upstream)
-        tunnelUpStreamEst(t, line);
+        tunnelUpstreamEst(t, line);
     else
-        tunnelDownStreamInit(t, line);
+        tunnelDownstreamInit(t, line);
     return 0;
 }
 
@@ -137,7 +137,7 @@ static int casePacketLifecycleAnchorFinish(bool upstream)
     tunnel_t *anchor = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
     if (anchor == NULL ||
         ! packettunnelConfigureLifecycleAnchor(
-            anchor, "PacketAnchorTest", tunnelDefaultUpStreamPayload, kPacketLifecycleAnchorPublishUpstream))
+            anchor, "PacketAnchorTest", tunnelDefaultUpstreamPayload, kPacketLifecycleAnchorPublishUpstream))
     {
         return kAbortCaseAllocationFailed;
     }
@@ -162,7 +162,7 @@ static int caseTesterClientDisabledUpstreamFinish(void)
     tunnel_t *t = tunnelCreate(NULL, 0, 0);
     if (t == NULL)
         return kAbortCaseAllocationFailed;
-    t->fnFinU = testerclientTunnelUpStreamFinish;
+    t->fnFinishU = testerclientTunnelUpstreamFinish;
     return tunnelsAbortPacketFinish(t, true);
 }
 #endif
@@ -186,7 +186,7 @@ static int caseSpeedLimitDisabledDownstreamInit(void)
     line_t *line = tunnelsAbortPacketLine(t, NULL);
     if (line == NULL)
         return kAbortCaseAllocationFailed;
-    tunnelDownStreamInit(t, line);
+    tunnelDownstreamInit(t, line);
     return 0;
 }
 #endif

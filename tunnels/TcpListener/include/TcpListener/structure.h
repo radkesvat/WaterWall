@@ -28,7 +28,7 @@ typedef struct tcplistener_lstate_s
     wio_t             *io;          // IO handle for the connection (socket)
     local_idle_item_t *idle_handle; // reference to the idle item for this connection
 
-    tunnel_feedback_t feedback;
+    tunnel_feedback_wait_t feedback;
     bool              starting : 1;
     bool              read_paused : 1;
 
@@ -63,11 +63,11 @@ void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t
 void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void tcplistenerTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcplistenerTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void tcplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tcplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void tcplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_t *t, line_t *l);
 void tcplistenerLinestateDestroy(tunnel_t *t, line_t *l);

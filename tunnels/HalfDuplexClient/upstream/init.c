@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void halfduplexclientTunnelUpStreamInit(tunnel_t *t, line_t *main)
+void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
 {
     address_context_t *destination = lineGetDestinationAddressContext(main);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -22,6 +22,6 @@ void halfduplexclientTunnelUpStreamInit(tunnel_t *t, line_t *main)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(pair->download), IP_PROTO_TCP);
     halfduplexclientSetPair(t, pair->upload, pair);
     halfduplexclientSetPair(t, pair->download, pair);
-    tunnelSelectUpStreamInit(t, pair->upload, ts->upload_tunnel);
-    tunnelSelectUpStreamInit(t, pair->download, ts->download_tunnel);
+    tunnelSelectUpstreamInit(t, pair->upload, ts->upload_tunnel);
+    tunnelSelectUpstreamInit(t, pair->download, ts->download_tunnel);
 }

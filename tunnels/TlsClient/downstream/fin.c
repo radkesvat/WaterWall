@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void tlsclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     tlsclientLinestateDestroy(lineGetState(l, t));
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

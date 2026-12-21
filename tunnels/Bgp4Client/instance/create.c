@@ -10,11 +10,11 @@ tunnel_t *bgp4clientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &bgp4clientTunnelUpStreamInit;
-    t->fnFinU     = &bgp4clientTunnelUpStreamFinish;
-    t->fnPayloadU = &bgp4clientTunnelUpStreamPayload;
-    t->fnFinD     = &bgp4clientTunnelDownStreamFinish;
-    t->fnPayloadD = &bgp4clientTunnelDownStreamPayload;
+    t->fnInitU    = &bgp4clientTunnelUpstreamInit;
+    t->fnFinishU  = &bgp4clientTunnelUpstreamFinish;
+    t->fnPayloadU = &bgp4clientTunnelUpstreamPayload;
+    t->fnFinishD  = &bgp4clientTunnelDownstreamFinish;
+    t->fnPayloadD = &bgp4clientTunnelDownstreamPayload;
 
     bgp4client_tstate_t *ts = tunnelGetState(t);
     ts->as_number           = (uint16_t) fastRand();

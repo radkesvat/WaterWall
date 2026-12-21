@@ -71,7 +71,7 @@ static void submit(credit_probe_t *probe)
 {
     int rc = pthread_barrier_wait(probe->barrier);
     twfRequire(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD, "worker barrier failed");
-    tunnelNextUpStreamPayload(probe->owner, probe->line, probe->input);
+    tunnelNextUpstreamPayload(probe->owner, probe->line, probe->input);
 }
 
 static WTHREAD_ROUTINE(submitSecond)
@@ -101,7 +101,7 @@ static void caseConcurrentCredit(bool shared)
     owner->fnPauseD          = sourcePause;
     next->fnInitU            = receiverInit;
     next->fnPayloadU         = receiverPayload;
-    next->fnFinU             = receiverFinish;
+    next->fnFinishU          = receiverFinish;
     tunnel_t         *path[] = {owner, shaper, next};
     tunnel_chain_t   *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, kWorkers);
     pthread_barrier_t barrier;
@@ -117,7 +117,7 @@ static void caseConcurrentCredit(bool shared)
         memorySet(sbufGetMutablePtr(buffer), (uint8_t) ('A' + wid), kBytes);
         probes[wid] = (credit_probe_t) {.barrier = &barrier, .owner = owner, .line = line, .input = buffer};
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-        tunnelNextUpStreamInit(owner, line);
+        tunnelNextUpstreamInit(owner, line);
     }
     discard   tosSetCurrentWorker(0);
     wthread_t second;

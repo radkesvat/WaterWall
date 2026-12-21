@@ -11,14 +11,14 @@ WW_EXPORT api_result_t vlessserverTunnelApi(tunnel_t *instance, sbuf_t *message)
 void vlessserverTunnelOnPrepair(tunnel_t *t);
 void vlessserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void vlessserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void vlessserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vlessserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void vlessserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void vlessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void vlessserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void vlessserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void vlessserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void vlessserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void vlessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vlessserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void vlessserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void vlessserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void vlessserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void vlessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void vlessserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void vlessserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

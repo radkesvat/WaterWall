@@ -99,7 +99,7 @@ static void testTrustedRepair(tunnel_t *tunnel, line_t *line, buffer_pool_t *poo
             memoryCopy(original, sbufGetRawPtr(buf), sizeof(original));
             sbufSetRecalculateChecksum(buf, requested == 0);
             const unsigned calls = write_calls;
-            tunnelNextUpStreamPayload(tunnel->prev, line, buf);
+            tunnelNextUpstreamPayload(tunnel->prev, line, buf);
             require(write_calls == calls + 1, "trusted repair packet did not reach the writer");
             if (requested == 0)
             {
@@ -238,7 +238,7 @@ int main(void)
     tracked_reuse_count = 0;
 
     const unsigned int before = refusal_warnings;
-    tunnelNextUpStreamPayload(tunnel->prev, line, buf);
+    tunnelNextUpstreamPayload(tunnel->prev, line, buf);
 
     require(write_calls == 1, "TunDevice wrapper did not attempt exactly one lower-layer write");
     require(refusal_warnings == before + 1, "a refused write should emit only the lower-layer warning");

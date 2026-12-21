@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vmessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void vmessserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
@@ -23,7 +23,7 @@ void vmessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
     if (ls->line_kind == kVmessServerLineKindTcpService)
     {
         assert(ls->client_line != NULL);
-        tunnelPrevDownStreamResume(t, ls->client_line);
+        tunnelPrevDownstreamResume(t, ls->client_line);
         return;
     }
     if (ls->phase == kVmessServerPhaseFallback)
@@ -31,5 +31,5 @@ void vmessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
         fallbackReplayPressure(&ls->fallback, t, l, false);
         return;
     }
-    tunnelPrevDownStreamResume(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }

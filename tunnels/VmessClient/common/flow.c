@@ -45,7 +45,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l)
     /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
      * its Init until the application frame returns. In either case the
      * first request cannot arrive before the deadline is armed. */
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     assert(! ls->request_sent);
     vmessclient_tstate_t *ts   = tunnelGetState(t);
     wloop_t              *loop = getWorkerLoop(lineGetWID(l));
@@ -71,7 +71,7 @@ void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *
     if (ls->phase == kVmessClientPhaseEstablished && ls->kind == kVmessClientLineKindUdpCarrier)
         return;
     ls->phase = kVmessClientPhaseEstablished;
-    tunnelPrevDownStreamEst(t, ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l);
+    tunnelPrevDownstreamEst(t, ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l);
 }
 
 void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
@@ -83,9 +83,9 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     if (ls->kind == kVmessClientLineKindDirect)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
         else
-            tunnelPrevDownStreamResume(t, l);
+            tunnelPrevDownstreamResume(t, l);
         return;
     }
     if (ls->carrier_paused == paused)
@@ -94,10 +94,10 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     ls->carrier_paused  = paused;
     if (paused)
     {
-        tunnelPrevDownStreamPause(t, application);
+        tunnelPrevDownstreamPause(t, application);
         return;
     }
-    tunnelPrevDownStreamResume(t, application);
+    tunnelPrevDownstreamResume(t, application);
     sendDueRequest(t, l);
 }
 
@@ -170,7 +170,7 @@ void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetLength(frame, prefix + written);
         atomicAddU64Explicit(&ts->stats.tx_wire_bytes, prefix + written, memory_order_relaxed);
         assert(buf == NULL || (! header_only && ls->kind == kVmessClientLineKindDirect));
-        tunnelNextUpStreamPayload(t, l, frame);
+        tunnelNextUpstreamPayload(t, l, frame);
     } while (buf != NULL);
     return;
 

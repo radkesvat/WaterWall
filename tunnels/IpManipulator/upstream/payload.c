@@ -11,7 +11,7 @@
 #include "tricks/synfinsni/trick.h"
 #include "tricks/tcpbitchange/trick.h"
 
-void ipmanipulatorUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
@@ -24,23 +24,23 @@ void ipmanipulatorUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    ipmanipulatorUpStreamPayloadAfterAffinity(t, l, buf);
+    ipmanipulatorUpstreamPayloadAfterAffinity(t, l, buf);
 }
 
-void ipmanipulatorUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
-    if (state->trick_smuggle_fin && smugglefintrickUpStreamPayload(t, l, buf))
+    if (state->trick_smuggle_fin && smugglefintrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
     if (state->trick_tcp_bit_changes)
     {
-        tcpbitchangetrickUpStreamPayload(t, l, &buf);
+        tcpbitchangetrickUpstreamPayload(t, l, &buf);
         if (buf == NULL)
         {
             return;
@@ -48,32 +48,32 @@ void ipmanipulatorUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *b
     }
     // LOGD("IpManipulator: Upstream payload received, length=%d", sbufGetLength(buf));
 
-    if (state->trick_synfin_sni && synfinsnitrickUpStreamPayload(t, l, buf))
+    if (state->trick_synfin_sni && synfinsnitrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_ech_sni && echsnitrickUpStreamPayload(t, l, buf))
+    if (state->trick_ech_sni && echsnitrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_overlap_sni && overlapsnitrickUpStreamPayload(t, l, buf))
+    if (state->trick_overlap_sni && overlapsnitrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_smuggle_sni && smugglesnitrickUpStreamPayload(t, l, buf))
+    if (state->trick_smuggle_sni && smugglesnitrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_first_sni && firstsnitrickUpStreamPayload(t, l, buf))
+    if (state->trick_first_sni && firstsnitrickUpstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_sni_blender && sniblendertrickUpStreamPayload(t, l, buf))
+    if (state->trick_sni_blender && sniblendertrickUpstreamPayload(t, l, buf))
     {
         return;
     }

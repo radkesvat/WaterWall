@@ -913,7 +913,7 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
             if (! tunnelDispatchCanStartBatch(l))
                 break;
             LineTaskFnWithBuf send_response =
-                ls->response_to_next ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
+                ls->response_to_next ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload;
             sbuf_t *buf = bufferqueuePopFront(&ls->response_queue);
 
             ls->response_tx_index += 1;
@@ -938,14 +938,14 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 
     const uint8_t chunk_count = testerserverGetChunkCount(t);
     size_t        bytes       = 0;
-    for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoff && ! ls->response_paused &&
+    for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->response_paused &&
                              ls->response_tx_index < ls->request_rx_index && tunnelDispatchCanStartBatch(l) &&
                              ! tunnelPayloadPending(l, false);
          ++count)
     {
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
         uint32_t remaining  = chunk_size - ls->response_tx_offset;
-        uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoff);
+        uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
 
         if (ts->max_payload_size > 0 && ts->max_payload_size < max_len)
         {
@@ -974,7 +974,7 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
             ls->response_sent = ls->response_tx_index == chunk_count;
         }
 
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         // Give other lines a turn to propagate pressure between ordinary responses.
         if (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst)
             break;

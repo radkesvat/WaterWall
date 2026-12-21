@@ -226,9 +226,9 @@ WW_EXPORT uint64_t wloopNowLoopRunTime(wloop_t *loop); // us
 WW_EXPORT uint64_t wloopNowMonotonicMS(wloop_t *loop);
 
 // Returns the thread ID recorded at loop creation and refreshed by wloopRun().
-WW_EXPORT long wloopPID(wloop_t *loop);
-// Returns the loop's worker ID.
-WW_EXPORT long wloopGetWid(wloop_t *loop);
+WW_EXPORT long wloopGetThreadID(wloop_t *loop);
+// Returns the ID of the WaterWall worker that owns this loop.
+WW_EXPORT long wloopGetWID(wloop_t *loop);
 // @return count of loop
 WW_EXPORT uint64_t wloopCount(wloop_t *loop);
 // @return number of ios
@@ -242,9 +242,6 @@ WW_EXPORT uint32_t wloopNActives(wloop_t *loop);
 
 // @return the loop threadlocal buffer pool
 WW_EXPORT buffer_pool_t *wloopGetBufferPool(wloop_t *loop);
-
-// Returns the loop's worker ID.
-WW_EXPORT long wloopGetWID(wloop_t *loop);
 
 // userdata
 WW_EXPORT void  wloopSetUserData(wloop_t *loop, void *userdata);

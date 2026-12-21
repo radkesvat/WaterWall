@@ -80,27 +80,27 @@ typedef struct vmessclient_tstate_s
 typedef struct vmessclient_lstate_s
 {
     /* Direct/application lines are borrowed. This node owns only UDP carriers. */
-    line_t                 *line, *application_line, *carrier_line;
-    tunnel_t               *tunnel;
-    vmessclient_line_kind_t kind;
-    vmessclient_phase_t     phase;
-    address_context_t       target_addr;
-    first_payload_window_t  first_payload;
-    bool                    request_sent, carrier_paused;
-    bool                                response_complete;
-    tunnel_feedback_t                   input_ready;
-    wloop_deferred_t                    due_wake, input_wake;
-    bool                                stats_counted, reason_recorded;
-    vmess_packet_addr_t                 packet_target;
-    vmess_body_ctx_t                    output_crypto, input_crypto;
-    uint8_t                             response_key[16], response_iv[16], response_marker;
-    buffer_queue_t                      pending_down;
-    buffer_budget_t                     upstream_budget, downstream_budget;
-    buffer_budget_reservation_t         input_reservation;
-    sbuf_t                             *receive_head;
-    vmess_record_reader_t               record_reader;
-    uint8_t                             header[VMESS_RESPONSE_WIRE_MAX];
-    uint16_t                            header_filled, response_length;
+    line_t                     *line, *application_line, *carrier_line;
+    tunnel_t                   *tunnel;
+    vmessclient_line_kind_t     kind;
+    vmessclient_phase_t         phase;
+    address_context_t           target_addr;
+    first_payload_window_t      first_payload;
+    bool                        request_sent, carrier_paused;
+    bool                        response_complete;
+    tunnel_feedback_wait_t      input_ready;
+    wloop_deferred_t            due_wake, input_wake;
+    bool                        stats_counted, reason_recorded;
+    vmess_packet_addr_t         packet_target;
+    vmess_body_ctx_t            output_crypto, input_crypto;
+    uint8_t                     response_key[16], response_iv[16], response_marker;
+    buffer_queue_t              pending_down;
+    buffer_budget_t             upstream_budget, downstream_budget;
+    buffer_budget_reservation_t input_reservation;
+    sbuf_t                     *receive_head;
+    vmess_record_reader_t       record_reader;
+    uint8_t                     header[VMESS_RESPONSE_WIRE_MAX];
+    uint16_t                    header_filled, response_length;
 } vmessclient_lstate_t;
 enum
 {

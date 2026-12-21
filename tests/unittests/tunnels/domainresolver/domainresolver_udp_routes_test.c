@@ -83,7 +83,7 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     source->fnEstD    = on_est;
     source->fnPauseD  = ignoreSignal;
     source->fnResumeD = ignoreSignal;
-    source->fnFinD    = sourceFinish;
+    source->fnFinishD = sourceFinish;
     chain             = tunnelchainCreate(1);
     tunnelBind(source, connector);
     tunnelchainInsert(chain, source);
@@ -109,7 +109,7 @@ static void releaseLine(tunnel_t *source, line_t *line)
 {
     if (lineIsAlive(line))
         tunnelCloseFrom(source, line, NULL);
-    twfRequire(! lineIsAlive(line) && linePendingDispatchCount(line) == 0, "UDP line still owns work after close");
+    twfRequire(! lineIsAlive(line) && lineRunnableEventCount(line) == 0, "UDP line still owns work after close");
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
         twfRequireLineStateZeroed(line, chain->tunnels.tuns[i], "UDP close retained a participant's state");
     twfRequireOwnedLineReclaimed(line, "UDP source");
@@ -146,7 +146,7 @@ static void sendByte(tunnel_t *source, line_t *line, char value)
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(buf, 1);
     sbufGetMutablePtr(buf)[0] = (uint8_t) value;
-    tunnelNextUpStreamPayload(source, line, buf);
+    tunnelNextUpstreamPayload(source, line, buf);
 }
 
 static void sendStartupBatch(tunnel_t *source, line_t *trigger)
@@ -161,7 +161,7 @@ static void sendStartupBatch(tunnel_t *source, line_t *trigger)
     setRoute(line, "127.0.0.3", 20003);
     sendByte(source, line, 'C');
     setRoute(line, "127.0.0.1", 20001);
-    twfRequire(route_write_count == 0 && linePendingDispatchCount(line) == 2,
+    twfRequire(route_write_count == 0 && lineRunnableEventCount(line) == 2,
                trigger == line ? "UDP reversal interrupted Est" : "companion UDP batch interrupted Est");
 }
 
@@ -184,13 +184,13 @@ static void testStartupBatch(bool combined, batch_case_t mode)
     if (mode == kResolvingCompanion)
         routeFixtureBeginLookup(source, line);
     else
-        tunnelNextUpStreamInit(source, line);
+        tunnelNextUpstreamInit(source, line);
     if (mode != kEstReversal)
     {
         line_t *trigger = routeFixtureCreateLine(source);
         setRoute(trigger, "127.0.0.4", 20004);
         batch_target = line;
-        tunnelNextUpStreamInit(source, trigger);
+        tunnelNextUpstreamInit(source, trigger);
         releaseLine(source, trigger);
     }
     batch_target = NULL;
@@ -228,7 +228,7 @@ static void sendNearChargeLimit(tunnel_t *source, line_t *line)
     twfRequire(available >= sizeof(domainresolver_datagram_route_t) &&
                    available < sizeof(domainresolver_datagram_route_t) + sizeof(domain) + 1U,
                "route charge fixture missed the owned-domain boundary");
-    tunnelNextUpStreamPayload(source, line, buf);
+    tunnelNextUpstreamPayload(source, line, buf);
 }
 
 static void resolveDuringReplay(tunnel_t *source, line_t *line)
@@ -251,7 +251,7 @@ static void testFixedRoute(bool cancel)
     tunnel_t  *source     = routeFixtureOpen(false, ignoreSignal, settings);
     line_t    *line       = routeFixtureCreateLine(source);
     setRoute(line, "127.0.0.8", 20008);
-    tunnelNextUpStreamInit(source, line);
+    tunnelNextUpstreamInit(source, line);
     setRoute(line, "127.0.0.8", 20008);
     sendNearChargeLimit(source, line);
     domainresolver_lstate_t *ls = lineGetState(line, source->next);
@@ -270,7 +270,7 @@ static void testFixedRoute(bool cancel)
     else
     {
         source->fnPauseU = resolveDuringReplay;
-        tunnelUpStreamPause(source, line);
+        tunnelUpstreamPause(source, line);
         twfRequire(lineGetDestinationAddressContext(line)->ip_address.u_addr.ip4.addr == htonl(0x7f000008U),
                    "initial DNS answer overwrote the producer's restored route");
         setRoute(line, "127.0.0.9", 20009);

@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void httpproxyserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void httpproxyserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;
@@ -17,7 +17,7 @@ void httpproxyserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
     if (! s->established)
     {
         s->established = true;
-        tunnelPrevDownStreamEst(t, s->client);
+        tunnelPrevDownstreamEst(t, s->client);
     }
     hpsPump(s);
     hpsRelease(s);

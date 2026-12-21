@@ -11,14 +11,14 @@ WW_EXPORT api_result_t trojanserverTunnelApi(tunnel_t *instance, sbuf_t *message
 void trojanserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void trojanserverTunnelOnPrepair(tunnel_t *t);
 
-void trojanserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void trojanserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void trojanserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void trojanserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void trojanserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void trojanserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void trojanserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void trojanserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void trojanserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void trojanserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void trojanserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void trojanserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void trojanserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void trojanserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void trojanserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void trojanserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void trojanserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

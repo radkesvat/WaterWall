@@ -1,10 +1,10 @@
 #include "structure.h"
 
-void connectionfisherclientTunnelUpStreamPause(tunnel_t *t, line_t *line)
+void connectionfisherclientTunnelUpstreamPause(tunnel_t *t, line_t *line)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kConnectionFisherClientRoleMain);
-    ls->prev_paused = true;
+    ls->pause_from_prev = true;
     if (ls->selected_child != NULL)
-        tunnelNextUpStreamPause(t, ls->selected_child);
+        tunnelNextUpstreamPause(t, ls->selected_child);
 }

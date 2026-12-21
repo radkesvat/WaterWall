@@ -66,10 +66,10 @@ typedef struct socks5client_lstate_s
         struct
         {
             // UDP uses configurable burst thresholds and two independent transports.
-            wloop_deferred_t  wake;
-            tunnel_feedback_t relay_ready;
-            buffer_budget_t   pending_budget;
-            buffer_queue_t    pending_up;
+            wloop_deferred_t       wake;
+            tunnel_feedback_wait_t relay_ready;
+            buffer_budget_t        pending_budget;
+            buffer_queue_t         pending_up;
         };
     };
     socks5client_phase_t     phase;
@@ -97,15 +97,15 @@ WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message
 
 void socks5clientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void socks5clientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void socks5clientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void socks5clientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void socks5clientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void socks5clientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void socks5clientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void socks5clientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

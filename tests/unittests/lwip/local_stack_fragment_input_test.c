@@ -79,11 +79,11 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     atomic_init(&state->stopping, false);
     atomic_init(&state->fragment_drops, 0);
 #if TEST_PACKETS_TO_CONNECTION
-    t->fnPayloadU         = ptcTunnelUpStreamPayload;
-    state->input_affinity = packetAffinityCreate(t, ptcTunnelUpStreamPayloadAfterAffinity);
+    t->fnPayloadU         = ptcTunnelUpstreamPayload;
+    state->input_affinity = packetAffinityCreate(t, ptcTunnelUpstreamPayloadAfterAffinity);
     require(state->input_affinity != NULL, "PTC affinity creation failed");
 #else
-    t->fnPayloadD         = ctpTunnelDownStreamPayload;
+    t->fnPayloadD         = ctpTunnelDownstreamPayload;
     state->handoff_budget = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
     require(state->handoff_budget != NULL, "budget creation failed");
     IP4_ADDR(&state->source_ip, 10, 0, 0, 2);
@@ -112,9 +112,9 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
         sbufSetLength(buf, length);
 
 #if TEST_PACKETS_TO_CONNECTION
-        tunnelUpStreamPayload(t, line, buf);
+        tunnelUpstreamPayload(t, line, buf);
 #else
-        tunnelDownStreamPayload(t, line, buf);
+        tunnelDownstreamPayload(t, line, buf);
 #endif
 
         require(lineIsAlive(line), "packet-line state was not preserved");

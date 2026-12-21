@@ -29,7 +29,7 @@ static void continueInput(void *userdata)
             break;
         }
     }
-    if (pending != NULL || tunnelDispatchHasFeedback(l))
+    if (pending != NULL || tunnelDispatchHasRunnableEntries(l))
     {
         if (! tunnelAfterLinkedPayload(l, pending, true, &ls->input_ready, continueInput, ls))
             trojanserverCloseLineBidirectional(t, l);
@@ -46,8 +46,8 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
     unsigned remaining = kTrojanUdpBurst;
     while (bufferreaderLength(&ls->reader) != 0)
     {
-        if (ls->pending_udp >= kTrojanUdpBurst || initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff ||
-            remaining-- == 0)
+        if (ls->pending_udp >= kTrojanUdpBurst ||
+            initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0)
         {
             if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge) &&
                 wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
@@ -64,7 +64,7 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
          * or queue backend Finish during Init. Do not select another
          * destination while either outcome is outstanding. */
         if (tunnelPayloadShouldYield(remote, true) ||
-            (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(remote, true))))
+            (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(remote, true))))
         {
             if (! lineCanStartWork(l, t))
                 return false;
@@ -109,7 +109,7 @@ bool trojanserverPump(tunnel_t *t, line_t *l)
          * retained tail before later FIFO input. */
         sbuf_t *out;
         while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
-            tunnelNextUpStreamPayload(t, l, out);
+            tunnelNextUpstreamPayload(t, l, out);
         assert(ls->next_initialized && ls->prev_paused == ls->next_pause_sent);
         assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0);
         tunnelMakeTransparent(t, l, trojanserverCleanup);
@@ -131,13 +131,13 @@ void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t
         if (! client->prev_est_sent)
         {
             client->prev_est_sent = true;
-            tunnelPrevDownStreamEst(t, client_l);
+            tunnelPrevDownstreamEst(t, client_l);
         }
         return;
     }
     if (ls->phase == kTrojanServerPhaseTcpConnecting)
         ls->phase = kTrojanServerPhaseTcpEstablished;
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }
 
 void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
@@ -162,9 +162,9 @@ void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
                 continue;
             remote->next_pause_sent = paused;
             if (paused)
-                tunnelNextUpStreamPause(t, backend);
+                tunnelNextUpstreamPause(t, backend);
             else
-                tunnelNextUpStreamResume(t, backend);
+                tunnelNextUpstreamResume(t, backend);
         }
         return;
     }
@@ -175,9 +175,9 @@ void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     ls->next_pause_sent = paused;
     if (paused)
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     else
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
 }
 
 void trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client)
@@ -187,9 +187,9 @@ void trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client)
         return;
     client->prev_pause_sent = paused;
     if (paused)
-        tunnelPrevDownStreamPause(t, client->line);
+        tunnelPrevDownstreamPause(t, client->line);
     else if (! wloopIsQuiescing(getCurrentWorkerLoop()))
-        tunnelPrevDownStreamResume(t, client->line);
+        tunnelPrevDownstreamResume(t, client->line);
 }
 
 void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
@@ -222,7 +222,7 @@ void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     }
     if (paused)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     else
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
 }

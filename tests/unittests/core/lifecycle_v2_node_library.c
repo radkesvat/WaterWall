@@ -81,7 +81,7 @@ static void fixtureFlow(tunnel_t *t, line_t *line)
  * the executable does not export its private C symbols. */
 static void fixturePause(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamPause(t, line);
+    tunnelNextUpstreamPause(t, line);
 }
 
 static void fixtureCleanup(tunnel_t *t, line_t *line)
@@ -94,11 +94,11 @@ static void fixtureInit(tunnel_t *t, line_t *line)
 {
     if (line->is_packet_line)
     {
-        tunnelNextUpStreamInit(t, line);
+        tunnelNextUpstreamInit(t, line);
         return;
     }
     tunnelBlockUpstreamPayload(t, line);
-    tunnelSelectUpStreamInit(t, line, t->next);
+    tunnelSelectUpstreamInit(t, line, t->next);
     tunnelUnblockUpstreamPayload(t, line);
     tunnelMakeTransparent(t, line, fixtureCleanup);
 }
@@ -190,8 +190,8 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnPayloadD       = fixturePayload;
     t->fnEstU           = fixtureFlow;
     t->fnEstD           = fixtureFlow;
-    t->fnFinU           = fixtureFlow;
-    t->fnFinD           = fixtureFlow;
+    t->fnFinishU        = fixtureFlow;
+    t->fnFinishD        = fixtureFlow;
     t->fnPauseU         = fixturePause;
     t->fnPauseD         = fixtureFlow;
     t->fnResumeU        = fixtureFlow;

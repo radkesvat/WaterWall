@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void halfduplexclientTunnelUpStreamFinish(tunnel_t *t, line_t *main)
+void halfduplexclientTunnelUpstreamFinish(tunnel_t *t, line_t *main)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
     if (pair->ending)
@@ -11,7 +11,7 @@ void halfduplexclientTunnelUpStreamFinish(tunnel_t *t, line_t *main)
     pair->main = NULL;
     halfduplexclientCleanup(t, main);
     if (main->aborting || pair->upload == NULL || pair->download == NULL ||
-        (pair->intro == kHalfDuplexIntroPending && bufferqueueGetEntryCount(&pair->pending) == 0))
+        (pair->intro_phase == kHalfDuplexIntroPending && bufferqueueGetEntryCount(&pair->pending) == 0))
     {
         halfduplexclientEndPair(pair, NULL);
         return;

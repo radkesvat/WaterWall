@@ -29,9 +29,9 @@ WW_EXPORT api_result_t ping6clientApi(tunnel_t *instance, sbuf_t *message);
 void ping6clientOnPrepair(tunnel_t *t);
 void ping6clientOnStart(tunnel_t *t);
 
-void ping6clientUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ping6clientUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void ping6clientDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ping6clientDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void ping6clientEncapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf);

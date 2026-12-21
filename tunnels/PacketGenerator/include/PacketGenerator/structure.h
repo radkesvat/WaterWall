@@ -104,12 +104,12 @@ WW_EXPORT api_result_t packetgeneratorTunnelApi(tunnel_t *instance, sbuf_t *mess
 void packetgeneratorTunnelOnPrepair(tunnel_t *t);
 void packetgeneratorTunnelOnStart(tunnel_t *t);
 
-void packetgeneratorTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetgeneratorTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void packetgeneratorTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void packetgeneratorTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void packetgeneratorTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void packetgeneratorTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetgeneratorTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void packetgeneratorTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void packetgeneratorLinestateInitialize(packetgenerator_lstate_t *ls);
 void packetgeneratorLinestateDestroy(packetgenerator_lstate_t *ls);

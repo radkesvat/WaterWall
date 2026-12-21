@@ -27,7 +27,7 @@ int tunnelsAbortTlsServerDrainingInitCase(void)
     tlsserver_lstate_t *ls      = lineGetState(l, t);
     ls->fallback_mode           = true;
     ls->fallback.closing        = true;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }
@@ -45,7 +45,7 @@ int tunnelsAbortTlsServerClosingEstCase(void)
         return kAbortCaseAllocationFailed;
     tlsserver_lstate_t *ls = lineGetState(l, t);
     ls->upstream_finished  = true;
-    tunnelUpStreamEst(t, l);
+    tunnelUpstreamEst(t, l);
 
     return 0;
 }

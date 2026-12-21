@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *dest      = lineGetDestinationAddressContext(l);
     const uint8_t      transport = addresscontextSelectTransport(dest, kAddressContextTransportTcp);
@@ -64,7 +64,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
      * TLS path must remain open to its post-handshake control records. */
     if (! ts->handshake_takeover_enabled)
         tunnelStartupHold(&ls->startup, t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 
     tlsclientLogSSLState(ls);
     int            n      = SSL_connect(ls->ssl);
@@ -82,7 +82,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
             goto failed;
         }
 
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         return;
     }
 

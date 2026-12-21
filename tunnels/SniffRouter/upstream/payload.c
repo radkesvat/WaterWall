@@ -32,9 +32,9 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
 static void forwardSelectedPayload(tunnel_t *t, line_t *l, const sniffrouter_lstate_t *ls, sbuf_t *buf)
 {
     if (ls->route_kind == kSniffRouteTarget)
-        tunnelUpStreamPayload(ls->selected_target, l, buf);
+        tunnelUpstreamPayload(ls->selected_target, l, buf);
     else
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
 }
 
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
@@ -48,7 +48,7 @@ void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tu
         tunnelMakeTransparent(t, l, sniffrouterCleanup);
 }
 
-void sniffrouterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
     if (ls->route_kind != kSniffRouteUndecided)

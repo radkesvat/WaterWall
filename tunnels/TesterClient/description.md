@@ -217,7 +217,7 @@ Packet mode with synthetic IPv4 packets:
 - in packet mode, `max-payload-size` reduces the effective chunk size before packet generation; it does not split one
   logical packet into multiple packets
 - packet mode accepts upstream `Init` from NodeManager on the worker packet line
-- `UpStreamEst`, `UpStreamPayload`, `UpStreamPause`, `UpStreamResume`, and `UpStreamFinish` are
+- `UpstreamEst`, `UpstreamPayload`, `UpstreamPause`, `UpstreamResume`, and `UpstreamFinish` are
   disabled on this chain head
 
 ## Implementation details

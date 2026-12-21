@@ -36,7 +36,7 @@ void wireguardserverBindingInit(tunnel_t *t, line_t *line)
     }
     lineAddUser(line, &current.handle, current.profile.name, current.profile.password);
     authenticationclientWireGuardAuthorizationClear(&current);
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
 }
 
 usercontroller_payload_mode_t wireguardserverPayloadMode(tunnel_t *owner, line_t *line)

@@ -119,7 +119,7 @@ static bool waitForChild(mux_line_t *child)
 
     line_t    *line     = child->l;
     const bool upstream = child->role->orientation == kMuxChildrenTowardNext;
-    if (! tunnelDispatchHasFeedback(line))
+    if (! tunnelDispatchHasRunnableEntries(line))
     {
         if (tunnelPayloadPending(line, upstream))
         {

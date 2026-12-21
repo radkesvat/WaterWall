@@ -60,7 +60,7 @@ void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_b
     state->credit = muxCreditCreate(parent->t, parent->l, &config);
 }
 
-void muxCancelWait(tunnel_feedback_t **wait)
+void muxCancelWait(tunnel_feedback_wait_t **wait)
 {
     if (*wait)
     {

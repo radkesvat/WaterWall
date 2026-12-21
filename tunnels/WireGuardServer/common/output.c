@@ -81,14 +81,14 @@ static void publish(server_t *state, ingress_t *ingress, uint64_t epoch, line_t 
     if (ingress == NULL)
     {
         // Inner IP packets have their own route, independent of the outer UDP peer.
-        lineDeliverPayloadSnapshot(line, tunnelNextUpStreamPayload, state->tunnel, packet, NULL);
+        lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, state->tunnel, packet, NULL);
         return;
     }
     // A Pause after worker admission leaves this accepted datagram in flight.
     // The ingress holds the line until Finish. A receiver's close cannot
     // reach that slot until this worker job or output wake has returned.
     routing_context_t route = routingcontextSnapshot(&ingress->route);
-    lineDeliverPayloadSnapshot(line, tunnelPrevDownStreamPayload, state->tunnel, packet, &route);
+    lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, &route);
 }
 
 static wireguardserver_delivery_t *takeOutput(wireguardserver_queue_t *queue)
@@ -135,12 +135,12 @@ static void flushOutput(void *userdata)
          * until the receiver opens. Recheck authority at that handoff. */
         if (ingress != NULL)
         {
-            const bool blocked = tunnelNextPayloadBlocked(state->tunnel, line, false);
+            const bool blocked = tunnelNeighborPayloadBlocked(state->tunnel, line, false);
             if (blocked || tunnelDeliveryPending(line, false))
             {
-                const bool waiting =
-                    blocked ? tunnelAfterNextPayload(state->tunnel, line, false, &queue->writable, flushOutput, queue)
-                            : tunnelAfterPayload(line, false, &queue->writable, flushOutput, queue);
+                const bool waiting = blocked ? tunnelAfterNeighborGateClears(
+                                                   state->tunnel, line, false, &queue->writable, flushOutput, queue)
+                                             : tunnelAfterPayload(line, false, &queue->writable, flushOutput, queue);
                 if (! waiting)
                     wireguardserverDiscardOutput(queue);
                 return;
@@ -164,7 +164,7 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
     wireguardserver_queue_t *queue = ingress == NULL ? &state->packet_output : &ingress->output;
     if (queue->head == NULL && tunnelDispatchCanStartBatch(line) &&
         (ingress == NULL ||
-         (! tunnelPayloadPending(line, false) && ! tunnelNextPayloadBlocked(state->tunnel, line, false))))
+         (! tunnelPayloadPending(line, false) && ! tunnelNeighborPayloadBlocked(state->tunnel, line, false))))
     {
         publish(state, ingress, epoch, line, packet, false);
         return;

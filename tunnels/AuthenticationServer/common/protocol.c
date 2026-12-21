@@ -172,7 +172,7 @@ static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lst
         return true;
     ls->response_line   = l;
     ls->response_tunnel = t;
-    if (tunnelPayloadPending(l, false) && ! tunnelDispatchHasFeedback(l)
+    if (tunnelPayloadPending(l, false) && ! tunnelDispatchHasRunnableEntries(l)
             ? tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls)
             : wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseWake, ls))
         return true;
@@ -188,7 +188,7 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
     }
     /* A new unpaused response can make its first submission in the
      * request frame. A backlog must observe feedback before each chunk. */
-    unsigned remaining_chunks = kTunnelPayloadHandoff / kAuthenticationServerOutputChunkSize;
+    unsigned remaining_chunks = kTunnelPayloadHandoffBytes / kAuthenticationServerOutputChunkSize;
     for (;;)
     {
         if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
@@ -243,7 +243,7 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
         /* A direct Flush outside the loop can still deliver a nested
          * request or retire this session before the helper returns. */
         ls->response_draining = true;
-        tunnelPrevDownStreamPayload(t, l, chunk);
+        tunnelPrevDownstreamPayload(t, l, chunk);
         if (! lineCanStartWork(l, t))
             return false;
         ls->response_draining = false;

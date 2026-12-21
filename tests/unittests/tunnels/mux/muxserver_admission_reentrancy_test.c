@@ -96,7 +96,7 @@ static void loseParent(tunnel_t *prev, line_t *line)
 static void requestParentLoss(muxserver_admission_fixture_t *fixture)
 {
     fixture->prev->fnPauseD = loseParent;
-    tunnelDownStreamPause(fixture->prev, fixture->parents[0]);
+    tunnelDownstreamPause(fixture->prev, fixture->parents[0]);
 }
 
 static line_t *fixtureCreateParent(muxserver_admission_fixture_t *fixture)
@@ -105,7 +105,7 @@ static line_t *fixtureCreateParent(muxserver_admission_fixture_t *fixture)
     line_t *parent_l                          = twfObservedLine(fixture->prev);
     fixture->parents[fixture->parent_count++] = parent_l;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent_l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, parent_l);
+    tunnelNextUpstreamInit(fixture->prev, parent_l);
     return parent_l;
 }
 
@@ -195,7 +195,7 @@ static void sendFrame(muxserver_admission_fixture_t *fixture, line_t *parent_l, 
     {
         sbufGetMutablePtr(frame)[kMuxFrameLength] = body;
     }
-    tunnelNextUpStreamPayload(fixture->prev, parent_l, frame);
+    tunnelNextUpstreamPayload(fixture->prev, parent_l, frame);
     muxTestSettle();
 }
 
@@ -768,7 +768,7 @@ static void caseDuplicatePeerDrainingCidClosesParent(void)
                        "detached draining child released its slot before true destruction");
 
     lineRef(child_l);
-    tunnelPrevDownStreamResume(fixture.next, child_l);
+    tunnelPrevDownstreamResume(fixture.next, child_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(child_l), "detached Resume did not finalize the owned child");
     twfRequireOwnedLineReclaimed(child_l, "MuxServer duplicate peer-draining cleanup");
@@ -791,11 +791,11 @@ static void parentOutputInit(tunnel_t *next, line_t *child)
     parent_output_init_active = true;
     sbuf_t *buf               = bufferpoolGetSmallBuffer(g_server_fixture->env.pool);
     sbufSetLength(buf, 1);
-    tunnelPrevDownStreamPayload(next, child, buf);
+    tunnelPrevDownstreamPayload(next, child, buf);
     if (parent_output_release_in_init)
     {
         muxserver_lstate_t *state  = lineGetState(child, g_server_fixture->mux);
-        tunnelNextUpStreamResume(g_server_fixture->prev, state->parent->l);
+        tunnelNextUpstreamResume(g_server_fixture->prev, state->parent->l);
         twfRequire(state->child_flow.source_starting && ! state->child_flow.source_pause_notified,
                    "starting child was notified during release fanout");
     }
@@ -833,7 +833,7 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
     ts->limits.parent_write_pause_threshold  = aggregate ? 1 : kMuxDefaultParentWritePauseThreshold;
     ts->limits.parent_write_resume_threshold = 0;
     line_t *parent                   = fixtureCreateParent(&f);
-    tunnelNextUpStreamPause(f.prev, parent);
+    tunnelNextUpstreamPause(f.prev, parent);
     f.next->fnInitU             = parentOutputInit;
     f.next->fnPauseU            = parentOutputPause;
     f.next->fnResumeU             = parentOutputResume;
@@ -866,7 +866,7 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
             twfRequire(f.trace.prev_payload == 0, "Init output bypassed parent Pause");
         twfRequire(parent_output_resumes == (release_in_init ? 1U : 0U),
                    "startup emitted Resume without a delivered Pause");
-        tunnelNextUpStreamResume(f.prev, parent);
+        tunnelNextUpstreamResume(f.prev, parent);
         muxTestSettle();
         twfRequire(parent_output_resumes == parent_output_pauses, "startup permission callbacks did not balance");
         twfRequire(bufferqueueGetCharge(&state->parent_state->output.pending) == 0, "Init output remained stranded");
@@ -922,8 +922,8 @@ static void pauseServiceDuringInit(tunnel_t *next, line_t *child)
     f->service = child;
     lineRef(child);
     for (unsigned i = 0; i < f->init_feedback; ++i)
-        tunnelPrevDownStreamEst(next, child);
-    tunnelPrevDownStreamPause(next, child);
+        tunnelPrevDownstreamEst(next, child);
+    tunnelPrevDownstreamPause(next, child);
 }
 
 static void pauseAfterLastFrame(tunnel_t *next, line_t *child, sbuf_t *buf)
@@ -932,7 +932,7 @@ static void pauseAfterLastFrame(tunnel_t *next, line_t *child, sbuf_t *buf)
                    memoryCompare(sbufGetRawPtr(buf), "start", 5) == 0,
                "queued first frame changed");
     twfNextPayload(next, child, buf);
-    tunnelPrevDownStreamPause(next, child);
+    tunnelPrevDownstreamPause(next, child);
 }
 
 static void caseOpenDataClose(bool credit, unsigned feedback)
@@ -951,16 +951,16 @@ static void caseOpenDataClose(bool credit, unsigned feedback)
     writeFrameHeader(sbufAppendSpaceInPlace(frames, kMuxFrameLength), 5, kMuxFlagData, 37);
     sbufAppendBytesInPlace(frames, "start", 5);
     writeFrameHeader(sbufAppendSpaceInPlace(frames, kMuxFrameLength), 0, kMuxFlagClose, 37);
-    tunnelNextUpStreamPayload(f.prev, parent, frames);
+    tunnelNextUpstreamPayload(f.prev, parent, frames);
     muxTestSettle();
     twfRequire(f.service && lineIsAlive(f.service) && f.trace.next_init == 1 && f.trace.next_payload == 0 &&
                    f.trace.next_finish == 0,
                "Data or Close overtook the Pause from service Init");
-    tunnelPrevDownStreamResume(f.next, f.service);
+    tunnelPrevDownstreamResume(f.next, f.service);
     muxTestSettle();
     twfRequire(lineIsAlive(f.service) && f.trace.next_payload == 1 && f.trace.next_finish == 0,
                "peer Close overtook the Pause from the last write");
-    tunnelPrevDownStreamResume(f.next, f.service);
+    tunnelPrevDownstreamResume(f.next, f.service);
     muxTestSettle();
     twfRequire(f.trace.next_payload == 1 && f.trace.next_finish == 1 && ! state->children_count &&
                    bufferbudgetGetUsage(&state->parent_state->child_queue_budget).charge == 0,

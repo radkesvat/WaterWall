@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l)
+void ipmanipulatorUpstreamInit(tunnel_t *t, line_t *l)
 {
     ipmanipulator_tstate_t *ts = tunnelGetState(t);
     if (UNLIKELY(! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l) || ! lineIsOnCurrentWorker(l)))
@@ -11,7 +11,7 @@ void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 
     tunnel_t *helpers[] = {
         ts->trick_real_sni_upstream_tunnel,
@@ -33,7 +33,7 @@ void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l)
 
         if (! already_initialized && lineCanStartWork(l, t))
         {
-            tunnelUpStreamInit(helpers[i], l);
+            tunnelUpstreamInit(helpers[i], l);
         }
     }
 }

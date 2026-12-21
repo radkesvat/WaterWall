@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void connectionfisherclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
+void connectionfisherclientTunnelDownstreamFinish(tunnel_t *t, line_t *child)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(child, t);
     assert(ls->role == kConnectionFisherClientRoleChild);

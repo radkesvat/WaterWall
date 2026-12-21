@@ -35,7 +35,7 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lst
 
     /* Both the remote Init and its first datagram use the same receiver.
      * Its preparation and key stay alive across deferred dispatch. */
-    tunnelNextUpStreamInit(t, remote_l);
+    tunnelNextUpstreamInit(t, remote_l);
     return remote_l;
 
 unpublished:
@@ -84,5 +84,5 @@ void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     }
 
     sbufShiftRight(buf, (3 + lookup.address.consumed));
-    tunnelNextUpStreamPayload(t, remote_l, buf);
+    tunnelNextUpstreamPayload(t, remote_l, buf);
 }

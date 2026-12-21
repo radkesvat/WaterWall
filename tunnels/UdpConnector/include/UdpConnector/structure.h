@@ -260,9 +260,9 @@ struct udpconnector_lstate_s
     address_context_t                  packet_base_dest_ctx;
     sockaddr_u                         peer_addr; // initial/selected remote peer for this line
     // Aggregate retention across all packet-destination DNS queues.
-    buffer_budget_t write_budget;
-    tunnel_feedback_t write_feedback;
-    udp_ingress_t    *ingress;
+    buffer_budget_t        write_budget;
+    tunnel_feedback_wait_t write_feedback;
+    udp_ingress_t         *ingress;
     bool   read_paused : 1;      // whether the read is paused
     bool   established : 1;      // whether downstream est was sent
     bool   queue_pause_sent : 1; // whether downstream pause was sent for the queue
@@ -306,11 +306,11 @@ WW_EXPORT api_result_t udpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message
 void udpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void udpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void udpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void udpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void udpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);

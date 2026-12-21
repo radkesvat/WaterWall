@@ -7,7 +7,7 @@
 static inline bool tunnelStreamNeedsSplit(const sbuf_t *buf)
 {
     const size_t prefix = sbufIsSplice(buf) ? sbufGetResidentPrefixLength(buf) : 0;
-    return sbufGetLength(buf) - prefix > kTunnelPayloadHandoff;
+    return sbufGetLength(buf) - prefix > kTunnelPayloadHandoffBytes;
 }
 
 /* For an independent TCP producer after permission, feedback and previous
@@ -19,14 +19,14 @@ WW_MUST_USE static inline sbuf_t *tunnelTakeStreamPiece(line_t *line, bool upstr
     assert(! tunnelPayloadPending(line, upstream));
     sbuf_t      *buf    = *source;
     const size_t length = sbufGetLength(buf);
-    if (! tunnelStreamNeedsSplit(buf) && tunnelPayloadFits(line, upstream, buf))
+    if (! tunnelStreamNeedsSplit(buf) && tunnelPayloadFitsQueue(line, upstream, buf))
     {
         *source = NULL;
         return buf;
     }
 
     buffer_pool_t *pool  = lineGetBufferPool(line);
-    const size_t   take  = min(length, (size_t) kTunnelPayloadHandoff);
+    const size_t   take  = min(length, (size_t) kTunnelPayloadHandoffBytes);
     sbuf_t        *piece = sbufMoveRangeTo(pool, buf, NULL, take, take, bufferpoolGetLargeBufferPadding(pool));
     if (take == length)
     {

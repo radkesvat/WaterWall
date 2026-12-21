@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void realityserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -55,5 +55,5 @@ void realityserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         cover->visitor_next->visitor_link = &cover->visitor_next;
     worker->visitors = cover;
 
-    tunnelSelectUpStreamInit(t, visitor, ts->destination_tunnel);
+    tunnelSelectUpstreamInit(t, visitor, ts->destination_tunnel);
 }

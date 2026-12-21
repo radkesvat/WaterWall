@@ -156,12 +156,12 @@ static void flushWire(void)
             if (batch[i].direction == 0 && ! active->wire_read_paused[1] && active->carrier != NULL &&
                 lineIsAlive(active->carrier))
             {
-                tunnelNextUpStreamPayload(active->wire, active->carrier, batch[i].buffer);
+                tunnelNextUpstreamPayload(active->wire, active->carrier, batch[i].buffer);
             }
             else if (batch[i].direction == 1 && ! active->wire_read_paused[0] && active->transport != NULL &&
                      lineIsAlive(active->transport))
             {
-                tunnelPrevDownStreamPayload(active->wire, active->transport, batch[i].buffer);
+                tunnelPrevDownstreamPayload(active->wire, active->transport, batch[i].buffer);
             }
             else
             {
@@ -203,14 +203,13 @@ static void wireInit(tunnel_t *t, line_t *line)
     addresscontextCopy(lineGetDestinationAddressContext(active->carrier), lineGetDestinationAddressContext(line));
     active->carrier->routing_context.local_listener_port = 34567;
     active->carrier->routing_context.peer_source_port    = 45678;
-    tunnelNextUpStreamInit(t, active->carrier);
-    enetRequire(! lineTunnelIsAttached(active->carrier, active->server) &&
-                    linePendingDispatchCount(active->carrier) == 1,
+    tunnelNextUpstreamInit(t, active->carrier);
+    enetRequire(! lineTunnelIsAttached(active->carrier, active->server) && lineRunnableEventCount(active->carrier) == 1,
                 "companion Init ran inside the wire callback");
     enetRequire(active->service_inits == 0, "the server created a service line before the native handshake");
     if (lineIsAlive(line))
     {
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
     }
 }
 
@@ -226,15 +225,15 @@ static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned dire
             active->pulse_on_wire_write[direction] = false;
             if (direction == 0)
             {
-                tunnelPrevDownStreamPause(t, line);
+                tunnelPrevDownstreamPause(t, line);
                 enetRequire(lineIsAlive(line), "the transport closed during Pause");
-                tunnelPrevDownStreamResume(t, line);
+                tunnelPrevDownstreamResume(t, line);
             }
             else
             {
-                tunnelNextUpStreamPause(t, line);
+                tunnelNextUpstreamPause(t, line);
                 enetRequire(lineIsAlive(line), "the carrier closed during Pause");
-                tunnelNextUpStreamResume(t, line);
+                tunnelNextUpstreamResume(t, line);
             }
         }
         return;
@@ -308,7 +307,7 @@ static void serviceInit(tunnel_t *t, line_t *line)
     lineRef(line);
     active->service_inits += 1;
     if (! active->defer_service_est)
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
 }
 
 static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -361,7 +360,7 @@ static void setup(fixture_t *fixture, const char *settings)
     fixture->service                     = tunnelCreate(&fixture->nodes[4], 0, 0);
     enetRequire(fixture->source && fixture->client && fixture->wire && fixture->server && fixture->service,
                 "paired tunnel construction failed");
-    fixture->source->fnFinD      = appFinish;
+    fixture->source->fnFinishD   = appFinish;
     fixture->source->fnEstD      = appEst;
     fixture->source->fnPayloadD  = appPayload;
     fixture->source->fnPauseD    = appPause;
@@ -369,8 +368,8 @@ static void setup(fixture_t *fixture, const char *settings)
     fixture->wire->fnInitU       = wireInit;
     fixture->wire->fnPayloadU    = wireUp;
     fixture->wire->fnPayloadD    = wireDown;
-    fixture->wire->fnFinU        = transportFinish;
-    fixture->wire->fnFinD        = carrierFinish;
+    fixture->wire->fnFinishU     = transportFinish;
+    fixture->wire->fnFinishD     = carrierFinish;
     fixture->wire->fnEstD        = carrierEst;
     fixture->wire->fnPauseU      = wirePause;
     fixture->wire->fnPauseD      = wirePause;
@@ -378,7 +377,7 @@ static void setup(fixture_t *fixture, const char *settings)
     fixture->wire->fnResumeD     = wireResume;
     fixture->service->fnInitU    = serviceInit;
     fixture->service->fnPayloadU = servicePayload;
-    fixture->service->fnFinU     = serviceFinish;
+    fixture->service->fnFinishU  = serviceFinish;
     fixture->service->fnPauseU   = servicePause;
     fixture->service->fnResumeU  = serviceResume;
     tunnel_t *tunnels[]          = {fixture->source, fixture->client, fixture->wire, fixture->server, fixture->service};
@@ -406,7 +405,7 @@ static void openApp(void)
     }
     active->app->routing_context.local_listener_port = 34567;
     active->app->routing_context.peer_source_port    = 45678;
-    tunnelNextUpStreamInit(active->source, active->app);
+    tunnelNextUpstreamInit(active->source, active->app);
     flushWire();
 }
 
@@ -441,11 +440,11 @@ static void sendBytes(unsigned direction, size_t size)
     active->sent[direction] += size;
     if (direction)
     {
-        tunnelPrevDownStreamPayload(active->service, line, payload);
+        tunnelPrevDownstreamPayload(active->service, line, payload);
     }
     else
     {
-        tunnelNextUpStreamPayload(active->source, line, payload);
+        tunnelNextUpstreamPayload(active->source, line, payload);
     }
     flushWire();
 }
@@ -570,12 +569,12 @@ static void caseRepeatedEst(void)
     fixture.defer_service_est               = true;
     openApp();
     enetRequire(pumpUntil(500, serviceOpened), "the service did not open");
-    tunnelPrevDownStreamEst(fixture.wire, fixture.transport);
+    tunnelPrevDownstreamEst(fixture.wire, fixture.transport);
     enetRequire(fixture.carrier_ests == 0, "server published readiness before service Est");
     sendBytes(0, 37);
     enetRequire(pumpUntil(500, transferDone), "application input waited for service Est");
-    tunnelPrevDownStreamEst(fixture.service, fixture.service_line);
-    tunnelPrevDownStreamEst(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamEst(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamEst(fixture.service, fixture.service_line);
     enetRequire(fixture.app_ests == 1 && fixture.carrier_ests == 1,
                 "repeated or reentrant transport readiness notified an association twice");
     teardown();
@@ -610,11 +609,11 @@ static void caseFinishWithReadHold(void)
         openPair(&fixture, kDefaultSettings);
         if (side == 0)
         {
-            tunnelNextUpStreamPause(fixture.source, fixture.app);
+            tunnelNextUpstreamPause(fixture.source, fixture.app);
         }
         else
         {
-            tunnelPrevDownStreamPause(fixture.service, fixture.service_line);
+            tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
         }
         enetRequire(fixture.wire_read_paused[side], "the application did not pause its carrier");
 
@@ -741,20 +740,20 @@ static void casePressure(void)
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     /* A full consumer on either application side stops datagram ingress on that side's carrier. */
-    tunnelNextUpStreamPause(fixture.source, fixture.app);
-    tunnelNextUpStreamResume(fixture.source, fixture.app);
+    tunnelNextUpstreamPause(fixture.source, fixture.app);
+    tunnelNextUpstreamResume(fixture.source, fixture.app);
     enetRequire(fixture.wire_pauses[0] == 1 && fixture.wire_resumes[0] == 1,
                 "application pressure was not relayed to the client's carrier");
-    tunnelPrevDownStreamPause(fixture.service, fixture.service_line);
-    tunnelPrevDownStreamResume(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamResume(fixture.service, fixture.service_line);
     enetRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 1,
                 "service pressure was not relayed to the server's carrier");
     /* A full carrier pauses the producer on the application side. */
-    tunnelPrevDownStreamPause(fixture.wire, fixture.transport);
-    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
+    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
     enetRequire(fixture.app_pauses == 1 && fixture.app_resumes == 1, "carrier pressure did not reach the application");
-    tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
-    tunnelNextUpStreamResume(fixture.wire, fixture.carrier);
+    tunnelNextUpstreamPause(fixture.wire, fixture.carrier);
+    tunnelNextUpstreamResume(fixture.wire, fixture.carrier);
     enetRequire(fixture.service_pauses == 1 && fixture.service_resumes == 1,
                 "carrier pressure did not reach the service");
 
@@ -765,13 +764,13 @@ static void casePressure(void)
         sendBytes(0, kChunk);
     }
     enetRequire(fixture.app_pauses == 2, "the local send hold did not pause the application");
-    tunnelPrevDownStreamPause(fixture.wire, fixture.transport);
+    tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
     enetRequire(fixture.app_pauses == 2, "a second reason paused the application again");
     /* Acknowledgements clear the local hold, but the carrier is still paused. */
     fixture.hold_wire = false;
     enetRequire(pumpUntil(3000, transferDone), "held bytes were not delivered");
     enetRequire(fixture.app_resumes == 1, "clearing the local hold released the carrier's pause");
-    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
     enetRequire(pumpUntil(100, appResumed) && fixture.app_resumes == 2,
                 "the application was not resumed once both reasons cleared");
     teardown();
@@ -830,11 +829,11 @@ static void caseStartupPressure(void)
     fixture.hold_wire        = true;
     openApp();
     /* A carrier hold predating the service is delivered behind service Init. */
-    tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
+    tunnelNextUpstreamPause(fixture.wire, fixture.carrier);
     fixture.hold_wire = false;
     enetRequire(pumpUntil(500, serviceOpened) && pumpUntil(3000, transferDone), "startup bytes did not arrive");
     enetRequire(fixture.service_resumes == 0, "the server lost the carrier's hold during startup");
-    tunnelNextUpStreamResume(fixture.wire, fixture.carrier);
+    tunnelNextUpstreamResume(fixture.wire, fixture.carrier);
     enetRequire(fixture.app_pauses == 1 && fixture.service_pauses == 1 && fixture.app_resumes == 1 &&
                     fixture.service_resumes == 1,
                 "moving waiting writes into the driver toggled pressure");
@@ -976,7 +975,7 @@ static void caseIgnoredInputKeepsServiceDeadline(void)
             const size_t size   = elapsed % 10 == 0 ? 0 : 4097;
             sbuf_t      *packet = bufferpoolGetBestFit(lineGetBufferPool(fixture.carrier), size, 0);
             sbufSetLength(packet, size);
-            tunnelNextUpStreamPayload(fixture.wire, fixture.carrier, packet);
+            tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, packet);
         }
         advance(5);
     }
@@ -1000,7 +999,7 @@ static void caseWorkerStopDuringHandshake(void)
     /* Give the server the request and keep its answer on the wire. */
     sbuf_t *request       = fixture.queue[0].buffer;
     fixture.count_packets = 0;
-    tunnelNextUpStreamPayload(fixture.wire, fixture.carrier, request);
+    tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, request);
     enetRequire(fixture.count_packets >= 1 && fixture.queue[0].direction == 1,
                 "the server did not answer the connect request");
     enetRequire(fixture.service_inits == 0, "the server created a service line before the native handshake");

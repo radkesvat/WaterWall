@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void httpclientTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
 

@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void kcpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void kcpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     kcpclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->role == kKcpClientTransport && ls->session != NULL);

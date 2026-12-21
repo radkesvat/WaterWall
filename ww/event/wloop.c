@@ -1641,12 +1641,12 @@ uint64_t wioGetLastWriteTime(wio_t *io)
     return loop->start_ms + ((io->last_write_hrtime - loop->start_hrtime) / 1000);
 }
 
-long wloopPID(wloop_t *loop)
+long wloopGetThreadID(wloop_t *loop)
 {
     return loop->tid;
 }
 
-long wloopGetWid(wloop_t *loop)
+long wloopGetWID(wloop_t *loop)
 {
     return loop->wid;
 }
@@ -1679,11 +1679,6 @@ uint32_t wloopNActives(wloop_t *loop)
 buffer_pool_t *wloopGetBufferPool(wloop_t *loop)
 {
     return loop->bufpool;
-}
-
-long wloopGetWID(wloop_t *loop)
-{
-    return loop->wid;
 }
 
 void wloopSetUserData(wloop_t *loop, void *userdata)

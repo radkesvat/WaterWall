@@ -13,7 +13,7 @@ void obfuscatorclientEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l, obfuscatorclientLinestateDestroy);
         return;
     }
-    tunnelNextUpStreamPayload(t, l, out);
+    tunnelNextUpstreamPayload(t, l, out);
 }
 
 void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -26,7 +26,7 @@ void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
     switch (obfuscatorDecodeStream(ls, buf, ts->skip, ts->xor_key, &out))
     {
     case kObfuscatorDecodeReady:
-        tunnelPrevDownStreamPayload(t, l, out);
+        tunnelPrevDownstreamPayload(t, l, out);
         return;
     case kObfuscatorDecodeIncomplete:
         return;

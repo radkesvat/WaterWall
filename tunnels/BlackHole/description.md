@@ -157,7 +157,7 @@ That means:
 
 - it receives upstream callbacks from the previous node
 - it may send downstream callbacks back toward the previous node
-- it never calls `tunnelNextUpStream*()` because there is no next node
+- it never calls `tunnelNextUpstream*()` because there is no next node
 - downstream callbacks into `BlackHole` are invalid and blocked by `adapterCreate()`
 
 ### Splice support

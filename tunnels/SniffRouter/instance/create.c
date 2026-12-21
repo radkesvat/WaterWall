@@ -266,12 +266,12 @@ tunnel_t *sniffrouterTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &sniffrouterTunnelUpStreamInit;
-    t->fnFinU     = &sniffrouterTunnelUpStreamFinish;
-    t->fnPayloadU = &sniffrouterTunnelUpStreamPayload;
-    t->fnPauseU   = &sniffrouterTunnelUpStreamPause;
-    t->fnResumeU  = &sniffrouterTunnelUpStreamResume;
-    t->fnFinD     = &sniffrouterTunnelDownStreamFinish;
+    t->fnInitU    = &sniffrouterTunnelUpstreamInit;
+    t->fnFinishU  = &sniffrouterTunnelUpstreamFinish;
+    t->fnPayloadU = &sniffrouterTunnelUpstreamPayload;
+    t->fnPauseU   = &sniffrouterTunnelUpstreamPause;
+    t->fnResumeU  = &sniffrouterTunnelUpstreamResume;
+    t->fnFinishD  = &sniffrouterTunnelDownstreamFinish;
     t->onChain    = &sniffrouterTunnelOnChain;
     t->onDestroy  = &sniffrouterTunnelDestroy;
 

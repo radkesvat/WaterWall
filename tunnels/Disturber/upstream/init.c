@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void disturberTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     disturber_tstate_t *ts = tunnelGetState(t);
     disturber_lstate_t *ls = lineGetState(l, t);
@@ -20,5 +20,5 @@ void disturberTunnelUpStreamInit(tunnel_t *t, line_t *l)
         ls->upstream.is_deadhang = true;
     }
 
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

@@ -19,7 +19,7 @@ bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
     }
 
     ls->next_init_sent = true;
-    return lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->owned_registered;
+    return lineCallWithRef(l, tunnelNextUpstreamInit, t) && ls->owned_registered;
 }
 
 void ptcOpenLineTask(tunnel_t *t, line_t *l)
@@ -85,7 +85,7 @@ static void ptcResumeWriter(void *userdata)
             return;
         }
         ls->write_pause_sent = false;
-        tunnelNextUpStreamResume(t, ls->line);
+        tunnelNextUpstreamResume(t, ls->line);
         ptcNextGateLeave(t);
     }
 }
@@ -100,7 +100,7 @@ static void ptcSubmitHeldDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
     buffer_pool_t *pool = lineGetBufferPool(l);
     // Validate the source epoch against this packet's restored route.
     if (ptcEnsureNextInit(t, l, lineGetState(l, t)))
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     else
         bufferpoolReuseBuffer(pool, buf);
 }
@@ -150,14 +150,14 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (ls->read_paused)
             lineReuseBuffer(l, buf);
         else if (! udpIngressDefer(&ls->udp_ingress, l, true, buf, ptcDeliverHeldDatagram, ls))
-            tunnelNextUpStreamPayload(t, l, buf);
+            tunnelNextUpstreamPayload(t, l, buf);
     }
     else
     {
         sbuf_t *piece =
             wwLwipBridgeReceive(&ls->feedback_credit, l, true, buf, ls->read_paused && ls->read_paused_len != 0);
         if (piece != NULL)
-            tunnelNextUpStreamPayload(t, l, piece);
+            tunnelNextUpstreamPayload(t, l, piece);
         if (lineCanStartWork(l, t))
             ptcAwaitFeedback(ls);
     }

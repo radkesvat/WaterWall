@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void blackholeTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void blackholeTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

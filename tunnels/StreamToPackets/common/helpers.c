@@ -80,7 +80,7 @@ void streamtopacketsForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
     const streamtopackets_lstate_t *ls = lineGetState(stream_line, t);
     assert(tunnelDispatchCanStartBatch(packet_line));
     lineDeliverRoutedPayload(packet_line,
-                             tunnelNextUpStreamPayload,
+                             tunnelNextUpstreamPayload,
                              t,
                              packet,
                              ipv4streamInputCopyRoute(ls->read_input.active.packet_route));
@@ -116,5 +116,5 @@ void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
         return;
     }
     lineDeliverRoutedPayload(
-        stream_line, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(ls->read_input.active.reply_route));
+        stream_line, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(ls->read_input.active.reply_route));
 }

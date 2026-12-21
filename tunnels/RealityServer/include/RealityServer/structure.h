@@ -116,7 +116,7 @@ typedef struct realityserver_lstate_s
     /* Only the owned visitor participates in this worker's inventory. */
     struct realityserver_lstate_s              *visitor_next;
     struct realityserver_lstate_s             **visitor_link;
-    tunnel_feedback_t                           cover_resume;
+    tunnel_feedback_wait_t                      cover_resume;
     buffer_stream_t                             read_stream;
     realityserver_tls_parser_t                  client_hello_parser;
     realityserver_tls_parser_t                  server_hello_parser;
@@ -203,17 +203,17 @@ void    realityserverVisitorFinished(tunnel_t *t, line_t *visitor);
 line_t *realityserverFrontend(tunnel_t *t, line_t *source);
 void realityserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void realityserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void realityserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void realityserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void realityserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void realityserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void realityserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void realityserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void realityserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void realityserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void realityserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void realityserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void realityserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void realityserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void realityserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void realityserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool);
 void realityserverCleanup(tunnel_t *t, line_t *l);

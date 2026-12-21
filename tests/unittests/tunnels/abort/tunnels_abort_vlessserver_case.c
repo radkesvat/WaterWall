@@ -26,7 +26,7 @@ int tunnelsAbortVlessServerClosingInitCase(void)
         return kAbortCaseAllocationFailed;
     vlessserver_lstate_t *ls = lineGetState(l, t);
     ls->phase                = kVlessServerPhaseClosing;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }

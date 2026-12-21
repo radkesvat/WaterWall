@@ -30,13 +30,13 @@ typedef struct
 
 struct mux_session_s
 {
-    mux_credit_parent_t *owner;
-    tunnel_feedback_t    handoff;
-    mux_link_t   links[kListCount];
-    mux_credit_t tx;
-    mux_window_t window;
-    mux_credit_t rx; // committed = declared, released = published
-    uint64_t     arrived, retired, close_at;
+    mux_credit_parent_t   *owner;
+    tunnel_feedback_wait_t handoff;
+    mux_link_t             links[kListCount];
+    mux_credit_t           tx;
+    mux_window_t           window;
+    mux_credit_t           rx; // committed = declared, released = published
+    uint64_t               arrived, retired, close_at;
     // Keep the first buffer directly. A short transfer leaves its suffix
     // under the same reservation, ahead of any later callback.
     sbuf_t                     *head;

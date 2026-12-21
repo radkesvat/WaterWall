@@ -10,11 +10,11 @@ static tunnel_chain_t *serverFixtureChain(tunnel_t *peers, tunnel_t *users, tunn
 {
     tunnelBind(peers, server);
     tunnelBindUp(users, server);
-    server->fnInitU            = reverseserverTunnelUpStreamInit;
-    server->fnPayloadU         = reverseserverTunnelUpStreamPayload;
-    server->fnPauseU           = reverseserverTunnelUpStreamPause;
-    server->fnResumeU          = reverseserverTunnelUpStreamResume;
-    server->fnFinU             = reverseserverTunnelUpStreamFinish;
+    server->fnInitU            = reverseserverTunnelUpstreamInit;
+    server->fnPayloadU         = reverseserverTunnelUpstreamPayload;
+    server->fnPauseU           = reverseserverTunnelUpstreamPause;
+    server->fnResumeU          = reverseserverTunnelUpstreamResume;
+    server->fnFinishU          = reverseserverTunnelUpstreamFinish;
     reverseserver_tstate_t *ts = tunnelGetState(server);
     atomic_init(&ts->workers[0].users.count, 0);
     atomic_init(&ts->workers[0].reverse_links.count, 0);

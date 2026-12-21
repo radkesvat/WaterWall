@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void domainresolverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void domainresolverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
     if (ls->dns_transport != NULL)
@@ -9,5 +9,5 @@ void domainresolverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
     domainresolverLinestateDestroy(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

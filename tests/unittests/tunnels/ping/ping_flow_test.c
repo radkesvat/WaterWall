@@ -68,7 +68,7 @@ static void sinkPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
     sink->last.length = sbufGetLength(buffer);
     memoryCopy(sink->last.bytes, sbufGetRawPtr(buffer), sink->last.length);
     sink->line = line;
-    sink->pending = linePendingDispatchCount(line);
+    sink->pending = lineRunnableEventCount(line);
     ++sink->count;
     lineReuseBuffer(line, buffer);
 }
@@ -188,11 +188,11 @@ static void dispatch(fixture_t *fixture, tunnel_t *source, wid_t wid, bool upstr
     sbufSetRecalculateChecksum(buf, recalculate);
     if (upstream)
     {
-        tunnelNextUpStreamPayload(source, line, buf);
+        tunnelNextUpstreamPayload(source, line, buf);
     }
     else
     {
-        tunnelPrevDownStreamPayload(source, line, buf);
+        tunnelPrevDownstreamPayload(source, line, buf);
     }
     discard tosSetCurrentWorker(previous);
     twfRequireNoLeakedBuffers();

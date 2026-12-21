@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void junkdatagramsenderTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
     if (! ls->publication_open)
@@ -10,5 +10,5 @@ void junkdatagramsenderTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b
         lineReuseBuffer(l, buf);
         return;
     }
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

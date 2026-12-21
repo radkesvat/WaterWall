@@ -28,8 +28,8 @@ sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf
 
 static void initEst(est_fixture_t *f, line_t *l)
 {
-    tunnelPrevDownStreamEst(f->next, l);
-    tunnelPrevDownStreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
     twfRequire(f->est_count == 0, "Est interrupted the upstream traversal");
 }
 
@@ -37,14 +37,14 @@ static void nestedInput(est_fixture_t *f, line_t *l)
 {
     f->on_est = NULL;
     twfRequire(f->up_len == 18 && f->up[17] == 'A', "Est did not arrive between the original and queued input");
-    tunnelUpStreamPayload(f->node, l, estBytes(l, "B", 1));
-    tunnelDownStreamPause(f->node, l);
+    tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
+    tunnelDownstreamPause(f->node, l);
 }
 
 static void nestedAfterFirst(est_fixture_t *f, line_t *l)
 {
     f->on_up = NULL;
-    tunnelUpStreamPayload(f->node, l, estBytes(l, "C", 1));
+    tunnelUpstreamPayload(f->node, l, estBytes(l, "C", 1));
 }
 
 static void closeFromEst(est_fixture_t *f, line_t *l)
@@ -60,13 +60,13 @@ static void ownerLoss(tunnel_t *t, line_t *l)
 static void setup(est_fixture_t *f)
 {
     estFixtureSetup(f, sizeof(softiplimiter_tstate_t), sizeof(softiplimiter_lstate_t));
-    f->node->fnInitU    = softiplimiterTunnelUpStreamInit;
-    f->node->fnPayloadU = softiplimiterTunnelUpStreamPayload;
-    f->node->fnPayloadD = softiplimiterTunnelDownStreamPayload;
-    f->node->fnPauseU   = softiplimiterTunnelUpStreamPause;
-    f->node->fnResumeU  = softiplimiterTunnelUpStreamResume;
-    f->node->fnFinU     = softiplimiterTunnelUpStreamFinish;
-    f->node->fnFinD     = softiplimiterTunnelDownStreamFinish;
+    f->node->fnInitU    = softiplimiterTunnelUpstreamInit;
+    f->node->fnPayloadU = softiplimiterTunnelUpstreamPayload;
+    f->node->fnPayloadD = softiplimiterTunnelDownstreamPayload;
+    f->node->fnPauseU   = softiplimiterTunnelUpstreamPause;
+    f->node->fnResumeU  = softiplimiterTunnelUpstreamResume;
+    f->node->fnFinishU  = softiplimiterTunnelUpstreamFinish;
+    f->node->fnFinishD  = softiplimiterTunnelDownstreamFinish;
     f->prev->fnPauseU   = ownerLoss;
 }
 
@@ -85,12 +85,12 @@ static void testInitialOrder(bool passthrough, bool close)
     f.on_est  = close ? closeFromEst : nestedInput;
     f.on_up   = nestedAfterFirst;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     uint8_t input[18] = {0};
     memorySet(input + 1, 0x42, 16);
     input[0]  = passthrough ? 1 : 0;
     input[17] = 'A';
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
     twfRequire(f.init_count == 1 && f.est_count == (close ? 1U : 2U), "incorrect repeated Est delivery");
     if (close)
         twfRequire(f.up_len == sizeof(input) + 1 && f.up[sizeof(input)] == 'C' && f.up_finish_count == 1,
@@ -115,8 +115,8 @@ static void queueDuringInit(est_fixture_t *f, line_t *l)
     sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding((expect_overflow ? 9U : 7U) << 20, 64));
     sbufSetLength(retained, 1);
     sbufWrite(retained, "B", 1);
-    tunnelUpStreamPayload(f->node, l, retained);
-    twfRequire(f->up_len == 0 && (expect_overflow ? ! lineCanStartWork(l, f->node) : linePendingDispatchCount(l) == 1),
+    tunnelUpstreamPayload(f->node, l, retained);
+    twfRequire(f->up_len == 0 && (expect_overflow ? ! lineCanStartWork(l, f->node) : lineRunnableEventCount(l) == 1),
                "queued input interrupted identity admission or missed its limit");
     softiplimiter_lstate_t *ls = lineGetState(l, f->node);
     softiplimiter_tstate_t *ts = tunnelGetState(f->node);
@@ -139,12 +139,12 @@ static void testQueuedIdentity(bool passthrough, bool overflow)
     expect_overflow = overflow;
     f.on_init       = queueDuringInit;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     uint8_t input[18] = {0};
     memorySet(input + 1, 0x42, 16);
     input[0]  = passthrough ? 1 : 0;
     input[17] = 'A';
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
     if (overflow)
         twfRequire(! lineIsAlive(f.line) && f.up_len == 0, "identity tail escaped after dispatch overflow");
     else
@@ -193,24 +193,24 @@ static void pressureInit(est_fixture_t *f, line_t *l)
     switch (pressure_action)
     {
     case kPressureResumeInInit:
-        tunnelUpStreamResume(f->node, l);
+        tunnelUpstreamResume(f->node, l);
         break;
     case kPressurePauseInInit:
-        tunnelUpStreamPause(f->node, l);
+        tunnelUpstreamPause(f->node, l);
         break;
     case kPressurePauseResumeInInit:
-        tunnelUpStreamPause(f->node, l);
-        tunnelUpStreamResume(f->node, l);
+        tunnelUpstreamPause(f->node, l);
+        tunnelUpstreamResume(f->node, l);
         break;
     case kPressureResumePauseInInit:
-        tunnelUpStreamResume(f->node, l);
-        tunnelUpStreamPause(f->node, l);
+        tunnelUpstreamResume(f->node, l);
+        tunnelUpstreamPause(f->node, l);
         break;
     case kPressureCloseInInit:
         tunnelCloseFrom(f->next, l, NULL);
         break;
     case kPressureFinishInInit:
-        tunnelUpStreamPause(f->prev, l);
+        tunnelUpstreamPause(f->prev, l);
         break;
     default:
         break;
@@ -226,12 +226,12 @@ static void pressurePause(tunnel_t *t, line_t *l)
     {
         twfRequire(((softiplimiter_lstate_t *) lineGetState(l, f->node))->gate.opened,
                    "SoftIpLimiter sent Pause before opening");
-        tunnelUpStreamPayload(f->node, l, estBytes(l, "B", 1));
+        tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
     }
     if (pressure_action == kPressureCloseInPause)
         tunnelCloseFrom(f->next, l, NULL);
     else if (pressure_action == kPressureFinishInPause)
-        tunnelUpStreamPause(f->prev, l);
+        tunnelUpstreamPause(f->prev, l);
 }
 
 static void pressureResume(tunnel_t *t, line_t *l)
@@ -245,7 +245,7 @@ static void pressurePayload(est_fixture_t *f, line_t *l)
 {
     pressureTrace('P');
     if (pressure_action == kPressureNestedPayload && pressure_trace_length == 3)
-        tunnelUpStreamPayload(f->node, l, estBytes(l, "C", 1));
+        tunnelUpstreamPayload(f->node, l, estBytes(l, "C", 1));
 }
 
 static void testStartupPressure(bool passthrough, startup_pressure_action_t action, const char *expected)
@@ -267,21 +267,21 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
     pressure_trace_length = 0;
     pressure_trace[0]     = '\0';
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
 
     char input[] = "0123456789abcdef0123456789abcdef0123456789abcdef01234567\r\nA";
     if (passthrough)
         input[8] = 'x';
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, 8));
-    tunnelUpStreamPause(f.node, f.line);
-    tunnelUpStreamPause(f.node, f.line);
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, 8));
+    tunnelUpstreamPause(f.node, f.line);
+    tunnelUpstreamPause(f.node, f.line);
     if (action == kPressureCanceledBeforeInit || action == kPressureRenewedBeforeInit)
-        tunnelUpStreamResume(f.node, f.line);
+        tunnelUpstreamResume(f.node, f.line);
     if (action == kPressureRenewedBeforeInit)
-        tunnelUpStreamPause(f.node, f.line);
+        tunnelUpstreamPause(f.node, f.line);
     twfRequire(f.init_count == 0 && pressure_trace_length == 0 && f.up_len == 0,
                "SoftIpLimiter notified an uninitialized next branch");
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input + 8, sizeof(input) - 9));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input + 8, sizeof(input) - 9));
     twfRequire(f.init_count == 1 && stringCompare(pressure_trace, expected) == 0,
                "SoftIpLimiter lost, duplicated or reordered startup pressure");
 
@@ -307,10 +307,10 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
                    "SoftIpLimiter retained startup state after pressure replay");
         pressure_action       = kPressureRetained;
         pressure_trace_length = 0;
-        tunnelUpStreamPause(f.node, f.line);
-        tunnelUpStreamPause(f.node, f.line);
-        tunnelUpStreamResume(f.node, f.line);
-        tunnelUpStreamResume(f.node, f.line);
+        tunnelUpstreamPause(f.node, f.line);
+        tunnelUpstreamPause(f.node, f.line);
+        tunnelUpstreamResume(f.node, f.line);
+        tunnelUpstreamResume(f.node, f.line);
         twfRequire(stringCompare(pressure_trace, "UURR") == 0,
                    "SoftIpLimiter suppressed established repeated pressure notifications");
         tunnelCloseFrom(f.prev, f.line, NULL);

@@ -21,7 +21,7 @@ void muxclientReconcileOpeningPause(tunnel_t *t, muxclient_lstate_t *child)
      * On a paused carrier the admitted batch already belongs to its FIFO.
      * Otherwise give a queued handoff its turn before issuing FlowPause. */
     if (! output->transport_paused &&
-        (tunnelDispatchHasFeedback(parent->l) ||
+        (tunnelDispatchHasRunnableEntries(parent->l) ||
          (bufferqueueGetEntryCount(&output->pending) && ! tunnelPayloadPending(parent->l, true))))
     {
         child->opening_pause_pending = true;
@@ -319,7 +319,7 @@ static void muxclientCreateParentLine(tunnel_t *t, wid_t wid, line_t **selection
 
     /* Selection runs in child Init. The fresh carrier's Init queues on
      * another line and the credit pump waits behind that Init. */
-    tunnelNextUpStreamInit(t, parent_l);
+    tunnelNextUpstreamInit(t, parent_l);
     if (parent_ls->parent_state->credit != NULL)
         muxCreditStart(parent_ls->parent_state->credit);
     muxclientScheduleParentStatsLog(t, parent_l);

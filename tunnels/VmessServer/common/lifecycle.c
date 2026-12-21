@@ -131,7 +131,7 @@ void vmessserverCloseLineFromDownstream(tunnel_t *t, line_t *line)
     /* Only raw fallback has a next-side participant on the wire. */
     assert(ls->phase == kVmessServerPhaseFallback);
     vmessserverReleaseCarrier(t, line);
-    tunnelPrevDownStreamFinish(t, line);
+    tunnelPrevDownstreamFinish(t, line);
 }
 
 void vmessserverCloseLineBidirectional(tunnel_t *t, line_t *line)

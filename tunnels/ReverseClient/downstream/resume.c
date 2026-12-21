@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseclientTunnelDownStreamResume(tunnel_t *t, line_t *line)
+void reverseclientTunnelDownstreamResume(tunnel_t *t, line_t *line)
 {
     reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(line, t))->pair;
     if (pair->closing)
@@ -17,14 +17,14 @@ void reverseclientTunnelDownStreamResume(tunnel_t *t, line_t *line)
         }
         activation->destination_paused = false;
         if (pair->transport_line != NULL)
-            tunnelNextUpStreamResume(t, pair->transport_line);
+            tunnelNextUpstreamResume(t, pair->transport_line);
         return;
     }
     pair->pending_destination_pause = false;
     if (pair->destination_init_sent)
     {
         pair->destination_read_paused = false;
-        tunnelNextUpStreamResume(t, pair->destination_line);
+        tunnelNextUpstreamResume(t, pair->destination_line);
         return;
     }
     reverseclientTrySendHandshake(pair);

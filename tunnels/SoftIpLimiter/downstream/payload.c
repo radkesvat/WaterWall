@@ -1,13 +1,13 @@
 #include "structure.h"
 
-void softiplimiterTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
 
     assert(ls->gate.opened);
     if (! ls->admitted)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
@@ -20,5 +20,5 @@ void softiplimiterTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

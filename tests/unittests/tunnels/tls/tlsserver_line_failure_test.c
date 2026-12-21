@@ -111,13 +111,13 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->tls);
     tunnelBind(fixture->tls, fixture->next);
 
-    fixture->tls->fnInitU = &tlsserverTunnelUpStreamInit;
-    fixture->tls->fnFinU  = &tlsserverTunnelUpStreamFinish;
-    fixture->tls->fnFinD  = &tlsserverTunnelDownStreamFinish;
+    fixture->tls->fnInitU   = &tlsserverTunnelUpstreamInit;
+    fixture->tls->fnFinishU = &tlsserverTunnelUpstreamFinish;
+    fixture->tls->fnFinishD = &tlsserverTunnelDownstreamFinish;
 
     tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
-    fixture->tls->fnPayloadD     = tlsserverTunnelDownStreamPayload;
+    fixture->tls->fnPayloadD     = tlsserverTunnelDownstreamPayload;
     tlsserver_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->handshake_timeout_ms     = kTestHandshakeTimeoutMs;
@@ -148,7 +148,7 @@ static void caseHandshakeDeadlineTimerFails(void)
 
     g_timer_fails = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     g_timer_fails = false;
 
     twfRequireEqualText(fixture.trace.seq, "f", "the failing line did not close exactly the previous side");
@@ -165,7 +165,7 @@ static void caseHandshakeDeadlineTimerFails(void)
     memoryZero(&fixture.trace, sizeof(fixture.trace));
     line_t *sibling = twfObservedLine(fixture.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(sibling), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, sibling);
+    tunnelNextUpstreamInit(fixture.prev, sibling);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though its timer was armed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open the protected branch");
@@ -192,7 +192,7 @@ static void caseTlsAllocationFails(unsigned bio_failure, bool ssl_failure)
     g_ssl_fails     = ssl_failure;
     g_tls_injection = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, line);
+    tunnelNextUpstreamInit(fixture.prev, line);
     g_tls_injection = false;
     twfRequire(g_detached_bios[0] == NULL && g_detached_bios[1] == NULL,
                "a detached BIO leaked when SSL_new or another BIO allocation failed");
@@ -218,7 +218,7 @@ static void caseZeroTimeoutNeedsNoTimer(void)
     // Even with every timer allocation failing, a line that needs no deadline must open normally.
     g_timer_fails = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     g_timer_fails = false;
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "a line that needs no deadline was closed anyway");
@@ -242,7 +242,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
     line_t        *l         = twfObservedLine(fixture.prev);
     const uint32_t refs      = twfLineRefCount(l);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     tlsserver_lstate_t *ls     = lineGetState(l, fixture.tls);
     const unsigned      count  = dimension == 0 ? 1 : 2048;
     const uint32_t      length = dimension == 0 ? 2 * 1024 * 1024 : dimension == 1 ? 0 : 1;
@@ -255,10 +255,10 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
         charge += sbufGetQueueCharge(buf);
-        tunnelPrevDownStreamPayload(fixture.next, l, buf);
+        tunnelPrevDownstreamPayload(fixture.next, l, buf);
     }
     twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
-                   tunnelReceiverPayloadPending(fixture.tls, l, false) && ! tunnelDispatchHasFeedback(l),
+                   tunnelReceiverPayloadPending(fixture.tls, l, false) && ! tunnelDispatchHasRunnableEntries(l),
                "early backend replies must remain parked without a runnable callback");
     if (dimension != 0)
     {
@@ -270,7 +270,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
         twfRequire(sbufGetQueueCharge(buf) == remaining, "filler did not reach exact pending charge limit");
-        tunnelPrevDownStreamPayload(fixture.next, l, buf);
+        tunnelPrevDownstreamPayload(fixture.next, l, buf);
         twfRequire(lineCanStartWork(l, fixture.tls) && tunnelReceiverPayloadPending(fixture.tls, l, false),
                    "exact pending plaintext charge limit was refused");
     }
@@ -280,7 +280,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         sbuf_t        *buf          = bufferpoolGetBestFit(fixture.env.pool, extra_length, 0);
         sbufSetLength(buf, extra_length);
         memorySet(sbufGetMutablePtr(buf), 0x72, extra_length);
-        tunnelPrevDownStreamPayload(fixture.next, l, buf);
+        tunnelPrevDownstreamPayload(fixture.next, l, buf);
         twfRequireEqualText(
             fixture.trace.seq, "IFf", "pending plaintext overflow did not settle the backend then the owner");
     }
@@ -289,7 +289,7 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         tunnelCloseFrom(fixture.prev, l, NULL);
         twfRequireEqualText(fixture.trace.seq, "IF", "ordinary close reflected toward the finished source");
     }
-    for (unsigned turn = 0; turn < count && linePendingDispatchCount(l) != 0; ++turn)
+    for (unsigned turn = 0; turn < count && lineRunnableEventCount(l) != 0; ++turn)
         twfRequire(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "settle canceled backend deliveries");
     twfRequireLineStateZeroed(l, fixture.tls, "pending plaintext survived close");
     twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "pending plaintext retained a line reference");

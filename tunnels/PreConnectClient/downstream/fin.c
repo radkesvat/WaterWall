@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void preconnectclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void preconnectclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     preconnectclient_lstate_t *ls = lineGetState(l, t);
     if (ls->spare != NULL)

@@ -214,17 +214,17 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &testerserverTunnelUpStreamInit;
-    t->fnFinU     = &testerserverTunnelUpStreamFinish;
-    t->fnPayloadU = &testerserverTunnelUpStreamPayload;
-    t->fnPauseU   = &testerserverTunnelUpStreamPause;
-    t->fnResumeU  = &testerserverTunnelUpStreamResume;
-    t->fnInitD    = &testerserverTunnelDownStreamInit;
-    t->fnEstD     = &testerserverTunnelDownStreamEst;
-    t->fnFinD     = &testerserverTunnelDownStreamFinish;
-    t->fnPayloadD = &testerserverTunnelDownStreamPayload;
-    t->fnPauseD   = &testerserverTunnelDownStreamPause;
-    t->fnResumeD  = &testerserverTunnelDownStreamResume;
+    t->fnInitU    = &testerserverTunnelUpstreamInit;
+    t->fnFinishU  = &testerserverTunnelUpstreamFinish;
+    t->fnPayloadU = &testerserverTunnelUpstreamPayload;
+    t->fnPauseU   = &testerserverTunnelUpstreamPause;
+    t->fnResumeU  = &testerserverTunnelUpstreamResume;
+    t->fnInitD    = &testerserverTunnelDownstreamInit;
+    t->fnEstD     = &testerserverTunnelDownstreamEst;
+    t->fnFinishD  = &testerserverTunnelDownstreamFinish;
+    t->fnPayloadD = &testerserverTunnelDownstreamPayload;
+    t->fnPauseD   = &testerserverTunnelDownstreamPause;
+    t->fnResumeD  = &testerserverTunnelDownstreamResume;
 
     t->onPrepare    = &testerserverTunnelOnPrepair;
     t->onStart      = &testerserverTunnelOnStart;
@@ -331,14 +331,14 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
 
     if (ts->packet_ipv4_worker_affine_flow)
     {
-        ts->upstream_affinity = packetAffinityCreate(t, testerserverTunnelUpStreamPayloadAfterAffinity);
+        ts->upstream_affinity = packetAffinityCreate(t, testerserverTunnelUpstreamPayloadAfterAffinity);
         if (ts->upstream_affinity == NULL)
         {
             LOGE("TesterServer: failed to initialize packet worker affinity");
             testerserverTunnelDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
-        ts->downstream_affinity = packetAffinityCreate(t, testerserverTunnelDownStreamPayloadAfterAffinity);
+        ts->downstream_affinity = packetAffinityCreate(t, testerserverTunnelDownstreamPayloadAfterAffinity);
         if (ts->downstream_affinity == NULL)
         {
             LOGE("TesterServer: failed to initialize packet worker affinity");

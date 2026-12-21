@@ -34,10 +34,10 @@ static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools,
     line_t *l = genericpoolGetItem(pools[current]);
 
     *l = (line_t) {
-        .refc           = 1,
-        .wid            = wid,
-        .lifetime_holds = 1,
-        .pools          = pools,
+        .allocation_refs = 1,
+        .wid             = wid,
+        .lifetime_holds  = 1,
+        .pools           = pools,
 
         // Port setters need a default address family.
         .routing_context.src_ctx.ip_address.type  = IPADDR_TYPE_V4,
@@ -46,7 +46,7 @@ static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools,
 
     for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
     {
-        l->active_tunnels_mask[word] = UINT64_MAX;
+        l->enabled_tunnels_mask[word] = UINT64_MAX;
     }
 
     memoryZero(l->tunnels_line_state, genericpoolGetItemSize(pools[current]) - sizeof(line_t));
@@ -104,13 +104,13 @@ static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
         return false;
     if (line->creator != NULL)
     {
-        if (t == NULL || ! lineTunnelIsAttached(line, t) || ! tunnelIsActiveForLine(t, line))
+        if (t == NULL || ! lineTunnelIsAttached(line, t) || ! tunnelIsEnabledForLine(t, line))
             return false;
-        if (line->lifetime_holds == 0 && linePendingDispatchCount(line) == 0)
+        if (line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0)
             return true;
         return ! t->line_ops->retiring(line, t);
     }
-    return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsActiveForLine(t, line));
+    return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsEnabledForLine(t, line));
 }
 
 /* The caller must protect the allocation through this increment, e.g.
@@ -118,8 +118,8 @@ static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
  * even in assertions. This reference grants no permission to start work. */
 static inline void lineRetainAllocation(line_t *line)
 {
-    const uint32_t previous = atomicIncU32Relaxed(&line->refc);
-    if (UNLIKELY(previous == 0 || previous == LINE_REFC_MAX))
+    const uint32_t previous = atomicIncU32Relaxed(&line->allocation_refs);
+    if (UNLIKELY(previous == 0 || previous == LINE_ALLOCATION_REFS_MAX))
     {
         printError("lineRetainAllocation: zero or overflowing line reference count");
         abortProgramNow(1);
@@ -150,7 +150,7 @@ void lineUnref(line_t *line);
 
 /* Discard a raw allocation or release a worker packet line at chain teardown.
  * Only the dispatcher releases the initial reference of a registered line. */
-void lineDestroy(line_t *line);
+void lineReleaseUnregistered(line_t *line);
 
 /**
  * @brief Adds authenticated user marker(s) to the line.
@@ -219,8 +219,8 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * The caller selects the final endpoints and protocols
  * before Init. No callback is dispatched and no association is created.
  *
- * Lifetime, pool/worker ownership, established state, tunnel state and both
- * masks remain unchanged. Read preferences, fallback and peer write-shutdown state
+ * Lifetime, pool/worker ownership, tunnel state and both masks remain
+ * unchanged. Read preferences, fallback and peer write-shutdown state
  * remain the caller's responsibility. Select and register independent line roles
  * before Init; never replace the identity of an already initialized path merely
  * to keep protocol work alive after its original line receives Finish.
@@ -393,31 +393,6 @@ static inline void lineReuseBuffer(const line_t *const line, sbuf_t *b)
     bufferpoolReuseBuffer(lineGetBufferPool(line), b);
 }
 
-/**
- * @brief Mark a line as established; repeated transport Est notifications are valid.
- *
- * This marker is idempotent. Tunnels must separately guard any local one-time
- * work triggered by Est; the shared marker does not track their notification delivery.
- *
- * @param line Line instance.
- */
-static inline void lineMarkEstablished(line_t *const line)
-{
-    line->established = true;
-}
-
-/**
- * @brief Check whether a line is established.
- *
- * @param line Line instance.
- * @return true Line is established.
- * @return false Line is not established.
- */
-static inline bool lineIsEstablished(const line_t *const line)
-{
-    return line->established;
-}
-
 static inline void lineMarkFallback(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
@@ -460,13 +435,13 @@ static inline bool lineHasPeerWriteShutdown(const line_t *line)
 static inline void linePreferOrdinaryReadUpstream(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
-    line->prefer_ordinary_read_u = true;
+    line->prefer_ordinary_read_upstream = true;
 }
 
 static inline void linePreferOrdinaryReadDownstream(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
-    line->prefer_ordinary_read_d = true;
+    line->prefer_ordinary_read_downstream = true;
 }
 
 static inline void linePreferOrdinaryReadBoth(line_t *line)
@@ -477,12 +452,12 @@ static inline void linePreferOrdinaryReadBoth(line_t *line)
 
 static inline bool linePrefersOrdinaryReadUpstream(const line_t *line)
 {
-    return line->prefer_ordinary_read_u;
+    return line->prefer_ordinary_read_upstream;
 }
 
 static inline bool linePrefersOrdinaryReadDownstream(const line_t *line)
 {
-    return line->prefer_ordinary_read_d;
+    return line->prefer_ordinary_read_downstream;
 }
 
 /**

@@ -33,7 +33,7 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, boo
             continue;
         }
 
-        tunnelPrevDownStreamPayload(t, l, ssl_buf);
+        tunnelPrevDownstreamPayload(t, l, ssl_buf);
         if (independent && (! lineCanStartWork(l, t) || ls->resources_released || SSL_get_wbio(ls->ssl) != wbio))
             return false;
     }

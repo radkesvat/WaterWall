@@ -20,22 +20,22 @@ typedef enum wireguardclient_carrier_phase_e
 
 typedef struct wireguardclient_tstate_s
 {
-    wireguard_device_t   engine;
-    wireguard_dispatch_t dispatch;
-    tunnel_t            *tunnel;
-    line_t              *carrier; /* Owned normal, worker 0. Inner lines are chain packet lines. */
-    uint64_t             carrier_id;
-    address_context_t    endpoint;
-    wtimer_t            *timer;
-    tunnel_feedback_t    feedback;
-    uint32_t             last_attempt;
-    bool                 attempted;
-    bool                 paused;
-    sbuf_t              *pending[kClientPendingMaxPackets];
-    unsigned             pending_head, pending_count;
-    size_t               pending_charge;
-    uint32_t             pending_demand_millis;
-    sbuf_t              *key_refused_packet;
+    wireguard_device_t     engine;
+    wireguard_dispatch_t   dispatch;
+    tunnel_t              *tunnel;
+    line_t                *carrier; /* Owned normal, worker 0. Inner lines are chain packet lines. */
+    uint64_t               carrier_id;
+    address_context_t      endpoint;
+    wtimer_t              *timer;
+    tunnel_feedback_wait_t feedback;
+    uint32_t               last_attempt;
+    bool                   attempted;
+    bool                   paused;
+    sbuf_t                *pending[kClientPendingMaxPackets];
+    unsigned               pending_head, pending_count;
+    size_t                 pending_charge;
+    uint32_t               pending_demand_millis;
+    sbuf_t                *key_refused_packet;
 } wireguardclient_tstate_t;
 
 extern const wireguard_callbacks_t wireguardclientEngineCallbacks;

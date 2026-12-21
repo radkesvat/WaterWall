@@ -439,7 +439,7 @@ Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 | downstream payload | Forward unchanged to the previous node. |
 | downstream `Est` / pause / resume | Forward to the previous node. |
 
-`UpStreamEst` and `DownStreamInit` are disabled callbacks for this node.
+`UpstreamEst` and `DownstreamInit` are disabled callbacks for this node.
 
 ### Finish Behavior
 

@@ -41,8 +41,8 @@ tunnel_t *faketcpheaderserverCreate(node_t *node)
         return NULL;
     }
 
-    t->fnPayloadU = &faketcpheaderserverUpStreamPayload;
-    t->fnPayloadD = &faketcpheaderserverDownStreamPayload;
+    t->fnPayloadU = &faketcpheaderserverUpstreamPayload;
+    t->fnPayloadD = &faketcpheaderserverDownstreamPayload;
 
     faketcpheaderserver_tstate_t *state = tunnelGetState(t);
     state->wire                         = wire;

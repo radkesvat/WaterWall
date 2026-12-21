@@ -181,7 +181,7 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         const uint8_t *bytes = lineGetState(normal_line, bridge);
         for (size_t i = 0; i < bridge->lstate_size; ++i)
             require(bytes[i] == 0, "owner settlement retained bridge line state");
-        require(atomicLoadU32Relaxed(&normal_line->refc) == 1, "owner settlement leaked a line reference");
+        require(atomicLoadU32Relaxed(&normal_line->allocation_refs) == 1, "owner settlement leaked a line reference");
         require(buffer_releases == (udp_init_scenario ? 0 : 1),
                 "owner settlement did not release retained buffer once");
         lineUnref(normal_line);
@@ -215,7 +215,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         require(addresscontextSetIpAddress(destination, "198.51.100.20"), "UDP destination setup failed");
         addresscontextSetPort(destination, 53);
         addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
-        tunnelNextUpStreamInit(source, normal_line);
+        tunnelNextUpstreamInit(source, normal_line);
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         ctp_tstate_t *state = tunnelGetState(bridge);
         require(ls->tunnel == bridge && ls->kind == kCtpLineKindUdp && ! ls->terminal_pending &&
@@ -225,7 +225,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         require(state->active_lines[kOwner] == ls && state->terminal_lines[kOwner] == NULL &&
                     ctp_flow_map_t_size(&state->flows) == (refuse_submission ? 0U : 1U),
                 "UDP admission lost its borrowed inventory or retained an unexpected flow");
-        require(! tunnelIsActiveForLine(state->domain_resolver_tunnel, normal_line),
+        require(! tunnelIsEnabledForLine(state->domain_resolver_tunnel, normal_line),
                 "DomainResolver did not settle its preparation state after UDP Init");
         require(wwLwipEngineEnter(engine, &previous), "UDP owner engine reentry failed");
         require(pcbUsed() == pcb_baseline + (refuse_submission ? 0U : 1U),
@@ -244,7 +244,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #if TEST_CONNECTION_TO_PACKETS
     normal_line = lineCreateForTunnel(source, kOwner);
     wwLwipEngineLeave(engine, previous);
-    tunnelNextUpStreamInit(source, normal_line);
+    tunnelNextUpstreamInit(source, normal_line);
     require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Init");
 #else
     normal_line = lineCreateForTunnel(bridge, kOwner);
@@ -325,8 +325,8 @@ static void setupBridge(void)
 #if TEST_CONNECTION_TO_PACKETS
     bridge = tunnelCreate(NULL, sizeof(ctp_tstate_t), sizeof(ctp_lstate_t));
     require(bridge != NULL, "CTP fixture construction failed");
-    bridge->fnFinU      = ctpTunnelUpStreamFinish;
-    bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpStreamInit : initFixtureTcp;
+    bridge->fnFinishU   = ctpTunnelUpstreamFinish;
+    bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpstreamInit : initFixtureTcp;
     ctp_tstate_t *state = tunnelGetState(bridge);
     require(ctpFlowRegistryInitialize(state), "CTP registry initialization failed");
     state->netifs_count   = 2;
@@ -357,14 +357,14 @@ static void setupBridge(void)
     require(quiescenceGateOpen(&state->prev_gate) && quiescenceGateOpen(&state->next_gate) &&
                 quiescenceGateOpen(&state->packet_ingress_gate),
             "CTP gate setup failed");
-    source->fnFinD = finished;
+    source->fnFinishD = finished;
 #else
     static node_t node = {.type = (char *) "PacketsToConnection"};
     bridge = ptcTunnelCreate(&node);
     require(bridge != NULL, "PTC fixture construction failed");
     ptcTunnelOnStart(bridge);
     next->fnInitU = initFixtureTcp;
-    next->fnFinU = finished;
+    next->fnFinishU = finished;
 #endif
     tunnelBind(bridge, next);
 #if TEST_CONNECTION_TO_PACKETS

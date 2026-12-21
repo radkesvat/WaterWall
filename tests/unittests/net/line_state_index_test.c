@@ -91,7 +91,7 @@ static void testLineDomainRelease(generic_pool_t **pools, bool owns_source, bool
     }
 
     lineRef(line);
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     for (size_t i = 0; i < ARRAY_SIZE(owned); ++i)
         require((pending_domain_frees[i] != NULL) == owned[i], "line released a domain before the final reference");
     lineUnref(line);
@@ -101,14 +101,15 @@ static void testLineDomainRelease(generic_pool_t **pools, bool owns_source, bool
 #endif
 
 #ifdef OS_LINUX
-static void requireReferenceFailure(line_t *line, uint32_t refc, void (*operation)(line_t *), const char *message)
+static void requireReferenceFailure(line_t *line, uint32_t allocation_refs, void (*operation)(line_t *),
+                                    const char *message)
 {
     const pid_t child = fork();
     require(child >= 0, "failed to fork invalid-reference test");
     if (child == 0)
     {
-        if (refc != 1)
-            atomicStoreU32Relaxed(&line->refc, refc);
+        if (allocation_refs != 1)
+            atomicStoreU32Relaxed(&line->allocation_refs, allocation_refs);
         operation(line);
         _Exit(0);
     }
@@ -120,27 +121,27 @@ static void requireReferenceFailure(line_t *line, uint32_t refc, void (*operatio
 static void testRawLifetime(generic_pool_t **pools)
 {
     line_t *line = lineCreateForWorker(0, pools, 0);
-    require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->refc) == 1, "invalid initial line lifetime");
+    require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1, "invalid initial line lifetime");
 #ifdef OS_LINUX
     // Corrupt only the physical count. The line still passes the logical check.
     requireReferenceFailure(line, 0, lineRef, "lineRef accepted a zero reference count");
-    requireReferenceFailure(line, LINE_REFC_MAX, lineRef, "lineRef accepted reference overflow");
+    requireReferenceFailure(line, LINE_ALLOCATION_REFS_MAX, lineRef, "lineRef accepted reference overflow");
     requireReferenceFailure(line, 0, lineUnref, "lineUnref accepted reference underflow");
     requireReferenceFailure(line, 1, lineUnref, "lineUnref reclaimed a live allocation");
 #endif
 
     // The observer protects the allocation after disposal. Retaining it cannot reopen the line.
     lineRef(line);
-    lineDestroy(line);
-    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->refc) == 1,
+    lineReleaseUnregistered(line);
+    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,
             "raw disposal left a live line or consumed the observer");
     lineRetainAllocation(line);
-    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->refc) == 2,
+    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->allocation_refs) == 2,
             "physical retention revived the line or lost a reference");
     lineUnref(line);
 #ifdef OS_LINUX
     requireReferenceFailure(line, 1, lineRef, "lineRef accepted a dead line");
-    requireReferenceFailure(line, 1, lineDestroy, "lineDestroy allowed duplicate disposal");
+    requireReferenceFailure(line, 1, lineReleaseUnregistered, "lineReleaseUnregistered allowed duplicate disposal");
 #endif
     lineUnref(line);
     require(genericpoolGetInUse(pools[0]) == 0, "observer release left a raw line checked out");
@@ -206,23 +207,23 @@ static void testDenseSlots(void)
                     line->creator == NULL && ! lineHasParticipants(line),
                 "fresh allocation did not have one raw hold and no participants");
         for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
-            require(line->attached_tunnels_mask[word] == 0 && line->active_tunnels_mask[word] == UINT64_MAX,
+            require(line->attached_tunnels_mask[word] == 0 && line->enabled_tunnels_mask[word] == UINT64_MAX,
                     "new or recycled line inherited a slot");
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
-        require(! lineIsEstablished(line) && ! line->watch_paused_eof && ! line->wants_datagram_peer,
-                "new or recycled line inherited transport state or an adapter request");
+        require(! line->watch_paused_eof && ! line->wants_datagram_peer,
+                "new or recycled line inherited an adapter request");
         require(line->selected_route == NULL && ! line->init_queued && ! line->aborting,
                 "new or recycled line inherited a route or pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
-        require(sizeof(line->refc) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->refc) == 1,
+        require(sizeof(line->allocation_refs) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,
                 "new line did not start with one 32-bit reference");
         lineRef(line);
-        require(atomicLoadU32Relaxed(&line->refc) == 2, "lineRef did not retain the line");
+        require(atomicLoadU32Relaxed(&line->allocation_refs) == 2, "lineRef did not retain the line");
         lineUnref(line);
-        require(atomicLoadU32Relaxed(&line->refc) == 1 && lineIsAlive(line),
+        require(atomicLoadU32Relaxed(&line->allocation_refs) == 1 && lineIsAlive(line),
                 "lineUnref released the creator reference");
         require((uintptr_t) line % kCpuLineCacheSize == 0, "line allocation is not cache aligned");
         uint8_t *states = line->tunnels_line_state;
@@ -262,15 +263,14 @@ static void testDenseSlots(void)
         }
         // This fixture has no event-worker binding; seed old pooled storage to
         // prove creation clears the flags without invoking owner-only setters.
-        line->prefer_ordinary_read_u = true;
-        line->prefer_ordinary_read_d = true;
+        line->prefer_ordinary_read_upstream   = true;
+        line->prefer_ordinary_read_downstream = true;
         line->fallback_mode          = true;
         line->peer_write_shutdown    = true;
-        line->has_mark               = true;
-        line->established            = true;
+        line->has_mark                        = true;
         line->watch_paused_eof       = true;
         line->wants_datagram_peer    = true;
-        lineDestroy(line);
+        lineReleaseUnregistered(line);
         require(masterpoolGetCheckedOut(master) == 0, "dense line was not returned to its pool");
     }
 

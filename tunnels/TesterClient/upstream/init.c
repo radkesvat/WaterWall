@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void testerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void testerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("TesterClient: upStreamInit disabled");
+    LOGF("TesterClient: upstreamInit disabled");
     abortProgramNow(1);
 }

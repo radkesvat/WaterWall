@@ -15,10 +15,10 @@ typedef struct udp_ingress_packet_s
 
 typedef struct udp_ingress_s
 {
-    tunnel_feedback_t     feedback;
-    udp_ingress_packet_t *head, *tail;
-    buffer_budget_t       budget;
-    bool                  upstream;
+    tunnel_feedback_wait_t feedback;
+    udp_ingress_packet_t  *head, *tail;
+    buffer_budget_t        budget;
+    bool                   upstream;
 } udp_ingress_t;
 
 static inline udp_ingress_packet_t *udpIngressPop(udp_ingress_t **slot)

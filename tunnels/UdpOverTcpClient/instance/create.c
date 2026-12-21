@@ -10,11 +10,11 @@ tunnel_t *udpovertcpclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &udpovertcpclientTunnelUpStreamInit;
-    t->fnFinU     = &udpovertcpclientTunnelUpStreamFinish;
-    t->fnPayloadU = &udpovertcpclientTunnelUpStreamPayload;
-    t->fnFinD     = &udpovertcpclientTunnelDownStreamFinish;
-    t->fnPayloadD = &udpovertcpclientTunnelDownStreamPayload;
+    t->fnInitU    = &udpovertcpclientTunnelUpstreamInit;
+    t->fnFinishU  = &udpovertcpclientTunnelUpstreamFinish;
+    t->fnPayloadU = &udpovertcpclientTunnelUpstreamPayload;
+    t->fnFinishD  = &udpovertcpclientTunnelDownstreamFinish;
+    t->fnPayloadD = &udpovertcpclientTunnelDownstreamPayload;
 
     return t;
 }

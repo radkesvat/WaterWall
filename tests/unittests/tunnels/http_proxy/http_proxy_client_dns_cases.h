@@ -105,12 +105,12 @@ static void        dnsOpen(unsigned strategy, bool dynamic_address, bool dynamic
 static void dnsStart(void)
 {
     require(entry == tunnelGetBranchEntry(prev, proxy), "exported entry");
-    tunnelUpStreamInit(entry, line);
+    tunnelUpstreamInit(entry, line);
 }
 static void dnsStartWithUpload(void *userdata)
 {
     dnsStart();
-    tunnelUpStreamPayload(entry, line, userdata);
+    tunnelUpstreamPayload(entry, line, userdata);
 }
 static void numericWire(const char *authority)
 {
@@ -305,7 +305,7 @@ static void dnsTests(void)
         source_in_est = init_est = init_pause = true;
         dnsComplete(ARES_SUCCESS, both, 2);
         require(source_paused && writes == 1 && established == 2, "startup pressure/Est");
-        tunnelDownStreamResume(proxy, line);
+        tunnelDownstreamResume(proxy, line);
         require(source_paused && writes == 1, "transport Resume released the pending CONNECT protocol hold");
         sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
         require(strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! source_paused &&
@@ -320,7 +320,7 @@ static void dnsTests(void)
     buffer_pool_t *pool = lineGetBufferPool(line);
     sbuf_t        *big  = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
     sbufSetLength(big, kHpcDeliveryLimit + 1);
-    tunnelUpStreamPayload(entry, line, big);
+    tunnelUpstreamPayload(entry, line, big);
     require(! lineIsAlive(line) && ! next_inits, "resolver overflow");
     dnsComplete(ARES_SUCCESS, both, 2);
     closeLine();

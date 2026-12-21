@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void speedlimitTunnelDownStreamPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
+void speedlimitTunnelDownstreamPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
 {
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     speedlimit_lstate_t *state    = lineGetState(line, tunnel);
@@ -12,7 +12,7 @@ void speedlimitTunnelDownStreamPayload(tunnel_t *tunnel, line_t *line, sbuf_t *b
     if (settings->work_mode == kSpeedLimitWorkModeDrop)
     {
         if (speedlimitGrantBytes(tunnel, line, sbufGetLength(buffer), false) == sbufGetLength(buffer))
-            tunnelPrevDownStreamPayload(tunnel, line, buffer);
+            tunnelPrevDownstreamPayload(tunnel, line, buffer);
         else
         {
             speedlimitLogDrop(tunnel, line, sbufGetLength(buffer), false);

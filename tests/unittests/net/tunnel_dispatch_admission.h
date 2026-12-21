@@ -26,7 +26,7 @@ static void settleInput(void *context, bool delivered)
     admission_trace_t *trace = context;
     twfRequire(trace->settlements++ == 0 && trace->entries == (unsigned) delivered, "incorrect delivery settlement");
     if (trace->last_pending != NULL)
-        twfRequire(! linePendingDispatchCount(trace->last_pending) && twfLineRefCount(trace->last_pending) == 3,
+        twfRequire(! lineRunnableEventCount(trace->last_pending) && twfLineRefCount(trace->last_pending) == 3,
                    "last queued payload lost its line reference before settlement");
     trace->delivered = delivered;
 }
@@ -63,7 +63,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         twfSetCase("checked inline delivery publishes admission before a closing receiver");
         events    = (twf_trace_t) {0};
         line_t *l = createLine(path[kA]);
-        tunnelNextUpStreamInit(path[kA], l);
+        tunnelNextUpstreamInit(path[kA], l);
         tunnel_t *sender        = path[up ? kB : kD];
         admission               = (admission_trace_t) {.reject = true};
         const unsigned recycled = twfRecycleCount();
@@ -93,12 +93,12 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         events    = (twf_trace_t) {0};
         line_t *l = createBackloggedLine(env);
         admission = (admission_trace_t) {.reject = reject, .last_pending = cancel ? NULL : l};
-        tunnelNextUpStreamInit(path[kB], l);
-        tunnelNextUpStreamInit(path[kB], l); // A duplicate must not occupy a second FIFO position.
+        tunnelNextUpstreamInit(path[kB], l);
+        tunnelNextUpstreamInit(path[kB], l); // A duplicate must not occupy a second FIFO position.
         checkFresh(path[kC], l);
         unsigned before = twfRecycleCount();
-        tunnelUpStreamPayload(path[kD], l, payload(l, '!'));
-        twfRequire(linePendingDispatchCount(l) == 2 && twfRecycleCount() == before + 1,
+        tunnelUpstreamPayload(path[kD], l, payload(l, '!'));
+        twfRequire(lineRunnableEventCount(l) == 2 && twfRecycleCount() == before + 1,
                    "an unrelated fresh target borrowed C's queued Init");
         /* Exercise logical length and retained storage independently. Both
          * a large payload and an empty write in that allocation must queue. */
@@ -110,7 +110,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
             memorySet(sbufGetMutablePtr(buf), 'x', bytes);
         const tunnel_payload_result_t result = checkedInput(path[kB], l, true, buf);
         twfRequire(result == kTunnelPayloadQueued && admission.marker && ! admission.commits && ! admission.entries &&
-                       ! admission.settlements && linePendingDispatchCount(l) == 3,
+                       ! admission.settlements && lineRunnableEventCount(l) == 3,
                    "queued grant refused, committed early or lost its position");
         if (cancel)
         {
@@ -142,14 +142,14 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         }
         checkDeath(l);
     }
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadD = payloadDown;
 
     for (unsigned empty = 0; empty < 2; ++empty)
     {
         twfSetCase("a 17 MiB allocation behind Init refuses the grant and retires only that stream");
         line_t *l = createBackloggedLine(env);
-        tunnelNextUpStreamInit(path[kB], l);
+        tunnelNextUpstreamInit(path[kB], l);
         const size_t size = 17U << 20;
         sbuf_t      *buf  = bufferpoolGetBestFit(env->pool, size, 0);
         sbufSetLength(buf, empty ? 0 : size);

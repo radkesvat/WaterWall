@@ -221,16 +221,16 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     socks5client_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
-    t->fnInitU    = &socks5clientTunnelUpStreamInit;
-    t->fnFinU     = &socks5clientTunnelUpStreamFinish;
-    t->fnPayloadU = &socks5clientTunnelUpStreamPayload;
-    t->fnPauseU   = &socks5clientTunnelUpStreamPause;
-    t->fnResumeU  = &socks5clientTunnelUpStreamResume;
-    t->fnEstD     = &socks5clientTunnelDownStreamEst;
-    t->fnFinD     = &socks5clientTunnelDownStreamFinish;
-    t->fnPayloadD = &socks5clientTunnelDownStreamPayload;
-    t->fnPauseD   = &socks5clientTunnelDownStreamPause;
-    t->fnResumeD  = &socks5clientTunnelDownStreamResume;
+    t->fnInitU    = &socks5clientTunnelUpstreamInit;
+    t->fnFinishU  = &socks5clientTunnelUpstreamFinish;
+    t->fnPayloadU = &socks5clientTunnelUpstreamPayload;
+    t->fnPauseU   = &socks5clientTunnelUpstreamPause;
+    t->fnResumeU  = &socks5clientTunnelUpstreamResume;
+    t->fnEstD     = &socks5clientTunnelDownstreamEst;
+    t->fnFinishD  = &socks5clientTunnelDownstreamFinish;
+    t->fnPayloadD = &socks5clientTunnelDownstreamPayload;
+    t->fnPauseD   = &socks5clientTunnelDownstreamPause;
+    t->fnResumeD  = &socks5clientTunnelDownstreamResume;
 
     t->onChain = &socks5clientTunnelOnChain;
 

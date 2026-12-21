@@ -169,9 +169,9 @@ static void fixtureSetup(tlsclient_fixture_t *fixture)
 
     tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
-    fixture->tls->fnInitU        = tlsclientTunnelUpStreamInit;
-    fixture->tls->fnFinU         = tlsclientTunnelUpStreamFinish;
-    fixture->tls->fnFinD         = tlsclientTunnelDownStreamFinish;
+    fixture->tls->fnInitU        = tlsclientTunnelUpstreamInit;
+    fixture->tls->fnFinishU      = tlsclientTunnelUpstreamFinish;
+    fixture->tls->fnFinishD      = tlsclientTunnelDownstreamFinish;
     tlsclient_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->alpn_wire                = (uint8_t *) (uintptr_t) kAlpnWireH2;
@@ -207,7 +207,7 @@ static void caseRealLineInitFails(tlsclient_injection_t injection, const char *c
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
 
     injectionArm(injection);
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     injectionDisarm();
 
     twfRequireEqualText(fixture.trace.seq, "f", "the failing line did not close exactly the previous side");
@@ -225,7 +225,7 @@ static void caseRealLineInitFails(tlsclient_injection_t injection, const char *c
     memoryZero(&fixture.trace, sizeof(fixture.trace));
     line_t *sibling = twfObservedLine(fixture.prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(sibling), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(fixture.prev, sibling);
+    tunnelNextUpstreamInit(fixture.prev, sibling);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though nothing failed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not reach the next tunnel");
@@ -281,7 +281,7 @@ static void caseInnerClientHelloFailureReleasesRuntimeBios(tlsclient_injection_t
 
     injectionArm(injection);
     g_track_runtime_bios = true;
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     g_track_runtime_bios = false;
     injectionDisarm();
 

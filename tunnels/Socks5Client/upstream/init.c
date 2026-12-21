@@ -3,7 +3,7 @@
 #include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
-void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     socks5client_tstate_t *ts     = tunnelGetState(t);
     socks5client_lstate_t *ls     = lineGetState(l, t);
@@ -36,7 +36,7 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     tunnelStartupHold(&ls->startup, t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     socks5clientSendGreeting(t, l, ls);
 }
 

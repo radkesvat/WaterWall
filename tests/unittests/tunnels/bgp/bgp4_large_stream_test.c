@@ -50,9 +50,9 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_on_delivery)
     {
         if (t->prev != NULL)
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
         else
-            tunnelNextUpStreamPause(t, l);
+            tunnelNextUpstreamPause(t, l);
     }
 }
 
@@ -79,8 +79,8 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment)
     line_t *cl = twfObservedLine(cp), *sl = twfObservedLine(sp);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(cl), kAddressContextTransportBoth);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(sl), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(cp, cl);
-    tunnelNextUpStreamInit(sp, sl);
+    tunnelNextUpstreamInit(cp, cl);
+    tunnelNextUpstreamInit(sp, sl);
     cn->fnPayloadU = captureWire;
     sp->fnPayloadD = captureWire;
     cp->fnPayloadD = receive;
@@ -93,9 +93,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment)
         for (uint32_t i = 0; i < length; ++i)
             sbufGetMutablePtr(input)[i] = pattern(i);
         if (reverse)
-            tunnelDownStreamPayload(server, sl, input);
+            tunnelDownstreamPayload(server, sl, input);
         else
-            tunnelUpStreamPayload(client, cl, input);
+            tunnelUpstreamPayload(client, cl, input);
         twfRequire(wire != NULL, "encoder dropped input");
         uint32_t       offset = 0, opens = 0;
         const uint8_t *p = sbufGetRawPtr(wire);
@@ -119,9 +119,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment)
         if (fragment == 0)
         {
             if (reverse)
-                tunnelDownStreamPayload(client, cl, encoded);
+                tunnelDownstreamPayload(client, cl, encoded);
             else
-                tunnelUpStreamPayload(server, sl, encoded);
+                tunnelUpstreamPayload(server, sl, encoded);
             if (interruption == 1 || interruption == 2)
             {
                 twfRequire(! lineIsAlive(reverse ? cl : sl), "decoder interruption did not close through owner");
@@ -138,9 +138,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment)
                 sbuf_t  *part = sbufCreateWithPadding(n, 128);
                 sbufMoveTo(part, encoded, n);
                 if (reverse)
-                    tunnelDownStreamPayload(client, cl, part);
+                    tunnelDownstreamPayload(client, cl, part);
                 else
-                    tunnelUpStreamPayload(server, sl, part);
+                    tunnelUpstreamPayload(server, sl, part);
             }
             lineReuseBuffer(cl, encoded);
         }
@@ -346,7 +346,7 @@ static void fixtureReceive(tunnel_t *t, line_t *l, sbuf_t *b)
     if (action == 13)
     {
         fixtureSubmit(f, fixtureBytes(f, "x", f->admission_mode, false));
-        twfRequire(lineCanStartWork(l, f->t) && f->finishes == 0 && linePendingDispatchCount(l) == 1,
+        twfRequire(lineCanStartWork(l, f->t) && f->finishes == 0 && lineRunnableEventCount(l) == 1,
                    "a queued submission interrupted the active decoder");
     }
     if (action == 15)
@@ -378,12 +378,12 @@ static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t la
     f->chain->supports_splice = fixture_splice_output;
     f->line                   = twfObservedLine(f->prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
-    f->prev->fnFinD     = fixtureOwnerFinish;
+    f->prev->fnFinishD  = fixtureOwnerFinish;
     f->prev->fnPayloadD = f->next->fnPayloadU = fixtureReceive;
     f->prev->fnPauseD = f->next->fnPauseU = fixtureProducerPause;
     f->prev->fnResumeD = f->next->fnResumeU = fixtureProducerResume;
     f->bytes                                = memoryAllocate(4U * 1024 * 1024);
-    tunnelNextUpStreamInit(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
 }
 static void fixtureEnd(bgp_fixture_t *f)
 {
@@ -404,25 +404,25 @@ static void fixtureEnd(bgp_fixture_t *f)
 static void fixtureSubmit(bgp_fixture_t *f, sbuf_t *b)
 {
     if (f->encode == f->client)
-        tunnelUpStreamPayload(f->t, f->line, b);
+        tunnelUpstreamPayload(f->t, f->line, b);
     else
-        tunnelDownStreamPayload(f->t, f->line, b);
+        tunnelDownstreamPayload(f->t, f->line, b);
 }
 static void fixtureSignal(bgp_fixture_t *f, bool pause)
 {
     if (f->encode == f->client)
     {
         if (pause)
-            tunnelDownStreamPause(f->t, f->line);
+            tunnelDownstreamPause(f->t, f->line);
         else
-            tunnelDownStreamResume(f->t, f->line);
+            tunnelDownstreamResume(f->t, f->line);
     }
     else
     {
         if (pause)
-            tunnelUpStreamPause(f->t, f->line);
+            tunnelUpstreamPause(f->t, f->line);
         else
-            tunnelUpStreamResume(f->t, f->line);
+            tunnelUpstreamResume(f->t, f->line);
     }
 }
 static uint32_t makeWire(uint8_t *wire_bytes, uint32_t payload, bool open, unsigned optional)
@@ -766,7 +766,7 @@ static void fixtureQueuedStorage(bgp_fixture_t *f)
     twfRequire(sbufGetQueueCharge(input) > kBgpReadChargeLimit, "queued buffer must exceed the retention limit");
     fixtureSubmit(f, input);
     const bgp_stream_t *s = lineGetState(f->line, f->t);
-    twfRequire(lineIsAlive(f->line) && f->deliveries == 1 && linePendingDispatchCount(f->line) == 1 &&
+    twfRequire(lineIsAlive(f->line) && f->deliveries == 1 && lineRunnableEventCount(f->line) == 1 &&
                    spliceframereaderLength(&s->input) == 99 + kBgpFramePrefix,
                "queued input entered the active BGP reader");
 }
@@ -1014,7 +1014,7 @@ static void fixtureOutputLimit(bgp_fixture_t *f)
     if (! charge)
         return;
     const bgp_stream_t *s = lineGetState(f->line, f->t);
-    twfRequire(lineCanStartWork(f->line, f->t) && f->deliveries == 1 && linePendingDispatchCount(f->line) == 2 &&
+    twfRequire(lineCanStartWork(f->line, f->t) && f->deliveries == 1 && lineRunnableEventCount(f->line) == 2 &&
                    bufferqueueGetEntryCount(&s->output) == 0,
                "BGP encoded or rejected a queued write before delivery");
 }

@@ -26,7 +26,7 @@ AuthenticationClient -> TcpConnector
 ```
 
 The connector path should reach an `AuthenticationServer`. The client sends protocol bytes upstream with
-`tunnelNextUpStreamPayload()`. Responses come back through the normal downstream direction into
+`tunnelNextUpstreamPayload()`. Responses come back through the normal downstream direction into
 `AuthenticationClient`.
 
 `AuthenticationClient` owns the control line it creates. Because it is the line creator, it is also the only tunnel that
@@ -441,7 +441,7 @@ Worker 0 then:
 1. Arms the periodic ping and sync timers.
 2. Creates the owned control line.
 3. Initializes this tunnel's per-line state before calling the next tunnel.
-4. Sends `tunnelNextUpStreamInit()`.
+4. Sends `tunnelNextUpstreamInit()`.
 
 After submitting `Init`, the client can send `Authenticate` with a zero
 session token on the same active line. Queued work preserves that order.
@@ -761,7 +761,7 @@ worker event loop that owns the timer.
 ### Lifecycle And Line Safety
 
 Worker 0 registers the creator and prepares the response parser before
-`tunnelNextUpStreamInit()`. On downstream `Finish`, the client detaches
+`tunnelNextUpstreamInit()`. On downstream `Finish`, the client detaches
 the line under the control mutex, clears the session and pending requests,
 and releases parser state. A malformed response or worker shutdown starts
 local close with `tunnelCloseFrom()`, which runs the same cleanup before
@@ -778,18 +778,18 @@ participant is still finishing.
 The client sends all requests upstream:
 
 ```c
-tunnelNextUpStreamInit()
-tunnelNextUpStreamPayload()
+tunnelNextUpstreamInit()
+tunnelNextUpstreamPayload()
 ```
 
 It receives server responses from downstream callbacks:
 
 ```c
-AuthenticationClient::DownStreamEst
-AuthenticationClient::DownStreamPayload
-AuthenticationClient::DownStreamPause
-AuthenticationClient::DownStreamResume
-AuthenticationClient::DownStreamFinish
+AuthenticationClient::DownstreamEst
+AuthenticationClient::DownstreamPayload
+AuthenticationClient::DownstreamPause
+AuthenticationClient::DownstreamResume
+AuthenticationClient::DownstreamFinish
 ```
 
 Pause and resume are not reflected to a previous tunnel because `AuthenticationClient` is a chain head and has no

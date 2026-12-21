@@ -4,7 +4,7 @@
 
 #include "loggers/network_logger.h"
 
-void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void tcpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     tcpconnector_lstate_t *ls = lineGetState(l, t);
     tcpconnector_tstate_t *ts = tunnelGetState(t);

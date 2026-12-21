@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void kcpclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void kcpclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     kcpclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->role == kKcpClientTransport && ls->session != NULL);
@@ -8,5 +8,5 @@ void kcpclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
     if (session->application == NULL || session->application_est_delivered || ! kcpSessionIsAlive(session->engine))
         return;
     session->application_est_delivered = true;
-    tunnelPrevDownStreamEst(t, session->application);
+    tunnelPrevDownstreamEst(t, session->application);
 }

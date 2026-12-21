@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void tcpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void tcpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     tcpconnector_lstate_t *lstate = lineGetState(l, t);
     assert(lstate->io != NULL);

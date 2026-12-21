@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void encryptionclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void encryptionclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     const uint8_t      transport   = addresscontextSelectTransport(destination, kAddressContextTransportBoth);
@@ -16,5 +16,5 @@ void encryptionclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, transport);
     encryptionclient_lstate_t *ls = lineGetState(l, t);
     encryptionclientLinestateInitialize(ls, lineGetBufferPool(l), transport == kAddressContextTransportUdp);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

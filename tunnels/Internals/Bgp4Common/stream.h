@@ -148,9 +148,9 @@ static inline void bgpDecode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *bu
             break;
 
         if (s->client)
-            tunnelPrevDownStreamPayload(t, l, body);
+            tunnelPrevDownstreamPayload(t, l, body);
         else
-            tunnelNextUpStreamPayload(t, l, body);
+            tunnelNextUpstreamPayload(t, l, body);
     }
     assert(spliceframereaderLength(&s->input) < kBgpMaxWireFrame);
     if (! spliceframereaderEndDrain(&s->input))
@@ -240,9 +240,9 @@ static inline bool bgpPrepareOutput(bgp_stream_t *s, sbuf_t *input, const uint8_
 static inline void bgpSendOutput(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *frame)
 {
     if (s->client)
-        tunnelNextUpStreamPayload(t, l, frame);
+        tunnelNextUpstreamPayload(t, l, frame);
     else
-        tunnelPrevDownStreamPayload(t, l, frame);
+        tunnelPrevDownstreamPayload(t, l, frame);
 }
 
 static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *input, uint16_t as_number,

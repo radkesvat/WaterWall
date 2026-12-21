@@ -137,7 +137,7 @@ static void testProtocolSwapTcpToCustomAndBack(void)
     IPH_PROTO_SET(oracle_ip, 143);
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(oracle), len), "oracle IP calc failed");
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     struct ip_hdr *buf_ip = (struct ip_hdr *) sbufGetMutablePtr(buf);
     require(IPH_PROTO(buf_ip) == 143, "protocol was not swapped to 143");
@@ -151,7 +151,7 @@ static void testProtocolSwapTcpToCustomAndBack(void)
 
     /* Now swap 143 back to TCP */
     sbuf_t *oracle_back = createIpv4TcpPacket(60, 5);
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     require(IPH_PROTO(buf_ip) == IPPROTO_TCP, "protocol was not swapped back to TCP");
     require(! sbufGetRecalculateChecksum(buf), "protocol swap back modified recalculate_checksum flag");
@@ -181,7 +181,7 @@ static void testProtocolSwapUdpToCustomAndBack(void)
     IPH_PROTO_SET(oracle_ip, 144);
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(oracle), len), "oracle IP calc failed");
 
-    protoswaptrickDownStreamPayload(t, &line, buf);
+    protoswaptrickDownstreamPayload(t, &line, buf);
 
     struct ip_hdr *buf_ip = (struct ip_hdr *) sbufGetMutablePtr(buf);
     require(IPH_PROTO(buf_ip) == 144, "UDP protocol was not swapped to 144");
@@ -195,7 +195,7 @@ static void testProtocolSwapUdpToCustomAndBack(void)
 
     /* Swap 144 back to UDP */
     sbuf_t *oracle_back = createIpv4UdpPacket(60);
-    protoswaptrickDownStreamPayload(t, &line, buf);
+    protoswaptrickDownstreamPayload(t, &line, buf);
 
     require(IPH_PROTO(buf_ip) == IPPROTO_UDP, "protocol was not swapped back to UDP");
     require(! sbufGetRecalculateChecksum(buf), "UDP swap back modified recalculate_checksum flag");
@@ -226,7 +226,7 @@ static void testProtocolSwapWithIpOptions(void)
     IPH_PROTO_SET(oracle_ip, 143);
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(oracle), len), "oracle IP calc with options failed");
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     struct ip_hdr *buf_ip = (struct ip_hdr *) sbufGetMutablePtr(buf);
     require(IPH_PROTO(buf_ip) == 143, "protocol with IP options was not swapped");
@@ -262,7 +262,7 @@ static void testProtocolSwapFragmentedPacket(void)
     IPH_PROTO_SET(oracle_ip, 143);
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(oracle), 60), "fragment oracle IP calc failed");
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     require(IPH_PROTO(buf_ip) == 143, "fragmented packet protocol was not swapped");
     require(! sbufGetRecalculateChecksum(buf), "fragmented packet swap modified flag");
@@ -273,12 +273,12 @@ static void testProtocolSwapFragmentedPacket(void)
     IPH_OFFSET_SET(later_ip, lwip_htons(3U));
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(later), 60), "later-fragment IP calc failed");
 
-    protoswaptrickUpStreamPayload(t, &line, later);
+    protoswaptrickUpstreamPayload(t, &line, later);
     require(IPH_PROTO(later_ip) == 143,
             "later fragment did not receive the same configured mapping as the MF first fragment");
 
-    protoswaptrickDownStreamPayload(t, &line, buf);
-    protoswaptrickDownStreamPayload(t, &line, later);
+    protoswaptrickDownstreamPayload(t, &line, buf);
+    protoswaptrickDownstreamPayload(t, &line, later);
     require(IPH_PROTO(buf_ip) == IPPROTO_TCP && IPH_PROTO(later_ip) == IPPROTO_TCP,
             "first and later fragments did not both restore to TCP");
 
@@ -304,7 +304,7 @@ static void testProtocolSwapMalformedHeader(void)
     sbufSetLength(before, 60);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "malformed IHL=4 packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "malformed IHL=4 packet modified flag");
     sbufDestroy(buf);
@@ -315,7 +315,7 @@ static void testProtocolSwapMalformedHeader(void)
     IPH_VHL_SET(ipheader, 4, 16);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "malformed IHL=16 packet was modified");
     sbufDestroy(buf);
 
@@ -325,7 +325,7 @@ static void testProtocolSwapMalformedHeader(void)
     IPH_LEN_SET(ipheader, lwip_htons(10));
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "total_len < IHL packet was modified");
     sbufDestroy(buf);
 
@@ -336,12 +336,12 @@ static void testProtocolSwapMalformedHeader(void)
     sbufSetLength(buf, 60);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "total_len > sbuf length packet was modified");
 
     /* A later valid packet still receives the one configured mapping. */
     sbuf_t *valid = createIpv4TcpPacket(60, 5);
-    protoswaptrickUpStreamPayload(t, &line, valid);
+    protoswaptrickUpstreamPayload(t, &line, valid);
     require(IPH_PROTO((struct ip_hdr *) sbufGetMutablePtr(valid)) == 143,
             "valid packet did not receive the configured mapping after malformed packets");
 
@@ -368,7 +368,7 @@ static void testProtocolSwapTcpToUdpDirect(void)
     IPH_PROTO_SET(oracle_ip, IPPROTO_UDP);
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(oracle), len), "oracle IP calc failed");
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     struct ip_hdr *buf_ip = (struct ip_hdr *) sbufGetMutablePtr(buf);
     require(IPH_PROTO(buf_ip) == IPPROTO_UDP, "protocol was not swapped to UDP");
@@ -394,7 +394,7 @@ static void testProtocolSwapPreExistingFlagPreserved(void)
 
     sbuf_t *buf = createIpv4TcpPacket(60, 5);
     sbufSetRecalculateChecksum(buf, true);
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
 
     require(! sbufGetRecalculateChecksum(buf), "pre-encode checksum request was not consumed");
     struct ip_hdr *buf_ip = (struct ip_hdr *) sbufGetMutablePtr(buf);
@@ -421,7 +421,7 @@ static void testRejectionAndNoMatch(void)
     uint8_t before[40];
     memoryCopy(before, raw, 40);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), before, 40), "IPv6 packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "IPv6 packet modified flag");
     sbufDestroy(buf);
@@ -432,7 +432,7 @@ static void testRejectionAndNoMatch(void)
     sbufSetLength(before_udp, 60);
     memoryCopy(sbufGetMutablePtr(before_udp), sbufGetRawPtr(buf), 60);
 
-    protoswaptrickUpStreamPayload(t, &line, buf);
+    protoswaptrickUpstreamPayload(t, &line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before_udp), 60), "unmatched UDP packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "unmatched UDP packet modified flag");
     sbufSetRecalculateChecksum(buf, true);
@@ -545,9 +545,9 @@ static void testAddressResidualMatrix(void)
                             line_t     line     = {0};
                             sbuf_t    *before   = sbufDuplicate(buf);
                             if (direction)
-                                protoswaptrickDownStreamPayload(t, &line, buf);
+                                protoswaptrickDownstreamPayload(t, &line, buf);
                             else
-                                protoswaptrickUpStreamPayload(t, &line, buf);
+                                protoswaptrickUpstreamPayload(t, &line, buf);
                             requireOnlyTransitionBytesChanged(before, buf, protocol);
                             sbufDestroy(before);
                             require(IPH_PROTO(ip) == (udp ? 51 : 50), "matrix encoding failed");
@@ -559,9 +559,9 @@ static void testAddressResidualMatrix(void)
                             ip->src.addr  = lwip_htonl(addresses[address][0]);
                             ip->dest.addr = lwip_htonl(addresses[address][1]);
                             if (direction)
-                                protoswaptrickUpStreamPayload(t, &line, buf);
+                                protoswaptrickUpstreamPayload(t, &line, buf);
                             else
-                                protoswaptrickDownStreamPayload(t, &line, buf);
+                                protoswaptrickDownstreamPayload(t, &line, buf);
                             require(IPH_PROTO(ip) == protocol, "matrix decoding failed");
                             if (! disabled)
                             {
@@ -598,7 +598,7 @@ static void testCorruptionAndPendingRequests(void)
         uint8_t      *raw      = sbufGetMutablePtr(buf);
         raw[60] ^= 1;
         sbufSetRecalculateChecksum(buf, true);
-        protoswaptrickDownStreamPayload(t, &line, buf);
+        protoswaptrickDownstreamPayload(t, &line, buf);
         require(! sbufGetRecalculateChecksum(buf), "downstream encode left request pending");
         require(transportResidual(buf, protocol, true) == 0, "pending work ran in mapped representation");
         raw[60] ^= 2;
@@ -606,7 +606,7 @@ static void testCorruptionAndPendingRequests(void)
         require(transportResidual(buf, protocol, false) != 0, "wire corruption was repaired");
         require(protoswapApply(t, &line, buf), "corrupt native packet could not encode");
         sbufSetRecalculateChecksum(buf, true);
-        protoswaptrickDownStreamPayload(t, &line, buf);
+        protoswaptrickDownstreamPayload(t, &line, buf);
         require(sbufGetRecalculateChecksum(buf), "decode consumed downstream handoff request");
         require(packettunnelConsumeChecksumRequest(buf), "native writer checksum repair failed");
         require(transportResidual(buf, protocol, false) == 0, "requested decode repair failed");

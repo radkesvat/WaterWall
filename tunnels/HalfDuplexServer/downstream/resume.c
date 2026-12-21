@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void halfduplexserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void halfduplexserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     halfduplexserver_lstate_t *ls = lineGetState(l, t);
     if (ls->state != kCsService)
@@ -12,5 +12,5 @@ void halfduplexserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
         return;
     }
     ls->source_paused = false;
-    tunnelPrevDownStreamResume(ls->upload_tunnel, ls->upload_line);
+    tunnelPrevDownstreamResume(ls->upload_tunnel, ls->upload_line);
 }

@@ -81,11 +81,11 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     /* The creator keeps this line through startup. Reverse Finish waits
      * for the client frame or parser wake to return. The backend delivery
      * below checks for a receiver that retired during Init or Pause. */
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
     if (client->prev_paused)
     {
         remote->next_pause_sent = true;
-        tunnelNextUpStreamPause(t, line);
+        tunnelNextUpstreamPause(t, line);
     }
     return line;
 }
@@ -103,7 +103,7 @@ void trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *
         else
         {
             --remote->pending_udp;
-            tunnelNextUpStreamPayload(t, l, buf);
+            tunnelNextUpstreamPayload(t, l, buf);
         }
         return;
     }
@@ -120,7 +120,7 @@ void trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *
      * or may retire during the write. Its Finish can still be queued. */
     if (tunnelNeighborIsAttached(t, l, true))
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         if (tunnelNeighborIsAttached(t, l, true))
             return;
     }

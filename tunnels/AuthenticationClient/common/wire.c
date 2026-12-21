@@ -167,7 +167,7 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
 
     if (brotli)
         authenticationCodecEncode(message, kAuthenticationClientRequestEnvelopeHeaderSize, ts->compression_min_bytes);
-    tunnelNextUpStreamPayload(t, line, message);
+    tunnelNextUpstreamPayload(t, line, message);
     bool alive = lineCanStartWork(line, t);
     if (UNLIKELY(! alive) && ts->verbose)
     {

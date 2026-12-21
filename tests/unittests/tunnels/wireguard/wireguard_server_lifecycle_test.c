@@ -192,10 +192,10 @@ static void caseLastDispatchSlot(void)
     wireguard_dispatch_t *dispatch = &f.state->dispatch;
     atomicStore(&dispatch->count, kWireGuardDispatchMaxMessages - 1);
     line_t *inner = tunnelchainGetWorkerPacketLine(f.chain, 0);
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
     twfRequire(atomicLoad(&dispatch->count) == kWireGuardDispatchMaxMessages, "last queue slot was refused");
     const size_t charged = (size_t) atomicLoad(&dispatch->bytes);
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
     twfRequire(charged != 0 && (size_t) atomicLoad(&dispatch->bytes) == charged, "full queue admitted an extra packet");
     tosPumpWorker(&f.env, 0);
     tosPumpWorker(&f.env, 1);
@@ -210,7 +210,7 @@ static void caseLastDispatchSlot(void)
     const unsigned baseline_refs = atomicLoad(&binding->ingress->references);
     sbuf_t        *probe         = replyToClient(&f);
     const size_t   probe_charge  = sbufGetAllocationCharge(probe);
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, probe);
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, probe);
     twfRequire(atomicLoad(&dispatch->count) == 1, "spare queue refused byte probe");
     const size_t job_bytes = (size_t) atomicLoad(&dispatch->bytes);
     twfRequire(job_bytes > probe_charge, "dispatch byte charge omitted private job storage");
@@ -229,14 +229,14 @@ static void caseLastDispatchSlot(void)
                    (size_t) atomicLoad(&dispatch->bytes) == short_base &&
                    ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, refused_direct),
                "refused dispatch leaked counters, buffer ownership, or argument cleanup");
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
     twfRequire(atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == short_base &&
                    atomicLoad(&binding->ingress->references) == baseline_refs,
                "one-byte-short reply modified dispatch counters or ingress references");
 
     const size_t exact_base = kWireGuardDispatchMaxBytes - job_bytes;
     atomicStore(&dispatch->bytes, exact_base);
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
     twfRequire(atomicLoad(&dispatch->count) == 1 && (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes,
                "exact byte fit was refused");
     tosPumpWorker(&f.env, 0);
@@ -251,7 +251,7 @@ static void caseLastDispatchSlot(void)
     twfRequire(f.delivered == 3 && atomicLoad(&binding->ingress->references) == baseline_refs,
                "exact-fit reply failed to reach the client once");
 
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
     const size_t first_job_bytes = (size_t) atomicLoad(&dispatch->bytes);
     twfRequire(atomicLoad(&dispatch->count) == 1 && first_job_bytes > 0, "full-capacity reply initial queue failed");
     tosPumpWorker(&f.env, 0);
@@ -265,7 +265,7 @@ static void caseLastDispatchSlot(void)
 
     const size_t short_grown_base = kWireGuardDispatchMaxBytes - (grown_job_bytes - 1U);
     atomicStore(&dispatch->bytes, short_grown_base);
-    tunnelPrevDownStreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
     twfRequire(atomicLoad(&dispatch->count) == 1 &&
                    (size_t) atomicLoad(&dispatch->bytes) == short_grown_base + first_job_bytes,
                "first handoff with room for initial buffer was refused");
@@ -293,13 +293,13 @@ static void caseCarrierAdmissionAndDetach(void)
 
     discard tosSetCurrentWorker(1);
     line_t *carrier = f.ingress[1];
-    tunnelNextUpStreamPause(f.adapter, carrier);
+    tunnelNextUpstreamPause(f.adapter, carrier);
     discard tosSetCurrentWorker(0);
     wireguardserverTick(f.state->timer);
     twfRequire(peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == 0,
                "paused carrier consumed the due reply");
     discard tosSetCurrentWorker(1);
-    tunnelNextUpStreamResume(f.adapter, carrier);
+    tunnelNextUpstreamResume(f.adapter, carrier);
     discard tosSetCurrentWorker(0);
 
     const uint64_t before = peer->curr_keypair.sending_counter;
@@ -318,7 +318,7 @@ static void caseCarrierAdmissionAndDetach(void)
     twfRequire(! peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == 1,
                "writable carrier failed to admit the pending reply");
     discard tosSetCurrentWorker(1);
-    tunnelNextUpStreamPause(f.adapter, carrier);
+    tunnelNextUpstreamPause(f.adapter, carrier);
     tosPumpWorker(&f.env, 1);
     twfRequire(f.client_count == 1 &&
                    sbufGetLength(f.to_client[0]) == sizeof(message_transport_data_t) + WIREGUARD_AUTHTAG_LEN &&
@@ -329,7 +329,7 @@ static void caseCarrierAdmissionAndDetach(void)
     discard tosSetCurrentWorker(0);
     peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
     sbuf_t *pending                   = replyToClient(&f);
-    tunnelPrevDownStreamPayload(f.state->ptc, tunnelchainGetWorkerPacketLine(f.chain, 0), pending);
+    tunnelPrevDownstreamPayload(f.state->ptc, tunnelchainGetWorkerPacketLine(f.chain, 0), pending);
     tosPumpWorker(&f.env, 0);
     twfRequire(f.state->binding_head->pending == pending, "keyless return packet did not occupy the binding slot");
     discard tosSetCurrentWorker(1);
@@ -357,7 +357,7 @@ static void caseQueuedShutdown(wid_t workers, bool foreign)
     sbuf_t        *junk = bufferpoolGetSmallBuffer(f.env.pools[ingress_worker]);
     sbufSetLength(junk, 4);
     sbufWriteZeros(junk, 4);
-    tunnelNextUpStreamPayload(f.adapter, f.ingress[ingress_worker], junk);
+    tunnelNextUpstreamPayload(f.adapter, f.ingress[ingress_worker], junk);
     discard    tosSetCurrentWorker(0);
     binding_t *binding = f.state->binding_head;
     sbuf_t    *packet  = bufferpoolGetSmallBuffer(f.env.pools[0]);
@@ -464,9 +464,9 @@ static void queueFeedback(tunnel_t *receiver, line_t *line)
     for (unsigned i = 0; i < 65; ++i)
     {
         if (tunnelchainIsWorkerPacketLine(receiver->chain, line))
-            tunnelPrevDownStreamEst(receiver, line);
+            tunnelPrevDownstreamEst(receiver, line);
         else
-            tunnelNextUpStreamResume(receiver, line);
+            tunnelNextUpstreamResume(receiver, line);
     }
 }
 
@@ -503,15 +503,15 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
     {
         f.state->ptc->fnInitU    = queueFeedback;
         f.state->ptc->fnPayloadU = recordHandoff;
-        tunnelNextUpStreamInit(f.server, line);
+        tunnelNextUpstreamInit(f.server, line);
     }
     else
     {
         f.adapter->fnEstD     = queueFeedback;
         f.adapter->fnPayloadD = settlement == kCloseOnPublish ? closeOnHandoff : recordHandoff;
-        tunnelPrevDownStreamEst(f.server, line);
+        tunnelPrevDownstreamEst(f.server, line);
     }
-    twfRequire(linePendingDispatchCount(line) != 0, "test requires a pending feedback turn");
+    twfRequire(lineRunnableEventCount(line) != 0, "test requires a pending feedback turn");
     for (unsigned i = 1; i <= 2; ++i)
     {
         sbuf_t *packet                = wgServerFixtureUdpPacket(&f, 40001);

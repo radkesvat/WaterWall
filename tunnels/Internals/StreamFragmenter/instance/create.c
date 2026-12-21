@@ -10,12 +10,12 @@ tunnel_t *streamfragmenterTunnelCreate(node_t *node)
         tunnelDestroy(t);
         return NULL;
     }
-    t->fnInitU    = streamfragmenterTunnelUpStreamInit;
-    t->fnPayloadU = streamfragmenterTunnelUpStreamPayload;
-    t->fnFinU     = streamfragmenterTunnelUpStreamFinish;
-    t->fnFinD     = streamfragmenterTunnelDownStreamFinish;
-    t->fnEstD     = streamfragmenterTunnelDownStreamEst;
-    t->fnPauseD   = streamfragmenterTunnelDownStreamPause;
-    t->fnResumeD  = streamfragmenterTunnelDownStreamResume;
+    t->fnInitU    = streamfragmenterTunnelUpstreamInit;
+    t->fnPayloadU = streamfragmenterTunnelUpstreamPayload;
+    t->fnFinishU  = streamfragmenterTunnelUpstreamFinish;
+    t->fnFinishD  = streamfragmenterTunnelDownstreamFinish;
+    t->fnEstD     = streamfragmenterTunnelDownstreamEst;
+    t->fnPauseD   = streamfragmenterTunnelDownstreamPause;
+    t->fnResumeD  = streamfragmenterTunnelDownstreamResume;
     return t;
 }

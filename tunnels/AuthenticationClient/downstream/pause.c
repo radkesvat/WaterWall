@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void authenticationclientTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 

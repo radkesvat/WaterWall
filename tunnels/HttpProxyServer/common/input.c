@@ -257,8 +257,8 @@ static bool canRelaySplice(hps_session_t *s, hps_direction_t d, const sbuf_t *bu
     const bool up     = d == kHpsUpstream;
     line_t    *target = up ? s->child : s->client;
     return (! up || ! s->upload_stopped) && ! tunnelPayloadPending(target, up) &&
-           sbufGetLength(buf) - sbufGetResidentPrefixLength(buf) <= kTunnelPayloadHandoff &&
-           tunnelPayloadFits(target, up, buf);
+           sbufGetLength(buf) - sbufGetResidentPrefixLength(buf) <= kTunnelPayloadHandoffBytes &&
+           tunnelPayloadFitsQueue(target, up, buf);
 }
 
 /* Only the client or its attached child can enter admission. They use

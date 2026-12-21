@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind == kKcpServerService && ls->session != NULL);
@@ -9,6 +9,6 @@ void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
     if (! ls->session->service_est_delivered)
     {
         ls->session->service_est_delivered = true;
-        kcpserverRelayToCarrier(ls->carrier, tunnelPrevDownStreamEst);
+        kcpserverRelayToCarrier(ls->carrier, tunnelPrevDownstreamEst);
     }
 }

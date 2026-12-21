@@ -75,8 +75,8 @@ void h2DataDestroyAfterSession(h2_data_queue_t *queue);
  * continuation. A transport Pause leaves it dormant until Resume. */
 typedef struct h2_output_s
 {
-    tunnel_feedback_t wake;
-    bool              waiting;
+    tunnel_feedback_wait_t wake;
+    bool                   waiting;
 } h2_output_t;
 
 bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, void (*resume)(void *),

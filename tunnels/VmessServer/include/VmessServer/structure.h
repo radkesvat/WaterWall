@@ -148,20 +148,20 @@ struct vmessserver_lstate_s
     bool                                  closing_output;
     bool                                  next_finished;
     /* The independent wire drain may outlive its detached TCP service. */
-    tunnel_feedback_t                     input_ready;
-    wloop_deferred_t                      input_wake, response_wake, permission_wake;
-    tunnel_feedback_t                     branch_feedback;
-    size_t                                unauth_bytes;
-    uint16_t                              request_length;
-    vmess_record_reader_t                 record_reader;
-    buffer_budget_reservation_t           input_reservation;
-    buffer_budget_reservation_t           response_reservation;
-    tunnel_t                             *tunnel;
-    line_t                               *line;
-    line_t                               *client_line;
-    line_t                               *tcp_service_line;
-    line_t                               *udp_remote_line;
-    address_context_t                     udp_target;
+    tunnel_feedback_wait_t      input_ready;
+    wloop_deferred_t            input_wake, response_wake, permission_wake;
+    tunnel_feedback_wait_t      branch_feedback;
+    size_t                      unauth_bytes;
+    uint16_t                    request_length;
+    vmess_record_reader_t       record_reader;
+    buffer_budget_reservation_t input_reservation;
+    buffer_budget_reservation_t response_reservation;
+    tunnel_t                   *tunnel;
+    line_t                     *line;
+    line_t                     *client_line;
+    line_t                     *tcp_service_line;
+    line_t                     *udp_remote_line;
+    address_context_t           udp_target;
     /* Packetaddr uses a bounded associative table. Keys are the immutable
      * udp_target stored in each backend, never its connector-mutated context. */
     line_t              **udp_destinations;

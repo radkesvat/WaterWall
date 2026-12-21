@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void connectionfisherserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)

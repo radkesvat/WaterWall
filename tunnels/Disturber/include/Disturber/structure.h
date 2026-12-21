@@ -61,13 +61,13 @@ WW_EXPORT api_result_t disturberTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void disturberTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void disturberTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void disturberTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void disturberTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void disturberTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void disturberTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void disturberTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void disturberTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts);
 void disturberLinestateDestroy(tunnel_t *t, line_t *l);

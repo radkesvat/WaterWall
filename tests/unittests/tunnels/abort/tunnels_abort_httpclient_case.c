@@ -34,9 +34,9 @@ static int rejectReverseLifecycle(bool upstream)
     if (line == NULL)
         return kAbortCaseAllocationFailed;
     if (upstream)
-        tunnelUpStreamEst(t, line);
+        tunnelUpstreamEst(t, line);
     else
-        tunnelDownStreamInit(t, line);
+        tunnelDownstreamInit(t, line);
     return 0;
 }
 

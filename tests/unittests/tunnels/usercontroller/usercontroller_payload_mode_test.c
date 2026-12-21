@@ -171,7 +171,7 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
     require(prev != NULL && next != NULL, "endpoint fixture allocation");
     prev->fnInitD = next->fnInitU = initialized;
-    prev->fnFinD = next->fnFinU = finished;
+    prev->fnFinishD = next->fnFinishU = finished;
     tunnelBind(prev, controller);
     tunnelBind(controller, next);
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {prev, controller, next}, 3, packet);
@@ -185,9 +185,9 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     expected_mode = resolved_mode = mode;
     resolver_calls = init_calls = admissions = releases = prev_finishes = next_finishes = 0;
     if (packet && reverse)
-        tunnelPrevDownStreamInit(next, line);
+        tunnelPrevDownstreamInit(next, line);
     else
-        tunnelNextUpStreamInit(prev, line);
+        tunnelNextUpstreamInit(prev, line);
     usercontroller_lstate_t *ls = usercontrollerGetLineState(controller, line);
     require(init_calls == 1 && resolver_calls == (unsigned) (source == kCreatorMode) &&
                 ls->started_from_next == (packet && reverse),
@@ -265,7 +265,7 @@ static void testRejectedDestination(bool authenticated, unsigned protocols)
     tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
     require(prev != NULL && next != NULL, "endpoint fixture allocation");
     prev->fnInitD = next->fnInitU = initialized;
-    prev->fnFinD = next->fnFinU = finished;
+    prev->fnFinishD = next->fnFinishU = finished;
     tunnelBind(prev, controller);
     tunnelBind(controller, next);
     tunnel_chain_t    *chain = twfChainCreate((tunnel_t *[]) {prev, controller, next}, 3, false);
@@ -284,7 +284,7 @@ static void testRejectedDestination(bool authenticated, unsigned protocols)
     owner_endpoint      = prev;
     resolver_calls = init_calls = admissions = releases = prev_finishes = next_finishes = 0;
     // Rejection may synchronously destroy the owner's line; retain only its allocation for checks.
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     require(! lineIsAlive(line), "rejected line did not reach its owner");
     require(prev_finishes == 1 && next_finishes == 0, "destination-mode rejection notified the uninitialized side");
     require(init_calls == 0 && admissions == 0 && releases == 0 && resolver_calls == 0,

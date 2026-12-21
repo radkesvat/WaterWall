@@ -83,7 +83,7 @@ static void continueInput(void *owner)
     tunnel_t             *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ls->phase == kVmessClientPhaseClosed || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (! tunnelDispatchHasFeedback(l) && ! tunnelDeliveryPending(ls->application_line, false))
+    if (! tunnelDispatchHasRunnableEntries(l) && ! tunnelDeliveryPending(ls->application_line, false))
         vmessclientReceive(t, l);
     else if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
         vmessclientCloseLine(t, l, kVmessClientCloseInternal);
@@ -101,8 +101,9 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
     {
         if (application != l && (ls->receive_head != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0))
         {
-            if (remaining == 0 || submitted >= kTunnelPayloadHandoff || tunnelPayloadShouldYield(application, false) ||
-                linePendingDispatchCount(application) >= kVmessClientUdpBurst)
+            if (remaining == 0 || submitted >= kTunnelPayloadHandoffBytes ||
+                tunnelPayloadShouldYield(application, false) ||
+                lineRunnableEventCount(application) >= kVmessClientUdpBurst)
             {
                 if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                     goto close;
@@ -118,7 +119,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             ls->receive_head = NULL;
             bufferbudgetReservationRelease(&ls->input_reservation);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
-            tunnelPrevDownStreamPayload(t, application, out);
+            tunnelPrevDownstreamPayload(t, application, out);
             continue;
         }
         const uint32_t        ordinal = ls->input_crypto.counter;
@@ -172,8 +173,8 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         {
             submitted += sbufGetLength(out);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
-            tunnelPrevDownStreamPayload(t, application, out);
-            if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
+            tunnelPrevDownstreamPayload(t, application, out);
+            if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(application, false)))
                 remaining = 0;
         }
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ts->counter_policy == kVmessCounterStrict &&

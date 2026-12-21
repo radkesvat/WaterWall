@@ -7,9 +7,9 @@ void halfduplexclientSetPrevPaused(tunnel_t *t, line_t *main, bool paused)
         return;
     pair->download_read_paused = paused;
     if (paused)
-        tunnelNextUpStreamPause(t, pair->download);
+        tunnelNextUpstreamPause(t, pair->download);
     else
-        tunnelNextUpStreamResume(t, pair->download);
+        tunnelNextUpstreamResume(t, pair->download);
 }
 
 void halfduplexclientSetNextPaused(tunnel_t *t, line_t *child, bool paused)
@@ -32,7 +32,7 @@ void halfduplexclientSetNextPaused(tunnel_t *t, line_t *child, bool paused)
         if (! pair->source_pause_sent)
         {
             pair->source_pause_sent = true;
-            tunnelPrevDownStreamPause(t, pair->main);
+            tunnelPrevDownstreamPause(t, pair->main);
         }
         return;
     }

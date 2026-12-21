@@ -179,9 +179,9 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
     tunnelBind(f->tls, f->next);
     f->next->fnInitU    = ignoreControl;
     f->next->fnPayloadU = nextPayload;
-    f->next->fnFinU     = ignoreControl;
+    f->next->fnFinishU  = ignoreControl;
     f->prev->fnPayloadD = prevPayload;
-    f->prev->fnFinD     = ignoreControl;
+    f->prev->fnFinishD  = ignoreControl;
     f->prev->fnPauseD   = ignoreControl;
     f->prev->fnResumeD  = ignoreControl;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
@@ -212,7 +212,7 @@ static void connectionStart(session_fixture_t *f)
     f->plaintext_bytes = 0;
     f->ready_count     = 0;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
     require(lineIsAlive(f->line) && f->hello != NULL, "ordinary Init failed to emit a ClientHello");
 }
 
@@ -323,7 +323,7 @@ static void feedServerOutput(session_fixture_t *f)
                         kTlsClientPostHandshakeNeedMore,
                     "takeover drain rejected a genuine post-handshake ticket record");
         else
-            tunnelPrevDownStreamPayload(f->next, f->line, record);
+            tunnelPrevDownstreamPayload(f->next, f->line, record);
     }
 }
 
@@ -366,7 +366,7 @@ static void exchangePayload(session_fixture_t *f)
     sbuf_t *payload = bufferpoolGetSmallBuffer(f->pools[0]);
     sbufWrite(payload, "ping", 4);
     sbufSetLength(payload, 4);
-    tunnelNextUpStreamPayload(f->prev, f->line, payload);
+    tunnelNextUpstreamPayload(f->prev, f->line, payload);
     uint8_t received[4];
     require(SSL_read(f->server, received, sizeof(received)) == sizeof(received) &&
                 memoryCompare(received, "ping", sizeof(received)) == 0,

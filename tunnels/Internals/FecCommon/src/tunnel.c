@@ -12,10 +12,10 @@
 
 typedef struct fec_output_s
 {
-    buffer_queue_t    packets;
-    fec_route_queue_t routes;
-    tunnel_feedback_t writable;
-    bool              paused, held;
+    buffer_queue_t         packets;
+    fec_route_queue_t      routes;
+    tunnel_feedback_wait_t writable;
+    bool                   paused, held;
 } fec_output_t;
 
 typedef struct fec_line_s fec_line_t;
@@ -225,9 +225,9 @@ static fec_output_t *outputFor(fec_line_t *ls, bool upstream)
 static void signalSource(fec_line_t *ls, bool upstream, bool pause)
 {
     if (upstream)
-        (pause ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume)(ls->tunnel, ls->line);
+        (pause ? tunnelPrevDownstreamPause : tunnelPrevDownstreamResume)(ls->tunnel, ls->line);
     else
-        (pause ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)(ls->tunnel, ls->line);
+        (pause ? tunnelNextUpstreamPause : tunnelNextUpstreamResume)(ls->tunnel, ls->line);
 }
 
 /* Preserve repeated notifications on the ordinary relay path. A delayed
@@ -272,7 +272,7 @@ static void handoff(fec_line_t *ls, fec_output_t *output, bool upstream)
     sbuf_t            *buf   = bufferqueuePopFront(&output->packets);
     routing_context_t *route = releaseRoute(ls, fec_route_queue_t_pull_front(&output->routes));
     lineDeliverRoutedPayload(
-        ls->line, upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload, ls->tunnel, buf, route);
+        ls->line, upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload, ls->tunnel, buf, route);
 }
 
 static void deliverDatagrams(fec_line_t *ls, bool independent)
@@ -297,12 +297,12 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
         /* A parity or recovery burst can exceed the normal-line limit.
          * Keep each unsent datagram and its route charged together. A
          * suspended wire must still allow decoded traffic to progress. */
-        const bool blocked = tunnelNextPayloadBlocked(t, line, upstream);
-        if (blocked || packets == 64 || bytes >= kTunnelPayloadHandoff ||
+        const bool blocked = tunnelNeighborPayloadBlocked(t, line, upstream);
+        if (blocked || packets == 64 || bytes >= kTunnelPayloadHandoffBytes ||
             ((independent || output->held) ? tunnelDeliveryPending(line, upstream)
                                            : tunnelPayloadShouldYield(line, upstream)))
         {
-            if (! (blocked ? tunnelAfterNextPayload(t, line, upstream, &output->writable, deliverReady, ls)
+            if (! (blocked ? tunnelAfterNeighborGateClears(t, line, upstream, &output->writable, deliverReady, ls)
                            : tunnelAfterPayload(line, upstream, &output->writable, deliverReady, ls)))
                 break;
             if (! blocked || output->held)
@@ -532,7 +532,7 @@ static void fecUpstreamInit(tunnel_t *t, line_t *line)
     if (openLine(t, line))
     {
         tunnelSnapshotPayloadRoute(t, line, NULL);
-        tunnelNextUpStreamInit(t, line);
+        tunnelNextUpstreamInit(t, line);
     }
     else
         tunnelCloseFrom(t, line, NULL);
@@ -545,11 +545,11 @@ static void finish(tunnel_t *t, line_t *line, bool upstream)
     /* A timer already in a handoff can receive Finish at this idle slot.
      * Cancel its suffix. Never generate new repairs or wait during close. */
     while (! ls->draining && ! output->paused && bufferqueueGetEntryCount(&output->packets) &&
-           ! tunnelNextPayloadBlocked(t, line, upstream) &&
-           tunnelNextPayloadFits(t, line, upstream, bufferqueueFront(&output->packets)))
+           ! tunnelNeighborPayloadBlocked(t, line, upstream) &&
+           tunnelNeighborPayloadFits(t, line, upstream, bufferqueueFront(&output->packets)))
         handoff(ls, output, upstream);
     closeLine(t, line);
-    (upstream ? tunnelNextUpStreamFinish : tunnelPrevDownStreamFinish)(t, line);
+    (upstream ? tunnelNextUpstreamFinish : tunnelPrevDownstreamFinish)(t, line);
 }
 
 static void fecUpstreamFinish(tunnel_t *t, line_t *line)
@@ -618,8 +618,8 @@ tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
     t->fnInitU          = fecUpstreamInit;
     t->fnPayloadU       = fecUpstreamPayload;
     t->fnPayloadD       = fecDownstreamPayload;
-    t->fnFinU           = fecUpstreamFinish;
-    t->fnFinD           = fecDownstreamFinish;
+    t->fnFinishU        = fecUpstreamFinish;
+    t->fnFinishD        = fecDownstreamFinish;
     t->fnPauseU         = fecUpstreamPause;
     t->fnResumeU        = fecUpstreamResume;
     t->fnPauseD         = fecDownstreamPause;

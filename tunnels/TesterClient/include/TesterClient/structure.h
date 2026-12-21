@@ -69,8 +69,8 @@ typedef struct testerclient_tstate_s
 
 typedef struct testerclient_lstate_s
 {
-    tunnel_feedback_t feedback;
-    buffer_stream_t read_stream;
+    tunnel_feedback_wait_t feedback;
+    buffer_stream_t        read_stream;
 
     uint8_t  request_tx_index;
     uint8_t  response_rx_index;
@@ -103,19 +103,19 @@ void testerclientStartLine(tunnel_t *t, line_t *l);
 void testerclientTunnelOnStart(tunnel_t *t);
 void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void testerclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void testerclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void testerclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void testerclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void testerclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void testerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void testerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void testerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void testerclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void testerclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void testerclientTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void testerclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void testerclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void testerclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
-void testerclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void testerclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void testerclientTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void testerclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void testerclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void testerclientTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
+void testerclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void testerclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void     testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *pool);
 void     testerclientLinestateDestroy(testerclient_lstate_t *ls);

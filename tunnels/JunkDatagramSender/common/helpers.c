@@ -78,7 +78,7 @@ static void junkdatagramsenderDelayedUpstreamPayload(tunnel_t *t, line_t *l, sbu
         lineReuseBuffer(l, buf);
         return;
     }
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void junkdatagramsenderDelayedDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -89,7 +89,7 @@ static void junkdatagramsenderDelayedDownstreamPayload(tunnel_t *t, line_t *l, s
         lineReuseBuffer(l, buf);
         return;
     }
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static LineTaskFnWithBuf junkdatagramsenderDelayedPayloadFn(junkdatagramsender_direction_t direction)
@@ -154,11 +154,11 @@ static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender
 
     if (direction == kJunkDatagramSenderDirectionUpstream)
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     }
     else
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 
     /* A packet Finish can reenter in the same direction. Normal Finish

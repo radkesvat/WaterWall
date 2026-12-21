@@ -811,7 +811,7 @@ static bool firstsnitrickHandleClientHello(tunnel_t *t, line_t *l, sbuf_t *buf, 
     return true;
 }
 
-bool firstsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool firstsnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 

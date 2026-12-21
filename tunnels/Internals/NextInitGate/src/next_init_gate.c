@@ -13,12 +13,12 @@ void nextinitgateOpen(next_init_gate_t *gate, tunnel_t *t, line_t *line, sbuf_t 
     assert(! gate->opened);
     gate->opened = true;
 
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
     if (gate->pause_latched)
     {
         gate->pause_latched = false;
-        tunnelNextUpStreamPause(t, line);
+        tunnelNextUpstreamPause(t, line);
     }
     if (first != NULL)
-        tunnelNextUpStreamPayload(t, line, first);
+        tunnelNextUpstreamPayload(t, line, first);
 }

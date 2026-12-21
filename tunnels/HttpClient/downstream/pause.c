@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void httpclientTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
 
@@ -15,7 +15,7 @@ void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
 
     if (ls->line_role == kHttpClientLineCarrier)
     {
-        tunnelPrevDownStreamPause(t, ls->application_line);
+        tunnelPrevDownstreamPause(t, ls->application_line);
         return;
     }
 

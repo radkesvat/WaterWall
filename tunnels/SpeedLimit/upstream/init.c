@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedlimitTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     const speedlimit_tstate_t *ts = tunnelGetState(t);
     if (ts->work_mode == kSpeedLimitWorkModePause && ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
@@ -20,5 +20,5 @@ void speedlimitTunnelUpStreamInit(tunnel_t *t, line_t *l)
     speedlimit_lstate_t *ls = lineGetState(l, t);
     speedlimitLinestateInitialize(ls, t, l);
 
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

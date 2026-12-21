@@ -106,7 +106,7 @@ static void initializePair(client_framing_fixture_t *fixture, client_pair_t *pai
     pair->minimum_upload_padding = 64;
     pair->main_line              = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(pair->main_line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, pair->main_line);
+    tunnelNextUpstreamInit(fixture->prev, pair->main_line);
     halfduplexclient_pair_t *state = halfduplexclientGetPair(fixture->halfduplex, pair->main_line);
     pair->upload_line              = state->upload;
     pair->download_line            = state->download;
@@ -143,9 +143,9 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
     fixture->next->fnPayloadU = captureFramedPayload;
     fixture->next->fnInitU             = absorbEvent;
     fixture->download_next->fnInitU    = absorbEvent;
-    fixture->next->fnFinU              = absorbEvent;
-    fixture->download_next->fnFinU     = absorbEvent;
-    fixture->prev->fnFinD              = absorbEvent;
+    fixture->next->fnFinishU           = absorbEvent;
+    fixture->download_next->fnFinishU  = absorbEvent;
+    fixture->prev->fnFinishD           = absorbEvent;
     tunnel_t *path[]                   = {fixture->prev, fixture->halfduplex, fixture->download_next, fixture->next};
     fixture->chain                     = twfChainCreate(path, split_paths ? 4 : 3, false);
 
@@ -190,7 +190,7 @@ static void sendFirstPayload(client_framing_fixture_t *fixture, size_t pair_inde
         sbufGetMutablePtr(payload)[index] = (uint8_t) (marker + index);
     }
     fixture->pairs[pair_index].expected_upload = payload;
-    tunnelNextUpStreamPayload(fixture->prev, fixture->pairs[pair_index].main_line, payload);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->pairs[pair_index].main_line, payload);
 }
 
 static void caseOrdinaryHeadroom(void)
@@ -217,7 +217,7 @@ static void caseOrdinaryHeadroom(void)
                 pair->expected_upload        = input;
                 pair->minimum_upload_padding = paddings[i] - kHLFDIntroSize;
             }
-            tunnelNextUpStreamPayload(fixture.prev, pair->main_line, input);
+            tunnelNextUpstreamPayload(fixture.prev, pair->main_line, input);
             twfRequire(pair->upload_length == kHLFDIntroSize + lengths[j] &&
                            memoryEqual(pair->upload_frame + kHLFDIntroSize, data, lengths[j]),
                        "ordinary first body changed");
@@ -324,7 +324,7 @@ static void caseRepresentations(void)
         uint8_t data[64000];
         for (unsigned j = 0; j < sizeof(data); ++j)
             data[j] = (uint8_t) j;
-        tunnelNextUpStreamPayload(fixture.prev,
+        tunnelNextUpstreamPayload(fixture.prev,
                                   fixture.pairs[0].main_line,
                                   halfduplexTestBytes(fixture.env.pool, data, lengths[i], true, prefixes[i]));
         client_pair_t *pair = &fixture.pairs[0];
@@ -337,10 +337,10 @@ static void caseRepresentations(void)
 #if WW_HAVE_SPLICE
         fixture.next->fnPayloadU = captureDirect;
         expected_direct          = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-        tunnelNextUpStreamPayload(fixture.prev, pair->main_line, expected_direct);
+        tunnelNextUpstreamPayload(fixture.prev, pair->main_line, expected_direct);
         fixture.prev->fnPayloadD = captureDirect;
         expected_direct          = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-        tunnelPrevDownStreamPayload(fixture.download_next, pair->download_line, expected_direct);
+        tunnelPrevDownstreamPayload(fixture.download_next, pair->download_line, expected_direct);
 #endif
         fixtureTeardown(&fixture);
     }

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void headerserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     headerserver_tstate_t *ts = tunnelGetState(t);
     headerserver_lstate_t *ls = lineGetState(l, t);

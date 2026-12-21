@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void encryptionclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void encryptionclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     encryptionclientLinestateDestroy(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

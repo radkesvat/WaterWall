@@ -110,7 +110,7 @@ static sbuf_t *spliceBytes(const void *data, size_t len, size_t prefix)
 }
 static void sendBytes(const void *data, size_t len)
 {
-    tunnelUpStreamPayload(
+    tunnelUpstreamPayload(
         server, control, splice_input ? spliceBytes(data, len, min(len / 2, (size_t) 32)) : bytes(data, len));
 }
 static void noop(tunnel_t *t, line_t *l)
@@ -177,7 +177,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
         lineReuseBuffer(l, b);
         inject_reply_payload = false;
         twfRequire(tunnelIsTransparentForLine(server, l), "backend response overtook transparent handoff");
-        tunnelDownStreamPayload(server, l, bytes(NULL, 0));
+        tunnelDownstreamPayload(server, l, bytes(NULL, 0));
         sendBytes("P", 1);
         return;
     }
@@ -252,13 +252,13 @@ static void initNext(tunnel_t *t, line_t *l)
         sendBytes("I", 1);
     if (inject_init_reply)
     {
-        tunnelDownStreamPayload(server, l, bytes(NULL, 0));
+        tunnelDownstreamPayload(server, l, bytes(NULL, 0));
         twfRequire(lineIsAlive(l), "empty backend input closed CONNECT");
-        twfRequire(commands == 0 && linePendingDispatchCount(l) != 0, "empty backend input passed CONNECT success");
-        tunnelDownStreamPayload(server, l, bytes("R", 1));
+        twfRequire(commands == 0 && lineRunnableEventCount(l) != 0, "empty backend input passed CONNECT success");
+        tunnelDownstreamPayload(server, l, bytes("R", 1));
     }
     if (pause_init)
-        tunnelDownStreamPause(server, l);
+        tunnelDownstreamPause(server, l);
     if (queued_input != kNoQueuedInput)
     {
         if (queued_input == kLargeBacking)
@@ -267,11 +267,11 @@ static void initNext(tunnel_t *t, line_t *l)
             sbuf_t *nested = twfTrackAcquired(sbufCreateWithPadding(7U * 1024U * 1024U, 64));
             sbufSetLength(nested, 1);
             sbufWrite(nested, "B", 1);
-            tunnelUpStreamPayload(server, control, nested);
+            tunnelUpstreamPayload(server, control, nested);
         }
         else if (queued_input == kSpliceBurst)
         {
-            tunnelDownStreamEst(server, l);
+            tunnelDownstreamEst(server, l);
             uint8_t chunk[4096];
             memset(chunk, 'Q', sizeof(chunk));
             splice_input = independent_sources = true;
@@ -289,9 +289,9 @@ static void initNext(tunnel_t *t, line_t *l)
         return;
     }
     if (! omit_est)
-        tunnelDownStreamEst(server, l);
+        tunnelDownstreamEst(server, l);
     twfRequire(commands == 0, "CONNECT succeeded before next Init returned");
-    twfRequire(tunnelIsActiveForLine(server, l), "server turned transparent before next Init returned");
+    twfRequire(tunnelIsEnabledForLine(server, l), "server turned transparent before next Init returned");
 }
 static void setupMode(bool auth, bool udp_only)
 {
@@ -306,12 +306,12 @@ static void setupMode(bool auth, bool udp_only)
     chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
     chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnPayloadD = reply;
-    prev->fnFinD     = ownerFinish;
+    prev->fnFinishD        = ownerFinish;
     prev->fnEstD        = established;
     prev->fnPauseD = prev->fnResumeD                = noop;
     next->fnInitU                                   = initNext;
     next->fnPayloadU                                = upstream;
-    next->fnFinU = next->fnPauseU = next->fnResumeU = noop;
+    next->fnFinishU = next->fnPauseU = next->fnResumeU = noop;
     control                                         = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(control), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(control), IP_PROTO_TCP);
@@ -328,7 +328,7 @@ static void setupMode(bool auth, bool udp_only)
     inject_method = inject_auth = inject_init = inject_payload = close_reply = reject_auth = pause_init = false;
     splice_input = require_ordinary = false;
     expected_upstream_buffer = expected_downstream_buffer = NULL;
-    tunnelUpStreamInit(server, control);
+    tunnelUpstreamInit(server, control);
     twfRequire(linePrefersOrdinaryReadUpstream(control) == udp_only &&
                    linePrefersOrdinaryReadDownstream(control) == udp_only,
                "TCP CONNECT or UDP-only initial read preference changed");
@@ -365,7 +365,7 @@ static void mismatchedIngressOffers(void)
         line_t *l = twfObservedLine(prev);
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(l), cases[i].source);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), cases[i].destination);
-        tunnelUpStreamInit(server, l);
+        tunnelUpstreamInit(server, l);
         twfRequire(! lineIsAlive(l), "incompatible destination survived SOCKS ingress Init");
         twfReleaseObservedLine(l);
     }
@@ -404,8 +404,8 @@ static void connectInitResult(void)
         requireTransparent(control);
         if (late_est)
         {
-            tunnelDownStreamEst(server, control);
-            tunnelDownStreamEst(server, control);
+            tunnelDownstreamEst(server, control);
+            tunnelDownstreamEst(server, control);
             twfRequire(establishments == 2 && commands == 1,
                        "late transport Est was suppressed or duplicated CONNECT success");
         }
@@ -472,10 +472,10 @@ static void body(unsigned mode)
 }
 static void drainConnect(void)
 {
-    const size_t turns = linePendingDispatchCount(control) / kTunnelDispatchQuantum + 2;
-    for (size_t i = 0; i < turns && linePendingDispatchCount(control); ++i)
+    const size_t turns = lineRunnableEventCount(control) / kTunnelDispatchQuantum + 2;
+    for (size_t i = 0; i < turns && lineRunnableEventCount(control); ++i)
         discard wloopProcessEvents(env.loop, 0);
-    twfRequire(! linePendingDispatchCount(control) && lineIsAlive(control) && commands == 1 && finishes == 0,
+    twfRequire(! lineRunnableEventCount(control) && lineIsAlive(control) && commands == 1 && finishes == 0,
                "CONNECT did not release queued input after handoff");
     requireTransparent(control);
 }
@@ -510,7 +510,7 @@ static void advisoryPause(void)
     sendBytes(data, sizeof(data));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered ready input");
     sendBytes("B", 1);
-    tunnelDownStreamResume(server, control);
+    tunnelDownstreamResume(server, control);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered ready input");
     teardown();
 }
@@ -691,7 +691,7 @@ static void spliceNegotiation(void)
         inject_method                   = true;
         inject_auth                     = auth != 0;
         const uint8_t greeting[]        = {5, 1, auth ? 2 : 0};
-        tunnelUpStreamPayload(server, control, spliceBytes(greeting, 1, 0));
+        tunnelUpstreamPayload(server, control, spliceBytes(greeting, 1, 0));
         sendBytes(greeting + 1, 2);
         twfRequire(lineIsAlive(control) && methods == 1 && auths == auth && inits == 1 && commands == 1 &&
                        max_depth == 1,
@@ -736,13 +736,13 @@ static void spliceNegotiation(void)
         captured_len             = 0;
         const uint8_t opaque[]   = {'R', 'E', 'A', 'D', 'Y', 0, 'U', 'P'};
         expected_upstream_buffer = spliceBytes(opaque, sizeof(opaque), 2);
-        tunnelUpStreamPayload(server, control, expected_upstream_buffer);
+        tunnelUpstreamPayload(server, control, expected_upstream_buffer);
         twfRequire(expected_upstream_buffer == NULL && captured_len == sizeof(opaque) &&
                        memoryEqual(captured, opaque, sizeof(opaque)),
                    "ready upstream splice bytes changed");
         captured_len               = 0;
         expected_downstream_buffer = spliceBytes(opaque, sizeof(opaque), 0);
-        tunnelDownStreamPayload(server, control, expected_downstream_buffer);
+        tunnelDownstreamPayload(server, control, expected_downstream_buffer);
         twfRequire(expected_downstream_buffer == NULL && captured_len == sizeof(opaque) &&
                        memoryEqual(captured, opaque, sizeof(opaque)),
                    "ready downstream splice bytes changed");
@@ -759,7 +759,7 @@ static void spliceNegotiation(void)
     sendBytes(wire, sizeof(wire));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered splice input");
     sendBytes("B", 1);
-    tunnelDownStreamResume(server, control);
+    tunnelDownstreamResume(server, control);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered splice input");
     teardown();
     for (unsigned auth = 0; auth < 2; ++auth)
@@ -785,7 +785,7 @@ static void spliceNegotiation(void)
     twfSetCase("splice incomplete negotiation is released on Finish");
     setup(true);
     const uint8_t partial[] = {5, 2, 2};
-    tunnelUpStreamPayload(server, control, spliceBytes(partial, sizeof(partial), 1));
+    tunnelUpstreamPayload(server, control, spliceBytes(partial, sizeof(partial), 1));
     twfRequire(lineIsAlive(control) && methods == 0, "incomplete splice greeting advanced");
     teardown();
     twfSetCase("queued splice input crosses CONNECT handoff intact");
@@ -866,7 +866,7 @@ static void udpControlAdmission(udp_login_t login, bool udp_only)
                    linePrefersOrdinaryReadDownstream(control) == udp_only,
                "mixed-mode method negotiation disabled TCP splice");
     const uint8_t udp_request[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
-    tunnelUpStreamPayload(server, control, spliceBytes(udp_request, sizeof(udp_request), 2));
+    tunnelUpstreamPayload(server, control, spliceBytes(udp_request, sizeof(udp_request), 2));
     if (login == kUdpIneligibleAccount)
     {
         twfRequire(! lineIsAlive(control) && finishes == 1 && commands == 1 &&
@@ -877,7 +877,7 @@ static void udpControlAdmission(udp_login_t login, bool udp_only)
     else
     {
         twfRequire(lineIsAlive(control) && commands == 1 && command_reply_status == kSocks5ReplySucceeded &&
-                       inits == 0 && provider_opens == 1 && tunnelIsActiveForLine(server, control) &&
+                       inits == 0 && provider_opens == 1 && tunnelIsEnabledForLine(server, control) &&
                        linePrefersOrdinaryReadUpstream(control) && linePrefersOrdinaryReadDownstream(control) &&
                        ((socks5server_lstate_t *) lineGetState(control, server))->phase == kSocks5ServerPhaseUdpControl,
                    "UDP ASSOCIATE failed to enter ordinary control mode");

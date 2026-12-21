@@ -58,16 +58,16 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU         = &halfduplexclientTunnelUpStreamInit;
-    t->fnFinU          = &halfduplexclientTunnelUpStreamFinish;
-    t->fnPayloadU      = &halfduplexclientTunnelUpStreamPayload;
-    t->fnPauseU        = &halfduplexclientTunnelUpStreamPause;
-    t->fnResumeU       = &halfduplexclientTunnelUpStreamResume;
-    t->fnEstD          = &halfduplexclientTunnelDownStreamEst;
-    t->fnFinD          = &halfduplexclientTunnelDownStreamFinish;
-    t->fnPayloadD      = &halfduplexclientTunnelDownStreamPayload;
-    t->fnPauseD        = &halfduplexclientTunnelDownStreamPause;
-    t->fnResumeD       = &halfduplexclientTunnelDownStreamResume;
+    t->fnInitU         = &halfduplexclientTunnelUpstreamInit;
+    t->fnFinishU       = &halfduplexclientTunnelUpstreamFinish;
+    t->fnPayloadU      = &halfduplexclientTunnelUpstreamPayload;
+    t->fnPauseU        = &halfduplexclientTunnelUpstreamPause;
+    t->fnResumeU       = &halfduplexclientTunnelUpstreamResume;
+    t->fnEstD          = &halfduplexclientTunnelDownstreamEst;
+    t->fnFinishD       = &halfduplexclientTunnelDownstreamFinish;
+    t->fnPayloadD      = &halfduplexclientTunnelDownstreamPayload;
+    t->fnPauseD        = &halfduplexclientTunnelDownstreamPause;
+    t->fnResumeD       = &halfduplexclientTunnelDownstreamResume;
     t->onChain         = &halfduplexclientTunnelOnChain;
     t->onWorkerQuiesce = &halfduplexclientQuiesceDrains;
     t->onWorkerStop    = &halfduplexclientStopDrains;

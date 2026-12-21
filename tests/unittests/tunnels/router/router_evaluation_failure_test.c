@@ -215,9 +215,9 @@ static void fixtureSetup(router_fixture_t *fixture)
     tunnel_t *nodes[] = {fixture->prev, fixture->router, fixture->next, fixture->rule_target};
     fixture->chain    = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
 
-    fixture->router->fnInitU    = &routerTunnelUpStreamInit;
-    fixture->router->fnPayloadU = &routerTunnelUpStreamPayload;
-    fixture->router->fnFinU     = &routerTunnelUpStreamFinish;
+    fixture->router->fnInitU    = &routerTunnelUpstreamInit;
+    fixture->router->fnPayloadU = &routerTunnelUpstreamPayload;
+    fixture->router->fnFinishU  = &routerTunnelUpstreamFinish;
 
     router_tstate_t *ts = tunnelGetState(fixture->router);
     ts->rules           = fixture->rules;
@@ -389,7 +389,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     const uint32_t refc_at_start  = twfLineRefCount(l);
     const uint32_t recycled_start = twfRecycleCount();
 
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
     twfRequireEqualU32(fixture.trace.next_init, 0, "Router opened a branch before it decided on a route");
 
     sbuf_t *payload = bufferpoolGetLargeBuffer(fixture.env.pool);
@@ -397,7 +397,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     memorySet(sbufGetMutablePtr(payload), 0x41, 4);
 
     g_injection = kInjectLookupError;
-    tunnelNextUpStreamPayload(fixture.prev, l, payload);
+    tunnelNextUpstreamPayload(fixture.prev, l, payload);
     g_injection = kInjectNothing;
 
     twfRequireEqualText(fixture.trace.seq, "f", "the undecided line did not close exactly the previous side");
@@ -414,12 +414,12 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     // A second line must still be routed once the database behaves again.
     memoryZero(&fixture.trace, sizeof(fixture.trace));
     line_t *sibling = makeIpv4Line(&fixture);
-    tunnelNextUpStreamInit(fixture.prev, sibling);
+    tunnelNextUpstreamInit(fixture.prev, sibling);
 
     sbuf_t *sibling_payload = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufSetLength(sibling_payload, 4);
     memorySet(sbufGetMutablePtr(sibling_payload), 0x42, 4);
-    tunnelNextUpStreamPayload(fixture.prev, sibling, sibling_payload);
+    tunnelNextUpstreamPayload(fixture.prev, sibling, sibling_payload);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though nothing failed");
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open a branch");
@@ -468,7 +468,7 @@ static void caseInitMetadataErrorBeforeProtocol(bool negated)
     line_t        *line               = makeIpv4Line(&fixture);
     const uint32_t initial_references = twfLineRefCount(line);
     g_injection                       = kInjectLookupError;
-    tunnelNextUpStreamInit(fixture.prev, line);
+    tunnelNextUpstreamInit(fixture.prev, line);
     g_injection = kInjectNothing;
     twfRequireEqualText(fixture.trace.seq, "f", "Init metadata failure did not finish only the previous side");
     twfRequireEqualU32(fixture.trace.next_init, 0, "Init metadata failure opened an outgoing branch");

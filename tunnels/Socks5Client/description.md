@@ -261,9 +261,9 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
   address/port rewrite
 - the client submits one SOCKS5 greeting behind `Init` on the same connection. While `TcpConnector` connects,
   WIO queues the greeting until the connection succeeds
-- `DownStreamEst` forwards transport readiness in order, independently of negotiation. Direct TCP forwards repeated
+- `DownstreamEst` forwards transport readiness in order, independently of negotiation. Direct TCP forwards repeated
   notifications and the UDP control line maps readiness once to its application.
-- `DownStreamPayload` consumes method, auth, and command replies from the proxy.
+- `DownstreamPayload` consumes method, auth, and command replies from the proxy.
 - direct TCP pauses the source at Init. The dispatcher holds uploads within its per-direction
   2 MiB payload and 8 MiB storage limits until the command succeeds and the transport permits replay.
 - new transport pressure stops the next upload. The source resumes after the final write's

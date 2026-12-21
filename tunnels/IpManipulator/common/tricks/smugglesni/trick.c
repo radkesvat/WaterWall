@@ -191,7 +191,7 @@ static void smugglesnitrickMarkPassthrough(ipmanipulator_tstate_t *state, const 
 static void smugglesnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     sbufSetRecalculateChecksum(buf, true);
-    ipmanipulatorEmitUpstream(t, l, buf, tunnelNextUpStreamPayload);
+    ipmanipulatorEmitUpstream(t, l, buf, tunnelNextUpstreamPayload);
 }
 
 static void smugglesnitrickSendFakeBatchNow(tunnel_t *t, smugglesnitrick_fake_batch_t *batch)
@@ -307,7 +307,7 @@ static void smugglesnitrickForwardReal(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
-    tunnelUpStreamPayload(state->trick_real_sni_upstream_tunnel, l, buf);
+    tunnelUpstreamPayload(state->trick_real_sni_upstream_tunnel, l, buf);
 }
 
 static void smugglesnitrickSendRealNow(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -544,7 +544,7 @@ void smugglesnitrickSetFlowPassthrough(tunnel_t *t, uint32_t src_addr, uint32_t 
     smugglesnitrickMarkPassthrough(state, &key, 0);
 }
 
-void smugglesnitrickLogDownStreamServerHello(tunnel_t *t, line_t *l, sbuf_t *buf)
+void smugglesnitrickLogDownstreamServerHello(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
     discard l;
@@ -603,7 +603,7 @@ void smugglesnitrickLogDownStreamServerHello(tunnel_t *t, line_t *l, sbuf_t *buf
          info.dst_port);
 }
 
-bool smugglesnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool smugglesnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 

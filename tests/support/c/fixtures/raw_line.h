@@ -7,11 +7,11 @@
 static inline void testRawLineInit(line_t *line, wid_t wid)
 {
     *line = (line_t) {
-        .refc                                     = 1,
+        .allocation_refs                          = 1,
         .wid                                      = wid,
         .lifetime_holds                           = 1,
         .routing_context.src_ctx.ip_address.type  = IPADDR_TYPE_V4,
         .routing_context.dest_ctx.ip_address.type = IPADDR_TYPE_V4,
     };
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
+    memorySet(line->enabled_tunnels_mask, 0xFF, sizeof(line->enabled_tunnels_mask));
 }

@@ -92,29 +92,29 @@ void testUserControllerSplice(bool splice)
         {
             easy_fixture_t f;
             easySetup(&f, tunnelCreate(NULL, sizeof(usercontroller_tstate_t), kLineStateSize));
-            f.node->fnInitU                        = usercontrollerTunnelUpStreamInit;
-            f.node->fnFinU                         = usercontrollerTunnelUpStreamFinish;
-            f.node->fnFinD                         = usercontrollerTunnelDownStreamFinish;
-            f.node->fnPayloadU                     = usercontrollerTunnelUpStreamPayload;
-            f.node->fnPayloadD                     = usercontrollerTunnelDownStreamPayload;
+            f.node->fnInitU                        = usercontrollerTunnelUpstreamInit;
+            f.node->fnFinishU                      = usercontrollerTunnelUpstreamFinish;
+            f.node->fnFinishD                      = usercontrollerTunnelDownstreamFinish;
+            f.node->fnPayloadU                     = usercontrollerTunnelUpstreamPayload;
+            f.node->fnPayloadD                     = usercontrollerTunnelDownstreamPayload;
             usercontroller_worker_state_t worker   = {0};
             usercontroller_tstate_t      *settings = tunnelGetState(f.node);
             settings->fixed_payload_mode           = kUserControllerPayloadStream;
             settings->worker_states                = &worker;
             settings->worker_count                 = 1;
-            tunnelNextUpStreamInit(f.prev, f.line);
+            tunnelNextUpstreamInit(f.prev, f.line);
             usercontroller_lstate_t *ls = usercontrollerGetLineState(f.node, f.line);
             ls->managed                 = managed;
             upload = download = account_calls = releases = 0;
             reject                                       = false;
             sbuf_t *buf                                  = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            tunnelNextUpStreamPayload(f.prev, f.line, buf);
+            tunnelNextUpstreamPayload(f.prev, f.line, buf);
             easyRequire(f.expected == NULL && f.upstream == 1, "user upstream forwarding");
             easyRequire(upload == (managed ? 7 : 0) && download == 0, "upstream logical accounting");
             buf = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            tunnelPrevDownStreamPayload(f.next, f.line, buf);
+            tunnelPrevDownstreamPayload(f.next, f.line, buf);
             easyRequire(f.expected == NULL && f.downstream == 1, "user downstream forwarding");
             easyRequire(upload == (managed ? 7 : 0) && download == (managed ? 7 : 0) && account_calls == managed * 2,
                         "downstream logical accounting");
@@ -124,9 +124,9 @@ void testUserControllerSplice(bool splice)
                 buf    = easyPayload(splice);
                 easyWatch(buf);
                 if (reverse)
-                    tunnelPrevDownStreamPayload(f.next, f.line, buf);
+                    tunnelPrevDownstreamPayload(f.next, f.line, buf);
                 else
-                    tunnelNextUpStreamPayload(f.prev, f.line, buf);
+                    tunnelNextUpstreamPayload(f.prev, f.line, buf);
                 easyRequireDisposed();
                 easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && releases == 1,
                             "rejection must dispose then close/release once");

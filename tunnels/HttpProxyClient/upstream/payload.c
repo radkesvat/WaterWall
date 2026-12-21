@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+void httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
@@ -47,7 +47,7 @@ void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
             memoryCopy(sbufGetMutablePtr(b), prefix, (size_t) count);
         }
     }
-    tunnelNextUpStreamPayload(t, l, b);
+    tunnelNextUpstreamPayload(t, l, b);
     if (suffix)
-        tunnelNextUpStreamPayload(t, l, suffix);
+        tunnelNextUpstreamPayload(t, l, suffix);
 }

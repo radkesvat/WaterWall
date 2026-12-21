@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void vlessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void vlessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     vlessclient_tstate_t *ts     = tunnelGetState(t);
     vlessclient_lstate_t *ls     = lineGetState(l, t);

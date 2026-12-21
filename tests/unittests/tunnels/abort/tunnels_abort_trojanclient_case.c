@@ -26,7 +26,7 @@ int tunnelsAbortTrojanClientUdpInitCase(void)
         return kAbortCaseAllocationFailed;
     trojanclient_lstate_t *ls = lineGetState(l, t);
     ls->kind                  = kTrojanClientLineKindUdpApplication;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }

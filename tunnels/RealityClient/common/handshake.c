@@ -85,5 +85,5 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
         return;
     }
     if (pending_raw != NULL)
-        tunnelDownStreamPayload(t, l, pending_raw);
+        tunnelDownstreamPayload(t, l, pending_raw);
 }

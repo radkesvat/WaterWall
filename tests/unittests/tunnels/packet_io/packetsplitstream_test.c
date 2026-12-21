@@ -40,13 +40,13 @@ static void failBranch(tunnel_t *target, tunnel_chain_t *chain)
 static void recordInit(tunnel_t *t, line_t *packet)
 {
     twfRecord(twfTrace(t), 'H');
-    tunnelNextUpStreamInit(t, packet);
+    tunnelNextUpstreamInit(t, packet);
 }
 
 static void recordPayload(tunnel_t *t, line_t *packet, sbuf_t *buf)
 {
     twfRecord(twfTrace(t), 'U');
-    tunnelNextUpStreamPayload(t, packet, buf);
+    tunnelNextUpstreamPayload(t, packet, buf);
 }
 
 static void finishPacket(void *target)
@@ -54,9 +54,9 @@ static void finishPacket(void *target)
     tunnel_t *endpoint = target;
     line_t   *line     = tunnelchainGetWorkerPacketLine(tunnelGetChain(endpoint), 0);
     if (endpoint == down_node.instance)
-        tunnelPrevDownStreamFinish(endpoint, line);
+        tunnelPrevDownstreamFinish(endpoint, line);
     else
-        tunnelNextUpStreamFinish(endpoint, line);
+        tunnelNextUpstreamFinish(endpoint, line);
 }
 
 static void checkSplit(bool refuse)
@@ -109,13 +109,13 @@ static void checkSplit(bool refuse)
         split->onPrepare(split);
         split->onStart(split);
         line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
-        tunnelNextUpStreamInit(head, packet);
+        tunnelNextUpstreamInit(head, packet);
         for (unsigned i = 0; i < 2; ++i)
         {
-            tunnelNextUpStreamPause(head, packet);
-            tunnelPrevDownStreamResume(down_node.instance, packet);
-            tunnelNextUpStreamPayload(head, packet, bufferpoolGetSmallBuffer(env.pool));
-            tunnelPrevDownStreamPayload(down_node.instance, packet, bufferpoolGetSmallBuffer(env.pool));
+            tunnelNextUpstreamPause(head, packet);
+            tunnelPrevDownstreamResume(down_node.instance, packet);
+            tunnelNextUpstreamPayload(head, packet, bufferpoolGetSmallBuffer(env.pool));
+            tunnelPrevDownstreamPayload(down_node.instance, packet, bufferpoolGetSmallBuffer(env.pool));
         }
         twfRequireEqualText(upload.seq, "HIUPUP", "upload skipped its private entry or received control events");
         twfRequireEqualText(download.seq, "I", "download received unexpected upload data");

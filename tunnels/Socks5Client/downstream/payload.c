@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
 
@@ -27,7 +27,7 @@ void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->phase == kSocks5ClientPhaseEstablished)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 

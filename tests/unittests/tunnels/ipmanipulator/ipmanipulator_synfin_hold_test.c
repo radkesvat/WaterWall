@@ -251,7 +251,7 @@ static void makeFragmentedClientHelloPrefix(uint8_t payload[20])
 static void sendUpstream(test_env_t *env, uint32_t seq, uint8_t flags, const uint8_t *payload, uint16_t payload_len)
 {
     sbuf_t *buf = makeTcpPacket(env, seq, flags, payload, payload_len);
-    require(synfinsnitrickUpStreamPayload(env->t, env->line, buf), "synfin-sni did not consume a fixture packet");
+    require(synfinsnitrickUpstreamPayload(env->t, env->line, buf), "synfin-sni did not consume a fixture packet");
 }
 
 static void warmFlow(test_env_t *env)
@@ -394,7 +394,8 @@ static void destroyEnv(test_env_t *env)
     }
 
     synfinsnitrickDestroyState(env->t);
-    require(atomicLoadU32Relaxed(&env->lines[0]->refc) == 1 && atomicLoadU32Relaxed(&env->lines[1]->refc) == 1,
+    require(atomicLoadU32Relaxed(&env->lines[0]->allocation_refs) == 1 &&
+                atomicLoadU32Relaxed(&env->lines[1]->allocation_refs) == 1,
             "synfin-sni leaked a line reference");
     twfChainDestroy(env->t->chain);
     tunnelDestroy(env->t->prev);
@@ -616,7 +617,7 @@ static void testBypassedTargetTimeoutRecycles(void)
     require(captured_packet_count == 2, "bypassed hold timeout forwarded a packet");
     require(snapshotFlow(&env).phase == kIpManipulatorSynfinFlowPhasePassthrough,
             "bypassed hold timeout did not clear the hold");
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "bypassed hold timeout leaked a line reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1, "bypassed hold timeout leaked a line reference");
     destroyEnv(&env);
 }
 
@@ -645,9 +646,11 @@ static void testStaleGenerationAndCleanup(void)
                 after_stale.phase == kIpManipulatorSynfinFlowPhaseHoldThird && after_stale.has_held_packet,
             "old-generation timer altered the replacement hold");
 
-    require(atomicLoadU32Relaxed(&env.line->refc) == 3, "replacement hold and timer references are unbalanced");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 3,
+            "replacement hold and timer references are unbalanced");
     cleanupTimedMessage(1);
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "timer cleanup leaked the record's retained reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1,
+            "timer cleanup leaked the record's retained reference");
     require(snapshotFlow(&env).phase == kIpManipulatorSynfinFlowPhasePassthrough,
             "target-worker timer cleanup did not fail open");
     require(captured_packet_count == before_stale + 1U, "target-worker timer cleanup did not release the held segment");
@@ -670,7 +673,8 @@ static void testDroppedScheduleReleasesHold(void)
     require(captured_packet_count == 3, "a rejected synfin hold schedule did not release the segment");
     require(flow.phase == kIpManipulatorSynfinFlowPhasePassthrough && ! flow.timer_armed && ! flow.has_held_packet,
             "a rejected synfin hold schedule left the flow held");
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "rejected synfin hold scheduling leaked a line reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1,
+            "rejected synfin hold scheduling leaked a line reference");
     destroyEnv(&env);
 }
 

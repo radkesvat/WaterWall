@@ -1,13 +1,12 @@
 #include "structure.h"
 
-void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void preconnectclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     preconnectclient_lstate_t *ls    = lineGetState(l, t);
     preconnectclient_spare_t  *spare = ls->spare;
     if (spare == NULL)
         return;
 
-    lineMarkEstablished(l);
     switch (spare->phase)
     {
     case kPreConnectClientSpareConnecting:
@@ -16,7 +15,7 @@ void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
     case kPreConnectClientSpareReady:
         return;
     case kPreConnectClientSpareActive:
-        tunnelPrevDownStreamEst(t, spare->application);
+        tunnelPrevDownstreamEst(t, spare->application);
         return;
     }
 }

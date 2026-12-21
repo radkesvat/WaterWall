@@ -22,12 +22,12 @@ tunnel_t *headerclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &headerclientTunnelUpStreamInit;
-    t->fnPayloadU = &headerclientTunnelUpStreamPayload;
+    t->fnInitU    = &headerclientTunnelUpstreamInit;
+    t->fnPayloadU = &headerclientTunnelUpstreamPayload;
     if (snapshot_header)
     {
-        t->fnFinU = &headerclientTunnelUpStreamFinish;
-        t->fnFinD = &headerclientTunnelDownStreamFinish;
+        t->fnFinishU = &headerclientTunnelUpstreamFinish;
+        t->fnFinishD = &headerclientTunnelDownstreamFinish;
     }
 
     *(headerclient_tstate_t *) tunnelGetState(t) = settings;

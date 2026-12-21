@@ -174,9 +174,9 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
     const halfduplexserver_lstate_t *download = lineGetState(ls->download_line, ls->download_tunnel);
     /* Both submissions wait behind this transport callback. Keep the
      * initial body on the service until it can observe feedback from Init. */
-    tunnelNextUpStreamInit(t, main);
+    tunnelNextUpstreamInit(t, main);
     if (download->transport_paused)
-        tunnelNextUpStreamPause(t, main);
+        tunnelNextUpstreamPause(t, main);
     halfduplexserverScheduleStartup(t, main);
 }
 
@@ -188,7 +188,7 @@ static void handlePipeToWorker(tunnel_t *t, line_t *l, sbuf_t *buf, wid_t target
         ls->upload_line = ls->download_line = NULL;
         ls->upload_tunnel = ls->download_tunnel = NULL;
         ls->state                               = kCsTransportMigrated;
-        discard pipeReplayUpStreamPieces(t, l, buf);
+        discard pipeReplayUpstreamPieces(t, l, buf);
         return;
     }
 
@@ -348,7 +348,7 @@ static void handleUploadInTable(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexs
     checkWaitingLimit(t, l, ls);
 }
 
-void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tunnel_t                  *owner = halfduplexserverOwner(t);
     halfduplexserver_tstate_t *ts    = tunnelGetState(owner);
@@ -446,11 +446,11 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 if (! main_ls->source_paused)
                 {
                     main_ls->source_paused = true;
-                    tunnelPrevDownStreamPause(t, l);
+                    tunnelPrevDownstreamPause(t, l);
                 }
                 return;
             }
-            tunnelNextUpStreamPayload(owner, main, buf);
+            tunnelNextUpstreamPayload(owner, main, buf);
         }
         else
         {

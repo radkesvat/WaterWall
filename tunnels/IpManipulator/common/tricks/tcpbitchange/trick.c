@@ -293,12 +293,12 @@ static void tcpbitchangetrickPayload(tunnel_t *t, line_t *l, sbuf_t **buf_ptr, b
     discard t;
 }
 
-void tcpbitchangetrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf)
+void tcpbitchangetrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf)
 {
     tcpbitchangetrickPayload(t, l, buf, true);
 }
 
-void tcpbitchangetrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf)
+void tcpbitchangetrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t **buf)
 {
     tcpbitchangetrickPayload(t, l, buf, false);
 }

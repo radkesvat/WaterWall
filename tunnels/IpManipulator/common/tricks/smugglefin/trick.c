@@ -401,7 +401,7 @@ static void smugglefintrickForwardRealFin(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
-    tunnelUpStreamPayload(state->trick_real_fin_upstream_tunnel, l, buf);
+    tunnelUpstreamPayload(state->trick_real_fin_upstream_tunnel, l, buf);
 }
 
 static void smugglefintrickFlushQueuedPackets(tunnel_t *t, line_t *l,
@@ -422,8 +422,8 @@ static void smugglefintrickFlushQueuedPackets(tunnel_t *t, line_t *l,
         // the affinity FIFO would let the next reverse packet overtake it.
         lineDeliverRoutedPayload(l,
                                  entry->direction == kIpManipulatorSmuggleFinQueueDirectionUpstream
-                                     ? ipmanipulatorUpStreamPayloadAfterAffinity
-                                     : ipmanipulatorDownStreamPayloadAfterSmuggleFin,
+                                     ? ipmanipulatorUpstreamPayloadAfterAffinity
+                                     : ipmanipulatorDownstreamPayloadAfterSmuggleFin,
                                  t,
                                  entry->buf,
                                  entry->route);
@@ -703,7 +703,7 @@ static void smugglefintrickRunHandoffMessage(void *worker_arg, void *arg1, void 
         ipmanipulatorFlowShardUnlock(shard);
     }
 
-    lineDeliverRoutedPayload(owner_line, ipmanipulatorDownStreamPayloadAfterSmuggleFin, t, buf, route);
+    lineDeliverRoutedPayload(owner_line, ipmanipulatorDownstreamPayloadAfterSmuggleFin, t, buf, route);
     if (! lineIsAlive(owner_line))
     {
         lineUnref(owner_line);
@@ -714,7 +714,7 @@ static void smugglefintrickRunHandoffMessage(void *worker_arg, void *arg1, void 
     lineUnref(owner_line);
 }
 
-bool smugglefintrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool smugglefintrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
@@ -906,7 +906,7 @@ bool smugglefintrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     return true;
 }
 
-bool smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool smugglefintrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 

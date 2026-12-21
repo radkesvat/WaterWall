@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void muxserverTunnelDownStreamResume(tunnel_t *t, line_t *child_l)
+void muxserverTunnelDownstreamResume(tunnel_t *t, line_t *child_l)
 {
     muxserver_tstate_t *ts_shutdown = tunnelGetState(t);
     if (muxserverAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))

@@ -6,10 +6,10 @@ static void resumeCarrier(void *user)
     kcpserverSetCarrierReadHold(session, false);
     sessionOutputResume(&session->output, session->service);
     if (session->carrier->carrier_read_holds == 0)
-        kcpserverRelayToCarrier(session->carrier, tunnelPrevDownStreamResume);
+        kcpserverRelayToCarrier(session->carrier, tunnelPrevDownstreamResume);
 }
 
-void kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void kcpserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind == kKcpServerService && ls->session != NULL);

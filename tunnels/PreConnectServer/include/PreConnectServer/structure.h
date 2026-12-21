@@ -31,17 +31,17 @@ void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
 void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void preconnectserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void preconnectserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void preconnectserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void preconnectserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void preconnectserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void preconnectserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void preconnectserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void preconnectserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void preconnectserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void preconnectserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void preconnectserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void preconnectserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void preconnectserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void preconnectserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectserverLinestateInitialize(preconnectserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void preconnectserverLinestateDestroy(tunnel_t *t, line_t *l);

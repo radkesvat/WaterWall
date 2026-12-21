@@ -92,9 +92,9 @@ static bridge_lstate_t *parserState(void)
 static void receive(sbuf_t *buf)
 {
 #ifdef TEST_PACKETS_TO_STREAM
-    tunnelPrevDownStreamPayload(f.next, f.stream_line, buf);
+    tunnelPrevDownstreamPayload(f.next, f.stream_line, buf);
 #else
-    tunnelNextUpStreamPayload(f.prev, f.stream_line, buf);
+    tunnelNextUpstreamPayload(f.prev, f.stream_line, buf);
 #endif
 }
 
@@ -171,7 +171,7 @@ static void ignoreReady(tunnel_t *t, line_t *line)
 static void drainInput(void)
 {
     unsigned turns = 0;
-    while (linePendingDispatchCount(f.stream_line) != 0 || linePendingDispatchCount(f.packet_line) != 0 ||
+    while (lineRunnableEventCount(f.stream_line) != 0 || lineRunnableEventCount(f.packet_line) != 0 ||
            (lineIsAlive(f.stream_line) &&
             (parserState()->read_input.draining || wloopDeferPending(&parserState()->read_input.wake))))
     {
@@ -250,9 +250,9 @@ static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         f.close_on_resume = true;
 #ifdef TEST_PACKETS_TO_STREAM
-        tunnelNextUpStreamResume(f.bridge, f.stream_line);
+        tunnelNextUpstreamResume(f.bridge, f.stream_line);
 #else
-        tunnelPrevDownStreamResume(f.bridge, f.stream_line);
+        tunnelPrevDownstreamResume(f.bridge, f.stream_line);
 #endif
         twfRequire(lineIsAlive(f.stream_line), "a different line nested inside a packet delivery");
     }
@@ -277,15 +277,15 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     f.prev->fnPayloadD = recordPacket;
     f.prev->fnResumeD    = ignoreReady;
     f.next->fnInitU      = ignoreReady;
-    f.next->fnFinU       = recordFinish;
+    f.next->fnFinishU    = recordFinish;
     f.next->fnPauseU     = recordPause;
     f.next->fnResumeU    = recordResume;
-    f.bridge->fnInitU    = packetstostreamTunnelUpStreamInit;
-    f.bridge->fnPayloadD = packetstostreamTunnelDownStreamPayload;
-    f.bridge->fnFinD     = packetstostreamTunnelDownStreamFinish;
+    f.bridge->fnInitU    = packetstostreamTunnelUpstreamInit;
+    f.bridge->fnPayloadD = packetstostreamTunnelDownstreamPayload;
+    f.bridge->fnFinishD  = packetstostreamTunnelDownstreamFinish;
     bridge_tstate_t *ts  = tunnelGetState(f.bridge);
     ts->transport_offer  = kAddressContextTransportBoth;
-    tunnelNextUpStreamInit(f.prev, f.packet_line);
+    tunnelNextUpstreamInit(f.prev, f.packet_line);
     discard wloopProcessEvents(f.env.loop, 0);
     f.stream_line = parserState()->line;
     twfRequire(f.stream_line != NULL, "the owner did not open a carrier");
@@ -293,18 +293,18 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     parserState()->recreation_queued = true; /* This fixture has no reconnect producer. */
 #else
     f.next->fnPayloadU = recordPacket;
-    f.prev->fnFinD       = recordFinish;
+    f.prev->fnFinishD    = recordFinish;
     f.prev->fnPauseD     = recordPause;
     f.prev->fnResumeD    = recordResume;
     f.prev->fnEstD       = ignoreReady;
-    f.bridge->fnInitU    = streamtopacketsTunnelUpStreamInit;
-    f.bridge->fnPayloadU = streamtopacketsTunnelUpStreamPayload;
-    f.bridge->fnFinU     = streamtopacketsTunnelUpStreamFinish;
+    f.bridge->fnInitU    = streamtopacketsTunnelUpstreamInit;
+    f.bridge->fnPayloadU = streamtopacketsTunnelUpstreamPayload;
+    f.bridge->fnFinishU  = streamtopacketsTunnelUpstreamFinish;
     twfRequire(streamtopacketsOwnershipInitialize(tunnelGetState(f.bridge)), "failed to initialize source registry");
     f.stream_line = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(f.stream_line), protocol);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.stream_line), protocol);
-    tunnelNextUpStreamInit(f.prev, f.stream_line);
+    tunnelNextUpstreamInit(f.prev, f.stream_line);
 #endif
 }
 

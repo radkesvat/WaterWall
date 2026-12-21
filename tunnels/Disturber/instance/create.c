@@ -2,9 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-static void disturberForwardUpStreamEst(tunnel_t *t, line_t *l)
+static void disturberForwardUpstreamEst(tunnel_t *t, line_t *l)
 {
-    tunnelNextUpStreamEst(t, l);
+    tunnelNextUpstreamEst(t, l);
 }
 
 tunnel_t *disturberTunnelCreate(node_t *node)
@@ -15,14 +15,14 @@ tunnel_t *disturberTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &disturberTunnelUpStreamInit;
-    t->fnEstU     = &disturberForwardUpStreamEst;
-    t->fnFinU     = &disturberTunnelUpStreamFinish;
-    t->fnPayloadU = &disturberTunnelUpStreamPayload;
+    t->fnInitU    = &disturberTunnelUpstreamInit;
+    t->fnEstU     = &disturberForwardUpstreamEst;
+    t->fnFinishU  = &disturberTunnelUpstreamFinish;
+    t->fnPayloadU = &disturberTunnelUpstreamPayload;
 
-    t->fnInitD    = &disturberTunnelDownStreamInit;
-    t->fnFinD     = &disturberTunnelDownStreamFinish;
-    t->fnPayloadD = &disturberTunnelDownStreamPayload;
+    t->fnInitD    = &disturberTunnelDownstreamInit;
+    t->fnFinishD  = &disturberTunnelDownstreamFinish;
+    t->fnPayloadD = &disturberTunnelDownstreamPayload;
 
     t->onWorkerStop = &disturberTunnelOnWorkerStop;
     t->onDestroy    = &disturberTunnelDestroy;

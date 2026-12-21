@@ -116,7 +116,7 @@ void authenticationclientOpenControlLine(tunnel_t *t)
     ts->control_line = line;
     mutexUnlock(&ts->control_mutex);
 
-    if (lineCallWithRef(line, tunnelNextUpStreamInit, t) && ts->control_line == line)
+    if (lineCallWithRef(line, tunnelNextUpstreamInit, t) && ts->control_line == line)
         authenticationclientAwaitControlWrites(t, line);
 }
 

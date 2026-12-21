@@ -179,12 +179,12 @@ CALLER_STOPS = [
 # still owns a buffer when chunk verification fails. Each branch must recycle
 # that buffer before calling its verdict helper.
 RECYCLE_BEFORE_VERDICT = [
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless", ("buf",)),
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadAfterAffinity",
+    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadStateless", ("buf",)),
+    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadAfterAffinity",
      ("buf", "chunk_buffer")),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketRequestPayload", ("buf",)),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketStatelessRequestPayload", ("buf",)),
-    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpStreamPayloadAfterAffinity", ("chunk_buffer",)),
+    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpstreamPayloadAfterAffinity", ("chunk_buffer",)),
 ]
 
 _CHUNK_FAILURE = re.compile(

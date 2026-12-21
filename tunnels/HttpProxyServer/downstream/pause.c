@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void httpproxyserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void httpproxyserverTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;

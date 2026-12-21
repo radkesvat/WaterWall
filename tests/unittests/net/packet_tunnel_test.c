@@ -35,7 +35,7 @@ static void recordCallback(tunnel_t *t, line_t *l, callback_kind_t kind)
     observed_tunnel = t;
     observed_line   = l;
     observed_holds  = l->lifetime_holds;
-    observed_refs   = atomicLoadU32Relaxed(&l->refc);
+    observed_refs   = atomicLoadU32Relaxed(&l->allocation_refs);
 }
 
 static void recordInit(tunnel_t *t, line_t *l)
@@ -69,8 +69,8 @@ static void installRecorders(tunnel_t *t)
     t->fnInitD   = recordInit;
     t->fnEstU    = recordEst;
     t->fnEstD    = recordEst;
-    t->fnFinU    = recordFinish;
-    t->fnFinD    = recordFinish;
+    t->fnFinishU = recordFinish;
+    t->fnFinishD = recordFinish;
     t->fnPauseU  = recordPause;
     t->fnPauseD  = recordPause;
     t->fnResumeU = recordResume;
@@ -93,16 +93,16 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {prev, packet_tunnel, next}, 3, true);
     line_t         *line  = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequirePacketHold(line);
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "new packet line lacks a single chain reference");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "new packet line lacks a single chain reference");
     const struct
     {
         callback_kind_t      kind;
         lifecycle_callback_t upstream, downstream;
-    } events[] = {{kCallbackInit, tunnelUpStreamInit, tunnelDownStreamInit},
-                  {kCallbackEst, tunnelUpStreamEst, tunnelDownStreamEst},
-                  {kCallbackPause, tunnelUpStreamPause, tunnelDownStreamPause},
-                  {kCallbackResume, tunnelUpStreamResume, tunnelDownStreamResume},
-                  {kCallbackFinish, tunnelUpStreamFin, tunnelDownStreamFin}};
+    } events[] = {{kCallbackInit, tunnelUpstreamInit, tunnelDownstreamInit},
+                  {kCallbackEst, tunnelUpstreamEst, tunnelDownstreamEst},
+                  {kCallbackPause, tunnelUpstreamPause, tunnelDownstreamPause},
+                  {kCallbackResume, tunnelUpstreamResume, tunnelDownstreamResume},
+                  {kCallbackFinish, tunnelUpstreamFinish, tunnelDownstreamFinish}};
     // Both Init directions and both Finish directions reuse the very same line.
     for (unsigned bypass = 0; bypass < 2; ++bypass)
     {
@@ -123,15 +123,15 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
                             lineCanStartWork(line, packet_tunnel) == ! bypass,
                         "packet lifecycle event changed the bypass");
                 twfRequirePacketHold(line);
-                require(atomicLoadU32Relaxed(&line->refc) == 1 && linePendingDispatchCount(line) == 0,
+                require(atomicLoadU32Relaxed(&line->allocation_refs) == 1 && lineRunnableEventCount(line) == 0,
                         "packet delivery retained a queue entry or physical reference");
             }
         }
     }
 
-    require(packet_tunnel->fnPayloadU != tunnelDefaultUpStreamPayload,
+    require(packet_tunnel->fnPayloadU != tunnelDefaultUpstreamPayload,
             "packet tunnel unexpectedly inherited the upstream payload pass-through");
-    require(packet_tunnel->fnPayloadD != tunnelDefaultDownStreamPayload,
+    require(packet_tunnel->fnPayloadD != tunnelDefaultDownstreamPayload,
             "packet tunnel unexpectedly inherited the downstream payload pass-through");
 
     twfChainDestroy(chain);

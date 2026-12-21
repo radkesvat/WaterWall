@@ -68,19 +68,19 @@ tunnel_t *ptcTunnelCreate(node_t *node)
     ptc_tstate_t *ts       = tunnelGetState(t);
     const cJSON  *settings = node->node_settings_json;
 
-    t->fnInitU    = &ptcTunnelUpStreamInit;
-    t->fnPayloadU = &ptcTunnelUpStreamPayload;
+    t->fnInitU    = &ptcTunnelUpstreamInit;
+    t->fnPayloadU = &ptcTunnelUpstreamPayload;
     // The packet adapter on the prev side only sends upstream Init/Payload on the packet
     // line; Est/Finish/Pause/Resume are never expected there, so wire them as guards.
 
-    t->fnFinU     = &ptcTunnelUpStreamFinish;
-    t->fnPauseU   = &ptcTunnelUpStreamPause;
-    t->fnResumeU  = &ptcTunnelUpStreamResume;
-    t->fnPayloadD = &ptcTunnelDownStreamPayload;
-    t->fnFinD     = &ptcTunnelDownStreamFinish;
-    t->fnEstD     = &ptcTunnelDownStreamEst;
-    t->fnPauseD   = &ptcTunnelDownStreamPause;
-    t->fnResumeD  = &ptcTunnelDownStreamResume;
+    t->fnFinishU  = &ptcTunnelUpstreamFinish;
+    t->fnPauseU   = &ptcTunnelUpstreamPause;
+    t->fnResumeU  = &ptcTunnelUpstreamResume;
+    t->fnPayloadD = &ptcTunnelDownstreamPayload;
+    t->fnFinishD  = &ptcTunnelDownstreamFinish;
+    t->fnEstD     = &ptcTunnelDownstreamEst;
+    t->fnPauseD   = &ptcTunnelDownstreamPause;
+    t->fnResumeD  = &ptcTunnelDownstreamResume;
 
     t->onStart          = &ptcTunnelOnStart;
     t->onQuiesceRequest = &ptcTunnelOnQuiesceRequest;
@@ -126,7 +126,7 @@ tunnel_t *ptcTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->input_affinity = packetAffinityCreate(t, ptcTunnelUpStreamPayloadAfterAffinity);
+    ts->input_affinity = packetAffinityCreate(t, ptcTunnelUpstreamPayloadAfterAffinity);
     if (ts->input_affinity == NULL)
     {
         mutexDestroy(&ts->dns_lock);

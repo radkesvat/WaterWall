@@ -19,7 +19,7 @@ static bool testerclientInferPacketChunkIndex(tunnel_t *t, sbuf_t *buf, uint8_t 
     return false;
 }
 
-static void testerclientTunnelDownStreamPayloadStateless(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void testerclientTunnelDownstreamPayloadStateless(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerclient_lstate_t *ls          = lineGetState(l, t);
     uint32_t               bad_offset  = 0;
@@ -96,7 +96,7 @@ static void testerclientTunnelDownStreamPayloadStateless(tunnel_t *t, line_t *l,
     }
 }
 
-void testerclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerclient_tstate_t *ts = tunnelGetState(t);
     if (ts->downstream_affinity != NULL)
@@ -104,10 +104,10 @@ void testerclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         packetAffinityForward(ts->downstream_affinity, l, buf);
         return;
     }
-    testerclientTunnelDownStreamPayloadAfterAffinity(t, l, buf);
+    testerclientTunnelDownstreamPayloadAfterAffinity(t, l, buf);
 }
 
-void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerclientTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerclient_lstate_t *ls = lineGetState(l, t);
     testerclient_tstate_t *ts = tunnelGetState(t);
@@ -122,7 +122,7 @@ void testerclientTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
     {
         if (ts->packet_stateless)
         {
-            testerclientTunnelDownStreamPayloadStateless(t, l, buf);
+            testerclientTunnelDownstreamPayloadStateless(t, l, buf);
             return;
         }
 

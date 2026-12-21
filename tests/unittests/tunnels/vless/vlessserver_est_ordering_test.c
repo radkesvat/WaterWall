@@ -19,15 +19,15 @@ static void applicationInput(est_fixture_t *f, char byte)
     vlessserver_lstate_t *ls       = lineGetState(f->line, f->node);
     uint8_t               framed[] = {0, 1, (uint8_t) byte};
     bool                  udp      = ls->phase == kVlessServerPhaseUdp;
-    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, udp ? framed : framed + 2, udp ? 3 : 1));
+    tunnelUpstreamPayload(f->node, f->line, estBytes(f->line, udp ? framed : framed + 2, udp ? 3 : 1));
 }
 
 static void nestedFromEst(est_fixture_t *f, line_t *l)
 {
     f->on_est = NULL; /* Inject one nested notification; continuing TCP forwards it. */
-    tunnelDownStreamEst(f->node, backendLine(f));
-    tunnelDownStreamPayload(f->node, backendLine(f), estBytes(l, "Y", 1));
-    tunnelUpStreamPause(f->node, l);
+    tunnelDownstreamEst(f->node, backendLine(f));
+    tunnelDownstreamPayload(f->node, backendLine(f), estBytes(l, "Y", 1));
+    tunnelUpstreamPause(f->node, l);
     applicationInput(f, 'B');
 }
 
@@ -35,22 +35,22 @@ static void nestedFromInput(est_fixture_t *f, line_t *l)
 {
     f->on_up = NULL;
     applicationInput(f, 'C');
-    tunnelDownStreamPayload(f->node, l, estBytes(l, "Z", 1));
+    tunnelDownstreamPayload(f->node, l, estBytes(l, "Z", 1));
 }
 
 static void initReplyThenEst(est_fixture_t *f, line_t *l)
 {
-    tunnelDownStreamPayload(f->node, l, estBytes(l, "X", 1));
+    tunnelDownstreamPayload(f->node, l, estBytes(l, "X", 1));
     twfRequire(f->est_count == 0, "VlessServer synthesized Est from pre-Est reply");
-    twfRequire(tunnelIsActiveForLine(f->node, l), "VlessServer turned transparent before backend Init returned");
-    tunnelDownStreamEst(f->node, l);
+    twfRequire(tunnelIsEnabledForLine(f->node, l), "VlessServer turned transparent before backend Init returned");
+    tunnelDownstreamEst(f->node, l);
     if (lineIsAlive(l))
-        tunnelDownStreamEst(f->node, l);
+        tunnelDownstreamEst(f->node, l);
 }
 
 static void initEst(est_fixture_t *f, line_t *l)
 {
-    tunnelDownStreamEst(f->node, l);
+    tunnelDownstreamEst(f->node, l);
 }
 
 static void backendLoss(tunnel_t *t, line_t *l)
@@ -67,16 +67,16 @@ static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
     /* A resolved signal lets an owner callback trigger real peer loss
      * on that endpoint's line, including an independently owned backend. */
     f->next->fnPauseD        = backendLoss;
-    f->node->fnInitU         = vlessserverTunnelUpStreamInit;
-    f->node->fnPayloadU      = vlessserverTunnelUpStreamPayload;
-    f->node->fnFinU          = vlessserverTunnelUpStreamFinish;
-    f->node->fnPauseU        = vlessserverTunnelUpStreamPause;
-    f->node->fnResumeU       = vlessserverTunnelUpStreamResume;
-    f->node->fnEstD          = vlessserverTunnelDownStreamEst;
-    f->node->fnPayloadD      = vlessserverTunnelDownStreamPayload;
-    f->node->fnFinD          = vlessserverTunnelDownStreamFinish;
-    f->node->fnPauseD        = vlessserverTunnelDownStreamPause;
-    f->node->fnResumeD       = vlessserverTunnelDownStreamResume;
+    f->node->fnInitU         = vlessserverTunnelUpstreamInit;
+    f->node->fnPayloadU      = vlessserverTunnelUpstreamPayload;
+    f->node->fnFinishU       = vlessserverTunnelUpstreamFinish;
+    f->node->fnPauseU        = vlessserverTunnelUpstreamPause;
+    f->node->fnResumeU       = vlessserverTunnelUpstreamResume;
+    f->node->fnEstD          = vlessserverTunnelDownstreamEst;
+    f->node->fnPayloadD      = vlessserverTunnelDownstreamPayload;
+    f->node->fnFinishD       = vlessserverTunnelDownstreamFinish;
+    f->node->fnPauseD        = vlessserverTunnelDownstreamPause;
+    f->node->fnResumeD       = vlessserverTunnelDownstreamResume;
     vlessserver_tstate_t *ts = tunnelGetState(f->node);
     memoryZero(user, sizeof(*user));
     memorySet(user->uuid, 0x42, sizeof(user->uuid));
@@ -85,7 +85,7 @@ static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
     ts->allow_connect = true;
     ts->allow_udp     = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
-    tunnelUpStreamInit(f->node, f->line);
+    tunnelUpstreamInit(f->node, f->line);
 }
 
 static void sendRequest(est_fixture_t *f, const vlessserver_user_t *user, bool udp)
@@ -101,7 +101,7 @@ static void sendRequest(est_fixture_t *f, const vlessserver_user_t *user, bool u
     request[26] = udp ? 0 : 'A';
     request[27] = 1;
     request[28] = 'A';
-    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, request, udp ? 29 : 27));
+    tunnelUpstreamPayload(f->node, f->line, estBytes(f->line, request, udp ? 29 : 27));
 }
 
 static void closeFixture(est_fixture_t *f)
@@ -120,7 +120,7 @@ static void testEarlyReplyAndEstOrdering(bool udp, bool early_reply)
     f.on_est  = nestedFromEst;
     f.on_up   = nestedFromInput;
     if (early_reply)
-        tunnelUpStreamPause(f.node, f.line); /* Est runs after Init has replayed this hold. */
+        tunnelUpstreamPause(f.node, f.line); /* Est runs after Init has replayed this hold. */
     sendRequest(&f, &user, udp);
     twfRequire(f.est_count == (udp ? 1U : 2U + early_reply) && f.init_count == 1,
                "VlessServer suppressed repeated TCP Est or duplicated UDP association Est");
@@ -132,8 +132,8 @@ static void testEarlyReplyAndEstOrdering(bool udp, bool early_reply)
     size_t first_reply = udp ? 5 : 3;
     if (udp)
     {
-        twfRequire(tunnelIsActiveForLine(f.node, f.line), "VlessServer lost its UDP association");
-        tunnelUpStreamResume(f.node, f.line);
+        twfRequire(tunnelIsEnabledForLine(f.node, f.line), "VlessServer lost its UDP association");
+        tunnelUpstreamResume(f.node, f.line);
     }
     const uint8_t  tcp_expected[] = {0, 0, 'X', 'Z', 'Y'};
     const uint8_t  udp_expected[] = {0, 0, 0, 1, 'X', 0, 1, 'Z', 0, 1, 'Y'};
@@ -178,13 +178,13 @@ static void observeReplyResume(tunnel_t *t, line_t *l)
 static void pauseFromFirstDrainedReply(est_fixture_t *f, line_t *l)
 {
     f->on_down = NULL;
-    tunnelUpStreamPause(f->node, l);
+    tunnelUpstreamPause(f->node, l);
 }
 
 static void queueUdpRepliesThenPause(est_fixture_t *f, line_t *l)
 {
-    tunnelDownStreamPayload(f->node, backendLine(f), estBytes(l, "B", 1));
-    tunnelDownStreamPayload(f->node, backendLine(f), estBytes(l, "C", 1));
+    tunnelDownstreamPayload(f->node, backendLine(f), estBytes(l, "B", 1));
+    tunnelDownstreamPayload(f->node, backendLine(f), estBytes(l, "C", 1));
     pauseFromFirstDrainedReply(f, l);
 }
 
@@ -196,14 +196,14 @@ static void testUdpResponsePausesOnReentry(void)
     sendRequest(&f, &user, true);
 
     f.on_down = queueUdpRepliesThenPause;
-    tunnelDownStreamPayload(f.node, backendLine(&f), estBytes(f.line, "A", 1));
+    tunnelDownstreamPayload(f.node, backendLine(&f), estBytes(f.line, "A", 1));
     const uint8_t expected[] = {0, 0, 0, 1, 'A', 0, 1, 'B', 0, 1, 'C'};
     /* B and C were submitted on the backend before the receiver's
      * opposite-direction Pause. They retain their admitted FIFO positions. */
     twfRequire(f.down_len == sizeof(expected) && memoryCompare(f.down, expected, sizeof(expected)) == 0 &&
                    f.pause_count == 1,
                "VlessServer lost admitted replies or the queued receiver Pause");
-    tunnelUpStreamResume(f.node, f.line);
+    tunnelUpstreamResume(f.node, f.line);
     twfRequire(f.down_len == sizeof(expected), "VlessServer replayed admitted replies on Resume");
     closeFixture(&f);
 }
@@ -211,23 +211,23 @@ static void testUdpResponsePausesOnReentry(void)
 static void queuePausedReplyFromEst(est_fixture_t *f, line_t *l)
 {
     f->on_est = NULL;
-    tunnelUpStreamPause(f->node, l);
-    tunnelDownStreamPayload(f->node, l, estBytes(l, "X", 1));
+    tunnelUpstreamPause(f->node, l);
+    tunnelDownstreamPayload(f->node, l, estBytes(l, "X", 1));
     if (queue_second_reply)
-        tunnelDownStreamPayload(f->node, l, estBytes(l, "Y", 1));
+        tunnelDownstreamPayload(f->node, l, estBytes(l, "Y", 1));
 }
 
 static void replyDuringEst(est_fixture_t *f, line_t *l)
 {
     f->on_est           = NULL;
     line_t      *target = backendLine(f);
-    const size_t before = linePendingDispatchCount(target);
-    tunnelDownStreamPayload(f->node, target, estBytes(l, "X", 1));
+    const size_t before = lineRunnableEventCount(target);
+    tunnelDownstreamPayload(f->node, target, estBytes(l, "X", 1));
     const vlessserver_lstate_t *ls = lineGetState(l, f->node);
-    twfRequire(linePendingDispatchCount(target) == before + 1 && f->down_len == 0 && ! ls->response_sent,
+    twfRequire(lineRunnableEventCount(target) == before + 1 && f->down_len == 0 && ! ls->response_sent,
                "reply reached VlessServer before the Est receiver returned");
-    tunnelDownStreamEst(f->node, target);
-    tunnelUpStreamResume(f->node, l);
+    tunnelDownstreamEst(f->node, target);
+    tunnelUpstreamResume(f->node, l);
 }
 
 static void testReplyDuringEst(bool udp)
@@ -239,7 +239,7 @@ static void testReplyDuringEst(bool udp)
     f.on_est       = replyDuringEst;
     line_t *target = backendLine(&f);
     twfRequire((target != f.line) == udp, "Est fixture selected the wrong backend line");
-    tunnelDownStreamEst(f.node, target);
+    tunnelDownstreamEst(f.node, target);
     const uint8_t tcp_reply[] = {0, 0, 'X'};
     const uint8_t udp_reply[] = {0, 0, 0, 1, 'X'};
     twfRequire(f.up_len == 1 && f.up[0] == 'A' && f.est_count == (udp ? 1U : 2U) &&
@@ -262,29 +262,29 @@ static void testTcpResponseDrainsThroughPause(bool second_reply)
     reply_backend_paused  = false;
     reply_backend_resumes = 0;
     sendRequest(&f, &user, false);
-    twfRequire(tunnelIsActiveForLine(f.node, f.line), "VlessServer turned transparent before its response header");
+    twfRequire(tunnelIsEnabledForLine(f.node, f.line), "VlessServer turned transparent before its response header");
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpStreamPause(f.node, f.line);
-        tunnelDownStreamPause(f.node, f.line);
+        tunnelUpstreamPause(f.node, f.line);
+        tunnelDownstreamPause(f.node, f.line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpStreamResume(f.node, f.line);
-        tunnelDownStreamResume(f.node, f.line);
+        tunnelUpstreamResume(f.node, f.line);
+        tunnelDownstreamResume(f.node, f.line);
     }
     twfRequire(f.pause_count == 4 && reply_backend_resumes == 4,
                "VlessServer suppressed repeated TCP Pause or Resume before handoff");
     f.on_est  = queuePausedReplyFromEst;
     f.on_down = pauseFromFirstDrainedReply;
-    tunnelDownStreamEst(f.node, f.line);
+    tunnelDownstreamEst(f.node, f.line);
     const uint8_t expected[] = {0, 0, 'X', 'Y'};
     twfRequire(f.down_len == sizeof(expected) - ! second_reply && memoryCompare(f.down, expected, f.down_len) == 0 &&
                    reply_backend_paused && reply_backend_resumes == 4,
                "VlessServer response ordering waited for Resume or overrode nested Pause");
     twfRequire(tunnelIsTransparentForLine(f.node, f.line), "VlessServer retained settled response state during Pause");
     twfRequireLineStateZeroed(f.line, f.node, "VlessServer retained state after handoff");
-    tunnelUpStreamResume(f.node, f.line);
+    tunnelUpstreamResume(f.node, f.line);
     twfRequire(! reply_backend_paused && reply_backend_resumes == 5,
                "transparent VlessServer did not forward the later receiver Resume");
     closeFixture(&f);
@@ -312,7 +312,7 @@ static void testCloseDuringEst(void)
 static void finishBackendFromEst(est_fixture_t *f, line_t *l)
 {
     discard l;
-    tunnelDownStreamPause(f->next, backendLine(f));
+    tunnelDownstreamPause(f->next, backendLine(f));
 }
 
 static void testBackendFinishDuringEst(void)
@@ -324,18 +324,18 @@ static void testBackendFinishDuringEst(void)
     line_t *backend = backendLine(&f);
     lineRef(backend);
     f.on_est = finishBackendFromEst;
-    tunnelDownStreamEst(f.node, backend);
+    tunnelDownstreamEst(f.node, backend);
     twfRequire(! lineIsAlive(backend) && lineIsAlive(f.line) && f.est_count == 1,
                "VlessServer backend Finish during Est did not preserve the client association");
     lineUnref(backend);
     twfRequire(lineCanStartWork(f.line, f.node), "backend Finish stranded client reply admission");
     f.on_init = initEst;
     applicationInput(&f, 'B');
-    tunnelDownStreamPayload(f.node, backendLine(&f), estBytes(f.line, "X", 1));
+    tunnelDownstreamPayload(f.node, backendLine(&f), estBytes(f.line, "X", 1));
     const uint8_t expected[] = {0, 0, 0, 1, 'X'};
     twfRequire(f.est_count == 1 && f.init_count == 2 && f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0 &&
                    f.down_len == sizeof(expected) && memoryCompare(f.down, expected, sizeof(expected)) == 0 &&
-                   linePendingDispatchCount(f.line) == 0,
+                   lineRunnableEventCount(f.line) == 0,
                "VlessServer replacement backend could not deliver replies after Est callback Finish");
     closeFixture(&f);
 }
@@ -352,7 +352,7 @@ static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
 
 static void overflowResponseBytes(est_fixture_t *f, line_t *l)
 {
-    tunnelUpStreamPause(f->node, l);
+    tunnelUpstreamPause(f->node, l);
     sbuf_t *large = bufferpoolGetBestFit(lineGetBufferPool(l), kVlessServerMaxPendingBytes + 1, 16);
     sbufSetLength(large, kVlessServerMaxPendingBytes + 1);
     submitOversizedResponse(f, l, large);
@@ -400,7 +400,7 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
     f.on_init = initEst;
     if (close)
         f.next->fnPauseU = closeOnReplayedPause;
-    tunnelUpStreamPause(f.node, f.line);
+    tunnelUpstreamPause(f.node, f.line);
     twfRequire(f.pause_count == 0, "VlessServer sent Pause before backend Init");
     sendRequest(&f, &user, udp);
     twfRequire(f.pause_count == 1 && f.est_count == 1,
@@ -439,9 +439,9 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
                            memoryCompare(f.up, "AB", 2) == 0,
                        "VlessServer recreated backend lost Pause, input, or client Est identity");
         }
-        tunnelUpStreamResume(f.node, f.line);
+        tunnelUpstreamResume(f.node, f.line);
         twfRequire(f.down_len == 0, "VlessServer Resume emitted a standalone response header");
-        tunnelDownStreamPayload(f.node, backendLine(&f), estBytes(f.line, "X", 1));
+        tunnelDownstreamPayload(f.node, backendLine(&f), estBytes(f.line, "X", 1));
         const uint8_t expected_tcp[] = {0, 0, 'X'};
         const uint8_t expected_udp[] = {0, 0, 0, 1, 'X'};
         twfRequire(f.down_len == (udp ? sizeof(expected_udp) : sizeof(expected_tcp)) &&
@@ -470,14 +470,14 @@ static void testUdpSplitLengthPrefix(bool empty_frame)
     split_udp_payload_count = 0;
     f.on_up                 = countSplitUdpPayload;
     const uint8_t prefix[]  = {0};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, prefix, sizeof(prefix)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, prefix, sizeof(prefix)));
     vlessserver_lstate_t *ls = lineGetState(f.line, f.node);
     twfRequire(lineIsAlive(f.line) && f.up_len == 1 && split_udp_payload_count == 0 &&
                    bufferreaderLength(&ls->reader) == 1,
                "VlessServer did not retain an incomplete UDP length prefix");
     if (empty_frame)
     {
-        tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, prefix, sizeof(prefix)));
+        tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, prefix, sizeof(prefix)));
         twfRequire(lineIsAlive(f.line) && f.down_finish_count == 0 && f.up_finish_count == 0 && f.up_len == 1 &&
                        split_udp_payload_count == 1,
                    "VlessServer did not deliver exactly one split empty UDP datagram");
@@ -493,16 +493,16 @@ static void testUdpSplitLengthPrefix(bool empty_frame)
         return;
     }
     const uint8_t partial_body[] = {2, 'B'};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, partial_body, sizeof(partial_body)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, partial_body, sizeof(partial_body)));
     twfRequire(f.up_len == 1 && bufferreaderLength(&ls->reader) == 3,
                "VlessServer released a split UDP frame before its body completed");
     const uint8_t completed_batch[] = {'C', 0, 1, 'D', 0};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, completed_batch, sizeof(completed_batch)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, completed_batch, sizeof(completed_batch)));
     twfRequire(lineIsAlive(f.line) && f.up_len == 4 && memoryCompare(f.up, "ABCD", 4) == 0 &&
                    bufferreaderLength(&ls->reader) == 1,
                "VlessServer lost complete UDP records or their incomplete suffix");
     const uint8_t final_frame[] = {1, 'E'};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, final_frame, sizeof(final_frame)));
+    tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, final_frame, sizeof(final_frame)));
     twfRequire(f.up_len == 5 && memoryCompare(f.up, "ABCDE", 5) == 0 && bufferreaderLength(&ls->reader) == 0,
                "VlessServer failed to resume the retained UDP prefix");
     closeFixture(&f);

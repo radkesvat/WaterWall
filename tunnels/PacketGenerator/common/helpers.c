@@ -521,7 +521,7 @@ static void packetgeneratorSendReadyPackets(void *userdata)
          * Publish progress before a receiver can pause or stop this worker. */
         slot->timer             = NULL;
         slot->next_packet_index = current_index + 1U;
-        if (! lineCallWithRefWithBuf(slot->line, tunnelNextUpStreamPayload, slot->tunnel, buf))
+        if (! lineCallWithRefWithBuf(slot->line, tunnelNextUpstreamPayload, slot->tunnel, buf))
         {
             LOGF("PacketGenerator: worker packet line died during payload send");
             abortProgramNow(1);

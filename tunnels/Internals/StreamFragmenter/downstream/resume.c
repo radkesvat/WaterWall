@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void streamfragmenterTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void streamfragmenterTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
     const bool                 paused = ls->next_paused;
@@ -9,7 +9,7 @@ void streamfragmenterTunnelDownStreamResume(tunnel_t *t, line_t *l)
     if (tunnelFeedbackPending(&ls->handoff))
         ls->source_paused = true;
     if (! ls->source_paused)
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     if (paused && ls->head && ! ls->waiting_for_est && ! ls->timer)
         streamfragmenterYieldDrain(ls);
 }

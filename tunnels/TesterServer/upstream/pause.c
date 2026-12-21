@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void testerserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
 

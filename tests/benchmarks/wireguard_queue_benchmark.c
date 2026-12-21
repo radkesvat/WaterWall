@@ -116,7 +116,7 @@ static void pumpWorker(bench_env_t *env, wid_t wid)
     {
         sbuf_t *resp            = env->handshake_response;
         env->handshake_response = NULL;
-        tunnelDownStreamPayload(env->client, env->state->carrier, resp);
+        tunnelDownstreamPayload(env->client, env->state->carrier, resp);
         for (int i = 0; i < 8; ++i)
             discard wloopProcessEvents(env->loops[0], 0);
     }
@@ -466,7 +466,7 @@ static void benchSetup(bench_env_t *env)
     env->carrier_sink             = tunnelCreate(NULL, 0, 0);
     env->carrier_sink->fnInitU    = carrierSinkInit;
     env->carrier_sink->fnPayloadU = carrierSinkPayload;
-    env->carrier_sink->fnFinU     = carrierSinkFinish;
+    env->carrier_sink->fnFinishU  = carrierSinkFinish;
 
     tunnelBind(env->prev_sink, env->client);
     tunnelBind(env->client, env->carrier_sink);
@@ -495,14 +495,14 @@ static void benchSetup(bench_env_t *env)
     env->client->onStart(env->client);
     line_t *input = tunnelchainGetWorkerPacketLine(env->chain, 1);
     testWorkerBindWID(1);
-    tunnelUpStreamPayload(env->client, input, makeInnerPayload(env->pools[1], 0, env->pad_left, 0, 64));
+    tunnelUpstreamPayload(env->client, input, makeInnerPayload(env->pools[1], 0, env->pad_left, 0, 64));
     testWorkerBindWID(0);
     pumpWorker(env, 0);
     if (env->handshake_response != NULL)
     {
         sbuf_t *resp            = env->handshake_response;
         env->handshake_response = NULL;
-        tunnelDownStreamPayload(env->client, env->state->carrier, resp);
+        tunnelDownstreamPayload(env->client, env->state->carrier, resp);
         pumpWorker(env, 0);
     }
     benchRequire(wireguardCommonPeerCanSend(env->state->engine.first_peer) && env->state->pending_count == 0,
@@ -595,7 +595,7 @@ static void runSteadyWorkload(bench_env_t *env, uint32_t packet_len, uint64_t wa
     {
         testWorkerBindWID(1);
         for (unsigned b = 0; b < kBenchBatchSize; ++b)
-            tunnelUpStreamPayload(
+            tunnelUpstreamPayload(
                 env->client, input, makeInnerPayload(env->pools[1], 0, env->pad_left, seq++, packet_len));
         testWorkerBindWID(0);
         pumpWorker(env, 0);
@@ -630,7 +630,7 @@ static void runSteadyWorkload(bench_env_t *env, uint32_t packet_len, uint64_t wa
         for (unsigned b = 0; b < kBenchBatchSize; ++b)
         {
             const unsigned before_cnt = (unsigned) atomicLoad(&env->state->dispatch.count);
-            tunnelUpStreamPayload(
+            tunnelUpstreamPayload(
                 env->client, input, makeInnerPayload(env->pools[1], 0, env->pad_left, seq++, packet_len));
             ++offered;
             const unsigned after_cnt   = (unsigned) atomicLoad(&env->state->dispatch.count);
@@ -723,7 +723,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         resetCapture(&env->capture, 0, batch_packets, packet_len, true);
 
         testWorkerBindWID(0);
-        tunnelPrevDownStreamPause(env->carrier_sink, env->state->carrier);
+        tunnelPrevDownstreamPause(env->carrier_sink, env->state->carrier);
         const uint64_t pause_ns = benchNowNs();
 
         uint32_t disp_drops_in_cycle = 0;
@@ -731,7 +731,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         for (uint32_t seq = 0; seq < batch_packets; ++seq)
         {
             const unsigned before_cnt = (unsigned) atomicLoad(&env->state->dispatch.count);
-            tunnelUpStreamPayload(
+            tunnelUpstreamPayload(
                 env->client, input, makeInnerPayload(env->pools[1], tier_request, env->pad_left, seq, packet_len));
             ++total_offered;
             const unsigned after_cnt   = (unsigned) atomicLoad(&env->state->dispatch.count);
@@ -763,7 +763,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         }
 
         const uint64_t resume_ns = benchNowNs();
-        tunnelPrevDownStreamResume(env->carrier_sink, env->state->carrier);
+        tunnelPrevDownstreamResume(env->carrier_sink, env->state->carrier);
         pumpWorker(env, 0);
 
         const uint64_t deadline_ns = resume_ns + (uint64_t) kBenchDrainTimeoutMs * UINT64_C(1000000);

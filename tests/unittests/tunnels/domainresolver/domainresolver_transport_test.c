@@ -116,9 +116,9 @@ static void observeInit(tunnel_t *next, line_t *line)
         return;
     }
     if (init_establishes)
-        tunnelPrevDownStreamEst(next, line);
+        tunnelPrevDownstreamEst(next, line);
     if (init_pauses)
-        tunnelPrevDownStreamPause(next, line);
+        tunnelPrevDownstreamPause(next, line);
 }
 
 static void observeFinish(tunnel_t *next, line_t *line)
@@ -193,10 +193,10 @@ static void answerQuery(tunnel_t *next, line_t *line, const uint8_t *query, size
         memoryCopy(wire + end, record, sizeof(record));
     }
     if (tcp && inject_empty_tcp)
-        tunnelPrevDownStreamPayload(next, line, makeInput(line, 0, 0));
-    tunnelPrevDownStreamPayload(next, line, answer);
+        tunnelPrevDownstreamPayload(next, line, makeInput(line, 0, 0));
+    tunnelPrevDownstreamPayload(next, line, answer);
     if (tcp && inject_empty_tcp)
-        tunnelPrevDownStreamPayload(next, line, makeInput(line, 0, 0));
+        tunnelPrevDownstreamPayload(next, line, makeInput(line, 0, 0));
 }
 
 static void observeWrite(tunnel_t *next, line_t *line, sbuf_t *buf)
@@ -233,7 +233,7 @@ static void installEgress(tunnel_t *next)
 {
     next->fnInitU    = observeInit;
     next->fnPayloadU = observeWrite;
-    next->fnFinU     = observeFinish;
+    next->fnFinishU  = observeFinish;
     next->fnPauseU   = observePause;
     next->fnResumeU  = observeResume;
 }
@@ -360,8 +360,8 @@ static void testUdpResume(tunnel_t *next, const asyncdns_options_t *options, boo
         line_t *companion   = lineCreateForTunnel(resolver, 0);
         queued_transport    = transport;
         resolver->fnResumeD = testQueuedFeedback;
-        tunnelDownStreamResume(resolver, companion);
-        resolver->fnResumeD = domainresolverTunnelDownStreamResume;
+        tunnelDownstreamResume(resolver, companion);
+        resolver->fnResumeD = domainresolverTunnelDownstreamResume;
         queued_transport    = NULL;
         tunnelCloseFrom(resolver, companion, NULL);
     }
@@ -374,7 +374,7 @@ static void testUdpResume(tunnel_t *next, const asyncdns_options_t *options, boo
     twfRequire(observed_line != NULL && writes == initial_writes, "UDP query escaped an Init-time Pause");
     dnsTransportProcess(transport);
     twfRequire(writes == initial_writes && results == initial_results, "paused UDP processing made progress");
-    tunnelPrevDownStreamResume(next, observed_line);
+    tunnelPrevDownstreamResume(next, observed_line);
     // Real c-ares buffers the blocked datagrams. No timeout, new request or direct
     // socket-send call is allowed to rescue them after the producer resumes.
     dnsTransportProcess(transport);
@@ -417,15 +417,15 @@ static void testEarlyTcpQuery(tunnel_t *next, const asyncdns_options_t *options,
     {
         dnsTransportProcess(transport);
         twfRequire(writes == initial_writes && results == initial_results, "TCP query escaped an Init-time Pause");
-        tunnelPrevDownStreamResume(next, observed_line);
+        tunnelPrevDownstreamResume(next, observed_line);
     }
     for (unsigned i = 0; i < 8 && results == initial_results; ++i)
         twfRequire(wloopProcessEvents(transport->resolver.loop, 5) >= 0, "TCP DNS event-loop dispatch failed");
     twfRequire(writes > initial_writes && results == initial_results + 1, "TCP DNS query waited for Est");
 
     const unsigned completed_writes = writes;
-    tunnelPrevDownStreamEst(next, observed_line);
-    tunnelPrevDownStreamEst(next, observed_line);
+    tunnelPrevDownstreamEst(next, observed_line);
+    tunnelPrevDownstreamEst(next, observed_line);
     dnsTransportProcess(transport);
     twfRequire(transport->sockets->transport_established && writes == completed_writes &&
                    results == initial_results + 1,
@@ -514,11 +514,11 @@ static bool    queue_peer_finish;
 
 static void queueBeforeClose(tunnel_t *next, line_t *line)
 {
-    tunnelDownStreamPause(resolver, close_companion);
+    tunnelDownstreamPause(resolver, close_companion);
     twfRequire(lineCanStartWork(line, resolver), "companion close ran inside the DNS callback");
-    tunnelPrevDownStreamEst(next, line);
-    tunnelPrevDownStreamPayload(next, line, makeInput(line, 1, 'X'));
-    tunnelPrevDownStreamResume(next, line);
+    tunnelPrevDownstreamEst(next, line);
+    tunnelPrevDownstreamPayload(next, line, makeInput(line, 1, 'X'));
+    tunnelPrevDownstreamResume(next, line);
     if (queue_peer_finish)
         tunnelCloseFrom(next, line, NULL);
 }
@@ -576,14 +576,14 @@ static void testOwnedPreparation(tunnel_t *next, const asyncdns_options_t *optio
         ares_socket_t  handle         = dnsTransportOpen(AF_INET, SOCK_DGRAM, 0, transport);
         twfRequire(dnsTransportConnect(handle, &peer.sa, sizeof(peer.sin), 0, transport) == 0,
                    "shared DNS socket failed to connect for queued close");
-        tunnelNextUpStreamPause(resolver, observed_line);
+        tunnelNextUpstreamPause(resolver, observed_line);
         twfRequire(transport->sockets == NULL && preparation_cleanups == prior_cleanups + 1 &&
                        finishes == prior_finishes + (queue_peer_finish ? 0U : 1U),
                    "queued virtual close failed to settle exactly once");
         releaseObserved();
     }
     next->fnPauseU     = observePause;
-    resolver->fnPauseD = domainresolverTunnelDownStreamPause;
+    resolver->fnPauseD = domainresolverTunnelDownstreamPause;
     tunnelCloseFrom(resolver, close_companion, NULL);
     close_companion = NULL;
 
@@ -837,7 +837,7 @@ static void testLimitLogging(tunnel_t *next, const asyncdns_options_t *options)
     requireLimitLog(3, LOG_LEVEL_WARN, "send-datagram-size", "rejecting-dns-send", true);
     twfRequire(strstr(limit_log, "incoming=65536") != NULL && strstr(limit_log, "limit=65535") != NULL,
                "datagram send diagnostic omitted actual size or limit");
-    tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, sizeof(datagram), 0));
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, sizeof(datagram), 0));
     twfRequire(! lineIsAlive(observed_line), "oversized DNS receive left the transport alive");
     requireLimitLog(4, LOG_LEVEL_ERROR, "receive-datagram-size", "closing-dns-transport", true);
     dnsTransportClose(handle, transport);
@@ -851,7 +851,7 @@ static void testLimitLogging(tunnel_t *next, const asyncdns_options_t *options)
         twfRequire(dnsTransportConnect(handle, &peer.sa, sizeof(peer.sin), 0, transport) == 0,
                    "entry-limit logging fixture connect failed");
         for (unsigned i = 0; i <= kDnsTransportMaxInputEntries; ++i)
-            tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
+            tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
         twfRequire(! lineIsAlive(observed_line) && limit_log_count == (attempt < 2 ? 5U : 6U),
                    "entry limit logs did not aggregate across distinct DNS lines");
         if (attempt == 0)
@@ -881,7 +881,7 @@ static void testLimitLogging(tunnel_t *next, const asyncdns_options_t *options)
         sbuf_t *buf      = makeInput(observed_line, capacity, 0);
         if (reason != 0)
             sbufSetLength(buf, 1);
-        tunnelPrevDownStreamPayload(next, observed_line, buf);
+        tunnelPrevDownstreamPayload(next, observed_line, buf);
         twfRequire(! lineIsAlive(observed_line), "transport budget overflow survived diagnostic reporting");
         requireLimitLog(7U + reason, LOG_LEVEL_ERROR, reasons[reason], "closing-dns-transport", true);
         bufferbudgetRelease(&transport->input_budget, reservation);
@@ -925,7 +925,7 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
 {
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < nested_backlog; ++i)
-        tunnelPrevDownStreamPause(application, line);
+        tunnelPrevDownstreamPause(application, line);
 
     char name[]    = "nested.test";
     char service[] = "5300";
@@ -958,7 +958,7 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
 static void testNestedLookup(tunnel_t *source, tunnel_t *application)
 {
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
-    application->fnInitU = application->fnFinU = ignoreNotification;
+    application->fnInitU = application->fnFinishU = ignoreNotification;
     application->fnPayloadU                    = nestedLookup;
     for (unsigned mode = 0; mode < 4; ++mode)
     {
@@ -976,16 +976,16 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(line), "127.0.0.1", 53, IP_PROTO_UDP),
                    "failed to prepare consumer destination");
-        tunnelNextUpStreamInit(source, line);
+        tunnelNextUpstreamInit(source, line);
         twfRequire(tunnelIsTransparentForLine(resolver, line), "consumer did not enter the application path");
-        tunnelNextUpStreamPayload(source, line, makeInput(line, 1, 1));
+        tunnelNextUpstreamPayload(source, line, makeInput(line, 1, 1));
         if (retire)
             tunnelCloseFrom(source, line, NULL);
         if (cancel)
             domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
         for (unsigned i = 0; i < 96 && ! cancel &&
                              (results == initial_results || (! retire && nested_line_result.callbacks == 0) ||
-                              linePendingDispatchCount(line) != 0);
+                              lineRunnableEventCount(line) != 0);
              ++i)
             discard wloopProcessEvents(getWorkerLoop(0), 5);
         domainresolver_transport_t *transport = ts->dns_workers[0];
@@ -1018,7 +1018,7 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
     ts->strategy                            = kDsOnlyIpV4;
     ts->prepare                             = NULL;
     ts->user_lstate_destroy                 = NULL;
-    application->fnInitU = application->fnFinU = checkResolvedApplication;
+    application->fnInitU = application->fnFinishU = checkResolvedApplication;
     tunnel_t *source                           = resolver->prev;
     twfRequire(source != NULL && tunnelGetChain(source) == tunnelGetChain(application),
                "application source was not indexed on the DNS chain");
@@ -1041,7 +1041,7 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
         const unsigned before = writes;
         init_establishes      = false;
         init_pauses           = true;
-        tunnelNextUpStreamInit(source, line);
+        tunnelNextUpstreamInit(source, line);
         twfRequire(workers[0] == NULL && observed_line == NULL && lineCanStartWork(line, resolver),
                    "custom DNS opened inside application Init");
         if (cancel)
@@ -1056,7 +1056,7 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
                            workers[0]->sockets->tcp == tcp && workers[0]->sockets->send_paused && writes == before &&
                            ! lineTunnelIsAttached(line, application),
                        "private DNS missed Init-time pressure or admitted the application too early");
-            tunnelPrevDownStreamResume(ts->dns_egress, observed_line);
+            tunnelPrevDownstreamResume(ts->dns_egress, observed_line);
             for (unsigned i = 0; i < 8 && ! lineTunnelIsAttached(line, application); ++i)
                 discard wloopProcessEvents(getWorkerLoop(0), 5);
             twfRequire(writes > before && lineCanStartWork(line, application) &&
@@ -1180,7 +1180,7 @@ int main(int argc, char **argv)
                "virtual TCP connect reported establishment before Est");
     char data[20000];
     memorySet(data, 'A', sizeof(data));
-    tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
     char empty_probe;
     twfRequire(dnsTransportReceive(handle, &empty_probe, 1, 0, NULL, NULL, transport) == -1 && errno == EWOULDBLOCK &&
                    bufferqueueGetEntryCount(&dnsTransportSocket(transport, handle)->input) == 0,
@@ -1202,10 +1202,10 @@ int main(int argc, char **argv)
                "settled virtual socket write did not restore readiness");
     lineReuseBuffer(observed_line, retained_write);
     retained_write = NULL;
-    tunnelPrevDownStreamPause(next, observed_line);
+    tunnelPrevDownstreamPause(next, observed_line);
     twfRequire(dnsTransportSend(handle, data, 1, 0, NULL, 0, transport) == -1 && errno == EWOULDBLOCK,
                "received Pause did not stop writes");
-    tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, kDnsTransportReadHigh, 'Q'));
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, kDnsTransportReadHigh, 'Q'));
     twfRequire(pauses == 1, "bounded input failed to pause the DNS receiver");
     char received[kDnsTransportReadHigh];
     twfRequire(dnsTransportReceive(handle, received, sizeof(received), 0, NULL, NULL, transport) == sizeof(received) &&
@@ -1213,7 +1213,7 @@ int main(int argc, char **argv)
                "input drain failed to release receiver pressure");
     twfRequire(dnsTransportSend(handle, data, 1, 0, NULL, 0, transport) == -1,
                "local receive Resume released independently received send Pause");
-    tunnelPrevDownStreamResume(next, observed_line);
+    tunnelPrevDownstreamResume(next, observed_line);
     twfRequire(dnsTransportSend(handle, data, 1, 0, NULL, 0, transport) == 1, "send Resume did not restore capacity");
     lineReuseBuffer(observed_line, retained_write);
     retained_write          = NULL;
@@ -1221,15 +1221,15 @@ int main(int argc, char **argv)
     wrong_peer.sin.sin_port = htons(54);
     twfRequire(dnsTransportSend(handle, data, 1, 0, &wrong_peer.sa, sizeof(wrong_peer.sin), transport) == -1,
                "send accepted an unrelated DNS peer port");
-    tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, 3, 'X'));
-    tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, 3, 'Y'));
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 3, 'X'));
+    tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 3, 'Y'));
     twfRequire(dnsTransportReceive(handle, received, 2, 0, NULL, NULL, transport) == 2 && received[0] == 'X',
                "partial TCP receive lost bytes");
     twfRequire(dnsTransportReceive(handle, received, 8, 0, NULL, NULL, transport) == 1 && received[0] == 'X',
                "TCP receive reordered a partial suffix");
     twfRequire(dnsTransportReceive(handle, received, 8, 0, NULL, NULL, transport) == 3 && received[0] == 'Y',
                "TCP receive lost the next entry");
-    tunnelPrevDownStreamEst(next, observed_line);
+    tunnelPrevDownstreamEst(next, observed_line);
     tunnelCloseFrom(next, observed_line, NULL);
     twfRequire(dnsTransportReceive(handle, received, 8, 0, NULL, NULL, transport) == 0,
                "TCP Finish did not become EOF");
@@ -1260,7 +1260,7 @@ int main(int argc, char **argv)
     dnsTransportState(transport, closed, 1, 1);
     twfRequire(! dnsTransportSocket(transport, bounded)->write_interest, "stale readiness affected a new handle");
     for (unsigned i = 0; i <= kDnsTransportMaxInputEntries; ++i)
-        tunnelPrevDownStreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
+        tunnelPrevDownstreamPayload(next, observed_line, makeInput(observed_line, 0, 0));
     twfRequire(! lineIsAlive(observed_line), "input entry overflow failed to close owned DNS line");
     releaseObserved();
     dnsTransportClose(bounded, transport);

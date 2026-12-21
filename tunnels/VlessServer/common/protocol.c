@@ -72,12 +72,12 @@ static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_cont
     }
     /* TCP selection and its retained tail belong to the same input frame. */
     ls->phase = kVlessServerPhaseTcp;
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (ls->response_paused)
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     sbuf_t *out;
     while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
-        tunnelNextUpStreamPayload(t, l, out);
+        tunnelNextUpstreamPayload(t, l, out);
     return true;
 }
 

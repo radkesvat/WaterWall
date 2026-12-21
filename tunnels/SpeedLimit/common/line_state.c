@@ -64,21 +64,21 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
         trafficshaperQuiesce(&state->down);
         trafficshaperDiscardPending(upstream ? &state->down : &state->up);
         sbuf_t *buffer;
-        while ((buffer = trafficshaperPopForFinish(output, kTunnelPayloadHandoff)) != NULL)
+        while ((buffer = trafficshaperPopForFinish(output, kTunnelPayloadHandoffBytes)) != NULL)
         {
             /* The Finish frame owns this drain. Dispatch preserves the
              * final payload order and discards writes to a retired receiver. */
             if (upstream)
-                tunnelNextUpStreamPayload(tunnel, line, buffer);
+                tunnelNextUpstreamPayload(tunnel, line, buffer);
             else
-                tunnelPrevDownStreamPayload(tunnel, line, buffer);
+                tunnelPrevDownstreamPayload(tunnel, line, buffer);
         }
     }
     speedlimitLinestateDestroy(tunnel, line);
     if (upstream)
-        tunnelNextUpStreamFinish(tunnel, line);
+        tunnelNextUpstreamFinish(tunnel, line);
     else
-        tunnelPrevDownStreamFinish(tunnel, line);
+        tunnelPrevDownstreamFinish(tunnel, line);
 }
 
 void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)

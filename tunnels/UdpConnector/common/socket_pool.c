@@ -544,7 +544,7 @@ static void deliverAfterEst(void *userdata)
         udpIngressDrop(&ls->ingress, ls->line);
         return;
     }
-    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelPrevDownStreamPayload, deliverAfterEst, ls);
+    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelPrevDownstreamPayload, deliverAfterEst, ls);
 }
 
 void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
@@ -597,12 +597,12 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
         // can discard it, and later receives cannot overtake the first one.
         ls->established = true;
         udpIngressHold(&ls->ingress, l, false, buf);
-        if (lineCallWithRef(l, tunnelPrevDownStreamEst, t))
+        if (lineCallWithRef(l, tunnelPrevDownstreamEst, t))
             udpIngressArm(&ls->ingress, l, deliverAfterEst, ls);
         return;
     }
     if (! udpIngressDefer(&ls->ingress, l, false, buf, deliverAfterEst, ls))
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void udpconnectorNotifyRetiredLines(tunnel_t *t, udpconnector_retired_line_t *retired)

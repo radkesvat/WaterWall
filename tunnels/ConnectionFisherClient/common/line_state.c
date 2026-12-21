@@ -56,7 +56,6 @@ void connectionfisherclientUnregisterMain(connectionfisherclient_lstate_t *ls)
     ls->link      = NULL;
     ls->next_main = NULL;
     wtimerDeleteAndClear(&ls->selection_timer);
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
 }
 
 void connectionfisherclientLinestateDestroyMain(tunnel_t *t, line_t *line)

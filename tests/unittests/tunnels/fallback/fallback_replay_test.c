@@ -166,7 +166,7 @@ static fallback_replay_result_e begin(replay_fixture_t *fixture, buffer_queue_t 
 
 static fallback_replay_result_e initialized(replay_fixture_t *fixture)
 {
-    tunnelSelectUpStreamInit(fixture->node, fixture->line, fixture->branch.fallback);
+    tunnelSelectUpstreamInit(fixture->node, fixture->line, fixture->branch.fallback);
     fallbackReplayMarkInitialized(&replayState(fixture)->replay);
     return fallbackReplayInitDone(&replayState(fixture)->replay, fixture->node, fixture->line, replayTask);
 }
@@ -184,9 +184,9 @@ static void queueDuringInit(fallback_finish_fixture_t *branch, line_t *line)
     replay_fixture_t *fixture = *(replay_fixture_t **) tunnelGetState(branch->node);
     /* Only B reaches the replay buffer on this turn. C remains in the dispatcher. */
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelUpStreamPause(branch->fallback, line);
-    tunnelUpStreamPayload(branch->node, line, largeOrdinary(fixture, "B"));
-    tunnelUpStreamPayload(branch->node, line, largeOrdinary(fixture, "C"));
+        tunnelUpstreamPause(branch->fallback, line);
+    tunnelUpstreamPayload(branch->node, line, largeOrdinary(fixture, "B"));
+    tunnelUpstreamPayload(branch->node, line, largeOrdinary(fixture, "C"));
     twfRequire(lineCanStartWork(line, branch->node) && ! branch->payload_calls && ! g_fallback_finish_task.pending,
                "queued input interrupted startup");
 }
@@ -209,7 +209,7 @@ static void replayStartup(tunnel_t *owner, line_t *line, sbuf_t *buf)
     bufferqueuePushBack(&transcript, buf);
     twfRequire(begin(fixture, &transcript) == kFallbackReplayOk, "startup transcript refused");
     requireMoved(&transcript);
-    tunnelSelectUpStreamInit(owner, line, fixture->branch.fallback);
+    tunnelSelectUpstreamInit(owner, line, fixture->branch.fallback);
     if (! lineCanStartWork(line, owner))
         return;
     fallbackReplayMarkInitialized(replay);
@@ -234,16 +234,16 @@ static void caseQueuedStartup(void)
         fixture.config.compact_ordinary   = true;
         fixture.config.max_batch_bytes    = mode == kFullBatch ? 2 : 3;
         fixture.node->fnPayloadU          = replayStartup;
-        fixture.node->fnFinD              = releaseReplay;
+        fixture.node->fnFinishD           = releaseReplay;
         fixture.branch.inject_during_init = queueDuringInit;
         sbuf_t              *first        = ordinary(&fixture, "A");
         const size_t         charge       = sbufGetQueueCharge(first);
         replay_test_state_t *state        = replayState(&fixture);
         bufferbudgetInit(&state->budget, (buffer_budget_cost_t) {3, charge});
-        tunnelUpStreamPayload(fixture.node, fixture.line, first);
+        tunnelUpstreamPayload(fixture.node, fixture.line, first);
         twfRequire(fixture.branch.pause_calls == kTunnelDispatchQuantum - 1 &&
                        wloopDeferPending(&fixture.env.worker.dispatch.wake) &&
-                       linePendingDispatchCount(fixture.line) == 1 && state->budget.used.charge == charge &&
+                       lineRunnableEventCount(fixture.line) == 1 && state->budget.used.charge == charge &&
                        state->budget.used.bytes == 2 && g_fallback_finish_task.pending,
                    "queued C was charged before delivery or B was not compacted");
         if (mode == kStop)
@@ -253,7 +253,7 @@ static void caseQueuedStartup(void)
         }
         else if (wloopDeferPending(&fixture.env.worker.dispatch.wake))
             discard wloopProcessEvents(fixture.env.loop, 0);
-        twfRequire(! linePendingDispatchCount(fixture.line) && ! fixture.branch.payload_calls,
+        twfRequire(! lineRunnableEventCount(fixture.line) && ! fixture.branch.payload_calls,
                    "startup input leaked or bypassed the delay");
         fallbackFinishDriveDelayedTask();
         if (mode == kDeliver)

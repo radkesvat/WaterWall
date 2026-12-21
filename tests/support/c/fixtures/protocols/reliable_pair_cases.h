@@ -14,12 +14,12 @@ static void caseIncompatibleOffers(void)
     setup(&fixture, kDefaultSettings);
     fixture.app = twfObservedLine(fixture.source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.app), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(fixture.source, fixture.app);
+    tunnelNextUpstreamInit(fixture.source, fixture.app);
     twfRequire(! lineIsAlive(fixture.app) && fixture.app_finishes == 1 && fixture.transport == NULL,
                "an incompatible stream offer opened a carrier");
     fixture.carrier = twfObservedLine(fixture.wire);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.carrier), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.wire, fixture.carrier);
+    tunnelNextUpstreamInit(fixture.wire, fixture.carrier);
     twfRequire(! lineIsAlive(fixture.carrier) && fixture.carrier_finishes == 1 && fixture.service_line == NULL,
                "an incompatible carrier offer opened a service");
     twfRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "refused Init retained a timer");
@@ -35,7 +35,7 @@ static void refuseCarrierInit(tunnel_t *wire, line_t *transport)
     {
         /* Leave the wire's refusal behind an entire turn of feedback. */
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-            tunnelPrevDownStreamPause(wire, transport);
+            tunnelPrevDownstreamPause(wire, transport);
     }
     tunnelCloseFrom(wire, transport, NULL);
     twfRequire(! lineCanStartWork(transport, wire), "refused carrier still admitted work");
@@ -71,11 +71,11 @@ static void caseCarrierInitRefusal(void)
 static void releaseAndRevokeCarrier(void *userdata)
 {
     const bool *finish = userdata;
-    tunnelPrevDownStreamResume(active->wire, active->transport);
+    tunnelPrevDownstreamResume(active->wire, active->transport);
     if (*finish)
         tunnelCloseFrom(active->wire, active->transport, NULL);
     else
-        tunnelPrevDownStreamPause(active->wire, active->transport);
+        tunnelPrevDownstreamPause(active->wire, active->transport);
     twfRequire(active->app_resumes == 0 && active->app_finishes == 0,
                "carrier feedback crossed into the application during the worker callback");
 }
@@ -86,7 +86,7 @@ static void caseCarrierResumeRevoked(void)
     for (unsigned ending = 0; ending < 2; ++ending)
     {
         openPair(&fixture, kDefaultSettings);
-        tunnelPrevDownStreamPause(fixture.wire, fixture.transport);
+        tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
         twfRequire(fixture.app_pauses == 1, "carrier did not hold the application");
         bool             finish = ending != 0;
         wloop_deferred_t wake   = {0};
@@ -98,7 +98,7 @@ static void caseCarrierResumeRevoked(void)
                    "a transient carrier Resume escaped before the final hold or Finish");
         if (! finish)
         {
-            tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+            tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
             twfRequire(fixture.app_resumes == 1, "stable carrier Resume was lost");
         }
         teardown();
@@ -107,12 +107,12 @@ static void caseCarrierResumeRevoked(void)
 
 static bool wireParked(void)
 {
-    return tunnelPayloadPending(active->transport, true) && ! tunnelDispatchHasFeedback(active->transport);
+    return tunnelPayloadPending(active->transport, true) && ! tunnelDispatchHasRunnableEntries(active->transport);
 }
 
 static bool serviceParked(void)
 {
-    return tunnelPayloadPending(active->service_line, true) && ! tunnelDispatchHasFeedback(active->service_line);
+    return tunnelPayloadPending(active->service_line, true) && ! tunnelDispatchHasRunnableEntries(active->service_line);
 }
 
 static void caseParkedService(void)
@@ -123,8 +123,8 @@ static void caseParkedService(void)
     sendBytes(0, kChunk);
     twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a stream handoff");
     sendBytes(0, kChunk);
-    tunnelPrevDownStreamPause(fixture.service, fixture.service_line);
-    tunnelPrevDownStreamResume(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
+    tunnelPrevDownstreamResume(fixture.service, fixture.service_line);
     twfRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 0 && fixture.received[0] == 0,
                "service Resume reopened carrier reads before delivery");
     tunnelUnblockUpstreamPayload(fixture.service, fixture.service_line);
@@ -147,8 +147,8 @@ static void caseParkedCarrier(void)
         tunnelBlockUpstreamPayload(fixture.wire, fixture.transport);
         sendBytes(0, kChunk);
         twfRequire(pumpUntilWithin(wireParked, 3000), "the carrier did not park a datagram");
-        tunnelPrevDownStreamPause(fixture.wire, fixture.transport);
-        tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+        tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
+        tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
         twfRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0 && fixture.received[0] == 0,
                    "carrier Resume overtook a parked datagram");
         if (finish)

@@ -2,11 +2,11 @@
 
 /* Borrow the application line from prev and create the carrier toward next. */
 const gns_output_t gnsclientOutput = {
-    .application_est     = tunnelPrevDownStreamEst,
-    .application_payload = tunnelPrevDownStreamPayload,
-    .application_pause   = tunnelPrevDownStreamPause,
-    .application_resume  = tunnelPrevDownStreamResume,
-    .carrier_payload     = tunnelNextUpStreamPayload,
-    .carrier_pause       = tunnelNextUpStreamPause,
-    .carrier_resume      = tunnelNextUpStreamResume,
+    .application_est     = tunnelPrevDownstreamEst,
+    .application_payload = tunnelPrevDownstreamPayload,
+    .application_pause   = tunnelPrevDownstreamPause,
+    .application_resume  = tunnelPrevDownstreamResume,
+    .carrier_payload     = tunnelNextUpstreamPayload,
+    .carrier_pause       = tunnelNextUpstreamPause,
+    .carrier_resume      = tunnelNextUpstreamResume,
 };

@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void tcpudpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void tcpudpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
-    tunnel_t *connector = tcpudpconnectorGetSelectedUpStreamTunnel(t, l);
-    tunnelUpStreamResume(connector, l);
+    tunnel_t *connector = tcpudpconnectorGetSelectedUpstreamTunnel(t, l);
+    tunnelUpstreamResume(connector, l);
 }

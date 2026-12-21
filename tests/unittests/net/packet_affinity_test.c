@@ -531,7 +531,7 @@ static void     receiveFinish(tunnel_t *t, line_t *line)
 static void receiveAndReply(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     receivePacket(t, line, buf);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
 }
 
 static void receiveReply(tunnel_t *t, line_t *line)
@@ -560,13 +560,13 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     setupChain(&fixture, path, ARRAY_SIZE(path));
     if (direction == kFlowAffinityUpstream)
     {
-        tunnelUpStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 1));
-        tunnelDownStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 2));
+        tunnelUpstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 1));
+        tunnelDownstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 2));
     }
     else
     {
-        tunnelDownStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 1));
-        tunnelUpStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 2));
+        tunnelDownstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 1));
+        tunnelUpstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 2));
     }
     twfRequire(fixture.delivered == 1 && fixture.last_wid == 0 && fixture.ids[0] == 2,
                "opposite helper direction did not pass through on its original worker");
@@ -577,26 +577,26 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     /* A terminal packet neighbor may finish this worker lane while an older
      * payload is queued. Nothing may arrive toward that side afterwards. */
     finishes               = 0;
-    previous->fnFinD       = receiveFinish;
-    fixture.tunnel->fnFinU = receiveFinish;
+    previous->fnFinishD       = receiveFinish;
+    fixture.tunnel->fnFinishU = receiveFinish;
     if (direction == kFlowAffinityUpstream)
-        tunnelUpStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 3));
+        tunnelUpstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 3));
     else
-        tunnelDownStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 3));
+        tunnelDownstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 3));
     testWorkerBindWID(2);
     if (direction == kFlowAffinityUpstream)
-        tunnelDownStreamFin(helper, fixture.lines[2]);
+        tunnelDownstreamFinish(helper, fixture.lines[2]);
     else
-        tunnelUpStreamFin(helper, fixture.lines[2]);
+        tunnelUpstreamFinish(helper, fixture.lines[2]);
     twfRequire(finishes == 1, "helper did not forward Finish exactly once");
     tosPumpWorker(&fixture.env, 2);
     twfRequire(fixture.delivered == 2 && g_twf_buffers.live_count == 0,
                "queued helper payload outlived its worker lane's Finish");
     testWorkerBindWID(0);
     if (direction == kFlowAffinityUpstream)
-        tunnelUpStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 4));
+        tunnelUpstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 4));
     else
-        tunnelDownStreamPayload(helper, fixture.lines[0], identifiedPacket(2, 4));
+        tunnelDownstreamPayload(helper, fixture.lines[0], identifiedPacket(2, 4));
     tosPumpWorker(&fixture.env, 2);
     twfRequire(fixture.delivered == 2 && g_twf_buffers.live_count == 0, "finished helper lane reopened admission");
     tunnelOwnedChildDestroy(helper);

@@ -28,7 +28,7 @@ static void resumeApplication(void *user)
     if (session->carrier_paused || kcpSessionIsPressured(session->engine))
         return;
     session->producer_paused = false;
-    tunnelPrevDownStreamResume(session->tunnel, session->application);
+    tunnelPrevDownstreamResume(session->tunnel, session->application);
 }
 
 static void signalPressure(kcpclient_session_t *session, bool paused)
@@ -38,7 +38,7 @@ static void signalPressure(kcpclient_session_t *session, bool paused)
     if (paused)
     {
         session->producer_paused = true;
-        tunnelPrevDownStreamPause(session->tunnel, session->application);
+        tunnelPrevDownstreamPause(session->tunnel, session->application);
         return;
     }
     const bool waiting = tunnelAfterLinkedPayload(
@@ -63,13 +63,13 @@ static bool clientReady(void *user, bool wire, unsigned sent, bool backlog)
 static void clientEmit(void *user, sbuf_t *packet)
 {
     kcpclient_session_t *session = user;
-    tunnelNextUpStreamPayload(session->tunnel, session->transport, packet);
+    tunnelNextUpstreamPayload(session->tunnel, session->transport, packet);
 }
 
 static void clientPayload(void *user, sbuf_t *payload)
 {
     kcpclient_session_t *session = user;
-    tunnelPrevDownStreamPayload(session->tunnel, session->application, payload);
+    tunnelPrevDownstreamPayload(session->tunnel, session->application, payload);
 }
 
 static void clientPeerClose(void *user)
@@ -101,7 +101,7 @@ void kcpclientReleaseReadHold(void *user)
         return;
     }
     if (held)
-        tunnelNextUpStreamResume(session->tunnel, transport);
+        tunnelNextUpstreamResume(session->tunnel, transport);
 }
 
 static void clientPressure(void *user, bool paused)
@@ -169,8 +169,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     address_context_t *destination = lineGetDestinationAddressContext(transport);
     addresscontextSetDestinationPinned(destination, false);
     addresscontextSetResolverDns(destination, false);
-    transport->prefer_ordinary_read_u = application->prefer_ordinary_read_u;
-    transport->prefer_ordinary_read_d = application->prefer_ordinary_read_d;
+    transport->prefer_ordinary_read_upstream   = application->prefer_ordinary_read_upstream;
+    transport->prefer_ordinary_read_downstream = application->prefer_ordinary_read_downstream;
     transport->fallback_mode          = application->fallback_mode;
     if (lineHasPeerWriteShutdown(application))
         lineMarkPeerWriteShutdown(transport);
@@ -220,7 +220,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     worker->sessions = session;
 
     /* From application Init, the fresh transport's Init and HELLO queue in order. */
-    tunnelNextUpStreamInit(t, transport);
+    tunnelNextUpstreamInit(t, transport);
     kcpSessionStart(session->engine);
     return true;
 }

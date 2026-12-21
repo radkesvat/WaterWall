@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void speedtestclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

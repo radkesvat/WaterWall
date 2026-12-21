@@ -10,17 +10,17 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &domainresolverTunnelUpStreamInit;
-    t->fnFinU     = &domainresolverTunnelUpStreamFinish;
-    t->fnPayloadU = &domainresolverTunnelUpStreamPayload;
-    t->fnPauseU   = &domainresolverTunnelUpStreamPause;
-    t->fnResumeU  = &domainresolverTunnelUpStreamResume;
+    t->fnInitU    = &domainresolverTunnelUpstreamInit;
+    t->fnFinishU  = &domainresolverTunnelUpstreamFinish;
+    t->fnPayloadU = &domainresolverTunnelUpstreamPayload;
+    t->fnPauseU   = &domainresolverTunnelUpstreamPause;
+    t->fnResumeU  = &domainresolverTunnelUpstreamResume;
 
-    t->fnEstD     = &domainresolverTunnelDownStreamEst;
-    t->fnFinD     = &domainresolverTunnelDownStreamFinish;
-    t->fnPayloadD = &domainresolverTunnelDownStreamPayload;
-    t->fnPauseD   = &domainresolverTunnelDownStreamPause;
-    t->fnResumeD  = &domainresolverTunnelDownStreamResume;
+    t->fnEstD     = &domainresolverTunnelDownstreamEst;
+    t->fnFinishD  = &domainresolverTunnelDownstreamFinish;
+    t->fnPayloadD = &domainresolverTunnelDownstreamPayload;
+    t->fnPauseD   = &domainresolverTunnelDownstreamPause;
+    t->fnResumeD  = &domainresolverTunnelDownstreamResume;
 
     t->onChain         = &domainresolverTunnelOnChain;
     t->onIndex         = &domainresolverTunnelOnIndex;

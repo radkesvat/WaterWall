@@ -1,6 +1,6 @@
 #include "GnsClient/structure.h"
 
-void gnsclientTunnelUpStreamInit(tunnel_t *t, line_t *line)
+void gnsclientTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     gnsEndpointClientInit(t, line);
 }

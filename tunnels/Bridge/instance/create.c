@@ -10,19 +10,19 @@ tunnel_t *bridgeTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &bridgeTunnelUpStreamInit;
-    t->fnEstU     = &bridgeTunnelUpStreamEst;
-    t->fnFinU     = &bridgeTunnelUpStreamFinish;
-    t->fnPayloadU = &bridgeTunnelUpStreamPayload;
-    t->fnPauseU   = &bridgeTunnelUpStreamPause;
-    t->fnResumeU  = &bridgeTunnelUpStreamResume;
+    t->fnInitU    = &bridgeTunnelUpstreamInit;
+    t->fnEstU     = &bridgeTunnelUpstreamEst;
+    t->fnFinishU  = &bridgeTunnelUpstreamFinish;
+    t->fnPayloadU = &bridgeTunnelUpstreamPayload;
+    t->fnPauseU   = &bridgeTunnelUpstreamPause;
+    t->fnResumeU  = &bridgeTunnelUpstreamResume;
 
-    t->fnInitD    = &bridgeTunnelDownStreamInit;
-    t->fnEstD     = &bridgeTunnelDownStreamEst;
-    t->fnFinD     = &bridgeTunnelDownStreamFinish;
-    t->fnPayloadD = &bridgeTunnelDownStreamPayload;
-    t->fnPauseD   = &bridgeTunnelDownStreamPause;
-    t->fnResumeD  = &bridgeTunnelDownStreamResume;
+    t->fnInitD    = &bridgeTunnelDownstreamInit;
+    t->fnEstD     = &bridgeTunnelDownstreamEst;
+    t->fnFinishD  = &bridgeTunnelDownstreamFinish;
+    t->fnPayloadD = &bridgeTunnelDownstreamPayload;
+    t->fnPauseD   = &bridgeTunnelDownstreamPause;
+    t->fnResumeD  = &bridgeTunnelDownstreamResume;
 
     t->onChain = &bridgeTunnelOnChain;
 

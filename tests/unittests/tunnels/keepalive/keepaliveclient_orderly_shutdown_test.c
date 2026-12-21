@@ -109,7 +109,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, closing, NULL);
         twfRequire(lineIsAlive(closing) && lineTunnelIsAttached(closing, t) == (closing != l),
                    "ping close did not retire the current slot or defer the sibling close");
-        twfRequire(lineTunnelIsAttached(closing, t->prev) && linePendingDispatchCount(closing) != 0,
+        twfRequire(lineTunnelIsAttached(closing, t->prev) && lineRunnableEventCount(closing) != 0,
                    "peer Finish interrupted the idle sweep");
     }
 }
@@ -130,10 +130,10 @@ static tunnel_chain_t *bindFixture(tunnel_t *owner, tunnel_t *client, tunnel_t *
 {
     tunnelBind(owner, client);
     tunnelBind(client, next);
-    owner->fnFinD                                                           = ownerFinish;
+    owner->fnFinishD                                                        = ownerFinish;
     owner->fnEstD                                                           = ownerEst;
     next->fnInitU                                                           = noop;
-    next->fnFinU                                                            = nextFinish;
+    next->fnFinishU                                                         = nextFinish;
     next->fnPayloadU                                                        = nextPayload;
     ((keepaliveclient_tstate_t *) tunnelGetState(client))->ping_interval_ms = kTestPingIntervalMs;
     tunnel_t *path[]                                                        = {owner, client, next};
@@ -173,9 +173,9 @@ static line_t *fixtureCreateLine(fixture_t *fixture, bool establish)
 {
     line_t *l = lineCreateForTunnel(fixture->owner, getCurrentWorkerWID());
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(fixture->owner, l);
+    tunnelNextUpstreamInit(fixture->owner, l);
     if (establish)
-        tunnelPrevDownStreamEst(fixture->next, l);
+        tunnelPrevDownstreamEst(fixture->next, l);
     return l;
 }
 
@@ -214,7 +214,7 @@ static void timerFailureBody(void *argument)
     fixtureSetup(&fixture);
     line_t *l      = fixtureCreateLine(&fixture, false);
     g_failing_loop = g_env.loops[0];
-    tunnelPrevDownStreamEst(fixture.next, l);
+    tunnelPrevDownstreamEst(fixture.next, l);
 }
 
 static void caseIdleTableTimerFailure(void)
@@ -234,7 +234,7 @@ typedef struct est_context_s
 static void deliverEst(void *argument)
 {
     const est_context_t *context = argument;
-    tunnelPrevDownStreamEst(context->next, context->line);
+    tunnelPrevDownstreamEst(context->next, context->line);
 }
 
 static void caseIdleTableAdmissionClosed(void)
@@ -316,7 +316,7 @@ static void caseQuiescenceBeforeEst(void)
     keepaliveclient_tstate_t *ts = tunnelGetState(fixture.client);
     twfRequire(ts->worker_states[0].idle_table == NULL, "Init created a timer before Est");
     keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    tunnelPrevDownStreamEst(fixture.next, l);
+    tunnelPrevDownstreamEst(fixture.next, l);
     twfRequire(ts->worker_states[0].idle_table == NULL && wloopNTimers(g_env.loops[0]) == 0,
                "late Est recreated a timer after quiescence");
     next_state_t *next = tunnelGetState(fixture.next);
@@ -359,8 +359,8 @@ static void caseWorkerAndInstanceIsolation(void)
             {
                 line_t *l = lines[instance][wid][i] = twfObservedLine(owners[instance]);
                 addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), kAddressContextTransportTcp);
-                tunnelNextUpStreamInit(owners[instance], l);
-                tunnelPrevDownStreamEst(nexts[instance], l);
+                tunnelNextUpstreamInit(owners[instance], l);
+                tunnelPrevDownstreamEst(nexts[instance], l);
             }
             keepaliveclient_worker_state_t *state = &states[instance]->worker_states[wid];
             twfRequire(state->active_lines == kLinesPerWorker &&

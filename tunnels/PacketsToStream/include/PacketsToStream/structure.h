@@ -23,16 +23,16 @@ typedef struct packetstostream_tstate_s
 
 typedef struct packetstostream_lstate_s
 {
-    line_t         *line;             // Pointer to the line associated with this state
-    buffer_stream_t read_stream;      // Stream for reading data packets
-    ipv4stream_input_t read_input;       // Serializes and bounds nested deliveries
-    uint64_t           ping_sent_at_us;  // On packet lines: monotonic timestamp of the last ping in flight
-    uint64_t           pong_deadline_us; // On packet lines: monotonic pong deadline
-    bool            paused;           // Indicates if the line is paused, dropping packets
-    bool            awaiting_pong;    // On packet lines: whether a ping is in flight
-    bool               recreation_queued;
-    wloop_deferred_t   recreate_retry;
-    tunnel_feedback_t  resume_feedback;
+    line_t                *line;             // Pointer to the line associated with this state
+    buffer_stream_t        read_stream;      // Stream for reading data packets
+    ipv4stream_input_t     read_input;       // Serializes and bounds nested deliveries
+    uint64_t               ping_sent_at_us;  // On packet lines: monotonic timestamp of the last ping in flight
+    uint64_t               pong_deadline_us; // On packet lines: monotonic pong deadline
+    bool                   paused;           // Indicates if the line is paused, dropping packets
+    bool                   awaiting_pong;    // On packet lines: whether a ping is in flight
+    bool                   recreation_queued;
+    wloop_deferred_t       recreate_retry;
+    tunnel_feedback_wait_t resume_feedback;
 
 } packetstostream_lstate_t;
 
@@ -58,19 +58,19 @@ void packetstostreamTunnelOnStart(tunnel_t *t);
 void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void packetstostreamTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void packetstostreamTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void packetstostreamTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetstostreamTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void packetstostreamTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void packetstostreamTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void packetstostreamTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void packetstostreamTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void packetstostreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetstostreamTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void packetstostreamTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void packetstostreamTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetstostreamTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void packetstostreamTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void packetstostreamTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetstostreamTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void packetstostreamTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void packetstostreamLinestateInitialize(packetstostream_lstate_t *ls, buffer_pool_t *pool);
 void packetstostreamLinestateDestroy(packetstostream_lstate_t *ls);

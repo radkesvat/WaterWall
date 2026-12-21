@@ -1530,7 +1530,7 @@ bool ipmanipulatorSendWithForwardMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t *
 
 bool ipmanipulatorSendUpstreamMaybeSegmented(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    return ipmanipulatorSendWithForwardMaybeSegmented(t, l, buf, tunnelNextUpStreamPayload);
+    return ipmanipulatorSendWithForwardMaybeSegmented(t, l, buf, tunnelNextUpstreamPayload);
 }
 
 typedef struct ipmanipulator_delay_timer_message_s
@@ -2821,12 +2821,12 @@ static void ipmanipulatorSendWithDuplicates(tunnel_t *t, line_t *l, sbuf_t *buf,
 
 void ipmanipulatorSendUpstreamDuplicates(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    ipmanipulatorSendWithDuplicates(t, l, buf, tunnelNextUpStreamPayload);
+    ipmanipulatorSendWithDuplicates(t, l, buf, tunnelNextUpstreamPayload);
 }
 
 static void ipmanipulatorSendDownstreamDuplicates(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    ipmanipulatorSendWithDuplicates(t, l, buf, tunnelPrevDownStreamPayload);
+    ipmanipulatorSendWithDuplicates(t, l, buf, tunnelPrevDownstreamPayload);
 }
 
 void ipmanipulatorSendUpstreamFinal(tunnel_t *t, line_t *l, sbuf_t *buf)

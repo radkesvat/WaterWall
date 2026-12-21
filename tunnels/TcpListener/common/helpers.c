@@ -54,7 +54,7 @@ static void onRecv(wio_t *io, sbuf_t *buf)
     localidletableKeepIdleItemForAtleast(
         tcplistenerGetLineIdleTable(ts, l), ls->idle_handle, ts->active_idle_timeout_ms);
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void onClose(wio_t *io)
@@ -83,7 +83,7 @@ static void settleSocket(void *userdata)
 
     // An earlier queued reply can block the writer again before Resume.
     if (tcpAdapterResumeWrite(ls->io))
-        tunnelNextUpStreamResume(ls->tunnel, ls->line);
+        tunnelNextUpstreamResume(ls->tunnel, ls->line);
 }
 
 static void awaitSocketFeedback(tcplistener_lstate_t *ls)
@@ -173,7 +173,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
 
     /* A direct Init can retire this source. In a loop callback an already
      * pressured Mux parent can still have a Pause waiting behind a yield. */
-    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->io != NULL)
+    if (lineCallWithRef(l, tunnelNextUpstreamInit, t) && ls->io != NULL)
         awaitSocketFeedback(ls);
     return;
 

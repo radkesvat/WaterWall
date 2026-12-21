@@ -31,10 +31,11 @@ typedef struct
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
                                             bool *admitted, const tunnel_payload_delivery_t *delivery);
 
-/* A normal Payload submitted to its busy receiver in the same direction
- * waits in the FIFO. Its handler applies its own protocol rules at delivery. */
+/* A same-direction Payload submitted to a busy receiver waits in the FIFO.
+ * The first query identifies that delivery. The second tells the running
+ * receiver whether another payload queued behind its current callback. */
 bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
-bool tunnelPayloadWaiting(tunnel_t *self, line_t *line);
+bool tunnelFrameHasQueuedReplay(tunnel_t *self, line_t *line);
 
 /* Bound the work a coalesced reader hands to a different normal line.
  * The runnable count alone cannot see a blocked delivery. Advisory only. */

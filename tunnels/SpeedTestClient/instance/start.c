@@ -53,7 +53,7 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
     // Reserve one sender through Init feedback. Reverse Finish waits
     // for this worker callback, then cancels the startup decision.
     ls->send_scheduled = true;
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (! tunnelAfterFeedback(l, &ls->feedback, speedtestclientInitSettled, ls))
         ls->send_scheduled = false;
 }

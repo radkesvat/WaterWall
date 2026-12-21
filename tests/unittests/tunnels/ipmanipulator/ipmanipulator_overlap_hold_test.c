@@ -239,7 +239,7 @@ static void makeFragmentedClientHelloPrefix(uint8_t payload[20])
 static void sendUpstream(test_env_t *env, uint32_t seq, uint8_t flags, const uint8_t *payload, uint16_t payload_len)
 {
     sbuf_t *buf = makeTcpPacket(env, false, seq, flags, payload, payload_len);
-    require(overlapsnitrickUpStreamPayload(env->t, env->line, buf), "overlap-sni did not consume a fixture packet");
+    require(overlapsnitrickUpstreamPayload(env->t, env->line, buf), "overlap-sni did not consume a fixture packet");
 }
 
 static void warmFlow(test_env_t *env)
@@ -382,7 +382,8 @@ static void destroyEnv(test_env_t *env)
     }
 
     overlapsnitrickDestroyState(env->t);
-    require(atomicLoadU32Relaxed(&env->lines[0]->refc) == 1 && atomicLoadU32Relaxed(&env->lines[1]->refc) == 1,
+    require(atomicLoadU32Relaxed(&env->lines[0]->allocation_refs) == 1 &&
+                atomicLoadU32Relaxed(&env->lines[1]->allocation_refs) == 1,
             "overlap-sni leaked a line reference");
     twfChainDestroy(env->t->chain);
     tunnelDestroy(env->t->prev);
@@ -574,7 +575,7 @@ static void testBypassedTargetTimeoutRecycles(void)
     require(captured_packet_count == 2, "bypassed hold timeout forwarded a packet");
     require(snapshotFlow(&env).phase == kIpManipulatorOverlapFlowPhasePassthrough,
             "bypassed hold timeout did not clear the hold");
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "bypassed hold timeout leaked a line reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1, "bypassed hold timeout leaked a line reference");
     destroyEnv(&env);
 }
 
@@ -617,7 +618,7 @@ static void testDownstreamRstReleasesHeldSegment(void)
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK, first, sizeof(first));
 
     sbuf_t *rst = makeTcpPacket(&env, true, 7000, TCP_RST | TCP_ACK, NULL, 0);
-    require(! overlapsnitrickDownStreamPayload(env.t, env.line, rst),
+    require(! overlapsnitrickDownstreamPayload(env.t, env.line, rst),
             "downstream RST was unexpectedly consumed by overlap-sni");
     lineReuseBuffer(env.line, rst);
 
@@ -637,11 +638,12 @@ static void testTimerCleanupReleasesHold(void)
     uint8_t first[20];
     makeFragmentedClientHelloPrefix(first);
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK, first, sizeof(first));
-    require(atomicLoadU32Relaxed(&env.line->refc) == 3, "hold and timer did not retain separate line references");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 3,
+            "hold and timer did not retain separate line references");
 
     cleanupTimedMessage(0);
     flow_snapshot_t flow = snapshotFlow(&env);
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "timer cleanup leaked a held-packet reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1, "timer cleanup leaked a held-packet reference");
     require(flow.phase == kIpManipulatorOverlapFlowPhasePassthrough && ! flow.timer_armed && ! flow.has_held_packet,
             "target-worker timer cleanup did not fail open");
     require(captured_packet_count == 3, "target-worker timer cleanup did not release the held segment");
@@ -664,7 +666,8 @@ static void testDroppedScheduleReleasesHold(void)
     require(captured_packet_count == 3, "a rejected overlap hold schedule did not release the segment");
     require(flow.phase == kIpManipulatorOverlapFlowPhasePassthrough && ! flow.timer_armed && ! flow.has_held_packet,
             "a rejected overlap hold schedule left the flow held");
-    require(atomicLoadU32Relaxed(&env.line->refc) == 1, "rejected overlap hold scheduling leaked a line reference");
+    require(atomicLoadU32Relaxed(&env.line->allocation_refs) == 1,
+            "rejected overlap hold scheduling leaked a line reference");
     destroyEnv(&env);
 }
 

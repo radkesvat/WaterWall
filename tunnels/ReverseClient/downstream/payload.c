@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseclientTunnelDownStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(line, t))->pair;
     if (pair->closing || pair->transport_line == NULL)
@@ -10,12 +10,12 @@ void reverseclientTunnelDownStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf
     }
     if (line == pair->destination_line)
     {
-        tunnelNextUpStreamPayload(t, pair->transport_line, buf);
+        tunnelNextUpstreamPayload(t, pair->transport_line, buf);
         return;
     }
     if (pair->phase == kReverseClientPairActive && ! pair->activation.dispatching)
     {
-        tunnelNextUpStreamPayload(t, pair->destination_line, buf);
+        tunnelNextUpstreamPayload(t, pair->destination_line, buf);
         return;
     }
     if (pair->handshake != kReverseHandshakeSent)

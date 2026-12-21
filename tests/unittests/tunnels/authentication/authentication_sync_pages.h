@@ -142,7 +142,7 @@ static void testMalformedPagesAndBackoff(void)
     sbuf_t *valid_page = auth_page_original;
     sbuf_t *late_page  = sbufDuplicate(valid_page);
     auth_page_original = NULL;
-    tunnelDownStreamPayload(clients[0], state(0)->control_line, valid_page);
+    tunnelDownstreamPayload(clients[0], state(0)->control_line, valid_page);
     drainPageProgress();
     require(atomicLoadU64(&state(0)->users_generation) == generation + 1 && ! state(0)->staging.active,
             "ignored stale correlation prevented the current page from completing");
@@ -153,7 +153,7 @@ static void testMalformedPagesAndBackoff(void)
             "new line did not reach its independently correlated second page");
     const authenticationclient_failure_t previous_failure = state(0)->last_failure;
     const uint32_t                       previous_streak  = state(0)->sync_retry_streak;
-    tunnelDownStreamPayload(clients[0], state(0)->control_line, late_page);
+    tunnelDownstreamPayload(clients[0], state(0)->control_line, late_page);
     require(state(0)->staging.position == 128 && state(0)->pull_in_flight && state(0)->pending_count == 1 &&
                 atomicLoadU64(&state(0)->users_generation) == generation + 1 &&
                 state(0)->last_failure == previous_failure && state(0)->sync_retry_streak == previous_streak,

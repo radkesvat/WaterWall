@@ -161,8 +161,8 @@ static notification_probe_t *probe;
 static void syncProbe(bool child_open, bool quiescing)
 {
     muxChildFlowSync(probe->sender, probe->child, &probe->flow, child_open, quiescing, probe->orientation);
-    const uint32_t expected = linePendingDispatchCount(probe->child) != 0 ? 3U : 2U;
-    require(atomicLoadU32Relaxed(&probe->child->refc) == expected,
+    const uint32_t expected = lineRunnableEventCount(probe->child) != 0 ? 3U : 2U;
+    require(atomicLoadU32Relaxed(&probe->child->allocation_refs) == expected,
             "expected only creator, observation and shared FIFO references");
 }
 
@@ -172,7 +172,7 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
                 upstream == (probe->orientation == kMuxChildrenTowardNext),
             "source notification used the wrong neighbor or direction");
     require(child == probe->child && lineIsAlive(child), "source notification changed or destroyed the child");
-    require(atomicLoadU32Relaxed(&child->refc) == (probe->deferred ? 3U : 2U),
+    require(atomicLoadU32Relaxed(&child->allocation_refs) == (probe->deferred ? 3U : 2U),
             "unexpected child reference count during notification");
     probe->deferred = false;
     require(probe->flow.source_pause_notified == pause, "notification latch was not published before dispatch");
@@ -186,7 +186,7 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
         probe->flow.peer_flow_paused = ! pause;
         const unsigned notifications = probe->pauses + probe->resumes;
         syncProbe(true, false);
-        require(probe->pauses + probe->resumes == notifications && linePendingDispatchCount(child) == 1,
+        require(probe->pauses + probe->resumes == notifications && lineRunnableEventCount(child) == 1,
                 "second notification entered the busy source");
         probe->deferred = true;
     }
@@ -238,8 +238,8 @@ static void testNotifications(void)
         prev->fnResumeU = next->fnResumeU = recordResumeU;
         prev->fnResumeD = next->fnResumeD = recordResumeD;
         next->fnInitU                     = acceptInit;
-        next->fnFinU                      = acceptInit;
-        tunnelNextUpStreamInit(prev, child);
+        next->fnFinishU                   = acceptInit;
+        tunnelNextUpstreamInit(prev, child);
 
         syncProbe(true, false);
         p.flow.peer_flow_paused = true;

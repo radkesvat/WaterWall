@@ -25,12 +25,12 @@ enum
 WW_EXPORT tunnel_t    *keepaliveserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t keepaliveserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void keepaliveserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void keepaliveserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void keepaliveserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void keepaliveserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void keepaliveserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void keepaliveserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void keepaliveserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void keepaliveserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void keepaliveserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void keepaliveserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void keepaliveserverLinestateInitialize(keepaliveserver_lstate_t *ls, line_t *l, bool splice_output);
 void keepaliveserverLinestateDestroy(tunnel_t *t, line_t *l);

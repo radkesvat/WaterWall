@@ -85,8 +85,8 @@ typedef struct speedtestserver_tstate_s
 
 typedef struct speedtestserver_lstate_s
 {
-    tunnel_feedback_t       feedback;
-    tunnel_feedback_t       upload_feedback;
+    tunnel_feedback_wait_t  feedback;
+    tunnel_feedback_wait_t  upload_feedback;
     tunnel_t               *tunnel;
     line_t                 *line;
     splice_stream_t        *recv_stream;
@@ -134,17 +134,17 @@ WW_EXPORT api_result_t speedtestserverTunnelApi(tunnel_t *instance, sbuf_t *mess
 
 void speedtestserverTunnelOnPrepair(tunnel_t *t);
 
-void speedtestserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void speedtestserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void speedtestserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void speedtestserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void speedtestserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void speedtestserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void speedtestserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void speedtestserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void speedtestserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls);

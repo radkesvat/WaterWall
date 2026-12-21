@@ -7,11 +7,11 @@
 #if defined(TEST_ENCRYPTION_CLIENT)
 #include "EncryptionClient/interface.h"
 #define nodeGet           nodeEncryptionClientGet
-#define encryptionPayload tunnelDownStreamPayload
+#define encryptionPayload tunnelDownstreamPayload
 #elif defined(TEST_ENCRYPTION_SERVER)
 #include "EncryptionServer/interface.h"
 #define nodeGet           nodeEncryptionServerGet
-#define encryptionPayload tunnelUpStreamPayload
+#define encryptionPayload tunnelUpstreamPayload
 #else
 #error "select an Encryption tunnel test role"
 #endif
@@ -66,7 +66,7 @@ int main(void)
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *line   = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     twfRequire(trace.next_init == 1, "failed to initialize both neighbors");
 
     enum

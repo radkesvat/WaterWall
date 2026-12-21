@@ -88,7 +88,7 @@ There are no tunnel-specific optional settings in the current implementation.
 - There are no tunnel-specific JSON settings today.
 - Each datagram-facing payload callback must contain exactly one UDP datagram.
 - Exhausted parser storage closes the carrier through its owner.
-- `UpStreamEst` and `DownStreamInit` are disabled in the current implementation.
+- `UpstreamEst` and `DownstreamInit` are disabled in the current implementation.
 
 ## Implementation details
 
@@ -160,7 +160,7 @@ initializes its framing state, publishes TCP and forwards `Init`. Data can flow
 before `Est`. The node forwards `Est`, `Pause` and `Resume`, including repeats.
 
 When either side sends Finish, the node destroys its own framing state and forwards Finish away from the
-sender. It borrows the normal line and does not call `lineDestroy()`.
+sender. It borrows the normal line and does not call `lineReleaseUnregistered()`.
 
 ### Splice Support
 

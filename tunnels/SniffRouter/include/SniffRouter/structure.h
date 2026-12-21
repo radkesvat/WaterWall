@@ -98,10 +98,10 @@ void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 // A NULL target selects next. Detaches pending input before calling the branch.
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
-void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void sniffrouterTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void sniffrouterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void sniffrouterTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void sniffrouterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void sniffrouterTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void sniffrouterTunnelDownstreamFinish(tunnel_t *t, line_t *l);

@@ -102,11 +102,11 @@ typedef struct hps_direction_state_s
     sbuf_t *deferred; /* One bounded already-delivered remainder. */
     sbuf_t *incoming; /* Active Payload remainder, also visible to the session pump. */
 
-    tunnel_feedback_t    writable;
-    hps_body_t           body;
-    hps_trailer_owner_t *trailer; /* Present only while an actual chunked body needs context. */
-    uint64_t             header_at;
-    bool                 receiving;
+    tunnel_feedback_wait_t writable;
+    hps_body_t             body;
+    hps_trailer_owner_t   *trailer; /* Present only while an actual chunked body needs context. */
+    uint64_t               header_at;
+    bool                   receiving;
     bool                 paused : 1;
     bool                 read_paused : 1;
 
@@ -115,25 +115,25 @@ typedef struct hps_direction_state_s
 /* Worker-affine session storage survives re-entrant destruction while a pump/callback holds a reference. */
 struct hps_session_s
 {
-    tunnel_t             *t;
-    line_t               *client;
-    line_t               *child;
-    tunnel_t             *child_entry;
-    hps_session_t        *timer_prev;
-    hps_session_t        *timer_next;
-    wtimer_t             *timer;
-    wloop_deferred_t      wake;
-    tunnel_feedback_t     child_ready;
-    unsigned              references;
-    hps_phase_t           phase;
-    hps_direction_state_t directions[2];
-    hps_authority_t       authority;
-    user_handle_t         identity;
-    hps_auth_mode_t       auth_mode;
-    char                  credentials[512];
-    uint64_t              progress_at;
-    uint64_t              connect_at;
-    unsigned              informationals;
+    tunnel_t              *t;
+    line_t                *client;
+    line_t                *child;
+    tunnel_t              *child_entry;
+    hps_session_t         *timer_prev;
+    hps_session_t         *timer_next;
+    wtimer_t              *timer;
+    wloop_deferred_t       wake;
+    tunnel_feedback_wait_t child_ready;
+    unsigned               references;
+    hps_phase_t            phase;
+    hps_direction_state_t  directions[2];
+    hps_authority_t        authority;
+    user_handle_t          identity;
+    hps_auth_mode_t        auth_mode;
+    char                   credentials[512];
+    uint64_t               progress_at;
+    uint64_t               connect_at;
+    unsigned               informationals;
     bool                  protected_committed : 1;
     bool                  child_init_pending : 1;
     bool                  child_initializing : 1;

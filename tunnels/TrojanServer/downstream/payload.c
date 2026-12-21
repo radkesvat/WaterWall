@@ -4,7 +4,7 @@
 
 /* Each reply is one admitted handoff to the client line. Neither transport Est nor
  * consumer Pause creates a protocol barrier or an association output backlog. */
-void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
     if (UNLIKELY(ls->phase == kTrojanServerPhaseClosing))
@@ -27,7 +27,7 @@ void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             trojanserverCloseLineBidirectional(t, l);
             return;
         }
-        tunnelPrevDownStreamPayload(t, client_l, buf);
+        tunnelPrevDownstreamPayload(t, client_l, buf);
         return;
     }
     if (ls->phase == kTrojanServerPhaseWaitInitial || trojanserverIsUdp(ls))
@@ -35,5 +35,5 @@ void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return;
     }
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

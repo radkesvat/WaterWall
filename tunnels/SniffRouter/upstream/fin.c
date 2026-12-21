@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void sniffrouterTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
 
@@ -11,10 +11,10 @@ void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (route == kSniffRouteTarget)
     {
-        tunnelUpStreamFin(target, l);
+        tunnelUpstreamFinish(target, l);
     }
     else if (route == kSniffRouteDefault)
     {
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     }
 }

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void streamtopacketsTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void streamtopacketsTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(tunnelchainIsWorkerPacketLine(t->chain, l)))
     {

@@ -1,18 +1,18 @@
 #include "structure.h"
 
-void packetsplitstreamTunnelUpStreamEst(tunnel_t *t, line_t *l)
+void packetsplitstreamTunnelUpstreamEst(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
 }
 
-void packetsplitstreamTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void packetsplitstreamTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
 }
 
-void packetsplitstreamTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void packetsplitstreamTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

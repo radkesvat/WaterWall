@@ -55,7 +55,7 @@ static void replayPair(void *userdata)
     unsigned remaining = 64;
     for (;;)
     {
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(user_line) ||
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(user_line) ||
             ! tunnelDispatchCanStartBatch(reverse_line))
         {
             reverseserverDrainPair(t, user_line);
@@ -72,7 +72,7 @@ static void replayPair(void *userdata)
             spare->activation  = NULL;
             user->prefix_sent  = true;
             bytes += sbufGetLength(activation);
-            tunnelPrevDownStreamPayload(t, reverse_line, activation);
+            tunnelPrevDownstreamPayload(t, reverse_line, activation);
             continue;
         }
         if (user->prefix_sent)
@@ -98,7 +98,7 @@ static void replayPair(void *userdata)
             line_t                 *target = send_upload ? reverse_line : user_line;
             sbuf_t                 *buf    = tunnelPopStreamPiece(target, false, &source->pending);
             bytes += sbufGetLength(buf);
-            tunnelPrevDownStreamPayload(t, target, buf);
+            tunnelPrevDownstreamPayload(t, target, buf);
             continue;
         }
         // After activation each leg can make progress independently.
@@ -150,5 +150,5 @@ void reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             reverseserverDrainPair(t, ls->user_line);
         return;
     }
-    tunnelPrevDownStreamPayload(t, target, buf);
+    tunnelPrevDownstreamPayload(t, target, buf);
 }

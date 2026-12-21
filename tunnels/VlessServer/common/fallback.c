@@ -43,7 +43,7 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     ls->phase                  = kVlessServerPhaseFallback;
     ls->pending_receiver_pause = ls->response_paused;
     lineMarkFallback(l);
-    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
     if (! lineCanStartWork(l, t))
         return false;
     /* Init has returned; a close during Pause replay must flush the transcript. */
@@ -51,7 +51,7 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     if (ls->pending_receiver_pause)
     {
         ls->pending_receiver_pause = false;
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
         if (! lineCanStartWork(l, t))
             return false;
     }
@@ -66,5 +66,5 @@ void vlessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vlessserver_ls
     ls->phase = kVlessServerPhaseClosing;
     fallbackReplayCloseFromPrev(&ls->fallback, l);
     vlessserverLinestateDestroy(ls);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }

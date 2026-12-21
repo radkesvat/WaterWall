@@ -78,7 +78,7 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
 {
     line_t *line                                       = frameLine(f, f->prev);
     *(mux_frame_start_t *) lineGetState(line, f->prev) = (mux_frame_start_t) {parent, cid, paused};
-    tunnelNextUpStreamInit(f->prev, line);
+    tunnelNextUpstreamInit(f->prev, line);
     return line;
 }
 
@@ -88,7 +88,7 @@ static line_t *frameParent(mux_frame_fixture_t *f)
     muxclient_lstate_t *parent = lineGetState(line, f->mux);
     muxclientLinestateInitialize(f->mux, parent, line, false, 0);
     muxclientRegisterParent(tunnelGetState(f->mux), parent);
-    tunnelNextUpStreamInit(f->mux, line);
+    tunnelNextUpstreamInit(f->mux, line);
     return line;
 }
 
@@ -104,7 +104,7 @@ static void frameParentInit(tunnel_t *t, line_t *line)
 static line_t *frameParent(mux_frame_fixture_t *f)
 {
     line_t *line = frameLine(f, f->prev);
-    tunnelNextUpStreamInit(f->prev, line);
+    tunnelNextUpstreamInit(f->prev, line);
     return line;
 }
 
@@ -115,7 +115,7 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
     muxserverLinestateInitialize(f->mux, child, line, true, cid);
     child->paused = paused;
     muxJoinConnection(lineGetState(parent, f->mux), child);
-    tunnelNextUpStreamInit(f->mux, line);
+    tunnelNextUpstreamInit(f->mux, line);
     return line;
 }
 #endif

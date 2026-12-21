@@ -39,22 +39,22 @@ typedef struct gns_endpoint_lstate_s
 /* Stable until the session's final reference runs destroy_user. */
 struct gns_association_s
 {
-    tunnel_t          *tunnel;
-    line_t            *application; /* client: borrowed. server: owned, NULL until GNS admits the peer */
-    line_t            *carrier;     /* client: owned. server: borrowed */
-    gns_session_t     *session;     /* stable through the last slot cleanup */
-    gns_association_t *prev;
-    gns_association_t *next;
-    session_output_t   output;
-    tunnel_feedback_t  resume_feedback;
-    wid_t              wid;
-    bool               carrier_established;
-    bool               application_established;
-    bool               carrier_write_paused;     /* the UDP adapter asks the stream producer to stop */
-    bool               application_write_paused; /* the stream consumer asks the UDP adapter to stop reads */
-    bool               producer_paused;          /* combined local and carrier hold sent to the producer */
-    wloop_deferred_t   start_wake;
-    bool               client_start_pending; /* client: awaiting carrier admission or Resume */
+    tunnel_t              *tunnel;
+    line_t                *application; /* client: borrowed. server: owned, NULL until GNS admits the peer */
+    line_t                *carrier;     /* client: owned. server: borrowed */
+    gns_session_t         *session;     /* stable through the last slot cleanup */
+    gns_association_t     *prev;
+    gns_association_t     *next;
+    session_output_t       output;
+    tunnel_feedback_wait_t resume_feedback;
+    wid_t                  wid;
+    bool                   carrier_established;
+    bool                   application_established;
+    bool                   carrier_write_paused;     /* the UDP adapter asks the stream producer to stop */
+    bool                   application_write_paused; /* the stream consumer asks the UDP adapter to stop reads */
+    bool                   producer_paused;          /* combined local and carrier hold sent to the producer */
+    wloop_deferred_t       start_wake;
+    bool                   client_start_pending; /* client: awaiting carrier admission or Resume */
 };
 
 /* A native session can terminate before an already queued companion event. Each attached slot keeps
@@ -187,7 +187,7 @@ static void serverPromote(gns_association_t *a)
     endpointAttach(a, service, kGnsApplicationLine);
     /* The carrier handler or native owner callback encloses promotion.
      * Service feedback waits. Init precedes pressure and stream bytes. */
-    tunnelNextUpStreamInit(t, service);
+    tunnelNextUpstreamInit(t, service);
     associationPressure(a, gnsSessionIsPressured(a->session));
 }
 
@@ -308,7 +308,7 @@ static void startClient(void *user)
         a->carrier_write_paused)
         return;
     if (! tunnelDispatchCanStartBatch(carrier) || tunnelFeedbackPending(&a->resume_feedback) ||
-        (a->application != NULL && tunnelDispatchHasFeedback(a->application)))
+        (a->application != NULL && tunnelDispatchHasRunnableEntries(a->application)))
     {
         scheduleClientStart(a);
         return;
@@ -353,7 +353,7 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     }
     a->client_start_pending = true;
     /* Carrier Init queues behind application Init. The wake checks readiness. */
-    tunnelNextUpStreamInit(t, carrier);
+    tunnelNextUpstreamInit(t, carrier);
     scheduleClientStart(a);
     return true;
 }

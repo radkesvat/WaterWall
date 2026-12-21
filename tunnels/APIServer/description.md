@@ -256,7 +256,7 @@ before deciding whether to submit another request.
 
 ### Lifecycle And Metadata
 
-APIServer borrows every accepted normal line and never calls `lineDestroy()`. It initializes session state before establishing the previous side and produces replies downstream. Keep client pipelining shallow enough that queued requests can finish within `request_timeout_ms`.
+APIServer borrows every accepted normal line and never calls `lineReleaseUnregistered()`. It initializes session state before establishing the previous side and produces replies downstream. Keep client pipelining shallow enough that queued requests can finish within `request_timeout_ms`.
 A queued timeout closes the connection to preserve response order. One operation executes at a time per connection; admitted pipelined requests wait in FIFO order. Output Pause/Resume controls its reply producer while hard budgets and deadlines remain active. Detached cross-worker jobs carry session/request tokens; only the connection's worker resolves a live session and accesses its line. Shutdown closes global API admission before target quiescence, and actual line owners drain accepted lines before final registry destruction.
 
 | Property | Value |

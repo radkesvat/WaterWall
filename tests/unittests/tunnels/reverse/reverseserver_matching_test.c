@@ -24,8 +24,7 @@ static atomic_u32_t activations;
 
 static void established(tunnel_t *t, line_t *line)
 {
-    discard t;
-    lineMarkEstablished(line);
+    require(lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, t), "Est missed the owning endpoint");
 }
 
 static void pressure(tunnel_t *t, line_t *line)
@@ -70,10 +69,10 @@ typedef enum
 
 typedef struct
 {
-    operation_t operation;
-    unsigned    user;
-    atomic_bool done;
-    tunnel_feedback_t applied;
+    operation_t            operation;
+    unsigned               user;
+    atomic_bool            done;
+    tunnel_feedback_wait_t applied;
 } request_t;
 
 static void operationApplied(void *userdata)
@@ -104,11 +103,11 @@ static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
         if (request->operation == kOpenSpare)
         {
             waiting_spares[worker->wid] = line;
-            require(lineCallWithRef(line, tunnelNextUpStreamInit, peers), "reverse Init failed");
+            require(lineCallWithRef(line, tunnelNextUpstreamInit, peers), "reverse Init failed");
             sbuf_t *buf = bufferpoolGetSmallBuffer(worker->buffer_pool);
             sbufWrite(buf, reverseclientHandshakeBytes, reverseclientHandshakeLength);
             sbufSetLength(buf, reverseclientHandshakeLength);
-            tunnelNextUpStreamPayload(peers, line, buf);
+            tunnelNextUpstreamPayload(peers, line, buf);
             // The handshake may wait behind Est. Publish readiness only
             // after this worker has submitted its reservation and transfer.
             require(tunnelAfterFeedback(line, &request->applied, operationApplied, request),
@@ -118,7 +117,7 @@ static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
         else
         {
             users[request->user] = line;
-            tunnelSelectUpStreamInit(bridge, line, server);
+            tunnelSelectUpstreamInit(bridge, line, server);
             require(lineCanStartWork(line, bridge) && lineTunnelIsAttached(line, server), "user Init failed");
         }
     }
@@ -158,14 +157,14 @@ static void awaitCleanup(void)
     {
         bool settled = masterpoolGetCheckedOut(pool) == observed_count;
         for (unsigned n = 0; n < observed_count && settled; ++n)
-            settled = atomicLoadU32(&observed[n]->refc) == 1;
+            settled = atomicLoadU32(&observed[n]->allocation_refs) == 1;
         if (settled)
             break;
         discard wloopProcessEvents(getWorkerLoop(0), 1);
     }
     for (unsigned n = 0; n < observed_count; ++n)
     {
-        require(atomicLoadU32(&observed[n]->refc) == 1 && ! lineIsAlive(observed[n]),
+        require(atomicLoadU32(&observed[n]->allocation_refs) == 1 && ! lineIsAlive(observed[n]),
                 "matching retained a participant");
         lineUnref(observed[n]);
     }
@@ -192,11 +191,11 @@ int main(void)
     peers->fnPauseD   = pressure;
     peers->fnResumeD  = pressure;
     peers->fnPayloadD = receiveActivation;
-    peers->fnFinD     = finishSpare;
+    peers->fnFinishD  = finishSpare;
     bridge->fnEstD    = established;
     bridge->fnPauseD  = pressure;
     bridge->fnResumeD = pressure;
-    bridge->fnFinD    = unexpectedUserFinish;
+    bridge->fnFinishD = unexpectedUserFinish;
 
     server = *(tunnel_t **) tunnelGetState(wrapper);
     tunnelBind(peers, wrapper);

@@ -1,6 +1,6 @@
 #include "WireGuardServer/structure.h"
 
-void wireguardserverTunnelUpStreamResume(tunnel_t *t, line_t *line)
+void wireguardserverTunnelUpstreamResume(tunnel_t *t, line_t *line)
 {
     server_line_t *ls = lineGetState(line, t);
     assert(ls->ingress != NULL);

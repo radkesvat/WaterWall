@@ -1,7 +1,7 @@
 #include "WireGuardServer/structure.h"
 #include "loggers/network_logger.h"
 
-void wireguardserverTunnelUpStreamFinish(tunnel_t *t, line_t *line)
+void wireguardserverTunnelUpstreamFinish(tunnel_t *t, line_t *line)
 {
     if (UNLIKELY(tunnelchainIsWorkerPacketLine(t->chain, line)))
     {

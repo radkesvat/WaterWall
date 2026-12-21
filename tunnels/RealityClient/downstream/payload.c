@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void realityclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void realityclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
 

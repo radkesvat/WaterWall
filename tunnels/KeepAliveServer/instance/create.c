@@ -10,11 +10,11 @@ tunnel_t *keepaliveserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &keepaliveserverTunnelUpStreamInit;
-    t->fnFinU     = &keepaliveserverTunnelUpStreamFinish;
-    t->fnPayloadU = &keepaliveserverTunnelUpStreamPayload;
-    t->fnFinD     = &keepaliveserverTunnelDownStreamFinish;
-    t->fnPayloadD = &keepaliveserverTunnelDownStreamPayload;
+    t->fnInitU    = &keepaliveserverTunnelUpstreamInit;
+    t->fnFinishU  = &keepaliveserverTunnelUpstreamFinish;
+    t->fnPayloadU = &keepaliveserverTunnelUpstreamPayload;
+    t->fnFinishD  = &keepaliveserverTunnelDownstreamFinish;
+    t->fnPayloadD = &keepaliveserverTunnelDownstreamPayload;
 
     return t;
 }

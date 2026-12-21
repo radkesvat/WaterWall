@@ -158,7 +158,7 @@ static line_t *twfLineCreate(uint32_t lstate_size)
 
 static uint32_t twfLineRefCount(const line_t *l)
 {
-    return (uint32_t) atomicLoadU32Relaxed(&((line_t *) (uintptr_t) l)->refc);
+    return (uint32_t) atomicLoadU32Relaxed(&((line_t *) (uintptr_t) l)->allocation_refs);
 }
 
 static void twfLineDestroy(line_t *l)

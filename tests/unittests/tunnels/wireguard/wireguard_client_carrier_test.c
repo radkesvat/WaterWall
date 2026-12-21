@@ -140,8 +140,8 @@ static void carrierInit(tunnel_t *t, line_t *line)
             twfRequire(! state->engine.callbacks.output(state, early, NULL, NULL, 0) && carrier_sends == 0,
                        "WireGuard output reentered an unfinished carrier Init");
             for (unsigned i = 0; i < 65; ++i)
-                tunnelPrevDownStreamEst(t, line);
-            tunnelPrevDownStreamPause(t, line);
+                tunnelPrevDownstreamEst(t, line);
+            tunnelPrevDownstreamPause(t, line);
         }
     }
 }
@@ -154,8 +154,8 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
         {
             pause_on_send = false;
             for (unsigned i = 0; i < pause_events; ++i)
-                tunnelPrevDownStreamEst(t, line);
-            tunnelPrevDownStreamPause(t, line);
+                tunnelPrevDownstreamEst(t, line);
+            tunnelPrevDownstreamPause(t, line);
         }
         if (nested_packet_id != 0)
         {
@@ -175,7 +175,7 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
         twfRequire(wireguardGetMessageType(sbufGetRawPtr(packet), sbufGetLength(packet)) ==
                        MESSAGE_HANDSHAKE_INITIATION,
                    "the first carrier payload was not a WireGuard handshake");
-        tunnelPrevDownStreamPayload(t, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
+        tunnelPrevDownstreamPayload(t, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
     }
     lineReuseBuffer(line, packet);
     if (replace_on_send)
@@ -245,7 +245,7 @@ static void finishHandshake(wireguardclient_tstate_t *state)
     sbuf_t *response = remote_response;
     twfRequire(response != NULL, "remote peer did not return a handshake response");
     remote_response = NULL;
-    tunnelPrevDownStreamPayload(state->tunnel->next, state->carrier, response);
+    tunnelPrevDownstreamPayload(state->tunnel->next, state->carrier, response);
     settleFeedback();
     twfRequire(wireguardCommonPeerCanSend(state->engine.first_peer), "handshake did not install a usable key");
 }
@@ -287,7 +287,7 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
     {
         sbuf_t *packet = makeInnerPacket(lineGetBufferPool(input), 'q');
         charge += sbufGetAllocationCharge(packet);
-        tunnelUpStreamPayload(client, input, packet);
+        tunnelUpstreamPayload(client, input, packet);
     }
     testWorkerBindWID(0);
     expectPending(state, 0, 0, "worker 1 modified the pending queue before owner dispatch");
@@ -300,7 +300,7 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
     sbuf_t *excess            = makeInnerPacket(lineGetBufferPool(input), 'r');
     expected_refused_packet   = (uintptr_t) excess;
     expected_refused_recycles = 0;
-    tunnelUpStreamPayload(client, input, excess);
+    tunnelUpstreamPayload(client, input, excess);
     testWorkerBindWID(0);
     expected_recycle_pool = environment->pools[0];
     tosPumpWorker(environment, 0);
@@ -340,7 +340,7 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
         }
         byte_charge += packet_charge;
         ++retained_large;
-        tunnelUpStreamPayload(client, input, packet);
+        tunnelUpstreamPayload(client, input, packet);
     }
     testWorkerBindWID(0);
     twfRequire(overflow != NULL && retained_large >= 3U && retained_large < ARRAY_SIZE(state->pending) &&
@@ -360,7 +360,7 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
     testWorkerBindWID(1);
     expected_refused_packet   = (uintptr_t) overflow;
     expected_refused_recycles = 0;
-    tunnelUpStreamPayload(client, input, overflow);
+    tunnelUpstreamPayload(client, input, overflow);
     testWorkerBindWID(0);
     expected_recycle_pool = environment->pools[0];
     tosPumpWorker(environment, 0);
@@ -493,17 +493,17 @@ static void testPendingExpiry(wireguardclient_tstate_t *state)
 static void resumePending(void *userdata)
 {
     wireguardclient_tstate_t *state = userdata;
-    tunnelPrevDownStreamResume(state->tunnel->next, state->carrier);
-    tunnelPrevDownStreamResume(state->tunnel->next, state->carrier);
+    tunnelPrevDownstreamResume(state->tunnel->next, state->carrier);
+    tunnelPrevDownstreamResume(state->tunnel->next, state->carrier);
     twfRequire(state->pending_count == 3 && delivered_count == 1,
                "pending plaintext escaped inside the Resume callback");
 }
 
 static void resumeBeforeYield(tunnel_t *sink, line_t *carrier)
 {
-    tunnelPrevDownStreamResume(sink, carrier);
+    tunnelPrevDownstreamResume(sink, carrier);
     for (unsigned i = 0; i < 65; ++i)
-        tunnelPrevDownStreamEst(sink, carrier);
+        tunnelPrevDownstreamEst(sink, carrier);
 }
 
 static size_t packetBetweenCarrierSignals(wireguardclient_tstate_t *state, char id)
@@ -512,13 +512,13 @@ static size_t packetBetweenCarrierSignals(wireguardclient_tstate_t *state, char 
      * in message 1, even if the carrier has no queued deliveries yet. */
     line_t   *carrier = state->carrier;
     tunnel_t *client  = state->tunnel;
-    twfRequire(lineScheduleTask(carrier, tunnelPrevDownStreamResume, client->next, NULL) ==
+    twfRequire(lineScheduleTask(carrier, tunnelPrevDownstreamResume, client->next, NULL) ==
                    kLineTaskSubmitAcceptedAsync,
                "carrier Resume was refused");
     sbuf_t      *fresh  = makeInnerPacket(getCurrentWorkerBufferPool(), id);
     const size_t charge = sbufGetAllocationCharge(fresh);
-    tunnelUpStreamPayload(client, tunnelchainGetWorkerPacketLine(client->chain, 0), fresh);
-    twfRequire(lineScheduleTask(carrier, tunnelPrevDownStreamPause, client->next, NULL) == kLineTaskSubmitAcceptedAsync,
+    tunnelUpstreamPayload(client, tunnelchainGetWorkerPacketLine(client->chain, 0), fresh);
+    twfRequire(lineScheduleTask(carrier, tunnelPrevDownstreamPause, client->next, NULL) == kLineTaskSubmitAcceptedAsync,
                "carrier Pause was refused");
     settleFeedback();
     twfRequire(state->paused && atomicLoad(&state->dispatch.count) == 0 && atomicLoad(&state->dispatch.bytes) == 0,
@@ -533,7 +533,7 @@ static void testPausedDrain(wireguardclient_tstate_t *state)
     setTime(now_millis + REJECT_AFTER_TIME * 1000U);
     const size_t first  = submitInnerPacket(client, 'm');
     const size_t second = submitInnerPacket(client, 'n');
-    tunnelPrevDownStreamPause(client->next, carrier);
+    tunnelPrevDownstreamPause(client->next, carrier);
     finishHandshake(state);
     expectPending(state, 2, first + second, "response during Pause consumed retained plaintext");
     const size_t third = submitInnerPacket(client, 'o');
@@ -542,9 +542,9 @@ static void testPausedDrain(wireguardclient_tstate_t *state)
 
     tunnelBlockUpstreamPayload(client->next, carrier);
     pause_on_send = true;
-    tunnelPrevDownStreamResume(client->next, carrier);
+    tunnelPrevDownstreamResume(client->next, carrier);
     expectPending(state, 3, first + second + third, "carrier block consumed waiting plaintext");
-    twfRequire(tunnelFeedbackPending(&state->feedback) && ! tunnelDispatchHasFeedback(carrier),
+    twfRequire(tunnelFeedbackPending(&state->feedback) && ! tunnelDispatchHasRunnableEntries(carrier),
                "a blocked carrier did not keep a readiness wake");
     tunnelUnblockUpstreamPayload(client->next, carrier);
     settleFeedback();
@@ -558,10 +558,10 @@ static void testPausedDrain(wireguardclient_tstate_t *state)
     twfRequire(! wloopDeferPending(&release) && state->pending_count == 0,
                "settled Resume still required an unrelated loop turn");
     expectDelivery(state, "mnop");
-    tunnelPrevDownStreamPause(client->next, carrier);
+    tunnelPrevDownstreamPause(client->next, carrier);
     const size_t fifth = packetBetweenCarrierSignals(state, 'q');
     expectPending(state, 1, fifth, "empty FIFO let a fresh packet bypass the pending Resume");
-    tunnelPrevDownStreamResume(client->next, carrier);
+    tunnelPrevDownstreamResume(client->next, carrier);
     expectDelivery(state, "q");
 }
 
@@ -721,7 +721,7 @@ int main(void)
     tunnel_t *sink   = tunnelCreate(NULL, 0, 0);
     sink->fnInitU    = carrierInit;
     sink->fnPayloadU = carrierPayload;
-    sink->fnFinU     = carrierFinish;
+    sink->fnFinishU  = carrierFinish;
     tunnelBind(client, sink);
     tunnel_t       *path[]      = {client, sink};
     tunnel_chain_t *chain       = twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, environment.count);
@@ -739,9 +739,9 @@ int main(void)
     pause_init    = true;
     now_millis    = 1900;
     client->fnInitU = openFromPacket;
-    tunnelUpStreamInit(client, tunnelchainGetWorkerPacketLine(chain, 0));
+    tunnelUpstreamInit(client, tunnelchainGetWorkerPacketLine(chain, 0));
     twfRequire(state->carrier != NULL && ! wireguardclientCarrierWritable(state) &&
-                   linePendingDispatchCount(state->carrier) != 0,
+                   lineRunnableEventCount(state->carrier) != 0,
                "queued carrier skipped pending feedback");
     settleFeedback();
     line_t *first = state->carrier;
@@ -762,7 +762,7 @@ int main(void)
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 0,
                "Pause during Init did not suppress carrier output");
-    tunnelPrevDownStreamResume(sink, first);
+    tunnelPrevDownstreamResume(sink, first);
     state->engine.first_peer->active = true;
     wireguardCommonLoop(&state->engine);
     twfRequire(carrier_sends == 1, "WireGuard handshake did not start before Est");
@@ -772,15 +772,15 @@ int main(void)
                "carrier output bypassed the WireGuard key gate");
 
     lineRef(first);
-    tunnelPrevDownStreamPause(sink, first);
-    tunnelPrevDownStreamEst(sink, first);
-    tunnelPrevDownStreamEst(sink, first);
+    tunnelPrevDownstreamPause(sink, first);
+    tunnelPrevDownstreamEst(sink, first);
+    tunnelPrevDownstreamEst(sink, first);
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 1,
                "late or repeated Est admitted writes on a paused carrier");
-    tunnelPrevDownStreamResume(sink, first);
+    tunnelPrevDownstreamResume(sink, first);
     twfRequire(lineScheduleTaskWithBuf(
-                   first, tunnelPrevDownStreamPayload, sink, bufferpoolGetSmallBuffer(environment.pools[0]), NULL) ==
+                   first, tunnelPrevDownstreamPayload, sink, bufferpoolGetSmallBuffer(environment.pools[0]), NULL) ==
                    kLineTaskSubmitAcceptedAsync,
                "old carrier reply was refused while its line was live");
     replace_on_send = true;
@@ -796,7 +796,7 @@ int main(void)
     twfRequire(carrier_receives == 1, "queued old carrier reply reached the current protocol engine");
     twfReleaseObservedLine(first);
     line_t *replacement = state->carrier;
-    tunnelDownStreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));
+    tunnelDownstreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));
     twfRequire(carrier_receives == 2 && received_carrier_id == state->carrier_id,
                "replacement carrier did not use its own cookie identity");
     wireguardclientDiscardPending(state);
@@ -807,14 +807,14 @@ int main(void)
     for (pause_events = 63; pause_events <= 65; ++pause_events)
         testPausedDrain(state);
     replacement = state->carrier;
-    tunnelPrevDownStreamPause(sink, replacement);
+    tunnelPrevDownstreamPause(sink, replacement);
     discard submitInnerPacket(client, 'z');
     /* Leave a real suffix of the carrier's batch for quiescence to cancel.
      * A lone Resume can now service demand at its own outer return. */
     sink->fnResumeU = resumeBeforeYield;
-    tunnelNextUpStreamResume(client, replacement);
+    tunnelNextUpstreamResume(client, replacement);
     twfRequire(state->pending_count == 1 && tunnelFeedbackPending(&state->feedback) &&
-                   linePendingDispatchCount(replacement) != 0,
+                   lineRunnableEventCount(replacement) != 0,
                "queued Resume did not wait for outstanding feedback");
     wireguardDeviceDestroy(&remote_engine);
     client->onQuiesceRequest(client, wwLifecycleProcessShutdown());
@@ -824,7 +824,7 @@ int main(void)
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 2,
                "quiesced carrier admitted a new write");
-    tunnelDownStreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));
+    tunnelDownstreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));
     twfRequire(carrier_receives == 2, "quiesced carrier admitted new input");
     lineRef(replacement);
     client->onWorkerStop(client, 0, wwLifecycleProcessShutdown());

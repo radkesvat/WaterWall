@@ -206,7 +206,7 @@ static void mxbStartTls(tunnel_t *tls, line_t *child)
     }
     mxbRequire(fixture->child == child && ! fixture->tls_private, "TLS started on the wrong child");
     fixture->start_tls(fixture);
-    tunnelNextUpStreamInit(tls, child);
+    tunnelNextUpstreamInit(tls, child);
 }
 
 static void mxbPlaintext(tunnel_t *observer, line_t *child, sbuf_t *buf)
@@ -216,9 +216,9 @@ static void mxbPlaintext(tunnel_t *observer, line_t *child, sbuf_t *buf)
     ++fixture->tls_plaintext_calls;
     fixture->tls_plaintext_bytes += sbufGetLength(buf);
     if (fixture->client)
-        tunnelPrevDownStreamPayload(observer, child, buf);
+        tunnelPrevDownstreamPayload(observer, child, buf);
     else
-        tunnelNextUpStreamPayload(observer, child, buf);
+        tunnelNextUpstreamPayload(observer, child, buf);
 }
 
 static void mxbObserveEst(tunnel_t *receiver, line_t *l)
@@ -230,9 +230,9 @@ static void mxbObserveEst(tunnel_t *receiver, line_t *l)
 static void mxbFeedPeer(mxb_fixture_t *fixture, sbuf_t *buf)
 {
     if (fixture->client)
-        tunnelPrevDownStreamPayload(fixture->parent_peer, fixture->parent, buf);
+        tunnelPrevDownstreamPayload(fixture->parent_peer, fixture->parent, buf);
     else
-        tunnelNextUpStreamPayload(fixture->parent_peer, fixture->parent, buf);
+        tunnelNextUpstreamPayload(fixture->parent_peer, fixture->parent, buf);
 }
 
 void mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *))
@@ -268,7 +268,7 @@ void mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture
     {
         fixture->child = twfObservedLine(fixture->wire);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->child), IP_PROTO_TCP);
-        tunnelNextUpStreamInit(fixture->wire, fixture->child);
+        tunnelNextUpstreamInit(fixture->wire, fixture->child);
         mxbRunContinuations();
         mxbRequire(fixture->parent && fixture->parent_control_payloads == (unsigned) fixture->credit,
                    "MuxClient emitted the wrong preface before child traffic");
@@ -277,7 +277,7 @@ void mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture
     {
         fixture->parent = twfObservedLine(fixture->parent_peer);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent), IP_PROTO_TCP);
-        tunnelNextUpStreamInit(fixture->parent_peer, fixture->parent);
+        tunnelNextUpstreamInit(fixture->parent_peer, fixture->parent);
         mxbRequire(fixture->parent_control_payloads == 0, "MuxServer sent a preface before the client");
     }
     if (fixture->credit || ! client)
@@ -300,7 +300,7 @@ void mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture
     {
         sbuf_t *request = bufferpoolGetSmallBuffer(fixture->env.pool);
         sbufAppendBytesInPlace(request, "x", 1);
-        tunnelNextUpStreamPayload(fixture->tls, fixture->child, request);
+        tunnelNextUpstreamPayload(fixture->tls, fixture->child, request);
         mxbRunContinuations();
         mxbRequire(fixture->parent_control_payloads > (unsigned) fixture->credit, "MuxClient did not open its child");
     }

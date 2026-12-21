@@ -2,7 +2,7 @@
 
 /* CONNECT hands off to the defaults before any queued input can run.
  * UDP backend delivery enters this same tunnel on its own line. */
-void trojanserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)

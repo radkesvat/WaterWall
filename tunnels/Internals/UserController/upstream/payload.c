@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void usercontrollerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
 
@@ -27,5 +27,5 @@ void usercontrollerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }

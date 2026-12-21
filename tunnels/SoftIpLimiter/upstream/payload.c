@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void softiplimiterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
 
@@ -21,5 +21,5 @@ void softiplimiterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
     }
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }

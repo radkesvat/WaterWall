@@ -26,7 +26,7 @@ int tunnelsAbortTrojanServerClosingInitCase(void)
         return kAbortCaseAllocationFailed;
     trojanserver_lstate_t *ls = lineGetState(l, t);
     ls->phase                 = kTrojanServerPhaseClosing;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }

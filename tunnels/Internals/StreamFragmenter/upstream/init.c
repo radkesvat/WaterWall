@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void streamfragmenterTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void streamfragmenterTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -12,6 +12,6 @@ void streamfragmenterTunnelUpStreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     streamfragmenterLinestateInitialize(lineGetState(l, t), t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     streamfragmenterTryTransparent(t, l);
 }

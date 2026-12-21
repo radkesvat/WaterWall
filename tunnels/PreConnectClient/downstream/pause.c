@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void preconnectclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void preconnectclientTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     preconnectclient_lstate_t *ls    = lineGetState(l, t);
     preconnectclient_spare_t  *spare = ls->spare;
@@ -13,5 +13,5 @@ void preconnectclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
         return;
     }
     spare->pending_pause = false;
-    tunnelPrevDownStreamPause(t, spare->application);
+    tunnelPrevDownstreamPause(t, spare->application);
 }

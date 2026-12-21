@@ -156,8 +156,8 @@ static tunnel_t completeTunnel(void)
         .fnPayloadD       = tunnelPayload,
         .fnEstU           = tunnelFlow,
         .fnEstD           = tunnelFlow,
-        .fnFinU           = tunnelFlow,
-        .fnFinD           = tunnelFlow,
+        .fnFinishU        = tunnelFlow,
+        .fnFinishD        = tunnelFlow,
         .fnPauseU         = tunnelFlow,
         .fnPauseD         = tunnelFlow,
         .fnResumeU        = tunnelFlow,
@@ -194,8 +194,8 @@ static void verifyTotalCallbackChecker(void)
     REQUIRE_MISSING_CALLBACK(fnPayloadD);
     REQUIRE_MISSING_CALLBACK(fnEstU);
     REQUIRE_MISSING_CALLBACK(fnEstD);
-    REQUIRE_MISSING_CALLBACK(fnFinU);
-    REQUIRE_MISSING_CALLBACK(fnFinD);
+    REQUIRE_MISSING_CALLBACK(fnFinishU);
+    REQUIRE_MISSING_CALLBACK(fnFinishD);
     REQUIRE_MISSING_CALLBACK(fnPauseU);
     REQUIRE_MISSING_CALLBACK(fnPauseD);
     REQUIRE_MISSING_CALLBACK(fnResumeU);

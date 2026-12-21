@@ -93,19 +93,19 @@ tunnel_t *usercontrollerTunnelCreate(node_t *node)
     usercontroller_tstate_t *ts       = tunnelGetState(t);
     const cJSON             *settings = node->node_settings_json;
 
-    t->fnInitU    = &usercontrollerTunnelUpStreamInit;
-    t->fnEstU     = &usercontrollerTunnelUpStreamEst;
-    t->fnFinU     = &usercontrollerTunnelUpStreamFinish;
-    t->fnPayloadU = &usercontrollerTunnelUpStreamPayload;
-    t->fnPauseU   = &usercontrollerTunnelUpStreamPause;
-    t->fnResumeU  = &usercontrollerTunnelUpStreamResume;
+    t->fnInitU    = &usercontrollerTunnelUpstreamInit;
+    t->fnEstU     = &usercontrollerTunnelUpstreamEst;
+    t->fnFinishU  = &usercontrollerTunnelUpstreamFinish;
+    t->fnPayloadU = &usercontrollerTunnelUpstreamPayload;
+    t->fnPauseU   = &usercontrollerTunnelUpstreamPause;
+    t->fnResumeU  = &usercontrollerTunnelUpstreamResume;
 
-    t->fnEstD     = &usercontrollerTunnelDownStreamEst;
-    t->fnInitD    = &usercontrollerTunnelDownStreamInit;
-    t->fnFinD     = &usercontrollerTunnelDownStreamFinish;
-    t->fnPayloadD = &usercontrollerTunnelDownStreamPayload;
-    t->fnPauseD   = &usercontrollerTunnelDownStreamPause;
-    t->fnResumeD  = &usercontrollerTunnelDownStreamResume;
+    t->fnEstD     = &usercontrollerTunnelDownstreamEst;
+    t->fnInitD    = &usercontrollerTunnelDownstreamInit;
+    t->fnFinishD  = &usercontrollerTunnelDownstreamFinish;
+    t->fnPayloadD = &usercontrollerTunnelDownstreamPayload;
+    t->fnPauseD   = &usercontrollerTunnelDownstreamPause;
+    t->fnResumeD  = &usercontrollerTunnelDownstreamResume;
 
     t->onPrepare        = &usercontrollerTunnelOnPrepair;
     t->onStart          = &usercontrollerTunnelOnStart;

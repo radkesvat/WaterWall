@@ -11,16 +11,16 @@ void connectionfisherclientSendPing(tunnel_t *t, line_t *child)
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(child));
     sbufSetLength(buf, kConnectionFisherHandshakeLength);
     memoryCopy(sbufGetMutablePtr(buf), kConnectionFisherClientPing, kConnectionFisherHandshakeLength);
-    tunnelNextUpStreamPayload(t, child, buf);
+    tunnelNextUpstreamPayload(t, child, buf);
 }
 
 void connectionfisherclientPauseMain(tunnel_t *t, line_t *main_line)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(main_line, t);
-    if (! ls->prev_pause_sent)
+    if (! ls->pause_sent_to_prev)
     {
-        ls->prev_pause_sent = true;
-        tunnelPrevDownStreamPause(t, main_line);
+        ls->pause_sent_to_prev = true;
+        tunnelPrevDownstreamPause(t, main_line);
     }
 }
 
@@ -43,7 +43,7 @@ static void closeDrainExpired(close_drain_t *drain)
 /* The winner owns this wake. Upload feedback and any call on the
  * other line wait for its return. Recheck both lines on each restart
  * and wait for the last write's Pause before releasing the source. */
-static void replay(void *userdata)
+static void drainPendingUploads(void *userdata)
 {
     connectionfisherclient_lstate_t *ls        = userdata;
     tunnel_t                        *t         = ls->owner;
@@ -53,9 +53,9 @@ static void replay(void *userdata)
         (main_line != NULL ? ! lineCanStartWork(main_line, t) : ! closeDrainIsActive(&ls->close_drain)))
         return;
 
-    connectionfisherclient_lstate_t *source    = main_line == NULL ? ls : lineGetState(main_line, t);
-    size_t                           bytes     = 0;
-    unsigned                         remaining = 64;
+    connectionfisherclient_lstate_t *queue_owner     = main_line == NULL ? ls : lineGetState(main_line, t);
+    size_t                           bytes_submitted = 0;
+    unsigned                         pieces_left     = 64;
     for (;;)
     {
         if (main_line == NULL && closeDrainTimeRemaining(&ls->close_drain) == 0)
@@ -63,43 +63,44 @@ static void replay(void *userdata)
             finishDrain(ls, "close drain deadline ended");
             return;
         }
-        if (tunnelDeliveryPending(child, true) || (main_line != NULL && tunnelDispatchHasFeedback(main_line)))
+        if (tunnelDeliveryPending(child, true) || (main_line != NULL && tunnelDispatchHasRunnableEntries(main_line)))
         {
             // An echo or Pause can queue more work on the main line.
             // Revalidate both at delivery. Stop owns a refused wake.
-            const bool waiting = main_line ? tunnelAfterLinkedPayload(main_line, child, true, &ls->feedback, replay, ls)
-                                           : tunnelAfterPayload(child, true, &ls->feedback, replay, ls);
+            const bool waiting =
+                main_line ? tunnelAfterLinkedPayload(main_line, child, true, &ls->feedback, drainPendingUploads, ls)
+                          : tunnelAfterPayload(child, true, &ls->feedback, drainPendingUploads, ls);
             discard    waiting;
             return;
         }
-        if (bufferqueueGetEntryCount(&source->pending_up) == 0)
+        if (bufferqueueGetEntryCount(&queue_owner->pending_up) == 0)
         {
             if (main_line == NULL)
                 finishDrain(ls, NULL);
-            else if (! ls->next_paused && source->prev_pause_sent)
+            else if (! ls->pause_from_next && queue_owner->pause_sent_to_prev)
             {
-                bufferqueueDestroy(&source->pending_up);
-                source->prev_pause_sent = false;
-                tunnelPrevDownStreamResume(t, main_line);
+                bufferqueueDestroy(&queue_owner->pending_up);
+                queue_owner->pause_sent_to_prev = false;
+                tunnelPrevDownstreamResume(t, main_line);
             }
             return;
         }
-        if (ls->next_paused)
+        if (ls->pause_from_next)
             return;
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff)
+        if (pieces_left-- == 0 || bytes_submitted >= kTunnelPayloadHandoffBytes)
         {
-            connectionfisherclientScheduleReplay(ls);
+            connectionfisherclientScheduleUploadDrain(ls);
             return;
         }
-        sbuf_t *buf = tunnelPopStreamPiece(child, true, &source->pending_up);
-        bytes += sbufGetLength(buf);
-        tunnelNextUpStreamPayload(t, child, buf);
+        sbuf_t *buf = tunnelPopStreamPiece(child, true, &queue_owner->pending_up);
+        bytes_submitted += sbufGetLength(buf);
+        tunnelNextUpstreamPayload(t, child, buf);
     }
 }
 
-void connectionfisherclientScheduleReplay(connectionfisherclient_lstate_t *ls)
+void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *ls)
 {
-    if (ls->next_paused || wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->feedback))
+    if (ls->pause_from_next || wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->feedback))
         return;
     if (ls->main_line == NULL)
     {
@@ -109,12 +110,12 @@ void connectionfisherclientScheduleReplay(connectionfisherclient_lstate_t *ls)
     else
     {
         connectionfisherclient_lstate_t *main_ls = lineGetState(ls->main_line, ls->owner);
-        if (! main_ls->prev_pause_sent)
+        if (! main_ls->pause_sent_to_prev)
             return;
     }
-    /* Child cleanup cancels the wake. Replay checks its slot before work.
+    /* Child cleanup cancels the wake. The upload drain checks its slot before work.
      * Quiescence can refuse a wake. Stop owns every group and detached drain. */
-    discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replay, ls);
+    discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, drainPendingUploads, ls);
 }
 
 static void closeCandidate(tunnel_t *t, line_t *child)
@@ -127,21 +128,21 @@ static void closeCandidate(tunnel_t *t, line_t *child)
 /* Both the ownership array and all child backlinks are detached before a
  * single notification. Timeout and Stop can run outside dispatch, where
  * closing the main or one candidate can settle another immediately. */
-static void retireGroup(tunnel_t *t, line_t *main_line, bool received, line_t *failed)
+static void retireGroup(tunnel_t *t, line_t *main_line, bool main_finish_received, line_t *failed_child)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(main_line, t);
     assert(ls->role == kConnectionFisherClientRoleMain);
     if (ls->link == NULL)
     {
         /* A received Finish won against an earlier cross-line close. */
-        assert(received);
+        assert(main_finish_received);
         connectionfisherclientLinestateDestroyMain(t, main_line);
         return;
     }
     connectionfisherclientUnregisterMain(ls);
     line_t **children    = ls->child_lines;
     uint32_t child_count = ls->child_count;
-    line_t  *winner      = received && ! main_line->aborting ? ls->selected_child : NULL;
+    line_t  *winner      = main_finish_received && ! main_line->aborting ? ls->selected_child : NULL;
     ls->child_lines      = NULL;
     ls->child_count      = 0;
     ls->open_child_count = 0;
@@ -158,7 +159,7 @@ static void retireGroup(tunnel_t *t, line_t *main_line, bool received, line_t *f
         tunnelCancelFeedback(&child_ls->feedback);
         child_ls->main_line = NULL;
         lineUnref(main_line);
-        if (child == failed || child == winner)
+        if (child == failed_child || child == winner)
             children[i] = NULL;
     }
 
@@ -179,21 +180,21 @@ static void retireGroup(tunnel_t *t, line_t *main_line, bool received, line_t *f
                 finishDrain(child_ls, "close drain timer refused");
             else
             {
-                if (ls->prev_paused)
-                    tunnelNextUpStreamResume(t, winner);
-                connectionfisherclientScheduleReplay(child_ls);
+                if (ls->pause_from_prev)
+                    tunnelNextUpstreamResume(t, winner);
+                connectionfisherclientScheduleUploadDrain(child_ls);
             }
             lineUnref(winner);
         }
     }
 
-    if (received)
+    if (main_finish_received)
         connectionfisherclientLinestateDestroyMain(t, main_line);
     else
         tunnelCloseFrom(t, main_line, connectionfisherclientLinestateDestroyMain);
 
-    if (failed != NULL)
-        closeCandidate(t, failed);
+    if (failed_child != NULL)
+        closeCandidate(t, failed_child);
     for (uint32_t i = 0; i < child_count; ++i)
         if (children[i] != NULL)
             closeCandidate(t, children[i]);
@@ -220,7 +221,6 @@ void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecy
     for (connectionfisherclient_lstate_t *ls = worker->mains; ls != NULL; ls = ls->next_main)
     {
         wtimerDeleteAndClear(&ls->selection_timer);
-        discard wloopDeferCancel(loop, &ls->wake);
         if (ls->selected_child != NULL)
         {
             connectionfisherclient_lstate_t *child = lineGetState(ls->selected_child, t);
@@ -261,7 +261,6 @@ static void selectChild(tunnel_t *t, line_t *child)
     main_ls->selected_child   = child;
     main_ls->open_child_count = 1;
     wtimerDeleteAndClear(&main_ls->selection_timer);
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &main_ls->wake);
 
     for (uint32_t i = 0; i < main_ls->child_count; ++i)
     {
@@ -276,20 +275,18 @@ static void selectChild(tunnel_t *t, line_t *child)
         tunnelCloseFrom(t, candidate, connectionfisherclientLinestateDestroyChild);
     }
 
-    if (lineIsEstablished(child))
-        connectionfisherclientReportEst(t, child);
-    if (ls->next_paused)
+    if (ls->pause_from_next)
         connectionfisherclientPauseMain(t, main_line);
-    if (main_ls->prev_paused)
-        tunnelNextUpStreamPause(t, child);
+    if (main_ls->pause_from_prev)
+        tunnelNextUpstreamPause(t, child);
 
     /* A coalesced body is the first reply. Its submission precedes any
      * request induced by the owner or the independent backlog producer. */
     if (! bufferstreamIsEmpty(&ls->read_stream))
-        tunnelPrevDownStreamPayload(t, main_line, bufferstreamFullRead(&ls->read_stream));
+        tunnelPrevDownstreamPayload(t, main_line, bufferstreamFullRead(&ls->read_stream));
     bufferstreamDestroy(&ls->read_stream);
     ls->read_stream = (buffer_stream_t) {0};
-    connectionfisherclientScheduleReplay(ls);
+    connectionfisherclientScheduleUploadDrain(ls);
 }
 
 void connectionfisherclientHandleChildHandshakePayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)

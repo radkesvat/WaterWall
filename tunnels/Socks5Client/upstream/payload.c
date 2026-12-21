@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
 
@@ -21,5 +21,5 @@ void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (sbufGetLength(buf) == 0)
         lineReuseBuffer(l, buf);
     else
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
 }

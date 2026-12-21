@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxclientTunnelDownStreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
+void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);

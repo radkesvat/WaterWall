@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void reverseserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     reverseserver_lstate_t *state = lineGetState(line, t);
     if (state->phase == kReverseHalfDraining || state->phase == kReverseHalfClosed || state->phase == kReverseHalfMoved)

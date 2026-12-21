@@ -1,7 +1,8 @@
 #include "structure.h"
 
-void connectionfisherclientReportEst(tunnel_t *t, line_t *child)
+void connectionfisherclientTunnelDownstreamEst(tunnel_t *t, line_t *child)
 {
+    // The first associated child can report transport readiness before the probe selects a winner.
     connectionfisherclient_lstate_t *ls        = lineGetState(child, t);
     line_t                          *main_line = ls->main_line;
     if (main_line == NULL || ! lineCanStartWork(main_line, t))
@@ -11,13 +12,5 @@ void connectionfisherclientReportEst(tunnel_t *t, line_t *child)
         return;
     assert(main_ls->child_lines[ls->child_slot] == child);
     main_ls->main_est_forwarded = true;
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &main_ls->wake);
-    lineMarkEstablished(main_line);
-    tunnelPrevDownStreamEst(t, main_line);
-}
-
-void connectionfisherclientTunnelDownStreamEst(tunnel_t *t, line_t *child)
-{
-    lineMarkEstablished(child);
-    connectionfisherclientReportEst(t, child);
+    tunnelPrevDownstreamEst(t, main_line);
 }

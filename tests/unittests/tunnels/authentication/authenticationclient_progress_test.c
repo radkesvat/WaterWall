@@ -129,9 +129,9 @@ static void init(tunnel_t *t, line_t *l)
     if (fail_init)
         tunnelCloseFrom(t, l, NULL);
     else if (establish)
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
     else if (pause_init)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     --depth;
 }
 static void finish(tunnel_t *t, line_t *l)
@@ -202,13 +202,13 @@ static authenticationclient_tstate_t *setup(void)
     client           = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
     transport        = tunnelCreate(NULL, 0, 0);
     twfRequire(client != NULL && transport != NULL, "tunnel creation failed");
-    client->fnFinD        = authenticationclientTunnelDownStreamFinish;
-    client->fnEstD        = authenticationclientTunnelDownStreamEst;
-    client->fnPauseD      = authenticationclientTunnelDownStreamPause;
-    client->fnResumeD     = authenticationclientTunnelDownStreamResume;
-    client->fnPayloadD    = authenticationclientTunnelDownStreamPayload;
+    client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
+    client->fnEstD        = authenticationclientTunnelDownstreamEst;
+    client->fnPauseD      = authenticationclientTunnelDownstreamPause;
+    client->fnResumeD     = authenticationclientTunnelDownstreamResume;
+    client->fnPayloadD    = authenticationclientTunnelDownstreamPayload;
     transport->fnInitU    = init;
-    transport->fnFinU     = finish;
+    transport->fnFinishU  = finish;
     transport->fnPayloadU = payload;
     tunnelBind(client, transport);
     chain                             = twfChainCreate((tunnel_t *[]) {client, transport}, 2, false);
@@ -296,7 +296,7 @@ static void reply(uint32_t body, uint32_t id, bool valid)
         network                  = htonl(id);
         memoryCopy(sbufGetMutablePtr(b) + 21, &network, 4);
     }
-    tunnelDownStreamPayload(client, ts->control_line, b);
+    tunnelDownstreamPayload(client, ts->control_line, b);
 }
 static void *foreignRetry(void *unused)
 {
@@ -385,7 +385,7 @@ static void testControlLineWake(void)
             {
                 twfRequire(ts->write_paused && ! sends && ! ts->request_timer,
                            "a paused control line started Authenticate");
-                tunnelPrevDownStreamResume(transport, ts->control_line);
+                tunnelPrevDownstreamResume(transport, ts->control_line);
             }
             twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
                            last_type == kAuthenticationClientRequestTypeAuthenticate,
@@ -502,7 +502,7 @@ static void testPausedProgress(void)
     ts->pull_requested = ts->pull_required = true;
     authenticationclientScheduleSyncProgress(client);
     twfRequire(ts->progress_timer != NULL, "eligible synchronization did not schedule progress");
-    authenticationclientTunnelDownStreamPause(client, ts->control_line);
+    authenticationclientTunnelDownstreamPause(client, ts->control_line);
     authenticationclientResumeSync(client);
     for (unsigned i = 0; i < 20; ++i)
     {
@@ -510,7 +510,7 @@ static void testPausedProgress(void)
         twfRequire(ts->progress_timer == NULL && ts->pending_count == 0,
                    "paused synchronization armed repeated progress work");
     }
-    authenticationclientTunnelDownStreamResume(client, ts->control_line);
+    authenticationclientTunnelDownstreamResume(client, ts->control_line);
     twfRequire(ts->pull_in_flight && ts->pending_count == 1, "Resume did not continue remembered synchronization");
     teardown();
 }
@@ -633,7 +633,7 @@ static void errorReply(const uint8_t *data, uint32_t length)
     number = htonl(length);
     memoryCopy(sbufGetMutablePtr(b) + 25, &number, 4);
     memoryCopy(sbufGetMutablePtr(b) + 29, data, length);
-    tunnelDownStreamPayload(client, ts->control_line, b);
+    tunnelDownstreamPayload(client, ts->control_line, b);
 }
 
 static void testRefusalClassificationAndDiagnostics(void)
@@ -859,13 +859,13 @@ static void testLiveWindows(void)
     reply(25, last_id, true);
     twfRequire(ts->pending_count == 0 && ts->push_in_flight, "sample reply settled billing or leaked pending work");
     ts->push_in_flight = false;
-    tunnelDownStreamPause(client, ts->control_line);
+    tunnelDownstreamPause(client, ts->control_line);
     discard userAccountTrafficScaled(user, 5, 6, 2000, 0, NULL);
     pump(500);
     twfRequire(sends == 1 && ts->live.pending && ts->live.count == 1, "paused sample escaped");
     pump(500);
     twfRequire(sends == 1 && ts->live.pending && ts->live.count == 0, "stale sample not replaced");
-    tunnelDownStreamResume(client, ts->control_line);
+    tunnelDownstreamResume(client, ts->control_line);
     pump(0);
     twfRequire(sends == 2 && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 0 &&
                    strcmp(cJSON_GetObjectItemCaseSensitive(last_live, "seq")->valuestring, "3") == 0,
@@ -922,13 +922,13 @@ static void testMultipartLiveWindow(void)
                        kAuthenticationMaxBatchEntries &&
                    cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(last_live, "last")),
                "first sample part did not yield at the row limit");
-    tunnelDownStreamPause(client, ts->control_line);
+    tunnelDownstreamPause(client, ts->control_line);
     reply_type = kAuthenticationClientResponseTypeOk;
     reply(25, last_id, true);
     pump(1);
     twfRequire(sends == 1 && live->pending && ! wloopDeferPending(&live->continuation),
                "paused continuation wrote or kept polling");
-    tunnelDownStreamResume(client, ts->control_line);
+    tunnelDownstreamResume(client, ts->control_line);
     pump(0);
     twfRequire(sends == 2 && ! live->pending && live->rows == NULL &&
                    cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 1 &&

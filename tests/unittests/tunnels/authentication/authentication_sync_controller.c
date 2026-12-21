@@ -71,8 +71,8 @@ static void consumed(tunnel_t *t, line_t *l, sbuf_t *b)
     {
         pause_after_yield = false;
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-            tunnelPrevDownStreamEst(t, l);
-        tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamEst(t, l);
+        tunnelPrevDownstreamPause(t, l);
     }
     if (close_in_payload)
     {
@@ -119,26 +119,26 @@ tunnel_t *authTestControllerCreate(tunnel_t *auth)
     tunnel_t *controller = tunnelCreate(NULL, sizeof(usercontroller_tstate_t), kLineStateSize);
     tunnel_t *head = tunnelCreate(NULL, 0, 0), *tail = tunnelCreate(NULL, 0, 0);
     require(controller != NULL && head != NULL && tail != NULL, "controller fixture allocation");
-    head->fnFinD           = finished;
+    head->fnFinishD        = finished;
     head->fnEstD           = initialized;
     head->fnPayloadD       = consumed;
     head->fnPauseD         = paused;
     head->fnResumeD        = resumed;
     tail->fnInitU          = initialized;
-    tail->fnFinU           = initialized;
+    tail->fnFinishU        = initialized;
     tail->fnPayloadU       = consumed;
     tail->fnPauseU         = paused;
     tail->fnResumeU        = resumed;
-    controller->fnInitU    = usercontrollerTunnelUpStreamInit;
-    controller->fnFinU     = usercontrollerTunnelUpStreamFinish;
-    controller->fnPayloadU = usercontrollerTunnelUpStreamPayload;
-    controller->fnEstD     = usercontrollerTunnelDownStreamEst;
-    controller->fnFinD     = usercontrollerTunnelDownStreamFinish;
-    controller->fnPayloadD = usercontrollerTunnelDownStreamPayload;
-    controller->fnPauseU   = usercontrollerTunnelUpStreamPause;
-    controller->fnResumeU  = usercontrollerTunnelUpStreamResume;
-    controller->fnPauseD   = usercontrollerTunnelDownStreamPause;
-    controller->fnResumeD  = usercontrollerTunnelDownStreamResume;
+    controller->fnInitU    = usercontrollerTunnelUpstreamInit;
+    controller->fnFinishU  = usercontrollerTunnelUpstreamFinish;
+    controller->fnPayloadU = usercontrollerTunnelUpstreamPayload;
+    controller->fnEstD     = usercontrollerTunnelDownstreamEst;
+    controller->fnFinishD  = usercontrollerTunnelDownstreamFinish;
+    controller->fnPayloadD = usercontrollerTunnelDownstreamPayload;
+    controller->fnPauseU   = usercontrollerTunnelUpstreamPause;
+    controller->fnResumeU  = usercontrollerTunnelUpstreamResume;
+    controller->fnPauseD   = usercontrollerTunnelDownstreamPause;
+    controller->fnResumeD  = usercontrollerTunnelDownstreamResume;
     tunnelBind(head, controller);
     tunnelBind(controller, tail);
     twfChainCreate((tunnel_t *[]) {head, controller, tail}, 3, false);
@@ -166,7 +166,7 @@ static line_t *controllerCreateLine(tunnel_t *controller)
 line_t *authTestControllerOpen(tunnel_t *controller)
 {
     line_t *line = controllerCreateLine(controller);
-    tunnelNextUpStreamInit(controller->prev, line);
+    tunnelNextUpstreamInit(controller->prev, line);
     return line;
 }
 
@@ -175,7 +175,7 @@ void authTestControllerPayload(tunnel_t *controller, line_t *line)
     sbuf_t *b = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(b, 1);
     sbufGetMutablePtr(b)[0] = 42;
-    tunnelUpStreamPayload(controller, line, b);
+    tunnelUpstreamPayload(controller, line, b);
 }
 
 void authTestControllerSweep(tunnel_t *controller)
@@ -229,9 +229,9 @@ static void controllerSend(tunnel_t *t, line_t *l, unsigned length, uint8_t mark
     if (length != 0)
         memset(sbufGetMutablePtr(buf), mark, length);
     if (upstream)
-        tunnelUpStreamPayload(t, l, buf);
+        tunnelUpstreamPayload(t, l, buf);
     else
-        tunnelDownStreamPayload(t, l, buf);
+        tunnelDownstreamPayload(t, l, buf);
 }
 
 static void controllerClose(tunnel_t *t, line_t *l)
@@ -266,14 +266,14 @@ static void controllerConsumerPressure(tunnel_t *t, line_t *l, bool upstream, bo
     if (upstream)
     {
         if (pause)
-            tunnelDownStreamPause(t, l);
+            tunnelDownstreamPause(t, l);
         else
-            tunnelDownStreamResume(t, l);
+            tunnelDownstreamResume(t, l);
     }
     else if (pause)
-        tunnelUpStreamPause(t, l);
+        tunnelUpstreamPause(t, l);
     else
-        tunnelUpStreamResume(t, l);
+        tunnelUpstreamResume(t, l);
 }
 
 static size_t controllerDatagramAllowance(tunnel_t *t, line_t *l, size_t *charge)
@@ -396,10 +396,10 @@ static void controllerFinalDrain(tunnel_t *auth, void (*advance)(unsigned), bool
     controllerTraceReset();
     controllerPolicy(auth, 1, 1, 3);
     tunnel_t *t     = authTestControllerCreate(auth);
-    t->prev->fnFinD = recordFinish;
+    t->prev->fnFinishD = recordFinish;
     line_t *source  = twfObservedLine(t->prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(source), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(t->prev, source);
+    tunnelNextUpstreamInit(t->prev, source);
     const user_handle_t handle = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
     lineAddUser(source, &handle, NULL, NULL);
     require(usercontrollerTunnelTryManageLine(t, source) == kUserAdmissionOk, "late stream promotion before close");
@@ -447,7 +447,7 @@ static void controllerFinishWithFullSharedBudget(tunnel_t *auth)
         controllerSend(t, line, 1, 'b', false);
     require(frames == 0 && state->budget.limits.charge - state->budget.used.charge < small.allocation_charge,
             "fixture must leave insufficient room to split the forward buffer");
-    t->next->fnFinU   = recordFinish;
+    t->next->fnFinishU = recordFinish;
     observed_finishes = 0;
     tunnelCloseFrom(t->prev, line, NULL);
     user_stat_t stats = controllerStats(auth);
@@ -474,7 +474,7 @@ static void controllerInterruptedFinish(tunnel_t *auth, void (*advance)(unsigned
     }
     else
         t->next->fnPayloadU = finishReceiverDuringPayload;
-    t->next->fnFinU   = recordFinish;
+    t->next->fnFinishU = recordFinish;
     observed_finishes = 0;
     tunnelCloseFrom(t->prev, line, NULL);
     require(! lineIsAlive(line) && observed_finishes == (unsigned) disabled,
@@ -498,11 +498,11 @@ static void submitPastRetiredReceiver(tunnel_t *producer, line_t *line)
     tunnel_t  *controller = upstream ? producer->next : producer->prev;
     tunnel_t  *receiver   = upstream ? controller->next : controller->prev;
     if (upstream)
-        tunnelNextUpStreamInit(producer, line);
+        tunnelNextUpstreamInit(producer, line);
     if (close_in_payload)
         controllerSend(controller, line, 2, 'x', upstream);
     require(! lineTunnelIsAttached(line, receiver) && lineCanStartWork(line, controller) &&
-                linePendingDispatchCount(line) == 1,
+                lineRunnableEventCount(line) == 1,
             "expected receiver retirement before reverse Finish");
     controllerSend(controller, line, 3, 'y', upstream);
 }
@@ -521,14 +521,14 @@ static void controllerRetiredReceiver(tunnel_t *auth, bool upstream, bool in_ini
         if (in_init)
             t->next->fnInitU = retireReceiver;
         t->prev->fnPauseU = submitPastRetiredReceiver;
-        tunnelUpStreamPause(t->prev, line);
+        tunnelUpstreamPause(t->prev, line);
     }
     else
     {
         line              = authTestControllerOpen(t);
         t->next->fnPauseD = submitPastRetiredReceiver;
-        t->next->fnFinU   = finished;
-        tunnelDownStreamPause(t->next, line);
+        t->next->fnFinishU = finished;
+        tunnelDownstreamPause(t->next, line);
     }
     const uint64_t bytes = in_init ? 0 : 2;
     user_stat_t    stats = controllerStats(auth);
@@ -547,9 +547,9 @@ static void queueControllerGrant(tunnel_t *owner, line_t *line)
 {
     tunnel_t *controller = owner->next;
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelUpStreamResume(controller->next, line);
+        tunnelUpstreamResume(controller->next, line);
     controllerSend(controller, line, 3, 'q', true);
-    tunnelUpStreamPause(controller->next, line);
+    tunnelUpstreamPause(controller->next, line);
 }
 
 static void controllerDeferredGrant(tunnel_t *auth, void (*advance)(unsigned), bool retire, bool revoke)
@@ -562,10 +562,10 @@ static void controllerDeferredGrant(tunnel_t *auth, void (*advance)(unsigned), b
     t->prev->fnEstD = queueControllerGrant;
     if (retire)
         t->next->fnPauseU = retireReceiver;
-    tunnelDownStreamEst(t->prev, line);
+    tunnelDownstreamEst(t->prev, line);
     TEST_EQUAL_UINT(
         TEST_FAILURE_EXIT, controllerStats(auth).traffic.u, 0, "FIFO admission spent quota before delivery");
-    require(linePendingDispatchCount(line) == 2 && resumes == kTunnelDispatchQuantum - 1 && lineCanStartWork(line, t) &&
+    require(lineRunnableEventCount(line) == 2 && resumes == kTunnelDispatchQuantum - 1 && lineCanStartWork(line, t) &&
                 frames == 0,
             "controller closed or bypassed the older work before the grant");
     if (revoke)
@@ -591,9 +591,9 @@ static void controllerDeferredGrant(tunnel_t *auth, void (*advance)(unsigned), b
 static void queueTerminalGrant(tunnel_t *owner, line_t *line)
 {
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelDownStreamResume(owner, line);
-    tunnelUpStreamPause(owner->next->next, line);
-    tunnelDownStreamPause(owner, line);
+        tunnelDownstreamResume(owner, line);
+    tunnelUpstreamPause(owner->next->next, line);
+    tunnelDownstreamPause(owner, line);
 }
 
 static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), bool retire)
@@ -609,8 +609,8 @@ static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), 
     t->next->fnPauseU = retireReceiver;
     if (retire)
         t->prev->fnPauseD = retireReceiver;
-    tunnelUpStreamPause(t->prev, line);
-    require(lineIsAlive(line) && ! lineTunnelIsAttached(line, t) && linePendingDispatchCount(line) == 4 && frames == 0,
+    tunnelUpstreamPause(t->prev, line);
+    require(lineIsAlive(line) && ! lineTunnelIsAttached(line, t) && lineRunnableEventCount(line) == 4 && frames == 0,
             "terminal output did not outlive the controller");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, controllerStats(auth).traffic.d, 0, "charged queued terminal bytes");
     advance(0);
@@ -624,9 +624,9 @@ static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), 
 
 static void queueControllerStartup(tunnel_t *owner, line_t *line)
 {
-    tunnelNextUpStreamInit(owner, line);
+    tunnelNextUpstreamInit(owner, line);
     controllerSend(owner->next, line, 2, 'x', true);
-    require(! lineTunnelIsAttached(line, owner->next) && linePendingDispatchCount(line) == 2,
+    require(! lineTunnelIsAttached(line, owner->next) && lineRunnableEventCount(line) == 2,
             "startup did not queue Init and input in order");
 }
 
@@ -637,7 +637,7 @@ static void controllerQueuedStartup(tunnel_t *auth)
     tunnel_t *t     = authTestControllerCreate(auth);
     line_t   *line  = controllerCreateLine(t);
     t->prev->fnEstD = queueControllerStartup;
-    tunnelDownStreamEst(t->prev, line);
+    tunnelDownstreamEst(t->prev, line);
     require(lineIsAlive(line) && frames == 1 && delivered[0] == 2 && controllerStats(auth).traffic.u == 2,
             "valid queued Init discarded or mischarged startup input");
     controllerClose(t, line);
@@ -714,8 +714,8 @@ static void controllerDeferredStop(tunnel_t *auth)
     tunnel_t *t     = authTestControllerCreate(auth);
     line_t   *line  = authTestControllerOpen(t);
     t->prev->fnEstD = queueControllerGrant;
-    tunnelDownStreamEst(t->prev, line);
-    require(linePendingDispatchCount(line) == 2 && frames == 0, "missing grant at Stop");
+    tunnelDownstreamEst(t->prev, line);
+    require(lineRunnableEventCount(line) == 2 && frames == 0, "missing grant at Stop");
     worker_t *worker = getCurrentWorker();
     tunnelDispatchQuiesce(worker);
     usercontrollerTunnelOnQuiesceRequest(t, wwLifecycleProcessShutdown());
@@ -894,7 +894,7 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
         controllerPolicy(auth, 0, 0, 3);
         a                                                                   = authTestControllerCreate(auth);
         ((usercontroller_tstate_t *) tunnelGetState(a))->fixed_payload_mode = kUserControllerPayloadDatagram;
-        a->next->fnFinU                                                     = datagramBorrowerFinished;
+        a->next->fnFinishU                                                  = datagramBorrowerFinished;
         if (finish_in_payload)
             a->next->fnPayloadU = finishReceiverDuringPayload;
         first = authTestControllerOpen(a);
@@ -924,8 +924,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerTraceReset();
     controllerPolicy(auth, 0, 0, 3);
     a               = authTestControllerCreate(auth);
-    a->prev->fnFinD   = recordFinish;
-    a->next->fnFinU = finished;
+    a->prev->fnFinishD = recordFinish;
+    a->next->fnFinishU = finished;
     first             = authTestControllerOpen(a);
     observed_finishes = 0;
     controllerSend(a, first, 5, 'v', false);

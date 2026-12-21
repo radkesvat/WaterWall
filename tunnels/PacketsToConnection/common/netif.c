@@ -47,7 +47,7 @@ static void ptcEmitPacketBufferAdmitted(tunnel_t *t, line_t *packet_line, sbuf_t
     lineRef(packet_line);
 #endif
 
-    tunnelPrevDownStreamPayload(t, packet_line, buf);
+    tunnelPrevDownstreamPayload(t, packet_line, buf);
 
 #ifdef DEBUG
     if (! lineIsAlive(packet_line))

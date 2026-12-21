@@ -2,7 +2,7 @@
 
 /* Child input maps back to the borrowed client. HTTP responses are parsed
  * below; fallback and CONNECT remain opaque in the shared flow coordinator. */
-void httpproxyserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpproxyserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;

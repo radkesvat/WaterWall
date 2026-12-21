@@ -135,7 +135,7 @@ and the [client/server configuration files](../HalfDuplexClient/examples/tls-kcp
 - Waiting upload halves can buffer data, but waiting download halves are mostly just registered in the map.
 - The current implementation uses a pipe-tunnel wrapper internally for cross-worker pairing.
 - Each half receives `Est` downstream. The application starts once both halves match.
-- `DownStreamInit` is disabled in the current implementation.
+- `DownstreamInit` is disabled in the current implementation.
 
 ## Implementation details
 

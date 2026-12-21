@@ -193,7 +193,7 @@ static void raceSendOpen(admission_race_fixture_t *fixture, wid_t wid, mux_cid_t
     sbuf_t *frame             = bufferpoolGetLargeBuffer(fixture->pools[wid]);
     sbufSetLength(frame, kMuxFrameLength);
     writeOpenFrame(sbufGetMutablePtr(frame), cid);
-    tunnelNextUpStreamPayload(fixture->prev, fixture->parents[wid], frame);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->parents[wid], frame);
 }
 
 static void racePublishTimerCount(admission_race_fixture_t *fixture, wid_t wid)
@@ -232,7 +232,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
             line_t *parent        = lineCreateForTunnel(fixture->prev, wid);
             fixture->parents[wid] = parent;
             addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent), IP_PROTO_TCP);
-            const bool alive = lineCallWithRef(parent, tunnelNextUpStreamInit, fixture->prev);
+            const bool alive = lineCallWithRef(parent, tunnelNextUpstreamInit, fixture->prev);
             require(alive == (fixture->parents[wid] != NULL), "refusal did not destroy the parent during Init");
         }
         else if (command == kAdmissionRaceCommandOpen)
@@ -345,10 +345,10 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *sett
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->next);
     fixture->prev->fnEstD     = racePrevEst;
-    fixture->prev->fnFinD     = racePrevFinish;
+    fixture->prev->fnFinishD  = racePrevFinish;
     fixture->prev->fnPayloadD = racePrevPayload;
     fixture->next->fnInitU    = raceNextInit;
-    fixture->next->fnFinU     = raceNextFinish;
+    fixture->next->fnFinishU  = raceNextFinish;
 
     fixture->chain =
         twfChainCreateForWorkers((tunnel_t *[]) {fixture->prev, fixture->mux, fixture->next}, 3, false, kRaceWorkers);

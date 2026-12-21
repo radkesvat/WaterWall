@@ -139,6 +139,6 @@ bool realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             realityclientHandlePeerAlert(t, l, alert);
             return false;
         }
-        tunnelPrevDownStreamPayload(t, l, frame);
+        tunnelPrevDownstreamPayload(t, l, frame);
     }
 }

@@ -112,27 +112,27 @@ static void performAction(unsigned boundary)
     if (action == 1 || action == 2)
     {
         f.paused_up = true;
-        tunnelDownStreamPause(f.t, f.carrier);
+        tunnelDownstreamPause(f.t, f.carrier);
         if (action == 2)
         {
             f.paused_up = false;
-            tunnelDownStreamResume(f.t, f.carrier);
+            tunnelDownstreamResume(f.t, f.carrier);
         }
     }
     if (action == 3 || action == 4)
     {
         f.paused_down = true;
-        tunnelUpStreamPause(f.t, f.application);
+        tunnelUpstreamPause(f.t, f.application);
         if (action == 4)
         {
             f.paused_down = false;
-            tunnelUpStreamResume(f.t, f.application);
+            tunnelUpstreamResume(f.t, f.application);
         }
     }
     if (action == 5)
-        tunnelUpStreamPayload(f.t, f.application, bytes("C", 1, false, 320));
+        tunnelUpstreamPayload(f.t, f.application, bytes("C", 1, false, 320));
     if (action == 6)
-        tunnelDownStreamPayload(f.t, f.carrier, bytes("Z", 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("Z", 1, false, 320));
     if (action == kActionApplicationFinish)
         finishFromApplication();
     if (action == kActionTransportFinish)
@@ -141,9 +141,9 @@ static void performAction(unsigned boundary)
         twfRequire(! lineCanStartWork(f.carrier, f.next), "transport still admits work after close");
     }
     if (action == 9)
-        tunnelDownStreamEst(f.t, f.carrier);
+        tunnelDownstreamEst(f.t, f.carrier);
     if (action == 10)
-        tunnelDownStreamPayload(f.t, f.carrier, bytes("\1\177\0\0\1\1\xbb\0\1\r\nC", 12, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("\1\177\0\0\1\1\xbb\0\1\r\nC", 12, false, 320));
     if (action == 11)
     {
         trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
@@ -151,7 +151,7 @@ static void performAction(unsigned boundary)
                    "application reentered the carrier or lost the active suffix");
         sbuf_t *nested = f.nested;
         f.nested       = NULL;
-        tunnelDownStreamPayload(f.t, f.carrier, nested);
+        tunnelDownstreamPayload(f.t, f.carrier, nested);
         twfRequire(f.deliveries_down == 1, "carrier reentered the application callback");
         requireUdpRetention();
     }
@@ -203,7 +203,7 @@ static void nextInit(tunnel_t *t, line_t *l)
     {
     case kActionApplicationFinish:
         f.boundary = 3;
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
         break;
     case kInitSetCachedClock:
         twfRequire(wloopNTimers(f.env.loop) == (unsigned) f.udp,
@@ -216,7 +216,7 @@ static void nextInit(tunnel_t *t, line_t *l)
     case kInitEstWithPayload:
         f.boundary = 3;
         f.action   = 5;
-        tunnelDownStreamEst(f.t, l);
+        tunnelDownstreamEst(f.t, l);
         break;
     default:
         performAction(1);
@@ -239,7 +239,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *b)
     if (request)
     {
         const trojanclient_lstate_t *ls = lineGetState(l, f.t);
-        twfRequire(tunnelIsActiveForLine(f.t, l) && ls->request_sent && ls->first_payload.timer == NULL,
+        twfRequire(tunnelIsEnabledForLine(f.t, l) && ls->request_sent && ls->first_payload.timer == NULL,
                    "request reached the transport before admission or after setup retirement");
     }
     uint32_t n    = sbufGetLength(b);
@@ -345,8 +345,8 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     f.chain->supports_splice = WW_HAVE_SPLICE;
     f.application            = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.application), udp ? IP_PROTO_UDP : IP_PROTO_TCP);
-    f.prev->fnFinD     = ownerFinish;
-    f.next->fnFinU     = nextFinish;
+    f.prev->fnFinishD  = ownerFinish;
+    f.next->fnFinishU  = nextFinish;
     f.next->fnInitU    = nextInit;
     f.prev->fnEstD     = established;
     f.prev->fnPayloadD = f.next->fnPayloadU = receive;
@@ -361,7 +361,7 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
         wloopBeginQuiesce(f.env.loop);
     }
     f.init_time = wloopNowLoopRunTime(f.env.loop);
-    tunnelNextUpStreamInit(f.prev, f.application);
+    tunnelNextUpstreamInit(f.prev, f.application);
     if (udp && lineIsAlive(f.application))
         twfRequire(lineGetDestinationAddressContext(f.application)->proto_udp, "application context changed to TCP");
 }
@@ -417,9 +417,9 @@ static void end(void)
 }
 static void establish(void)
 {
-    tunnelDownStreamEst(f.t, f.carrier);
+    tunnelDownstreamEst(f.t, f.carrier);
     if (lineIsAlive(f.application))
-        tunnelDownStreamEst(f.t, f.carrier);
+        tunnelDownstreamEst(f.t, f.carrier);
 }
 static uint32_t frame(uint8_t *out, unsigned form, const void *body, uint32_t n)
 {
@@ -466,7 +466,7 @@ static void testDomainAddressOwnership(void)
     {
         sbuf_t *input            = bytes(wire, n, true, 320);
         count_domain_allocations = true;
-        tunnelDownStreamPayload(f.t, f.carrier, input);
+        tunnelDownstreamPayload(f.t, f.carrier, input);
         count_domain_allocations = false;
     }
     printf("TrojanClient source-domain allocation calls: %u\n", domain_allocations);
@@ -481,24 +481,24 @@ static void testTcp(bool pipe)
     begin(false, "127.0.0.1", 65536, 0, true);
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpStreamResume(f.t, f.application);
-        tunnelDownStreamResume(f.t, f.carrier);
+        tunnelUpstreamResume(f.t, f.application);
+        tunnelDownstreamResume(f.t, f.carrier);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpStreamPause(f.t, f.application);
-        tunnelDownStreamPause(f.t, f.carrier);
+        tunnelUpstreamPause(f.t, f.application);
+        tunnelDownstreamPause(f.t, f.carrier);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpStreamResume(f.t, f.application);
-        tunnelDownStreamResume(f.t, f.carrier);
+        tunnelUpstreamResume(f.t, f.application);
+        tunnelDownstreamResume(f.t, f.carrier);
     }
     twfRequire(f.pauses == 4 && f.resumes == 8 && f.requests == 0,
                "TCP suppressed repeatable advisory notifications or emitted an early request");
-    tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, pipe, 320));
-    tunnelUpStreamPayload(f.t, f.application, bytes("B", 1, pipe, 320));
-    tunnelDownStreamPayload(f.t, f.carrier, bytes("X", 1, pipe, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, pipe, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("B", 1, pipe, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes("X", 1, pipe, 320));
     f.boundary = 3;
     f.action   = 5;
     establish();
@@ -511,9 +511,9 @@ static void testTcp(bool pipe)
     {
         sbuf_t *b = bytes("direct", 6, pipe, 320);
         if (up)
-            tunnelUpStreamPayload(f.t, f.application, b);
+            tunnelUpstreamPayload(f.t, f.application, b);
         else
-            tunnelDownStreamPayload(f.t, f.application, b);
+            tunnelDownstreamPayload(f.t, f.application, b);
         twfRequire(f.last == b && f.last_splice == (pipe && WW_HAVE_SPLICE),
                    "opaque forwarding replaced representation");
     }
@@ -527,13 +527,13 @@ static void testRequestAndPause(void)
     domain[255] = 0;
     twfSetCase("maximum first combined request completes through Pause");
     begin(false, domain, 128, 1, false);
-    tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, false, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, false, 320));
     establish();
     twfRequire(f.requests == 1 && f.ests == 2 && f.up_len == 321, "combined request waited for Pause/Est");
     twfRequire(f.up[58] == 1 && f.up[59] == 3 && f.up[60] == 255 && f.up[318] == '\r' && f.up[319] == '\n',
                "request encoding changed");
     f.paused_up = false;
-    tunnelDownStreamResume(f.t, f.carrier);
+    tunnelDownstreamResume(f.t, f.carrier);
     twfRequire(f.requests == 1 && f.up_len == 321, "Resume duplicated request");
     end();
 }
@@ -554,8 +554,8 @@ static void testUdpTargetSnapshot(void)
     uint8_t  expected[320];
     uint32_t length = frame(expected, 2, "A", 1);
     length += frame(expected + length, 2, "B", 1);
-    tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, false, 352));
-    tunnelUpStreamPayload(f.t, f.application, bytes("B", 1, false, 352));
+    tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, false, 352));
+    tunnelUpstreamPayload(f.t, f.application, bytes("B", 1, false, 352));
     twfRequire(f.requests == 1 && f.deliveries_up == 1 && f.up_len == 68 + length &&
                    memoryEqual(f.up + 68, expected, length),
                "UDP target changed after Init");
@@ -584,12 +584,12 @@ static void testUdp(unsigned form, bool pipe)
             uint32_t n = sizes[i];
             /* Larger bodies are ordinary: receive tests assemble large bodies
              * from small pipes, without depending on privileged pipe growth. */
-            tunnelUpStreamPayload(f.t, f.application, bytes(payload, n, pipe && n <= 4096, pad ? 320 : 0));
+            tunnelUpstreamPayload(f.t, f.application, bytes(payload, n, pipe && n <= 4096, pad ? 320 : 0));
             if (n > UINT16_MAX)
             {
                 twfRequire(f.deliveries_up == 0 && lineIsAlive(f.application),
                            "oversized local datagram killed association");
-                tunnelUpStreamPayload(f.t, f.application, bytes(payload, 1, false, 320));
+                tunnelUpstreamPayload(f.t, f.application, bytes(payload, 1, false, 320));
                 uint32_t len = frame(wire, form, payload, 1);
                 twfRequire(f.deliveries_up == 1 && f.up_len == 68 + len && memcmp(f.up + 68, wire, len) == 0,
                            "oversized local datagram corrupted the following datagram");
@@ -599,7 +599,7 @@ static void testUdp(unsigned form, bool pipe)
                 uint32_t len = frame(wire, form, payload, n);
                 twfRequire(f.deliveries_up == 1 && f.up_len == 68 + len && memcmp(f.up + 68, wire, len) == 0,
                            "UDP send changed datagram");
-                tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, len, pipe && len <= 4096, 320));
+                tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, len, pipe && len <= 4096, 320));
                 twfRequire(f.deliveries_down == 1 && f.down_len == n && memcmp(f.down, payload, n) == 0,
                            "UDP receive changed datagram");
                 twfRequire(f.headroom >= 320, "onward padding lost");
@@ -625,10 +625,10 @@ static void testUdpFirstPayloadBoundary(void)
         for (unsigned padded = 0; padded < 2; ++padded)
         {
             begin(true, targets[form], 512, 0, true);
-            tunnelUpStreamPayload(f.t, f.application, bytes(payload, sizeof(payload), false, 320));
+            tunnelUpstreamPayload(f.t, f.application, bytes(payload, sizeof(payload), false, 320));
             twfRequire(lineIsAlive(f.application) && f.requests == 0 && f.up_len == 0,
                        "oversized first datagram emitted a request or closed the association");
-            tunnelUpStreamPayload(f.t, f.application, bytes(payload, UINT16_MAX, false, padded ? 352 : 0));
+            tunnelUpstreamPayload(f.t, f.application, bytes(payload, UINT16_MAX, false, padded ? 352 : 0));
             uint32_t len = frame(wire, form, payload, UINT16_MAX);
             twfRequire(f.requests == 1 && f.deliveries_up == 0 && ! f.last_splice && f.up_len == 68 + len &&
                            memcmp(f.up + 68, wire, len) == 0,
@@ -649,12 +649,12 @@ static void testSplits(unsigned form)
     {
         begin(true, "127.0.0.1", 65536, 0, false);
         establish();
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, split, true, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, split, true, 320));
         twfRequire(f.deliveries_down == 0, "partial frame delivered");
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + split, first + second - split - 1, true, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + split, first + second - split - 1, true, 320));
         twfRequire(f.deliveries_down == 1, "frame boundary ignored");
         bool first_pipe = f.last_splice;
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + first + second - 1, 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + first + second - 1, 1, false, 320));
         twfRequire(f.deliveries_down == 2 && memcmp(f.down, "ABCDE", 5) == 0, "split/coalesced payload changed");
         /* One-slot destination pipes may legitimately materialize the body.
          * Successful private-pipe extraction must read only headers. */
@@ -678,7 +678,7 @@ static void testUdpPause(void)
             length += frame(wire + length, 0, "x", 0);
         f.boundary = 5;
         f.action   = close == 1 ? kActionApplicationFinish : close == 0 ? 3 : 0;
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
         twfRequire(f.deliveries_down == (close == 1 ? 1U : 64U),
                    "large admitted batch missed its first dispatch yield");
         const trojanclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
@@ -705,7 +705,7 @@ static void testUdpPause(void)
             twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0,
                        "ready datagrams retained for Resume");
             f.paused_down = false;
-            tunnelUpStreamResume(f.t, f.application);
+            tunnelUpstreamResume(f.t, f.application);
             twfRequire(f.deliveries_down == frames, "Resume replayed batch");
         }
         end();
@@ -718,7 +718,7 @@ static void testUdpPause(void)
     length += frame(wire + length, 0, "B", 1);
     f.boundary = 5;
     f.action   = 10;
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     twfRequire(f.down_len == 3 && memcmp(f.down, "ABC", 3) == 0, "nested admitted batch overtook older input");
     end();
 }
@@ -745,7 +745,7 @@ static void testMalformed(void)
             n       = frame(wire, 3, "A", 1);
             wire[5] = 0;
         }
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, n, true, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, n, true, 320));
         twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.deliveries_down == 0,
                    "malformed frame survived");
         end();
@@ -761,7 +761,7 @@ static void testMalformed(void)
             uint32_t n                   = frame(wire, form, "A", 1);
             wire[port_offsets[form]]     = 0;
             wire[port_offsets[form] + 1] = 0;
-            tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, n, pipe != 0, 320));
+            tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, n, pipe != 0, 320));
             twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.deliveries_down == 0,
                        "zero-port frame survived");
             end();
@@ -774,7 +774,7 @@ static void yieldAfterDatagrams(void)
     for (unsigned i = 0; i < kTrojanUdpBurst; ++i)
         length += frame(burst + length, 0, "", 0);
     burst[length++] = 1;
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(burst, length, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(burst, length, false, 320));
     trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
     twfRequire(wloopDeferPending(&ls->input_wake) && bufferreaderLength(&ls->reader) == 1,
                "UDP parser did not retain the partial header through its yield");
@@ -790,10 +790,10 @@ static void testLimits(uint32_t pool_size)
         size_t                 limit = kTrojanClientMaxUdpBufferedBytes;
         uint8_t               *data  = memoryAllocateZero(limit);
         yieldAfterDatagrams();
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(data, (uint32_t) limit - 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(data, (uint32_t) limit - 1, false, 320));
         twfRequire(lineIsAlive(f.application) && bufferreaderLength(&ls->reader) == limit,
                    "exact retained limit refused");
-        tunnelDownStreamPayload(f.t, f.carrier, bytes("x", 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, false, 320));
         twfRequire(! lineIsAlive(f.application), "retained input overflow survived");
         memoryFree(data);
         end();
@@ -811,7 +811,7 @@ static void testLargeDatagramRun(bool blocked)
         body_size = UINT16_MAX - 16
     };
     static_assert(count * (body_size + 11) <= kTrojanClientMaxUdpBufferedBytes, "wire exceeds reader");
-    static_assert(count * body_size > 2 * kTunnelPayloadHandoff, "test must cross a dispatch allowance");
+    static_assert(count * body_size > 2 * kTunnelPayloadHandoffBytes, "test must cross a dispatch allowance");
     uint8_t *wire   = memoryAllocate(kTrojanClientMaxUdpBufferedBytes);
     uint32_t length = 0;
     uint8_t  body[body_size];
@@ -822,12 +822,12 @@ static void testLargeDatagramRun(bool blocked)
     }
     if (blocked)
         tunnelBlockDownstreamPayload(f.prev, f.application);
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     memoryFree(wire);
     trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
     twfRequire(lineIsAlive(f.application) && wloopDeferPending(&ls->input_wake) &&
                    (blocked ? ! f.deliveries_down : f.deliveries_down > 0) &&
-                   f.down_len <= kTunnelPayloadHandoff + UINT16_MAX,
+                   f.down_len <= kTunnelPayloadHandoffBytes + UINT16_MAX,
                "large coalesced datagrams exceeded a turn or closed the application");
     if (blocked)
     {
@@ -857,13 +857,13 @@ static void testUdpRetention(void)
     twfSetCase("incomplete UDP body releases oversized backing without losing metadata or bytes");
     begin(true, "127.0.0.1", 128, 0, false);
     uint32_t n = frame(wire, 0, body, 100);
-    tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes(wire, 12));
+    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire, 12));
     requireUdpRetention();
     trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
     twfRequire(f.deliveries_down == 0 && ls->header_ready && bufferreaderHeaderLength(&ls->reader) == 11 &&
                    bufferreaderLength(&ls->reader) == 12 && bufferreaderHeadLength(&ls->reader) == 1,
                "compaction changed cached metadata or retained-body accounting");
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + 12, n - 12, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + 12, n - 12, false, 320));
     twfRequire(f.deliveries_down == 1 && f.down_len == 100 && memoryEqual(f.down, body, 100) && f.headroom >= 352,
                "compacted partial UDP body changed bytes or onward padding");
     end();
@@ -877,7 +877,7 @@ static void testUdpRetention(void)
         f.nested   = overflow ? oversizedBytes("C", 1) : bytes("C", 1, false, 320);
         f.boundary = 5;
         f.action   = 11;
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, n - 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, n - 1, false, 320));
         if (overflow)
         {
             twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.nested == NULL &&
@@ -896,10 +896,10 @@ static void testUdpRetention(void)
     twfSetCase("busy parser compaction refusal closes both lines and releases pending input");
     begin(true, "127.0.0.1", 2 * kTrojanClientMaxInputCharge, 0, false);
     n = frame(wire, 0, "A", 1);
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, n, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, n, false, 320));
     yieldAfterDatagrams();
     n = frame(wire, 0, body, sizeof(body));
-    tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes(wire + 1, n - 1));
+    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire + 1, n - 1));
     twfRequire(f.deliveries_down == 1 + kTrojanUdpBurst && f.down_len == 1 && f.down[0] == 'A' && f.finishes == 1 &&
                    f.transport_finishes == 1,
                "retention refusal delivered later input or omitted association cleanup");
@@ -911,7 +911,7 @@ static void testUdpRetention(void)
     /* One byte of the next header makes the first body an exact
      * extraction. Its application handoff fits despite the large input. */
     wire[n] = 1;
-    tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes(wire, n + 1));
+    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire, n + 1));
     twfRequire(f.deliveries_down == 1 && f.down_len == sizeof(body) && memoryEqual(f.down, body, sizeof(body)),
                "complete UDP frame was subjected to retained storage limits before draining");
     requireUdpRetention();
@@ -919,7 +919,7 @@ static void testUdpRetention(void)
 
     twfSetCase("transferring an oversized whole allocation to another line closes the association");
     begin(true, "127.0.0.1", 2 * kTrojanClientMaxInputCharge, 0, false);
-    tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes(wire, n));
+    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire, n));
     twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.deliveries_down == 0 && f.finishes == 1 &&
                    f.transport_finishes == 1,
                "unadmittable whole datagram escaped cross-line storage accounting");
@@ -935,7 +935,7 @@ static void testFailuresAndClose(void)
         {
             begin(udp, "127.0.0.1", 128, 0, false);
             splice_faults.fail_queue = true;
-            tunnelDownStreamPayload(f.t, f.carrier, bytes("x", 1, true, 320));
+            tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, true, 320));
             twfRequire(! lineIsAlive(f.application), "parser queue refusal left flow alive");
             end();
         }
@@ -959,15 +959,15 @@ static void testFailuresAndClose(void)
                     if (boundary == 3)
                         establish();
                     if (boundary == 2 || boundary == 4)
-                        tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, true, 320));
+                        tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
                     if (boundary == 5)
-                        tunnelDownStreamPayload(
+                        tunnelDownstreamPayload(
                             f.t, f.carrier, bytes(udp ? "\1\177\0\0\1\1\xbb\0\1\r\nC" : "A", udp ? 12 : 1, true, 320));
                     if (boundary >= 6)
                     {
-                        tunnelDownStreamPause(f.t, f.carrier);
+                        tunnelDownstreamPause(f.t, f.carrier);
                         if (boundary == 7)
-                            tunnelDownStreamResume(f.t, f.carrier);
+                            tunnelDownstreamResume(f.t, f.carrier);
                     }
                 }
                 twfRequire(! lineIsAlive(f.application), "Finish callback did not close application");
@@ -998,7 +998,7 @@ static void testFallback(void)
                 splice_faults.pressure           = fault == 2;
                 splice_faults.immediate_pressure = fault == 3;
             }
-            tunnelDownStreamPayload(f.t, f.carrier, part);
+            tunnelDownstreamPayload(f.t, f.carrier, part);
             offset += size;
         }
         twfRequire(f.deliveries_down == 1 && f.down_len == sizeof(payload) &&
@@ -1028,7 +1028,7 @@ static void testPrefixesAndFragments(void)
     sbuf_t *b = bytes("body", 4, true, 320);
     sbufShiftLeft(b, 3);
     sbufWrite(b, "pre", 3);
-    tunnelUpStreamPayload(f.t, f.application, b);
+    tunnelUpstreamPayload(f.t, f.application, b);
     twfRequire(f.up_len == 86 && memcmp(f.up + 79, "prebody", 7) == 0, "resident prefix was overwritten");
     twfRequire(f.parser_reads == 0, "padded UDP send read body");
     uint8_t  wire[2048];
@@ -1036,16 +1036,16 @@ static void testPrefixesAndFragments(void)
     b          = bytes(wire + 11, 7, true, 320);
     sbufShiftLeft(b, 11);
     sbufWrite(b, wire, 11);
-    tunnelDownStreamPayload(f.t, f.carrier, b);
+    tunnelDownstreamPayload(f.t, f.carrier, b);
     twfRequire((! WW_HAVE_SPLICE || f.last == b) && f.down_len == 7 && memcmp(f.down, "prebody", 7) == 0,
                "whole private body not transferred");
     twfRequire(f.parser_reads == 0, "resident header materialized pipe body");
     /* One ordinary body byte, two pipe bytes, one ordinary byte: assembly must
      * select a pipe before consuming the first source. */
     n = frame(wire, 0, "ABCD", 4);
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, 12, false, 320));
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + 12, 2, true, 320));
-    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + 14, 1, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, 12, false, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + 12, 2, true, 320));
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + 14, 1, false, 320));
     twfRequire(memcmp(f.down + 7, "ABCD", 4) == 0, "mixed body bytes changed");
     twfRequire(f.last_splice ? f.parser_reads == 0 : f.parser_reads <= 4,
                "mixed extraction read beyond its body or materialized a preserved pipe");
@@ -1054,15 +1054,15 @@ static void testPrefixesAndFragments(void)
     n = frame(wire, 0, NULL, 1500);
     memset(wire + 11, 'x', 1500);
     f.paused_down = true;
-    tunnelUpStreamPause(f.t, f.application);
+    tunnelUpstreamPause(f.t, f.application);
     for (unsigned i = 0; i < n; ++i)
     {
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire + i, 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + i, 1, false, 320));
         requireUdpRetention();
     }
     twfRequire(lineIsAlive(f.application) && f.deliveries_down == 3, "valid fragment count rejected");
     f.paused_down = false;
-    tunnelUpStreamResume(f.t, f.application);
+    tunnelUpstreamResume(f.t, f.application);
     twfRequire(f.deliveries_down == 3 && f.down_len == 1511, "fragmented datagram boundary changed");
     end();
 
@@ -1072,10 +1072,10 @@ static void testPrefixesAndFragments(void)
     establish();
     n = frame(wire, 0, "padded", 6);
     b = bytes(wire, n, true, 32);
-    tunnelDownStreamPayload(f.t, f.carrier, b);
+    tunnelDownstreamPayload(f.t, f.carrier, b);
     twfRequire(f.headroom >= 352 && memcmp(f.down, "padded", 6) == 0, "receive replacement lost padding");
     b = bytes("send", 4, true, 0);
-    tunnelUpStreamPayload(f.t, f.application, b);
+    tunnelUpstreamPayload(f.t, f.application, b);
     twfRequire(f.headroom >= 352 - 11 && memcmp(f.up + 79, "send", 4) == 0, "send replacement lost padding");
     end();
 }
@@ -1088,7 +1088,7 @@ static void testReentrancy(void)
         begin(udp, "127.0.0.1", 128, 0, false);
         f.boundary = 2;
         f.action   = 9;
-        tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, true, 320));
+        tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
         establish();
         twfRequire(f.ests == (udp ? 1U : 3U) && f.requests == 1, "nested Est mapping or request count changed");
         end();
@@ -1102,7 +1102,7 @@ static void testReentrancy(void)
         begin(udp, "127.0.0.1", 128, 0, false);
         f.boundary = 2;
         f.action   = 5;
-        tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, true, 320));
+        tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
         twfRequire(f.requests == 1 && f.up[79 * udp + 68 * ! udp] == 'A' && f.up[f.up_len - 1] == 'C',
                    "nested payload overtook initial output");
         end();
@@ -1119,7 +1119,7 @@ static void testSetupAndCallbackBudget(void)
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.application), kAddressContextTransportTcp);
     trojanclient_tstate_t *ts = tunnelGetState(f.t);
     ts->target_port_source    = kDvsFirstOption;
-    tunnelUpStreamInit(f.t, f.application);
+    tunnelUpstreamInit(f.t, f.application);
     twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.transport_finishes == 1,
                "failed target setup finished an uninitialized next branch");
     end();
@@ -1143,7 +1143,7 @@ static void testFirstPayload(void)
             bool     ordinary         = ! sbufIsSplice(body);
             uint32_t expected_padding =
                 ordinary ? sbufGetHeadroom(body) - 68 - (udp ? 11 : 0) : bufferpoolGetLargeBufferPadding(f.env.pool);
-            tunnelUpStreamPayload(f.t, f.application, body);
+            tunnelUpstreamPayload(f.t, f.application, body);
             twfRequire(f.requests == 1 && f.deliveries_up == 0 && ! f.last_splice && f.headroom == expected_padding &&
                            (! ordinary || f.last == body),
                        "initial output split, splice-backed or missing padding");
@@ -1156,11 +1156,11 @@ static void testFirstPayload(void)
             end();
         }
     begin(false, "127.0.0.1", 128, 0, false);
-    tunnelUpStreamPayload(f.t, f.application, bytes("", 0, false, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("", 0, false, 320));
     twfRequire(f.requests == 0, "empty TCP triggered request");
     end();
     begin(true, "127.0.0.1", 128, 0, false);
-    tunnelUpStreamPayload(f.t, f.application, bytes("", 0, false, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("", 0, false, 320));
     twfRequire(f.requests == 1, "empty UDP policy changed");
     end();
 }
@@ -1187,7 +1187,7 @@ static void testFirstPayloadReuse(void)
                 sbufShiftLeft(body, sbufGetHeadroom(body) - padding);
                 sbufSetLength(body, 7);
                 sbufWrite(body, "payload", 7);
-                tunnelUpStreamPayload(f.t, f.application, body);
+                tunnelUpstreamPayload(f.t, f.application, body);
                 twfRequire(f.requests == 1 && f.up_len == headers + 7 && ! f.last_splice &&
                                memoryCompare(f.up + headers, "payload", 7) == 0,
                            "initial request split or corrupted the first body");
@@ -1217,7 +1217,7 @@ static void testInitialAllocationRefusal(void)
         establish();
         sbuf_t *body            = bytes("owned", 5, true, 0);
         fail_initial_allocation = true;
-        tunnelUpStreamPayload(f.t, f.application, body);
+        tunnelUpstreamPayload(f.t, f.application, body);
         twfRequire(! lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
                    "failed initial allocation leaked source, timer or association");
         end();
@@ -1304,7 +1304,7 @@ static void testTimers(void)
         beginWithTimeout(udp, "127.0.0.1", 128, 1, false, 0);
         twfRequire(f.ests == 0 && f.requests == 1 && f.pauses == 1 && wloopNTimers(f.env.loop) == 0,
                    "zero timeout waited for future Init feedback or lost the queued Pause");
-        tunnelDownStreamResume(f.t, f.carrier);
+        tunnelDownstreamResume(f.t, f.carrier);
         establish();
         twfRequire(f.requests == 1 && f.ests == (udp ? 1U : 2U), "Resume or Est stranded or repeated the request");
         end();
@@ -1333,7 +1333,7 @@ static void testTimers(void)
                        "duplicate Est reset deadline or changed mapping");
             if (mode == 0)
             {
-                tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, true, 320));
+                tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
                 twfRequire(ls->first_payload.timer == NULL && wloopNTimers(f.env.loop) == 0 &&
                                f.up_len == 68 + (udp ? 11 + 1 : 1),
                            "data did not cancel timer");
@@ -1371,7 +1371,7 @@ static void testTimers(void)
             else
             {
                 if (mode != 4)
-                    tunnelDownStreamPause(f.t, f.carrier);
+                    tunnelDownstreamPause(f.t, f.carrier);
                 ls->first_payload.deadline_us = getHRTimeUs() - 1;
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
                 if (mode == 4)
@@ -1389,14 +1389,14 @@ static void testTimers(void)
                                    ls->first_payload.timer == NULL,
                                "due header ignored the exact-line role or retained executing one-shot");
                     if (mode == 5)
-                        tunnelDownStreamResume(f.t, f.carrier);
+                        tunnelDownstreamResume(f.t, f.carrier);
                     else if (mode == 6)
-                        tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, true, 320));
+                        tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
                     else
                     {
                         f.boundary = 7;
                         f.action   = 5;
-                        tunnelDownStreamResume(f.t, f.carrier);
+                        tunnelDownstreamResume(f.t, f.carrier);
                     }
                     twfRequire(f.requests == 1 && ! firstPayloadWindowIsDue(&ls->first_payload) &&
                                    wloopNTimers(f.env.loop) == 0 &&
@@ -1404,7 +1404,7 @@ static void testTimers(void)
                                                      : udp     ? 11 + 1
                                                                : 1),
                                "due header duplicated, failed to combine, or failed Resume");
-                    tunnelDownStreamResume(f.t, f.carrier);
+                    tunnelDownstreamResume(f.t, f.carrier);
                     twfRequire(f.requests == 1, "duplicate Resume repeated request");
                 }
             }
@@ -1450,11 +1450,11 @@ static void testNestedClients(void)
     f.chain->supports_splice = WW_HAVE_SPLICE;
     f.application = f.carrier = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.application), IP_PROTO_TCP);
-    tunnelUpStreamInit(f.t, f.application);
+    tunnelUpstreamInit(f.t, f.application);
     uint32_t length = 1024 * 1024;
     uint8_t *data   = memoryAllocate(length);
     memset(data, 'x', length);
-    tunnelUpStreamPayload(f.t, f.application, bytes(data, length, false, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes(data, length, false, 320));
     twfRequire(f.requests == 1 && f.deliveries_up == 0 && ! f.last_splice && f.up_len == length + 640 &&
                    memcmp(f.up + 640, data, length) == 0,
                "nested first requests split or truncated body");
@@ -1463,7 +1463,7 @@ static void testNestedClients(void)
     twfRequireLineStateZeroed(f.application, inner, "inner TCP client retained state");
     memoryFree(data);
     sbuf_t *later = bytes("later", 5, true, 320);
-    tunnelUpStreamPayload(f.t, f.application, later);
+    tunnelUpstreamPayload(f.t, f.application, later);
     twfRequire(f.last == later && f.last_splice == (bool) WW_HAVE_SPLICE, "nested later TCP lost splice identity");
     end();
     inner->onDestroy(inner, wwLifecycleStartupRollback());
@@ -1508,15 +1508,15 @@ static void sendFinalAdmittedPayload(void *context)
     unsigned admission = *(unsigned *) context;
     twfRequire(wloopCurrentThreadInNormalCallback(f.env.loop), "final delivery lacks an admitted callback root");
     requestQuiesce(admission);
-    tunnelUpStreamPayload(f.t, f.application, bytes("B", 1, false, 320));
+    tunnelUpstreamPayload(f.t, f.application, bytes("B", 1, false, 320));
     if (f.udp)
     {
         uint8_t  wire[264];
         uint32_t length = frame(wire, 0, "R", 1);
-        tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     }
     else
-        tunnelDownStreamPayload(f.t, f.carrier, bytes("R", 1, false, 320));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("R", 1, false, 320));
 }
 
 static void testExistingAssociationAfterAdmissionClose(void)

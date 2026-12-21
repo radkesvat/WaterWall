@@ -16,7 +16,7 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
                      (buffer_budget_cost_t) {kHttpServerPendingBytes, kHttpServerPendingCharge});
     bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
     const httpserver_tstate_t *ts = tunnelGetState(t);
-    h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoff, ts->h2_limits.data_limit);
+    h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoffBytes, ts->h2_limits.data_limit);
 }
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)

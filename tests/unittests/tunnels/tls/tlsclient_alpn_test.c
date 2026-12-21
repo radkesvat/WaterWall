@@ -808,9 +808,9 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     next->fnPayloadU = captureOrdinaryPayload;
 
     prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinU   = captureOrdinaryControl;
-    tls->fnInitU = tlsclientTunnelUpStreamInit;
-    tls->fnFinU  = tlsclientTunnelUpStreamFinish;
+    next->fnFinishU = captureOrdinaryControl;
+    tls->fnInitU    = tlsclientTunnelUpstreamInit;
+    tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     if (tls->node != NULL)
         tls->node->type = (char *) "TlsClient";
     tunnel_t       *path[] = {prev, tls, next};
@@ -819,7 +819,7 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ordinary_init_count  = 0;
     ordinary_init_flight = NULL;
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     require(ordinary_init_count == 1 && ordinary_init_flight != NULL,
             "ordinary TlsClient Init did not emit its initial flight");
     requireClientHelloGroups(ordinary_init_flight, mlkem_enabled);
@@ -1484,9 +1484,9 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     ts->sni                      = (char *) (uintptr_t) "example.com";
 
     prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinU   = captureOrdinaryControl;
-    tls->fnInitU = tlsclientTunnelUpStreamInit;
-    tls->fnFinU  = tlsclientTunnelUpStreamFinish;
+    next->fnFinishU = captureOrdinaryControl;
+    tls->fnInitU    = tlsclientTunnelUpstreamInit;
+    tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     if (tls->node != NULL)
         tls->node->type = (char *) "TlsClient";
     tunnel_t       *path[] = {prev, tls, next};
@@ -1495,7 +1495,7 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ordinary_init_flight = NULL;
     ordinary_init_count  = 0;
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 
     tlsclient_lstate_t *ls = lineGetState(line, tls);
     require(ordinary_init_count == 1U, "ordinary TlsClient Init did not initialize its next tunnel exactly once");

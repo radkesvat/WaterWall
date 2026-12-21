@@ -103,9 +103,9 @@ static void caseIndependentSpliceRetention(void)
     muxTestSettle();
     pqResumeDecodedChild(&f);
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelNextUpStreamResume(f.prev, pqRetentionSibling);
+    tunnelNextUpstreamResume(f.prev, pqRetentionSibling);
 #else
-    tunnelPrevDownStreamResume(f.next, pqRetentionSibling);
+    tunnelPrevDownstreamResume(f.next, pqRetentionSibling);
 #endif
     muxTestSettle();
     twfRequire(pqRetentionChildDeliveries == children && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,

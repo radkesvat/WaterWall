@@ -27,7 +27,7 @@ void trojanserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
     const bool tcp = ls->next_initialized;
     cleanupLine(t, l, ! l->aborting);
     if (tcp)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
 }
 
 void trojanserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
@@ -36,7 +36,7 @@ void trojanserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
     const bool                   client = ls->line_kind == kTrojanServerLineKindClient;
     trojanserverCleanup(t, l);
     if (client)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 
 void trojanserverCloseLineBidirectional(tunnel_t *t, line_t *l)

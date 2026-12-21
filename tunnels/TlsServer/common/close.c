@@ -43,7 +43,7 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l, bool peer_closed)
         return;
     }
     tlsserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }
 
 void tlsserverCloseLineFatal(tunnel_t *t, line_t *l)

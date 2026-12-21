@@ -249,8 +249,8 @@ tunnel_t *ipoverriderCreate(node_t *node)
         return NULL;
     }
 
-    t->fnPayloadU = &ipoverriderUpStreamPayload;
-    t->fnPayloadD = &ipoverriderDownStreamPayload;
+    t->fnPayloadU = &ipoverriderUpstreamPayload;
+    t->fnPayloadD = &ipoverriderDownstreamPayload;
     t->onDestroy  = &ipoverriderDestroy;
 
     ipoverrider_tstate_t *state = tunnelGetState(t);

@@ -13,7 +13,7 @@ static void keepaliveserverSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_
     uint32_t network_length = htonl(length + kKeepAliveServerFrameTypeSize);
     sbufByteCopy(header, &network_length, sizeof(network_length));
     header[kKeepAliveServerFrameLengthSize] = kind;
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void keepaliveserverSendControlFrame(tunnel_t *t, line_t *l, uint8_t kind)
@@ -74,7 +74,7 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
         if (kind == kKeepAliveServerFrameKindNormal && bytes != 0)
         {
             sbuf_t *body = spliceframereaderTakeChunk(&ls->input, bytes);
-            tunnelNextUpStreamPayload(t, l, body);
+            tunnelNextUpstreamPayload(t, l, body);
         }
         else
         {

@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void vlessserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
 
@@ -18,13 +18,13 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     {
         tunnel_t *fallback = ((vlessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel;
         assert(fallback != NULL);
-        tunnelUpStreamResume(fallback, l);
+        tunnelUpstreamResume(fallback, l);
         return;
     }
 
     if (ls->phase == kVlessServerPhaseTcp)
     {
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
         return;
     }
 
@@ -33,7 +33,7 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         line_t *remote_l = ls->udp_remote_line;
         if (remote_l != NULL)
         {
-            tunnelNextUpStreamResume(t, remote_l);
+            tunnelNextUpstreamResume(t, remote_l);
         }
     }
 }

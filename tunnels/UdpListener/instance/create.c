@@ -4,12 +4,12 @@
 
 static void setupTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitD    = &udplistenerTunnelDownStreamInit;
-    t->fnEstD     = &udplistenerTunnelDownStreamEst;
-    t->fnFinD     = &udplistenerTunnelDownStreamFinish;
-    t->fnPayloadD = &udplistenerTunnelDownStreamPayload;
-    t->fnPauseD   = &udplistenerTunnelDownStreamPause;
-    t->fnResumeD  = &udplistenerTunnelDownStreamResume;
+    t->fnInitD    = &udplistenerTunnelDownstreamInit;
+    t->fnEstD     = &udplistenerTunnelDownstreamEst;
+    t->fnFinishD  = &udplistenerTunnelDownstreamFinish;
+    t->fnPayloadD = &udplistenerTunnelDownstreamPayload;
+    t->fnPauseD   = &udplistenerTunnelDownstreamPause;
+    t->fnResumeD  = &udplistenerTunnelDownstreamResume;
 
     t->onQuiesceRequest = &udplistenerTunnelOnQuiesceRequest;
     t->onWorkerQuiesce  = &udplistenerTunnelOnWorkerQuiesce;

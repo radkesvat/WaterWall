@@ -85,18 +85,18 @@ enum speedlimit_work_mode_e
 WW_EXPORT tunnel_t    *speedlimitTunnelCreate(node_t *node);
 WW_EXPORT api_result_t speedlimitTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void speedlimitTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedlimitTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void speedlimitTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void speedlimitTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void speedlimitTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void speedlimitTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void speedlimitTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void speedlimitTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void speedlimitTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedlimitTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void speedlimitTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void speedlimitTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void speedlimitTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void speedlimitTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void                              speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream);
 void                              speedlimitInitShaper(speedlimit_direction_t *direction);

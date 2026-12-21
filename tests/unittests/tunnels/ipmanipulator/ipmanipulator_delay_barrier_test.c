@@ -215,8 +215,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
 
     ipmanipulatorDelayBarrierInitialize(state, barrier, 100);
     ipmanipulator_ordered_output_t mixed_outputs[] = {
-        {.line = line, .buf = makePacket(252), .send = tunnelNextUpStreamPayload, .due_ms = 100},
-        {.line = foreign_line, .buf = makePacket(253), .send = tunnelNextUpStreamPayload, .due_ms = 100},
+        {.line = line, .buf = makePacket(252), .send = tunnelNextUpstreamPayload, .due_ms = 100},
+        {.line = foreign_line, .buf = makePacket(253), .send = tunnelNextUpstreamPayload, .due_ms = 100},
     };
     require(! ipmanipulatorDelayBarrierInstallOrdered(t, kind, barrier, mixed_outputs, 2, &needs_schedule),
             "mixed-worker ordered outputs were installed");
@@ -249,7 +249,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
             "FIFO discarded a per-packet route");
     require(ipmanipulatorFlowTableCount(tableForKind(state, kind)) == 0,
             "terminal FIFO release did not remove the flow");
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "deadline release leaked retained line references");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "deadline release leaked retained line references");
 
     /* Reusing the exact tuple must allocate a generation no stale timer can match. */
     discard reserveEntry(state, kind, &key);
@@ -260,7 +260,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
             "old tuple generation could not retain a packet");
     ipmanipulatorFlowShardUnlock(shard);
     removeEntry(state, kind, &key);
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "tuple removal leaked its retained line reference");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "tuple removal leaked its retained line reference");
 
     discard reserveEntry(state, kind, &key);
     barrier = findBarrierLocked(state, kind, &key, &shard);
@@ -286,8 +286,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     barrier = findBarrierLocked(state, kind, &key, &shard);
     ipmanipulatorDelayBarrierInitialize(state, barrier, 500);
     ipmanipulator_ordered_output_t ordered_outputs[] = {
-        {.line = line, .buf = makePacket(30), .send = tunnelNextUpStreamPayload, .due_ms = 400},
-        {.line = line, .buf = makePacket(31), .send = tunnelNextUpStreamPayload, .due_ms = 500},
+        {.line = line, .buf = makePacket(30), .send = tunnelNextUpstreamPayload, .due_ms = 400},
+        {.line = line, .buf = makePacket(31), .send = tunnelNextUpstreamPayload, .due_ms = 500},
     };
     require(ipmanipulatorDelayBarrierInstallOrdered(t, kind, barrier, ordered_outputs, 2, &needs_schedule) &&
                 needs_schedule,
@@ -303,7 +303,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     ipmanipulatorDelayBarrierTestFire(t, &key, kind, generation);
     require(captured_count == 3 && captured_ids[0] == 30 && captured_ids[1] == 31 && captured_ids[2] == 32,
             "overdue ordered scheduler released the barrier before earlier transcript outputs");
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "ordered transcript release leaked retained line references");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1,
+            "ordered transcript release leaked retained line references");
 
     /* A schedule rejected before acceptance must flush the complete barrier. */
     removeEntry(state, kind, &key);
@@ -311,8 +312,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     barrier = findBarrierLocked(state, kind, &key, &shard);
     ipmanipulatorDelayBarrierInitialize(state, barrier, 800);
     ipmanipulator_ordered_output_t rejected_outputs[] = {
-        {.line = line, .buf = makePacket(40), .send = tunnelNextUpStreamPayload, .due_ms = 700},
-        {.line = line, .buf = makePacket(41), .send = tunnelNextUpStreamPayload, .due_ms = 750},
+        {.line = line, .buf = makePacket(40), .send = tunnelNextUpstreamPayload, .due_ms = 700},
+        {.line = line, .buf = makePacket(41), .send = tunnelNextUpstreamPayload, .due_ms = 750},
     };
     require(ipmanipulatorDelayBarrierInstallOrdered(t, kind, barrier, rejected_outputs, 2, &needs_schedule) &&
                 needs_schedule,
@@ -331,7 +332,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     ipmanipulatorDelayBarrierTestSetScheduleFailure(false);
     require(captured_count == 3 && captured_ids[0] == 40 && captured_ids[1] == 41 && captured_ids[2] == 42,
             "rejected delay-barrier scheduling did not flush in order");
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "rejected delay-barrier scheduling leaked line references");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1,
+            "rejected delay-barrier scheduling leaked line references");
 
     /* A failed self-reschedule flushes all outputs that are not due yet. */
     removeEntry(state, kind, &key);
@@ -339,8 +341,8 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     barrier = findBarrierLocked(state, kind, &key, &shard);
     ipmanipulatorDelayBarrierInitialize(state, barrier, 900);
     ipmanipulator_ordered_output_t reschedule_outputs[] = {
-        {.line = line, .buf = makePacket(50), .send = tunnelNextUpStreamPayload, .due_ms = 800},
-        {.line = line, .buf = makePacket(51), .send = tunnelNextUpStreamPayload, .due_ms = 850},
+        {.line = line, .buf = makePacket(50), .send = tunnelNextUpstreamPayload, .due_ms = 800},
+        {.line = line, .buf = makePacket(51), .send = tunnelNextUpstreamPayload, .due_ms = 850},
     };
     require(ipmanipulatorDelayBarrierInstallOrdered(t, kind, barrier, reschedule_outputs, 2, &needs_schedule) &&
                 needs_schedule,
@@ -358,7 +360,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     ipmanipulatorDelayBarrierTestSetScheduleFailure(false);
     require(captured_count == 3 && captured_ids[0] == 50 && captured_ids[1] == 51 && captured_ids[2] == 52,
             "failed delay-barrier self-reschedule did not flush the remainder in order");
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "failed self-reschedule leaked line references");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "failed self-reschedule leaked line references");
 
     /* Model packet A immediately before the deadline and packet B arriving
      * after it while the timer callback is still pending. The call sites take
@@ -380,7 +382,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     captured_count = 0;
     require(ipmanipulatorDelayBatchSendUpstream(t, &deadline_batch),
             "late-timer boundary release unexpectedly killed the line");
-    tunnelNextUpStreamPayload(t, line, makePacket(7));
+    tunnelNextUpstreamPayload(t, line, makePacket(7));
     require(captured_count == 2 && captured_ids[0] == 6 && captured_ids[1] == 7,
             "a post-deadline packet overtook the older pending FIFO packet");
 
@@ -404,7 +406,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
 
     captured_count = 0;
     require(ipmanipulatorDelayBatchSendUpstream(t, &batch), "ordered fail-open unexpectedly killed the line");
-    tunnelNextUpStreamPayload(t, line, current);
+    tunnelNextUpstreamPayload(t, line, current);
     require(captured_count == kIpManipulatorDelayBarrierMaxPackets + 1U,
             "ordered fail-open emitted the wrong packet count");
     for (uint8_t id = 0; id <= kIpManipulatorDelayBarrierMaxPackets; ++id)
@@ -444,7 +446,7 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     captured_count = 0;
     require(ipmanipulatorDelayBatchSendUpstream(t, &batch),
             "byte-bound ordered fail-open unexpectedly killed the line");
-    tunnelNextUpStreamPayload(t, line, current);
+    tunnelNextUpstreamPayload(t, line, current);
     require(captured_count == 2 && captured_ids[0] == 20 && captured_ids[1] == 21,
             "byte-bound fail-open changed FIFO order");
     removeEntry(state, kind, &key);
@@ -456,9 +458,10 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     require(ipmanipulatorDelayBarrierTryEnqueue(t, kind, barrier, line, makePacket(9), false, &needs_schedule),
             "destruction fixture could not retain a packet");
     ipmanipulatorFlowShardUnlock(shard);
-    require(atomicLoadU32Relaxed(&line->refc) == 2, "armed barrier did not retain its line");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 2, "armed barrier did not retain its line");
     ipmanipulatorFlowTableDestroy(tableForKind(state, kind));
-    require(atomicLoadU32Relaxed(&line->refc) == 1, "flow-table destruction leaked an armed barrier reference");
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 1,
+            "flow-table destruction leaked an armed barrier reference");
 
     twfChainDestroy(chain);
     tunnelDestroy(next);

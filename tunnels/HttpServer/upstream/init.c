@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -15,7 +15,7 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     if (httpserverSplitIsEnabled(t))
     {
-        httpserverSplitUpStreamInit(t, l);
+        httpserverSplitUpstreamInit(t, l);
         return;
     }
 
@@ -41,7 +41,7 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         /* A greeting cannot be framed before the request. Keep both
          * handshake readers running when another client follows us. */
         tunnelBlockDownstreamPayload(t, l);
-        tunnelNextUpStreamInit(t, l);
+        tunnelNextUpstreamInit(t, l);
         return;
     }
 

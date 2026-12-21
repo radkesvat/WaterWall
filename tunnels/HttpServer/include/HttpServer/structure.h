@@ -83,14 +83,14 @@ typedef struct httpserver_lstate_s
     wtimer_t        *close_drain_timer;
     uint64_t         close_drain_deadline_ms;
 
-    buffer_stream_t in_stream;
-    sbuf_t           *response_body;
-    buffer_queue_t  pending_down;
-    buffer_budget_t pending_down_budget;
-    context_queue_t events_up;
-    h2_data_queue_t h2_data;
-    h2_output_t       h2_output;
-    tunnel_feedback_t source_resume;
+    buffer_stream_t        in_stream;
+    sbuf_t                *response_body;
+    buffer_queue_t         pending_down;
+    buffer_budget_t        pending_down_budget;
+    context_queue_t        events_up;
+    h2_data_queue_t        h2_data;
+    h2_output_t            h2_output;
+    tunnel_feedback_wait_t source_resume;
 
     httpserver_runtime_proto_t runtime_proto;
 
@@ -224,17 +224,17 @@ WW_EXPORT void         httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_c
 WW_EXPORT tunnel_t    *httpserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t httpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void httpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void httpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void httpserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void httpserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void httpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void httpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void httpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void httpserverCleanupLine(tunnel_t *t, line_t *l);
@@ -309,10 +309,10 @@ bool httpserverSplitIsEnabled(tunnel_t *t);
 void httpserverSplitInitWorkers(httpserver_tstate_t *ts);
 void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts);
 void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void httpserverSplitUpStreamInit(tunnel_t *t, line_t *l);
-void httpserverSplitUpStreamFinish(tunnel_t *t, line_t *l);
-void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l);
+void httpserverSplitUpstreamInit(tunnel_t *t, line_t *l);
+void httpserverSplitUpstreamFinish(tunnel_t *t, line_t *l);
+void httpserverSplitDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpserverSplitDownstreamFinish(tunnel_t *t, line_t *l);
 void httpserverSplitFinishRequest(tunnel_t *t, line_t *main);
 
 static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
@@ -322,7 +322,7 @@ static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 }
 
 /* Internal receive dispatch; public split input uses the serialized Payload entry. */
-bool httpserverSplitProcessUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool httpserverSplitProcessUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpserverSplitRejectInput(tunnel_t *t, line_t *l);
 

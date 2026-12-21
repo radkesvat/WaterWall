@@ -48,7 +48,7 @@ static void onEst(tunnel_t *t, line_t *l)
         return;
     }
     if (f.nested_est)
-        tunnelUpStreamPayload(f.server, l, payload("C"));
+        tunnelUpstreamPayload(f.server, l, payload("C"));
 }
 static void onReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -57,29 +57,29 @@ static void onReply(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++f.replies;
     lineReuseBuffer(l, buf);
     if (f.nested_reply)
-        tunnelUpStreamPayload(f.server, l, payload("B"));
+        tunnelUpstreamPayload(f.server, l, payload("B"));
 }
 static void onInit(tunnel_t *t, line_t *l)
 {
     discard t;
     ++f.inits;
-    twfRequire(tunnelIsActiveForLine(f.server, l), "server retired before Init completed");
+    twfRequire(tunnelIsEnabledForLine(f.server, l), "server retired before Init completed");
     if (f.submit_at_init)
     {
-        tunnelUpStreamPayload(f.server, l, payload("B"));
-        tunnelUpStreamPayload(f.server, l, payload("X"));
+        tunnelUpstreamPayload(f.server, l, payload("B"));
+        tunnelUpstreamPayload(f.server, l, payload("X"));
         twfRequire(lineCanStartWork(l, f.server) && ! f.bodies, "input interrupted the original Init");
         return;
     }
     if (f.resume_on_init)
-        tunnelUpStreamResume(f.server, l);
+        tunnelUpstreamResume(f.server, l);
     if (f.close_on_init)
     {
         tunnelCloseFrom(t, l, NULL);
         return;
     }
-    tunnelPrevDownStreamEst(t, l);
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
     twfRequire(f.ests == 0, "Est interrupted Init");
 }
 static void onBody(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -106,7 +106,7 @@ static void onPause(tunnel_t *t, line_t *l)
     if (f.nested_pause)
     {
         f.nested_pause = false;
-        tunnelUpStreamPayload(f.server, l, payload("P"));
+        tunnelUpstreamPayload(f.server, l, payload("P"));
     }
 }
 static void onResume(tunnel_t *t, line_t *l)
@@ -127,7 +127,7 @@ static void setup(void)
     tunnelBind(f.server, f.next);
     f.prev->fnEstD        = onEst;
     f.prev->fnPayloadD    = onReply;
-    f.prev->fnFinD        = ownerFinish;
+    f.prev->fnFinishD     = ownerFinish;
     f.next->fnInitU       = onInit;
     f.next->fnPayloadU    = onBody;
     f.prev->fnPauseD = f.next->fnPauseU = onPause;
@@ -136,7 +136,7 @@ static void setup(void)
     f.chain                               = twfChainCreate(path, ARRAY_SIZE(path), false);
     f.line                                = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
 }
 static void teardown(void)
 {
@@ -161,14 +161,14 @@ int main(void)
         setup();
         f.nested_reply = coalesced != 0;
         f.nested_est   = true;
-        tunnelUpStreamPayload(f.server, f.line, payload(coalesced ? "FISH?A" : "FISH?"));
+        tunnelUpstreamPayload(f.server, f.line, payload(coalesced ? "FISH?A" : "FISH?"));
         if (! coalesced)
-            tunnelUpStreamPayload(f.server, f.line, payload("A"));
+            tunnelUpstreamPayload(f.server, f.line, payload("A"));
         twfRequire(f.inits == 1 && f.ests == 2 && f.replies == 1, "repeated Init Est did not forward");
         twfRequire(strcmp(f.body, coalesced ? "ABCC" : "ACC") == 0, "nested application input overtook older body");
         twfRequire(tunnelIsTransparentForLine(f.server, f.line), "completed server remained active");
         twfRequireLineStateZeroed(f.line, f.server, "transparent server retained state");
-        tunnelDownStreamEst(f.server, f.line);
+        tunnelDownstreamEst(f.server, f.line);
         twfRequire(f.ests == 3, "transparent server suppressed later Est");
         teardown();
     }
@@ -178,7 +178,7 @@ int main(void)
         setup();
         f.close_on_est  = mode == 0;
         f.close_on_init = mode != 0;
-        tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
+        tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
         twfRequire(! lineIsAlive(f.line) && f.bodies == (mode == 0) && f.ests == (mode == 0) &&
                        f.finishes == (mode != 0),
                    "Init/Est close lost admitted output or reflected Finish");
@@ -187,7 +187,7 @@ int main(void)
     twfSetCase("Fisher server hands off queued input behind the first body");
     setup();
     f.submit_at_init = true;
-    tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
+    tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
     twfRequire(tunnelIsTransparentForLine(f.server, f.line) && f.bodies == 3 && ! f.finishes &&
                    strcmp(f.body, "ABX") == 0,
                "queued input overtook the original body or was lost at handoff");
@@ -196,14 +196,14 @@ int main(void)
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         setup();
-        tunnelUpStreamPause(f.server, f.line);
-        tunnelUpStreamPause(f.server, f.line);
+        tunnelUpstreamPause(f.server, f.line);
+        tunnelUpstreamPause(f.server, f.line);
         twfRequire(f.pauses[0] == 0, "pre-Init Pause escaped");
         f.nested_pause = mode == 0;
         if (mode == 1)
-            tunnelUpStreamResume(f.server, f.line);
+            tunnelUpstreamResume(f.server, f.line);
         f.resume_on_init = mode == 2;
-        tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
+        tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
         twfRequire(f.pauses[0] == (mode != 1) && f.resumes[0] == (mode == 2),
                    "wrong Pause replay before the queued Resume");
         twfRequire(strcmp(f.body, mode == 0 ? "AP" : "A") == 0,
@@ -212,10 +212,10 @@ int main(void)
         const unsigned prior_pauses = f.pauses[0], prior_resumes = f.resumes[0];
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelUpStreamPause(f.server, f.line);
-            tunnelUpStreamResume(f.server, f.line);
-            tunnelDownStreamPause(f.server, f.line);
-            tunnelDownStreamResume(f.server, f.line);
+            tunnelUpstreamPause(f.server, f.line);
+            tunnelUpstreamResume(f.server, f.line);
+            tunnelDownstreamPause(f.server, f.line);
+            tunnelDownstreamResume(f.server, f.line);
         }
         twfRequire(f.pauses[0] == prior_pauses + 2 && f.resumes[0] == prior_resumes + 2 && f.pauses[1] == 2 &&
                        f.resumes[1] == 2,
@@ -225,8 +225,8 @@ int main(void)
     twfSetCase("Fisher server releases retained first body when Pause replay finishes borrowed state");
     setup();
     f.finish_on_pause = true;
-    tunnelUpStreamPause(f.server, f.line);
-    tunnelUpStreamPayload(f.server, f.line, payload("FISH?A"));
+    tunnelUpstreamPause(f.server, f.line);
+    tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
     twfRequire(! lineIsAlive(f.line) && f.bodies == 0 && f.finishes == 1,
                "backend Finish during Pause delivered body to a retired receiver");
     twfRequireLineStateZeroed(f.line, f.server, "borrowed Finish retained server state");

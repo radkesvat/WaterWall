@@ -6,16 +6,16 @@ tunnel_t *connectionstripeserverTunnelCreate(node_t *node)
     if (! t)
         return NULL;
 
-    t->fnInitU    = connectionstripeserverTunnelUpStreamInit;
-    t->fnPayloadU = connectionstripeserverTunnelUpStreamPayload;
-    t->fnPayloadD = connectionstripeserverTunnelDownStreamPayload;
-    t->fnFinU     = connectionstripeserverTunnelUpStreamFinish;
-    t->fnFinD     = connectionstripeserverTunnelDownStreamFinish;
-    t->fnEstD     = connectionstripeserverTunnelDownStreamEst;
-    t->fnPauseU   = connectionstripeserverTunnelUpStreamPause;
-    t->fnPauseD   = connectionstripeserverTunnelDownStreamPause;
-    t->fnResumeU  = connectionstripeserverTunnelUpStreamResume;
-    t->fnResumeD  = connectionstripeserverTunnelDownStreamResume;
+    t->fnInitU    = connectionstripeserverTunnelUpstreamInit;
+    t->fnPayloadU = connectionstripeserverTunnelUpstreamPayload;
+    t->fnPayloadD = connectionstripeserverTunnelDownstreamPayload;
+    t->fnFinishU  = connectionstripeserverTunnelUpstreamFinish;
+    t->fnFinishD  = connectionstripeserverTunnelDownstreamFinish;
+    t->fnEstD     = connectionstripeserverTunnelDownstreamEst;
+    t->fnPauseU   = connectionstripeserverTunnelUpstreamPause;
+    t->fnPauseD   = connectionstripeserverTunnelDownstreamPause;
+    t->fnResumeU  = connectionstripeserverTunnelUpstreamResume;
+    t->fnResumeD  = connectionstripeserverTunnelDownstreamResume;
 
     tunnel_t *wrapper = pipetunnelCreate(t);
     if (! wrapper)

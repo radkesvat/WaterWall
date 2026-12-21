@@ -20,7 +20,7 @@ static bool sendToCarrier(void *context, sbuf_t *packet, wireguard_peer_t *selec
         reuseBuffer(packet);
         return false;
     }
-    tunnelNextUpStreamPayload(state->tunnel, state->carrier, packet);
+    tunnelNextUpstreamPayload(state->tunnel, state->carrier, packet);
     return true;
 }
 
@@ -30,7 +30,7 @@ static void deliverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer)
 
     wireguardclient_tstate_t *state = context;
     line_t                   *line  = tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
-    lineDeliverPayloadSnapshot(line, tunnelPrevDownStreamPayload, state->tunnel, packet, NULL);
+    lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, NULL);
 }
 
 static void keyUnavailable(void *context, sbuf_t *packet, wireguard_peer_t *peer)

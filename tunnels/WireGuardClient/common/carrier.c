@@ -19,8 +19,8 @@ void wireguardclientWaitForCarrier(wireguardclient_tstate_t *state)
         return;
     line_t    *line = state->carrier;
     const bool waiting =
-        tunnelNextPayloadBlocked(state->tunnel, line, true)
-            ? tunnelAfterNextPayload(state->tunnel, line, true, &state->feedback, afterCarrierFeedback, state)
+        tunnelNeighborPayloadBlocked(state->tunnel, line, true)
+            ? tunnelAfterNeighborGateClears(state->tunnel, line, true, &state->feedback, afterCarrierFeedback, state)
             : tunnelAfterPayload(line, true, &state->feedback, afterCarrierFeedback, state);
     discard    waiting;
 }
@@ -36,7 +36,7 @@ static bool settleCarrier(wireguardclient_tstate_t *state)
         ! lineCanStartWork(line, state->tunnel))
         return false;
     if (! tunnelDispatchCanStartBatch(line) || tunnelPayloadPending(line, true) ||
-        tunnelNextPayloadBlocked(state->tunnel, line, true))
+        tunnelNeighborPayloadBlocked(state->tunnel, line, true))
     {
         wireguardclientWaitForCarrier(state);
         return false;
@@ -85,7 +85,7 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     *phase                                 = kCarrierStarting;
     state->paused                          = false;
     addresscontextCopy(lineGetDestinationAddressContext(line), &state->endpoint);
-    if (! lineCallWithRef(line, tunnelNextUpStreamInit, state->tunnel))
+    if (! lineCallWithRef(line, tunnelNextUpstreamInit, state->tunnel))
         return NULL;
     return state->carrier == line && settleCarrier(state) ? line : NULL;
 }

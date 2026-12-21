@@ -1,7 +1,7 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-void obfuscatorserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     obfuscatorserver_tstate_t *ts     = tunnelGetState(t);
     const bool                 packet = tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l);
@@ -28,5 +28,5 @@ void obfuscatorserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
 
     if (packet)
         sbufSetRecalculateChecksum(buf, true);
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

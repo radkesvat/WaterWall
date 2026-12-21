@@ -578,7 +578,7 @@ static void testRepeatedProducerSaveRollback(void)
                "successful retry was not persisted");
     use_test_clock = false;
     memoryFree(baseline);
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     usersDestroy(&ts->store.users);
     rwlockDestroy(&ts->state_lock);
@@ -761,7 +761,7 @@ static void testCommit(mode_t mask, fault_t selected, bool was_dirty)
     fault = kPermissions;
     twfRequire(! authenticationserverPrivateRestrict(primary), "permission refusal was ignored");
     fault = kNone;
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     usersDestroy(&ts->store.users);
     rwlockDestroy(&ts->state_lock);
@@ -1667,7 +1667,7 @@ static void testProducerJsonValidation(void)
         twfRequire(user != NULL && userPasswordMatches(user, passwords[i]) && ts->store.config_revision == 85 + i,
                    "producer changed exact Unicode password bytes or revision");
     }
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     usersDestroy(&ts->store.users);
     rwlockDestroy(&ts->state_lock);

@@ -34,7 +34,7 @@ static void healthSend(muxclient_capacity_fixture_t *f, line_t *child)
     sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
     sbufSetLength(buf, 4);
     sbufWrite(buf, "data", 4);
-    tunnelNextUpStreamPayload(f->prev, child, buf);
+    tunnelNextUpstreamPayload(f->prev, child, buf);
 }
 
 static line_t *healthProbe(muxclient_capacity_fixture_t *f)
@@ -51,7 +51,7 @@ static line_t *healthProbe(muxclient_capacity_fixture_t *f)
 /* Selection fixtures start with an already confirmed peer. Protocol discovery is tested separately. */
 static void healthStartPing(muxclient_capacity_fixture_t *f, muxclient_lstate_t *parent)
 {
-    tunnelPrevDownStreamEst(f->next, parent->l);
+    tunnelPrevDownstreamEst(f->next, parent->l);
     muxclientDisarmKeepalive(parent);
     parent->parent_state->peer_keepalive  = true;
     parent->parent_state->next_ping_at_ms = wloopNowMonotonicMS(f->env.loop);
@@ -69,7 +69,7 @@ static void healthTickDuringWrite(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
                "reentrant timer started a deadline for a probe behind an active output callback");
 }
 
-static void caseParentFirstProbeWaitsForInterval(bool marked_by_next)
+static void caseParentFirstProbeWaitsForInterval(void)
 {
     twfSetCase("first probe waits a full interval after Est without stalling the parent");
     muxclient_capacity_fixture_t f;
@@ -82,21 +82,19 @@ static void caseParentFirstProbeWaitsForInterval(bool marked_by_next)
     line_t                   *child  = fixtureOpenChild(&f);
     muxclient_lstate_t       *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
     muxclient_parent_state_t *state  = parent->parent_state;
-    /* A downstream junction may mark its shared line before forwarding Est. */
-    if (marked_by_next)
-        lineMarkEstablished(parent->l);
     healthTime(&f, 100000);
     healthTick(f.mux);
-    twfRequire(! state->awaiting_pong, "first probe ran before transport Est");
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    twfRequire(! state->transport_established && ! state->awaiting_pong, "first probe ran before transport Est");
+    tunnelPrevDownstreamEst(f.next, parent->l);
     healthTick(f.mux);
-    twfRequire(state->ping_token == 0 && ! state->awaiting_pong, "Est triggered an immediate first probe");
+    twfRequire(state->transport_established && state->ping_token == 0 && ! state->awaiting_pong,
+               "Est failed to establish the parent or triggered an immediate first probe");
     healthTime(&f, 105000);
     twfRequire(healthProbe(&f) == parent->l && muxclientUnansweredPingMS(ts, state, 105000) == 0 &&
                    ! parent->selection_retired && lineIsAlive(child),
                "waiting for the first probe stalled the parent or blocked new children");
-    tunnelPrevDownStreamPause(f.next, parent->l);
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamPause(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     const uint32_t before_ping = f.trace.next_payload;
     healthTime(&f, 109999);
     healthTick(f.mux);
@@ -108,7 +106,7 @@ static void caseParentFirstProbeWaitsForInterval(bool marked_by_next)
     healthTick(f.mux);
     twfRequire(f.trace.next_payload == before_ping && ! state->awaiting_pong && ! parent->selection_retired,
                "paused unsent probe was emitted or started a reply deadline");
-    tunnelPrevDownStreamResume(f.next, parent->l);
+    tunnelPrevDownstreamResume(f.next, parent->l);
     f.next->fnPayloadU = healthTickDuringWrite;
     healthSend(&f, child);
     f.next->fnPayloadU            = twfNextPayload;
@@ -165,7 +163,7 @@ static void caseParentHealthClockAndSelection(void)
         sbuf_t *buf = bufferpoolGetSmallBuffer(f.env.pool);
         sbufSetLength(buf, 4);
         sbufWrite(buf, header + 4 * part, 4);
-        tunnelPrevDownStreamPayload(f.next, parent->l, buf);
+        tunnelPrevDownstreamPayload(f.next, parent->l, buf);
         twfRequire(parent->parent_state->awaiting_pong == (part == 0), "partial Pong acknowledged too early");
     }
     healthTime(&f, 100000);
@@ -207,7 +205,7 @@ static void caseParentSoftReplacement(bool blocked_output)
     twfRequireEqualU32(f.trace.next_init, 2, "soft recovery grew the parent pool without a bound");
     twfRequire(f.trace.prev_finish == 0 && lineIsAlive(first), "long one-way traffic was forcibly killed");
     if (blocked_output)
-        tunnelPrevDownStreamPause(f.next, old_parent);
+        tunnelPrevDownstreamPause(f.next, old_parent);
     fixtureFinishChild(&f, first);
     twfRequire(! lineIsAlive(old_parent) && ts->worker_states[0].stall_retired_parents == 0,
                "expired retired parent waited for Resume after its final child left");
@@ -234,7 +232,7 @@ static void healthClosingParent(tunnel_t *next, line_t *parent)
     {
         line_t *child    = health_new_child;
         health_new_child = NULL;
-        tunnelDownStreamPause(g_client_fixture->prev, child);
+        tunnelDownstreamPause(g_client_fixture->prev, child);
         twfRequire(lineCanStartWork(child, g_client_fixture->prev), "selection nested a different child");
     }
     if (health_other_parent != NULL)
@@ -262,12 +260,12 @@ static void caseIdleStalledParent(unsigned action)
     lineRef(old_parent);
     healthStartPing(&f, lineGetState(old_parent, f.mux));
     healthTime(&f, 11000);
-    tunnelPrevDownStreamPause(f.next, old_parent);
+    tunnelPrevDownstreamPause(f.next, old_parent);
     fixtureFinishChild(&f, child);
     health_other_parent =
         ts->fixed_parent_lines[0] == old_parent ? ts->fixed_parent_lines[1] : ts->fixed_parent_lines[0];
     health_quiesce = action == 1;
-    f.next->fnFinU = healthClosingParent;
+    f.next->fnFinishU = healthClosingParent;
     healthTime(&f, 11000);
     line_t *fresh = lineCreateForTunnel(f.prev, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fresh), IP_PROTO_TCP);
@@ -279,7 +277,7 @@ static void caseIdleStalledParent(unsigned action)
         f.prev->fnEstD = healthFinishInEst;
     const uint32_t before_est    = f.trace.prev_est;
     const uint32_t before_finish = f.trace.prev_finish;
-    tunnelNextUpStreamInit(f.prev, fresh);
+    tunnelNextUpstreamInit(f.prev, fresh);
     twfRequire(! lineIsAlive(old_parent), "idle stalled parent retained blocked output");
     lineUnref(old_parent);
     /* The fresh selection is already admitted before the stale carrier's
@@ -308,7 +306,7 @@ static void caseParentHealthDisabled(void)
     line_t             *child  = fixtureOpenChild(&f);
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
     healthSend(&f, child);
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     healthTick(f.mux);
     twfRequire(! parent->parent_state->awaiting_pong, "disabled keepalive sent a probe");
     healthTime(&f, UINT64_C(10000000));
@@ -336,7 +334,7 @@ static void caseParentHealthReentrantReply(void)
     line_t             *child  = fixtureOpenChild(&f);
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
     f.next->fnPayloadU         = healthImmediateReply;
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     healthTime(&f, 1000);
     healthTick(f.mux);
     twfRequire(! parent->parent_state->awaiting_pong && parent->parent_state->peer_keepalive,
@@ -375,7 +373,7 @@ static void caseSpliceBatchHealth(void)
     sbufSetLength(buf, kMuxMaxDataFrameLength);
     sbufShiftLeft(buf, 1);
     sbufGetMutablePtr(buf)[0] = 1;
-    tunnelNextUpStreamPayload(f.prev, child, buf);
+    tunnelNextUpstreamPayload(f.prev, child, buf);
     twfRequire(! parent->parent_state->awaiting_pong, "splice upload incorrectly started the Ping watchdog");
     fixtureTeardown(&f);
 #endif
@@ -396,7 +394,7 @@ static void caseParentProbeDiscoveryAndPause(void)
     muxclient_parent_state_t *state  = parent->parent_state;
     healthTick(f.mux);
     twfRequire(! state->awaiting_pong, "probe sent before transport Est");
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     healthTime(&f, 1000);
     healthTick(f.mux);
     const uint32_t first = state->ping_token;
@@ -422,7 +420,7 @@ static void caseParentProbeDiscoveryAndPause(void)
     const uint32_t before_ping = f.trace.next_payload;
     healthTick(f.mux);
     twfRequire(state->awaiting_pong && f.trace.next_payload == before_ping + 1, "due probe was not handed onward");
-    tunnelPrevDownStreamPause(f.next, parent->l);
+    tunnelPrevDownstreamPause(f.next, parent->l);
     healthSend(&f, child);
     const size_t queued = bufferqueueGetEntryCount(&state->output.pending);
     healthTick(f.mux);
@@ -431,7 +429,7 @@ static void caseParentProbeDiscoveryAndPause(void)
                "paused parent duplicated its outstanding probe or drained application output");
     const uint32_t active_token = state->ping_token;
     healthTime(&f, 22999);
-    tunnelPrevDownStreamPause(f.next, parent->l);
+    tunnelPrevDownstreamPause(f.next, parent->l);
     healthTick(f.mux);
     twfRequire(state->ping_token == active_token && ! parent->selection_retired,
                "paused parent duplicated its probe or retired before the deadline");
@@ -445,8 +443,8 @@ static void caseParentProbeDiscoveryAndPause(void)
     sendParentFrame(&f, parent->l, active_token, kMuxFlagPong, 0);
     twfRequire(parent->selection_retired && ! state->awaiting_pong,
                "late matching Pong restored a retired parent to selection");
-    tunnelPrevDownStreamResume(f.next, parent->l);
-    tunnelPrevDownStreamResume(f.next, parent->l);
+    tunnelPrevDownstreamResume(f.next, parent->l);
+    tunnelPrevDownstreamResume(f.next, parent->l);
     twfRequire(parent->selection_retired, "Resume restored an expired parent to selection");
     fixtureTeardown(&f);
 }
@@ -476,9 +474,9 @@ static void caseParentProbeSnapshotReentrancy(void)
     ts->pong_timeout_ms    = 10000;
     healthTime(&f, 0);
     discard fixtureOpenChild(&f);
-    tunnelPrevDownStreamEst(f.next, ts->fixed_parent_lines[0]);
+    tunnelPrevDownstreamEst(f.next, ts->fixed_parent_lines[0]);
     healthTime(&f, 1);
-    tunnelPrevDownStreamEst(f.next, ts->fixed_parent_lines[1]);
+    tunnelPrevDownstreamEst(f.next, ts->fixed_parent_lines[1]);
     health_other_parent = ts->fixed_parent_lines[1];
     f.next->fnPayloadU  = healthCloseSnapshot;
     healthTime(&f, 1001);
@@ -505,7 +503,7 @@ static void caseParentProbeOtherModes(uint8_t mode)
     line_t             *child  = fixtureOpenChild(&f);
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
     healthStartPing(&f, parent);
-    tunnelPrevDownStreamPause(f.next, parent->l);
+    tunnelPrevDownstreamPause(f.next, parent->l);
     healthTime(&f, 10000);
     const uint32_t before_init = f.trace.next_init;
     healthTick(f.mux);
@@ -538,7 +536,7 @@ static void caseIdleParentTimeoutWhilePaused(void)
     line_t             *parent_l = parent->l;
     lineRef(parent_l);
     healthStartPing(&f, parent);
-    tunnelPrevDownStreamPause(f.next, parent_l);
+    tunnelPrevDownstreamPause(f.next, parent_l);
     fixtureFinishChild(&f, child);
     twfRequire(lineIsAlive(parent_l) && bufferqueueGetEntryCount(&parent->parent_state->output.pending) != 0,
                "idle timeout fixture lost its paused final output");
@@ -565,7 +563,7 @@ static void caseSeparatePingAndReplyItems(void)
     healthTime(&f, 1000);
     line_t             *child  = fixtureOpenChild(&f);
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     muxclient_parent_state_t *state = parent->parent_state;
     local_idle_item_t        *ping  = state->ping_item;
     twfRequire(ping != NULL && state->pong_deadline_item == NULL, "Est did not arm exactly one ping obligation");
@@ -637,7 +635,7 @@ static void caseCappedTimeoutRetriesWithoutSelection(bool retiring)
         line_t *carrier = replacement->l;
         lineRef(carrier);
         f.mux->fnPauseU = expireDuringClose;
-        tunnelNextUpStreamPause(f.prev, second);
+        tunnelNextUpstreamPause(f.prev, second);
         twfRequire(! lineIsAlive(carrier) && ! lineIsAlive(second) && lineIsAlive(first) &&
                        localidletableGetItemCount(ts->worker_states[0].keepalive_table) == 0,
                    "expired parent or borrowed timer survived parent cleanup");
@@ -678,7 +676,7 @@ static void caseReplyDeadlinePrecedesNextPing(void)
     twfRequire(localidletableTestGetDeadline(parent->parent_state->pong_deadline_item) == 1100 &&
                    localidletableTestGetDeadline(parent->parent_state->ping_item) == 11000,
                "short reply timeout was tied to the next ping");
-    tunnelPrevDownStreamPause(f.next, parent->l);
+    tunnelPrevDownstreamPause(f.next, parent->l);
     healthTime(&f, 1099);
     healthTick(f.mux);
     twfRequire(! parent->selection_retired, "parent retired before its elapsed reply timeout");
@@ -703,7 +701,7 @@ static void caseKeepaliveTableAdmission(bool quiesce_before_est)
     twfRequire(ts->worker_states[0].keepalive_table == NULL, "Init eagerly created a keepalive table");
     if (quiesce_before_est)
         muxclientTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     if (quiesce_before_est)
     {
         twfRequire(ts->worker_states[0].keepalive_table == NULL && parent->parent_state->ping_item == NULL,
@@ -717,7 +715,7 @@ static void caseKeepaliveTableAdmission(bool quiesce_before_est)
         uint64_t deadline = localidletableTestGetDeadline(parent->parent_state->ping_item);
         twfRequire(deadline == wloopNowMonotonicMS(f.env.loop) + 1000,
                    "cold timer clock refresh shortened the first ping interval");
-        tunnelPrevDownStreamEst(f.next, parent->l);
+        tunnelPrevDownstreamEst(f.next, parent->l);
         twfRequire(ts->worker_states[0].keepalive_table == table &&
                        localidletableTestGetDeadline(parent->parent_state->ping_item) == deadline,
                    "repeated Est reset the lazy schedule");
@@ -743,14 +741,13 @@ static void caseKeepaliveLoopAdmission(mux_idle_timer_stop_t stop)
         twfRequire(wloopRequestQuiesce(f.env.loop), "failed to request stop with an existing table");
     }
     stop_during_idle_timer_add = stop;
-    tunnelPrevDownStreamEst(f.next, parent->l);
+    tunnelPrevDownstreamEst(f.next, parent->l);
     twfRequire(stop_during_idle_timer_add == kMuxIdleTimerNoStop && ! wloopIsQuiescing(f.env.loop),
                "stop request revoked the final Est operation");
     muxclient_parent_state_t *state = parent->parent_state;
     local_idle_table_t *table = worker->keepalive_table;
-    twfRequire(state->transport_established && lineIsEstablished(parent->l) && ! state->awaiting_pong &&
-                   state->pong_deadline_item == NULL && table != NULL && state->ping_item != NULL &&
-                   localidletableGetItemCount(table) == 1,
+    twfRequire(state->transport_established && ! state->awaiting_pong && state->pong_deadline_item == NULL &&
+                   table != NULL && state->ping_item != NULL && localidletableGetItemCount(table) == 1,
                "final Est did not retain its keepalive inventory for owner cleanup");
     healthSend(&f, child);
     twfRequireEqualU32(f.trace.next_payload, 1, "final Est dropped the initialized child's synchronous Payload");

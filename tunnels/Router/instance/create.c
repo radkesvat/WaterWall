@@ -54,12 +54,12 @@ tunnel_t *routerTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &routerTunnelUpStreamInit;
-    t->fnFinU     = &routerTunnelUpStreamFinish;
-    t->fnPayloadU = &routerTunnelUpStreamPayload;
-    t->fnPauseU   = &routerTunnelUpStreamPause;
-    t->fnResumeU  = &routerTunnelUpStreamResume;
-    t->fnFinD     = &routerTunnelDownStreamFinish;
+    t->fnInitU    = &routerTunnelUpstreamInit;
+    t->fnFinishU  = &routerTunnelUpstreamFinish;
+    t->fnPayloadU = &routerTunnelUpstreamPayload;
+    t->fnPauseU   = &routerTunnelUpstreamPause;
+    t->fnResumeU  = &routerTunnelUpstreamResume;
+    t->fnFinishD  = &routerTunnelDownstreamFinish;
     t->onChain    = &routerTunnelOnChain;
     t->onDestroy  = &routerTunnelDestroy;
 

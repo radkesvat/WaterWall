@@ -8,37 +8,37 @@ void contextApplyOnTunnelU(context_t *c, tunnel_t *t)
 {
     if (c->payload)
     {
-        tunnelUpStreamPayload(t, c->line, c->payload);
+        tunnelUpstreamPayload(t, c->line, c->payload);
         c->payload = NULL; // Clear payload after applying
         return;
     }
     if (c->init)
     {
-        tunnelUpStreamInit(t, c->line);
+        tunnelUpstreamInit(t, c->line);
         return;
     }
 
-    if (c->fin)
+    if (c->finish)
     {
-        tunnelUpStreamFin(t, c->line);
+        tunnelUpstreamFinish(t, c->line);
         return;
     }
 
     if (c->est)
     {
-        tunnelUpStreamEst(t, c->line);
+        tunnelUpstreamEst(t, c->line);
         return;
     }
 
     if (c->pause)
     {
-        tunnelUpStreamPause(t, c->line);
+        tunnelUpstreamPause(t, c->line);
         return;
     }
 
     if (c->resume)
     {
-        tunnelUpStreamResume(t, c->line);
+        tunnelUpstreamResume(t, c->line);
         return;
     }
     assert(false);
@@ -48,37 +48,37 @@ void contextApplyOnTunnelD(context_t *c, tunnel_t *t)
 {
     if (c->payload)
     {
-        tunnelDownStreamPayload(t, c->line, c->payload);
+        tunnelDownstreamPayload(t, c->line, c->payload);
         c->payload = NULL; // Clear payload after applying
         return;
     }
     if (c->init)
     {
-        tunnelDownStreamInit(t, c->line);
+        tunnelDownstreamInit(t, c->line);
         return;
     }
 
-    if (c->fin)
+    if (c->finish)
     {
-        tunnelDownStreamFin(t, c->line);
+        tunnelDownstreamFinish(t, c->line);
         return;
     }
 
     if (c->est)
     {
-        tunnelDownStreamEst(t, c->line);
+        tunnelDownstreamEst(t, c->line);
         return;
     }
 
     if (c->pause)
     {
-        tunnelDownStreamPause(t, c->line);
+        tunnelDownstreamPause(t, c->line);
         return;
     }
 
     if (c->resume)
     {
-        tunnelDownStreamResume(t, c->line);
+        tunnelDownstreamResume(t, c->line);
         return;
     }
     assert(false);

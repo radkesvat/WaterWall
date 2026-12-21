@@ -78,7 +78,7 @@ static void releaseCoverPause(void *userdata)
     if (lineCanStartWork(l, t) && ls->frontend_read_paused && ! ls->protected_read_paused)
     {
         ls->frontend_read_paused = false;
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     }
 }
 
@@ -115,14 +115,14 @@ bool realityserverStartProtected(tunnel_t *t, line_t *l)
     l->fallback_mode = false;
     lineClearPeerWriteShutdown(l);
     ls->protected_init_sent = true;
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (! startupStillConnected(t, l, ls))
         return false;
 
     if (ls->pending_protected_pause)
     {
         ls->pending_protected_pause = false;
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
         if (! startupStillConnected(t, l, ls))
             return false;
     }
@@ -160,7 +160,7 @@ bool realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l)
     assert(ls->s2c_send_seq == 1);
     ls->handoff_ack_sent        = true;
     ls->mode                    = kRealityServerModeHandoffAwaitConfirm;
-    tunnelPrevDownStreamPayload(t, l, frame);
+    tunnelPrevDownstreamPayload(t, l, frame);
     realityserverReleaseCoverPause(l, ls);
     return true;
 }

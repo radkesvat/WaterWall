@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxserverTunnelUpStreamPause(tunnel_t *t, line_t *parent_l)
+void muxserverTunnelUpstreamPause(tunnel_t *t, line_t *parent_l)
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);

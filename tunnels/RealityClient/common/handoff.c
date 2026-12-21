@@ -74,7 +74,7 @@ bool realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind
     {
         ls->handoff_confirm_sent = true;
     }
-    tunnelNextUpStreamPayload(t, l, frame);
+    tunnelNextUpstreamPayload(t, l, frame);
     return true;
 }
 

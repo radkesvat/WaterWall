@@ -159,9 +159,9 @@ static void flushWire(void)
             {
                 sbuf_t *packet = batch[i + j - 1];
                 if (direction == 0)
-                    tunnelNextUpStreamPayload(wire, carrier, packet);
+                    tunnelNextUpstreamPayload(wire, carrier, packet);
                 else
-                    tunnelPrevDownStreamPayload(wire, carrier, packet);
+                    tunnelPrevDownstreamPayload(wire, carrier, packet);
             }
         }
     }
@@ -239,7 +239,7 @@ int main(void)
     api    = nodes[4].createHandle(&nodes[4]);
     require(source && client && wire && server && api, "Reliable stream tunnel construction failed");
     source->fnEstD            = previousEst;
-    source->fnFinD            = previousFinish;
+    source->fnFinishD         = previousFinish;
     source->fnPayloadD        = previousPayload;
     wire->fnPayloadU          = wireUp;
     wire->fnPayloadD          = wireDown;
@@ -259,7 +259,7 @@ int main(void)
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     connection = twfObservedLine(source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(connection), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(source, connection);
+    tunnelNextUpstreamInit(source, connection);
     static const char request[] =
         "{\"id\":\"large-reliable\",\"auth\":{\"client\":\"fixture-client\","
         "\"token\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
@@ -274,7 +274,7 @@ int main(void)
     bytes[3]       = (uint8_t) size;
     memcpy(bytes + 4, request, size);
     sbufSetLength(input, size + 4);
-    tunnelNextUpStreamPayload(source, connection, input);
+    tunnelNextUpstreamPayload(source, connection, input);
     uint64_t deadline = nodeApiNowMs() + 8000;
     while (! responseComplete() && nodeApiNowMs() < deadline)
     {

@@ -52,7 +52,7 @@ static void serviceInit(tunnel_t *t, line_t *line)
             "split service lost upload context during handoff");
     hw.main = line;
     lineRef(line);
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 
 static void servicePause(tunnel_t *t, line_t *line)
@@ -138,17 +138,17 @@ static void perform(worker_t *worker, void *signal, void *argument, void *unused
             const line_mark_t mark = {{13}};
             lineSetMark(line, &mark);
         }
-        tunnelNextUpStreamInit(hw.owner, line);
+        tunnelNextUpstreamInit(hw.owner, line);
         if (wid == hw.download)
         {
-            tunnelNextUpStreamPause(hw.owner, line);
-            tunnelNextUpStreamPayload(
+            tunnelNextUpstreamPause(hw.owner, line);
+            tunnelNextUpstreamPayload(
                 hw.owner,
                 line,
                 makePayload(line, "GET /?wwid=worker&wwdir=download HTTP/1.1\r\nHost: unit.test\r\n\r\n", 0));
         }
         else
-            tunnelNextUpStreamPayload(
+            tunnelNextUpstreamPayload(
                 hw.owner,
                 line,
                 makePayload(
@@ -158,13 +158,13 @@ static void perform(worker_t *worker, void *signal, void *argument, void *unused
         break;
     }
     case kResume:
-        tunnelNextUpStreamResume(hw.owner, hw.halves[wid]);
+        tunnelNextUpstreamResume(hw.owner, hw.halves[wid]);
         break;
     case kReply:
-        tunnelPrevDownStreamPayload(hw.service, hw.main, makePayload(hw.main, "reply", 0));
+        tunnelPrevDownstreamPayload(hw.service, hw.main, makePayload(hw.main, "reply", 0));
         break;
     case kLast:
-        tunnelNextUpStreamPayload(hw.owner, hw.halves[wid], makePayload(hw.halves[wid], "X", 0));
+        tunnelNextUpstreamPayload(hw.owner, hw.halves[wid], makePayload(hw.halves[wid], "X", 0));
         break;
     case kRelease: {
         httpserver_tstate_t       *ts = tunnelGetState(hw.http);
@@ -234,10 +234,10 @@ void testHttpSplitWorkers(void)
             tunnelBind(hw.http, hw.service);
             hw.owner->fnEstD       = ownerEst;
             hw.owner->fnPayloadD   = ownerPayload;
-            hw.owner->fnFinD       = ownerFinish;
+            hw.owner->fnFinishD    = ownerFinish;
             hw.service->fnInitU    = serviceInit;
             hw.service->fnPayloadU = serviceBody;
-            hw.service->fnFinU     = serviceFinish;
+            hw.service->fnFinishU  = serviceFinish;
             hw.service->fnPauseU   = servicePause;
             hw.service->fnResumeU  = serviceResume;
             tunnel_t       *path[] = {hw.owner, hw.wrapper, hw.http, hw.service};

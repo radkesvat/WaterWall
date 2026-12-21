@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     const headerclient_tstate_t *ts   = tunnelGetState(t);
     address_context_t           *dest = lineGetDestinationAddressContext(l);
@@ -58,5 +58,5 @@ void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

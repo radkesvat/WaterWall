@@ -37,9 +37,9 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     /* A fresh backend owns the line. Even during an independent wake,
      * backend feedback cannot reenter the client or detach this link.
      * Submit permission and datagrams behind the selected Init. */
-    tunnelNextUpStreamInit(t, remote_l);
+    tunnelNextUpstreamInit(t, remote_l);
     if (client_ls->response_paused)
-        tunnelNextUpStreamPause(t, remote_l);
+        tunnelNextUpstreamPause(t, remote_l);
     return remote_l;
 }
 
@@ -65,7 +65,7 @@ static void continueInput(void *userdata)
     line_t               *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    if (tunnelDispatchHasFeedback(l) ||
+    if (tunnelDispatchHasRunnableEntries(l) ||
         (ls->udp_remote_line != NULL && tunnelDeliveryPending(ls->udp_remote_line, true)))
     {
         if (! tunnelAfterLinkedPayload(l, ls->udp_remote_line, true, &ls->input_ready, continueInput, ls))
@@ -84,9 +84,9 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
     unsigned remaining = kVlessUdpBurst;
     while (bufferreaderLength(&ls->reader) != 0)
     {
-        if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
+        if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
             (ls->udp_remote_line != NULL && (tunnelPayloadShouldYield(ls->udp_remote_line, true) ||
-                                             linePendingDispatchCount(ls->udp_remote_line) >= kVlessUdpBurst)))
+                                             lineRunnableEventCount(ls->udp_remote_line) >= kVlessUdpBurst)))
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge) ||
                 ! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
@@ -113,11 +113,11 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
             vlessserverCloseLineBidirectional(t, l);
             return false;
         }
-        tunnelNextUpStreamPayload(t, remote_l, packet);
+        tunnelNextUpstreamPayload(t, remote_l, packet);
         /* An independent wake can reach a backend immediately. Let a
          * resulting source close or backend replacement win before
          * selecting a destination for another datagram. */
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(remote_l, true)))
+        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(remote_l, true)))
             remaining = 0;
     }
     return true;

@@ -13,7 +13,7 @@
 typedef httpclient_tstate_t http_tstate_t;
 typedef httpclient_lstate_t http_lstate_t;
 #define httpInitialize httpclientLinestateInitialize
-#define httpReceive    tunnelDownStreamPayload
+#define httpReceive    tunnelDownstreamPayload
 #define kRuntimeHttp1  kHttpClientRuntimeHttp1
 #define kBodyChunked   kHttpClientH1BodyChunked
 #else
@@ -21,7 +21,7 @@ typedef httpclient_lstate_t http_lstate_t;
 typedef httpserver_tstate_t http_tstate_t;
 typedef httpserver_lstate_t http_lstate_t;
 #define httpInitialize httpserverLinestateInitialize
-#define httpReceive    tunnelUpStreamPayload
+#define httpReceive    tunnelUpstreamPayload
 #define kRuntimeHttp1  kHttpServerRuntimeHttp1
 #define kBodyChunked   kHttpServerH1BodyChunked
 #endif
@@ -38,7 +38,7 @@ enum
 {
     kBodyBytes     = 4U * 1024U * 1024U,
     kDeclaredBytes = 1024U * 1024U * 1024U,
-    kNestedBytes   = kTunnelPayloadHandoff + 1,
+    kNestedBytes   = kTunnelPayloadHandoffBytes + 1,
     kOuterBytes    = 32771
 };
 
@@ -143,7 +143,7 @@ static void receiveBody(tunnel_t *t, line_t *line, sbuf_t *buf)
 static void parserInit(tunnel_t *http, line_t *line)
 {
     httpInitialize(lineGetState(line, http), http, line);
-    tunnelNextUpStreamInit(http, line);
+    tunnelNextUpstreamInit(http, line);
 }
 
 static void setupBase(uint32_t large)
@@ -162,15 +162,15 @@ static void setupBase(uint32_t large)
 #ifdef TEST_HTTP_CLIENT
     f.prev->fnPayloadD = receiveBody;
     f.next->fnPayloadU = discardWire;
-    f.http->fnPayloadD = httpclientTunnelDownStreamPayload;
-    f.http->fnFinD     = httpclientTunnelDownStreamFinish;
-    f.http->fnFinU     = httpclientTunnelUpStreamFinish;
+    f.http->fnPayloadD = httpclientTunnelDownstreamPayload;
+    f.http->fnFinishD  = httpclientTunnelDownstreamFinish;
+    f.http->fnFinishU  = httpclientTunnelUpstreamFinish;
 #else
     f.next->fnPayloadU = receiveBody;
     f.prev->fnPayloadD = discardWire;
-    f.http->fnPayloadU = httpserverTunnelUpStreamPayload;
-    f.http->fnFinU     = httpserverTunnelUpStreamFinish;
-    f.http->fnFinD     = httpserverTunnelDownStreamFinish;
+    f.http->fnPayloadU = httpserverTunnelUpstreamPayload;
+    f.http->fnFinishU  = httpserverTunnelUpstreamFinish;
+    f.http->fnFinishD  = httpserverTunnelDownstreamFinish;
 #endif
     ((http_tstate_t *) tunnelGetState(f.http))->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
 }
@@ -179,7 +179,7 @@ static void setup(bool websocket)
 {
     setupBase(4096);
     f.http->fnInitU = parserInit;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     memoryZero(&f.trace, sizeof(f.trace));
     state()->runtime_proto                                        = kRuntimeHttp1;
     state()->h1_headers_parsed                                    = true;
@@ -510,8 +510,8 @@ static void prepareHttp2(bool coalesced, bool websocket)
     ts->worker_count = 1;
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers));
     list_init(&ts->workers[0].split_closes);
-    f.http->fnInitU = httpclientTunnelUpStreamInit;
-    tunnelNextUpStreamInit(f.prev, f.owner_line);
+    f.http->fnInitU = httpclientTunnelUpstreamInit;
+    tunnelNextUpstreamInit(f.prev, f.owner_line);
     f.line = state()->carrier_line;
     twfRequire(f.line && f.line != f.owner_line, "client failed to publish independent carrier");
     lineRef(f.line);
@@ -525,8 +525,8 @@ static void prepareHttp2(bool coalesced, bool websocket)
     twfRequire(httpserverBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
     ts->version_mode = kHttpVersionModeHttp2;
     httpserverSplitInitWorkers(ts);
-    f.http->fnInitU = httpserverTunnelUpStreamInit;
-    tunnelNextUpStreamInit(f.prev, f.owner_line);
+    f.http->fnInitU = httpserverTunnelUpstreamInit;
+    tunnelNextUpstreamInit(f.prev, f.owner_line);
     twfRequire(state()->service_line && state()->service_line != f.line,
                "server failed to publish independent service");
     nghttp2_session_callbacks *callbacks = NULL;
@@ -631,7 +631,7 @@ static void caseHttp2CursorCharge(bool overflow)
     {
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "HTTP/2 companion close turn failed");
         httpTestSettle(f.env.loop);
-        twfRequire(f.delivered > 0 && f.delivered <= kTunnelPayloadHandoff && ! lineIsAlive(f.line) &&
+        twfRequire(f.delivered > 0 && f.delivered <= kTunnelPayloadHandoffBytes && ! lineIsAlive(f.line) &&
                        ! lineIsAlive(f.owner_line) && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
                    "oversized cursor bypassed the yield or failed to close both lines");
         twfRequireLineStateZeroed(f.line, f.http, "HTTP/2 cursor survived rejection");
@@ -682,7 +682,7 @@ static void caseHttp2Data(bool websocket, bool coalesced, bool close, bool block
             requireBounded();
             if (block)
             {
-                if (offset <= 2 * kTunnelPayloadHandoff + 65536)
+                if (offset <= 2 * kTunnelPayloadHandoffBytes + 65536)
                     continue;
                 twfRequire(! f.delivered && state()->receive.held && ! wloopDeferPending(&f.env.worker.dispatch.wake),
                            "blocked consumer was polled");
@@ -743,17 +743,17 @@ static void caseBlockedHttp2Output(bool finish)
         sbufGetMutablePtr(body)[i] = pattern(i);
 #ifdef TEST_HTTP_CLIENT
     f.next->fnPayloadU = checkWireData;
-    f.http->fnPayloadU = httpclientTunnelUpStreamPayload;
+    f.http->fnPayloadU = httpclientTunnelUpstreamPayload;
     tunnelBlockUpstreamPayload(f.next, f.line);
-    tunnelNextUpStreamPayload(f.prev, f.owner_line, body);
+    tunnelNextUpstreamPayload(f.prev, f.owner_line, body);
 #else
     f.prev->fnPayloadD = checkWireData;
-    f.http->fnPayloadD = httpserverTunnelDownStreamPayload;
+    f.http->fnPayloadD = httpserverTunnelDownstreamPayload;
     tunnelBlockDownstreamPayload(f.prev, f.line);
-    tunnelPrevDownStreamPayload(f.next, state()->service_line, body);
+    tunnelPrevDownstreamPayload(f.next, state()->service_line, body);
 #endif
     twfRequire(lineCanStartWork(f.line, f.http) && ! f.delivered &&
-                   h2DataPendingBytes(&state()->h2_data) >= kBodyBytes - kTunnelPayloadHandoff &&
+                   h2DataPendingBytes(&state()->h2_data) >= kBodyBytes - kTunnelPayloadHandoffBytes &&
                    ! wloopDeferPending(&f.env.worker.dispatch.wake),
                "blocked wire polled or overflowed");
     if (finish)

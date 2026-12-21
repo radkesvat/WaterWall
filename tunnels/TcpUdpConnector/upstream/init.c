@@ -1,8 +1,8 @@
 #include "structure.h"
 
-void tcpudpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    tunnel_t *entry = tcpudpconnectorSelectUpStreamTunnel(t, l);
+    tunnel_t *entry = tcpudpconnectorSelectUpstreamTunnel(t, l);
     if (entry == NULL)
     {
         tunnelLogTransportRefusal(t, lineGetDestinationAddressContext(l), kAddressContextTransportBoth);
@@ -11,5 +11,5 @@ void tcpudpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     tcpudpconnectorLinestateInitialize(lineGetState(l, t), entry);
-    tunnelSelectUpStreamInit(t, l, entry);
+    tunnelSelectUpstreamInit(t, l, entry);
 }

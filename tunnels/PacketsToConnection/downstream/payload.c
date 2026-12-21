@@ -164,7 +164,7 @@ static ptc_write_outcome_t ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint3
 }
 
 /* True when the caller has already disposed of `buf` and must return. */
-static bool ptcRejectDownStreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
+static bool ptcRejectDownstreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
 {
     if (ls->kind == kPtcLineKindTcp)
     {
@@ -198,7 +198,7 @@ static bool ptcRejectDownStreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls,
     return false;
 }
 
-void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ptc_tstate_t *ts = tunnelGetState(t);
     ptc_lstate_t *ls = lineGetState(l, t);
@@ -207,7 +207,7 @@ void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     const uint32_t buf_len = sbufGetLength(buf);
 
-    if (ptcRejectDownStreamPayload(t, l, ls, buf, buf_len))
+    if (ptcRejectDownstreamPayload(t, l, ls, buf, buf_len))
     {
         return;
     }
@@ -254,7 +254,7 @@ void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (! ls->write_pause_sent && ptcNextGateEnter(t))
         {
             ls->write_pause_sent = true;
-            tunnelNextUpStreamPause(t, l);
+            tunnelNextUpstreamPause(t, l);
             ptcNextGateLeave(t);
         }
     }

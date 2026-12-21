@@ -50,7 +50,7 @@ static void retireOwner(tunnel_t *t, line_t *l)
 
 static void closeClient(void)
 {
-    tunnelUpStreamPause(prev, client);
+    tunnelUpstreamPause(prev, client);
 }
 static void initNext(tunnel_t *t, line_t *l)
 {
@@ -162,10 +162,10 @@ static void setup(void)
     tunnelBind(server, next);
     prev->fnPauseU             = retireOwner;
     prev->fnPayloadD           = reply;
-    prev->fnFinD               = ownerFinish;
+    prev->fnFinishD            = ownerFinish;
     next->fnInitU              = initNext;
     next->fnPayloadU           = payload;
-    next->fnFinU               = finishNext;
+    next->fnFinishU            = finishNext;
     tunnel_t *path[]           = {prev, server, next};
     chain                      = twfChainCreate(path, ARRAY_SIZE(path), false);
     client                     = twfObservedLine(prev);
@@ -188,7 +188,7 @@ static void setup(void)
                                         .auth_password  = stringDuplicate("test"),
                                         .active         = true};
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted, "fixture association");
-    tunnelNextUpStreamInit(prev, client);
+    tunnelNextUpstreamInit(prev, client);
     twfRequire(linePrefersOrdinaryReadUpstream(client) && linePrefersOrdinaryReadDownstream(client),
                "UDP provider-client read preferences were not published during Init");
     created = delivered = finished = 0;
@@ -216,7 +216,7 @@ static void sendDatagram(const uint8_t *address, size_t length, line_t *remote)
         sbufSetLength(b, (uint32_t) (length + 4));
         memoryCopy(sbufGetMutablePtr(b), wire, length + 4);
     }
-    tunnelNextUpStreamPayload(prev, client, b);
+    tunnelNextUpstreamPayload(prev, client, b);
 }
 static void teardown(void)
 {
@@ -294,14 +294,14 @@ static void spliceDatagrams(void)
             sbufWrite(b, body, sizeof(body));
             sbufSetLength(b, sizeof(body));
         }
-        tunnelPrevDownStreamPayload(next, remotes[0], b);
+        tunnelPrevDownstreamPayload(next, remotes[0], b);
         twfRequire(replies == mode + 1, "UDP framed response was not delivered once");
     }
     teardown();
     twfSetCase("splice malformed UDP header closes and settles its private pipe");
     setup();
     const uint8_t invalid[] = {1, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'X'};
-    tunnelNextUpStreamPayload(prev, client, spliceBytes(invalid, sizeof(invalid), 0, true));
+    tunnelNextUpstreamPayload(prev, client, spliceBytes(invalid, sizeof(invalid), 0, true));
     twfRequire(created == 0 && delivered == 0, "malformed pipe backed datagram reached a backend");
     teardown();
     twfSetCase("splice UDP Init failure releases converted input");
@@ -362,9 +362,9 @@ static void queuedReplySources(void)
     uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 2, 0, 82};
     reply_bytes        = response;
     reply_length       = sizeof(response);
-    tunnelPrevDownStreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
+    tunnelPrevDownstreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
     response[9] = 81;
-    tunnelPrevDownStreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
+    tunnelPrevDownstreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
     bufferqueueDestroy(&packets);
     twfRequire(replies == 2 && lineGetDestinationAddressContext(remotes[0])->port == 80,
                "reply metadata changed the outbound route");
@@ -381,7 +381,7 @@ static void fixedReply(tunnel_t *owner, line_t *l)
     sockaddrSetIpAddressPort(&peer, "203.0.113.9", 444);
     sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
     datagramPeerStore(buf, &peer);
-    tunnelPrevDownStreamPayload(next, remotes[0], buf);
+    tunnelPrevDownstreamPayload(next, remotes[0], buf);
     twfRequire(replies == 0, "fixed reply interrupted the client line");
 }
 
@@ -399,7 +399,7 @@ static void fixedReplySource(void)
     reply_bytes              = response;
     reply_length             = sizeof(response);
     prev->fnResumeU          = fixedReply;
-    tunnelUpStreamResume(prev, client);
+    tunnelUpstreamResume(prev, client);
     twfRequire(replies == 1 && dest->port == 80, "fixed reply failed to preserve the requested route");
     teardown();
 }

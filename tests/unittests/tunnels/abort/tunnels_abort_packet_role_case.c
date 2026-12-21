@@ -9,20 +9,20 @@
 
 // The two stack and two stream bridges have overlapping private state enums.
 #if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM)
-void packetstostreamTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void packetstostreamTunnelDownStreamFinish(tunnel_t *t, line_t *line);
+void packetstostreamTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *line);
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_STREAMTOPACKETS)
-void streamtopacketsTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void streamtopacketsTunnelDownStreamFinish(tunnel_t *t, line_t *line);
+void streamtopacketsTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void streamtopacketsTunnelDownstreamFinish(tunnel_t *t, line_t *line);
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_CONNECTIONTOPACKETS)
-void ctpTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void ctpTunnelDownStreamFinish(tunnel_t *t, line_t *line);
+void ctpTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void ctpTunnelDownstreamFinish(tunnel_t *t, line_t *line);
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOCONNECTION)
-void ptcTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void ptcTunnelDownStreamFinish(tunnel_t *t, line_t *line);
+void ptcTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *line);
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER)
 #include "WireGuardServer/interface.h"
@@ -66,9 +66,9 @@ line_t *tunnelsAbortPacketLine(tunnel_t *target, tunnel_t *branch)
     if (prev == NULL || next == NULL)
         return NULL;
     // A mistakenly restored forwarding default must return and fail the test.
-    prev->fnInitD = prev->fnFinD = acceptUnexpectedForward;
+    prev->fnInitD = prev->fnFinishD = acceptUnexpectedForward;
     prev->fnPayloadD             = acceptUnexpectedPayload;
-    next->fnEstU = next->fnFinU = acceptUnexpectedForward;
+    next->fnEstU = next->fnFinishU = acceptUnexpectedForward;
     next->fnPayloadU            = acceptUnexpectedPayload;
     tunnelBind(prev, target);
     tunnelBind(target, next);
@@ -101,9 +101,9 @@ int tunnelsAbortPacketFinish(tunnel_t *t, bool upstream)
     if (line == NULL)
         return kAbortCaseAllocationFailed;
     if (upstream)
-        tunnelNextUpStreamFinish(t->prev, line);
+        tunnelNextUpstreamFinish(t->prev, line);
     else
-        tunnelPrevDownStreamFinish(t->next, line);
+        tunnelPrevDownstreamFinish(t->next, line);
     return 0;
 }
 
@@ -112,32 +112,32 @@ int tunnelsAbortNamedPacketFinish(const char *name)
     static const struct
     {
         const char          *name;
-        TunnelFlowRoutineFin guard;
+        TunnelFlowRoutineFinish guard;
         bool                 upstream;
     } cases[] = {
 #if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM)
-        {"packetstostream_upstream_packet_finish", packetstostreamTunnelUpStreamFinish, true},
-        {"packetstostream_packet_finish", packetstostreamTunnelDownStreamFinish, false},
+        {"packetstostream_upstream_packet_finish", packetstostreamTunnelUpstreamFinish, true},
+        {"packetstostream_packet_finish", packetstostreamTunnelDownstreamFinish, false},
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_STREAMTOPACKETS)
-        {"streamtopackets_upstream_packet_finish", streamtopacketsTunnelUpStreamFinish, true},
-        {"streamtopackets_downstream_packet_finish", streamtopacketsTunnelDownStreamFinish, false},
+        {"streamtopackets_upstream_packet_finish", streamtopacketsTunnelUpstreamFinish, true},
+        {"streamtopackets_downstream_packet_finish", streamtopacketsTunnelDownstreamFinish, false},
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_CONNECTIONTOPACKETS)
-        {"connectiontopackets_upstream_packet_finish", ctpTunnelUpStreamFinish, true},
-        {"connectiontopackets_downstream_packet_finish", ctpTunnelDownStreamFinish, false},
+        {"connectiontopackets_upstream_packet_finish", ctpTunnelUpstreamFinish, true},
+        {"connectiontopackets_downstream_packet_finish", ctpTunnelDownstreamFinish, false},
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOCONNECTION)
-        {"packetstoconnection_upstream_packet_finish", ptcTunnelUpStreamFinish, true},
-        {"packetstoconnection_downstream_packet_finish", ptcTunnelDownStreamFinish, false},
+        {"packetstoconnection_upstream_packet_finish", ptcTunnelUpstreamFinish, true},
+        {"packetstoconnection_downstream_packet_finish", ptcTunnelDownstreamFinish, false},
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER)
-        {"wireguardserver_packet_finish", wireguardserverTunnelUpStreamFinish, true},
-        {"wireguardserver_downstream_packet_finish", wireguardserverTunnelDownStreamFinish, false},
+        {"wireguardserver_packet_finish", wireguardserverTunnelUpstreamFinish, true},
+        {"wireguardserver_downstream_packet_finish", wireguardserverTunnelDownstreamFinish, false},
 #endif
 #if defined(WATERWALL_ABORT_TEST_HAS_WIREGUARDCLIENT)
-        {"wireguardclient_upstream_packet_finish", wireguardclientTunnelUpStreamFinish, true},
-        {"wireguardclient_downstream_packet_finish", wireguardclientTunnelDownStreamFinish, false},
+        {"wireguardclient_upstream_packet_finish", wireguardclientTunnelUpstreamFinish, true},
+        {"wireguardclient_downstream_packet_finish", wireguardclientTunnelDownstreamFinish, false},
 #endif
         {NULL, NULL, false}};
     for (unsigned i = 0; cases[i].name != NULL; ++i)
@@ -149,9 +149,9 @@ int tunnelsAbortNamedPacketFinish(const char *name)
         if (receiver == NULL)
             return kAbortCaseAllocationFailed;
         if (cases[i].upstream)
-            receiver->fnFinU = cases[i].guard;
+            receiver->fnFinishU = cases[i].guard;
         else
-            receiver->fnFinD = cases[i].guard;
+            receiver->fnFinishD = cases[i].guard;
         return tunnelsAbortPacketFinish(receiver, cases[i].upstream);
     }
     return kAbortCaseUnknownName;

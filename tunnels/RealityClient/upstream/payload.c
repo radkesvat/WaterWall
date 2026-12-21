@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kRealityClientPhaseTerminal)
@@ -27,7 +27,7 @@ void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
         sbufShiftRight(buf, chunk);
-        tunnelNextUpStreamPayload(t, l, frame);
+        tunnelNextUpstreamPayload(t, l, frame);
     }
     lineReuseBuffer(l, buf);
 }

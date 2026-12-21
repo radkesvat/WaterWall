@@ -16,7 +16,7 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
         {
-            tunnelNextUpStreamPayload(t, l, buf);
+            tunnelNextUpstreamPayload(t, l, buf);
             return;
         }
         assert(ls->runtime_proto == kHttpClientRuntimeHttp1 && (! ts->websocket_enabled || ls->websocket_active));
@@ -34,7 +34,7 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
         httpclientTransportCloseBothDirections(t, l, ls);
 }
 
-void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
     if (ls->line_role == kHttpClientLineApplication)
@@ -52,7 +52,7 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->split_role == kHttpClientSplitRoleMain)
     {
-        httpclientSplitUpStreamPayload(t, l, buf);
+        httpclientSplitUpstreamPayload(t, l, buf);
         return;
     }
     writeUpload(t, l, buf);

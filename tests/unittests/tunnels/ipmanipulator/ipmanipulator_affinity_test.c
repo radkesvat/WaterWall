@@ -77,8 +77,8 @@ static fixture_t fixture;
 worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                              WorkerMessageCleanupCallback cleanup,
                                                                              void *arg1, void *arg2, void *arg3);
-bool                           __wrap_firstsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool __wrap_smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool                           __wrap_firstsnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool                           __wrap_smugglefintrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                              WorkerMessageCleanupCallback cleanup,
@@ -106,12 +106,12 @@ static bool observeStatefulPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     return false;
 }
 
-bool __wrap_firstsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool __wrap_firstsnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     return observeStatefulPayload(t, l, buf);
 }
 
-bool __wrap_smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool __wrap_smugglefintrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     return observeStatefulPayload(t, l, buf);
 }
@@ -310,9 +310,9 @@ static void invokeSubmission(void *context)
 {
     submission_t *submission = context;
     if (submission->upstream)
-        tunnelNextUpStreamPayload(fixture.prev, packetLine(submission->source), submission->buf);
+        tunnelNextUpstreamPayload(fixture.prev, packetLine(submission->source), submission->buf);
     else
-        tunnelPrevDownStreamPayload(fixture.next, packetLine(submission->source), submission->buf);
+        tunnelPrevDownstreamPayload(fixture.next, packetLine(submission->source), submission->buf);
 }
 
 static void submit(sbuf_t *buf, wid_t source, bool upstream)
@@ -603,7 +603,7 @@ static void testFinishDuringHandoff(void)
     for (unsigned upstream = 0; upstream < 2; ++upstream)
     {
         fixtureSetupConfigured(kWorkers, "{\"first-sni\":\"example.test\"}");
-        fixture.prev->fnFinD = fixture.next->fnFinU = observeFinish;
+        fixture.prev->fnFinishD = fixture.next->fnFinishU = observeFinish;
         finish_target                               = upstream ? fixture.next : fixture.prev;
         finishes                                    = 0;
         sbuf_t     *buf                             = makePacket(IPPROTO_TCP, 12345, false);
@@ -616,9 +616,9 @@ static void testFinishDuringHandoff(void)
         require(fixture.message_count == 1, "stateful packet did not queue at its target");
         testWorkerBindWID(target);
         if (upstream)
-            tunnelNextUpStreamFinish(fixture.prev, packetLine(target));
+            tunnelNextUpstreamFinish(fixture.prev, packetLine(target));
         else
-            tunnelPrevDownStreamFinish(fixture.next, packetLine(target));
+            tunnelPrevDownstreamFinish(fixture.next, packetLine(target));
         runMessages();
         require(finishes == 1 && fixture.capture_count == 0 && atomicLoadRelaxed(&disposals) == 1,
                 "Finish duplicated or leaked a pending handoff");
@@ -644,7 +644,8 @@ static void testCancelledHandoff(void)
         cancelMessages();
         require(atomicLoadRelaxed(&disposals) == 1 && fixture.capture_count == 0,
                 "canceled stateful handoff leaked, duplicated, or delivered its packet");
-        require(atomicLoadU32Relaxed(&packetLine(target)->refc) == 1, "handoff leaked a packet-line reference");
+        require(atomicLoadU32Relaxed(&packetLine(target)->allocation_refs) == 1,
+                "handoff leaked a packet-line reference");
     }
     fixture.reject = false;
     fixtureTeardown();

@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vlessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void vlessserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
 
@@ -25,5 +25,5 @@ void vlessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
         fallbackReplayPressure(&ls->fallback, t, l, false);
         return;
     }
-    tunnelPrevDownStreamResume(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }

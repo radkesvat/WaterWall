@@ -95,91 +95,91 @@ tunnel_t *tunnelGetBranchEntry(tunnel_t *owner, tunnel_t *target)
 }
 
 // Default upstream initialization function
-void tunnelDefaultUpStreamInit(tunnel_t *self, line_t *line)
+void tunnelDefaultUpstreamInit(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamInit(self, line);
+    tunnelNextUpstreamInit(self, line);
 }
 
 // The dispatcher reserves upstream Est for packet lines.
-void tunnelDefaultUpStreamEst(tunnel_t *self, line_t *line)
+void tunnelDefaultUpstreamEst(tunnel_t *self, line_t *line)
 {
     discard self;
     discard line;
-    LOGF("Tunnel: UpStreamEst is disabled by default");
+    LOGF("Tunnel: UpstreamEst is disabled by default");
     abortProgramNow(1);
 }
 
 // Default upstream finalization function
-void tunnelDefaultUpStreamFin(tunnel_t *self, line_t *line)
+void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamFinish(self, line);
+    tunnelNextUpstreamFinish(self, line);
 }
 
 // Default upstream payload function
-void tunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamPayload(self, line, payload);
+    tunnelNextUpstreamPayload(self, line, payload);
 }
 
 // Default upstream pause function
-void tunnelDefaultUpStreamPause(tunnel_t *self, line_t *line)
+void tunnelDefaultUpstreamPause(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamPause(self, line);
+    tunnelNextUpstreamPause(self, line);
 }
 
 // Default upstream resume function
-void tunnelDefaultUpStreamResume(tunnel_t *self, line_t *line)
+void tunnelDefaultUpstreamResume(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL);
-    tunnelNextUpStreamResume(self, line);
+    tunnelNextUpstreamResume(self, line);
 }
 
 // The dispatcher reserves downstream Init for packet lines.
-void tunnelDefaultDownStreamInit(tunnel_t *self, line_t *line)
+void tunnelDefaultDownstreamInit(tunnel_t *self, line_t *line)
 {
     discard self;
     discard line;
-    LOGF("Tunnel: DownStreamInit is disabled by default");
+    LOGF("Tunnel: DownstreamInit is disabled by default");
     abortProgramNow(1);
 }
 
 // Default downstream establishment function
-void tunnelDefaultDownStreamEst(tunnel_t *self, line_t *line)
+void tunnelDefaultDownstreamEst(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownStreamEst(self, line);
+    tunnelPrevDownstreamEst(self, line);
 }
 
 // Default downstream finalization function
-void tunnelDefaultDownStreamFinish(tunnel_t *self, line_t *line)
+void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownStreamFinish(self, line);
+    tunnelPrevDownstreamFinish(self, line);
 }
 
 // Default downstream payload function
-void tunnelDefaultDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+void tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownStreamPayload(self, line, payload);
+    tunnelPrevDownstreamPayload(self, line, payload);
 }
 
 // Default downstream pause function
-void tunnelDefaultDownStreamPause(tunnel_t *self, line_t *line)
+void tunnelDefaultDownstreamPause(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownStreamPause(self, line);
+    tunnelPrevDownstreamPause(self, line);
 }
 
 // Default downstream resume function
-void tunnelDefaultDownStreamResume(tunnel_t *self, line_t *line)
+void tunnelDefaultDownstreamResume(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownStreamResume(self, line);
+    tunnelPrevDownstreamResume(self, line);
 }
 
 // Default function to handle tunnel chaining
@@ -360,18 +360,18 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
 
     *tunnel_ptr = (tunnel_t) {.dispatch_flow    = tunnelDispatchDirectional,
                               .line_ops         = &tunnelLineOps,
-                              .fnInitU          = &tunnelDefaultUpStreamInit,
-                              .fnInitD          = &tunnelDefaultDownStreamInit,
-                              .fnPayloadU       = &tunnelDefaultUpStreamPayload,
-                              .fnPayloadD       = &tunnelDefaultDownStreamPayload,
-                              .fnEstU           = &tunnelDefaultUpStreamEst,
-                              .fnEstD           = &tunnelDefaultDownStreamEst,
-                              .fnFinU           = &tunnelDefaultUpStreamFin,
-                              .fnFinD           = &tunnelDefaultDownStreamFinish,
-                              .fnPauseU         = &tunnelDefaultUpStreamPause,
-                              .fnPauseD         = &tunnelDefaultDownStreamPause,
-                              .fnResumeU        = &tunnelDefaultUpStreamResume,
-                              .fnResumeD        = &tunnelDefaultDownStreamResume,
+                              .fnInitU          = &tunnelDefaultUpstreamInit,
+                              .fnInitD          = &tunnelDefaultDownstreamInit,
+                              .fnPayloadU       = &tunnelDefaultUpstreamPayload,
+                              .fnPayloadD       = &tunnelDefaultDownstreamPayload,
+                              .fnEstU           = &tunnelDefaultUpstreamEst,
+                              .fnEstD           = &tunnelDefaultDownstreamEst,
+                              .fnFinishU        = &tunnelDefaultUpstreamFinish,
+                              .fnFinishD        = &tunnelDefaultDownstreamFinish,
+                              .fnPauseU         = &tunnelDefaultUpstreamPause,
+                              .fnPauseD         = &tunnelDefaultDownstreamPause,
+                              .fnResumeU        = &tunnelDefaultUpstreamResume,
+                              .fnResumeD        = &tunnelDefaultDownstreamResume,
                               .onChain          = &tunnelDefaultOnChain,
                               .onIndex          = &tunnelDefaultOnIndex,
                               .onPrepare        = &tunnelDefaultOnPrepare,

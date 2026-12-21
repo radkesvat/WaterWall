@@ -43,10 +43,10 @@ enum
 WW_EXPORT tunnel_t    *headerclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t headerclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void headerclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void headerclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void headerclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void headerclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void headerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void headerclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 
 void headerclientLinestateDestroy(tunnel_t *t, line_t *l);
 

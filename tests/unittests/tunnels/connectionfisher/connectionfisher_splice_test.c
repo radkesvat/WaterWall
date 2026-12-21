@@ -125,15 +125,15 @@ static sbuf_t *input(const void *data, uint32_t length, bool pipe)
 
 static void upstream(sbuf_t *buf)
 {
-    tunnelUpStreamPayload(node, main_line, buf);
+    tunnelUpstreamPayload(node, main_line, buf);
 }
 
 static void downstream(sbuf_t *buf)
 {
 #ifdef TEST_FISHER_SERVER
-    tunnelDownStreamPayload(node, main_line, buf);
+    tunnelDownstreamPayload(node, main_line, buf);
 #else
-    tunnelDownStreamPayload(node, children[0], buf);
+    tunnelDownstreamPayload(node, children[0], buf);
 #endif
 }
 
@@ -231,13 +231,13 @@ static void init(tunnel_t *t, line_t *l)
     lineRef(l);
 #endif
     ++inits;
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 #ifdef TEST_FISHER_SERVER
     if (queue_during_init)
     {
-        sbuf_t *buf = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoff, 128);
-        sbufSetLength(buf, kTunnelPayloadHandoff);
-        memorySet(sbufGetMutablePtr(buf), 'B', kTunnelPayloadHandoff);
+        sbuf_t *buf = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoffBytes, 128);
+        sbufSetLength(buf, kTunnelPayloadHandoffBytes);
+        memorySet(sbufGetMutablePtr(buf), 'B', kTunnelPayloadHandoffBytes);
         upstream(buf);
         upstream(chargedInput(MAX_CHARGE - MAX_PENDING));
         upstream(input("X", 1, WW_HAVE_SPLICE));
@@ -270,7 +270,7 @@ static void setup(void)
     twfRequire(node != NULL && prev != NULL && next != NULL, "construct Fisher fixture");
     tunnelBind(prev, node);
     tunnelBind(node, next);
-    prev->fnFinD = next->fnFinU = finish;
+    prev->fnFinishD = next->fnFinishU = finish;
     prev->fnEstD = prev->fnPauseD = prev->fnResumeD = next->fnPauseU = next->fnResumeU = noop;
     prev->fnPayloadD = next->fnPayloadU = capture;
     next->fnInitU                       = init;
@@ -284,7 +284,7 @@ static void setup(void)
     connectionfisherclient_tstate_t *ts = tunnelGetState(node);
     ts->simultaneous_tries_perline      = ARRAY_SIZE(children);
 #endif
-    tunnelNextUpStreamInit(prev, main_line);
+    tunnelNextUpstreamInit(prev, main_line);
 #ifndef TEST_FISHER_SERVER
     twfRequire(probes == ARRAY_SIZE(children) && inits == ARRAY_SIZE(children),
                "startup did not submit every candidate and probe");
@@ -380,7 +380,7 @@ static void testStartupAndRelay(bool pipe)
 #ifndef TEST_FISHER_SERVER
         // The client crosses lines, so its upstream producer supplies
         // bounded pieces. The transparent server can deliver inline.
-        length = min(length, (size_t) kTunnelPayloadHandoff);
+        length = min(length, (size_t) kTunnelPayloadHandoffBytes);
 #endif
         expected_identity = input(large + offset, (uint32_t) length, false);
         upstream(expected_identity);
@@ -422,9 +422,10 @@ static void testLimitsAndClose(void)
     setup();
     queue_during_init = true;
     handshake(input("FISH?A", 6, WW_HAVE_SPLICE));
-    twfRequire(calls[0] == 4 && lengths[0] == kTunnelPayloadHandoff + 3 && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE &&
-                   output[0][0] == 'A' && output[0][1] == 'B' && output[0][kTunnelPayloadHandoff] == 'B' &&
-                   output[0][kTunnelPayloadHandoff + 1] == 'N' && output[0][kTunnelPayloadHandoff + 2] == 'X',
+    twfRequire(calls[0] == 4 && lengths[0] == kTunnelPayloadHandoffBytes + 3 &&
+                   pipe_calls[0] == (unsigned) WW_HAVE_SPLICE && output[0][0] == 'A' && output[0][1] == 'B' &&
+                   output[0][kTunnelPayloadHandoffBytes] == 'B' && output[0][kTunnelPayloadHandoffBytes + 1] == 'N' &&
+                   output[0][kTunnelPayloadHandoffBytes + 2] == 'X',
                "queued replay lost the original body, order or private pipe");
     checkRetired();
     teardown();
@@ -485,13 +486,13 @@ static void testPausedBacklog(void)
     twfSetCase("selected child Pause retains private backlog until Resume and then retires its queue");
     setup();
     connectionfisherclient_lstate_t *child = lineGetState(children[0], node);
-    tunnelPrevDownStreamPause(next, children[0]);
+    tunnelPrevDownstreamPause(next, children[0]);
     upstream(input("Q", 1, WW_HAVE_SPLICE));
     handshake(input(MARKER, 5, WW_HAVE_SPLICE));
     connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, node);
     twfRequire(calls[0] == 0 && bufferqueueGetEntryCount(&main_ls->pending_up) == 1 && child->read_stream.pool == NULL,
                "selection drained through Pause or retained the parser");
-    tunnelPrevDownStreamResume(next, children[0]);
+    tunnelPrevDownstreamResume(next, children[0]);
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(lengths[0] == 1 && output[0][0] == 'Q' && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE,
                "Resume lost or materialized the queued private body");

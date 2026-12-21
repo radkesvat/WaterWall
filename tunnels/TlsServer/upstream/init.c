@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void tlsserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     tlsserver_tstate_t *ts = tunnelGetState(t);
     tlsserver_lstate_t *ls = lineGetState(l, t);

@@ -171,7 +171,7 @@ static tunnel_t *twfCreatePrevTunnelWithState(twf_trace_t *trace, size_t line_st
     t->fnInitD    = twfPrevInit;
     t->fnEstD     = twfPrevEst;
     t->fnPayloadD = twfPrevPayload;
-    t->fnFinD     = twfPrevFinish;
+    t->fnFinishD  = twfPrevFinish;
     t->fnPauseD   = twfPrevPause;
     t->fnResumeD  = twfPrevResume;
     return t;
@@ -194,7 +194,7 @@ static tunnel_t *twfCreateNextTunnel(twf_trace_t *trace)
     t->fnInitU    = twfNextInit;
     t->fnEstU     = twfNextEst;
     t->fnPayloadU = twfNextPayload;
-    t->fnFinU     = twfNextFinish;
+    t->fnFinishU  = twfNextFinish;
     t->fnPauseU   = twfNextPause;
     t->fnResumeU  = twfNextResume;
     return t;

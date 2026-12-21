@@ -195,11 +195,12 @@ void lineClearUsers(line_t *const line)
     line->user_count = 0;
 }
 
-void lineDestroy(line_t *line)
+void lineReleaseUnregistered(line_t *line)
 {
     if (UNLIKELY(line->creator != NULL || line->lifetime_holds != 1 || lineHasParticipants(line)))
     {
-        LOGF("lineDestroy: expected a raw allocation or idle worker packet line with its sole lifetime hold");
+        LOGF("lineReleaseUnregistered: expected a raw allocation or idle worker packet line with its sole lifetime "
+             "hold");
         abortProgramNow(1);
     }
     line->lifetime_holds = 0;
@@ -216,7 +217,7 @@ void lineUnref(line_t *l)
      * publishes preceding line writes; the final releaser acquires the release
      * sequence before inspecting any non-atomic line state.
      */
-    const uint32_t previous = atomicDecU32Explicit(&l->refc, memory_order_acq_rel);
+    const uint32_t previous = atomicDecU32Explicit(&l->allocation_refs, memory_order_acq_rel);
     if (UNLIKELY(previous == 0))
     {
         LOGF("lineUnref: line reference count underflow");
@@ -231,11 +232,11 @@ void lineUnref(line_t *l)
         LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
-    assert(linePendingDispatchCount(l) == 0 && l->dispatch_abort_next == NULL && l->payloads == NULL &&
+    assert(lineRunnableEventCount(l) == 0 && l->dispatch_abort_next == NULL && l->payloads == NULL &&
            l->selected_route == NULL);
 
-    assert((l->feedback.next == NULL || list_empty(&l->feedback)) &&
-           (l->decisions.next == NULL || list_empty(&l->decisions)));
+    assert((l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)) &&
+           (l->ordered_decisions.next == NULL || list_empty(&l->ordered_decisions)));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's

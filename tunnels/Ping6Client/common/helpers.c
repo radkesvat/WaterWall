@@ -93,7 +93,7 @@ void ping6clientEncapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -110,7 +110,7 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (sbufGetRecalculateChecksum(buf))
     {
         /* Only unrelated traffic keeps its pending repair; its possibly stale checksums are not ours to judge. */
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
@@ -119,7 +119,7 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         ping6wireParseInbound(sbufGetRawPtr(buf), sbufGetLength(buf), &state->wire, &envelope);
     if (kind == kPingWireInboundUnrelated)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
     if (kind == kPingWireInboundMalformed || kind == kPingWireInboundInvalidCarrier)
@@ -138,7 +138,7 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
 
         /* A valid but unmatched reply is unrelated IP traffic, not tunnel data. */
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
@@ -166,7 +166,7 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
         discard reply_built;
 
         // The reversed reply queues. The original remains owned by this flow frame.
-        tunnelNextUpStreamPayload(t, l, reply);
+        tunnelNextUpstreamPayload(t, l, reply);
     }
 
     if (replay == kPingWireReplayDuplicate)
@@ -182,5 +182,5 @@ void ping6clientDecapsulatePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     sbufSetRecalculateChecksum(buf, false);
     /* Decoding retains receive placement; stateful consumers establish affinity. */
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

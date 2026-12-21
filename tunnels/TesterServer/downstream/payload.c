@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
     if (ts->downstream_affinity != NULL)
@@ -10,10 +10,10 @@ void testerserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         packetAffinityForward(ts->downstream_affinity, l, buf);
         return;
     }
-    testerserverTunnelDownStreamPayloadAfterAffinity(t, l, buf);
+    testerserverTunnelDownstreamPayloadAfterAffinity(t, l, buf);
 }
 
-void testerserverTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerserverTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
     testerserver_lstate_t *ls = lineGetState(l, t);
@@ -27,7 +27,7 @@ void testerserverTunnelDownStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
     if (! ts->packet_mode)
     {
         discard buf;
-        LOGF("TesterServer: downStreamPayload disabled");
+        LOGF("TesterServer: downstreamPayload disabled");
         abortProgramNow(1);
     }
 

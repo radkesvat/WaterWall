@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxclientTunnelDownStreamResume(tunnel_t *t, line_t *parent_l)
+void muxclientTunnelDownstreamResume(tunnel_t *t, line_t *parent_l)
 {
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);

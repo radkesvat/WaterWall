@@ -12,7 +12,7 @@ static void ctpFailEstablishedTaskAdmission(tunnel_t *t, line_t *l)
     }
 }
 
-void ctpTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(ctpLineIsPacketLine(t, l)))
     {

@@ -39,20 +39,20 @@ typedef struct enet_endpoint_lstate_s
 /* Stable until the session's final reference runs destroy_user. */
 struct enet_association_s
 {
-    tunnel_t           *tunnel;
-    line_t             *application; /* client: borrowed. server: owned, NULL until ENet admits the peer */
-    line_t             *carrier;     /* client: owned. server: borrowed */
-    enet_session_t     *session;     /* stable through the last slot cleanup */
-    enet_association_t *prev;
-    enet_association_t *next;
-    session_output_t    output;
-    tunnel_feedback_t   resume_feedback;
-    wid_t               wid;
-    bool                carrier_established;
-    bool                application_established;
-    bool                carrier_paused;     /* carrier asks the stream producer to stop */
-    bool                producer_paused;    /* combined hold last sent to the stream producer */
-    bool                application_paused; /* stream consumer asks the carrier to stop reads */
+    tunnel_t              *tunnel;
+    line_t                *application; /* client: borrowed. server: owned, NULL until ENet admits the peer */
+    line_t                *carrier;     /* client: owned. server: borrowed */
+    enet_session_t        *session;     /* stable through the last slot cleanup */
+    enet_association_t    *prev;
+    enet_association_t    *next;
+    session_output_t       output;
+    tunnel_feedback_wait_t resume_feedback;
+    wid_t                  wid;
+    bool                   carrier_established;
+    bool                   application_established;
+    bool                   carrier_paused;     /* carrier asks the stream producer to stop */
+    bool                   producer_paused;    /* combined hold last sent to the stream producer */
+    bool                   application_paused; /* stream consumer asks the carrier to stop reads */
 };
 
 /* A native session can terminate before an already queued companion event. Each attached slot keeps
@@ -162,7 +162,7 @@ static void serverPromote(enet_association_t *a)
     endpointAttach(a, service, kEnetApplicationLine);
     /* The carrier handler or native owner callback encloses promotion.
      * Service feedback waits. Init precedes pressure and stream bytes. */
-    tunnelNextUpStreamInit(t, service);
+    tunnelNextUpstreamInit(t, service);
     associationPressure(a, enetSessionIsPressured(a->session));
 }
 
@@ -294,7 +294,7 @@ bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
         return false;
     }
     /* The fresh carrier's Init and first datagrams queue behind application Init. */
-    tunnelNextUpStreamInit(t, carrier);
+    tunnelNextUpstreamInit(t, carrier);
     enetSessionStart(a->session);
     return true;
 }

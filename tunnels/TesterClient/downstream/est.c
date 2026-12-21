@@ -1,10 +1,7 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void testerclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void testerclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
-    lineMarkEstablished(l);
     const testerclient_tstate_t *ts = tunnelGetState(t);
     if (! ts->packet_mode)
     {

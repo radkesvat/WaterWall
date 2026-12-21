@@ -42,7 +42,7 @@ bool httpserverSendBytesDown(tunnel_t *t, line_t *l, const void *data, uint32_t 
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
 
         if (UNLIKELY(! httpserverCanSendDownstream(ls)))
         {
@@ -77,7 +77,7 @@ bool httpserverSendRawDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf
         return httpserverTransportSendHttp2DataFrame(t, l, ls, buf, false);
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 
     return httpserverCanSendDownstream(ls);
 }
@@ -106,7 +106,7 @@ bool httpserverForwardUpstreamPayload(tunnel_t *t, line_t *l, httpserver_lstate_
         lineReuseBuffer(l, buf);
         return false;
     }
-    tunnelNextUpStreamPayload(t, target, buf);
+    tunnelNextUpstreamPayload(t, target, buf);
     return lineIsAlive(l) && httpserverLinestateIsActive(ls) &&
            (ls->next_finished || httpserverUpstreamTargetLine(ls, l) == target);
 }
@@ -181,12 +181,12 @@ bool httpserverAwaitResponseWire(httpserver_lstate_t *ls)
     {
         ls->source_paused = true;
         if (! ls->prev_paused)
-            tunnelNextUpStreamPause(ls->tunnel, source);
+            tunnelNextUpstreamPause(ls->tunnel, source);
     }
     if (ls->prev_paused || tunnelFeedbackPending(&ls->source_resume))
         return true;
-    if (tunnelNextPayloadBlocked(ls->tunnel, ls->line, false))
-        return tunnelAfterNextPayload(ls->tunnel, ls->line, false, &ls->source_resume, resumeResponse, ls);
+    if (tunnelNeighborPayloadBlocked(ls->tunnel, ls->line, false))
+        return tunnelAfterNeighborGateClears(ls->tunnel, ls->line, false, &ls->source_resume, resumeResponse, ls);
     return tunnelAfterLinkedPayload(source, ls->line, false, &ls->source_resume, resumeResponse, ls);
 }
 
@@ -206,27 +206,27 @@ static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
          * wire for immediate delivery, outside the service traversal. */
         const bool wait_frame =
             more && ls->websocket_active &&
-            (tunnelNextPayloadBlocked(t, wire, false) ||
-             (sbufGetLength(ls->response_body) > kTunnelPayloadHandoff && ! tunnelDispatchCanStartBatch(wire)));
+            (tunnelNeighborPayloadBlocked(t, wire, false) ||
+             (sbufGetLength(ls->response_body) > kTunnelPayloadHandoffBytes && ! tunnelDispatchCanStartBatch(wire)));
         if (! ls->next_finished && (wait_frame || ls->prev_paused || tunnelDeliveryPending(wire, false) ||
-                                    written >= kTunnelPayloadHandoff || count == 64))
+                                    written >= kTunnelPayloadHandoffBytes || count == 64))
         {
             if (more && sbufGetQueueCharge(ls->response_body) > kHttpServerPendingCharge)
                 return false;
             /* A queued header normally drains at the end of this call.
              * Settle it before deciding whether a short reply needs pressure. */
-            if (! ls->source_paused && ! ls->prev_paused && tunnelDispatchHasFeedback(wire) &&
-                sbufGetLength(ls->response_body) <= kTunnelPayloadHandoff)
+            if (! ls->source_paused && ! ls->prev_paused && tunnelDispatchHasRunnableEntries(wire) &&
+                sbufGetLength(ls->response_body) <= kTunnelPayloadHandoffBytes)
                 return tunnelAfterLinkedFeedback(wire, responseSource(ls), &ls->source_resume, resumeResponse, ls);
             return httpserverAwaitResponseWire(ls);
         }
         if (! more)
         {
             ls->source_paused = false;
-            tunnelNextUpStreamResume(t, responseSource(ls));
+            tunnelNextUpstreamResume(t, responseSource(ls));
             return true;
         }
-        if (ls->next_finished && (ls->prev_paused || tunnelNextPayloadBlocked(t, wire, false)))
+        if (ls->next_finished && (ls->prev_paused || tunnelNeighborPayloadBlocked(t, wire, false)))
             return false;
 
         sbuf_t *body = ls->response_body;
@@ -362,5 +362,5 @@ void httpserverTransportClosePrevDirection(tunnel_t *t, line_t *l, httpserver_ls
     }
     /* Only the direct HTTP/1 service Finish uses this path on a shared line. */
     httpserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

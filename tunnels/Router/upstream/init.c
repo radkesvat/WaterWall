@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void routerTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     router_tstate_t *ts = tunnelGetState(t);
     router_lstate_t *ls = lineGetState(l, t);

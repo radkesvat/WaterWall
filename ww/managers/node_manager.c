@@ -77,8 +77,8 @@ static const char *findMissingTunnelCallback(const tunnel_t *tunnel)
     RETURN_MISSING_TUNNEL_CALLBACK(fnPayloadD)
     RETURN_MISSING_TUNNEL_CALLBACK(fnEstU)
     RETURN_MISSING_TUNNEL_CALLBACK(fnEstD)
-    RETURN_MISSING_TUNNEL_CALLBACK(fnFinU)
-    RETURN_MISSING_TUNNEL_CALLBACK(fnFinD)
+    RETURN_MISSING_TUNNEL_CALLBACK(fnFinishU)
+    RETURN_MISSING_TUNNEL_CALLBACK(fnFinishD)
     RETURN_MISSING_TUNNEL_CALLBACK(fnPauseU)
     RETURN_MISSING_TUNNEL_CALLBACK(fnPauseD)
     RETURN_MISSING_TUNNEL_CALLBACK(fnResumeU)
@@ -489,7 +489,7 @@ void nodemanagerInitializeLineOnTargetWorker(void *worker, void *_tunnel, void *
     assert(lineIsOnCurrentWorker(line));
 
     const LineTaskFnNoBuf init =
-        (tunnel->node->flags & kNodeFlagHandlesPacketHeadInit) != 0 ? tunnelUpStreamInit : tunnelNextUpStreamInit;
+        (tunnel->node->flags & kNodeFlagHandlesPacketHeadInit) != 0 ? tunnelUpstreamInit : tunnelNextUpstreamInit;
     if (! lineCallWithRef(line, init, tunnel))
     {
         /*

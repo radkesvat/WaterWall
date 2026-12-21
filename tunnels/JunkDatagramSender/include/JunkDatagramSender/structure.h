@@ -41,13 +41,13 @@ WW_EXPORT api_result_t junkdatagramsenderTunnelApi(tunnel_t *instance, sbuf_t *m
 
 void junkdatagramsenderTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void junkdatagramsenderTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void junkdatagramsenderTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void junkdatagramsenderTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void junkdatagramsenderTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void junkdatagramsenderTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void junkdatagramsenderTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void junkdatagramsenderTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 bool junkdatagramsenderLoadSettings(junkdatagramsender_tstate_t *ts, const cJSON *settings);
 

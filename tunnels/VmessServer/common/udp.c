@@ -20,9 +20,9 @@ void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l)
      * hold, or destroy this client; nothing writes state after the callback. */
     client->udp_source_pause_sent = client->udp_backend_paused;
     if (client->udp_source_pause_sent)
-        tunnelPrevDownStreamPause(t, client_l);
+        tunnelPrevDownstreamPause(t, client_l);
     else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        tunnelPrevDownStreamResume(t, client_l);
+        tunnelPrevDownstreamResume(t, client_l);
 }
 
 void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
@@ -83,14 +83,14 @@ void vmessserverNotifyUdpPermission(tunnel_t *t, line_t *client_l)
             continue;
         /* A final response write can still produce wire pressure, even
          * when only one destination is waiting for Resume. */
-        if (! client->response_paused && tunnelDispatchHasFeedback(client_l))
+        if (! client->response_paused && tunnelDispatchHasRunnableEntries(client_l))
             goto pending;
         remote->backend_pause_sent = client->response_paused;
         if (client->response_paused)
-            tunnelNextUpStreamPause(t, line);
+            tunnelNextUpstreamPause(t, line);
         else
-            tunnelNextUpStreamResume(t, line);
-        if (group && tunnelDispatchHasFeedback(line))
+            tunnelNextUpstreamResume(t, line);
+        if (group && tunnelDispatchHasRunnableEntries(line))
             goto pending;
     }
     return;
@@ -169,11 +169,11 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     ts->owned_backends[wid] = remote;
     /* A fresh creator cannot receive reverse Finish before the flow,
      * authentication continuation or parser wake returns. */
-    tunnelNextUpStreamInit(t, remote_l);
+    tunnelNextUpstreamInit(t, remote_l);
     if (client->response_paused)
     {
         remote->backend_pause_sent = true;
-        tunnelNextUpStreamPause(t, remote_l);
+        tunnelNextUpstreamPause(t, remote_l);
     }
     return remote_l;
 }
@@ -229,6 +229,6 @@ bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, 
     }
     vmessserver_tstate_t *ts = tunnelGetState(t);
     atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-    tunnelNextUpStreamPayload(t, remote, payload);
+    tunnelNextUpstreamPayload(t, remote, payload);
     return true;
 }

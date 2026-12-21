@@ -104,7 +104,7 @@ static sbuf_t *synreplyBuildReply(line_t *line, const ipv4_packet_view_t *syn, c
     return reply;
 }
 
-void synreplyTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+void synreplyTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
     assert(! sbufIsSplice(payload));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), line));
@@ -112,18 +112,18 @@ void synreplyTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
     ipv4_packet_view_t syn;
     if (! synreplyReadSyn(payload, &syn))
     {
-        tunnelNextUpStreamPayload(t, line, payload);
+        tunnelNextUpstreamPayload(t, line, payload);
         return;
     }
 
     /* The scalar view survives the handoff. The flow frame protects the packet
      * line, but a nested upstream Finish can already have bypassed this relay. */
-    tunnelNextUpStreamPayload(t, line, payload);
-    if (! tunnelIsActiveForLine(t, line))
+    tunnelNextUpstreamPayload(t, line, payload);
+    if (! tunnelIsEnabledForLine(t, line))
     {
         return;
     }
 
     sbuf_t *reply = synreplyBuildReply(line, &syn, tunnelGetState(t));
-    tunnelPrevDownStreamPayload(t, line, reply);
+    tunnelPrevDownstreamPayload(t, line, reply);
 }

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void faketcpheaderserverUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void faketcpheaderserverUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
@@ -22,5 +22,5 @@ void faketcpheaderserverUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }

@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void httpproxyserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void httpproxyserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     hpsCleanupClient(t, l);
 }

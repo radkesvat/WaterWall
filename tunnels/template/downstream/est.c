@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void templateTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void templateTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

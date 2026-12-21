@@ -38,16 +38,16 @@ WW_EXPORT api_result_t tcpudpconnectorTunnelApi(tunnel_t *instance, sbuf_t *mess
 
 void tcpudpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void tcpudpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void tcpudpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void tcpudpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcpudpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void tcpudpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void tcpudpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void tcpudpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tcpudpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void tcpudpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void tcpudpconnectorTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void tcpudpconnectorTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 
-tunnel_t *tcpudpconnectorSelectUpStreamTunnel(tunnel_t *t, line_t *l);
-tunnel_t *tcpudpconnectorGetSelectedUpStreamTunnel(tunnel_t *t, line_t *l);
+tunnel_t *tcpudpconnectorSelectUpstreamTunnel(tunnel_t *t, line_t *l);
+tunnel_t *tcpudpconnectorGetSelectedUpstreamTunnel(tunnel_t *t, line_t *l);
 void      tcpudpconnectorLinestateInitialize(tcpudpconnector_lstate_t *ls, tunnel_t *selected_connector);
 void      tcpudpconnectorLinestateDestroy(tcpudpconnector_lstate_t *ls);
 void      tcpudpconnectorTunnelstateDestroy(tcpudpconnector_tstate_t *ts);

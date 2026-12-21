@@ -44,7 +44,7 @@ enum
 
 static inline bool muxTurnFull(size_t bytes, unsigned entries)
 {
-    return bytes >= kTunnelPayloadHandoff || entries >= 64;
+    return bytes >= kTunnelPayloadHandoffBytes || entries >= 64;
 }
 
 /* An independent drain waits for its last handoff before taking another
@@ -54,7 +54,7 @@ static inline void muxHandoff(tunnel_t *t, line_t *line, bool upstream, sbuf_t *
 {
     assert(! tunnelPayloadPending(line, upstream));
     assert(sbufGetLength(buf) <= kMuxMaxDataFrameLength + 2 * kMuxFrameLength);
-    if (UNLIKELY(! tunnelPayloadFits(line, upstream, buf)))
+    if (UNLIKELY(! tunnelPayloadFitsQueue(line, upstream, buf)))
     {
         assert(! sbufIsSplice(buf));
         sbuf_t *copy =
@@ -64,9 +64,9 @@ static inline void muxHandoff(tunnel_t *t, line_t *line, bool upstream, sbuf_t *
         buf = copy;
     }
     if (upstream)
-        tunnelNextUpStreamPayload(t, line, buf);
+        tunnelNextUpstreamPayload(t, line, buf);
     else
-        tunnelPrevDownStreamPayload(t, line, buf);
+        tunnelPrevDownstreamPayload(t, line, buf);
 }
 
 /** Serialize a valid payload length (0 through kMuxMaxDataFrameLength inclusive). */

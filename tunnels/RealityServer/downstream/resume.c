@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void realityserverTunnelDownStreamResume(tunnel_t *t, line_t *source)
+void realityserverTunnelDownstreamResume(tunnel_t *t, line_t *source)
 {
     line_t *l = realityserverFrontend(t, source);
     if (l == NULL)
@@ -10,5 +10,5 @@ void realityserverTunnelDownStreamResume(tunnel_t *t, line_t *source)
     if (is_protected)
         ls->protected_read_paused = false;
     ls->frontend_read_paused = false;
-    tunnelPrevDownStreamResume(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }

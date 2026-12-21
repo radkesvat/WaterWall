@@ -607,7 +607,7 @@ static sbuf_t *makeServerPacket(test_fixture_t *fixture, uint32_t seq, uint8_t f
 
 static bool feedUpstream(test_fixture_t *fixture, sbuf_t *buf)
 {
-    bool consumed = echsnitrickUpStreamPayload(fixture->t, fixture->line, buf);
+    bool consumed = echsnitrickUpstreamPayload(fixture->t, fixture->line, buf);
     if (! consumed)
     {
         recordForwardedPacket(fixture->t, fixture->line, buf);
@@ -617,7 +617,7 @@ static bool feedUpstream(test_fixture_t *fixture, sbuf_t *buf)
 
 static bool feedDownstream(test_fixture_t *fixture, sbuf_t *buf)
 {
-    bool consumed = echsnitrickDownStreamPayload(fixture->t, fixture->line, buf);
+    bool consumed = echsnitrickDownstreamPayload(fixture->t, fixture->line, buf);
     if (! consumed)
     {
         lineReuseBuffer(fixture->line, buf);
@@ -850,7 +850,7 @@ static void drainRelease(uint16_t hello_len, uint32_t segments)
 
 static void consumeReaderPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    if (! echsnitrickUpStreamPayload(t, line, buf))
+    if (! echsnitrickUpstreamPayload(t, line, buf))
         ipmanipulatorSendUpstreamFinal(t, line, buf);
 }
 
@@ -2088,10 +2088,11 @@ static void testTimerCleanupDrainsPendingOriginals(test_env_t *env)
     startSuccessfulDelay(&fixture, hello, &hello_len);
     discard hello_len;
 
-    uint32_t refc = atomicLoadU32Relaxed(&fixture.line->refc);
+    uint32_t allocation_refs = atomicLoadU32Relaxed(&fixture.line->allocation_refs);
 
     cleanupTimedMessage(0);
-    require(atomicLoadU32Relaxed(&fixture.line->refc) == refc, "timer cleanup changed the packet-line reference count");
+    require(atomicLoadU32Relaxed(&fixture.line->allocation_refs) == allocation_refs,
+            "timer cleanup changed the packet-line reference count");
 
     ipmanipulator_echsni_flow_t flow = {0};
     require(findClientFlow(&fixture, &flow), "timer cleanup removed the flow");

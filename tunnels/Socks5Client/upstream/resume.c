@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void socks5clientTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kSocks5ClientPhaseClosing)
@@ -14,10 +14,10 @@ void socks5clientTunnelUpStreamResume(tunnel_t *t, line_t *l)
         line_t *udp_l = ls->udp_line;
         if (udp_l != NULL)
         {
-            tunnelNextUpStreamResume(t, udp_l);
+            tunnelNextUpstreamResume(t, udp_l);
         }
         return;
     }
 
-    tunnelNextUpStreamResume(t, l);
+    tunnelNextUpstreamResume(t, l);
 }

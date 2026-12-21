@@ -145,11 +145,11 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
 void routerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 // --- upstream callbacks ---
-void routerTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void routerTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void routerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void routerTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void routerTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void routerTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void routerTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void routerTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void routerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 // --- downstream callbacks ---
-void routerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void routerTunnelDownstreamFinish(tunnel_t *t, line_t *l);

@@ -392,9 +392,9 @@ void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line)
 static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)
 {
     if (next)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     else
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 
 void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin_t origin)

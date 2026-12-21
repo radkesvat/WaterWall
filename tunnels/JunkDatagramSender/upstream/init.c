@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void junkdatagramsenderTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void junkdatagramsenderTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     if (! junkdatagramsenderSelectTransport(t, l))
     {
@@ -14,5 +14,5 @@ void junkdatagramsenderTunnelUpStreamInit(tunnel_t *t, line_t *l)
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
     junkdatagramsenderLinestateInitialize(ls, ts);
 
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

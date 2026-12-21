@@ -8,15 +8,15 @@ tunnel_t *enetserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = enetserverTunnelUpStreamInit;
-    t->fnPayloadU = enetserverTunnelUpStreamPayload;
-    t->fnPauseU   = enetserverTunnelUpStreamPause;
-    t->fnResumeU  = enetserverTunnelUpStreamResume;
-    t->fnFinU     = enetserverTunnelUpStreamFinish;
-    t->fnEstD     = enetserverTunnelDownStreamEst;
-    t->fnPayloadD = enetserverTunnelDownStreamPayload;
-    t->fnPauseD   = enetserverTunnelDownStreamPause;
-    t->fnResumeD  = enetserverTunnelDownStreamResume;
-    t->fnFinD     = enetserverTunnelDownStreamFinish;
+    t->fnInitU    = enetserverTunnelUpstreamInit;
+    t->fnPayloadU = enetserverTunnelUpstreamPayload;
+    t->fnPauseU   = enetserverTunnelUpstreamPause;
+    t->fnResumeU  = enetserverTunnelUpstreamResume;
+    t->fnFinishU  = enetserverTunnelUpstreamFinish;
+    t->fnEstD     = enetserverTunnelDownstreamEst;
+    t->fnPayloadD = enetserverTunnelDownstreamPayload;
+    t->fnPauseD   = enetserverTunnelDownstreamPause;
+    t->fnResumeD  = enetserverTunnelDownstreamResume;
+    t->fnFinishD  = enetserverTunnelDownstreamFinish;
     return t;
 }

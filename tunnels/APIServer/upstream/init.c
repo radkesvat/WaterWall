@@ -1,6 +1,6 @@
 #include "APIServer/structure.h"
 
-void apiserverUpStreamInit(tunnel_t *t, line_t *line)
+void apiserverUpstreamInit(tunnel_t *t, line_t *line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -22,5 +22,5 @@ void apiserverUpStreamInit(tunnel_t *t, line_t *line)
         apiserverCloseSession(t, line);
         return;
     }
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }

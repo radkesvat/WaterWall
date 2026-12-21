@@ -45,7 +45,7 @@ static void keepaliveclientSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_
     uint32_t network_length = htonl(length + kKeepAliveFrameTypeSize);
     sbufByteCopy(header, &network_length, sizeof(network_length));
     header[kKeepAliveFrameLengthSize] = kind;
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void keepaliveclientSendControlFrame(tunnel_t *t, line_t *l, uint8_t kind)
@@ -120,7 +120,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
         if (kind == kKeepAliveFrameKindNormal && bytes != 0)
         {
             sbuf_t *body = spliceframereaderTakeChunk(&ls->input, bytes);
-            tunnelPrevDownStreamPayload(t, l, body);
+            tunnelPrevDownstreamPayload(t, l, body);
         }
         else
         {
@@ -187,7 +187,7 @@ void keepaliveclientUntrackLine(tunnel_t *t, line_t *l)
 
 static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
 {
-    if (! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) || tunnelNextPayloadBlocked(t, l, true))
+    if (! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) || tunnelNeighborPayloadBlocked(t, l, true))
         return true;
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
@@ -245,7 +245,7 @@ static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item)
     tunnelCloseFrom(t, l, keepaliveclientLinestateDestroy);
 }
 
-void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
@@ -270,5 +270,5 @@ void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
             ls->ping_item =
                 keepaliveclientCreateIdleItem(t, l, &ls->ping_item, keepaliveclientPingExpired, ts->ping_interval_ms);
     }
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

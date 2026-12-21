@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
     httpclient_tstate_t *ts = tunnelGetState(t);
@@ -15,7 +15,7 @@ void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->split_role == kHttpClientSplitRoleMain)
     {
-        httpclientSplitUpStreamFinish(t, l);
+        httpclientSplitUpstreamFinish(t, l);
         return;
     }
 
@@ -28,5 +28,5 @@ void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             discard httpclientTransportSendHttp1FinalChunk(t, l);
     }
     httpclientLinestateDestroy(ls);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }

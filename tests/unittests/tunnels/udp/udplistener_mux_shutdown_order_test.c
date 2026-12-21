@@ -48,8 +48,8 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     tunnel_t *next = twfCreateNextTunnel(&trace);
     twfRequire(udp != NULL && mux != NULL, "failed to create the UdpListener/MuxClient shutdown fixture");
 
-    mux->fnInitU       = muxclientTunnelUpStreamInit;
-    mux->fnFinU        = muxclientTunnelUpStreamFinish;
+    mux->fnInitU   = muxclientTunnelUpstreamInit;
+    mux->fnFinishU = muxclientTunnelUpstreamFinish;
     tunnelBind(udp, mux);
     tunnelBind(mux, next);
 
@@ -90,7 +90,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
 
     // Supply the stream offer at the seam that stands in for intervening framing.
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(udp, child);
+    tunnelNextUpstreamInit(udp, child);
     muxclient_lstate_t *parent_ls = ts->worker_states[0].owned_parents;
     twfRequire(parent_ls != NULL && trace.next_init == 1 && lineCanStartWork(parent_ls->l, next),
                "Mux did not publish and initialize its carrier");
@@ -154,7 +154,7 @@ static void caseUdpSourceDrainWithoutMux(void)
     udpsock_t           socket         = {.io = NULL, .idle_tables = idle_tables};
     twfRequire(udplistenerShutdownFixtureAttach(udp, line, idle_table, &socket, kShutdownIdleHash) != NULL,
                "failed to publish the UdpListener control line");
-    tunnelNextUpStreamInit(udp, line);
+    tunnelNextUpstreamInit(udp, line);
     tunnelDispatchQuiesce(&env.worker);
     tunnelDispatchDrain(&env.worker);
 

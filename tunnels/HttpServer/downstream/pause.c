@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void httpserverTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->line_role == kHttpServerLineService)

@@ -163,8 +163,8 @@ static void ptcFixtureSetup(ptc_fixture_t *fixture)
     fixture->ptc  = tunnelCreate(NULL, sizeof(ptc_tstate_t), sizeof(ptc_lstate_t));
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->ptc != NULL, "failed to create the PacketsToConnection fixture tunnel");
-    fixture->ptc->fnPayloadD = ptcTunnelDownStreamPayload;
-    fixture->ptc->fnFinD     = ptcTunnelDownStreamFinish;
+    fixture->ptc->fnPayloadD = ptcTunnelDownstreamPayload;
+    fixture->ptc->fnFinishD  = ptcTunnelDownstreamFinish;
     tunnel_t *sink           = tunnelCreate(NULL, 0, 0);
     twfRequire(sink != NULL, "failed to create the packet sink");
     tunnelBind(sink, fixture->ptc);
@@ -460,18 +460,18 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
     sbuf_t *buf           = bufferpoolGetBestFit(fixture.env.pool, headroom, 0);
     sbufSetLength(buf, headroom);
     lineRef(fixture.line);
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, buf);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
     twfRequire(lineIsAlive(fixture.line) && ls->pending_bytes == headroom,
                "PTC rejected the delivery before Pause could act");
     lineUnref(fixture.line);
     buf = bufferpoolGetBestFit(fixture.env.pool, ts->max_pending_bytes, 0);
     sbufSetLength(buf, ts->max_pending_bytes);
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, buf);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
     twfRequire(ls->pending_bytes == ts->max_pending_bytes + headroom, "PTC did not admit the exact headroom boundary");
     buf = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(buf, 1);
     lineRef(fixture.line);
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, buf);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
     twfRequire(! lineIsAlive(fixture.line) && fixture.trace.next_finish == 1,
                "PTC failed to close the flow exceeding its bounded headroom");
     lineUnref(fixture.line);
@@ -484,8 +484,8 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
 static void pauseOpenedService(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
-    tunnelPrevDownStreamPause(t, line);
-    tunnelPrevDownStreamResume(t, line);
+    tunnelPrevDownstreamPause(t, line);
+    tunnelPrevDownstreamResume(t, line);
 }
 
 static void runUdpOpenAndPayload(wevent_t *event)
@@ -503,8 +503,8 @@ static void caseUdpInitFeedback(void)
     ptc_fixture_t f;
     ptcFixtureSetup(&f);
     f.next->fnInitU                                               = pauseOpenedService;
-    f.ptc->fnPauseD                                               = ptcTunnelDownStreamPause;
-    f.ptc->fnResumeD                                              = ptcTunnelDownStreamResume;
+    f.ptc->fnPauseD                                               = ptcTunnelDownstreamPause;
+    f.ptc->fnResumeD                                              = ptcTunnelDownstreamResume;
     ((ptc_tstate_t *) tunnelGetState(f.ptc))->udp_idle_timeout_ms = 60000;
     ptc_lstate_t *ls                                              = lineGetState(f.line, f.ptc);
     enterEngine();
@@ -520,8 +520,8 @@ static void caseUdpInitFeedback(void)
     tunnelBlockUpstreamPayload(f.next, f.line);
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    tunnelPrevDownStreamPause(f.next, f.line);
-    tunnelPrevDownStreamResume(f.next, f.line);
+    tunnelPrevDownstreamPause(f.next, f.line);
+    tunnelPrevDownstreamResume(f.next, f.line);
     tunnelUnblockUpstreamPayload(f.next, f.line);
     twfRequire(f.trace.next_payload == 2, "PTC dropped the admitted datagram or replayed input held during Pause");
     ptcCloseLineForStop(f.ptc, f.line);
@@ -533,7 +533,7 @@ static void caseUdpInitFeedback(void)
 static void establishOpenedService(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 
 static uint64_t serviceEpoch(void *context, const ip_addr_t *source)
@@ -581,7 +581,7 @@ static void caseUdpHeldRoutes(void)
     state->source_epoch_context = &f;
     f.next->fnInitU             = establishOpenedService;
     f.next->fnPayloadU          = receiveRoutedDatagram;
-    f.ptc->fnEstD               = ptcTunnelDownStreamEst;
+    f.ptc->fnEstD               = ptcTunnelDownstreamEst;
     ptc_lstate_t *ls            = lineGetState(f.line, f.ptc);
     enterEngine();
     ptcLinestateInitialize(ls, f.ptc, f.line, kPtcLineKindUdp, NULL);
@@ -660,7 +660,7 @@ static void caseSegmentPressure(void)
     leaveEngine();
 
     for (unsigned i = 0; i < kWriteCount; ++i)
-        tunnelPrevDownStreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
+        tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
     twfRequire(peer.received > 0 && peer.received < kWriteSize && ls->write_paused && ls->write_poll_armed,
                "PTC initial write did not make partial progress");
     const uint32_t first = peer.received;
@@ -730,7 +730,7 @@ static void caseScaledSendCapacity(unsigned mode)
     ls->write_paused    = mode == 1;
     tcp_write_calls     = 0;
     tcp_write_fail_from = mode == 3 ? 2 : 0;
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, 0, length));
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, 0, length));
     tcp_write_fail_from = 0;
     if (mode == 3)
         twfRequire(tcp_write_calls <= 1 + 16, "PTC exceeded the prefix retry bound");
@@ -758,7 +758,7 @@ static void caseScaledSendCapacity(unsigned mode)
             twfRequire(bytes[i] == sendByte(admitted + i), "PTC shifted the refused suffix incorrectly");
         /* A delivery already in flight must remain behind the older suffix. */
         const uint32_t later = 3333;
-        tunnelPrevDownStreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, length, later));
+        tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, length, later));
         twfRequire(stringCompare(fixture.trace.seq, "U") == 0, "queued suffix published a second Pause");
         enterEngine();
         if (mode == 2)
@@ -864,7 +864,7 @@ static void absorbControl(tunnel_t *t, line_t *packet_line)
 static void queuePacketFeedback(tunnel_t *t, line_t *packet_line)
 {
     for (unsigned i = 0; i < 65; ++i)
-        tunnelPrevDownStreamPause(t, packet_line);
+        tunnelPrevDownstreamPause(t, packet_line);
 }
 
 static uint64_t testEpoch(void *context, const ip_addr_t *source)
@@ -920,8 +920,8 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
         output_bytes[0]             = 0x45;
         sink->fnPauseD              = absorbControl;
         fixture.ptc->fnInitU        = queuePacketFeedback;
-        tunnelNextUpStreamInit(sink, fixture.packet_line);
-        twfRequire(linePendingDispatchCount(fixture.packet_line) != 0, "missing backlog before scoped dispatch");
+        tunnelNextUpstreamInit(sink, fixture.packet_line);
+        twfRequire(lineRunnableEventCount(fixture.packet_line) != 0, "missing backlog before scoped dispatch");
     }
     uint8_t     following_byte = 0xff;
     struct pbuf following      = {.payload = &following_byte, .len = 1, .tot_len = 1};

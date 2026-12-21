@@ -20,9 +20,9 @@ void reverseserverReconcileSource(tunnel_t *t, line_t *line)
     /* Publish the combined waiting/FIFO/consumer hold before notification. */
     ls->source_paused = paused;
     if (paused)
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamPause(t, line);
     else
-        tunnelPrevDownStreamResume(t, line);
+        tunnelPrevDownstreamResume(t, line);
 }
 
 void reverseserverSetOutputPaused(tunnel_t *t, line_t *line, bool paused)

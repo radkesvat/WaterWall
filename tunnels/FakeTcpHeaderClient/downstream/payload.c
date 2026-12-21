@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void faketcpheaderclientDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void faketcpheaderclientDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
@@ -22,5 +22,5 @@ void faketcpheaderclientDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

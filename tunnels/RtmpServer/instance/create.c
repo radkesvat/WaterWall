@@ -13,15 +13,15 @@ tunnel_t *rtmpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = rtmpserverTunnelUpStreamInit;
-    t->fnPayloadU = rtmpserverTunnelUpStreamPayload;
-    t->fnFinU     = rtmpserverTunnelUpStreamFinish;
-    t->fnPauseU   = rtmpserverTunnelUpStreamPause;
-    t->fnResumeU  = rtmpserverTunnelUpStreamResume;
-    t->fnEstD     = rtmpserverTunnelDownStreamEst;
-    t->fnPayloadD = rtmpserverTunnelDownStreamPayload;
-    t->fnFinD     = rtmpserverTunnelDownStreamFinish;
-    t->fnPauseD   = rtmpserverTunnelDownStreamPause;
-    t->fnResumeD  = rtmpserverTunnelDownStreamResume;
+    t->fnInitU    = rtmpserverTunnelUpstreamInit;
+    t->fnPayloadU = rtmpserverTunnelUpstreamPayload;
+    t->fnFinishU  = rtmpserverTunnelUpstreamFinish;
+    t->fnPauseU   = rtmpserverTunnelUpstreamPause;
+    t->fnResumeU  = rtmpserverTunnelUpstreamResume;
+    t->fnEstD     = rtmpserverTunnelDownstreamEst;
+    t->fnPayloadD = rtmpserverTunnelDownstreamPayload;
+    t->fnFinishD  = rtmpserverTunnelDownstreamFinish;
+    t->fnPauseD   = rtmpserverTunnelDownstreamPause;
+    t->fnResumeD  = rtmpserverTunnelDownstreamResume;
     return t;
 }

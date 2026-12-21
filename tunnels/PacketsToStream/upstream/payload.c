@@ -3,7 +3,7 @@
 #include "loggers/network_logger.h"
 #include "net/tunnel_admission.h"
 
-void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void packetstostreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     /* Consume this packet's request before stream creation or any drop. */
     const bool                recalculate_checksum = packettunnelTakeChecksumRequest(buf);
@@ -35,13 +35,13 @@ void packetstostreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     // The carrier belongs to another line, so this handoff waits behind
     // its Init. Queue the original packet before releasing the producer.
-    tunnelNextUpStreamPayload(t, stream_line, buf);
+    tunnelNextUpstreamPayload(t, stream_line, buf);
     if (tunnelPayloadShouldYield(stream_line, true))
     {
         // A packet burst can fill the carrier before its first reply.
         // Carrier Pause cancels this release until a matching Resume.
         ls->paused = true;
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
         packetstostreamResumePacketSource(t, l, ls);
         return;
     }

@@ -21,7 +21,7 @@ static void tlsFixtureInit(tunnel_t *tls, line_t *line)
     ls->line   = line;
     if (! ts->handshake_takeover_enabled)
         tunnelStartupHold(&ls->startup, tls, line);
-    tunnelNextUpStreamInit(tls, line);
+    tunnelNextUpstreamInit(tls, line);
 }
 
 static void tlsFixtureWireInit(tunnel_t *t, line_t *line)
@@ -35,18 +35,18 @@ static line_t *tlsFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *next, SSL
     tlsclient_tstate_t *ts       = tunnelGetState(tls);
     ts->threadlocal_ssl_contexts = contexts;
     tls->fnInitU                 = tlsFixtureInit;
-    tls->fnPayloadU              = tlsclientTunnelUpStreamPayload;
-    tls->fnPayloadD              = tlsclientTunnelDownStreamPayload;
-    tls->fnFinU                  = tlsclientTunnelUpStreamFinish;
-    tls->fnFinD                  = tlsclientTunnelDownStreamFinish;
-    tls->fnEstD                  = tlsclientTunnelDownStreamEst;
-    tls->fnPauseD                = tlsclientTunnelDownStreamPause;
-    tls->fnResumeD               = tlsclientTunnelDownStreamResume;
+    tls->fnPayloadU              = tlsclientTunnelUpstreamPayload;
+    tls->fnPayloadD              = tlsclientTunnelDownstreamPayload;
+    tls->fnFinishU               = tlsclientTunnelUpstreamFinish;
+    tls->fnFinishD               = tlsclientTunnelDownstreamFinish;
+    tls->fnEstD                  = tlsclientTunnelDownstreamEst;
+    tls->fnPauseD                = tlsclientTunnelDownstreamPause;
+    tls->fnResumeD               = tlsclientTunnelDownstreamResume;
     next->fnInitU                = tlsFixtureWireInit;
     tunnel_t *path[]             = {prev, tls, next};
     discard   twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t   *line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     return line;
 }

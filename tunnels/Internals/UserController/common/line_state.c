@@ -50,9 +50,9 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
         if (! packet)
             tunnelCloseFrom(tunnel, line, NULL);
         else if (from_next)
-            tunnelNextUpStreamFinish(tunnel, line);
+            tunnelNextUpstreamFinish(tunnel, line);
         else
-            tunnelPrevDownStreamFinish(tunnel, line);
+            tunnelPrevDownstreamFinish(tunnel, line);
         return;
     }
     usercontroller_lstate_t *state = usercontrollerGetLineState(tunnel, line);
@@ -72,14 +72,14 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
         }
         usercontrollerLinestateDestroy(tunnel, line);
         if (from_next)
-            tunnelNextUpStreamFinish(tunnel, line);
+            tunnelNextUpstreamFinish(tunnel, line);
         else
-            tunnelPrevDownStreamFinish(tunnel, line);
+            tunnelPrevDownstreamFinish(tunnel, line);
         return;
     }
 
     if (from_next)
-        tunnelPrevDownStreamInit(tunnel, line);
+        tunnelPrevDownstreamInit(tunnel, line);
     else
-        tunnelNextUpStreamInit(tunnel, line);
+        tunnelNextUpstreamInit(tunnel, line);
 }

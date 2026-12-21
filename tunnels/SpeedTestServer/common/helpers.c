@@ -280,7 +280,7 @@ static void speedtestserverSendAck(tunnel_t *t, line_t *l, speedtestserver_lstat
                                              speedtestserverNowUs(),
                                              ls->duration_ms,
                                              ls->target_bandwidth_bps);
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 bool speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
@@ -369,7 +369,7 @@ static void speedtestserverSendEnd(tunnel_t *t, line_t *l, speedtestserver_lstat
                                                  speedtestserverNowUs(),
                                                  ls->sender.bytes,
                                                  ls->sender.packets);
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 
     if (! speedtestserverSendReport(t, l, ls, true))
@@ -454,7 +454,7 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
                 ls->sender.valid_packets += ls->verify_payload ? 1U : 0U;
             }
         }
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 
     speedtestserverSettleBurst(ls);
@@ -1009,7 +1009,7 @@ void speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason)
                                                  0);
         /* Local failure runs in a receive frame or an owner task. Its
          * downstream handoff cannot deliver a reverse Finish in that frame. */
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
     speedtestserverRecordStream(t, ls, false);
     tunnelCloseFrom(t, l, speedtestserverReleaseStream);

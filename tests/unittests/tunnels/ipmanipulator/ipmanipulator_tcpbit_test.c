@@ -113,7 +113,7 @@ static void testDownstreamCanClearCwr(void)
 
     state->down_tcp_bit_cwr_action = kDvsOff;
 
-    tcpbitchangetrickDownStreamPayload(t, &line, &buf);
+    tcpbitchangetrickDownstreamPayload(t, &line, &buf);
 
     require(buf != NULL, "packet was unexpectedly dropped");
     require(getAllTcpFlags(buf) == expected_flags, "downstream CWR action did not clear CWR");
@@ -138,7 +138,7 @@ static void testDownstreamCanCopyPacketCwr(void)
 
     state->down_tcp_bit_ece_action = kDvsPacketCwr;
 
-    tcpbitchangetrickDownStreamPayload(t, &line, &buf);
+    tcpbitchangetrickDownstreamPayload(t, &line, &buf);
 
     require(buf != NULL, "packet was unexpectedly dropped");
     require(getAllTcpFlags(buf) == expected_flags, "downstream packet->cwr action did not see CWR");
@@ -162,7 +162,7 @@ static void testPreservedBitflagsCanClearCwrEceOnRestore(void)
     state->trick_preserve_tcp_bitflags = true;
     state->up_tcp_bit_ack_action       = kDvsToggle;
 
-    tcpbitchangetrickDownStreamPayload(t, &line, &buf);
+    tcpbitchangetrickDownstreamPayload(t, &line, &buf);
 
     require(buf != NULL, "packet was unexpectedly dropped");
     require(getAllTcpFlags(buf) == TCP_ACK, "preserved bitflags restore did not clear CWR/ECE");
@@ -190,7 +190,7 @@ static void testPreservedBitflagsAppend(void)
     state->trick_preserve_tcp_bitflags = true;
     state->up_tcp_bit_syn_action       = kDvsOff;
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
 
     require(buf != NULL, "packet was unexpectedly dropped");
     require(getAllTcpFlags(buf) == 0, "preserve append did not clear SYN bit");
@@ -215,7 +215,7 @@ static void testSimpleTcpFlagPreExistingFlagPreserved(void)
     sbufSetRecalculateChecksum(buf, true);
     state->up_tcp_bit_psh_action = kDvsOn;
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
 
     require(buf != NULL, "packet was unexpectedly dropped");
     require(getAllTcpFlags(buf) == (TCP_ACK | TCP_PSH), "simple flag change failed");
@@ -247,7 +247,7 @@ static void testPreserveRejectsForgedIpv4TotalLength(void)
     require(append_len <= sizeof(append_before), "append rejection fixture exceeded snapshot");
     memoryCopy(append_before, sbufGetRawPtr(append_buf), append_len);
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &append_buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &append_buf);
 
     require(append_buf != NULL, "forged append packet was unexpectedly consumed");
     require(sbufGetLength(append_buf) == append_len, "forged append packet length changed");
@@ -262,7 +262,7 @@ static void testPreserveRejectsForgedIpv4TotalLength(void)
     require(restore_len <= sizeof(restore_before), "restore rejection fixture exceeded snapshot");
     memoryCopy(restore_before, sbufGetRawPtr(restore_buf), restore_len);
 
-    tcpbitchangetrickDownStreamPayload(t, &line, &restore_buf);
+    tcpbitchangetrickDownstreamPayload(t, &line, &restore_buf);
 
     require(restore_buf != NULL, "forged restore packet was unexpectedly consumed");
     require(sbufGetLength(restore_buf) == restore_len, "forged restore packet length changed");
@@ -289,10 +289,10 @@ static void testPreservedBitflagsRoundTrip(void)
     state->trick_preserve_tcp_bitflags = true;
     state->up_tcp_bit_syn_action       = kDvsOff;
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(buf != NULL && sbufGetLength(buf) == original_len + 1U, "well-formed append boundary was rejected");
 
-    tcpbitchangetrickDownStreamPayload(t, &line, &buf);
+    tcpbitchangetrickDownstreamPayload(t, &line, &buf);
     require(buf != NULL, "well-formed restore boundary was rejected");
     require(sbufGetLength(buf) == original_len, "preserve round trip did not restore the original length");
     require(memoryEqual(sbufGetRawPtr(buf), original, original_len),
@@ -316,7 +316,7 @@ static void testNoOpAndRejection(void)
     sbufSetLength(before, sbufGetLength(buf));
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), sbufGetLength(buf));
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
 
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), sbufGetLength(buf)), "no-op modified packet");
     require(! sbufGetRecalculateChecksum(buf), "no-op modified recalculate_checksum flag");
@@ -327,7 +327,7 @@ static void testNoOpAndRejection(void)
     sbufSetLength(buf, 10);
     memoryZero(sbufGetMutablePtr(buf), 10);
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(sbufGetLength(buf) == 10, "short buffer modified");
     require(! sbufGetRecalculateChecksum(buf), "short buffer modified flag");
     sbufDestroy(buf);
@@ -339,7 +339,7 @@ static void testNoOpAndRejection(void)
     sbufSetLength(before, sbufGetLength(buf));
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), sbufGetLength(buf));
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
 
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), sbufGetLength(buf)), "fragmented packet modified");
     require(! sbufGetRecalculateChecksum(buf), "fragmented packet modified flag");
@@ -354,7 +354,7 @@ static void testNoOpAndRejection(void)
     uint8_t before6[40];
     memoryCopy(before6, raw, 40);
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), before6, 40), "IPv6 packet modified");
     require(! sbufGetRecalculateChecksum(buf), "IPv6 packet modified flag");
     sbufDestroy(buf);
@@ -364,7 +364,7 @@ static void testNoOpAndRejection(void)
     sbufSetLength(buf, 30); /* 20 IP + 10 TCP bytes */
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 30);
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 30), "truncated TCP header packet modified");
     require(! sbufGetRecalculateChecksum(buf), "truncated TCP header modified flag");
     sbufDestroy(buf);
@@ -375,7 +375,7 @@ static void testNoOpAndRejection(void)
     TCPH_HDRLEN_FLAGS_SET(tcph, 4, TCP_ACK);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), sbufGetLength(buf));
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), sbufGetLength(buf)),
             "invalid TCP data offset packet modified");
     require(! sbufGetRecalculateChecksum(buf), "invalid TCP data offset modified flag");
@@ -387,7 +387,7 @@ static void testNoOpAndRejection(void)
     IPH_VHL_SET(ipheader, 4, 4);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), sbufGetLength(buf));
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), sbufGetLength(buf)),
             "invalid IP IHL packet modified");
     require(! sbufGetRecalculateChecksum(buf), "invalid IP IHL modified flag");
@@ -399,7 +399,7 @@ static void testNoOpAndRejection(void)
     IPH_LEN_SET(ipheader, lwip_htons(10));
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), sbufGetLength(buf));
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), sbufGetLength(buf)),
             "IP total_len < IHL packet modified");
     require(! sbufGetRecalculateChecksum(buf), "IP total_len < IHL modified flag");
@@ -412,7 +412,7 @@ static void testNoOpAndRejection(void)
     sbufSetLength(buf, 60);
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
-    tcpbitchangetrickUpStreamPayload(t, &line, &buf);
+    tcpbitchangetrickUpstreamPayload(t, &line, &buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "IP total_len > buffer len packet modified");
     require(! sbufGetRecalculateChecksum(buf), "IP total_len > buffer len modified flag");
     sbufDestroy(buf);

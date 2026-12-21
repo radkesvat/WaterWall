@@ -17,8 +17,8 @@ tunnel_t *udplistenerShutdownFixtureCreateTunnel(void)
     tunnel_t *udp = tunnelCreate(NULL, sizeof(udplistener_tstate_t), sizeof(udplistener_lstate_t));
     if (udp != NULL)
     {
-        udp->fnEstD = udplistenerTunnelDownStreamEst;
-        udp->fnFinD = udplistenerTunnelDownStreamFinish;
+        udp->fnEstD    = udplistenerTunnelDownstreamEst;
+        udp->fnFinishD = udplistenerTunnelDownstreamFinish;
     }
     return udp;
 }

@@ -111,14 +111,14 @@ WW_EXPORT void         softiplimiterTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *softiplimiterTunnelCreate(node_t *node);
 WW_EXPORT api_result_t softiplimiterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void softiplimiterTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void softiplimiterTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void softiplimiterTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void softiplimiterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void softiplimiterTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void softiplimiterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void softiplimiterTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void softiplimiterTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void softiplimiterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void softiplimiterLinestateInitialize(softiplimiter_lstate_t *ls, line_t *l);
 void softiplimiterLinestateDestroy(tunnel_t *t, line_t *l);

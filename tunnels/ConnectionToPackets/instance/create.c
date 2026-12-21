@@ -7,16 +7,16 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &ctpTunnelUpStreamInit;
-    t->fnFinU     = &ctpTunnelUpStreamFinish;
-    t->fnPayloadU = &ctpTunnelUpStreamPayload;
-    t->fnPauseU   = &ctpTunnelUpStreamPause;
-    t->fnResumeU  = &ctpTunnelUpStreamResume;
-    t->fnEstD     = &ctpTunnelDownStreamEst;
-    t->fnFinD     = &ctpTunnelDownStreamFinish;
-    t->fnPayloadD = &ctpTunnelDownStreamPayload;
-    t->fnPauseD   = &ctpTunnelDownStreamPause;
-    t->fnResumeD  = &ctpTunnelDownStreamResume;
+    t->fnInitU    = &ctpTunnelUpstreamInit;
+    t->fnFinishU  = &ctpTunnelUpstreamFinish;
+    t->fnPayloadU = &ctpTunnelUpstreamPayload;
+    t->fnPauseU   = &ctpTunnelUpstreamPause;
+    t->fnResumeU  = &ctpTunnelUpstreamResume;
+    t->fnEstD     = &ctpTunnelDownstreamEst;
+    t->fnFinishD  = &ctpTunnelDownstreamFinish;
+    t->fnPayloadD = &ctpTunnelDownstreamPayload;
+    t->fnPauseD   = &ctpTunnelDownstreamPause;
+    t->fnResumeD  = &ctpTunnelDownstreamResume;
 
     t->onChain          = &ctpTunnelOnChain;
     t->onStart          = &ctpTunnelOnStart;

@@ -4,11 +4,11 @@ static void rtmpclientSetApplicationPressure(tunnel_t *t, line_t *l, bool paused
 {
     if (paused)
     {
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     }
     else
     {
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     }
 }
 
@@ -16,17 +16,17 @@ static void rtmpclientSetCarrierPressure(tunnel_t *t, line_t *l, bool paused)
 {
     if (paused)
     {
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     }
     else
     {
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
     }
 }
 
 const rtmp_output_t rtmpclientOutput = {
-    .wire_payload         = tunnelNextUpStreamPayload,
-    .application_payload  = tunnelPrevDownStreamPayload,
+    .wire_payload         = tunnelNextUpstreamPayload,
+    .application_payload  = tunnelPrevDownstreamPayload,
     .carrier_pressure     = rtmpclientSetCarrierPressure,
     .application_pressure = rtmpclientSetApplicationPressure,
 };

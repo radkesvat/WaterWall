@@ -107,15 +107,15 @@ static sbuf_t *join(sbuf_t *first, sbuf_t *second)
 static void finish(tunnel_t *t, line_t *l)
 {
     discard t;
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }
 
 static void init(tunnel_t *t, line_t *l)
 {
     dispatching_init = true;
     if (pause_on_init)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelNextUpStreamInit(t, l);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelNextUpstreamInit(t, l);
     dispatching_init = false;
 }
 
@@ -125,7 +125,7 @@ static void established(tunnel_t *t, line_t *l)
     observed_line = l;
     lineRef(l); /* Retain allocation for terminal state/ownership checks. */
     if (! suppress_est)
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
 }
 
 static void output(tunnel_t *t, line_t *l, sbuf_t *b)
@@ -189,7 +189,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         if (inject)
         {
             inject = false;
-            tunnelNextUpStreamPayload(t, l, request(3, 9));
+            tunnelNextUpstreamPayload(t, l, request(3, 9));
         }
         if (nested_suffix_mode != 0)
         {
@@ -200,16 +200,16 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
             if (mode == 1)
             {
                 sbuf_t *prefix = bytesBuffer(sbufGetRawPtr(successor), 2);
-                tunnelNextUpStreamPayload(t, l, join(request(2, 64 * 1024), prefix));
+                tunnelNextUpstreamPayload(t, l, join(request(2, 64 * 1024), prefix));
             }
             else if (mode == 2)
             {
                 sbuf_t *header = bytesBuffer(sbufGetRawPtr(successor), 68);
-                tunnelNextUpStreamPayload(t, l, join(request(2, 64 * 1024), header));
+                tunnelNextUpstreamPayload(t, l, join(request(2, 64 * 1024), header));
             }
             else
             {
-                tunnelNextUpStreamPayload(t, l, bytesBuffer((const uint8_t *) sbufGetRawPtr(successor) + 2, 66));
+                tunnelNextUpstreamPayload(t, l, bytesBuffer((const uint8_t *) sbufGetRawPtr(successor) + 2, 66));
             }
             lineReuseBuffer(l, successor);
         }
@@ -219,7 +219,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
             for (unsigned i = 0; i < kReverseBurst; ++i)
             {
                 ++nested_count;
-                tunnelNextUpStreamPayload(t, l, request(100 + i, kBurstEnvelope - 68));
+                tunnelNextUpstreamPayload(t, l, request(100 + i, kBurstEnvelope - 68));
             }
         }
         if (finish_output)
@@ -239,7 +239,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     delivered += sbufGetLength(b);
     if (! fragment)
     {
-        tunnelPrevDownStreamPayload(t, l, b);
+        tunnelPrevDownstreamPayload(t, l, b);
         return;
     }
     /* Split the first header bytes and each normal output chunk. The copies
@@ -251,7 +251,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         const uint32_t n    = min(length - offset, offset < (state()->distributed ? 96U : 5U) ? 1U : 8191U);
         sbuf_t        *part = bytesBuffer((const uint8_t *) sbufGetRawPtr(b) + offset, n);
         offset += n;
-        tunnelPrevDownStreamPayload(t, l, part);
+        tunnelPrevDownstreamPayload(t, l, part);
     }
     bufferpoolReuseBuffer(pools[0], b);
 }
@@ -285,7 +285,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
             p[20] = kAuthenticationClientResponseTypePong;
             put32(p + 21, UINT32_MAX);
             put32(p + 25, kBurstEnvelope - 29);
-            tunnelPrevDownStreamPayload(t, l, extra);
+            tunnelPrevDownstreamPayload(t, l, extra);
         }
         lineReuseBuffer(l, b);
         return;
@@ -300,7 +300,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     if (! fragment)
     {
-        tunnelNextUpStreamPayload(t, l, b);
+        tunnelNextUpstreamPayload(t, l, b);
         return;
     }
     const uint32_t length = sbufGetLength(b);
@@ -310,7 +310,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
         const uint32_t n    = min(length - offset, offset < (state()->distributed ? 96U : 5U) ? 1U : 8191U);
         sbuf_t        *part = bytesBuffer((const uint8_t *) sbufGetRawPtr(b) + offset, n);
         offset += n;
-        tunnelNextUpStreamPayload(t, l, part);
+        tunnelNextUpstreamPayload(t, l, part);
     }
     bufferpoolReuseBuffer(pools[0], b);
 }
@@ -367,12 +367,12 @@ static void setup(uint32_t medium)
     transport->fnPayloadU = input;
     transport->fnPayloadD = output;
     transport->fnEstD     = established;
-    transport->fnFinD     = finish;
-    client->fnFinD        = authenticationclientTunnelDownStreamFinish;
-    client->fnEstD        = authenticationclientTunnelDownStreamEst;
-    client->fnPauseD      = authenticationclientTunnelDownStreamPause;
-    client->fnResumeD     = authenticationclientTunnelDownStreamResume;
-    client->fnPayloadD    = authenticationclientTunnelDownStreamPayload;
+    transport->fnFinishD  = finish;
+    client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
+    client->fnEstD        = authenticationclientTunnelDownstreamEst;
+    client->fnPauseD      = authenticationclientTunnelDownstreamPause;
+    client->fnResumeD     = authenticationclientTunnelDownstreamResume;
+    client->fnPayloadD    = authenticationclientTunnelDownstreamPayload;
     tunnelBind(client, transport);
     tunnelBind(transport, server);
     chain                             = twfChainCreate((tunnel_t *[]) {client, transport, server}, 3, false);
@@ -418,7 +418,7 @@ static void teardown(void)
     workerMessagesCleanupPending(&worker);
     drainOutput();
     require(! lineIsAlive(observed_line), "stop left the owned line alive");
-    require(atomicLoadU32Relaxed(&observed_line->refc) == 1, "line reference leak or duplicate destroy");
+    require(atomicLoadU32Relaxed(&observed_line->allocation_refs) == 1, "line reference leak or duplicate destroy");
     for (unsigned i = 0; i < 2; ++i)
     {
         tunnel_t      *t     = i == 0 ? client : server;
@@ -587,7 +587,7 @@ static void testCodecNegotiation(bool client_enabled, bool server_enabled)
     {
         /* Re-submit the sender's original body with a different wire encoding. */
         capture = true;
-        tunnelNextUpStreamPayload(client, observed_line, raw_retry);
+        tunnelNextUpstreamPayload(client, observed_line, raw_retry);
         raw_retry               = NULL;
         capture                 = false;
         const user_stat_t after = authTestPeerStats(server, 42);
@@ -606,7 +606,7 @@ static void testCodecNegotiation(bool client_enabled, bool server_enabled)
     if (negotiated)
         put32(sbufGetMutablePtr(bad) + 77, UINT32_MAX);
     raw = true;
-    tunnelNextUpStreamPayload(client, observed_line, bad);
+    tunnelNextUpstreamPayload(client, observed_line, bad);
     require(! lineIsAlive(observed_line) && response_count == 0 && ! state()->brotli_negotiated &&
                 authTestPeerSequence(server, 0) == 1,
             "bad codec input reached request dispatch");
@@ -623,17 +623,17 @@ static void testEarlyAuthentication(bool paused)
     {
         require(authenticate_requests == 0 && state()->pending_count == 0 && state()->request_timer == NULL,
                 "Authenticate escaped an Init-time Pause");
-        tunnelPrevDownStreamResume(transport, observed_line);
+        tunnelPrevDownstreamResume(transport, observed_line);
         drainOutput();
     }
-    require(authenticate_requests == 1 && ! state()->connected && ! lineIsEstablished(observed_line) &&
-                state()->authenticated && authenticationclientIsReady(client),
+    require(authenticate_requests == 1 && ! state()->connected && state()->authenticated &&
+                authenticationclientIsReady(client),
             "control session did not authenticate and synchronize before Est");
     require(authenticationclientSendPing(client) && state()->pending_count == 0, "authenticated Ping waited for Est");
-    tunnelPrevDownStreamEst(transport, observed_line);
-    tunnelPrevDownStreamEst(transport, observed_line);
-    require(authenticate_requests == 1 && state()->connected && lineIsEstablished(observed_line),
-            "late or repeated Est restarted authentication");
+    tunnelPrevDownstreamEst(transport, observed_line);
+    tunnelPrevDownstreamEst(transport, observed_line);
+    require(authenticate_requests == 1 && state()->connected && authenticationclientIsReady(client),
+            "late or repeated Est lost readiness or restarted authentication");
     teardown();
 }
 
@@ -683,7 +683,7 @@ static void testCombinedResponses(void)
     put32(sbufGetMutablePtr(tail) + 21, UINT32_MAX);
     sbuf_t *combined = join(bytesBuffer(captured, (uint32_t) captured_length), tail);
     capture          = false;
-    tunnelDownStreamPayload(client, observed_line, combined);
+    tunnelDownstreamPayload(client, observed_line, combined);
     require(state()->control_line == observed_line && ! state()->pull_in_flight,
             "combined complete response envelopes were rejected");
     user_t *user = usersLookupByIdentifier(state()->users, 42);
@@ -701,10 +701,10 @@ static void testRequestsAndReentry(bool fragmented, bool nested)
     if (fragmented)
     {
         fragment = true;
-        tunnelNextUpStreamPayload(client, observed_line, combined);
+        tunnelNextUpstreamPayload(client, observed_line, combined);
     }
     else
-        tunnelUpStreamPayload(server, observed_line, combined);
+        tunnelUpstreamPayload(server, observed_line, combined);
     drainOutput();
     require(lineIsAlive(observed_line), "legal request envelopes disconnected the line");
     require(response_count == (nested ? 3U : 2U), "legal request envelope was not processed");
@@ -750,10 +750,10 @@ static void testClientReentry(bool burst)
     capture       = false;
     client_nested = ! burst;
     client_flood  = burst;
-    tunnelDownStreamPayload(client, observed_line, bytesBuffer(captured, (uint32_t) captured_length));
+    tunnelDownstreamPayload(client, observed_line, bytesBuffer(captured, (uint32_t) captured_length));
     if (burst)
     {
-        require(nested_count == kReverseBurst && linePendingDispatchCount(observed_line) != 0,
+        require(nested_count == kReverseBurst && lineRunnableEventCount(observed_line) != 0,
                 "client response burst did not cross a dispatch turn");
         drainOutput();
         require(lineIsAlive(observed_line), "stale responses disconnected the control line");
@@ -767,9 +767,9 @@ static void testClientReentry(bool burst)
 static void deliverIngress(bool to_client, sbuf_t *buffer)
 {
     if (to_client)
-        tunnelDownStreamPayload(client, observed_line, buffer);
+        tunnelDownstreamPayload(client, observed_line, buffer);
     else
-        tunnelUpStreamPayload(server, observed_line, buffer);
+        tunnelUpstreamPayload(server, observed_line, buffer);
 }
 
 static void testEmptyDeliveries(void)
@@ -822,7 +822,7 @@ static void testTerminalPaths(void)
     start();
     sbuf_t *many = bytesBuffer(NULL, 20 + 65 * 9);
     put32(sbufGetMutablePtr(many), 16 + 65 * 9);
-    tunnelDownStreamPayload(client, observed_line, many);
+    tunnelDownstreamPayload(client, observed_line, many);
     require(! lineIsAlive(observed_line), "client accepted more than 64 response frames");
     teardown();
 
@@ -837,7 +837,7 @@ static void testTerminalPaths(void)
     setup(64 * 1024);
     start();
     raw = finish_output = true;
-    tunnelUpStreamPayload(server, observed_line, join(request(1, 9), request(2, 9)));
+    tunnelUpstreamPayload(server, observed_line, join(request(1, 9), request(2, 9)));
     require(! lineIsAlive(observed_line) && response_count == 1, "server processed input after Finish");
     teardown();
 
@@ -845,8 +845,8 @@ static void testTerminalPaths(void)
     setup(64 * 1024);
     start();
     raw = flood = true;
-    tunnelUpStreamPayload(server, observed_line, request(1, 9));
-    require(nested_count == kReverseBurst && linePendingDispatchCount(observed_line) != 0,
+    tunnelUpstreamPayload(server, observed_line, request(1, 9));
+    require(nested_count == kReverseBurst && lineRunnableEventCount(observed_line) != 0,
             "server request burst did not cross a dispatch turn");
     drainOutput();
     require(lineIsAlive(observed_line) && response_count == kReverseBurst + 1,
@@ -862,9 +862,9 @@ static void testTerminalPaths(void)
         sbuf_t *bad = bytesBuffer(NULL, 4);
         put32(sbufGetMutablePtr(bad), UINT32_MAX);
         if (side == 0)
-            tunnelDownStreamPayload(client, observed_line, bad);
+            tunnelDownstreamPayload(client, observed_line, bad);
         else
-            tunnelUpStreamPayload(server, observed_line, bad);
+            tunnelUpstreamPayload(server, observed_line, bad);
         require(! lineIsAlive(observed_line), "oversized declared message was not refused");
         teardown();
     }
@@ -878,10 +878,10 @@ static void testPreauthRetention(void)
     sbuf_t *oversized = request(1, 16385);
     memoryZero(sbufGetMutablePtr(oversized) + 4, 64);
     const uint8_t *header = sbufGetRawPtr(oversized);
-    tunnelUpStreamPayload(server, observed_line, bytesBuffer(header, 4));
-    tunnelUpStreamPayload(server, observed_line, bytesBuffer(header + 4, 63));
+    tunnelUpstreamPayload(server, observed_line, bytesBuffer(header, 4));
+    tunnelUpstreamPayload(server, observed_line, bytesBuffer(header + 4, 63));
     require(lineIsAlive(observed_line), "incomplete token header was prematurely rejected");
-    tunnelUpStreamPayload(server, observed_line, bytesBuffer(header + 67, 1));
+    tunnelUpstreamPayload(server, observed_line, bytesBuffer(header + 67, 1));
     require(! lineIsAlive(observed_line) && response_count == 0,
             "oversized pre-auth declaration needed body bytes before refusal");
     lineReuseBuffer(observed_line, oversized);
@@ -895,15 +895,15 @@ static void testPreauthRetention(void)
     sbuf_t *carrier = bytesBuffer(NULL, 2 * 1024 * 1024);
     memoryCopy(sbufGetMutablePtr(carrier), sbufGetRawPtr(message), 68);
     sbufSetLength(carrier, 68);
-    tunnelUpStreamPayload(server, observed_line, carrier);
+    tunnelUpstreamPayload(server, observed_line, carrier);
     for (unsigned i = 0; i < 100; ++i)
     {
         size_t bytes, charge, entries;
         authTestPeerInputRetention(server, observed_line, &bytes, &charge, &entries);
         require(bytes == 68 + i && charge <= 128 * 1024, "pre-auth incomplete input retained oversized backing charge");
-        tunnelUpStreamPayload(server, observed_line, bytesBuffer((const uint8_t *) sbufGetRawPtr(message) + 68 + i, 1));
+        tunnelUpstreamPayload(server, observed_line, bytesBuffer((const uint8_t *) sbufGetRawPtr(message) + 68 + i, 1));
     }
-    tunnelUpStreamPayload(server,
+    tunnelUpstreamPayload(server,
                           observed_line,
                           bytesBuffer((const uint8_t *) sbufGetRawPtr(message) + 168, sbufGetLength(message) - 168));
     require(lineIsAlive(observed_line) && response_count == 1, "maximum bounded pre-auth request did not complete");
@@ -924,11 +924,11 @@ static void testNestedSuccessorAllowance(void)
             sbuf_t *successor = request(3, 64 * 1024);
             memoryZero(sbufGetMutablePtr(successor) + 4, 64);
             sbuf_t *older = join(request(2, 64 * 1024), bytesBuffer(sbufGetRawPtr(successor), 2));
-            tunnelUpStreamPayload(server, observed_line, join(request(1, 9), older));
+            tunnelUpstreamPayload(server, observed_line, join(request(1, 9), older));
             lineReuseBuffer(observed_line, successor);
         }
         else
-            tunnelUpStreamPayload(server, observed_line, request(1, 9));
+            tunnelUpstreamPayload(server, observed_line, request(1, 9));
         drainOutput();
         if (mode != 1)
             require(! lineIsAlive(observed_line), "earlier valid input elevated an oversized unknown-token successor");
@@ -938,7 +938,7 @@ static void testNestedSuccessorAllowance(void)
                     "nested large valid request did not drain before incomplete successor");
             sbuf_t *last = request(3, 9);
             memoryZero(sbufGetMutablePtr(last) + 4, 64);
-            tunnelUpStreamPayload(
+            tunnelUpstreamPayload(
                 server, observed_line, bytesBuffer((const uint8_t *) sbufGetRawPtr(last) + 2, sbufGetLength(last) - 2));
             lineReuseBuffer(observed_line, last);
             require(lineIsAlive(observed_line) && response_count == 3 && response_ids[2] == 3,

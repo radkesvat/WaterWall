@@ -485,16 +485,16 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     for (unsigned i = 0; i < kVmessServerReasonCount; ++i)
         atomic_init(&ts->stats.reasons[i], 0);
 
-    t->fnInitU    = &vmessserverTunnelUpStreamInit;
-    t->fnFinU     = &vmessserverTunnelUpStreamFinish;
-    t->fnPayloadU = &vmessserverTunnelUpStreamPayload;
-    t->fnPauseU   = &vmessserverTunnelUpStreamPause;
-    t->fnResumeU  = &vmessserverTunnelUpStreamResume;
-    t->fnEstD     = &vmessserverTunnelDownStreamEst;
-    t->fnFinD     = &vmessserverTunnelDownStreamFinish;
-    t->fnPayloadD = &vmessserverTunnelDownStreamPayload;
-    t->fnPauseD   = &vmessserverTunnelDownStreamPause;
-    t->fnResumeD  = &vmessserverTunnelDownStreamResume;
+    t->fnInitU    = &vmessserverTunnelUpstreamInit;
+    t->fnFinishU  = &vmessserverTunnelUpstreamFinish;
+    t->fnPayloadU = &vmessserverTunnelUpstreamPayload;
+    t->fnPauseU   = &vmessserverTunnelUpstreamPause;
+    t->fnResumeU  = &vmessserverTunnelUpstreamResume;
+    t->fnEstD     = &vmessserverTunnelDownstreamEst;
+    t->fnFinishD  = &vmessserverTunnelDownstreamFinish;
+    t->fnPayloadD = &vmessserverTunnelDownstreamPayload;
+    t->fnPauseD   = &vmessserverTunnelDownstreamPause;
+    t->fnResumeD  = &vmessserverTunnelDownstreamResume;
 
     t->onQuiesceRequest = vmessserverAuthOnQuiesceRequest;
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;

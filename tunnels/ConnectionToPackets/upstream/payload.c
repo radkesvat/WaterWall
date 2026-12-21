@@ -34,7 +34,7 @@ static const char *ctpRefusePendingPayload(const ctp_tstate_t *ts, ctp_lstate_t 
     return NULL;
 }
 
-void ctpTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (UNLIKELY(ctpLineIsPacketLine(t, l)))
     {

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -21,5 +21,5 @@ void authenticationserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     {
         LOGD("AuthenticationServer: upstream Init; line state initialized and downstream Est will be sent");
     }
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

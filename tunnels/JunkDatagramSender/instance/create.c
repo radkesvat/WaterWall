@@ -2,9 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-static void junkdatagramsenderForwardUpStreamEst(tunnel_t *t, line_t *l)
+static void junkdatagramsenderForwardUpstreamEst(tunnel_t *t, line_t *l)
 {
-    tunnelNextUpStreamEst(t, l);
+    tunnelNextUpstreamEst(t, l);
 }
 
 tunnel_t *junkdatagramsenderTunnelCreate(node_t *node)
@@ -15,14 +15,14 @@ tunnel_t *junkdatagramsenderTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &junkdatagramsenderTunnelUpStreamInit;
-    t->fnEstU     = &junkdatagramsenderForwardUpStreamEst;
-    t->fnFinU     = &junkdatagramsenderTunnelUpStreamFinish;
-    t->fnPayloadU = &junkdatagramsenderTunnelUpStreamPayload;
+    t->fnInitU    = &junkdatagramsenderTunnelUpstreamInit;
+    t->fnEstU     = &junkdatagramsenderForwardUpstreamEst;
+    t->fnFinishU  = &junkdatagramsenderTunnelUpstreamFinish;
+    t->fnPayloadU = &junkdatagramsenderTunnelUpstreamPayload;
 
-    t->fnInitD    = &junkdatagramsenderTunnelDownStreamInit;
-    t->fnFinD     = &junkdatagramsenderTunnelDownStreamFinish;
-    t->fnPayloadD = &junkdatagramsenderTunnelDownStreamPayload;
+    t->fnInitD    = &junkdatagramsenderTunnelDownstreamInit;
+    t->fnFinishD  = &junkdatagramsenderTunnelDownstreamFinish;
+    t->fnPayloadD = &junkdatagramsenderTunnelDownstreamPayload;
 
     t->onWorkerStop = &junkdatagramsenderTunnelOnWorkerStop;
 

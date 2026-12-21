@@ -185,26 +185,26 @@ static void testPacketLifecycle(void)
     tunnel_t *t = createConfiguredTunnel(100, false, &node);
     tunnel_t *prev, *next;
     bindRecordingNeighbors(t, &prev, &next);
-    prev->fnInitD = prev->fnEstD = prev->fnPauseD = prev->fnResumeD = prev->fnFinD = recordControl;
-    next->fnInitU = next->fnEstU = next->fnPauseU = next->fnResumeU = next->fnFinU = recordControl;
+    prev->fnInitD = prev->fnEstD = prev->fnPauseD = prev->fnResumeD = prev->fnFinishD = recordControl;
+    next->fnInitU = next->fnEstU = next->fnPauseU = next->fnResumeU = next->fnFinishU = recordControl;
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
         line_t *packet     = tunnelchainGetWorkerPacketLine(t->chain, wid);
         forwarded_controls = 0;
-        tunnelNextUpStreamInit(prev, packet);
-        tunnelNextUpStreamEst(prev, packet);
-        tunnelPrevDownStreamInit(next, packet);
-        tunnelPrevDownStreamEst(next, packet);
+        tunnelNextUpstreamInit(prev, packet);
+        tunnelNextUpstreamEst(prev, packet);
+        tunnelPrevDownstreamInit(next, packet);
+        tunnelPrevDownstreamEst(next, packet);
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelNextUpStreamPause(prev, packet);
-            tunnelPrevDownStreamPause(next, packet);
-            tunnelNextUpStreamResume(prev, packet);
-            tunnelPrevDownStreamResume(next, packet);
+            tunnelNextUpstreamPause(prev, packet);
+            tunnelPrevDownstreamPause(next, packet);
+            tunnelNextUpstreamResume(prev, packet);
+            tunnelPrevDownstreamResume(next, packet);
         }
-        tunnelNextUpStreamFinish(prev, packet);
-        tunnelPrevDownStreamFinish(next, packet);
+        tunnelNextUpstreamFinish(prev, packet);
+        tunnelPrevDownstreamFinish(next, packet);
         require(forwarded_controls == 14 && lineIsAlive(packet), "packet controls changed persistence or direction");
     }
     testWorkerBindWID(0);
@@ -230,7 +230,7 @@ static void testChanceZeroSkipsEntireNodeAction(void)
     line_t *line = tunnelchainGetWorkerPacketLine(t->chain, 0);
     sbuf_t *buf  = createIpv4TcpPacket(60);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(192, 0, 2, 1)),
@@ -245,7 +245,7 @@ static void testChanceZeroSkipsEntireNodeAction(void)
 
     buf = createIpv4UdpPacket(60);
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(192, 0, 2, 1)),
@@ -260,7 +260,7 @@ static void testChanceZeroSkipsEntireNodeAction(void)
     buf = createIpv4TcpPacket(60);
     sbufSetRecalculateChecksum(buf, true);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(sbufGetRecalculateChecksum(buf), "chance=0 cleared pre-existing recalculate_checksum flag");
     sbufDestroy(buf);
 
@@ -292,7 +292,7 @@ static void testChanceGateStateIsIndependentPerWorkerAndDirection(void)
     uint64_t worker_one_down  = state->worker_gates[1].direction[kIpOverriderDirectionDown].state;
 
     sbuf_t *buf = createIpv4TcpPacket(60);
-    tunnelNextUpStreamPayload(prev, worker_zero_line, buf);
+    tunnelNextUpstreamPayload(prev, worker_zero_line, buf);
     sbufDestroy(buf);
 
     require(state->worker_gates[0].direction[kIpOverriderDirectionUp].state != worker_zero_up,
@@ -304,7 +304,7 @@ static void testChanceGateStateIsIndependentPerWorkerAndDirection(void)
             "worker 0 chance advanced worker 1 percentage gates");
 
     buf = createIpv4UdpPacket(60);
-    tunnelPrevDownStreamPayload(next, worker_zero_line, buf);
+    tunnelPrevDownstreamPayload(next, worker_zero_line, buf);
     sbufDestroy(buf);
 
     require(state->worker_gates[0].direction[kIpOverriderDirectionDown].state != worker_zero_down,
@@ -315,7 +315,7 @@ static void testChanceGateStateIsIndependentPerWorkerAndDirection(void)
 
     buf = createIpv4TcpPacket(60);
     testWorkerBindWID(1);
-    tunnelNextUpStreamPayload(prev, worker_one_line, buf);
+    tunnelNextUpstreamPayload(prev, worker_one_line, buf);
     testWorkerBindWID(0);
     sbufDestroy(buf);
 
@@ -352,7 +352,7 @@ static void testCleanTcpRewriteComposition(void)
     require(calcFullPacketChecksum(sbufGetMutablePtr(oracle), 60), "failed to compute oracle TCP checksums");
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     requirePacketAddresses(buf, new_src, new_dest, "chance=100 did not rewrite both upstream address fields");
     require(! sbufGetRecalculateChecksum(buf), "incremental rewrite modified recalculate_checksum flag");
@@ -393,7 +393,7 @@ static void testCleanUdpRewriteAndZeroChecksum(void)
     require(calcFullPacketChecksum(sbufGetMutablePtr(oracle), 60), "failed to compute oracle UDP checksums");
 
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
 
     requirePacketAddresses(buf, new_src, new_dest, "chance=100 did not rewrite both downstream address fields");
     require(! sbufGetRecalculateChecksum(buf), "downstream UDP rewrite modified recalculate_checksum flag");
@@ -411,7 +411,7 @@ static void testCleanUdpRewriteAndZeroChecksum(void)
     require(calcIpv4HeaderChecksum(sbufGetMutablePtr(buf), 60), "failed to compute IP header checksum");
 
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
 
     requirePacketAddresses(buf, new_src, new_dest, "downstream zero-UDP rewrite failed");
     udph = (struct udp_hdr *) (sbufGetMutablePtr(buf) + sizeof(struct ip_hdr));
@@ -448,7 +448,7 @@ static void testExistingFullRecalculationRequestPreserved(void)
         sbufGetMutablePtr(expected_intermediate), 60, kIpv4ChecksumAddressDestination, new_dest);
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     require(sbufGetRecalculateChecksum(buf), "pre-existing recalculate_checksum flag was cleared");
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(expected_intermediate), 60),
@@ -490,7 +490,7 @@ static void testOnly120GatesEntireNodeAction(void)
     /* Upstream oversized (121 bytes) -> skipped */
     sbuf_t *buf = createIpv4TcpPacket(121);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(192, 0, 2, 1)),
@@ -506,7 +506,7 @@ static void testOnly120GatesEntireNodeAction(void)
     /* Upstream boundary (120 bytes) -> rewritten */
     buf = createIpv4TcpPacket(120);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(198, 51, 100, 10)),
@@ -520,7 +520,7 @@ static void testOnly120GatesEntireNodeAction(void)
     /* Downstream oversized (121 bytes) -> skipped */
     buf = createIpv4UdpPacket(121);
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(192, 0, 2, 1)),
@@ -535,7 +535,7 @@ static void testOnly120GatesEntireNodeAction(void)
     /* Downstream boundary (120 bytes) -> rewritten */
     buf = createIpv4UdpPacket(120);
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
 
     requirePacketAddresses(buf,
                            PP_HTONL(LWIP_MAKEU32(198, 51, 100, 30)),
@@ -575,7 +575,7 @@ static void testUnchangedAddressHandling(void)
     memoryCopy(sbufGetMutablePtr(before), sbufGetRawPtr(buf), 60);
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before), 60), "unchanged address packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "unchanged address modified recalculate_checksum flag");
@@ -613,7 +613,7 @@ static void testRejectionAndMalformedPackets(void)
     memoryCopy(before6, raw, 40);
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), before6, 40), "IPv6 packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "IPv6 packet modified checksum flag");
     require(forwarded_upstream == 1 && forwarded_downstream == 0, "IPv6 packet forwarding failed");
@@ -626,7 +626,7 @@ static void testRejectionAndMalformedPackets(void)
     raw[0] = 0x60;
     sbufSetRecalculateChecksum(buf, true);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), before6, 40), "IPv6 packet was modified");
     require(sbufGetRecalculateChecksum(buf), "pre-existing true flag cleared on IPv6 packet");
     sbufDestroy(buf);
@@ -640,7 +640,7 @@ static void testRejectionAndMalformedPackets(void)
     memoryCopy(before_trunc, raw, 10);
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), before_trunc, 10), "truncated packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "truncated packet modified checksum flag");
     require(forwarded_upstream == 1 && forwarded_downstream == 0, "truncated packet forwarding failed");
@@ -652,7 +652,7 @@ static void testRejectionAndMalformedPackets(void)
     memoryZero(raw, 10);
     sbufSetRecalculateChecksum(buf, true);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), before_trunc, 10), "truncated packet was modified");
     require(sbufGetRecalculateChecksum(buf), "pre-existing true flag cleared on truncated packet");
     sbufDestroy(buf);
@@ -666,7 +666,7 @@ static void testRejectionAndMalformedPackets(void)
     memoryCopy(sbufGetMutablePtr(before_tcp), sbufGetRawPtr(buf), 60);
 
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before_tcp), 60), "malformed TCP packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "malformed TCP packet modified checksum flag");
     require(forwarded_upstream == 1 && forwarded_downstream == 0 && forwarded_line == line && forwarded_buffer == buf,
@@ -678,7 +678,7 @@ static void testRejectionAndMalformedPackets(void)
     TCPH_HDRLEN_FLAGS_SET(tcph, 4, TCP_ACK);
     sbufSetRecalculateChecksum(buf, true);
     resetForwardingRecord();
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before_tcp), 60), "malformed TCP packet was modified");
     require(sbufGetRecalculateChecksum(buf), "pre-existing true flag cleared on malformed TCP packet");
     require(forwarded_upstream == 1 && forwarded_downstream == 0 && forwarded_line == line && forwarded_buffer == buf,
@@ -695,7 +695,7 @@ static void testRejectionAndMalformedPackets(void)
     memoryCopy(sbufGetMutablePtr(before_udp), sbufGetRawPtr(buf), 60);
 
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before_udp), 60), "malformed UDP packet was modified");
     require(! sbufGetRecalculateChecksum(buf), "malformed UDP packet modified checksum flag");
     require(forwarded_downstream == 1 && forwarded_upstream == 0 && forwarded_line == line && forwarded_buffer == buf,
@@ -707,7 +707,7 @@ static void testRejectionAndMalformedPackets(void)
     udph->len = lwip_htons(4);
     sbufSetRecalculateChecksum(buf, true);
     resetForwardingRecord();
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
     require(memoryEqual(sbufGetRawPtr(buf), sbufGetRawPtr(before_udp), 60), "malformed UDP packet was modified");
     require(sbufGetRecalculateChecksum(buf), "pre-existing true flag cleared on malformed UDP packet");
     require(forwarded_downstream == 1 && forwarded_upstream == 0 && forwarded_line == line && forwarded_buffer == buf,

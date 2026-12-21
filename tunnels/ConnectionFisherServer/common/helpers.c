@@ -44,6 +44,6 @@ sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbu
     bufferstreamDestroy(&ls->in_stream);
     ls->in_stream      = (buffer_stream_t) {0};
     ls->probe_received = true;
-    tunnelPrevDownStreamPayload(t, l, connectionfisherserverMakeReply(l));
+    tunnelPrevDownstreamPayload(t, l, connectionfisherserverMakeReply(l));
     return body;
 }

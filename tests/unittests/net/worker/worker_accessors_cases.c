@@ -21,6 +21,8 @@ void testAccessorsOnOwningWorker(void)
 #endif
     require(getCurrentWorkerContextPool() == getWorkerContextPool(0), "current context pool is not worker 0's");
     require(getCurrentWorkerLoop() == getWorkerLoop(0), "current loop is not worker 0's");
+    require(wloopGetThreadID(getCurrentWorkerLoop()) == (long) getTID(), "loop recorded the wrong thread ID");
+    require(wloopGetWID(getCurrentWorkerLoop()) == 0, "loop recorded the wrong worker ID");
     require(getLoopWorkerWID(getWorkerLoop(0)) == 0, "getLoopWorkerWID() did not resolve worker 0");
 
     // Another event worker's resources are reachable by explicit id only, and
@@ -224,14 +226,15 @@ void testLineResolverRejectsForeignCallers(void)
     require(lineResolveDomainAsync(&foreign_line, "example.invalid", probeLineDnsResult, NULL, NULL) ==
                 ARES_ENOTINITIALIZED,
             "line resolver accepted a foreign worker");
-    require(atomicLoadU32Relaxed(&foreign_line.refc) == 1, "rejected line resolve leaked a line reference");
+    require(atomicLoadU32Relaxed(&foreign_line.allocation_refs) == 1, "rejected line resolve leaked a line reference");
 
     line_t unregistered_line;
     testRawLineInit(&unregistered_line, getWorkersCount());
     require(lineResolveDomainAsync(&unregistered_line, "example.invalid", probeLineDnsResult, NULL, NULL) ==
                 ARES_ENOTINITIALIZED,
             "line resolver accepted a line owned by the out-of-range identity");
-    require(atomicLoadU32Relaxed(&unregistered_line.refc) == 1, "rejected line resolve leaked a line reference");
+    require(atomicLoadU32Relaxed(&unregistered_line.allocation_refs) == 1,
+            "rejected line resolve leaked a line reference");
 }
 
 // ---------------------------------------------------------------------------

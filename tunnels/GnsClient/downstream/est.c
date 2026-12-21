@@ -1,6 +1,6 @@
 #include "GnsClient/structure.h"
 
-void gnsclientTunnelDownStreamEst(tunnel_t *t, line_t *line)
+void gnsclientTunnelDownstreamEst(tunnel_t *t, line_t *line)
 {
     gnsEndpointCarrierEst(t, line);
 }

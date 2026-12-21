@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void kcpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void kcpserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind == kKcpServerCarrier && ls->carrier != NULL);

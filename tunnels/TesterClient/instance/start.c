@@ -58,7 +58,7 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
         ls->request_send_scheduled = true;
     }
 
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
+    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t))
     {
         if (ts->packet_mode)
         {

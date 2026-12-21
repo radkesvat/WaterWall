@@ -31,7 +31,7 @@ static void resumeService(void *user)
     if (carrier->transport_paused || kcpSessionIsPressured(session->engine))
         return;
     session->service_paused = false;
-    tunnelNextUpStreamResume(carrier->tunnel, session->service);
+    tunnelNextUpstreamResume(carrier->tunnel, session->service);
 }
 
 static void deliverServicePressure(kcpserver_session_t *session, bool paused)
@@ -48,7 +48,7 @@ static void deliverServicePressure(kcpserver_session_t *session, bool paused)
         return;
     }
     session->service_paused = true;
-    tunnelNextUpStreamPause(carrier->tunnel, service);
+    tunnelNextUpstreamPause(carrier->tunnel, service);
 }
 
 void kcpserverSessionPressure(void *user, bool paused)
@@ -65,7 +65,7 @@ void kcpserverStartService(kcpserver_session_t *session)
     kcpserver_carrier_t *carrier = session->carrier;
     kcp_session_t       *engine  = session->engine;
     /* CONFIRM runs on the carrier. Service Init queues ahead of pressure and data. */
-    tunnelNextUpStreamInit(carrier->tunnel, session->service);
+    tunnelNextUpstreamInit(carrier->tunnel, session->service);
     if (carrier->transport_paused || kcpSessionIsPressured(engine))
     {
         deliverServicePressure(session, true);

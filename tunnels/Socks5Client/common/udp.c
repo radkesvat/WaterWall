@@ -29,7 +29,7 @@ bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, so
         return false;
     }
 
-    tunnelNextUpStreamPayload(t, application_ls->udp_line, buf);
+    tunnelNextUpstreamPayload(t, application_ls->udp_line, buf);
     return true;
 }
 
@@ -52,9 +52,9 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
     application_ls->udp_line = udp_l;
 
     application_ls->phase = kSocks5ClientPhaseEstablished;
-    tunnelNextUpStreamInit(t, udp_l);
+    tunnelNextUpstreamInit(t, udp_l);
     if (application_ls->prev_paused)
-        tunnelNextUpStreamPause(t, udp_l);
+        tunnelNextUpstreamPause(t, udp_l);
     const socks5client_tstate_t *ts = tunnelGetState(t);
     if (ts->verbose)
         LOGD("Socks5Client: SOCKS5 UDP association completed");
@@ -69,7 +69,7 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
     socks5client_lstate_t *control_ls = lineGetState(control_l, t);
     setLineProtocol(control_l, IP_PROTO_TCP);
     ls->control_line = control_l;
-    tunnelNextUpStreamInit(t, control_l);
+    tunnelNextUpstreamInit(t, control_l);
     socks5clientSendGreeting(t, control_l, control_ls);
 }
 
@@ -112,6 +112,6 @@ bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lsta
     }
 
     sbufShiftRight(buf, 3 + source.consumed);
-    tunnelPrevDownStreamPayload(t, application_l, buf);
+    tunnelPrevDownstreamPayload(t, application_l, buf);
     return true;
 }

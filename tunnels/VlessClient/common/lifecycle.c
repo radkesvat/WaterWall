@@ -61,7 +61,7 @@ void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t ori
     if (! direct)
         return;
     if (origin == kVlessClientCloseFromPrev)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     else
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }

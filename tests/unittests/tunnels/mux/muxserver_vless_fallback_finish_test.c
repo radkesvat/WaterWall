@@ -75,9 +75,9 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->vless);
     muxserverTestBind(fixture->mux);
-    fixture->vless->fnInitU    = vlessserverTunnelUpStreamInit;
-    fixture->vless->fnPayloadU = vlessserverTunnelUpStreamPayload;
-    fixture->vless->fnFinU     = vlessserverTunnelUpStreamFinish;
+    fixture->vless->fnInitU    = vlessserverTunnelUpstreamInit;
+    fixture->vless->fnPayloadU = vlessserverTunnelUpstreamPayload;
+    fixture->vless->fnFinishU  = vlessserverTunnelUpstreamFinish;
     configureMux(fixture);
 
     fixture->fallback.node                    = fixture->vless;
@@ -96,9 +96,9 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
         (tunnel_t *[]) {fixture->prev, fixture->mux, fixture->vless, fixture->fallback.fallback}, 4, false);
     fixture->parent = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, fixture->parent);
+    tunnelNextUpstreamInit(fixture->prev, fixture->parent);
     sbuf_t *open = muxControlFrame(fixture->mux, fixture->parent, kTestChildCid, kMuxFlagOpen, false);
-    tunnelNextUpStreamPayload(fixture->prev, fixture->parent, open);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->parent, open);
     muxTestSettle();
     muxserver_lstate_t *child = muxFindChildByConnectionId(lineGetState(fixture->parent, fixture->mux), kTestChildCid);
     twfRequire(child && lineCanStartWork(child->l, fixture->vless), "service Init failed");
@@ -114,7 +114,7 @@ static void queueFallbackFifo(muxserver_vless_fixture_t *fixture)
     {
         sbuf_t *frame = fallbackFinishMakePayload(fixture->env.pool, parts[i]);
         muxMakeMuxFrame(frame, kTestChildCid, kMuxFlagData);
-        tunnelNextUpStreamPayload(fixture->prev, fixture->parent, frame);
+        tunnelNextUpstreamPayload(fixture->prev, fixture->parent, frame);
     }
     twfRequire(fixture->fallback.init_calls == 1 && fixture->fallback.payload_calls == 0,
                "fallback did not retain both frames for delayed replay");

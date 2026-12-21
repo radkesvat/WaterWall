@@ -2,7 +2,7 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-void tcplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
 
     tcplistener_tstate_t *ts = tunnelGetState(t);

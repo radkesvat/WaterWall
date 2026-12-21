@@ -30,17 +30,17 @@ WW_EXPORT void         encryptionserverTunnelDestroy(tunnel_t *t, const ww_lifec
 WW_EXPORT tunnel_t    *encryptionserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t encryptionserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void encryptionserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void encryptionserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void encryptionserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void encryptionserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void encryptionserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void encryptionserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void encryptionserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void encryptionserverLinestateInitialize(encryptionserver_lstate_t *ls, buffer_pool_t *pool, bool datagram);
 void encryptionserverLinestateDestroy(tunnel_t *t, line_t *l);
 
 void encryptionserverTunnelstateDestroy(encryptionserver_tstate_t *ts);
 
-void encryptionserverPacketUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void encryptionserverPacketDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void encryptionserverPacketUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void encryptionserverPacketDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

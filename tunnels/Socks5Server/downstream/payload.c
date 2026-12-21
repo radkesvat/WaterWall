@@ -3,7 +3,7 @@
 #include "loggers/network_logger.h"
 #include "net/datagram_peer.h"
 
-void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5serverRequireCurrentLineWorker(l, "downstream Payload");
     socks5server_lstate_t *ls = lineGetState(l, t);
@@ -57,7 +57,7 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
-        tunnelPrevDownStreamPayload(t, client_l, buf);
+        tunnelPrevDownstreamPayload(t, client_l, buf);
         return;
     }
 
@@ -75,5 +75,5 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

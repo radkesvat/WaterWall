@@ -67,18 +67,18 @@ WW_EXPORT api_result_t realityclientTunnelApi(tunnel_t *instance, sbuf_t *messag
 
 void realityclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void realityclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void realityclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void realityclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void realityclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void realityclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void realityclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void realityclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void realityclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void realityclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
+void realityclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void realityclientHandshakeReady(tunnel_t *t, line_t *l);
-void realityclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void realityclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void realityclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void realityclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void realityclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void realityclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void realityclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void realityclientLinestateInitialize(realityclient_lstate_t *ls, buffer_pool_t *pool);
 void realityclientLinestateDestroy(realityclient_lstate_t *ls);

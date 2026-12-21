@@ -12,7 +12,7 @@ typedef enum socks5_input_result_e
 /* Publish phase and identity before queueing each successful reply. */
 static socks5_input_result_t sendControlReply(tunnel_t *t, line_t *l, sbuf_t *reply)
 {
-    tunnelPrevDownStreamPayload(t, l, reply);
+    tunnelPrevDownstreamPayload(t, l, reply);
     return kSocks5InputAdvanced;
 }
 

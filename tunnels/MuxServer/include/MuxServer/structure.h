@@ -102,17 +102,17 @@ void muxserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void muxserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void muxserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void muxserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void muxserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void muxserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void muxserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void muxserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void muxserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void muxserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void muxserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void muxserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void muxserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void muxserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void muxserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void muxserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);

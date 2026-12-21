@@ -14,9 +14,9 @@ enum
  * wait at the dispatcher, even during pairing and service retirement. */
 typedef struct http_receive_s
 {
-    sbuf_t           *active;
-    tunnel_feedback_t wake;
-    bool              draining, held, paused, paired_prefix;
+    sbuf_t                *active;
+    tunnel_feedback_wait_t wake;
+    bool                   draining, held, paused, paired_prefix;
 } http_receive_t;
 
 typedef enum http_receive_result_e

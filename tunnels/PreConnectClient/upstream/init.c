@@ -7,11 +7,11 @@ static void openDirectly(tunnel_t *t, line_t *application)
     /* Input submitted during next Init waits for the transparent relay. */
     preconnectclient_lstate_t *ls = lineGetState(application, t);
     *ls                           = (preconnectclient_lstate_t) {.direct = true};
-    tunnelNextUpStreamInit(t, application);
+    tunnelNextUpstreamInit(t, application);
     tunnelMakeTransparent(t, application, preconnectclientLinestateDestroy);
 }
 
-void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     /* A pre-opened socket cannot honor a destination pin or retroactively
      * enable the connector's fallback close policy. */
@@ -34,7 +34,7 @@ void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         preconnectclient_spare_t *next = spare->ready_next;
         if (spare->idle_handle->expire_at_ms <= getHRTimeUs() / 1000U)
             preconnectclientExpireUnusedSpare(spare);
-        else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasFeedback(spare->carrier) &&
+        else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasRunnableEntries(spare->carrier) &&
                  pool->open_feedback.line != spare->carrier)
         {
             addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);

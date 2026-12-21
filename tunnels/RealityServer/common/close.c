@@ -17,7 +17,7 @@ static void realityserverSendAlert(tunnel_t *t, line_t *l, uint8_t alert)
         frame = realityserverEncryptFrame(t, l, kRealityV2RecordKindAlert, alert_bytes, sizeof(alert_bytes));
     memoryZero(alert_bytes, sizeof(alert_bytes));
     if (frame != NULL)
-        tunnelPrevDownStreamPayload(t, l, frame);
+        tunnelPrevDownstreamPayload(t, l, frame);
 }
 
 static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert)
@@ -63,7 +63,7 @@ void realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l)
     const bool protected = ls->protected_init_sent;
     realityserverCleanup(t, l);
     if (protected)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
 }
 
 void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)
@@ -75,5 +75,5 @@ void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)
         realityserverSendAlert(t, l, kRealityV2AlertCloseNotify);
     }
     realityserverCleanup(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

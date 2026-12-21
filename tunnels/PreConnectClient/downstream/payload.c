@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     preconnectclient_lstate_t *ls    = lineGetState(l, t);
     preconnectclient_spare_t  *spare = ls->spare;
@@ -19,7 +19,7 @@ void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
             tunnelBlockDownstreamPayload(t, l);
             preconnectclientAwaitDelivery(spare);
         }
-        tunnelPrevDownStreamPayload(t, spare->application, buf);
+        tunnelPrevDownstreamPayload(t, spare->application, buf);
         return;
     }
 

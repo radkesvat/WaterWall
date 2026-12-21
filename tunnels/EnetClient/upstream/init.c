@@ -1,6 +1,6 @@
 #include "EnetClient/structure.h"
 
-void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
+void enetclientTunnelUpstreamInit(tunnel_t *t, line_t *application)
 {
     if (! enetEndpointPrepareInit(t, application))
     {

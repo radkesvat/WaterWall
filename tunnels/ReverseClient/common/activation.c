@@ -77,7 +77,7 @@ static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
     {
         activation->source_held = true;
         if (! activation->destination_paused)
-            tunnelNextUpStreamPause(pair->t, pair->transport_line);
+            tunnelNextUpstreamPause(pair->t, pair->transport_line);
     }
 }
 
@@ -106,7 +106,7 @@ static void replay(void *userdata)
             reverseclientClosePair(pair, kReverseClientCloseInternal);
             break;
         }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(destination) ||
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(destination) ||
             (transport && ! tunnelDispatchCanStartBatch(transport)))
         {
             reverseclientScheduleWake(pair);
@@ -115,14 +115,14 @@ static void replay(void *userdata)
         if (! transport && pair->destination_read_paused)
         {
             pair->destination_read_paused = false;
-            tunnelNextUpStreamResume(t, destination);
+            tunnelNextUpstreamResume(t, destination);
             continue;
         }
         if (pair->pending_destination_pause)
         {
             pair->pending_destination_pause = false;
             pair->destination_read_paused   = true;
-            tunnelNextUpStreamPause(t, destination);
+            tunnelNextUpstreamPause(t, destination);
             continue;
         }
         if (tunnelPayloadPending(destination, true))
@@ -139,7 +139,7 @@ static void replay(void *userdata)
             else if (activation->source_held && ! activation->destination_paused)
             {
                 activation->source_held = false;
-                tunnelNextUpStreamResume(t, transport);
+                tunnelNextUpstreamResume(t, transport);
             }
             break;
         }
@@ -159,7 +159,7 @@ static void replay(void *userdata)
         else
             buf = tunnelPopStreamPiece(destination, true, &activation->pending);
         bytes += sbufGetLength(buf);
-        tunnelNextUpStreamPayload(t, destination, buf);
+        tunnelNextUpstreamPayload(t, destination, buf);
     }
 }
 
@@ -196,7 +196,7 @@ static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
     activation->dispatching     = true;
     pair->destination_init_sent = true;
     const reverseclient_tstate_t *ts = tunnelGetState(t);
-    tunnelSelectUpStreamInit(t, destination, ts->destination_entry);
+    tunnelSelectUpstreamInit(t, destination, ts->destination_entry);
     reverseclientScheduleWake(pair);
 }
 

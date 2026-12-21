@@ -428,7 +428,7 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
          * Provider close can reclaim the endpoint during Init. */
         const udplistener_dynamic_endpoint_handle_t handle = ep->handle;
         ep->line = line;
-        if (! lineCallWithRef(line, tunnelNextUpStreamInit, listener))
+        if (! lineCallWithRef(line, tunnelNextUpstreamInit, listener))
         {
             udplistenerRecycleDynamicBuffer(callback_pool, buf);
             return;

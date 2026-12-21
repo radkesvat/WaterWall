@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void bgp4serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void bgp4serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -13,5 +13,5 @@ void bgp4serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     bgp4server_lstate_t *ls = lineGetState(l, t);
     bgp4serverLinestateInitialize(ls, l, tunnelGetChain(t)->supports_splice);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

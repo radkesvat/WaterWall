@@ -1,7 +1,7 @@
 #include "APIServer/structure.h"
 #include "loggers/network_logger.h"
 
-void apiserverUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+void apiserverUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
     apiserver_lstate_t *ls = lineGetState(line, t);
     apiserver_tstate_t *ts = tunnelGetState(t);

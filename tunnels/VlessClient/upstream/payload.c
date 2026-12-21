@@ -2,7 +2,7 @@
 
 /* Each accepted payload is submitted in order, including through Pause.
  * There is no application FIFO or Est gate: the transport owns connecting writes. */
-void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void vlessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessclient_lstate_t *ls     = lineGetState(l, t);
     uint32_t              length = sbufGetLength(buf);
@@ -29,5 +29,5 @@ void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         assert(t->node->required_padding_left >= kVlessUdpHeaderLen);
         buf = vlessPrependUdpHeader(lineGetBufferPool(l), buf);
     }
-    tunnelNextUpStreamPayload(t, next, buf);
+    tunnelNextUpstreamPayload(t, next, buf);
 }

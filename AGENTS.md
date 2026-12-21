@@ -78,8 +78,8 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    when simplifying code. Fix violations at their source. Avoid checks that
    exist solely to accommodate a violation.
 3. Upstream goes toward `next`, downstream toward `prev`. Use
-   `tunnelNextUpStream*` / `tunnelPrevDownStream*` for neighbors and
-   `tunnelUpStream*` / `tunnelDownStream*` for resolved targets. Never invoke
+   `tunnelNextUpstream*` / `tunnelPrevDownstream*` for neighbors and
+   `tunnelUpstream*` / `tunnelDownstream*` for resolved targets. Never invoke
    or capture flow callback fields directly. Transform role never reverses flow.
 4. On normal lines send `Init` only upstream and `Est` only downstream. Only
    worker packet lines allow the reverse directions. Initialize per-line

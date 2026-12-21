@@ -40,14 +40,14 @@ static void signalProducer(tunnel_t *t, line_t *wire, bool upstream, bool paused
     if (upstream)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, wire);
+            tunnelPrevDownstreamPause(t, wire);
         else
-            tunnelPrevDownStreamResume(t, wire);
+            tunnelPrevDownstreamResume(t, wire);
     }
     else if (paused)
-        tunnelNextUpStreamPause(t, wire);
+        tunnelNextUpstreamPause(t, wire);
     else
-        tunnelNextUpStreamResume(t, wire);
+        tunnelNextUpstreamResume(t, wire);
 }
 
 void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool paused,
@@ -71,9 +71,9 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
         return kHttpReceiveReady;
     /* Finish one bounded input batch even under Pause. It can contain the
      * control frame which lets the opposite direction make progress. */
-    const unsigned quantum = kTunnelPayloadHandoff / kHttpReceiveSliceBytes;
+    const unsigned quantum = kTunnelPayloadHandoffBytes / kHttpReceiveSliceBytes;
     if (! receive->held && ! tunnelPayloadShouldYield(target, upstream) &&
-        (! more || (slices < quantum && linePendingDispatchCount(target) < quantum)))
+        (! more || (slices < quantum && lineRunnableEventCount(target) < quantum)))
         return kHttpReceiveReady;
     if ((! more || (! receive->paused && slices < quantum)) && ! tunnelDeliveryPending(target, upstream))
         return kHttpReceiveReady;

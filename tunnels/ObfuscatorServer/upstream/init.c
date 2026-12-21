@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void obfuscatorserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void obfuscatorserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     /* Packet lines carry no per-connection receive state. */
     if (! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
@@ -15,5 +15,5 @@ void obfuscatorserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
         obfuscatorserverLinestateInitialize(lineGetState(l, t), l);
     }
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

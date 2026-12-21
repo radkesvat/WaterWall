@@ -133,7 +133,7 @@ input triggers a flush during ACK-only retention.
 - `KcpClient` is intended to be paired with `KcpServer`.
 - FEC must be enabled on both peers with matching shard settings.
 - The next node should preserve datagram boundaries.
-- `UpStreamEst` and `DownStreamInit` are disabled in the current implementation.
+- `UpstreamEst` and `DownstreamInit` are disabled in the current implementation.
 
 ## Implementation details
 

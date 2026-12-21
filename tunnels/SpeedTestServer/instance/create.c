@@ -11,16 +11,16 @@ tunnel_t *speedtestserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &speedtestserverTunnelUpStreamInit;
-    t->fnFinU     = &speedtestserverTunnelUpStreamFinish;
-    t->fnPayloadU = &speedtestserverTunnelUpStreamPayload;
-    t->fnPauseU   = &speedtestserverTunnelUpStreamPause;
-    t->fnResumeU  = &speedtestserverTunnelUpStreamResume;
-    t->fnEstD     = &speedtestserverTunnelDownStreamEst;
-    t->fnFinD     = &speedtestserverTunnelDownStreamFinish;
-    t->fnPayloadD = &speedtestserverTunnelDownStreamPayload;
-    t->fnPauseD   = &speedtestserverTunnelDownStreamPause;
-    t->fnResumeD  = &speedtestserverTunnelDownStreamResume;
+    t->fnInitU    = &speedtestserverTunnelUpstreamInit;
+    t->fnFinishU  = &speedtestserverTunnelUpstreamFinish;
+    t->fnPayloadU = &speedtestserverTunnelUpstreamPayload;
+    t->fnPauseU   = &speedtestserverTunnelUpstreamPause;
+    t->fnResumeU  = &speedtestserverTunnelUpstreamResume;
+    t->fnEstD     = &speedtestserverTunnelDownstreamEst;
+    t->fnFinishD  = &speedtestserverTunnelDownstreamFinish;
+    t->fnPayloadD = &speedtestserverTunnelDownstreamPayload;
+    t->fnPauseD   = &speedtestserverTunnelDownstreamPause;
+    t->fnResumeD  = &speedtestserverTunnelDownstreamResume;
 
     t->onPrepare = &speedtestserverTunnelOnPrepair;
 

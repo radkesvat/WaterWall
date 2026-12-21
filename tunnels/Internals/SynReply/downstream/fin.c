@@ -1,8 +1,8 @@
 #include "interface.h"
 
-void synreplyTunnelDownStreamFinish(tunnel_t *t, line_t *line)
+void synreplyTunnelDownstreamFinish(tunnel_t *t, line_t *line)
 {
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), line));
     tunnelBypassLine(t, line);
-    tunnelPrevDownStreamFinish(t, line);
+    tunnelPrevDownstreamFinish(t, line);
 }

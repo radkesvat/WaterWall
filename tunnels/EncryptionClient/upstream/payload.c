@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void encryptionclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     encryptionclient_lstate_t       *ls            = lineGetState(l, t);
     const encryptionclient_tstate_t *ts            = tunnelGetState(t);
@@ -30,7 +30,7 @@ void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 tunnelCloseFrom(t, l, encryptionclientLinestateDestroy);
                 return;
             }
-            tunnelNextUpStreamPayload(t, l, frame);
+            tunnelNextUpstreamPayload(t, l, frame);
         }
         return;
     }
@@ -44,5 +44,5 @@ void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }

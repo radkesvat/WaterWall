@@ -32,16 +32,16 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
 
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
 
-    t->fnInitU         = &connectionfisherclientTunnelUpStreamInit;
-    t->fnFinU          = &connectionfisherclientTunnelUpStreamFinish;
-    t->fnPayloadU      = &connectionfisherclientTunnelUpStreamPayload;
-    t->fnPauseU        = &connectionfisherclientTunnelUpStreamPause;
-    t->fnResumeU       = &connectionfisherclientTunnelUpStreamResume;
-    t->fnEstD          = &connectionfisherclientTunnelDownStreamEst;
-    t->fnFinD          = &connectionfisherclientTunnelDownStreamFinish;
-    t->fnPayloadD      = &connectionfisherclientTunnelDownStreamPayload;
-    t->fnPauseD        = &connectionfisherclientTunnelDownStreamPause;
-    t->fnResumeD       = &connectionfisherclientTunnelDownStreamResume;
+    t->fnInitU         = &connectionfisherclientTunnelUpstreamInit;
+    t->fnFinishU       = &connectionfisherclientTunnelUpstreamFinish;
+    t->fnPayloadU      = &connectionfisherclientTunnelUpstreamPayload;
+    t->fnPauseU        = &connectionfisherclientTunnelUpstreamPause;
+    t->fnResumeU       = &connectionfisherclientTunnelUpstreamResume;
+    t->fnEstD          = &connectionfisherclientTunnelDownstreamEst;
+    t->fnFinishD       = &connectionfisherclientTunnelDownstreamFinish;
+    t->fnPayloadD      = &connectionfisherclientTunnelDownstreamPayload;
+    t->fnPauseD        = &connectionfisherclientTunnelDownstreamPause;
+    t->fnResumeD       = &connectionfisherclientTunnelDownstreamResume;
     t->onWorkerQuiesce = &connectionfisherclientQuiesceDrains;
     t->onWorkerStop    = &connectionfisherclientStopDrains;
 

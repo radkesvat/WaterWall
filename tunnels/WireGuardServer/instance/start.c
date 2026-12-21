@@ -20,7 +20,7 @@ static void packetInit(void *worker, void *arg1, void *arg2, void *arg3)
     if (! atomicLoad(&state->dispatch.open))
         return;
     line_t *line = tunnelchainGetWorkerPacketLine(t->chain, ((worker_t *) worker)->wid);
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
 }
 
 void wireguardserverTunnelOnStart(tunnel_t *t)

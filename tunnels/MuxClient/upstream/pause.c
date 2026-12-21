@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void muxclientTunnelUpStreamPause(tunnel_t *t, line_t *child_l)
+void muxclientTunnelUpstreamPause(tunnel_t *t, line_t *child_l)
 {
     muxclient_tstate_t *ts_shutdown = tunnelGetState(t);
     if (muxclientAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))

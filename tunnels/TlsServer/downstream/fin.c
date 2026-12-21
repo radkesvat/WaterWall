@@ -1,13 +1,13 @@
 #include "structure.h"
 
-void tlsserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void tlsserverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
     if (ls->fallback_mode)
     {
         tlsserverLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
         return;
     }
 

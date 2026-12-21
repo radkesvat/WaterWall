@@ -60,19 +60,19 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
 
     streamtopackets_tstate_t *ts = tunnelGetState(t);
 
-    t->fnInitU    = &streamtopacketsTunnelUpStreamInit;
-    t->fnEstU     = &streamtopacketsTunnelUpStreamEst;
-    t->fnFinU     = &streamtopacketsTunnelUpStreamFinish;
-    t->fnPayloadU = &streamtopacketsTunnelUpStreamPayload;
-    t->fnPauseU   = &streamtopacketsTunnelUpStreamPause;
-    t->fnResumeU  = &streamtopacketsTunnelUpStreamResume;
+    t->fnInitU    = &streamtopacketsTunnelUpstreamInit;
+    t->fnEstU     = &streamtopacketsTunnelUpstreamEst;
+    t->fnFinishU  = &streamtopacketsTunnelUpstreamFinish;
+    t->fnPayloadU = &streamtopacketsTunnelUpstreamPayload;
+    t->fnPauseU   = &streamtopacketsTunnelUpstreamPause;
+    t->fnResumeU  = &streamtopacketsTunnelUpstreamResume;
 
-    t->fnInitD    = &streamtopacketsTunnelDownStreamInit;
-    t->fnEstD     = &streamtopacketsTunnelDownStreamEst;
-    t->fnFinD     = &streamtopacketsTunnelDownStreamFinish;
-    t->fnPayloadD = &streamtopacketsTunnelDownStreamPayload;
-    t->fnPauseD   = &streamtopacketsTunnelDownStreamPause;
-    t->fnResumeD  = &streamtopacketsTunnelDownStreamResume;
+    t->fnInitD    = &streamtopacketsTunnelDownstreamInit;
+    t->fnEstD     = &streamtopacketsTunnelDownstreamEst;
+    t->fnFinishD  = &streamtopacketsTunnelDownstreamFinish;
+    t->fnPayloadD = &streamtopacketsTunnelDownstreamPayload;
+    t->fnPauseD   = &streamtopacketsTunnelDownstreamPause;
+    t->fnResumeD  = &streamtopacketsTunnelDownstreamResume;
 
     t->onStart          = &streamtopacketsTunnelOnStart;
     t->onQuiesceRequest = &streamtopacketsTunnelOnQuiesceRequest;

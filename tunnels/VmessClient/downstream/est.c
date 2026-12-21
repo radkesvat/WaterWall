@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void vmessclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void vmessclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
 

@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxserverTunnelDownStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
+void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
 {
     muxserver_tstate_t *ts = tunnelGetState(t);
     // Neighbours may flush final bytes before Finish while this worker is draining.

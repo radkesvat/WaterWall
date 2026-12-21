@@ -315,7 +315,8 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
     const size_t length = sbufGetLength(buffer);
     if (! shaper->externally_paused && ! shaper->locally_paused && ! shaper->handoff &&
         trafficshaperPending(shaper) == 0 &&
-        (shaper->line->is_packet_line || tunnelNextPayloadFits(shaper->owner, shaper->line, shaper->upstream, buffer)))
+        (shaper->line->is_packet_line ||
+         tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, buffer)))
     {
         traffic_shaper_preview_t preview = shaper->ops->preview(shaper->context, length, false);
         if (preview.reject)
@@ -489,7 +490,7 @@ sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes)
              shaper->retained_cost.bytes);
         return NULL;
     }
-    if (! tunnelNextPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate))
+    if (! tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate))
         return NULL;
     sbuf_t *buffer    = shaper->candidate;
     shaper->candidate = NULL;
@@ -513,11 +514,11 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
     // A gate can outlive runnable feedback. Keep the FIFO and local
     // hold, and yield the user's fair turn. Earlier gates on this line
     // may depend on our own progress, so wait only for the next receiver.
-    if (! shaper->line->is_packet_line && tunnelNextPayloadBlocked(shaper->owner, shaper->line, shaper->upstream))
+    if (! shaper->line->is_packet_line && tunnelNeighborPayloadBlocked(shaper->owner, shaper->line, shaper->upstream))
     {
         shaper->handoff = memoryAllocateZero(sizeof(*shaper->handoff));
         trafficshaperNotify(shaper);
-        if (! tunnelAfterNextPayload(
+        if (! tunnelAfterNeighborGateClears(
                 shaper->owner, shaper->line, shaper->upstream, shaper->handoff, trafficshaperReceiverReady, shaper))
             trafficshaperClose(shaper);
         return;
@@ -546,7 +547,7 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
     }
     size_t bytes = min(preview.bytes, length);
     if (! shaper->line->is_packet_line && shaper->mode == kTrafficShaperStream)
-        bytes = MIN_SIZE(bytes, kTunnelPayloadHandoff);
+        bytes = MIN_SIZE(bytes, kTunnelPayloadHandoffBytes);
     if ((bytes == 0 && length != 0) || preview.retry_ms != 0 ||
         (shaper->mode == kTrafficShaperDatagram && bytes != length))
     {
@@ -556,7 +557,7 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
     }
     if (! trafficshaperPrepareCandidate(shaper, bytes) ||
         (! shaper->line->is_packet_line &&
-         ! tunnelNextPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate)))
+         ! tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate)))
     {
         trafficshaperClose(shaper);
         return;

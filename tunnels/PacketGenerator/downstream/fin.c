@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetgeneratorTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void packetgeneratorTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     packetgenerator_tstate_t *state = tunnelGetState(t);
     tunnel_chain_t        *chain = tunnelGetChain(t);

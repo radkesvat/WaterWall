@@ -221,7 +221,7 @@ static void sinkPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (sink->destructive)
     {
-        lineDestroy(l);
+        lineReleaseUnregistered(l);
     }
 }
 
@@ -436,11 +436,11 @@ static void sendLocal(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf)
     const wid_t previous = tosSetCurrentWorker(wid);
     if (fixture->server)
     {
-        tunnelPrevDownStreamPayload(fixture->next, fixture->packet_lines[wid], buf);
+        tunnelPrevDownstreamPayload(fixture->next, fixture->packet_lines[wid], buf);
     }
     else
     {
-        tunnelNextUpStreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
+        tunnelNextUpstreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
     }
     discard tosSetCurrentWorker(previous);
 }
@@ -450,11 +450,11 @@ static void sendInbound(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf)
     const wid_t previous = tosSetCurrentWorker(wid);
     if (fixture->server)
     {
-        tunnelNextUpStreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
+        tunnelNextUpstreamPayload(fixture->prev, fixture->packet_lines[wid], buf);
     }
     else
     {
-        tunnelPrevDownStreamPayload(fixture->next, fixture->packet_lines[wid], buf);
+        tunnelPrevDownstreamPayload(fixture->next, fixture->packet_lines[wid], buf);
     }
     discard tosSetCurrentWorker(previous);
 }
@@ -731,13 +731,13 @@ static void caseForeignWorkerAdmissionIrrelevant(flow_fixture_t *fixture)
     resetSinks(fixture);
     sbuf_t *request = makeTransportPacket(fixture->packet_lines[0], IP_PROTO_TCP, 2);
     wrapPeerRequest(fixture, request, 3000);
-    const unsigned references = atomicLoadU32Relaxed(&fixture->packet_lines[2]->refc);
+    const unsigned references = atomicLoadU32Relaxed(&fixture->packet_lines[2]->allocation_refs);
     workerMessagesCloseAdmission(&fixture->env.workers[2]);
     sendInbound(fixture, 0, request);
     tosPumpWorker(&fixture->env, 2);
     twfRequireEqualU32(decodedInnerSink(fixture)->count, 1, "unrelated worker admission blocked decoded delivery");
     twfRequire(decodedInnerSink(fixture)->packets[0].wid == 0, "decoder used the unrelated flow-hash worker");
-    twfRequireEqualU32(atomicLoadU32Relaxed(&fixture->packet_lines[2]->refc),
+    twfRequireEqualU32(atomicLoadU32Relaxed(&fixture->packet_lines[2]->allocation_refs),
                        references,
                        "decoded delivery borrowed an unrelated worker packet-line reference");
     twfRequire(workerMessagesOpenAdmission(&fixture->env.workers[2]), "could not reopen test worker admission");
@@ -984,7 +984,7 @@ static void caseGeneratedReplySuccessfulReentry(flow_fixture_t *fixture)
 
     sbuf_t           *request    = peerRequest(fixture, fixture->packet_lines[0], 91);
     captured_packet_t captured   = captureBuffer(request);
-    const unsigned    references = atomicLoadU32Relaxed(&fixture->packet_lines[0]->refc);
+    const unsigned    references = atomicLoadU32Relaxed(&fixture->packet_lines[0]->allocation_refs);
     flow_sink_t      *reply_sink = generatedReplySink(fixture);
     reply_sink->reenter_packet   = &captured;
     reply_sink->reenter_wid      = 0;
@@ -995,7 +995,7 @@ static void caseGeneratedReplySuccessfulReentry(flow_fixture_t *fixture)
     twfRequireEqualU32(reply_sink->count, 2, "nested duplicate request did not produce the second optional reply");
     twfRequireEqualU32(decodedInnerSink(fixture)->count, 1, "reentry changed one-time inner delivery");
     twfRequire(lineIsAlive(fixture->packet_lines[0]), "successful reentry killed the worker packet line");
-    twfRequireEqualU32(atomicLoadU32Relaxed(&fixture->packet_lines[0]->refc),
+    twfRequireEqualU32(atomicLoadU32Relaxed(&fixture->packet_lines[0]->allocation_refs),
                        references,
                        "successful reentry leaked a packet-line reference");
 
@@ -1294,7 +1294,7 @@ static void caseIpOverriderComposition(flow_fixture_t *fixture)
                 sbufGetMutablePtr(packet)[echoOffset(sbufGetRawPtr(packet)) + 2U] ^= 1U;
                 sbufSetRecalculateChecksum(packet, true);
             }
-            ipoverriderApplyUpStreamPayload(overrider, fixture->packet_lines[0], packet);
+            ipoverriderApplyUpstreamPayload(overrider, fixture->packet_lines[0], packet);
             twfRequireEqualU32(fixture->next_sink->count, 1, "IpOverrider failed to forward carrier");
             const captured_packet_t carrier = fixture->next_sink->packets[0];
             resetSinks(fixture);

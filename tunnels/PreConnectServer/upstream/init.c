@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     preconnectserver_tstate_t *ts = tunnelGetState(t);
     preconnectserver_lstate_t *ls = lineGetState(l, t);

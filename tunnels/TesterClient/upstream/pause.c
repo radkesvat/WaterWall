@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void testerclientTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void testerclientTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("TesterClient: upStreamPause disabled");
+    LOGF("TesterClient: upstreamPause disabled");
     abortProgramNow(1);
 }

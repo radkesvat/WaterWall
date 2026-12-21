@@ -29,7 +29,7 @@ void ptcTaggedPacketInput(tunnel_t *t, line_t *line, sbuf_t *buf, uint64_t epoch
         lineReuseBuffer(line, buf);
         return;
     }
-    ptcTunnelUpStreamPayloadAfterAffinity(t, line, buf);
+    ptcTunnelUpstreamPayloadAfterAffinity(t, line, buf);
 }
 
 void ptcSetSourceEpochProvider(tunnel_t *t, void *context, ptc_source_epoch_fn provider)

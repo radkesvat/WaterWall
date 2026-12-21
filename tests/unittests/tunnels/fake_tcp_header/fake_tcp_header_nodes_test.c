@@ -788,7 +788,7 @@ static tunnel_t *recordingTunnel(void)
     require(t != NULL, "recording tunnel constructor");
     t->fnPayloadU = recordUp;
     t->fnPayloadD = recordDown;
-    t->fnInitU = t->fnInitD = t->fnEstU = t->fnEstD = t->fnFinU = t->fnFinD = recordUnexpected;
+    t->fnInitU = t->fnInitD = t->fnEstU = t->fnEstD = t->fnFinishU = t->fnFinishD = recordUnexpected;
     t->fnPauseU = t->fnPauseD = t->fnResumeU = t->fnResumeD = recordUnexpected;
     return t;
 }
@@ -884,9 +884,9 @@ static void testMtuDiagnostics(const node_case_t *c)
             const uint32_t recycled = twfRecycleCount();
             resetLogCapture();
             if (client == encode)
-                tunnelNextUpStreamPayload(prev, line, buf);
+                tunnelNextUpstreamPayload(prev, line, buf);
             else
-                tunnelPrevDownStreamPayload(next, line, buf);
+                tunnelPrevDownstreamPayload(next, line, buf);
             const char *expected = encode ? cases[i].outgoing_log : "packet-bytes=1501, max-carrier-bytes=1500";
             require(strstr(log_capture, expected) != NULL, "MTU drop diagnostic uses inconsistent wire sizes");
             require(twfRecycleCount() == recycled + 1, "oversized packet was not recycled");
@@ -999,9 +999,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
             const uint32_t recycled = twfRecycleCount();
             resetForwarding();
             if (upstream)
-                tunnelNextUpStreamPayload(prev, line, buf);
+                tunnelNextUpstreamPayload(prev, line, buf);
             else
-                tunnelPrevDownStreamPayload(next, line, buf);
+                tunnelPrevDownstreamPayload(next, line, buf);
             requireForwarded(upstream, line, buf);
             require(twfRecycleCount() == recycled, "successful forwarding recycled a transferred buffer");
             if (encoding)
@@ -1036,9 +1036,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
             const uint32_t refused_recycles = twfRecycleCount();
             resetForwarding();
             if (upstream)
-                tunnelNextUpStreamPayload(prev, line, buf);
+                tunnelNextUpstreamPayload(prev, line, buf);
             else
-                tunnelPrevDownStreamPayload(next, line, buf);
+                tunnelPrevDownstreamPayload(next, line, buf);
             require(forwarded_up == 0 && forwarded_down == 0 && unexpected_callbacks == 0,
                     "refused payload emitted callbacks");
             require(twfRecycleCount() == refused_recycles + 1, "refused payload was not recycled exactly once");
@@ -1064,9 +1064,9 @@ static void testPayloadCallbacks(const node_case_t *c, const char *settings)
                     const uint32_t fragment_recycles = twfRecycleCount();
                     resetForwarding();
                     if (upstream)
-                        tunnelNextUpStreamPayload(prev, line, buf);
+                        tunnelNextUpstreamPayload(prev, line, buf);
                     else
-                        tunnelPrevDownStreamPayload(next, line, buf);
+                        tunnelPrevDownstreamPayload(next, line, buf);
                     require(forwarded_up == 0 && forwarded_down == 0 && unexpected_callbacks == 0,
                             "fragment emitted a neighbor callback");
                     require(twfRecycleCount() == fragment_recycles + 1, "fragment was not recycled exactly once");
@@ -1143,9 +1143,9 @@ static void testIpOverriderComposition(const node_case_t *client, const node_cas
             const uint32_t recycled = twfRecycleCount();
             resetForwarding();
             if (direction == 0)
-                tunnelNextUpStreamPayload(prev, line, buf);
+                tunnelNextUpstreamPayload(prev, line, buf);
             else
-                tunnelPrevDownStreamPayload(next, line, buf);
+                tunnelPrevDownstreamPayload(next, line, buf);
             requireForwarded(direction == 0, line, buf);
             require(twfRecycleCount() == recycled, "composition recycled a successful buffer");
             require(sbufGetLength(buf) == sizeof(expected) &&

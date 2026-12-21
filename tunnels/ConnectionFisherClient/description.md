@@ -67,9 +67,13 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 ### Lifecycle Notes
 
+The first downstream `Est` from a child still associated with the main line
+reports transport readiness on the main line exactly once. This can happen
+before or after selection. A pool that supplies an existing connection also
+sends `Est`. Probes never wait for it, and a `FISH!` reply never generates it.
+
 - upstream `Init` on the original line allocates per-line bridge state and spawns the child lines
 - child lines are initialized before any buffered payload is released
-- the first eligible child transport reports `Est` once on the main line, independently of selection
 - upstream payload received before selection is queued in a normal `buffer_queue_t`
 - once a winner is selected, the independent queued-payload drain preserves FIFO and honors child transport Pause
 
@@ -106,7 +110,8 @@ The child lines created by `ConnectionFisherClient` are internal bridge lines.
 - they must never be sent to `prev`
 - the original line is valid only toward `prev`
 
-This is why the tunnel manually bridges payload, `Est`, `Pause`, `Resume`, and `Finish` between the winning child and the original line instead of forwarding the original line directly.
+After selection, the tunnel bridges payload, `Pause`, `Resume` and `Finish`
+between the main line and the winner.
 
 ### Splice Support and Setup Retirement
 

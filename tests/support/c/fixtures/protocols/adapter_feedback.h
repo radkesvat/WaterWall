@@ -24,7 +24,7 @@ static void twfQueueYield(tunnel_t *t, line_t *line)
 {
     const unsigned suffix = *(unsigned *) tunnelGetState(t);
     for (unsigned i = 0; i < kTunnelDispatchQuantum + suffix - 1; ++i)
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamPause(t, line);
     tunnelCloseFrom(t, line, NULL);
 }
 
@@ -36,12 +36,12 @@ static inline void twfAdapterYieldStart(twf_adapter_yield_t *test, unsigned suff
     tunnelBind(test->owner, test->peer);
     *(unsigned *) tunnelGetState(test->peer) = suffix;
     test->peer->fnInitU                      = twfQueueYield;
-    test->owner->fnPauseD = test->owner->fnFinD = twfYieldIgnore;
+    test->owner->fnPauseD = test->owner->fnFinishD = twfYieldIgnore;
     test->chain                                 = twfChainCreate((tunnel_t *[]) {test->owner, test->peer}, 2, false);
     test->line                                  = twfObservedLine(test->owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(test->line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(test->owner, test->line);
-    twfRequire(linePendingDispatchCount(test->line) == suffix, "failed to leave a worker yield pending");
+    tunnelNextUpstreamInit(test->owner, test->line);
+    twfRequire(lineRunnableEventCount(test->line) == suffix, "failed to leave a worker yield pending");
 }
 
 static inline void twfAdapterYieldFinish(twf_adapter_yield_t *test)

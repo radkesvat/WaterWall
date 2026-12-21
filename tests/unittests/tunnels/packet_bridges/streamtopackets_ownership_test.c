@@ -240,16 +240,16 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.prev, g_fixture.s2p);
     tunnelBind(g_fixture.s2p, g_fixture.next);
 
-    g_fixture.s2p->fnInitU     = streamtopacketsTunnelUpStreamInit;
-    g_fixture.s2p->fnFinU      = streamtopacketsTunnelUpStreamFinish;
-    g_fixture.s2p->fnPayloadU  = streamtopacketsTunnelUpStreamPayload;
-    g_fixture.s2p->fnPauseU    = streamtopacketsTunnelUpStreamPause;
-    g_fixture.s2p->fnResumeU   = streamtopacketsTunnelUpStreamResume;
-    g_fixture.s2p->fnPayloadD  = streamtopacketsTunnelDownStreamPayload;
-    g_fixture.s2p->fnFinD      = streamtopacketsTunnelDownStreamFinish;
+    g_fixture.s2p->fnInitU     = streamtopacketsTunnelUpstreamInit;
+    g_fixture.s2p->fnFinishU   = streamtopacketsTunnelUpstreamFinish;
+    g_fixture.s2p->fnPayloadU  = streamtopacketsTunnelUpstreamPayload;
+    g_fixture.s2p->fnPauseU    = streamtopacketsTunnelUpstreamPause;
+    g_fixture.s2p->fnResumeU   = streamtopacketsTunnelUpstreamResume;
+    g_fixture.s2p->fnPayloadD  = streamtopacketsTunnelDownstreamPayload;
+    g_fixture.s2p->fnFinishD   = streamtopacketsTunnelDownstreamFinish;
     g_fixture.next->fnPayloadU = recordNextPayload;
     g_fixture.prev->fnPayloadD = recordPrevPayload;
-    g_fixture.prev->fnFinD     = recordPrevFinish;
+    g_fixture.prev->fnFinishD  = recordPrevFinish;
     g_fixture.prev->fnEstD     = recordPrevEst;
 
     streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
@@ -369,7 +369,7 @@ static void feedPacket(line_t *stream_line, uint32_t src, uint16_t src_port, uin
     sbufSetLength(buf, kTestPacketLength);
     buildIpv4(sbufGetMutablePtr(buf), src, src_port, dst, dst_port);
 
-    tunnelNextUpStreamPayload(g_fixture.prev, stream_line, buf);
+    tunnelNextUpstreamPayload(g_fixture.prev, stream_line, buf);
 }
 
 static void buildHeartbeat(uint8_t *raw, uint8_t fill_byte)
@@ -397,7 +397,7 @@ static void feedHeartbeat(line_t *stream_line, uint8_t fill_byte)
     sbufSetLength(buf, kHeartbeatPacketSize);
     buildHeartbeat(sbufGetMutablePtr(buf), fill_byte);
 
-    tunnelNextUpStreamPayload(g_fixture.prev, stream_line, buf);
+    tunnelNextUpstreamPayload(g_fixture.prev, stream_line, buf);
 }
 
 static void feedGarbage(line_t *stream_line)
@@ -409,7 +409,7 @@ static void feedGarbage(line_t *stream_line)
     sbufSetLength(buf, 64);
     memoryZero(sbufGetMutablePtr(buf), 64);
 
-    tunnelNextUpStreamPayload(g_fixture.prev, stream_line, buf);
+    tunnelNextUpstreamPayload(g_fixture.prev, stream_line, buf);
 }
 
 // Delivers one return packet to the packet line of its own flow worker.
@@ -428,7 +428,7 @@ static void feedReturnPacket(uint32_t src, uint16_t src_port, uint32_t dst, uint
     sbufSetLength(buf, kTestPacketLength);
     buildIpv4(sbufGetMutablePtr(buf), src, src_port, dst, dst_port);
 
-    tunnelPrevDownStreamPayload(g_fixture.next, packet_line, buf);
+    tunnelPrevDownstreamPayload(g_fixture.next, packet_line, buf);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -446,7 +446,7 @@ static line_t *openStreamLine(const char *source_ip, wid_t wid)
     const wid_t previous = tosSetCurrentWorker(wid);
 
     lineSetSourceIpv4(l, source_ip);
-    tunnelNextUpStreamInit(g_fixture.prev, l);
+    tunnelNextUpstreamInit(g_fixture.prev, l);
     discard tosSetCurrentWorker(previous);
     return l;
 }
@@ -459,7 +459,7 @@ static void packetFinishBody(void *argument)
 {
     discard argument;
     fixtureSetup();
-    tunnelPrevDownStreamFinish(g_fixture.next, g_fixture.chain->packet_lines[0]);
+    tunnelPrevDownstreamFinish(g_fixture.next, g_fixture.chain->packet_lines[0]);
 }
 
 static void casePacketFinishAborts(void)
@@ -589,7 +589,7 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     sbufSetLength(oversized, kMaxAllowedPacketLength + 1);
     memoryZero(sbufGetMutablePtr(oversized), sbufGetLength(oversized));
     sbufSetRecalculateChecksum(oversized, true);
-    tunnelPrevDownStreamPayload(g_fixture.next, packet_line, oversized);
+    tunnelPrevDownstreamPayload(g_fixture.next, packet_line, oversized);
     twfRequireEqualU32(g_prev_payload_count, 0, "the oversized packet was forwarded");
 
     sbuf_t *next = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_line));
@@ -598,7 +598,7 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     buildIpv4(raw, 0xC0000201U, 443, 0x0A000001U, port);
     raw[32] = 0x50;
     PUT_BE16(raw + 10, 0x1234);
-    tunnelPrevDownStreamPayload(g_fixture.next, packet_line, next);
+    tunnelPrevDownstreamPayload(g_fixture.next, packet_line, next);
     pumpAllWorkers();
     twfRequireEqualU32(g_prev_payload_count, 1, "the next packet was not forwarded");
     twfRequire(! g_last_prev_checksum_requested, "packet request entered the serialized stream");
@@ -612,7 +612,7 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     raw[32] = 0x50;
     PUT_BE16(raw + 10, 0x1234);
     sbufSetRecalculateChecksum(marked, true);
-    tunnelPrevDownStreamPayload(g_fixture.next, packet_line, marked);
+    tunnelPrevDownstreamPayload(g_fixture.next, packet_line, marked);
     pumpAllWorkers();
     twfRequireEqualU32(g_prev_payload_count, 2, "the marked packet was not forwarded");
     twfRequire(! g_last_prev_checksum_requested && g_last_prev_header_residual == 0,
@@ -633,7 +633,7 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
     lineSetSourceIpv4(carrier, "10.0.0.1");
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(carrier), kAddressContextTransportUdp);
     carrier->routing_context.peer_source_port = 31999;
-    tunnelNextUpStreamInit(g_fixture.prev, carrier);
+    tunnelNextUpstreamInit(g_fixture.prev, carrier);
     const uint16_t local   = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 0);
     const uint16_t foreign = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 1);
     validateLine(carrier, local);
@@ -643,11 +643,11 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
     const streamtopackets_lstate_t *ls = lineGetState(carrier, g_fixture.s2p);
     twfRequire(g_prev_payload_count == 0 && bufferqueueGetEntryCount(&ls->writer.pending) == 1,
                "a same-worker return bypassed its generation check");
-    tunnelNextUpStreamPause(g_fixture.prev, carrier);
+    tunnelNextUpstreamPause(g_fixture.prev, carrier);
     pumpAllWorkers();
     twfRequire(g_prev_payload_count == 0 && bufferqueueGetEntryCount(&ls->writer.pending) == 0,
                "an earlier selection ignored current pressure");
-    tunnelNextUpStreamResume(g_fixture.prev, carrier);
+    tunnelNextUpstreamResume(g_fixture.prev, carrier);
 
     carrier->routing_context.peer_source_port = 5000;
     for (unsigned i = 0; i < 2; ++i)
@@ -728,7 +728,7 @@ static void caseTakeoverCancelsUnpublishedTraffic(void)
 static void pauseFirstSelectedWrite(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     recordPrevPayload(t, line, buf);
-    tunnelNextUpStreamPause(t, line);
+    tunnelNextUpstreamPause(t, line);
     const streamtopackets_lstate_t *ls = lineGetState(line, g_fixture.s2p);
     twfRequire(! ls->write_paused && bufferqueueGetEntryCount(&ls->writer.pending) == 2,
                "queued carrier Pause interrupted the first selected write");
@@ -760,7 +760,7 @@ static void casePauseDuringSelectedDrain(bool blocked)
     twfRequire(g_prev_payload_count == 1 && ls->write_paused && ! bufferqueueGetEntryCount(&ls->writer.pending),
                "selected returns escaped through queued pressure");
     g_fixture.prev->fnPayloadD = recordPrevPayload;
-    tunnelNextUpStreamResume(g_fixture.prev, carrier);
+    tunnelNextUpstreamResume(g_fixture.prev, carrier);
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
     pumpAllWorkers();
     twfRequire(g_prev_payload_count == 2, "carrier failed to admit new output after Resume");
@@ -781,7 +781,7 @@ static void caseSelectedWriteChargeLimit(void)
     sbuf_t *buf = twfTrackAcquired(sbufCreate(kStreamToPacketsWriteCharge));
     sbufSetLength(buf, kTestPacketLength);
     buildIpv4(sbufGetMutablePtr(buf), 0xC0000201U, 443, 0x0A000001U, port);
-    tunnelPrevDownStreamPayload(g_fixture.next, g_fixture.chain->packet_lines[0], buf);
+    tunnelPrevDownstreamPayload(g_fixture.next, g_fixture.chain->packet_lines[0], buf);
     pumpAllWorkers();
     twfRequire(g_prev_payload_count == 0 && lineCanStartWork(carrier, g_fixture.s2p),
                "an oversized allocation bypassed admission or closed the carrier");
@@ -934,8 +934,8 @@ static void caseSelectionIsStableSymmetricAndPauseAware(void)
     // A paused line is excluded, and the flow moves to the remaining one.
     line_t     *other = (first_choice == a1) ? a2 : a1;
     const wid_t prev  = tosSetCurrentWorker(lineGetWID(first_choice));
-    tunnelNextUpStreamPause(g_fixture.prev, first_choice);
-    tunnelNextUpStreamPause(g_fixture.prev, first_choice);
+    tunnelNextUpstreamPause(g_fixture.prev, first_choice);
+    tunnelNextUpstreamPause(g_fixture.prev, first_choice);
     discard tosSetCurrentWorker(prev);
 
     resetObservations();
@@ -946,7 +946,7 @@ static void caseSelectionIsStableSymmetricAndPauseAware(void)
 
     // With every line paused the packet is dropped rather than queued globally.
     const wid_t prev_other = tosSetCurrentWorker(lineGetWID(other));
-    tunnelNextUpStreamPause(g_fixture.prev, other);
+    tunnelNextUpstreamPause(g_fixture.prev, other);
     discard tosSetCurrentWorker(prev_other);
 
     resetObservations();
@@ -958,7 +958,7 @@ static void caseSelectionIsStableSymmetricAndPauseAware(void)
 
     // One Resume releases repeated Pause notifications; they are not counted holds.
     const wid_t prev_resume = tosSetCurrentWorker(lineGetWID(first_choice));
-    tunnelNextUpStreamResume(g_fixture.prev, first_choice);
+    tunnelNextUpstreamResume(g_fixture.prev, first_choice);
     discard tosSetCurrentWorker(prev_resume);
 
     resetObservations();
@@ -968,10 +968,10 @@ static void caseSelectionIsStableSymmetricAndPauseAware(void)
     twfRequire(g_last_prev_line == first_choice, "Resume released the wrong carrier");
 
     const wid_t prev_repeat_resume = tosSetCurrentWorker(lineGetWID(first_choice));
-    tunnelNextUpStreamResume(g_fixture.prev, first_choice);
+    tunnelNextUpstreamResume(g_fixture.prev, first_choice);
     discard     tosSetCurrentWorker(prev_repeat_resume);
     const wid_t prev_resume_other = tosSetCurrentWorker(lineGetWID(other));
-    tunnelNextUpStreamResume(g_fixture.prev, other);
+    tunnelNextUpstreamResume(g_fixture.prev, other);
     discard tosSetCurrentWorker(prev_resume_other);
 
     resetObservations();
@@ -1213,7 +1213,7 @@ static void caseNaturalFinishBetweenEvictionPosts(void)
     /* Only the sibling can receive the queued return. Its write runs before
      * its eviction on the owner worker, so it must check the generation. */
     const wid_t on_zero = tosSetCurrentWorker(0);
-    tunnelNextUpStreamPause(g_fixture.prev, old);
+    tunnelNextUpstreamPause(g_fixture.prev, old);
     discard tosSetCurrentWorker(on_zero);
     resetObservations();
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
@@ -1637,7 +1637,7 @@ static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
     const wid_t on_late = tosSetCurrentWorker(3);
     lineRef(late);
     lineSetSourceIpv4(late, "10.0.0.1");
-    tunnelNextUpStreamInit(g_fixture.prev, late);
+    tunnelNextUpstreamInit(g_fixture.prev, late);
     discard tosSetCurrentWorker(on_late);
 
     twfRequire(! lineIsAlive(late), "a line refused after onStop must be dead");
@@ -1692,7 +1692,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
     // Pong is protocol control and may cross Pause without reopening return traffic.
     resetObservations();
     const wid_t on_paused_a1 = tosSetCurrentWorker(0);
-    tunnelNextUpStreamPause(g_fixture.prev, a1);
+    tunnelNextUpstreamPause(g_fixture.prev, a1);
     feedHeartbeat(a1, kSensitivePingByte);
     tosPumpWorker(&g_fixture.env, 0);
     discard tosSetCurrentWorker(on_paused_a1);
@@ -1703,7 +1703,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
     twfRequireEqualU32(g_prev_payload_count, 1, "sending a pong released carrier pressure");
     twfRequireEqualU32(g_next_payload_count, 0, "a paused carrier's heartbeat reached the packet chain");
     const wid_t on_resumed_a1 = tosSetCurrentWorker(0);
-    tunnelNextUpStreamResume(g_fixture.prev, a1);
+    tunnelNextUpstreamResume(g_fixture.prev, a1);
     discard tosSetCurrentWorker(on_resumed_a1);
 
     // A heartbeat-shaped frame with the wrong fill byte is not a ping: it is just
@@ -1773,7 +1773,7 @@ static void caseHeartbeatOwnerCloseDuringPongClearsParser(void)
     buildHeartbeat(raw, kSensitivePingByte);
     buildIpv4(raw + kHeartbeatPacketSize, 0x0A000001U, 40000, 0xC0000201U, 443);
 
-    tunnelNextUpStreamPayload(g_fixture.prev, a1, buf);
+    tunnelNextUpstreamPayload(g_fixture.prev, a1, buf);
     tosPumpWorker(&g_fixture.env, 0);
     discard tosSetCurrentWorker(on_a1);
 
@@ -1814,11 +1814,11 @@ static void caseAnonymousLinesShareOneIdentity(void)
     line_t *second = lineCreateOnWorker(1);
 
     const wid_t on_zero = tosSetCurrentWorker(0);
-    tunnelNextUpStreamInit(g_fixture.prev, first);
+    tunnelNextUpstreamInit(g_fixture.prev, first);
     discard tosSetCurrentWorker(on_zero);
 
     const wid_t on_one = tosSetCurrentWorker(1);
-    tunnelNextUpStreamInit(g_fixture.prev, second);
+    tunnelNextUpstreamInit(g_fixture.prev, second);
     discard tosSetCurrentWorker(on_one);
 
     validateLine(first, 40000);

@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxserverTunnelUpStreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
+void muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);

@@ -18,7 +18,7 @@ static bool isTlsClientHello(const uint8_t *packet, uint16_t iphdr_hlen, uint16_
     return false;
 }
 
-bool sniblendertrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool sniblendertrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (UNLIKELY(sbufGetLength(buf) < sizeof(struct ip_hdr)))
     {
@@ -223,7 +223,7 @@ bool sniblendertrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     return true;
 }
 
-void sniblendertrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void sniblendertrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
     discard l;

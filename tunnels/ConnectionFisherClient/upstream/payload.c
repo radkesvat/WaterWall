@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void connectionfisherclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(l, t);
 
@@ -13,9 +13,9 @@ void connectionfisherclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t 
         lineReuseBuffer(l, buf);
         return;
     }
-    if (ls->selected_child != NULL && ! ls->prev_pause_sent)
+    if (ls->selected_child != NULL && ! ls->pause_sent_to_prev)
     {
-        tunnelNextUpStreamPayload(t, ls->selected_child, buf);
+        tunnelNextUpstreamPayload(t, ls->selected_child, buf);
         return;
     }
 
@@ -53,5 +53,5 @@ void connectionfisherclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t 
     }
     connectionfisherclientPauseMain(t, l);
     if (ls->selected_child != NULL)
-        connectionfisherclientScheduleReplay(lineGetState(ls->selected_child, t));
+        connectionfisherclientScheduleUploadDrain(lineGetState(ls->selected_child, t));
 }

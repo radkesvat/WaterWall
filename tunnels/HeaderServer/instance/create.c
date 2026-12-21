@@ -10,12 +10,12 @@ tunnel_t *headerserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &headerserverTunnelUpStreamInit;
-    t->fnFinU     = &headerserverTunnelUpStreamFinish;
-    t->fnPayloadU = &headerserverTunnelUpStreamPayload;
-    t->fnPauseU   = &headerserverTunnelUpStreamPause;
-    t->fnResumeU  = &headerserverTunnelUpStreamResume;
-    t->fnFinD     = &headerserverTunnelDownStreamFinish;
+    t->fnInitU    = &headerserverTunnelUpstreamInit;
+    t->fnFinishU  = &headerserverTunnelUpstreamFinish;
+    t->fnPayloadU = &headerserverTunnelUpstreamPayload;
+    t->fnPauseU   = &headerserverTunnelUpstreamPause;
+    t->fnResumeU  = &headerserverTunnelUpstreamResume;
+    t->fnFinishD  = &headerserverTunnelDownstreamFinish;
 
     headerserver_tstate_t *ts = tunnelGetState(t);
     if (! headerserverLoadSettings(ts, node->node_settings_json))

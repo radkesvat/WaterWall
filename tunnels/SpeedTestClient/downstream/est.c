@@ -2,13 +2,11 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void speedtestclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
     speedtestclient_lstate_t *ls    = lineGetState(l, t);
     char                      target_buf[64];
-
-    lineMarkEstablished(l);
 
     if (ls->est_received)
     {

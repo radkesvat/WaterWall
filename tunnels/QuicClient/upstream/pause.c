@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void quicclientTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void quicclientTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     quicSetApplicationPaused(t, l, true);
 }

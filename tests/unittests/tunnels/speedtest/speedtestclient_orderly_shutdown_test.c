@@ -148,8 +148,8 @@ static void fixtureSetup(speedtestclient_fixture_t *fixture)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->speed, fixture->next);
 
-    fixture->speed->fnFinD     = speedtestclientTunnelDownStreamFinish;
-    fixture->speed->fnPayloadD = speedtestclientTunnelDownStreamPayload;
+    fixture->speed->fnFinishD  = speedtestclientTunnelDownstreamFinish;
+    fixture->speed->fnPayloadD = speedtestclientTunnelDownstreamPayload;
     fixture->chain = twfChainCreateForWorkers((tunnel_t *[]) {fixture->speed, fixture->next}, 2, false, kTestWorkers);
     fixture->line_master = fixture->chain->masterpool_line_pool;
 
@@ -175,7 +175,7 @@ static line_t *publishLine(speedtestclient_fixture_t *fixture, uint32_t stream_i
     state->owned_lines[stream_id] = line;
     fixture->lines[stream_id]     = line;
     if (init_sent)
-        tunnelNextUpStreamInit(fixture->speed, line);
+        tunnelNextUpstreamInit(fixture->speed, line);
     discard tosSetCurrentWorker(previous);
     return line;
 }
@@ -383,7 +383,7 @@ static void finishDuringInit(tunnel_t *t, line_t *line)
 static void yieldBeforeInitFinish(tunnel_t *t, line_t *line)
 {
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamPause(t, line);
     finishDuringInit(t, line);
 }
 
@@ -396,8 +396,8 @@ static void caseFinishDuringInitSkipsHello(bool yield)
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
     state->upload                   = true;
     state->duration_ms              = 1000;
-    fixture.speed->fnFinD           = speedtestclientTunnelDownStreamFinish;
-    fixture.speed->fnPauseD         = speedtestclientTunnelDownStreamPause;
+    fixture.speed->fnFinishD        = speedtestclientTunnelDownstreamFinish;
+    fixture.speed->fnPauseD         = speedtestclientTunnelDownstreamPause;
     fixture.next->fnInitU           = yield ? yieldBeforeInitFinish : finishDuringInit;
 
     send_task_submissions = delayed_line_task_submissions = 0;
@@ -405,7 +405,7 @@ static void caseFinishDuringInitSkipsHello(bool yield)
     if (yield)
     {
         line_t *line = state->owned_lines[0];
-        twfRequire(line != NULL && linePendingDispatchCount(line) == 1, "Init Finish did not cross the yield");
+        twfRequire(line != NULL && lineRunnableEventCount(line) == 1, "Init Finish did not cross the yield");
         speedtestclient_lstate_t *ls = lineGetState(line, fixture.speed);
         twfRequire(tunnelFeedbackPending(&ls->feedback) && ls->send_paused && ! ls->hello_sent && ls->start_ms == 0,
                    "pending rejection released startup or began the measurement window");
@@ -428,9 +428,9 @@ static void caseFinishDuringInitSkipsHello(bool yield)
 static void pauseDuringInit(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
-    tunnelPrevDownStreamEst(t, line);
-    tunnelPrevDownStreamResume(t, line);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamEst(t, line);
+    tunnelPrevDownstreamResume(t, line);
+    tunnelPrevDownstreamPause(t, line);
     twfRequireEqualU32(send_task_submissions, 0, "reentrant Resume scheduled HELLO before Init returned");
 }
 
@@ -448,9 +448,9 @@ static void casePauseDuringInitDefersHelloAndMeasurement(void)
     state->duration_ms              = 1000;
     state->report_interval_ms       = 60000;
     state->payload_size             = 256;
-    fixture.speed->fnEstD           = speedtestclientTunnelDownStreamEst;
-    fixture.speed->fnPauseD         = speedtestclientTunnelDownStreamPause;
-    fixture.speed->fnResumeD        = speedtestclientTunnelDownStreamResume;
+    fixture.speed->fnEstD           = speedtestclientTunnelDownstreamEst;
+    fixture.speed->fnPauseD         = speedtestclientTunnelDownstreamPause;
+    fixture.speed->fnResumeD        = speedtestclientTunnelDownstreamResume;
     fixture.next->fnInitU           = pauseDuringInit;
     uint8_t hello[kSpeedTestClientFrameHeaderSize + kSpeedTestClientHelloSize];
     fixture.trace.capture          = hello;
@@ -469,7 +469,7 @@ static void casePauseDuringInitDefersHelloAndMeasurement(void)
     twfRequireEqualU32(report_task_submissions, 0, "startup scheduled an interval report before HELLO");
     twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 1, "paused stream lost its startup watchdog");
 
-    tunnelPrevDownStreamResume(fixture.next, line);
+    tunnelPrevDownstreamResume(fixture.next, line);
     tosPumpWorker(&fixture.env, 0);
 
     speedtestclient_frame_t frame;
@@ -496,10 +496,8 @@ static void repeatEstDuringHello(tunnel_t *t, line_t *line, sbuf_t *buf)
                "unacknowledged UDP session sent a frame other than HELLO");
     twfNextPayload(t, line, buf);
 
-    /* A transport node may already have marked the exact line. */
-    lineMarkEstablished(line);
-    tunnelPrevDownStreamEst(t, line);
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
     twfRequireEqualU32(send_task_submissions, 1, "reentrant Est queued an extra send during HELLO");
     twfRequireEqualU32(report_task_submissions, 0, "reentrant Est queued a progress report during HELLO");
 }
@@ -511,7 +509,7 @@ static void ackDuringHello(tunnel_t *t, line_t *line, sbuf_t *buf)
     sbufSetLength(ack, kSpeedTestClientFrameHeaderSize);
     speedtestclientWriteHeader(
         sbufGetMutablePtr(ack), kSpeedTestClientFrameAck, kSpeedTestClientFlagUdp, 0, 0, 0, 0, 0, 0);
-    tunnelPrevDownStreamPayload(t, line, ack);
+    tunnelPrevDownstreamPayload(t, line, ack);
 }
 
 static void caseAckDuringHello(void)
@@ -553,7 +551,7 @@ static void caseRepeatedEstPreservesUdpRetrySchedule(void)
     state->duration_ms              = 1000;
     state->payload_size             = 256;
     state->report_interval_ms       = 120000;
-    fixture.speed->fnEstD           = speedtestclientTunnelDownStreamEst;
+    fixture.speed->fnEstD           = speedtestclientTunnelDownstreamEst;
     fixture.next->fnPayloadU        = repeatEstDuringHello;
     send_task_submissions           = 0;
     retry_task_submissions          = 0;
@@ -568,7 +566,7 @@ static void caseRepeatedEstPreservesUdpRetrySchedule(void)
     twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 3, "expected watchdog, retry, and progress report timers");
 
     /* Further notifications must preserve the pending retry and report. */
-    tunnelPrevDownStreamEst(fixture.next, line);
+    tunnelPrevDownstreamEst(fixture.next, line);
     tosPumpWorker(&fixture.env, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "repeated Est sent HELLO while its retry was pending");
     twfRequireEqualU32(send_task_submissions, 1, "repeated Est queued another immediate send");
@@ -585,7 +583,7 @@ static void caseRepeatedEstPreservesUdpRetrySchedule(void)
         sbufGetMutablePtr(ack), kSpeedTestClientFrameAck, kSpeedTestClientFlagUdp, 0, 0, 0, 0, 0, 0);
     state->target_bandwidth_bps = 8;
     ls->paced_bytes             = 4096;
-    tunnelPrevDownStreamPayload(fixture.next, line, ack);
+    tunnelPrevDownstreamPayload(fixture.next, line, ack);
     tosPumpWorker(&fixture.env, 0);
     twfRequire(ls->ack_received && ls->retry_scheduled && ls->send_scheduled, "ACK lost independent pacing");
     const unsigned int submissions = delayed_line_task_submissions;
@@ -653,16 +651,16 @@ static void caseLargeUpload(void)
     twfRequire(speedtestclientScheduleSend(f.speed, line, ls), "upload scheduling failed");
     for (unsigned i = 0; i < 3; ++i)
         discard wloopProcessEvents(f.env.loops[0], 0);
-    twfRequire(! f.trace.next_payload && ls->data.offset == kTunnelPayloadHandoff && tunnelPayloadPending(line, true) &&
-                   ! ls->sender.packets,
+    twfRequire(! f.trace.next_payload && ls->data.offset == kTunnelPayloadHandoffBytes &&
+                   tunnelPayloadPending(line, true) && ! ls->sender.packets,
                "blocked DATA lost the cursor or continued through the hold");
     tunnelUnblockUpstreamPayload(f.next, line);
     ls->measure_end_ms = speedtestclientNowMs(); // END must wait for the remaining DATA bytes.
-    for (unsigned i = 1; i < state->payload_size / kTunnelPayloadHandoff; ++i)
+    for (unsigned i = 1; i < state->payload_size / kTunnelPayloadHandoffBytes; ++i)
     {
         discard wloopProcessEvents(f.env.loops[0], 0);
         twfRequireEqualU32(f.trace.capture_len,
-                           kSpeedTestClientFrameHeaderSize + (i + 1U) * kTunnelPayloadHandoff,
+                           kSpeedTestClientFrameHeaderSize + (i + 1U) * kTunnelPayloadHandoffBytes,
                            "upload duplicated its header, stalled or skipped a piece");
     }
     speedtestclient_frame_t frame;
@@ -857,17 +855,17 @@ static void caseFragmentedReceiverFrames(bool verify_payload, bool splice)
     uint32_t                  first = receiverDataFrame(wire, 23, 0, true, kSpeedTestClientModeTcp);
     uint32_t                  total = first + receiverDataFrame(wire + first, 31, 1, false, kSpeedTestClientModeTcp);
 
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, 7, false));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire, 7, false));
     twfRequire(lineIsAlive(line) && ls->receiver.packets == 0,
                "an incomplete DATA header closed the line or counted a packet");
     const uint32_t partial = kSpeedTestClientFrameHeaderSize + 12;
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire + 7, partial - 7, splice));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire + 7, partial - 7, splice));
     twfRequire(lineIsAlive(line) && ls->receiver.packets == 0,
                "an incomplete DATA body closed the line or counted a packet");
 
     /* This delivery completes frame one and contains all of frame two. Header
      * cache refill must not change the first frame's decoded metadata. */
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire + partial, total - partial, splice));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire + partial, total - partial, splice));
     twfRequire(lineIsAlive(line), "DATA reception unexpectedly closed the line");
     requireReceiverStats(ls, verify_payload);
     twfRequire(splicestreamLength(ls->recv_stream) == 0, "receiver retained consumed frame bytes");
@@ -884,15 +882,15 @@ static void caseDatagramReceiverVerification(bool verify_payload)
     line_t                   *line = prepareReceiver(&fixture, verify_payload, kSpeedTestClientModeUdp);
     uint8_t                   wire[kSpeedTestClientFrameHeaderSize + 31];
     uint32_t                  length = receiverDataFrame(wire, 23, 0, true, kSpeedTestClientModeUdp);
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
     length = receiverDataFrame(wire, 31, 1, false, kSpeedTestClientModeUdp);
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
     twfRequire(lineIsAlive(line), "datagram reception unexpectedly closed the line");
     speedtestclient_lstate_t *ls = lineGetState(line, fixture.speed);
     requireReceiverStats(ls, verify_payload);
     length = receiverDataFrame(wire, 31, 3, true, kSpeedTestClientModeUdp);
     for (unsigned i = 0; i < 2; ++i)
-        tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
+        tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, wire, length, false));
     twfRequire(lineIsAlive(line) && ls->receiver.lost_packets == 1 && ls->receiver.duplicate_packets == 1 &&
                    ls->receiver.out_of_order_packets == 2,
                "UDP loss and duplication should remain measurement results");
@@ -930,7 +928,7 @@ static void caseBadTcpDownload(const speedtest_bad_frame_t *bad)
         length += kSpeedTestClientFrameHeaderSize + 256;
     }
     lineRef(line);
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, frames, length, false));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, frames, length, false));
     twfRequire(! lineIsAlive(line) && state->failed_streams == 1 && fixture.trace.next_finish == 1,
                "invalid TCP download did not fail before REPORT");
     twfRequireLineStateZeroed(line, fixture.speed, "failed TCP download retained parser state");
@@ -953,15 +951,15 @@ typedef enum
 
 static void queueFinalReportAndByte(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(next, line, buf);
+    tunnelPrevDownstreamPayload(next, line, buf);
     const uint8_t extra = 0;
-    tunnelPrevDownStreamPayload(next, line, receiverInput(line, &extra, 1, false));
+    tunnelPrevDownstreamPayload(next, line, receiverInput(line, &extra, 1, false));
 }
 
 static void queueFinalReportAndPause(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(next, line, buf);
-    tunnelPrevDownStreamPause(next, line);
+    tunnelPrevDownstreamPayload(next, line, buf);
+    tunnelPrevDownstreamPause(next, line);
 }
 
 static void caseTerminalFrameStopsParser(bool splice, download_result_t result)
@@ -1012,12 +1010,12 @@ static void caseTerminalFrameStopsParser(bool splice, download_result_t result)
     lineRef(line);
     if (result == kQueuedByte || result == kQueuedPause)
     {
-        fixture.speed->fnPauseD  = speedtestclientTunnelDownStreamPause;
+        fixture.speed->fnPauseD  = speedtestclientTunnelDownstreamPause;
         fixture.next->fnPayloadU = result == kQueuedByte ? queueFinalReportAndByte : queueFinalReportAndPause;
-        tunnelNextUpStreamPayload(fixture.speed, line, receiverInput(line, frames, length, splice));
+        tunnelNextUpstreamPayload(fixture.speed, line, receiverInput(line, frames, length, splice));
     }
     else
-        tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, frames, length, splice));
+        tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, frames, length, splice));
     twfRequire(! lineIsAlive(line) && state->owned_lines[0] == NULL,
                "terminal frame left the owned line alive or published");
     twfRequireLineStateZeroed(line, fixture.speed, "terminal frame retained parser state");
@@ -1041,7 +1039,7 @@ static void caseMalformedReceiverLengthClosesLine(bool splice)
     speedtestclientWriteHeader(
         header, kSpeedTestClientFrameData, kSpeedTestClientFlagDownload, 0, state->payload_size + 1U, 0, 0, 0, 0);
     lineRef(line);
-    tunnelPrevDownStreamPayload(fixture.next, line, receiverInput(line, header, sizeof(header), splice));
+    tunnelPrevDownstreamPayload(fixture.next, line, receiverInput(line, header, sizeof(header), splice));
     twfRequire(! lineIsAlive(line) && state->owned_lines[0] == NULL,
                "malformed DATA length left the owned line alive or published");
     twfRequireLineStateZeroed(line, fixture.speed, "malformed DATA length retained parser state");

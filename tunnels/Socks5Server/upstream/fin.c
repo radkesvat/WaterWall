@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void socks5serverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Finish");
     socks5server_lstate_t *ls = lineGetState(l, t);
@@ -28,7 +28,7 @@ void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     case kSocks5ServerLineKindNone:
     default:
         socks5serverLinestateDestroy(ls);
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
         return;
     }
 }

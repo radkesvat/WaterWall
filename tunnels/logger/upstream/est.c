@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void loggertunnelTunnelUpStreamEst(tunnel_t *t, line_t *l)
+void loggertunnelTunnelUpstreamEst(tunnel_t *t, line_t *l)
 {
-    tunnelNextUpStreamEst(t, l);
+    tunnelNextUpstreamEst(t, l);
 }

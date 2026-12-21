@@ -132,8 +132,8 @@ static void estFixtureBindNodeFrom(est_fixture_t *f, tunnel_t *node, tunnel_t *h
     f->prev->fnEstD                             = estEst;
     f->next->fnPayloadU                         = estPayload;
     f->prev->fnPayloadD                         = estPayload;
-    f->next->fnFinU                             = estFinish;
-    f->prev->fnFinD                             = estFinish;
+    f->next->fnFinishU                          = estFinish;
+    f->prev->fnFinishD                          = estFinish;
     f->next->fnPauseU                           = estPause;
     f->next->fnResumeU                          = estFlow;
     f->prev->fnPauseD = f->prev->fnResumeD = estFlow;

@@ -349,16 +349,16 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     for (unsigned i = 0; i < kVmessClientReasonCount; ++i)
         atomic_init(&ts->stats.reasons[i], 0);
 
-    t->fnInitU    = &vmessclientTunnelUpStreamInit;
-    t->fnFinU     = &vmessclientTunnelUpStreamFinish;
-    t->fnPayloadU = &vmessclientTunnelUpStreamPayload;
-    t->fnPauseU   = &vmessclientTunnelUpStreamPause;
-    t->fnResumeU  = &vmessclientTunnelUpStreamResume;
-    t->fnEstD     = &vmessclientTunnelDownStreamEst;
-    t->fnFinD     = &vmessclientTunnelDownStreamFinish;
-    t->fnPayloadD = &vmessclientTunnelDownStreamPayload;
-    t->fnPauseD   = &vmessclientTunnelDownStreamPause;
-    t->fnResumeD  = &vmessclientTunnelDownStreamResume;
+    t->fnInitU    = &vmessclientTunnelUpstreamInit;
+    t->fnFinishU  = &vmessclientTunnelUpstreamFinish;
+    t->fnPayloadU = &vmessclientTunnelUpstreamPayload;
+    t->fnPauseU   = &vmessclientTunnelUpstreamPause;
+    t->fnResumeU  = &vmessclientTunnelUpstreamResume;
+    t->fnEstD     = &vmessclientTunnelDownstreamEst;
+    t->fnFinishD  = &vmessclientTunnelDownstreamFinish;
+    t->fnPayloadD = &vmessclientTunnelDownstreamPayload;
+    t->fnPauseD   = &vmessclientTunnelDownstreamPause;
+    t->fnResumeD  = &vmessclientTunnelDownstreamResume;
 
     t->onChain   = &vmessclientTunnelOnChain;
     t->onDestroy = &vmessclientTunnelDestroy;

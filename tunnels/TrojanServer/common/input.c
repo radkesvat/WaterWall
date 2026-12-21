@@ -87,7 +87,7 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     ls->branch           = kTrojanServerBranchTrojan;
     ls->phase            = kTrojanServerPhaseTcpConnecting;
     ls->next_initialized = true;
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (ls->prev_paused)
         trojanserverSetPrevPaused(t, l, true);
     return true;
@@ -145,7 +145,7 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, li
     /* The backend creator observes actual peer admission on its own
      * line. Init and any remembered pressure precede this handoff. */
     *selected = remote;
-    tunnelUpStreamPayload(t, remote, body);
+    tunnelUpstreamPayload(t, remote, body);
     return true;
 }
 

@@ -11,11 +11,11 @@ tunnel_t *authTestPeerCreate(void)
 {
     tunnel_t *t = tunnelCreate(NULL, sizeof(authenticationserver_tstate_t), sizeof(authenticationserver_lstate_t));
     require(t != NULL, "peer allocation failed");
-    t->fnInitU                        = authenticationserverTunnelUpStreamInit;
-    t->fnPayloadU                     = authenticationserverTunnelUpStreamPayload;
-    t->fnFinU                         = authenticationserverTunnelUpStreamFinish;
-    t->fnPauseU                       = authenticationserverTunnelUpStreamPause;
-    t->fnResumeU                      = authenticationserverTunnelUpStreamResume;
+    t->fnInitU                        = authenticationserverTunnelUpstreamInit;
+    t->fnPayloadU                     = authenticationserverTunnelUpstreamPayload;
+    t->fnFinishU                      = authenticationserverTunnelUpstreamFinish;
+    t->fnPauseU                       = authenticationserverTunnelUpstreamPause;
+    t->fnResumeU                      = authenticationserverTunnelUpstreamResume;
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserverInitializeAccountingClock(ts);
     authenticationserverInitializeExportLimit(ts);
@@ -51,7 +51,7 @@ bool authTestPeerBulkAllowed(tunnel_t *server, line_t *line, const sbuf_t *messa
 }
 bool authTestPeerOutputPending(tunnel_t *server, line_t *line)
 {
-    if (linePendingDispatchCount(line) != 0)
+    if (lineRunnableEventCount(line) != 0)
         return true;
     if (! lineCanStartWork(line, server))
         return false;

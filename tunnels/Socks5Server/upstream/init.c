@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Init");
 
@@ -77,5 +77,5 @@ void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     socks5serverLinestateInitialize(lineGetState(l, t), t, l, kSocks5ServerLineKindNone);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }

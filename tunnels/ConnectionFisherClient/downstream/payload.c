@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void connectionfisherclientTunnelDownStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+void connectionfisherclientTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     connectionfisherclient_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kConnectionFisherClientRoleChild);
@@ -16,5 +16,5 @@ void connectionfisherclientTunnelDownStreamPayload(tunnel_t *t, line_t *line, sb
         connectionfisherclientHandleChildHandshakePayload(t, line, buf);
         return;
     }
-    tunnelPrevDownStreamPayload(t, ls->main_line, buf);
+    tunnelPrevDownstreamPayload(t, ls->main_line, buf);
 }

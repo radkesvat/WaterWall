@@ -377,7 +377,7 @@ static void workerMessageReceived(wevent_t *ev)
 {
     /* The wakeup event was posted to exactly one worker loop, so that loop is
      * the authoritative owner; never re-read TLS to choose a target. */
-    wid_t wid = (wid_t) wloopGetWid(weventGetLoop(ev));
+    wid_t wid = (wid_t) wloopGetWID(weventGetLoop(ev));
     assert(currentThreadOwnsWorker(wid));
     workerMessageDrainQueue(getWorker(wid));
 }
@@ -753,7 +753,7 @@ static void runTimedTask(wtimer_t *timer)
     }
 
     wloop_t    *loop      = weventGetLoop(timer);
-    const wid_t owner_wid = (wid_t) wloopGetWid(loop);
+    const wid_t owner_wid = (wid_t) wloopGetWID(loop);
     assert(currentThreadOwnsWorker(owner_wid));
     worker_t *worker = getWorker(owner_wid);
 

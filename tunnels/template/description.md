@@ -16,7 +16,7 @@ This folder is mainly for developers, not for production use.
 
 If you use this folder as the base for a new tunnel, remember the core Waterwall rules:
 
-- forward upstream with `tunnelNextUpStream*` and downstream with `tunnelPrevDownStream*`
+- forward upstream with `tunnelNextUpstream*` and downstream with `tunnelPrevDownstream*`
 - initialize local state in upstream `Init` before calling out
 - on received `Finish`, clear the slot and forward once away from the sender
 - on a local error, call `tunnelCloseFrom(t, line, templateLinestateDestroy)` and return
@@ -83,16 +83,16 @@ There are no tunnel-specific settings in the current implementation.
 
 The current files are intentionally minimal:
 
-- upstream `Init` calls `tunnelNextUpStreamInit()`
-- upstream `Payload` calls `tunnelNextUpStreamPayload()`
-- upstream `Finish` calls `tunnelNextUpStreamFinish()`
+- upstream `Init` calls `tunnelNextUpstreamInit()`
+- upstream `Payload` calls `tunnelNextUpstreamPayload()`
+- upstream `Finish` calls `tunnelNextUpstreamFinish()`
 - upstream `Pause` and `Resume` forward unchanged
 
 And in the other direction:
 
-- downstream `Est` calls `tunnelPrevDownStreamEst()`
-- downstream `Payload` calls `tunnelPrevDownStreamPayload()`
-- downstream `Finish` calls `tunnelPrevDownStreamFinish()`
+- downstream `Est` calls `tunnelPrevDownstreamEst()`
+- downstream `Payload` calls `tunnelPrevDownstreamPayload()`
+- downstream `Finish` calls `tunnelPrevDownstreamFinish()`
 - downstream `Pause` and `Resume` forward unchanged
 
 This Layer 4 relay borrows its line. It never uses the packet-only callback

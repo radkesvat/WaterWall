@@ -204,16 +204,16 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
     vlessclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON          *settings = node->node_settings_json;
 
-    t->fnInitU    = &vlessclientTunnelUpStreamInit;
-    t->fnFinU     = &vlessclientTunnelUpStreamFinish;
-    t->fnPayloadU = &vlessclientTunnelUpStreamPayload;
-    t->fnPauseU   = &vlessclientTunnelUpStreamPause;
-    t->fnResumeU  = &vlessclientTunnelUpStreamResume;
-    t->fnEstD     = &vlessclientTunnelDownStreamEst;
-    t->fnFinD     = &vlessclientTunnelDownStreamFinish;
-    t->fnPayloadD = &vlessclientTunnelDownStreamPayload;
-    t->fnPauseD   = &vlessclientTunnelDownStreamPause;
-    t->fnResumeD  = &vlessclientTunnelDownStreamResume;
+    t->fnInitU    = &vlessclientTunnelUpstreamInit;
+    t->fnFinishU  = &vlessclientTunnelUpstreamFinish;
+    t->fnPayloadU = &vlessclientTunnelUpstreamPayload;
+    t->fnPauseU   = &vlessclientTunnelUpstreamPause;
+    t->fnResumeU  = &vlessclientTunnelUpstreamResume;
+    t->fnEstD     = &vlessclientTunnelDownstreamEst;
+    t->fnFinishD  = &vlessclientTunnelDownstreamFinish;
+    t->fnPayloadD = &vlessclientTunnelDownstreamPayload;
+    t->fnPauseD   = &vlessclientTunnelDownstreamPause;
+    t->fnResumeD  = &vlessclientTunnelDownstreamResume;
 
     t->onChain   = &vlessclientTunnelOnChain;
     t->onDestroy = &vlessclientTunnelDestroy;

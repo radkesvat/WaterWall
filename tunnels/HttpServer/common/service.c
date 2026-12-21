@@ -34,10 +34,10 @@ void httpserverServiceStart(tunnel_t *t, line_t *wire)
     if (mark != NULL)
         lineSetMark(service, mark);
     service->fallback_mode          = wire->fallback_mode;
-    service->prefer_ordinary_read_u = wire->prefer_ordinary_read_u;
-    service->prefer_ordinary_read_d = wire->prefer_ordinary_read_d;
+    service->prefer_ordinary_read_upstream   = wire->prefer_ordinary_read_upstream;
+    service->prefer_ordinary_read_downstream = wire->prefer_ordinary_read_downstream;
 
-    tunnelNextUpStreamInit(t, service);
+    tunnelNextUpstreamInit(t, service);
 }
 
 static line_t *detachService(tunnel_t *t, line_t *service, httpserver_lstate_t *service_ls)

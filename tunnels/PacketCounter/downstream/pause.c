@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetcounterTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void packetcounterTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

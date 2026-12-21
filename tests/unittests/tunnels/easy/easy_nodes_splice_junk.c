@@ -24,13 +24,13 @@ void testJunkSplice(bool splice)
         ts->packet_count_min = ts->packet_count_max = 1;
         ts->resend_again_times                      = 1;
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         f.close_on_payload = close;
         sbuf_t *buf        = easyPayload(splice);
         easyExpect(&f, buf, "prebody", 7, 3);
         if (close)
             easyWatch(buf);
-        tunnelNextUpStreamPayload(f.prev, f.line, buf);
+        tunnelNextUpstreamPayload(f.prev, f.line, buf);
         if (close)
         {
             easyRequireDisposed();
@@ -42,17 +42,17 @@ void testJunkSplice(bool splice)
             easyRequire(f.expected == NULL && f.upstream == 2, "junk then opaque application ordering");
             buf = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            tunnelPrevDownStreamPayload(f.next, f.line, buf);
+            tunnelPrevDownstreamPayload(f.next, f.line, buf);
             easyRequire(f.expected == NULL && f.downstream == 1, "opaque downstream application");
             tunnelCloseFrom(f.next, f.line, NULL);
             easyRequire(! lineIsAlive(f.line), "junk retained its retired application line");
             buf                  = easyPayload(splice);
             easyWatch(buf);
-            tunnelNextUpStreamPayload(f.prev, f.line, buf);
+            tunnelNextUpstreamPayload(f.prev, f.line, buf);
             easyRequireDisposed();
             buf = easyPayload(splice);
             easyWatch(buf);
-            tunnelPrevDownStreamPayload(f.next, f.line, buf);
+            tunnelPrevDownstreamPayload(f.next, f.line, buf);
             easyRequireDisposed();
             easyRequire(f.upstream == 2 && f.downstream == 1, "terminal direction published data");
         }

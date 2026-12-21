@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void ptcTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls = lineGetState(l, t);
 

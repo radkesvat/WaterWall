@@ -188,8 +188,8 @@ Select a feature by its packet effect and deployment constraints. No one trick i
 
 `IpManipulator` processes packets in both directions.
 
-- upstream packet payload goes through `ipmanipulatorUpStreamPayload()`
-- downstream packet payload goes through `ipmanipulatorDownStreamPayload()`
+- upstream packet payload goes through `ipmanipulatorUpstreamPayload()`
+- downstream packet payload goes through `ipmanipulatorDownstreamPayload()`
 
 Upstream `Init` reaches the ordinary next node and each distinct helper branch.
 `Est`, `Pause` and `Resume` pass through in their received direction. Either

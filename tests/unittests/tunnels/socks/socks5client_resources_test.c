@@ -50,7 +50,7 @@ static void queueDuringTail(tunnel_t *prev, line_t *l, sbuf_t *tail)
     const uint32_t length = 2U * 1024U * 1024U;
     queued_reply          = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
     sbufSetLength(queued_reply, length);
-    tunnelDownStreamPayload(prev->next, l, queued_reply);
+    tunnelDownstreamPayload(prev->next, l, queued_reply);
     twfRequire(lineCanStartWork(l, prev->next) && queued_reply, "large reply interrupted the tail callback");
 }
 static void waitingForCommand(tunnel_t *t, line_t *l)
@@ -59,7 +59,7 @@ static void waitingForCommand(tunnel_t *t, line_t *l)
     socks5clientLinestateInitialize(ls, t, l, kSocks5ClientLineKindDirect);
     ls->phase = kSocks5ClientPhaseWaitCommand;
     tunnelStartupHold(&ls->startup, t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }
 
 static void targetAddressLengths(void)
@@ -172,7 +172,7 @@ int main(int argc, char **argv)
         tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
         tunnelBind(prev, client);
         tunnelBind(client, next);
-        prev->fnPauseD = prev->fnResumeD = prev->fnFinD = next->fnInitU = next->fnFinU = noop;
+        prev->fnPauseD = prev->fnResumeD = prev->fnFinishD = next->fnInitU = next->fnFinishU = noop;
         client->fnInitU                             = waitingForCommand;
         tunnel_t       *path[]                      = {prev, client, next};
         tunnel_chain_t *chain                       = twfChainCreate(path, ARRAY_SIZE(path), false);
@@ -200,7 +200,7 @@ int main(int argc, char **argv)
                 twfSetCase(downstream ? "large reply queued during CONNECT" : "client application queue byte limit");
                 line_t *l = twfObservedLine(prev);
                 addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-                tunnelNextUpStreamInit(prev, l);
+                tunnelNextUpstreamInit(prev, l);
                 if (downstream)
                 {
                     reply_delivered       = false;
@@ -209,7 +209,7 @@ int main(int argc, char **argv)
                     sbuf_t       *b       = bufferpoolGetSmallBuffer(env.pool);
                     sbufSetLength(b, sizeof(reply));
                     sbufWrite(b, reply, sizeof(reply));
-                    tunnelPrevDownStreamPayload(next, l, b);
+                    tunnelPrevDownstreamPayload(next, l, b);
                     twfRequire(lineIsAlive(l) && reply_delivered && tunnelIsTransparentForLine(client, l),
                                "queued reply did not complete through the transparent slot");
                     tunnelCloseFrom(prev, l, NULL);
@@ -218,7 +218,7 @@ int main(int argc, char **argv)
                 {
                     sbuf_t *b = bufferpoolGetBestFit(env.pool, kSocks5ClientMaxPendingUpBytes + 1, 0);
                     sbufSetLength(b, kSocks5ClientMaxPendingUpBytes + 1);
-                    tunnelNextUpStreamPayload(prev, l, b);
+                    tunnelNextUpstreamPayload(prev, l, b);
                 }
                 twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1,
                            "client teardown leaked ownership or left flow alive");

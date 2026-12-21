@@ -185,19 +185,19 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     const cJSON           *settings = node->node_settings_json;
     atomicLogRateLimiterInitialize(&ts->auth_rejection_log);
 
-    t->fnInitU    = &socks5serverTunnelUpStreamInit;
-    t->fnEstU     = &socks5serverTunnelUpStreamEst;
-    t->fnFinU     = &socks5serverTunnelUpStreamFinish;
-    t->fnPayloadU = &socks5serverTunnelUpStreamPayload;
-    t->fnPauseU   = &socks5serverTunnelUpStreamPause;
-    t->fnResumeU  = &socks5serverTunnelUpStreamResume;
+    t->fnInitU    = &socks5serverTunnelUpstreamInit;
+    t->fnEstU     = &socks5serverTunnelUpstreamEst;
+    t->fnFinishU  = &socks5serverTunnelUpstreamFinish;
+    t->fnPayloadU = &socks5serverTunnelUpstreamPayload;
+    t->fnPauseU   = &socks5serverTunnelUpstreamPause;
+    t->fnResumeU  = &socks5serverTunnelUpstreamResume;
 
-    t->fnInitD    = &socks5serverTunnelDownStreamInit;
-    t->fnEstD     = &socks5serverTunnelDownStreamEst;
-    t->fnFinD     = &socks5serverTunnelDownStreamFinish;
-    t->fnPayloadD = &socks5serverTunnelDownStreamPayload;
-    t->fnPauseD   = &socks5serverTunnelDownStreamPause;
-    t->fnResumeD  = &socks5serverTunnelDownStreamResume;
+    t->fnInitD    = &socks5serverTunnelDownstreamInit;
+    t->fnEstD     = &socks5serverTunnelDownstreamEst;
+    t->fnFinishD  = &socks5serverTunnelDownstreamFinish;
+    t->fnPayloadD = &socks5serverTunnelDownstreamPayload;
+    t->fnPauseD   = &socks5serverTunnelDownstreamPause;
+    t->fnResumeD  = &socks5serverTunnelDownstreamResume;
 
     t->onPrepare = &socks5serverTunnelOnPrepare;
     t->onChain   = &socks5serverTunnelOnChain;

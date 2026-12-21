@@ -2,12 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void preconnectserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
     if (ls->gate.opened)
     {
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     }
 }

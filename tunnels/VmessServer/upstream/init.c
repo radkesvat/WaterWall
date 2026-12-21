@@ -1,7 +1,7 @@
 #include "auth.h"
 #include "internal.h"
 
-void vmessserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
+void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)

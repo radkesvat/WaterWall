@@ -55,7 +55,7 @@ static void makeTransparent(tunnel_t *t, line_t *l)
 
 static void checkTransparent(tunnel_t *t, line_t *l)
 {
-    twfRequire(lineTunnelIsAttached(l, t) && ! tunnelIsActiveForLine(t, l) && tunnelIsTransparentForLine(t, l) &&
+    twfRequire(lineTunnelIsAttached(l, t) && ! tunnelIsEnabledForLine(t, l) && tunnelIsTransparentForLine(t, l) &&
                    ! lineCanStartWork(l, t),
                "transparent forwarding lost its slot or retained protocol admission");
     twfRequireLineStateZeroed(l, t, "transparent relay retained protocol state");
@@ -63,17 +63,17 @@ static void checkTransparent(tunnel_t *t, line_t *l)
 
 static void checkFresh(tunnel_t *t, line_t *l)
 {
-    twfRequire(! lineTunnelIsAttached(l, t) && tunnelIsActiveForLine(t, l), "unused slot lost its fresh state");
+    twfRequire(! lineTunnelIsAttached(l, t) && tunnelIsEnabledForLine(t, l), "unused slot lost its fresh state");
 }
 
 static void checkRetired(tunnel_t *t, line_t *l)
 {
-    twfRequire(! lineTunnelIsAttached(l, t) && ! tunnelIsActiveForLine(t, l), "retired slot became eligible again");
+    twfRequire(! lineTunnelIsAttached(l, t) && ! tunnelIsEnabledForLine(t, l), "retired slot became eligible again");
 }
 
 static void checkProtectedState(tunnel_t *t, line_t *l)
 {
-    twfRequire(lineTunnelIsAttached(l, t) && tunnelIsActiveForLine(t, l) && *(uint8_t *) lineGetState(l, t) == 1,
+    twfRequire(lineTunnelIsAttached(l, t) && tunnelIsEnabledForLine(t, l) && *(uint8_t *) lineGetState(l, t) == 1,
                "the caller's slot was destroyed before its callback returned");
 }
 
@@ -82,7 +82,7 @@ static line_t *createLine(tunnel_t *owner)
     line_t *l = twfObservedLine(owner);
     for (unsigned i = 0; i < kCount; ++i)
     {
-        twfRequire(tunnelIsActiveForLine(path[i], l), "pooled line retained a disabled protocol");
+        twfRequire(tunnelIsEnabledForLine(path[i], l), "pooled line retained a disabled protocol");
         twfRequire(lineTunnelIsAttached(l, path[i]) == (path[i] == owner), "unexpected participant before Init");
     }
     attach(owner, l);
@@ -101,7 +101,7 @@ static void initUp(tunnel_t *t, line_t *l)
 {
     attach(t, l);
     if (t->next != NULL)
-        tunnelNextUpStreamInit(t, l);
+        tunnelNextUpstreamInit(t, l);
 }
 
 static void recordOtherInit(tunnel_t *t, line_t *l)
@@ -125,7 +125,7 @@ static void finishUp(tunnel_t *t, line_t *l)
     twfRequire(t != l->creator, "creator received upstream Finish");
     recordFinish(t, l);
     if (t->next != NULL)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
 }
 
 static void finishDown(tunnel_t *t, line_t *l)
@@ -133,7 +133,7 @@ static void finishDown(tunnel_t *t, line_t *l)
     twfRequire(! l->aborting || t == l->creator, "forced cleanup sent downstream Finish to a borrower");
     recordFinish(t, l);
     if (t != l->creator)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 
 static sbuf_t *payload(line_t *l, char byte)
@@ -158,22 +158,22 @@ static void payloadDown(tunnel_t *t, line_t *l, sbuf_t *buf)
     twfRequire(lineTunnelIsAttached(l, t) && *(uint8_t *) lineGetState(l, t), "payload reached a retired slot");
     if (t->prev != NULL)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
     if (consume(l, buf) == 'a')
     {
-        tunnelNextUpStreamInit(t, other_line);
-        twfRequire(! lineTunnelIsAttached(other_line, path[kB]) && linePendingDispatchCount(other_line) == 1,
+        tunnelNextUpstreamInit(t, other_line);
+        twfRequire(! lineTunnelIsAttached(other_line, path[kB]) && lineRunnableEventCount(other_line) == 1,
                    "the idle companion's upstream Init interrupted the downstream payload");
-        tunnelNextUpStreamPayload(t, l, payload(l, 'x'));
+        tunnelNextUpstreamPayload(t, l, payload(l, 'x'));
     }
 }
 
 static void observeUp(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twfRecord(&events, '[');
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     checkProtectedState(t, l);
     twfRecord(&events, ']');
 }
@@ -201,11 +201,11 @@ static void respond(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (consume(l, buf) != 'q')
         return;
 
-    tunnelPrevDownStreamEst(t, l);
-    tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'a'));
-    tunnelPrevDownStreamResume(t, l);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'b'));
+    tunnelPrevDownstreamEst(t, l);
+    tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'a'));
+    tunnelPrevDownstreamResume(t, l);
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'b'));
 }
 
 static void caseFifo(void)
@@ -213,10 +213,10 @@ static void caseFifo(void)
     twfSetCase("an idle companion waits in the worker FIFO alongside same-line reversals");
     events    = (twf_trace_t) {0};
     line_t *l = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     other_line        = createLine(path[kA]);
     path[kE]->fnInitU = recordOtherInit;
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'q'));
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'q'));
     // The new line's Init and the response on the original both wait behind Resume and b.
     twfRequireEqualText(events.seq, "[q]eparbi[x]", "wrong companion Init or same-line reversal order");
     path[kE]->fnInitU = initUp;
@@ -268,30 +268,30 @@ static void retireFromCompanion(tunnel_t *t, line_t *l)
     twfRequire(l == other_line && outer_line->lifetime_holds == 0, "companion entered the original traversal");
     twfRecord(&events, 'b');
     retireB(t, outer_line);
-    twfRequire(linePendingDispatchCount(outer_line) == 1 && lineCanStartWork(l, t),
+    twfRequire(lineRunnableEventCount(outer_line) == 1 && lineCanStartWork(l, t),
                "repeated requests did not share one cleanup or disabled the companion");
 }
 
 static void signalCompanion(tunnel_t *t, line_t *l)
 {
     twfRequire(l == outer_line, "Pause reached the wrong C");
-    tunnelNextUpStreamPause(t, other_line);
-    tunnelPrevDownStreamPause(t, other_line);
-    twfRequire(linePendingDispatchCount(other_line) == 2, "one direction entered the idle companion");
+    tunnelNextUpstreamPause(t, other_line);
+    tunnelPrevDownstreamPause(t, other_line);
+    twfRequire(lineRunnableEventCount(other_line) == 2, "one direction entered the idle companion");
 }
 
 static void replayBeforeSending(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twfRecord(&events, '[');
     if (replay_pause)
-        tunnelUpStreamPause(t, l);
+        tunnelUpstreamPause(t, l);
     else
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     checkProtectedState(t, l);
     twfRequire(lineCanStartWork(l, t), "a submitted Pause closed admission before delivery");
     if (replay_pause)
-        twfRequire(linePendingDispatchCount(l) == 1, "self-Pause entered its busy receiver");
-    tunnelNextUpStreamPayload(t, l, buf);
+        twfRequire(lineRunnableEventCount(l) == 1, "self-Pause entered its busy receiver");
+    tunnelNextUpstreamPayload(t, l, buf);
     checkProtectedState(t, l);
     twfRecord(&events, ']');
 }
@@ -323,9 +323,9 @@ static void caseCrossLine(void)
         replay_pause  = (i & 2) != 0;
         outer_line    = createLine(path[kA]);
         other_line    = createLine(path[kA]);
-        tunnelNextUpStreamInit(path[kA], outer_line);
-        tunnelNextUpStreamInit(path[kA], other_line);
-        tunnelNextUpStreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
+        tunnelNextUpstreamInit(path[kA], outer_line);
+        tunnelNextUpstreamInit(path[kA], other_line);
+        tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
         twfRequireEqualText(
             events.seq, request_close ? "[x]pbkCDEA" : "[x]pbk", "companion ran early, dropped x or repeated cleanup");
         checkRetiredB();
@@ -334,9 +334,9 @@ static void caseCrossLine(void)
         other_line = NULL;
     }
     path[kB]->fnPayloadU = observeUp;
-    path[kB]->fnPauseD   = tunnelDefaultDownStreamPause;
-    path[kC]->fnPauseU   = tunnelDefaultUpStreamPause;
-    path[kD]->fnPauseU   = tunnelDefaultUpStreamPause;
+    path[kB]->fnPauseD   = tunnelDefaultDownstreamPause;
+    path[kC]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kD]->fnPauseU   = tunnelDefaultUpstreamPause;
 }
 
 static void nestedRetirement(tunnel_t *t, line_t *l)
@@ -359,13 +359,13 @@ static void caseNestedTransition(void)
         events        = (twf_trace_t) {0};
         request_close = i != 0;
         outer_line    = createLine(path[kA]);
-        tunnelNextUpStreamInit(path[kA], outer_line);
-        tunnelNextUpStreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
+        tunnelNextUpstreamInit(path[kA], outer_line);
+        tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
         twfRequireEqualText(events.seq, request_close ? "[x]kCDEA" : "[x]k", "cleanup interrupted B's outer handler");
         checkRetiredB();
     }
     path[kB]->fnPayloadU = observeUp;
-    path[kB]->fnPauseU   = tunnelDefaultUpStreamPause;
+    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
 }
 
 static bool close_during_cleanup;
@@ -374,18 +374,18 @@ static void replyDuringCleanup(tunnel_t *t, line_t *l)
 {
     recordOtherInit(t, l);
     if (! close_during_cleanup)
-        tunnelPrevDownStreamPayload(t, outer_line, payload(outer_line, 'x'));
+        tunnelPrevDownstreamPayload(t, outer_line, payload(outer_line, 'x'));
 }
 
 static void cleanupWithCompanion(tunnel_t *t, line_t *l)
 {
     twfRequire(! lineCanStartWork(l, t), "cleanup admitted independent work before calling out");
     twfRecord(&events, '[');
-    tunnelUpStreamInit(t, other_line);
+    tunnelUpstreamInit(t, other_line);
     if (close_during_cleanup)
         tunnelCloseFrom(t, l, unexpectedCleanup);
     checkProtectedState(t, l);
-    twfRequire(! lineTunnelIsAttached(other_line, t) && linePendingDispatchCount(other_line) == 1,
+    twfRequire(! lineTunnelIsAttached(other_line, t) && lineRunnableEventCount(other_line) == 1,
                "a companion interrupted independent cleanup");
     cleanup(t, l);
     twfRecord(&events, ']');
@@ -400,7 +400,7 @@ static void caseIndependentCleanup(void)
         outer_line        = createLine(path[kA]);
         other_line        = createLine(path[kA]);
         path[kC]->fnInitU = attach;
-        tunnelNextUpStreamInit(path[kA], outer_line);
+        tunnelNextUpstreamInit(path[kA], outer_line);
         path[kC]->fnInitU    = replyDuringCleanup;
         close_during_cleanup = close_requested != 0;
         tunnelMakeTransparent(path[kB], outer_line, cleanupWithCompanion);
@@ -424,14 +424,14 @@ static void caseIndependentCleanup(void)
  * queue the reply behind its header without entering B in the middle. */
 static void sendHeader(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelNextUpStreamPayload(t, l, buf);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'h'));
+    tunnelNextUpstreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'h'));
 }
 
 static void observeDown(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twfRecord(&events, '[');
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
     checkProtectedState(t, l);
     twfRecord(&events, ']');
 }
@@ -456,27 +456,27 @@ static void transitionOnHeader(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void sendInterleavedHeaders(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     // The other line must wait. Its reverse reply joins the FIFO after the headers.
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'o'));
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'h'));
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'i'));
-    tunnelPrevDownStreamResume(t, l);
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'o'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'h'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'i'));
+    tunnelPrevDownstreamResume(t, l);
 }
 
 static void interleavedReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (l == other_line)
-        tunnelDownStreamPayload(path[kB], l, buf);
+        tunnelDownstreamPayload(path[kB], l, buf);
     else
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void sendThreeHeaders(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     sendHeader(t, l, buf);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'i'));
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'j'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'i'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'j'));
 }
 
 static void sendFromCompanion(tunnel_t *t, line_t *l)
@@ -484,28 +484,28 @@ static void sendFromCompanion(tunnel_t *t, line_t *l)
     attach(t, l);
     // The association selects the same resolved entry for every byte.
     tunnel_t *entry = path[kB];
-    tunnelDownStreamPayload(entry, outer_line, payload(outer_line, 'h'));
-    tunnelDownStreamPayload(entry, outer_line, payload(outer_line, 'i'));
-    tunnelDownStreamPayload(entry, outer_line, payload(outer_line, 'j'));
+    tunnelDownstreamPayload(entry, outer_line, payload(outer_line, 'h'));
+    tunnelDownstreamPayload(entry, outer_line, payload(outer_line, 'i'));
+    tunnelDownstreamPayload(entry, outer_line, payload(outer_line, 'j'));
 }
 
 static void startOtherOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     lineReuseBuffer(l, buf);
-    tunnelNextUpStreamInit(t, other_line);
+    tunnelNextUpstreamInit(t, other_line);
 }
 
 static void transitionAfterForward(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     makeTransparent(t, l);
 }
 
 static void sendManyHeaders(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPayload(t, l, payload(l, 'h'));
+        tunnelPrevDownstreamPayload(t, l, payload(l, 'h'));
 }
 
 static void sendHeaderAtTurnLimit(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -513,7 +513,7 @@ static void sendHeaderAtTurnLimit(tunnel_t *t, line_t *l, sbuf_t *buf)
     /* B receives x on the last event of this turn. Its forward returns
      * with both h and x queued before A can start the companion. */
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
     sendHeader(t, l, buf);
 }
 
@@ -524,7 +524,7 @@ static void startOnHeader(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (consume(l, buf) == 'h' && ! companion_started)
     {
         companion_started = true;
-        tunnelNextUpStreamInit(t, other_line);
+        tunnelNextUpstreamInit(t, other_line);
         twfRequire(! lineTunnelIsAttached(other_line, t->next), "the header was interrupted by a companion Init");
     }
 }
@@ -532,13 +532,13 @@ static void startOnHeader(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void sendLaterPayload(tunnel_t *t, line_t *l)
 {
     recordOtherInit(t, l);
-    tunnelPrevDownStreamPayload(t, outer_line, payload(outer_line, 'y'));
+    tunnelPrevDownstreamPayload(t, outer_line, payload(outer_line, 'y'));
 }
 
 static void sendLaterResume(tunnel_t *t, line_t *l)
 {
     recordOtherInit(t, l);
-    tunnelPrevDownStreamResume(t, outer_line);
+    tunnelPrevDownstreamResume(t, outer_line);
 }
 
 static void sendLaterThenClose(tunnel_t *t, line_t *l)
@@ -563,13 +563,13 @@ static void transitionWaitingSender(tunnel_t *t, line_t *l)
 static void sendTwoHeaders(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     sendHeader(t, l, buf);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'j'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'j'));
 }
 
 static void replyWithPause(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     lineReuseBuffer(l, buf);
-    tunnelPrevDownStreamPause(t, l);
+    tunnelPrevDownstreamPause(t, l);
 }
 
 typedef enum
@@ -591,13 +591,13 @@ static void caseNestedOutput(twf_worker_env_t *env, nested_output_t output, bool
                        : "output during a header must follow the waiting body");
     events     = (twf_trace_t) {0};
     outer_line = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], outer_line);
+    tunnelNextUpstreamInit(path[kA], outer_line);
     other_line           = createLine(path[kA]);
     path[kA]->fnPayloadD = startOnHeader;
     path[kB]->fnInitU    = signals ? sendLaterResume : sendLaterPayload;
     path[kB]->fnPayloadU = across_yield ? sendManyHeaders : sendHeader;
     path[kB]->fnPayloadD = observeDown;
-    path[kC]->fnPayloadU = signals ? replyWithPause : tunnelPrevDownStreamPayload;
+    path[kC]->fnPayloadU = signals ? replyWithPause : tunnelPrevDownstreamPayload;
     if (output == kNestedTransparency)
     {
         twfSetCase(across_yield ? "sender transparency preserves a queued body after a yield"
@@ -611,13 +611,13 @@ static void caseNestedOutput(twf_worker_env_t *env, nested_output_t output, bool
         path[kB]->fnInitU    = sendLaterThenClose;
         path[kB]->fnPayloadU = across_yield ? sendManyHeaders : sendTwoHeaders;
     }
-    tunnelNextUpStreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
+    tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
     unsigned offset = 0;
     if (across_yield)
     {
         const bool at_limit = output == kNestedTransparency;
-        twfRequire(wloopDeferPending(&env->worker.dispatch.wake) && linePendingDispatchCount(outer_line) == 2 &&
-                       linePendingDispatchCount(other_line) == (at_limit ? 0u : 1u) &&
+        twfRequire(wloopDeferPending(&env->worker.dispatch.wake) && lineRunnableEventCount(outer_line) == 2 &&
+                       lineRunnableEventCount(other_line) == (at_limit ? 0u : 1u) &&
                        lineCanStartWork(outer_line, path[kB]),
                    "the final header and forward must both wait across the yield");
         twfRequire(twfLineRefCount(outer_line) == 3, "waiting sends did not share one queue reference");
@@ -629,13 +629,13 @@ static void caseNestedOutput(twf_worker_env_t *env, nested_output_t output, bool
         checkTransparent(path[kB], outer_line);
         twfRequire(lineCanStartWork(outer_line, path[kA]) && lineCanStartWork(outer_line, path[kC]),
                    "B's transition disconnected A or C");
-        tunnelPrevDownStreamPayload(path[kC], outer_line, payload(outer_line, 'y'));
+        tunnelPrevDownstreamPayload(path[kC], outer_line, payload(outer_line, 'y'));
     }
     const char *expected = signals ? "hpir" : across_yield ? "hxiy" : "[]hxiy";
     if (output == kNestedClose)
         expected = across_yield ? "hxiyCDEA" : "[]hjxiyCDEA";
     twfRequireEqualText(events.seq + offset, expected, "companion work passed a header, forward or Finish");
-    twfRequire(linePendingDispatchCount(outer_line) == 0, "ordered delivery left a pending event");
+    twfRequire(lineRunnableEventCount(outer_line) == 0, "ordered delivery left a pending event");
     closeHere(path[kA], other_line);
     checkDeath(other_line);
     if (output != kNestedClose)
@@ -646,7 +646,7 @@ static void caseNestedOutput(twf_worker_env_t *env, nested_output_t output, bool
     path[kB]->fnInitU       = initUp;
     path[kB]->fnPayloadU    = observeUp;
     path[kB]->fnPayloadD    = payloadDown;
-    path[kC]->fnPayloadU    = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU    = tunnelDefaultUpstreamPayload;
 }
 
 static void caseHeaderBeforeBody(twf_worker_env_t *env)
@@ -654,11 +654,11 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     twfSetCase("a direct forward and Finish must not pass an earlier header to the same neighbor");
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadU = sendHeader;
-    path[kD]->fnPayloadU = tunnelPrevDownStreamPayload;
+    path[kD]->fnPayloadU = tunnelPrevDownstreamPayload;
     path[kC]->fnPayloadD = sendBodyAndClose;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[][]hdDEBA", "header, body and Finish arrived out of order");
     checkDeath(l);
 
@@ -667,24 +667,24 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     path[kC]->fnPayloadU = sendInterleavedHeaders;
     path[kD]->fnPayloadU = interleavedReply;
     other_line           = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], other_line);
+    tunnelNextUpstreamInit(path[kA], other_line);
     l = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[][]hirdDEBAo", "an unrelated line ran inside the current traversal");
     checkDeath(l);
     closeHere(path[kA], other_line);
     checkDeath(other_line);
     other_line           = NULL;
-    path[kD]->fnPayloadU = tunnelPrevDownStreamPayload;
+    path[kD]->fnPayloadU = tunnelPrevDownstreamPayload;
 
     twfSetCase("queued headers keep their order through a transparent relay");
     events               = (twf_trace_t) {0};
     path[kB]->fnPayloadU = transitionAfterForward;
     path[kC]->fnPayloadU = sendThreeHeaders;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[]hijdDEA", "transition changed the order of pending submissions");
     checkDeath(l);
 
@@ -692,10 +692,10 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadU = startOtherOnPayload;
     outer_line           = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], outer_line);
+    tunnelNextUpstreamInit(path[kA], outer_line);
     other_line        = createLine(path[kC]);
     path[kD]->fnInitU = sendFromCompanion;
-    tunnelNextUpStreamPayload(path[kA], outer_line, payload(outer_line, 'q'));
+    tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'q'));
     twfRequireEqualText(events.seq, "hij", "companion output was mistaken for the relay's header");
     closeHere(path[kA], outer_line);
     checkDeath(outer_line);
@@ -710,8 +710,8 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     events               = (twf_trace_t) {0};
     path[kB]->fnPayloadD = transitionOnHeader;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[][]hijdDEA", "the transition lost the body's place in the queue");
     checkDeath(l);
 
@@ -720,8 +720,8 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     path[kC]->fnPayloadU = sendHeader;
     path[kB]->fnPayloadD = closeOnHeader;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[][]hADE", "the body reached a retired receiver or stranded a participant");
     checkDeath(l);
 
@@ -731,10 +731,10 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadU = sendManyHeaders;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequire(lineIsAlive(l) && ! lineTunnelIsAttached(l, path[kC]) && wloopDeferPending(&env->worker.dispatch.wake) &&
-                   linePendingDispatchCount(l) == 4,
+                   lineRunnableEventCount(l) == 4,
                "FIFO skipped the quantum or lost a terminal obligation");
     twfRequire(events.len == kTunnelDispatchQuantum + 3 && memcmp(events.seq, "[][]", 4) == 0,
                "wrong number of headers waited for the forwarding callback to return");
@@ -745,15 +745,15 @@ static void caseHeaderBeforeBody(twf_worker_env_t *env)
     twfRequireEqualText(events.seq + delivered, "hdDEBA", "yield reordered the final header, body or Finish");
     checkDeath(l);
 
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadD = payloadDown;
 }
 
 static void queueUpstreamHeader(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, l, buf);
-    tunnelNextUpStreamPayload(t, l, payload(l, 'h'));
+    tunnelPrevDownstreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, payload(l, 'h'));
 }
 
 static void closeWithoutBody(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -767,32 +767,32 @@ static void caseFinishBehindHeader(void)
     twfSetCase("upstream Finish must deliver older output before reaching the connector");
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadD = queueUpstreamHeader;
-    path[kB]->fnPayloadD = tunnelNextUpStreamPayload;
+    path[kB]->fnPayloadD = tunnelNextUpstreamPayload;
     path[kC]->fnPayloadU = closeWithoutBody;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelPrevDownStreamPayload(path[kE], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelPrevDownstreamPayload(path[kE], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "dhDEBA", "upstream Finish passed the pending header");
     checkDeath(l);
     path[kC]->fnPayloadD = payloadDown;
     path[kB]->fnPayloadD = payloadDown;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 
     twfSetCase("an independent closer notifies its own neighbor before the earlier Finish arrives");
     events               = (twf_trace_t) {0};
     path[kB]->fnPayloadD = closeOnHeader;
     path[kC]->fnPayloadU = sendHeader;
     path[kC]->fnPayloadD = closeWithoutBody;
-    path[kD]->fnPayloadU = tunnelPrevDownStreamPayload;
+    path[kD]->fnPayloadU = tunnelPrevDownstreamPayload;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'd'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'd'));
     twfRequireEqualText(events.seq, "[]dhADE", "downstream Finish lost its inline turn after an independent loss");
     checkDeath(l);
     path[kB]->fnPayloadD = payloadDown;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadD = payloadDown;
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 static unsigned pause_count;
@@ -821,14 +821,14 @@ static bool         finish_reply;
 static void forwardAfterPauses(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     for (unsigned i = 0; i < preliminary_pauses; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelNextUpStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void queueHeaderDown(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     forwardAfterPauses(t, l, buf);
-    tunnelPrevDownStreamPayload(t, l, payload(l, 'h'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, 'h'));
     if (reply_path != kSingleRelay)
         makeTransparent(t, l);
 }
@@ -836,7 +836,7 @@ static void queueHeaderDown(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void queueHeaderUp(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     for (unsigned i = 0; i < preliminary_pauses; ++i)
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     queueUpstreamHeader(t, l, buf);
     if (reply_path != kSingleRelay)
         makeTransparent(t, l);
@@ -845,7 +845,7 @@ static void queueHeaderUp(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void sendReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const bool               upstream     = t == path[kA];
-    TunnelFlowRoutinePayload send_payload = upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
+    TunnelFlowRoutinePayload send_payload = upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload;
     send_payload(t, l, buf);
     if (reply_path != kSingleRelay)
     {
@@ -854,9 +854,9 @@ static void sendReply(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (reply_path != kMixedTargets)
             send_payload(t, l, payload(l, 'i'));
         else if (upstream)
-            tunnelUpStreamPayload(path[kC], l, payload(l, 'i'));
+            tunnelUpstreamPayload(path[kC], l, payload(l, 'i'));
         else
-            tunnelDownStreamPayload(path[kB], l, payload(l, 'i'));
+            tunnelDownstreamPayload(path[kB], l, payload(l, 'i'));
     }
     if (reply_path != kSingleRelay || ! finish_reply)
         send_payload(t, l, payload(l, 'y'));
@@ -866,7 +866,7 @@ static void sendReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void transitionAfterReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
     makeTransparent(t, l);
 }
 
@@ -879,7 +879,7 @@ static void consumeHandshake(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void replyThenFinish(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
     closeHere(t, l);
 }
 
@@ -936,12 +936,12 @@ static void caseTransparentOrder(twf_worker_env_t *env, bool upstream)
                 preliminary_pauses = turn_limits[j];
                 pause_count        = 0;
                 line_t *l          = createLine(path[kA]);
-                tunnelNextUpStreamInit(path[kA], l);
+                tunnelNextUpstreamInit(path[kA], l);
                 sbuf_t *request = payload(l, single ? 'x' : 'q');
                 if (upstream)
-                    tunnelPrevDownStreamPayload(end, l, request);
+                    tunnelPrevDownstreamPayload(end, l, request);
                 else
-                    tunnelNextUpStreamPayload(path[kA], l, request);
+                    tunnelNextUpstreamPayload(path[kA], l, request);
                 twfRequire(pause_count == preliminary_pauses, "lost a preliminary signal");
                 if (preliminary_pauses != 0)
                 {
@@ -949,14 +949,14 @@ static void caseTransparentOrder(twf_worker_env_t *env, bool upstream)
                     if (single && preliminary_pauses == kTunnelDispatchQuantum - 1)
                     {
                         checkTransparent(path[kB], l);
-                        twfRequire(linePendingDispatchCount(l) == 3 && twfLineRefCount(l) == 3,
+                        twfRequire(lineRunnableEventCount(l) == 3 && twfLineRefCount(l) == 3,
                                    "header, body and remaining input must share one queue reference");
                     }
                     discard wloopProcessEvents(env->loop, 0);
                 }
                 const char *expected = finish_reply ? (upstream ? cases[i].up : cases[i].down) : cases[i].open;
                 twfRequireEqualText(events.seq, expected, "relay changed the receiver's submission order");
-                twfRequire(linePendingDispatchCount(l) == 0, "transition stranded a delivery");
+                twfRequire(lineRunnableEventCount(l) == 0, "transition stranded a delivery");
                 if (! finish_reply)
                 {
                     checkTransparent(path[kB], l);
@@ -968,8 +968,8 @@ static void caseTransparentOrder(twf_worker_env_t *env, bool upstream)
             }
         }
         end->fnInitU          = initUp;
-        end->fnPauseU         = tunnelDefaultUpStreamPause;
-        end->fnPayloadU       = tunnelDefaultUpStreamPayload;
+        end->fnPauseU         = tunnelDefaultUpstreamPause;
+        end->fnPayloadU       = tunnelDefaultUpstreamPayload;
         end->prev->fnPayloadD = payloadDown;
         path[kA]->fnPayloadD  = payloadDown;
         path[kA]->fnPauseD    = recordPause;
@@ -987,10 +987,10 @@ static void caseQueuedHeader(twf_worker_env_t *env)
     path[kC]->fnPayloadU = replyThenFinish;
     preliminary_pauses   = kTunnelDispatchQuantum;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'x'));
-    twfRequire(linePendingDispatchCount(l) == 2, "reply and Finish must wait for the next turn");
-    tunnelPrevDownStreamPayload(path[kB], l, payload(l, 'h'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'x'));
+    twfRequire(lineRunnableEventCount(l) == 2, "reply and Finish must wait for the next turn");
+    tunnelPrevDownstreamPayload(path[kB], l, payload(l, 'h'));
     makeTransparent(path[kB], l);
     checkTransparent(path[kB], l);
     discard wloopProcessEvents(env->loop, 0);
@@ -1004,37 +1004,37 @@ static void caseQueuedHeader(twf_worker_env_t *env)
     path[kB]->fnPayloadU = queueHeaderDown;
     path[kC]->fnPayloadU = finishWithoutReply;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'q'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'q'));
     twfRequireEqualText(events.seq, "hA", "Finish skipped the header when the relay became transparent");
     checkDeath(l);
 
     twfSetCase("the last handshake byte and a pending Finish cross consecutive transitions");
     events               = (twf_trace_t) {0};
     path[kC]->fnInitU    = initUp;
-    path[kC]->fnPayloadU = tunnelNextUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelNextUpstreamPayload;
     path[kC]->fnPayloadD = consumeHandshake;
     path[kD]->fnInitU    = attach;
     path[kD]->fnPayloadU = replyThenFinish;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'q'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'q'));
     twfRequireEqualText(events.seq, "hA", "a second transition lost the pending header");
     checkDeath(l);
     path[kA]->fnPauseD   = recordPause;
     path[kB]->fnPayloadU = observeUp;
     path[kC]->fnPayloadD = payloadDown;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kD]->fnInitU    = initUp;
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 static void holdInitAtB(tunnel_t *t, line_t *l)
 {
     attach(t, l);
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }
 
 /* B is waiting to start C. Leave one downstream Resume pending across a
@@ -1045,8 +1045,8 @@ static line_t *createBackloggedLine(twf_worker_env_t *env)
     path[kA]->fnPauseD = countPause;
     path[kB]->fnInitU  = holdInitAtB;
     line_t *l          = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    twfRequire(pause_count == kTunnelDispatchQuantum && linePendingDispatchCount(l) == 1 &&
+    tunnelNextUpstreamInit(path[kA], l);
+    twfRequire(pause_count == kTunnelDispatchQuantum && lineRunnableEventCount(l) == 1 &&
                    wloopDeferPending(&env->worker.dispatch.wake),
                "Resume did not span a worker turn");
     path[kA]->fnPauseD = recordPause;
@@ -1058,16 +1058,16 @@ static void queueStartAndData(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     lineReuseBuffer(l, buf);
     twfRecord(&events, '[');
-    tunnelNextUpStreamInit(t, other_line);
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'x'));
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'y'));
+    tunnelNextUpstreamInit(t, other_line);
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'x'));
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'y'));
     twfRecord(&events, ']');
 }
 
 static void transitionOnInit(tunnel_t *t, line_t *l)
 {
     attach(t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     makeTransparent(t, l);
 }
 
@@ -1077,14 +1077,14 @@ static void caseTransparentWhileForwarding(twf_worker_env_t *env, bool during_in
                            : "queued bytes cannot overtake the payload that makes a relay transparent");
     events    = (twf_trace_t) {0};
     line_t *l = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     other_line           = createBackloggedLine(env);
     path[kB]->fnPayloadU = queueStartAndData;
     path[kC]->fnInitU    = during_init ? transitionOnInit : initUp;
     path[kC]->fnPayloadU = transitionAfterForward;
     path[kE]->fnInitU    = recordOtherInit;
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'q'));
-    twfRequire(! lineTunnelIsAttached(other_line, path[kC]) && linePendingDispatchCount(other_line) == 4,
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'q'));
+    twfRequire(! lineTunnelIsAttached(other_line, path[kC]) && lineRunnableEventCount(other_line) == 4,
                "a same-direction send on another line jumped the backlog");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "[]rixy", "pending output jumped ahead of the transition");
@@ -1096,22 +1096,22 @@ static void caseTransparentWhileForwarding(twf_worker_env_t *env, bool during_in
     checkDeath(l);
     path[kB]->fnPayloadU = observeUp;
     path[kC]->fnInitU    = initUp;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kE]->fnInitU    = initUp;
 }
 
 static void reverseThenForward(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPause(t, l);
-    tunnelNextUpStreamPayload(t, l, buf);
-    tunnelPrevDownStreamResume(t, l);
+    tunnelPrevDownstreamPause(t, l);
+    tunnelNextUpstreamPayload(t, l, buf);
+    tunnelPrevDownstreamResume(t, l);
 }
 
 static void reverseThenInit(tunnel_t *t, line_t *l)
 {
     attach(t, l);
-    tunnelPrevDownStreamPause(t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelPrevDownstreamPause(t, l);
+    tunnelNextUpstreamInit(t, l);
     twfRequire(lineTunnelIsAttached(l, path[kE]), "the first reversal deferred later upstream Init");
     closeHere(t, l);
 }
@@ -1122,18 +1122,18 @@ static void caseReverseThenForward(void)
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadU = reverseThenForward;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'u'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'u'));
     twfRequireEqualText(events.seq, "[u]pr", "a reverse Pause delayed synchronous upstream output");
     closeHere(path[kA], l);
     checkDeath(l);
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 
     twfSetCase("upstream Init after a reverse Pause must run before local close");
     events            = (twf_trace_t) {0};
     path[kB]->fnInitU = reverseThenInit;
     l                 = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     twfRequireEqualText(events.seq, "CDEpA", "late Init, lost pressure or missing Finish");
     checkDeath(l);
     path[kB]->fnInitU = initUp;
@@ -1143,16 +1143,16 @@ static void observeInit(tunnel_t *t, line_t *l)
 {
     attach(t, l);
     twfRecord(&events, '[');
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     twfRequire(lineCanStartWork(l, t) && ! lineCanStartWork(l, t->next), "Init refusal retired its waiting caller");
     checkProtectedState(t, l);
     checkRetired(t->next, l);
     // Deliberately retry on this same line while the first rejection's Finish is queued.
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     const unsigned recycled = twfRecycleCount();
-    tunnelNextUpStreamPayload(t, l, payload(l, '!'));
+    tunnelNextUpstreamPayload(t, l, payload(l, '!'));
     checkRetired(t->next, l);
-    twfRequire(twfRecycleCount() == recycled + 1 && linePendingDispatchCount(l) == 1,
+    twfRequire(twfRecycleCount() == recycled + 1 && lineRunnableEventCount(l) == 1,
                "retrying Init admitted data or started a second close");
     twfRecord(&events, ']');
 }
@@ -1162,7 +1162,7 @@ static void caseMiddleCreator(void)
     twfSetCase("close outside a callback finishes upstream before returning to an internal creator");
     events    = (twf_trace_t) {0};
     line_t *l = createLine(path[kB]);
-    tunnelNextUpStreamInit(path[kB], l);
+    tunnelNextUpstreamInit(path[kB], l);
     closeHere(path[kC], l);
     twfRequireEqualText(events.seq, "DEB", "Finish ran out of order or crossed the creator");
     checkDeath(l);
@@ -1172,15 +1172,15 @@ static void startWriteAndRetire(tunnel_t *t, line_t *l)
 {
     twfRecord(&events, '[');
     for (unsigned i = 0; i < preliminary_pauses; ++i)
-        tunnelNextUpStreamPause(t, l);
-    tunnelNextUpStreamInit(t, other_line);
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'x'));
+        tunnelNextUpstreamPause(t, l);
+    tunnelNextUpstreamInit(t, other_line);
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'x'));
     retireB(t, other_line);
-    twfRequire(linePendingDispatchCount(other_line) == 3 && ! lineTunnelIsAttached(other_line, t->next),
+    twfRequire(lineRunnableEventCount(other_line) == 3 && ! lineTunnelIsAttached(other_line, t->next),
                "queued cleanup ran before its Init or created multiple FIFO positions");
     const unsigned before = twfRecycleCount();
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, '!'));
-    twfRequire(twfRecycleCount() == before + 1 && linePendingDispatchCount(other_line) == 3,
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, '!'));
+    twfRequire(twfRecycleCount() == before + 1 && lineRunnableEventCount(other_line) == 3,
                "a pending cleanup admitted a new producer write");
     twfRecord(&events, ']');
 }
@@ -1211,13 +1211,13 @@ static void submitBeforeHandoff(tunnel_t *t, line_t *l)
      * forward to C is newer. It must see C's forwarding defaults. */
     if (t == path[kB])
     {
-        tunnelUpStreamPayload(t, other_line, payload(other_line, 'x'));
-        tunnelNextUpStreamPause(t, l);
+        tunnelUpstreamPayload(t, other_line, payload(other_line, 'x'));
+        tunnelNextUpstreamPause(t, l);
     }
     else
     {
-        tunnelDownStreamPayload(t, other_line, payload(other_line, 'x'));
-        tunnelPrevDownStreamPause(t, l);
+        tunnelDownstreamPayload(t, other_line, payload(other_line, 'x'));
+        tunnelPrevDownstreamPause(t, l);
     }
 }
 
@@ -1225,7 +1225,7 @@ static void caseQueuedHandoff(void)
 {
     twfSetCase("a new forward cannot pass its receiver's queued cleanup");
     line_t *l = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     path[kB]->fnPauseU   = submitBeforeHandoff;
     path[kD]->fnPauseD   = submitBeforeHandoff;
     path[kC]->fnPauseU   = queueHandoff;
@@ -1237,11 +1237,11 @@ static void caseQueuedHandoff(void)
     {
         events     = (twf_trace_t) {0};
         other_line = createLine(path[kA]);
-        tunnelNextUpStreamInit(path[kA], other_line);
+        tunnelNextUpstreamInit(path[kA], other_line);
         if (up)
-            tunnelNextUpStreamPause(path[kA], l);
+            tunnelNextUpstreamPause(path[kA], l);
         else
-            tunnelPrevDownStreamPause(path[kE], l);
+            tunnelPrevDownstreamPause(path[kE], l);
         twfRequireEqualText(events.seq, "[]kx", "C ran its old protocol after handing off the slot");
         checkTransparent(path[kC], other_line);
         closeHere(path[kA], other_line);
@@ -1250,12 +1250,12 @@ static void caseQueuedHandoff(void)
     closeHere(path[kA], l);
     checkDeath(l);
     other_line           = NULL;
-    path[kB]->fnPauseU   = tunnelDefaultUpStreamPause;
-    path[kD]->fnPauseD   = tunnelDefaultDownStreamPause;
-    path[kC]->fnPauseU   = tunnelDefaultUpStreamPause;
-    path[kC]->fnPauseD   = tunnelDefaultDownStreamPause;
+    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kD]->fnPauseD   = tunnelDefaultDownstreamPause;
+    path[kC]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kC]->fnPauseD   = tunnelDefaultDownstreamPause;
     path[kD]->fnPayloadD = payloadDown;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadD = payloadDown;
 }
 
@@ -1273,19 +1273,19 @@ static void caseOrderedClose(twf_worker_env_t *env)
             preliminary_pauses = turn_limits[i];
             pause_count        = 0;
             line_t *l          = createLine(path[kA]);
-            tunnelNextUpStreamInit(path[kA], l);
+            tunnelNextUpstreamInit(path[kA], l);
             other_line        = createLine(path[kA]);
             path[kB]->fnInitU = attach;
-            tunnelNextUpStreamInit(path[kA], other_line);
+            tunnelNextUpstreamInit(path[kA], other_line);
             path[kB]->fnInitU    = initUp;
             path[kC]->fnInitU    = recordOtherInit;
             path[kC]->fnPayloadU = recordChildPayload;
-            tunnelPrevDownStreamEst(path[kC], l);
+            tunnelPrevDownstreamEst(path[kC], l);
             twfRequire(pause_count == preliminary_pauses, "lost a signal before companion startup");
             if (preliminary_pauses)
             {
                 const unsigned pending = preliminary_pauses + 3 - kTunnelDispatchQuantum;
-                twfRequire(linePendingDispatchCount(other_line) == pending && twfLineRefCount(other_line) == 3 &&
+                twfRequire(lineRunnableEventCount(other_line) == pending && twfLineRefCount(other_line) == 3 &&
                                wloopDeferPending(&env->worker.dispatch.wake),
                            "yield lost a queued obligation or reference");
                 if (request_close)
@@ -1293,7 +1293,7 @@ static void caseOrderedClose(twf_worker_env_t *env)
                 else
                     tunnelMakeTransparent(path[kB], other_line, unexpectedCleanup);
                 checkProtectedState(path[kB], other_line);
-                twfRequire(! lineCanStartWork(other_line, path[kB]) && linePendingDispatchCount(other_line) == pending,
+                twfRequire(! lineCanStartWork(other_line, path[kB]) && lineRunnableEventCount(other_line) == pending,
                            "a duplicate jumped the pending control across a yield");
                 discard wloopProcessEvents(env->loop, 0);
             }
@@ -1305,7 +1305,7 @@ static void caseOrderedClose(twf_worker_env_t *env)
             }
             checkDeath(other_line);
             path[kC]->fnInitU    = initUp;
-            path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+            path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
             closeHere(path[kA], l);
             checkDeath(l);
         }
@@ -1314,20 +1314,20 @@ static void caseOrderedClose(twf_worker_env_t *env)
     twfSetCase("earlier received Finish owns cleanup before a queued local request");
     events    = (twf_trace_t) {0};
     line_t *l = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     other_line = createBackloggedLine(env);
     closeHere(path[kA], other_line);
     path[kB]->fnEstD = requestLateCleanup;
-    tunnelPrevDownStreamEst(path[kC], l);
-    twfRequire(linePendingDispatchCount(other_line) == 3, "missing Resume, Finish or pending close");
+    tunnelPrevDownstreamEst(path[kC], l);
+    twfRequire(lineRunnableEventCount(other_line) == 3, "missing Resume, Finish or pending close");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "B", "a pending close interfered with an earlier Finish");
     checkDeath(other_line);
     closeHere(path[kA], l);
     checkDeath(l);
     other_line         = NULL;
-    path[kB]->fnEstD   = tunnelDefaultDownStreamEst;
-    path[kC]->fnPauseU = tunnelDefaultUpStreamPause;
+    path[kB]->fnEstD   = tunnelDefaultDownstreamEst;
+    path[kC]->fnPauseU = tunnelDefaultUpstreamPause;
 }
 
 static void caseDeferredPredecessor(twf_worker_env_t *env)
@@ -1335,7 +1335,7 @@ static void caseDeferredPredecessor(twf_worker_env_t *env)
     twfSetCase("a live sender may extend its path before receiving Finish");
     events    = (twf_trace_t) {0};
     line_t *l = createBackloggedLine(env);
-    tunnelNextUpStreamInit(path[kB], l);
+    tunnelNextUpstreamInit(path[kB], l);
     closeHere(path[kA], l);
     checkRetired(path[kA], l);
     checkFresh(path[kC], l);
@@ -1347,7 +1347,7 @@ static void caseDeferredPredecessor(twf_worker_env_t *env)
     twfSetCase("a transparent relay remains the predecessor for a queued Init");
     events = (twf_trace_t) {0};
     l      = createBackloggedLine(env);
-    tunnelNextUpStreamInit(path[kB], l);
+    tunnelNextUpstreamInit(path[kB], l);
     makeTransparent(path[kB], l);
     checkTransparent(path[kB], l);
     discard wloopProcessEvents(env->loop, 0);
@@ -1371,17 +1371,17 @@ static void caseDeferredPredecessor(twf_worker_env_t *env)
         events = (twf_trace_t) {0};
         l      = createBackloggedLine(env);
         if (orders[i].with_payload)
-            tunnelNextUpStreamPayload(path[kA], l, payload(l, 'x'));
+            tunnelNextUpstreamPayload(path[kA], l, payload(l, 'x'));
         if (orders[i].init_first)
-            tunnelNextUpStreamInit(path[kB], l);
+            tunnelNextUpstreamInit(path[kB], l);
         closeHere(path[kA], l);
         if (! orders[i].init_first)
-            tunnelNextUpStreamInit(path[kB], l);
+            tunnelNextUpstreamInit(path[kB], l);
         makeTransparent(path[kB], l);
         checkTransparent(path[kB], l);
         checkFresh(path[kC], l);
         const unsigned queued = orders[i].with_payload ? 4 : 3;
-        twfRequire(lineIsAlive(l) && linePendingDispatchCount(l) == queued && twfLineRefCount(l) == 3,
+        twfRequire(lineIsAlive(l) && lineRunnableEventCount(l) == queued && twfLineRefCount(l) == 3,
                    "last transparent relay lost the creator or shared queue reference");
         discard wloopProcessEvents(env->loop, 0);
         twfRequireEqualText(events.seq, orders[i].expected, "Init crossed its predecessor's Finish");
@@ -1397,14 +1397,14 @@ static void caseDeferredPredecessor(twf_worker_env_t *env)
     events = (twf_trace_t) {0};
     l      = createBackloggedLine(env); // A(Resume) already occupies the first position.
     for (unsigned i = 0; i < kTunnelDispatchQuantum - 2; ++i)
-        tunnelPrevDownStreamPause(path[kB], l);
+        tunnelPrevDownstreamPause(path[kB], l);
     closeHere(path[kA], l);
-    tunnelNextUpStreamInit(path[kB], l);
+    tunnelNextUpstreamInit(path[kB], l);
     makeTransparent(path[kB], l);
     discard wloopProcessEvents(env->loop, 0);
     // B(Finish) was the last event this turn. Only the stale C(Init) and
     // the observer should still hold the logically dead allocation.
-    twfRequire(! lineIsAlive(l) && linePendingDispatchCount(l) == 1 && twfLineRefCount(l) == 2,
+    twfRequire(! lineIsAlive(l) && lineRunnableEventCount(l) == 1 && twfLineRefCount(l) == 2,
                "Finish queued a redundant delivery to an uninitialized slot");
     checkRetired(path[kB], l);
     checkFresh(path[kC], l);
@@ -1418,17 +1418,17 @@ static bool transparent_predecessor;
 
 static void startAfterReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, l, buf);
-    tunnelNextUpStreamInit(t, l);
+    tunnelPrevDownstreamPayload(t, l, buf);
+    tunnelNextUpstreamInit(t, l);
     if (transparent_predecessor)
         makeTransparent(t, l);
 }
 
 static void forwardThenClose(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    twfRequire(! lineTunnelIsAttached(l, path[kD]) && linePendingDispatchCount(l) == 1,
+    twfRequire(! lineTunnelIsAttached(l, path[kD]) && lineRunnableEventCount(l) == 1,
                "D's Init did not wait for the worker FIFO");
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     closeHere(t, l);
 }
 
@@ -1442,8 +1442,8 @@ static void recordDeferredInit(tunnel_t *t, line_t *l)
 static void respondAfterPauses(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     for (unsigned i = 0; i < preliminary_pauses; ++i)
-        tunnelNextUpStreamPause(t, l);
-    tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPause(t, l);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 /* C replays input toward A while waiting to initialize D. A submits B(x),
@@ -1466,14 +1466,14 @@ static void caseFinishBehindInit(twf_worker_env_t *env)
             twfSetCase("upstream Finish must honor a queued Init across a yield");
             events    = (twf_trace_t) {0};
             line_t *l = createLine(path[kA]);
-            tunnelNextUpStreamInit(path[kA], l);
+            tunnelNextUpstreamInit(path[kA], l);
             preliminary_pauses = turn_limits[i];
             pause_count        = 0;
-            tunnelDownStreamPayload(path[kC], l, payload(l, 'x'));
+            tunnelDownstreamPayload(path[kC], l, payload(l, 'x'));
             twfRequire(pause_count == preliminary_pauses, "lost a signal before the pending Init");
             if (preliminary_pauses == kTunnelDispatchQuantum - 1)
                 twfRequire(lineTunnelIsAttached(l, path[kC]) && ! lineTunnelIsAttached(l, path[kD]) &&
-                               linePendingDispatchCount(l) == 4 && wloopDeferPending(&env->worker.dispatch.wake),
+                               lineRunnableEventCount(l) == 4 && wloopDeferPending(&env->worker.dispatch.wake),
                            "last event of the turn retired C before D could initialize");
             if (wloopDeferPending(&env->worker.dispatch.wake))
                 discard wloopProcessEvents(env->loop, 0);
@@ -1482,36 +1482,36 @@ static void caseFinishBehindInit(twf_worker_env_t *env)
         }
     }
     path[kA]->fnPayloadD = payloadDown;
-    path[kB]->fnPauseU   = tunnelDefaultUpStreamPause;
+    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
     path[kB]->fnPayloadU = observeUp;
     path[kC]->fnInitU    = initUp;
     path[kC]->fnPayloadD = payloadDown;
     path[kD]->fnInitU    = initUp;
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 static void replyAndClose(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     for (unsigned i = 0; i < preliminary_pauses; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamPayload(t, l, buf);
     closeHere(t, l);
 }
 
 static void replayBehindFinish(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twfRecord(&events, '[');
-    tunnelDownStreamPause(t, l);
+    tunnelDownstreamPause(t, l);
     checkProtectedState(t, l);
-    twfRequire(linePendingDispatchCount(l) == 2, "queued Finish or later Pause entered the payload callback");
-    tunnelPrevDownStreamPayload(t, l, buf);
+    twfRequire(lineRunnableEventCount(l) == 2, "queued Finish or later Pause entered the payload callback");
+    tunnelPrevDownstreamPayload(t, l, buf);
     twfRecord(&events, ']');
 }
 
 static void caseQueuedFinish(twf_worker_env_t *env)
 {
     twfSetCase("self-directed Pause cannot pull a queued downstream Finish into Payload");
-    path[kB]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kB]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadU = replyAndClose;
     path[kB]->fnPauseD   = countPause;
     path[kB]->fnPayloadD = replayBehindFinish;
@@ -1521,8 +1521,8 @@ static void caseQueuedFinish(twf_worker_env_t *env)
         preliminary_pauses = turn_limits[i];
         pause_count        = 0;
         line_t *l          = createLine(path[kA]);
-        tunnelNextUpStreamInit(path[kA], l);
-        tunnelNextUpStreamPayload(path[kA], l, payload(l, 'x'));
+        tunnelNextUpstreamInit(path[kA], l);
+        tunnelNextUpstreamPayload(path[kA], l, payload(l, 'x'));
         if (wloopDeferPending(&env->worker.dispatch.wake))
             discard wloopProcessEvents(env->loop, 0);
         twfRequireEqualText(events.seq, "DE[x]BA", "Finish interrupted the payload");
@@ -1530,8 +1530,8 @@ static void caseQueuedFinish(twf_worker_env_t *env)
         checkDeath(l);
     }
     path[kB]->fnPayloadU = observeUp;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
-    path[kB]->fnPauseD   = tunnelDefaultDownStreamPause;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
+    path[kB]->fnPauseD   = tunnelDefaultDownstreamPause;
     path[kB]->fnPayloadD = payloadDown;
 }
 
@@ -1549,7 +1549,7 @@ static void caseCloseInit(void)
     path[kB]->fnInitU = observeInit;
     path[kC]->fnInitU = rejectInit;
     line_t *l         = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     twfRequireEqualText(events.seq, "[c]BA", "Init ran twice or Finish reached an uninitialized side");
     checkRetired(path[kC], l);
     checkFresh(path[kD], l);
@@ -1561,18 +1561,18 @@ static void caseCloseInit(void)
 
 static void sendThenClose(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
     closeHere(t, l);
     twfRequire(lineCanStartWork(l, t->prev) && ! lineCanStartWork(l, t), "close changed the wrong slot");
     twfRequire(! lineTunnelIsAttached(l, t) && lineTunnelIsAttached(l, t->prev), "close did not retire the sender");
     // Deliberately probe stale work while the earlier payload and Finish are still queued.
-    tunnelPrevDownStreamEst(t, l);
-    tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamResume(t, l);
-    tunnelPrevDownStreamFinish(t, l);
-    twfRequire(linePendingDispatchCount(l) == 2, "stale sender added another Finish");
+    tunnelPrevDownstreamEst(t, l);
+    tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamResume(t, l);
+    tunnelPrevDownstreamFinish(t, l);
+    twfRequire(lineRunnableEventCount(l) == 2, "stale sender added another Finish");
     const uint32_t recycled = twfRecycleCount();
-    tunnelPrevDownStreamPayload(t, l, payload(l, '!'));
+    tunnelPrevDownstreamPayload(t, l, payload(l, '!'));
     twfRequireEqualU32(twfRecycleCount(), recycled + 1, "closed line retained a new payload");
 }
 
@@ -1584,8 +1584,8 @@ static void retireLastOnReply(tunnel_t *owner, line_t *l, sbuf_t *buf)
     // The test observer can still inspect metadata after local cleanup. The
     // frame keeps this otherwise empty line alive until the handler returns.
     checkRetired(owner, l);
-    twfRequire(l->lifetime_holds == 1 && ! lineHasParticipants(l) && lineIsAlive(l) &&
-                   linePendingDispatchCount(l) == 1 && twfLineRefCount(l) == 3,
+    twfRequire(l->lifetime_holds == 1 && ! lineHasParticipants(l) && lineIsAlive(l) && lineRunnableEventCount(l) == 1 &&
+                   twfLineRefCount(l) == 3,
                "last retirement released the initial reference inside a flow callback");
 }
 
@@ -1595,12 +1595,12 @@ static void caseClosePayload(void)
     events               = (twf_trace_t) {0};
     path[kC]->fnPayloadU = sendThenClose;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'z'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'z'));
     // Upstream Finish is synchronous. The reply and downstream Finish wait for unwind.
     twfRequireEqualText(events.seq, "[DE]zBA", "requested close lost earlier work or admitted later work");
     checkDeath(l);
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 
     twfSetCase("the creator retires inside its final reply before a stale Finish");
     events               = (twf_trace_t) {0};
@@ -1608,10 +1608,10 @@ static void caseClosePayload(void)
     path[kB]->fnInitU    = attach;
     path[kB]->fnPayloadU = sendThenClose;
     l                    = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamInit(path[kA], l); // Duplicate Init must leave B's active slot untouched.
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l); // Duplicate Init must leave B's active slot untouched.
     checkProtectedState(path[kB], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'z'));
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'z'));
     twfRequireEqualText(events.seq, "z", "stale Finish ran after the creator retired");
     checkDeath(l);
     path[kA]->fnPayloadD = payloadDown;
@@ -1622,8 +1622,8 @@ static void caseClosePayload(void)
 static void closeAfterBatch(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamPayload(t, l, buf);
     closeHere(t, l);
 }
 
@@ -1653,14 +1653,14 @@ static void caseIndependentLoss(twf_worker_env_t *env, bool endpoint)
     first->fnPayloadU  = closeAfterBatch;
     path[kA]->fnPauseD = countPause;
     line_t *l          = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
+    tunnelNextUpstreamInit(path[kA], l);
     /* Queue an independent owner event first. It runs after the active
      * stack unwinds but before dispatch resumes its older deferred work. */
     independent_loss_t loss = {.line = l, .owner = first->prev};
     lineRef(l);
     twfRequire(wloopDefer(env->loop, &loss.wake, retireOnWorker, &loss), "could not queue independent loss");
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, '!'));
-    twfRequire(pause_count == kTunnelDispatchQuantum && linePendingDispatchCount(l) == 2 &&
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, '!'));
+    twfRequire(pause_count == kTunnelDispatchQuantum && lineRunnableEventCount(l) == 2 &&
                    ! lineCanStartWork(l, first) && lineCanStartWork(l, loss.owner),
                "incorrect participants before yield");
     discard wloopProcessEvents(env->loop, 0);
@@ -1669,7 +1669,7 @@ static void caseIndependentLoss(twf_worker_env_t *env, bool endpoint)
     checkDeath(l);
     path[kA]->fnPauseD   = recordPause;
     path[kB]->fnPayloadU = observeUp;
-    path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 static void yieldAfterBatch(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -1680,8 +1680,8 @@ static void yieldAfterBatch(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void caseYield(twf_worker_env_t *env)
@@ -1692,18 +1692,18 @@ static void caseYield(twf_worker_env_t *env)
     path[kA]->fnPauseD   = countPause;
     path[kE]->fnPayloadU = yieldAfterBatch;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'o'));
-    twfRequire(pause_count == kTunnelDispatchQuantum && linePendingDispatchCount(l) == 1 &&
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'o'));
+    twfRequire(pause_count == kTunnelDispatchQuantum && lineRunnableEventCount(l) == 1 &&
                    wloopDeferPending(&env->worker.dispatch.wake),
                "yield did not retain the suffix");
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'n'));
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'n'));
     twfRequireEqualText(events.seq, "[]", "a later read ran before pending data");
-    twfRequire(twfLineRefCount(l) == 3 && linePendingDispatchCount(l) == 2,
+    twfRequire(twfLineRefCount(l) == 3 && lineRunnableEventCount(l) == 2,
                "queued messages did not share one reference");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "[]o[n]", "read delivery crossed the earlier write");
-    twfRequire(! wloopDeferPending(&env->worker.dispatch.wake) && linePendingDispatchCount(l) == 0,
+    twfRequire(! wloopDeferPending(&env->worker.dispatch.wake) && lineRunnableEventCount(l) == 0,
                "drain left a wakeup or pending delivery");
     closeHere(path[kA], l);
     checkDeath(l);
@@ -1714,14 +1714,14 @@ static void caseYield(twf_worker_env_t *env)
 static void sendCompanionDatagram(tunnel_t *t, line_t *l)
 {
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     routing_context_t *route      = lineGetRoutingContext(other_line);
     char               borrowed[] = "first";
     addresscontextDomainSetConstMem(&route->src_ctx, borrowed, 5);
     twfRequire(addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "seen", 4), "missing observation");
     route->local_listener_port = 101;
     route->peer_source_port    = 202;
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'u'));
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'u'));
     borrowed[0] = '!';
     addresscontextReset(&route->src_ctx);
     addresscontextDomainSetByString(&route->dest_ctx, "later");
@@ -1749,7 +1749,7 @@ static void caseDatagramRoute(twf_worker_env_t *env)
     path[kB]->fnPauseU   = sendCompanionDatagram;
     path[kD]->fnPayloadU = receiveCompanionDatagram;
     line_t *root         = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], root);
+    tunnelNextUpstreamInit(path[kA], root);
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         const bool cancel        = mode == 2;
@@ -1760,10 +1760,10 @@ static void caseDatagramRoute(twf_worker_env_t *env)
                    "invalid datagram endpoint");
         if (mode == 1)
             addresscontextSetTransportOffer(&route->dest_ctx, kAddressContextTransportBoth);
-        tunnelNextUpStreamInit(path[kB], other_line);
+        tunnelNextUpstreamInit(path[kB], other_line);
         makeTransparent(path[kC], other_line);
-        tunnelNextUpStreamPause(path[kA], root);
-        twfRequire(linePendingDispatchCount(other_line) == 1 && twfLineRefCount(other_line) == 3,
+        tunnelNextUpstreamPause(path[kA], root);
+        twfRequire(lineRunnableEventCount(other_line) == 1 && twfLineRefCount(other_line) == 3,
                    "datagram lost its line reference across the yield");
         if (cancel)
             closeHere(path[kD], other_line);
@@ -1783,8 +1783,8 @@ static void caseDatagramRoute(twf_worker_env_t *env)
     closeHere(path[kA], root);
     checkDeath(root);
     path[kA]->fnPauseD   = recordPause;
-    path[kB]->fnPauseU   = tunnelDefaultUpStreamPause;
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 /* Keep more than UINT16_MAX upstream events outstanding even after the
@@ -1798,11 +1798,11 @@ enum
 static void queueBurst(tunnel_t *t, line_t *l)
 {
     for (unsigned i = 0; i < kBurstPauses; ++i)
-        tunnelNextUpStreamPause(t, l);
-    tunnelNextUpStreamInit(t, other_line);
-    tunnelNextUpStreamPayload(t, other_line, payload(other_line, 'x'));
+        tunnelNextUpstreamPause(t, l);
+    tunnelNextUpstreamInit(t, other_line);
+    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'x'));
     closeHere(t, other_line);
-    twfRequire(linePendingDispatchCount(l) == kBurstPauses && linePendingDispatchCount(other_line) == 3 &&
+    twfRequire(lineRunnableEventCount(l) == kBurstPauses && lineRunnableEventCount(other_line) == 3 &&
                    ! lineTunnelIsAttached(other_line, path[kB]) && ! lineCanStartWork(other_line, t),
                "burst lost an event, entered the companion or reopened a closing slot");
 }
@@ -1817,14 +1817,14 @@ static void caseLargeBacklog(twf_worker_env_t *env)
     path[kB]->fnPauseU   = countPause;
     path[kB]->fnPayloadU = respond;
     line_t *root         = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], root);
+    tunnelNextUpstreamInit(path[kA], root);
     other_line        = createLine(path[kA]);
     path[kB]->fnInitU = recordOtherInit;
-    tunnelPrevDownStreamPause(path[kB], root);
+    tunnelPrevDownstreamPause(path[kB], root);
 
     const unsigned pending = kBurstPauses - kTunnelDispatchQuantum;
-    twfRequire(pause_count == kTunnelDispatchQuantum && linePendingDispatchCount(root) == pending &&
-                   root->dispatch_upstream == pending && env->worker.dispatch.count == pending + 3 &&
+    twfRequire(pause_count == kTunnelDispatchQuantum && lineRunnableEventCount(root) == pending &&
+                   root->runnable_upstream_count == pending && env->worker.dispatch.count == pending + 3 &&
                    wloopDeferPending(&env->worker.dispatch.wake),
                "the first turn lost queued events or its wakeup");
     // Both lines have a creator, an observer and one shared queue reference regardless of backlog size.
@@ -1832,8 +1832,8 @@ static void caseLargeBacklog(twf_worker_env_t *env)
                "the burst and companion must each retain exactly one queue reference");
     for (unsigned i = 0; i < pending / kTunnelDispatchQuantum; ++i)
         discard wloopProcessEvents(env->loop, 0);
-    twfRequire(pause_count == kBurstPauses && ! linePendingDispatchCount(root) && twfLineRefCount(root) == 2 &&
-                   ! events.len && linePendingDispatchCount(other_line) == 3 && twfLineRefCount(other_line) == 3,
+    twfRequire(pause_count == kBurstPauses && ! lineRunnableEventCount(root) && twfLineRefCount(root) == 2 &&
+                   ! events.len && lineRunnableEventCount(other_line) == 3 && twfLineRefCount(other_line) == 3,
                "a later Init passed an earlier control or a turn lost work");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "ixB", "lost the companion Init, payload or close after the burst");
@@ -1845,7 +1845,7 @@ static void caseLargeBacklog(twf_worker_env_t *env)
     checkDeath(root);
     path[kA]->fnPauseD   = recordPause;
     path[kB]->fnInitU    = initUp;
-    path[kB]->fnPauseU   = tunnelDefaultUpStreamPause;
+    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
     path[kB]->fnPayloadU = observeUp;
 }
 
@@ -1854,10 +1854,10 @@ static void caseTransparentAndReuse(wloop_t *loop)
     twfSetCase("transition between enqueue and delivery, then reuse the same pooled line");
     events               = (twf_trace_t) {0};
     path[kD]->fnPayloadU = transitionAfterForward;
-    path[kE]->fnPayloadU = tunnelPrevDownStreamPayload;
+    path[kE]->fnPayloadU = tunnelPrevDownstreamPayload;
     line_t *l            = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], l);
-    tunnelNextUpStreamPayload(path[kA], l, payload(l, 'y'));
+    tunnelNextUpstreamInit(path[kA], l);
+    tunnelNextUpstreamPayload(path[kA], l, payload(l, 'y'));
     checkTransparent(path[kD], l);
     closeHere(path[kA], l);
     twfRequireEqualText(events.seq, "[]yBCE", "queued delivery or Finish invoked the retired protocol");
@@ -1867,13 +1867,13 @@ static void caseTransparentAndReuse(wloop_t *loop)
 #if BYPASS_GENERIC_POOL != 1
     twfRequire(fresh == l, "fixture did not exercise pooled reuse");
 #endif
-    tunnelNextUpStreamInit(path[kA], fresh);
+    tunnelNextUpstreamInit(path[kA], fresh);
     wloopProcessEvents(loop, 0);
     twfRequire(lineCanStartWork(fresh, path[kA]), "stale work closed a reused line");
     closeHere(path[kA], fresh);
     twfRequireEqualText(events.seq, "[]yBCEBCDE", "stale events or participant state survived reuse");
     checkDeath(fresh);
-    path[kD]->fnPayloadU = tunnelDefaultUpStreamPayload;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kE]->fnPayloadU = respond;
 }
 
@@ -1898,15 +1898,15 @@ static void cleanupDuringPacketBurst(tunnel_t *t, line_t *l)
 static void queuePacketBurst(tunnel_t *sink, line_t *packet, sbuf_t *buf)
 {
     for (unsigned i = 0; i < kBurstPauses; ++i)
-        tunnelPrevDownStreamPause(sink, packet);
-    tunnelPrevDownStreamPayload(sink, packet, buf);
-    tunnelPrevDownStreamFinish(sink, packet);
-    tunnelPrevDownStreamFinish(sink, packet);
-    twfRequire(! packet_count && ! packet_finishes && linePendingDispatchCount(packet) == kBurstPauses + 3,
+        tunnelPrevDownstreamPause(sink, packet);
+    tunnelPrevDownstreamPayload(sink, packet, buf);
+    tunnelPrevDownstreamFinish(sink, packet);
+    tunnelPrevDownstreamFinish(sink, packet);
+    twfRequire(! packet_count && ! packet_finishes && lineRunnableEventCount(packet) == kBurstPauses + 3,
                "packet burst lost or reentered a payload or Finish");
     tunnelCloseFrom(sink, other_line, cleanupDuringPacketBurst);
     tunnelCloseFrom(sink, other_line, unexpectedCleanup);
-    twfRequire(! packet_cleanups && linePendingDispatchCount(other_line) == 1,
+    twfRequire(! packet_cleanups && lineRunnableEventCount(other_line) == 1,
                "ordered companion cleanup ran inside the packet callback or queued twice");
 }
 
@@ -1930,7 +1930,7 @@ static void sendPacket(tunnel_t *sink, line_t *packet)
                    addresscontextSetObservedDomain(&route->src_ctx, (const uint8_t *) "seen", 4),
                "cannot set packet source");
     route->peer_source_port = 77;
-    tunnelUpStreamPayload(sink, packet, payload(packet, 'p'));
+    tunnelUpstreamPayload(sink, packet, payload(packet, 'p'));
     addresscontextDomainSetByString(&route->dest_ctx, "changed.test");
     addresscontextReset(&route->src_ctx);
     route->peer_source_port = 78;
@@ -1940,7 +1940,7 @@ static void publishFromNormalLine(tunnel_t *source, line_t *l)
 {
     line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(source), lineGetWID(l));
     sendPacket(source->next, packet);
-    twfRequire(packet_count == 0 && linePendingDispatchCount(packet) == 1 && twfLineRefCount(packet) == 2,
+    twfRequire(packet_count == 0 && lineRunnableEventCount(packet) == 1 && twfLineRefCount(packet) == 2,
                "an idle packet line interrupted the normal callback or lost its reference");
 }
 
@@ -1948,15 +1948,15 @@ static void queuePacketPair(tunnel_t *source, line_t *packet, sbuf_t *buf)
 {
     /* The source remains active. Replies generated by the transform
      * itself would be canceled when it bypasses its packet slot. */
-    tunnelNextUpStreamPayload(source, packet, buf);
-    tunnelNextUpStreamPayload(source, packet, payload(packet, 'y'));
-    tunnelUpStreamPayload(source->next->next, packet, payload(packet, 'h'));
+    tunnelNextUpstreamPayload(source, packet, buf);
+    tunnelNextUpstreamPayload(source, packet, payload(packet, 'y'));
+    tunnelUpstreamPayload(source->next->next, packet, payload(packet, 'h'));
 }
 
 static void bypassWithWaitingOutput(tunnel_t *t, line_t *packet, sbuf_t *buf)
 {
     tunnelBypassLine(t, packet);
-    tunnelNextUpStreamPayload(t, packet, buf);
+    tunnelNextUpstreamPayload(t, packet, buf);
     twfRequire(events.len == 0, "a queued packet header interrupted the forwarding callback");
 }
 
@@ -1965,9 +1965,9 @@ static void queueBeforePacketBypass(tunnel_t *source, line_t *normal)
     line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(source), lineGetWID(normal));
     /* The normal queue empties first. When the source forwards z, the
      * bypass has already redirected y from the relay to the same sink. */
-    tunnelDownStreamResume(source, normal);
-    tunnelUpStreamPayload(source, packet, payload(packet, 'z'));
-    tunnelNextUpStreamPayload(source, packet, payload(packet, 'y'));
+    tunnelDownstreamResume(source, normal);
+    tunnelUpstreamPayload(source, packet, payload(packet, 'z'));
+    tunnelNextUpstreamPayload(source, packet, payload(packet, 'y'));
 }
 
 static void casePacketOrder(tunnel_t *source, tunnel_t *relay, tunnel_t *sink, line_t *packet)
@@ -1977,7 +1977,7 @@ static void casePacketOrder(tunnel_t *source, tunnel_t *relay, tunnel_t *sink, l
     lineRef(normal);
     source->fnPauseD = publishFromNormalLine;
     sink->fnPayloadU = packetReply;
-    tunnelDownStreamPause(source, normal);
+    tunnelDownstreamPause(source, normal);
     twfRequire(packet_count == 1 && twfLineRefCount(packet) == 1 &&
                    strcmp(packet->routing_context.dest_ctx.domain, "changed.test") == 0,
                "packet handoff changed the source's later context");
@@ -1991,9 +1991,9 @@ static void casePacketOrder(tunnel_t *source, tunnel_t *relay, tunnel_t *sink, l
     source->fnPayloadD = queuePacketPair;
     relay->fnPayloadU  = bypassWithWaitingOutput;
     sink->fnPayloadU   = respond;
-    tunnelDownStreamPayload(source, packet, payload(packet, 'x'));
+    tunnelDownstreamPayload(source, packet, payload(packet, 'x'));
     twfRequireEqualText(events.seq, "hxy", "packet bypass changed receiver order after queueing the body");
-    twfRequire(linePendingDispatchCount(packet) == 0 && twfLineRefCount(packet) == 1,
+    twfRequire(lineRunnableEventCount(packet) == 0 && twfLineRefCount(packet) == 1,
                "packet handoff retained a delivery");
     source->fnPayloadD = packetReply;
 }
@@ -2023,7 +2023,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     tunnelBind(first, relay);
     tunnelBind(relay, sink);
     source->fnPayloadD      = packetReply;
-    source->fnFinD          = stopPacketSource;
+    source->fnFinishD       = stopPacketSource;
     tunnel_t       *nodes[] = {source, first, relay, sink};
     tunnel_chain_t *chain   = twfChainCreate(nodes, 4, true);
     line_t         *packet  = tunnelchainGetWorkerPacketLine(chain, 0);
@@ -2035,7 +2035,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     lineRef(other_line);
     pause_count = 0;
     sendPacket(sink, packet);
-    twfRequire(linePendingDispatchCount(packet) == kBurstPauses + 3 - kTunnelDispatchQuantum &&
+    twfRequire(lineRunnableEventCount(packet) == kBurstPauses + 3 - kTunnelDispatchQuantum &&
                    twfLineRefCount(packet) == 2,
                "pending packet events must share one reference in addition to the chain's reference");
     for (unsigned i = 0; i <= kBurstPauses / kTunnelDispatchQuantum && wloopDeferPending(&env->worker.dispatch.wake);
@@ -2058,19 +2058,19 @@ static void casePacketAndStop(twf_worker_env_t *env)
     twfSetCase("a packet bypass preserves sink order after a different line drains");
     relay->fnPayloadU = yieldAfterBatch;
     sendPacket(relay, packet);
-    twfRequire(linePendingDispatchCount(packet) == 1, "expected a generated reply waiting for delivery");
+    twfRequire(lineRunnableEventCount(packet) == 1, "expected a generated reply waiting for delivery");
     events            = (twf_trace_t) {0};
     line_t *normal    = twfObservedLine(source);
     source->fnPauseD  = queueBeforePacketBypass;
     source->fnResumeD = resumeDown;
     sink->fnPayloadU  = respond;
-    tunnelDownStreamPause(source, normal);
-    twfRequire(linePendingDispatchCount(normal) == 1 && linePendingDispatchCount(packet) == 3,
+    tunnelDownstreamPause(source, normal);
+    twfRequire(lineRunnableEventCount(normal) == 1 && lineRunnableEventCount(packet) == 3,
                "expected a queued Resume and two upstream packets behind the reply");
     tunnelBypassLine(relay, packet);
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "ryz", "a fresh packet forward overtook the bypassed relay's queued input");
-    twfRequire(! tunnelIsActiveForLine(relay, packet) && packet_count == 1 && twfLineRefCount(packet) == 1,
+    twfRequire(! tunnelIsEnabledForLine(relay, packet) && packet_count == 1 && twfLineRefCount(packet) == 1,
                "bypassing a packet transform leaked or delivered its stale reply");
     tunnelCloseFrom(source, normal, NULL);
     twfReleaseObservedLine(normal);
@@ -2084,19 +2084,19 @@ static void casePacketAndStop(twf_worker_env_t *env)
     // A pending packet wake leaves an ordered close waiting at quiescence.
     outer_line = createLine(path[kA]);
     other_line = createLine(path[kA]);
-    tunnelNextUpStreamInit(path[kA], outer_line);
-    tunnelNextUpStreamInit(path[kA], other_line);
+    tunnelNextUpstreamInit(path[kA], outer_line);
+    tunnelNextUpstreamInit(path[kA], other_line);
     path[kB]->fnEstD = closeBeforeDrain;
-    tunnelPrevDownStreamEst(path[kC], outer_line);
-    path[kB]->fnEstD = tunnelDefaultDownStreamEst;
-    twfRequire(! lineCanStartWork(other_line, path[kB]) && linePendingDispatchCount(other_line) == 1,
+    tunnelPrevDownstreamEst(path[kC], outer_line);
+    path[kB]->fnEstD = tunnelDefaultDownstreamEst;
+    twfRequire(! lineCanStartWork(other_line, path[kB]) && lineRunnableEventCount(other_line) == 1,
                "missing queued close at quiescence");
     checkProtectedState(path[kB], other_line);
     makeTransparent(path[kD], other_line);
     checkTransparent(path[kD], other_line);
     line_t *late   = prepareSelectedGate();
     line_t *queued = grantBeforeDrain();
-    tunnel_feedback_t waiting = {0};
+    tunnel_feedback_wait_t waiting = {0};
     admission_trace_t grant   = {0};
     line_t           *parked  = parkBeforeDrain(&waiting, &grant);
     wloopInvokeControlCallback(env->loop, registerShutdownDecisions, packet);
@@ -2106,8 +2106,8 @@ static void casePacketAndStop(twf_worker_env_t *env)
                    ! tunnelAfterFeedback(outer_line, &boundary.inherited, rejectDecision, NULL),
                "quiescence retained or readmitted a feedback decision");
     closeHere(path[kA], outer_line);
-    twfRequire(! lineIsAlive(outer_line) && linePendingDispatchCount(packet) == 1 &&
-                   linePendingDispatchCount(other_line) == 1,
+    twfRequire(! lineIsAlive(outer_line) && lineRunnableEventCount(packet) == 1 &&
+                   lineRunnableEventCount(other_line) == 1,
                "local close ran unrelated queue cleanup before worker drain");
     events = (twf_trace_t) {0};
     tunnelDispatchDrain(&env->worker);
@@ -2157,8 +2157,8 @@ int main(void)
         tunnelchainInsert(chain, t);
         t->onIndex(t, indices[i], &offset);
         t->fnInitU    = initUp;
-        t->fnFinU     = finishUp;
-        t->fnFinD     = finishDown;
+        t->fnFinishU  = finishUp;
+        t->fnFinishD  = finishDown;
         t->fnPayloadD = payloadDown;
     }
     path[kA]->fnEstD     = estDown;

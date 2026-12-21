@@ -4,16 +4,16 @@
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &realityserverTunnelUpStreamInit;
-    t->fnFinU     = &realityserverTunnelUpStreamFinish;
-    t->fnPayloadU = &realityserverTunnelUpStreamPayload;
-    t->fnPauseU   = &realityserverTunnelUpStreamPause;
-    t->fnResumeU  = &realityserverTunnelUpStreamResume;
-    t->fnEstD     = &realityserverTunnelDownStreamEst;
-    t->fnFinD     = &realityserverTunnelDownStreamFinish;
-    t->fnPayloadD = &realityserverTunnelDownStreamPayload;
-    t->fnPauseD   = &realityserverTunnelDownStreamPause;
-    t->fnResumeD  = &realityserverTunnelDownStreamResume;
+    t->fnInitU    = &realityserverTunnelUpstreamInit;
+    t->fnFinishU  = &realityserverTunnelUpstreamFinish;
+    t->fnPayloadU = &realityserverTunnelUpstreamPayload;
+    t->fnPauseU   = &realityserverTunnelUpstreamPause;
+    t->fnResumeU  = &realityserverTunnelUpstreamResume;
+    t->fnEstD     = &realityserverTunnelDownstreamEst;
+    t->fnFinishD  = &realityserverTunnelDownstreamFinish;
+    t->fnPayloadD = &realityserverTunnelDownstreamPayload;
+    t->fnPauseD   = &realityserverTunnelDownstreamPause;
+    t->fnResumeD  = &realityserverTunnelDownstreamResume;
 
     t->onWorkerQuiesce = &realityserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &realityserverTunnelOnWorkerStop;

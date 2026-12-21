@@ -1,6 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-void httpproxyclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void httpproxyclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
@@ -8,5 +8,5 @@ void httpproxyclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         (! ls->accepted || (! ts->connect && ls->body.kind != kHpsBodyEof && ls->body.kind != kHpsBodyDone)))
         LOGD("HttpProxyClient: response truncated");
     hpcDestroyState(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

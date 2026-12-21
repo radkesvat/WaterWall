@@ -12,11 +12,11 @@ static bool decodeAndForward(tunnel_t *t, line_t *l, const encryptionclient_tsta
         return false;
     }
 
-    tunnelPrevDownStreamPayload(t, l, frame);
+    tunnelPrevDownstreamPayload(t, l, frame);
     return true;
 }
 
-void encryptionclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void encryptionclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     encryptionclient_tstate_t *ts = tunnelGetState(t);
     encryptionclient_lstate_t *ls = lineGetState(l, t);

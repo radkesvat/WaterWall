@@ -68,14 +68,14 @@ static void onRecv(wio_t *io, sbuf_t *buf)
     tcpconnectorApplyReadPreference(ls);
     localidletableKeepIdleItemForAtleast(tcpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kReadWriteTimeoutMs);
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void releaseWritePause(void *userdata)
 {
     tcpconnector_lstate_t *ls = userdata;
     if (tcpAdapterResumeWrite(ls->io))
-        tunnelPrevDownStreamResume(ls->tunnel, ls->line);
+        tunnelPrevDownstreamResume(ls->tunnel, ls->line);
 }
 
 void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
@@ -103,7 +103,7 @@ void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
         return;
 
     // WIO has started connecting writes. A short write never delays Est.
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }
 
 void tcpconnectorOnWriteComplete(wio_t *io)

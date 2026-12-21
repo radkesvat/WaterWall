@@ -1,6 +1,6 @@
 #include "WireGuardServer/structure.h"
 
-void wireguardserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
+void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     server_t *state = tunnelGetState(t);
     assert(! tunnelchainIsWorkerPacketLine(t->chain, line));
@@ -52,5 +52,5 @@ void wireguardserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
     if (ingress->next != NULL)
         ingress->next->previous = ingress;
     state->ingress_heads[ingress->worker] = ingress;
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }

@@ -59,7 +59,7 @@ tunnel_t *adapterCreate(node_t *node, size_t tstate_size, size_t lstate_size, ad
         t->fnResumeU  = disabledRoutine;
         t->fnInitU    = disabledRoutine;
         t->fnEstU     = disabledRoutine;
-        t->fnFinU     = disabledRoutine;
+        t->fnFinishU  = disabledRoutine;
         t->fnPayloadU = disabledPayloadRoutine;
         break;
 
@@ -68,7 +68,7 @@ tunnel_t *adapterCreate(node_t *node, size_t tstate_size, size_t lstate_size, ad
         t->fnResumeD  = disabledRoutine;
         t->fnInitD    = disabledRoutine;
         t->fnEstD     = disabledRoutine;
-        t->fnFinD     = disabledRoutine;
+        t->fnFinishD  = disabledRoutine;
         t->fnPayloadD = disabledPayloadRoutine;
         break;
 

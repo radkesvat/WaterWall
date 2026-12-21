@@ -184,13 +184,13 @@ static void ctpFixtureSetupWithKind(ctp_fixture_t *fixture, ctp_line_kind_t kind
     fixture->ctp  = tunnelCreate(NULL, sizeof(ctp_tstate_t), sizeof(ctp_lstate_t));
     twfRequire(fixture->ctp != NULL, "failed to create the ConnectionToPackets fixture tunnel");
     tunnelBind(fixture->prev, fixture->ctp);
-    fixture->prev->fnFinD = ctpOwnerFinish;
+    fixture->prev->fnFinishD = ctpOwnerFinish;
 
     fixture->ctp->fnInitU    = initFixtureFlow;
-    fixture->ctp->fnFinU     = ctpTunnelUpStreamFinish;
-    fixture->ctp->fnPayloadU = ctpTunnelUpStreamPayload;
-    fixture->ctp->fnResumeU  = ctpTunnelUpStreamResume;
-    fixture->ctp->fnPauseU   = ctpTunnelUpStreamPause;
+    fixture->ctp->fnFinishU  = ctpTunnelUpstreamFinish;
+    fixture->ctp->fnPayloadU = ctpTunnelUpstreamPayload;
+    fixture->ctp->fnResumeU  = ctpTunnelUpstreamResume;
+    fixture->ctp->fnPauseU   = ctpTunnelUpstreamPause;
     tunnel_t *path[]         = {fixture->prev, fixture->ctp};
     fixture->chain           = twfChainCreate(path, 2, true);
     fixture->packet_line = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
@@ -216,7 +216,7 @@ static void ctpFixtureSetupWithKind(ctp_fixture_t *fixture, ctp_line_kind_t kind
 
     g_fixture     = fixture;
     fixture->line = lineCreateForTunnel(fixture->prev, 0);
-    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    tunnelNextUpstreamInit(fixture->prev, fixture->line);
     g_submit_expectation                                                 = kCtpSubmitNone;
     g_schedule_calls                                                     = 0;
     g_buffer_settlements                                                 = 0;
@@ -416,19 +416,19 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
     sbuf_t *buf                   = bufferpoolGetBestFit(fixture.env.pool, headroom, 0);
     sbufSetLength(buf, headroom);
     lineRef(fixture.line);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, buf);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, buf);
     twfRequire(lineIsAlive(fixture.line) && ls->write_paused, "CTP rejected the delivery before Pause could act");
     twfRequire(bufferqueueGetLength(&ls->pending_queue) == headroom, "CTP lost the delivered payload");
     lineUnref(fixture.line);
     buf = bufferpoolGetBestFit(fixture.env.pool, ts->max_pending_bytes, 0);
     sbufSetLength(buf, ts->max_pending_bytes);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, buf);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, buf);
     twfRequire(bufferqueueGetLength(&ls->pending_queue) == (size_t) ts->max_pending_bytes + headroom,
                "CTP did not admit the exact headroom boundary");
     buf = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(buf, 1);
     lineRef(fixture.line);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, buf);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, buf);
     twfRequire(! lineIsAlive(fixture.line) && fixture.owner_finish_calls == 1,
                "CTP failed to close the flow exceeding its bounded headroom");
     lineUnref(fixture.line);
@@ -452,7 +452,7 @@ static void caseTerminalPayloadReentry(void)
     sbuf_t *buf = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(buf, 1);
     /* No test reference masks the source freeing the line in the nested Finish. */
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, buf);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, buf);
     twfRequireEqualU32(fixture.owner_finish_calls, 1, "terminal payload did not close once");
     fixture.line = NULL;
     twfRequireEqualU32(ctpTcpPcbUsed(), baseline, "terminal payload leaked PCB");
@@ -525,7 +525,7 @@ static void caseSegmentPressure(void)
     leaveEngine();
 
     for (unsigned i = 0; i < kWriteCount; ++i)
-        tunnelNextUpStreamPayload(fixture.prev, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
+        tunnelNextUpstreamPayload(fixture.prev, fixture.line, sendBuffer(&fixture, i * kWriteSize, kWriteSize));
     twfRequire(peer.received > 0 && peer.received < kWriteSize && ls->write_blocked && ls->write_poll_armed,
                "CTP initial write did not make partial progress");
     enterEngine();
@@ -711,15 +711,15 @@ static void pauseAfterTurn(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < 65; ++i)
-        tunnelNextUpStreamResume(prev, line);
-    tunnelNextUpStreamPause(prev, line);
+        tunnelNextUpstreamResume(prev, line);
+    tunnelNextUpstreamPause(prev, line);
 }
 
 static void pauseUdpEst(tunnel_t *prev, line_t *line)
 {
     twfPrevEst(prev, line);
-    tunnelNextUpStreamPause(prev, line);
-    tunnelNextUpStreamResume(prev, line);
+    tunnelNextUpstreamPause(prev, line);
+    tunnelNextUpstreamResume(prev, line);
 }
 
 static void runUdpEstAndPayload(wevent_t *event)
@@ -747,8 +747,8 @@ static void caseUdpEstFeedback(void)
     tunnelBlockDownstreamPayload(f.prev, f.line);
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    tunnelNextUpStreamPause(f.prev, f.line);
-    tunnelNextUpStreamResume(f.prev, f.line);
+    tunnelNextUpstreamPause(f.prev, f.line);
+    tunnelNextUpstreamResume(f.prev, f.line);
     tunnelUnblockDownstreamPayload(f.prev, f.line);
     twfRequire(f.trace.prev_payload == 2, "CTP dropped the admitted datagram or replayed input held during Pause");
     lineUnref(f.line);
@@ -761,7 +761,7 @@ static void blockedEstReply(tunnel_t *prev, line_t *line)
     twfPrevEst(prev, line);
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(buf, 1);
-    tunnelNextUpStreamPayload(prev, line, buf);
+    tunnelNextUpstreamPayload(prev, line, buf);
 }
 
 static void establishBeforeReply(wevent_t *event)
@@ -771,7 +771,7 @@ static void establishBeforeReply(wevent_t *event)
     ctpEstablishedTask(fixture->ctp, fixture->line);
     lineUnref(fixture->line);
     ctp_lstate_t *ls = lineGetState(fixture->line, fixture->ctp);
-    twfRequire(ls->write_paused && ! ls->write_blocked && linePendingDispatchCount(fixture->line) == 1,
+    twfRequire(ls->write_paused && ! ls->write_blocked && lineRunnableEventCount(fixture->line) == 1,
                "CTP released send pressure before its queued Est reply");
 }
 
@@ -805,8 +805,8 @@ static void caseEstReplyKeepsWritePressure(void)
 static void resumeThenPause(wevent_t *event)
 {
     ctp_fixture_t *fixture = weventGetUserdata(event);
-    tunnelNextUpStreamResume(fixture->prev, fixture->line);
-    tunnelNextUpStreamPause(fixture->prev, fixture->line);
+    tunnelNextUpstreamResume(fixture->prev, fixture->line);
+    tunnelNextUpstreamPause(fixture->prev, fixture->line);
 }
 
 static void caseCreditWaitsForFeedback(bool parked)
@@ -831,7 +831,7 @@ static void caseCreditWaitsForFeedback(bool parked)
     lineUnref(fixture.line);
     if (parked)
     {
-        twfRequire(! tunnelDispatchHasFeedback(fixture.line) && tunnelPayloadPending(fixture.line, false) &&
+        twfRequire(! tunnelDispatchHasRunnableEntries(fixture.line) && tunnelPayloadPending(fixture.line, false) &&
                        ls->rx_uncredited == 31,
                    "CTP returned receive credit for a parked payload");
         ls->write_paused = true;
@@ -839,7 +839,7 @@ static void caseCreditWaitsForFeedback(bool parked)
         twfRequire(! ls->write_paused && ls->rx_uncredited == 31, "CTP coupled the two pressure directions");
         tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
     }
-    twfRequire(linePendingDispatchCount(fixture.line) != 0 && ls->rx_uncredited == 31,
+    twfRequire(lineRunnableEventCount(fixture.line) != 0 && ls->rx_uncredited == 31,
                "CTP returned credit ahead of queued feedback");
     for (unsigned i = 0; i < 4; ++i)
         discard wloopProcessEvents(fixture.env.loop, 0);
@@ -850,7 +850,7 @@ static void caseCreditWaitsForFeedback(bool parked)
                "could not run the CTP transient Resume wake");
     twfRequire(ls->read_paused && ls->rx_uncredited == 31 && ls->read_paused_len == 31,
                "CTP transient Resume published receive credit");
-    tunnelNextUpStreamResume(fixture.prev, fixture.line);
+    tunnelNextUpstreamResume(fixture.prev, fixture.line);
     twfRequire(! ls->read_paused && ls->rx_uncredited == 0 && ls->read_paused_len == 0,
                "CTP Resume did not settle credit");
     ctpCloseFixtureLine(&fixture);
@@ -861,7 +861,7 @@ static void checkReceivePiece(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
     discard        prev;
     const uint32_t length = sbufGetLength(buf);
-    twfRequire(length <= kTunnelPayloadHandoff, "CTP exceeded a stream handoff");
+    twfRequire(length <= kTunnelPayloadHandoffBytes, "CTP exceeded a stream handoff");
     const uint8_t *bytes = sbufGetRawPtr(buf);
     for (uint32_t i = 0; i < length; ++i)
         twfRequire(bytes[i] == (uint8_t) ((g_fixture->received + i) >> 15), "CTP reordered accepted receive data");
@@ -960,7 +960,7 @@ static void caseReceiveCredit(uint32_t amount, bool expect_update, bool fail_onc
     ls->read_paused                        = true;
     leaveEngine();
 
-    tunnelNextUpStreamResume(fixture.prev, fixture.line);
+    tunnelNextUpstreamResume(fixture.prev, fixture.line);
     twfRequire(! ls->read_paused && ls->read_paused_len == 0 && ls->rx_uncredited == 0,
                "CTP Resume lost or duplicated returned receive credit");
     twfRequireEqualU32(pcb->rcv_wnd, TCP_WND, "CTP Resume did not restore the full receive window");

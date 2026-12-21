@@ -15,17 +15,17 @@ tunnel_t *obfuscatorserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnPayloadU = &obfuscatorserverTunnelUpStreamPayload;
-    t->fnPayloadD = &obfuscatorserverTunnelDownStreamPayload;
+    t->fnPayloadU = &obfuscatorserverTunnelUpstreamPayload;
+    t->fnPayloadD = &obfuscatorserverTunnelDownstreamPayload;
 
     if (stream_records)
     {
         assert(node->required_padding_left >= kObfuscatorTlsRecordHeaderSize);
-        t->fnInitU = obfuscatorserverTunnelUpStreamInit;
-        t->fnInitD = tunnelPrevDownStreamInit;
-        t->fnEstU  = tunnelNextUpStreamEst;
-        t->fnFinU  = obfuscatorserverTunnelUpStreamFinish;
-        t->fnFinD  = obfuscatorserverTunnelDownStreamFinish;
+        t->fnInitU   = obfuscatorserverTunnelUpstreamInit;
+        t->fnInitD   = tunnelPrevDownstreamInit;
+        t->fnEstU    = tunnelNextUpstreamEst;
+        t->fnFinishU = obfuscatorserverTunnelUpstreamFinish;
+        t->fnFinishD = obfuscatorserverTunnelDownstreamFinish;
     }
 
     obfuscatorserver_tstate_t *ts = tunnelGetState(t);

@@ -53,7 +53,7 @@ static void continueInput(void *userdata)
     tunnel_t             *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(ls->application_line, false))
+    if (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(ls->application_line, false))
     {
         if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             vlessclientCloseLine(t, l, kVlessClientCloseInternal);
@@ -85,8 +85,8 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
     for (;;)
     {
         if (application != l && bufferreaderLength(&ls->reader) != 0 &&
-            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
-             tunnelPayloadShouldYield(application, false) || linePendingDispatchCount(application) >= kVlessUdpBurst))
+            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
+             tunnelPayloadShouldYield(application, false) || lineRunnableEventCount(application) >= kVlessUdpBurst))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;
@@ -97,8 +97,8 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
                                                               : vlessTakeUdpPacket(&ls->reader);
         if (body == NULL)
             break;
-        tunnelPrevDownStreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
+        tunnelPrevDownstreamPayload(t, application, body);
+        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(application, false)))
             remaining = 0;
     }
     return true;
@@ -111,7 +111,7 @@ static void runInput(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
         vlessclientTryCompleteTcp(t, l, ls);
 }
 
-void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVlessClientPhaseClosed)
@@ -122,7 +122,7 @@ void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect && ls->response_complete)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
     if (UNLIKELY(sbufGetLength(buf) == 0))

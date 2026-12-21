@@ -5,7 +5,7 @@ static void resumeTransport(void *user)
     kcpclient_session_t *session   = user;
     session->application_read_hold = false;
     sessionOutputResume(&session->output, session->application);
-    tunnelNextUpStreamResume(session->tunnel, session->transport);
+    tunnelNextUpstreamResume(session->tunnel, session->transport);
 }
 
 void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused)
@@ -20,7 +20,7 @@ void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused)
     {
         tunnelCancelFeedback(&session->output.resume_reads);
         session->application_read_hold = true;
-        tunnelNextUpStreamPause(t, transport);
+        tunnelNextUpstreamPause(t, transport);
     }
     else
         sessionOutputAllowReads(&session->output, transport, l, resumeTransport, session);

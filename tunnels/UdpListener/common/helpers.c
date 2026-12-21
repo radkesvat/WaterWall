@@ -102,7 +102,7 @@ static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
     idle->userdata  = ls;
     ls->idle_handle = idle;
 
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t) || ls->idle_handle == NULL || udpsockIsRetired(sock))
+    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ls->idle_handle == NULL || udpsockIsRetired(sock))
         return NULL;
     return ls;
 }
@@ -121,7 +121,7 @@ static void deliverAfterInit(void *userdata)
         if (ep == NULL || ep->state != kDynamicEndpointActive || ep->line != ls->line)
             goto drop;
     }
-    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpStreamPayload, deliverAfterInit, ls);
+    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpstreamPayload, deliverAfterInit, ls);
     return;
 
 drop:
@@ -133,7 +133,7 @@ void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
     if (ls->read_paused)
         lineReuseBuffer(ls->line, buf);
     else if (! udpIngressDefer(&ls->ingress, ls->line, true, buf, deliverAfterInit, ls))
-        tunnelNextUpStreamPayload(ls->tunnel, ls->line, buf);
+        tunnelNextUpstreamPayload(ls->tunnel, ls->line, buf);
 }
 
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev)

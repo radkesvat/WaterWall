@@ -7,10 +7,10 @@
  * records and cancels them before releasing either session or slot. */
 typedef struct session_output_s
 {
-    tunnel_feedback_t handoff[2];
-    tunnel_feedback_t resume_reads;
-    wloop_deferred_t  continuation;
-    tunnel_t         *owner;
+    tunnel_feedback_wait_t handoff[2];
+    tunnel_feedback_wait_t resume_reads;
+    wloop_deferred_t       continuation;
+    tunnel_t              *owner;
     void (*run)(void *);
     void *session;
     bool  client;
@@ -50,15 +50,15 @@ static inline bool sessionOutputReady(session_output_t *output, line_t *line, bo
         return false;
     const bool upstream = wire == output->client;
     if (terminal != NULL)
-        return ! tunnelNextPayloadBlocked(output->owner, line, upstream) &&
-               tunnelNextPayloadFits(output->owner, line, upstream, terminal);
+        return ! tunnelNeighborPayloadBlocked(output->owner, line, upstream) &&
+               tunnelNeighborPayloadFits(output->owner, line, upstream, terminal);
     if (! wire)
     {
         output->consumer_wait = paused;
         if (paused)
             return false;
     }
-    tunnel_feedback_t *handoff = &output->handoff[wire];
+    tunnel_feedback_wait_t *handoff = &output->handoff[wire];
     if (tunnelFeedbackPending(handoff) || wloopDeferPending(&output->continuation))
         return false;
     if (tunnelDeliveryPending(line, upstream))

@@ -326,7 +326,7 @@ static void processV4(tunnel_t *t, line_t *l, sbuf_t *buf)
     ptcSubmitPacketToStack(buf, &route_ctx->netif);
 }
 
-void ptcTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(currentThreadOwnsWorker(lineGetWID(l)));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
@@ -399,7 +399,7 @@ void ptcTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
 }
 
-void ptcTunnelUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l) && tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     ptc_tstate_t *state = tunnelGetState(t);

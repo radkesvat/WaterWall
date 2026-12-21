@@ -20,12 +20,12 @@ enum
 WW_EXPORT tunnel_t    *udpovertcpserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t udpovertcpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void udpovertcpserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void udpovertcpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void udpovertcpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void udpovertcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void udpovertcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void udpovertcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void udpovertcpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void udpovertcpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void udpovertcpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void udpovertcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void udpovertcpserverLinestateInitialize(udpovertcpserver_lstate_t *ls, buffer_pool_t *pool, bool splice_output);
 void udpovertcpserverLinestateDestroy(tunnel_t *t, line_t *l);

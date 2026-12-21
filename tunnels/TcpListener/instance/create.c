@@ -4,11 +4,11 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->fnEstD     = &tcplistenerTunnelDownStreamEst;
-    t->fnFinD     = &tcplistenerTunnelDownStreamFinish;
-    t->fnPayloadD = &tcplistenerTunnelDownStreamPayload;
-    t->fnPauseD   = &tcplistenerTunnelDownStreamPause;
-    t->fnResumeD  = &tcplistenerTunnelDownStreamResume;
+    t->fnEstD     = &tcplistenerTunnelDownstreamEst;
+    t->fnFinishD  = &tcplistenerTunnelDownstreamFinish;
+    t->fnPayloadD = &tcplistenerTunnelDownstreamPayload;
+    t->fnPauseD   = &tcplistenerTunnelDownstreamPause;
+    t->fnResumeD  = &tcplistenerTunnelDownstreamResume;
 
     t->onStart          = &tcplistenerTunnelOnStart;
     t->onQuiesceRequest = &tcplistenerTunnelOnQuiesceRequest;

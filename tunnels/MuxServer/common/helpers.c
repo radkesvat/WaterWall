@@ -518,7 +518,7 @@ void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
     muxserver_lstate_t *child    = lineGetState(child_l, t);
     /* Open can be decoded on a busy carrier. A submitted Init then still
      * has to run, including any output, pressure or rejection it produces. */
-    if (linePendingDispatchCount(child_l) != 0)
+    if (lineRunnableEventCount(child_l) != 0)
     {
         muxserverDeferChild(t, child);
         return;

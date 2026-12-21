@@ -13,34 +13,7 @@ static void selectionTimeout(wtimer_t *timer)
     connectionfisherclientCloseMainLine(main_ls->owner, main_ls->line);
 }
 
-/* An onward pool can mark a line established during Init without a new
- * transport event. Observe that bit after queued Init, never gate a probe on it. */
-static void checkEstablished(void *userdata)
-{
-    connectionfisherclient_lstate_t *ls = userdata;
-    tunnel_t                        *t  = ls->owner;
-    if (! lineCanStartWork(ls->line, t) || ls->main_est_forwarded || ls->selected_child != NULL)
-        return;
-
-    bool pending = false;
-    for (uint32_t i = 0; i < ls->child_count; ++i)
-    {
-        line_t *child = ls->child_lines[i];
-        if (child == NULL || ! lineCanStartWork(child, t))
-            continue;
-        if (! tunnelDispatchCanStartBatch(child))
-            pending = true;
-        else if (lineIsEstablished(child))
-        {
-            connectionfisherclientReportEst(t, child);
-            return;
-        }
-    }
-    if (pending)
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, checkEstablished, ls);
-}
-
-void connectionfisherclientTunnelUpStreamInit(tunnel_t *t, line_t *main_line)
+void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *main_line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(main_line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -72,7 +45,7 @@ void connectionfisherclientTunnelUpStreamInit(tunnel_t *t, line_t *main_line)
     for (uint32_t i = 0; i < ls->child_count; ++i)
     {
         line_t *child = ls->child_lines[i];
-        tunnelNextUpStreamInit(t, child);
+        tunnelNextUpstreamInit(t, child);
         connectionfisherclientSendPing(t, child);
     }
 
@@ -84,5 +57,4 @@ void connectionfisherclientTunnelUpStreamInit(tunnel_t *t, line_t *main_line)
         return;
     }
     weventSetUserData(ls->selection_timer, ls);
-    discard wloopDefer(loop, &ls->wake, checkEstablished, ls);
 }

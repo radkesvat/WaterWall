@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void softiplimiterTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void softiplimiterTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     softiplimiterLinestateDestroy(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

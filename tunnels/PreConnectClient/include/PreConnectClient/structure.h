@@ -12,9 +12,9 @@ typedef struct preconnectclient_worker_pool_s
     preconnectclient_spare_t *ready_head;
     preconnectclient_spare_t *ready_tail;
     /* One owner-worker monotonic deadline for a delayed recovery trial. */
-    wtimer_t           *retry_timer;
-    local_idle_table_t *unused_spares;
-    tunnel_feedback_t   open_feedback; // One Init outcome per worker, never waits for remote Est.
+    wtimer_t              *retry_timer;
+    local_idle_table_t    *unused_spares;
+    tunnel_feedback_wait_t open_feedback; // One Init outcome per worker, never waits for remote Est.
     /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
     uint32_t connecting_count;
     uint32_t ready_count;
@@ -49,9 +49,9 @@ struct preconnectclient_spare_s
     line_t                        *application; /* borrowed from prev once taken */
     preconnectclient_spare_phase_e phase;
     /* Downstream payload from next before the spare is taken, and during the handoff. */
-    buffer_queue_t  pending_payloads;
-    buffer_budget_t pending_budget;
-    tunnel_feedback_t delivery;
+    buffer_queue_t         pending_payloads;
+    buffer_budget_t        pending_budget;
+    tunnel_feedback_wait_t delivery;
     bool            pending_pause : 1;
     bool              handing_off : 1;
     bool              read_paused : 1;
@@ -94,17 +94,17 @@ void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
 void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void preconnectclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void preconnectclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void preconnectclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void preconnectclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
 void preconnectclientLinestateDestroy(tunnel_t *t, line_t *l);

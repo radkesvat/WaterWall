@@ -74,7 +74,7 @@ static void headerProtocolNextInit(tunnel_t *t, line_t *l)
     {
         sbuf_t *buf = easyPayload(protocol_splice);
         easyExpect(protocol_fixture, buf, protocol_expected, sizeof(protocol_expected), 4);
-        tunnelUpStreamPayload(protocol_fixture->node, l, buf);
+        tunnelUpstreamPayload(protocol_fixture->node, l, buf);
     }
 }
 
@@ -114,20 +114,20 @@ static void testHeaderProtocol(bool splice)
                                                                                       : IP_PROTO_TCP;
             memoryCopy(protocol_expected + 1, "prebody", 7);
             f.next->fnInitU = headerProtocolNextInit;
-            tunnelNextUpStreamInit(f.prev, f.line);
+            tunnelNextUpstreamInit(f.prev, f.line);
             easyRequire(header_init_count == 1, "protocol mode did not initialize next");
             if (! reenter)
             {
                 sbuf_t *buf = easyPayload(splice);
                 easyExpect(&f, buf, protocol_expected, sizeof(protocol_expected), 4);
-                tunnelUpStreamPayload(f.node, f.line, buf);
+                tunnelUpstreamPayload(f.node, f.line, buf);
             }
             easyRequire(f.expected == NULL && f.upstream == 1, "protocol header was not the Init snapshot");
             easyRequire(tunnelIsTransparentForLine(f.node, f.line), "protocol HeaderClient did not become transparent");
             headerRequireCleared(&f, f.line);
             sbuf_t *buf = easyPayload(splice);
             easyExpect(&f, buf, "prebody", 7, 3);
-            tunnelUpStreamPayload(f.node, f.line, buf);
+            tunnelUpstreamPayload(f.node, f.line, buf);
             easyRequire(f.expected == NULL && f.upstream == 2, "protocol header repeated");
             tunnelCloseFrom(f.next, f.line, NULL);
             easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "protocol relay lost Finish");
@@ -161,7 +161,7 @@ static void testHeaderProtocol(bool splice)
             header_init_count      = 0;
             f.next->fnInitU        = headerProtocolNextInit;
 
-            tunnelNextUpStreamInit(f.prev, f.line);
+            tunnelNextUpstreamInit(f.prev, f.line);
             easyRequire(! lineIsAlive(f.line) && f.finishes == 1 && header_init_count == 0 && f.upstream == 0,
                         "invalid protocol did not close only its initialized owner");
             headerRequireCleared(&f, f.line);
@@ -184,7 +184,7 @@ static void testHeaderProtocol(bool splice)
         if (close == 2)
             f.next->fnInitU = headerProtocolCloseDuringInit;
 
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         if (close == 0)
         {
             tunnelCloseFrom(f.prev, f.line, NULL);
@@ -233,7 +233,7 @@ static void testHeaderMark(bool splice)
         expected_mark     = scenario == 2 ? &zero_mark : &inherited_mark;
         header_init_count = 0;
         f.next->fnInitU   = headerMarkNextInit;
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         if (scenario == 0)
         {
             easyRequire(header_init_count == 0 && ! lineIsAlive(f.line) && f.finishes == 1,
@@ -247,7 +247,7 @@ static void testHeaderMark(bool splice)
             memoryCopy(expected + kLineMarkSize, "prebody", 7);
             sbuf_t *buf = easyPayload(splice);
             easyExpect(&f, buf, expected, sizeof(expected), kLineMarkSize + 3);
-            tunnelUpStreamPayload(f.node, f.line, buf);
+            tunnelUpstreamPayload(f.node, f.line, buf);
             easyRequire(f.expected == NULL && tunnelIsTransparentForLine(f.node, f.line),
                         "mark header was not prepended exactly once");
             headerRequireCleared(&f, f.line);
@@ -294,7 +294,7 @@ static void testHeaderRefusesUdp(void)
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
         header_init_count = 0;
         f.next->fnInitU   = headerRequireTcpInit;
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         easyRequire(! lineIsAlive(f.line) && f.finishes == 1 && header_init_count == 0,
                     "HeaderClient accepted a UDP-only carrier");
         easyTeardown(&f);
@@ -313,7 +313,7 @@ static void submitHeaderByte(line_t *line, char marker)
     sbufGetMutablePtr(buf)[0] = (uint8_t) marker;
     if (marker == 'B' && (fail_first || finish_during_first))
         easyWatch(buf);
-    tunnelUpStreamPayload(protocol_fixture->node, line, buf);
+    tunnelUpstreamPayload(protocol_fixture->node, line, buf);
 }
 
 static void nestedHeaderInput(tunnel_t *t, line_t *l)
@@ -358,7 +358,7 @@ static void nestedHeaderReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (finish_during_first)
             tunnelCloseFrom(t, l, NULL);
         else
-            tunnelNextUpStreamInit(f->prev, second_line);
+            tunnelNextUpstreamInit(f->prev, second_line);
     }
 }
 
@@ -384,7 +384,7 @@ static void testNestedHeader(bool splice)
             second_writes = 0;
             addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(second_line), IP_PROTO_TCP);
         }
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         if (scenario == 0)
         {
             easyRequire(f.upstream == 3 && tunnelIsTransparentForLine(f.node, f.line) && second_writes == 1 &&
@@ -422,10 +422,10 @@ static void testHeaderHeadroom(void)
             node.required_padding_left = kLineMarkSize - 1;
         easy_fixture_t f;
         easySetup(&f, node.createHandle(&node));
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         sbuf_t *buf = advertised ? easyPayload(false) : sbufCreate(1);
         easyWatch(buf);
-        tunnelNextUpStreamPayload(f.prev, f.line, buf);
+        tunnelNextUpstreamPayload(f.prev, f.line, buf);
         easyRequireDisposed();
         easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && f.upstream == 0,
                     "invalid header geometry escaped local refusal");
@@ -458,7 +458,7 @@ void testHeaderSplice(bool splice)
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportBoth);
         header_init_count = 0;
         f.next->fnInitU   = headerRequireTcpInit;
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         easyRequire(header_init_count == 1, "header mode did not initialize next");
         uint8_t  expected[160];
         uint32_t header = mode < 2 ? 2 : mode == 2 ? sizeof(v1) - 1 : sizeof(v2);
@@ -472,7 +472,7 @@ void testHeaderSplice(bool splice)
         memcpy(expected + header, "prebody", 7);
         sbuf_t *buf = easyPayload(splice);
         easyExpect(&f, buf, expected, header + 7, header + 3);
-        tunnelUpStreamPayload(f.node, f.line, buf);
+        tunnelUpstreamPayload(f.node, f.line, buf);
         easyRequire(f.expected == NULL && f.upstream == 1, "first header delivery");
         easyRequire(tunnelIsTransparentForLine(f.node, f.line), "HeaderClient stayed active after its header");
         const uint8_t *state = lineGetState(f.line, f.node);
@@ -480,11 +480,11 @@ void testHeaderSplice(bool splice)
             easyRequire(state[i] == 0, "HeaderClient retained state after handoff");
         buf = easyPayload(! splice && WW_HAVE_SPLICE);
         easyExpect(&f, buf, "prebody", 7, 3);
-        tunnelUpStreamPayload(f.node, f.line, buf);
+        tunnelUpstreamPayload(f.node, f.line, buf);
         easyRequire(f.expected == NULL && f.upstream == 2, "header repeated on later/mixed delivery");
         buf = easyPayload(splice);
         easyExpect(&f, buf, "prebody", 7, 3);
-        tunnelDownStreamPayload(f.node, f.line, buf);
+        tunnelDownstreamPayload(f.node, f.line, buf);
         easyRequire(f.expected == NULL && f.downstream == 1, "downstream passthrough");
         tunnelCloseFrom(f.next, f.line, NULL);
         easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "transparent HeaderClient lost Finish");
@@ -496,12 +496,12 @@ void testHeaderSplice(bool splice)
     node.node_settings_json = cJSON_Parse(settings[2]);
     easy_fixture_t f;
     easySetup(&f, node.createHandle(&node));
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     sbuf_t *buf = easyPayload(splice);
     easyWatch(buf);
     addresscontextSetIpAddress(lineGetSourceAddressContext(f.line), "192.0.2.1");
     fail_header = true;
-    tunnelUpStreamPayload(f.node, f.line, buf);
+    tunnelUpstreamPayload(f.node, f.line, buf);
     fail_header = false;
     easyRequireDisposed();
     easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && f.upstream == 0, "header failure cleanup");

@@ -160,9 +160,9 @@ Frame kinds are:
 
 ### Directional Behavior
 
-- upstream payload is encoded into framed output and sent with `tunnelNextUpStreamPayload()`
+- upstream payload is encoded into framed output and sent with `tunnelNextUpstreamPayload()`
 - downstream payload is treated as a byte stream of framed input
-- normal downstream frames are decoded and forwarded with `tunnelPrevDownStreamPayload()`
+- normal downstream frames are decoded and forwarded with `tunnelPrevDownstreamPayload()`
 - downstream `ping` frames are answered with upstream `pong` frames
 - downstream empty `pong` frames acknowledge an outstanding ping in sensitive mode; otherwise they are ignored
 

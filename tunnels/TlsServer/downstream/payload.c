@@ -2,13 +2,13 @@
 
 #include "loggers/network_logger.h"
 
-void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
     assert(! ls->upstream_finished);
     if (ls->fallback_mode)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 

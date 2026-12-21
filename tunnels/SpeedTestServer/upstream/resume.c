@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void speedtestserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 

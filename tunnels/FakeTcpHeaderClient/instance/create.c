@@ -38,8 +38,8 @@ tunnel_t *faketcpheaderclientCreate(node_t *node)
         return NULL;
     }
 
-    t->fnPayloadU = &faketcpheaderclientUpStreamPayload;
-    t->fnPayloadD = &faketcpheaderclientDownStreamPayload;
+    t->fnPayloadU = &faketcpheaderclientUpstreamPayload;
+    t->fnPayloadD = &faketcpheaderclientDownstreamPayload;
 
     faketcpheaderclient_tstate_t *state = tunnelGetState(t);
     state->wire                         = wire;

@@ -68,15 +68,15 @@ void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool
     if (orientation == kMuxChildrenTowardPrev)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, child_l);
+            tunnelPrevDownstreamPause(t, child_l);
         else
-            tunnelPrevDownStreamResume(t, child_l);
+            tunnelPrevDownstreamResume(t, child_l);
     }
     else
     {
         if (paused)
-            tunnelNextUpStreamPause(t, child_l);
+            tunnelNextUpstreamPause(t, child_l);
         else
-            tunnelNextUpStreamResume(t, child_l);
+            tunnelNextUpstreamResume(t, child_l);
     }
 }

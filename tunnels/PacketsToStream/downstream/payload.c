@@ -64,13 +64,13 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         if (independent)
         {
             lineDeliverRoutedPayload(packet_line,
-                                     tunnelPrevDownStreamPayload,
+                                     tunnelPrevDownstreamPayload,
                                      t,
                                      packet_buffer,
                                      ipv4streamInputCopyRoute(input->active.packet_route));
         }
         else
-            tunnelPrevDownStreamPayload(t, packet_line, packet_buffer);
+            tunnelPrevDownstreamPayload(t, packet_line, packet_buffer);
     }
 
     if (! input->draining)
@@ -81,7 +81,7 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
         {
             input->paused = false;
-            tunnelNextUpStreamResume(t, l);
+            tunnelNextUpstreamResume(t, l);
             return;
         }
     }
@@ -94,7 +94,7 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     if (! input->paused)
     {
         input->paused = true;
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     }
 }
 
@@ -113,7 +113,7 @@ static void packetstostreamContinueInput(void *userdata)
     packetstostreamDrainInput(t, l, packet_line, ls, true);
 }
 
-void packetstostreamTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);

@@ -113,16 +113,16 @@ static bool configurePacketMode(server_t *state, const cJSON *settings)
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU          = wireguardserverTunnelUpStreamInit;
+    t->fnInitU          = wireguardserverTunnelUpstreamInit;
     t->fnInitD          = absorb;
     t->fnEstU           = absorb;
     t->fnEstD           = absorb;
-    t->fnPayloadU       = wireguardserverTunnelUpStreamPayload;
-    t->fnPayloadD       = wireguardserverTunnelDownStreamPayload;
-    t->fnFinU           = wireguardserverTunnelUpStreamFinish;
-    t->fnFinD           = wireguardserverTunnelDownStreamFinish;
-    t->fnPauseU         = wireguardserverTunnelUpStreamPause;
-    t->fnResumeU        = wireguardserverTunnelUpStreamResume;
+    t->fnPayloadU       = wireguardserverTunnelUpstreamPayload;
+    t->fnPayloadD       = wireguardserverTunnelDownstreamPayload;
+    t->fnFinishU        = wireguardserverTunnelUpstreamFinish;
+    t->fnFinishD        = wireguardserverTunnelDownstreamFinish;
+    t->fnPauseU         = wireguardserverTunnelUpstreamPause;
+    t->fnResumeU        = wireguardserverTunnelUpstreamResume;
     t->fnPauseD         = absorb;
     t->fnResumeD        = absorb;
     t->onChain          = wireguardserverTunnelOnChain;

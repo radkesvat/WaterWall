@@ -12,16 +12,16 @@
 #include "UdpOverTcpServer/structure.h"
 #define nodeGet         nodeUdpOverTcpServerGet
 #define nodeCreate      udpovertcpserverTunnelCreate
-#define encode(t, l, b) tunnelDownStreamPayload(t, l, b)
-#define decode(t, l, b) tunnelUpStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelDownstreamPayload(t, l, b)
+#define decode(t, l, b) tunnelUpstreamPayload(t, l, b)
 typedef udpovertcpserver_lstate_t node_state_t;
 #else
 #include "UdpOverTcpClient/interface.h"
 #include "UdpOverTcpClient/structure.h"
 #define nodeGet         nodeUdpOverTcpClientGet
 #define nodeCreate      udpovertcpclientTunnelCreate
-#define encode(t, l, b) tunnelUpStreamPayload(t, l, b)
-#define decode(t, l, b) tunnelDownStreamPayload(t, l, b)
+#define encode(t, l, b) tunnelUpstreamPayload(t, l, b)
+#define decode(t, l, b) tunnelDownstreamPayload(t, l, b)
 typedef udpovertcpclient_lstate_t node_state_t;
 #endif
 
@@ -157,9 +157,9 @@ static void init(tunnel_t *t, line_t *l)
         return;
     }
     if (startup_pause)
-        tunnelDownStreamPause(node, l);
+        tunnelDownstreamPause(node, l);
     if (! withhold_est)
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
     twfRequire(wire_calls == 0 && pauses == 0, "Est or Pause reentered Init");
 }
 
@@ -181,9 +181,9 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        tunnelUpStreamPause(node, l);
+        tunnelUpstreamPause(node, l);
 #else
-        tunnelDownStreamPause(node, l);
+        tunnelDownstreamPause(node, l);
 #endif
     }
     if (inject_encode)
@@ -219,14 +219,14 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
             destination->port      = 8001;
             decode(node, l, input(ranges, 5, pipe_ranges, 0));
 #ifdef TEST_UOT_SERVER
-            tunnelUpStreamPause(node, l);
+            tunnelUpstreamPause(node, l);
 #else
-            tunnelDownStreamPause(node, l);
+            tunnelDownstreamPause(node, l);
 #endif
             destination->port = 8002;
             decode(node, l, input(ranges + 5, 1, pipe_ranges, 0));
             destination->port = 53;
-            twfRequire(plain_calls == 1 && pauses == 0 && linePendingDispatchCount(l) == 3,
+            twfRequire(plain_calls == 1 && pauses == 0 && lineRunnableEventCount(l) == 3,
                        "stream decoder reentered before its active callback returned");
         }
         else
@@ -241,9 +241,9 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        tunnelDownStreamPause(node, l);
+        tunnelDownstreamPause(node, l);
 #else
-        tunnelUpStreamPause(node, l);
+        tunnelUpstreamPause(node, l);
 #endif
     }
     if (inject_decode)
@@ -263,7 +263,7 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
         const size_t  retained = spliceframereaderLength(&ls->input);
         decode(node, l, oversized);
         twfRequire(plain_calls == 1 && spliceframereaderLength(&ls->input) == retained &&
-                       linePendingDispatchCount(l) == 1,
+                       lineRunnableEventCount(l) == 1,
                    "queued input entered the active reader");
     }
     if (close_output)
@@ -291,7 +291,7 @@ static void setup(uint8_t source_protocol)
     tunnel_t *path[]       = {prev, node, next};
     chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
     chain->supports_splice = WW_HAVE_SPLICE;
-    prev->fnFinD = next->fnFinU = finish;
+    prev->fnFinishD = next->fnFinishU = finish;
     next->fnInitU               = init;
     prev->fnEstD                = est;
     prev->fnPauseD = next->fnPauseU = recordPause;
@@ -306,7 +306,7 @@ static void setup(uint8_t source_protocol)
     line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 }
 
 static void checkInitialized(void)
@@ -542,7 +542,7 @@ static void testStartup(void)
     const uint8_t wrong = kAddressContextTransportTcp;
 #endif
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(incompatible), wrong);
-    tunnelNextUpStreamInit(prev, incompatible);
+    tunnelNextUpstreamInit(prev, incompatible);
     twfRequire(inits == 1 && finishes == 1 && ! lineIsAlive(incompatible),
                "incompatible transport reached next or retained a participant");
     twfReleaseObservedLine(incompatible);
@@ -573,9 +573,9 @@ static void testStartup(void)
     setup(IP_PROTO_TCP);
     checkInitialized();
     twfRequire(pauses == 1, "Init-time Pause did not reach previous node");
-    tunnelDownStreamResume(node, line);
-    tunnelUpStreamPause(node, line);
-    tunnelUpStreamResume(node, line);
+    tunnelDownstreamResume(node, line);
+    tunnelUpstreamPause(node, line);
+    tunnelUpstreamResume(node, line);
     twfRequire(pauses == 2 && resumes == 2 && wire_calls == 0, "Pause/Resume lost forwarding or emitted bytes");
     teardown();
     twfSetCase("encoder reentry follows the complete older datagram");

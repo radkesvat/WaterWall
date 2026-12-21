@@ -150,7 +150,7 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     route->local_listener_port = route->src_ctx.port;
     route->peer_source_port    = (uint16_t) (kStripeWorkerFirstPeerPort + index);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(sw.transport, line);
+    tunnelNextUpstreamInit(sw.transport, line);
     uint8_t intro[kStripeJoinSize + kStripeHeaderSize + 5] = {0};
     intro[0]                                               = kStripeJoin;
     intro[7]                                               = 24;
@@ -168,8 +168,8 @@ static void stripeWorkerCreateLane(worker_t *worker, void *arg1, void *arg2, voi
     const size_t length = trailing ? sizeof(intro) : kStripeJoinSize;
     const size_t split  = sw.representation == 0 ? 0 : 19;
     if (split)
-        tunnelNextUpStreamPayload(sw.transport, line, stripeWorkerInput(worker, intro, split));
-    tunnelNextUpStreamPayload(sw.transport, line, stripeWorkerInput(worker, intro + split, length - split));
+        tunnelNextUpstreamPayload(sw.transport, line, stripeWorkerInput(worker, intro, split));
+    tunnelNextUpstreamPayload(sw.transport, line, stripeWorkerInput(worker, intro + split, length - split));
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 
@@ -259,9 +259,9 @@ void testConnectionStripeWorkers(void)
                     tunnelBind(sw.server, sw.backend);
                     sw.transport->fnEstD          = stripeWorkerEst;
                     sw.transport->fnPayloadD      = stripeWorkerTransportPayload;
-                    sw.transport->fnFinD          = stripeWorkerTransportFinish;
+                    sw.transport->fnFinishD       = stripeWorkerTransportFinish;
                     sw.backend->fnInitU           = stripeWorkerApplicationInit;
-                    sw.backend->fnFinU            = stripeWorkerApplicationFinish;
+                    sw.backend->fnFinishU         = stripeWorkerApplicationFinish;
                     sw.backend->fnPayloadU        = stripeWorkerApplicationPayload;
                     tunnel_t *path[]              = {sw.transport, sw.wrapper, sw.server, sw.backend};
                     sw.chain = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, getWorkersCount());
@@ -287,7 +287,7 @@ void testConnectionStripeWorkers(void)
                     for (unsigned i = 0; i < ARRAY_SIZE(observed); ++i)
                     {
                         // Only the observer remains once the remote owner publishes its final cleanup.
-                        require(atomicLoadU32Explicit(&observed[i]->refc, memory_order_acquire) == 1 &&
+                        require(atomicLoadU32Explicit(&observed[i]->allocation_refs, memory_order_acquire) == 1 &&
                                     ! lineIsAlive(observed[i]),
                                 "Stripe worker still owns a retired line");
                         lineUnref(observed[i]);

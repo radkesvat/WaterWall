@@ -11,14 +11,14 @@ static inline void muxclientTestBind(tunnel_t *t)
         .type = (char *) "MuxClient", .flags = kNodeFlagSupportsSplice, .required_padding_left = 2 * kMuxFrameLength};
     if (t->node == NULL)
         t->node = &node;
-    t->fnInitU    = &muxclientTunnelUpStreamInit;
-    t->fnFinU     = &muxclientTunnelUpStreamFinish;
-    t->fnPayloadU = &muxclientTunnelUpStreamPayload;
-    t->fnPauseU   = &muxclientTunnelUpStreamPause;
-    t->fnResumeU  = &muxclientTunnelUpStreamResume;
-    t->fnEstD     = &muxclientTunnelDownStreamEst;
-    t->fnFinD     = &muxclientTunnelDownStreamFinish;
-    t->fnPayloadD = &muxclientTunnelDownStreamPayload;
-    t->fnPauseD   = &muxclientTunnelDownStreamPause;
-    t->fnResumeD  = &muxclientTunnelDownStreamResume;
+    t->fnInitU    = &muxclientTunnelUpstreamInit;
+    t->fnFinishU  = &muxclientTunnelUpstreamFinish;
+    t->fnPayloadU = &muxclientTunnelUpstreamPayload;
+    t->fnPauseU   = &muxclientTunnelUpstreamPause;
+    t->fnResumeU  = &muxclientTunnelUpstreamResume;
+    t->fnEstD     = &muxclientTunnelDownstreamEst;
+    t->fnFinishD  = &muxclientTunnelDownstreamFinish;
+    t->fnPayloadD = &muxclientTunnelDownstreamPayload;
+    t->fnPauseD   = &muxclientTunnelDownstreamPause;
+    t->fnResumeD  = &muxclientTunnelDownstreamResume;
 }

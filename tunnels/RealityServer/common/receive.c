@@ -88,7 +88,7 @@ bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return false;
     }
-    tunnelNextUpStreamPayload(t, visitor, buf);
+    tunnelNextUpstreamPayload(t, visitor, buf);
     return true;
 }
 
@@ -171,7 +171,7 @@ static bool realityserverDeliverPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf, u
         realityserverHandlePeerAlert(t, l, alert);
         return false;
     }
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     return true;
 }
 

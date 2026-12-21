@@ -104,7 +104,7 @@ typedef struct streamfragmenter_lstate_s
     buffer_budget_t               budget;
     wtimer_t                     *timer;
     wloop_deferred_t              wake;
-    tunnel_feedback_t             handoff;
+    tunnel_feedback_wait_t        handoff;
     uint64_t                      deadline_us;
     uint64_t                      assembly_deadline_us;
     streamfragmenter_tls_parser_t tls_parser;
@@ -143,10 +143,10 @@ bool                          streamfragmenterTlsRewrite(const sbuf_t *original,
 uint32_t                      streamfragmenterTlsRewriteLength(const sbuf_t *original, uint64_t selected_cuts,
                                                                const streamfragmenter_tstate_t *settings);
 
-void streamfragmenterTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void streamfragmenterTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void streamfragmenterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void streamfragmenterTunnelDownstreamResume(tunnel_t *t, line_t *l);

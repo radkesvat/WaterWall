@@ -32,15 +32,15 @@ static void coverInit(tunnel_t *t, line_t *l)
         sbuf_t *buf = bufferpoolGetLargeBuffer(lineGetBufferPool(l));
         sbufSetLength(buf, 5);
         sbufWrite(buf, "LATER", 5);
-        tunnelUpStreamPayload(t->prev, l, buf);
+        tunnelUpstreamPayload(t->prev, l, buf);
         twfRequire(twfTrace(t)->capture_len == 0, "payload drained before fallback Init returned");
         twfRequire(! g_fallback_finish_task.pending, "drain scheduled before fallback Init returned");
         if (init_action == 4)
         {
-            tunnelDownStreamPause(t->prev, l);
-            tunnelDownStreamResume(t->prev, l);
+            tunnelDownstreamPause(t->prev, l);
+            tunnelDownstreamResume(t->prev, l);
             twfRequire(! g_fallback_finish_task.pending, "re-entrant Resume scheduled an Init-time drain");
-            tunnelDownStreamPause(t->prev, l);
+            tunnelDownstreamPause(t->prev, l);
         }
         else if (init_action == 5)
         {
@@ -48,12 +48,12 @@ static void coverInit(tunnel_t *t, line_t *l)
         }
         else if (init_action == 6)
         {
-            tunnelPrevDownStreamEst(t, l);
+            tunnelPrevDownstreamEst(t, l);
         }
     }
     if (init_action == 1)
     {
-        tunnelDownStreamPause(t->prev, l);
+        tunnelDownstreamPause(t->prev, l);
     }
     else if (init_action == 2)
     {
@@ -163,7 +163,7 @@ static void sendBytes(fixture_t *f, const uint8_t *bytes, size_t length)
     buf         = sbufReserveSpace(buf, (uint32_t) length);
     sbufSetLength(buf, (uint32_t) length);
     sbufWrite(buf, bytes, (uint32_t) length);
-    tunnelUpStreamPayload(f->tls, f->line, buf);
+    tunnelUpstreamPayload(f->tls, f->line, buf);
 }
 
 enum receiver_pressure_action
@@ -181,18 +181,18 @@ static void receiverPressureInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
     if (receiver_action == kReceiverResume || receiver_action == kReceiverResumePause)
-        tunnelUpStreamResume(t->prev, l);
+        tunnelUpstreamResume(t->prev, l);
     if (receiver_action == kReceiverPause || receiver_action == kReceiverPauseResume ||
         receiver_action == kReceiverResumePause)
-        tunnelUpStreamPause(t->prev, l);
+        tunnelUpstreamPause(t->prev, l);
     if (receiver_action == kReceiverPauseResume)
-        tunnelUpStreamResume(t->prev, l);
+        tunnelUpstreamResume(t->prev, l);
 }
 
 static void receiverPauseClosesOwner(tunnel_t *t, line_t *l)
 {
     twfNextPause(t, l);
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }
 
 static void receiverPressureCase(bool fallback, bool paused, enum receiver_pressure_action action, bool close,
@@ -209,7 +209,7 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     if (close)
         branch->fnPauseU = receiverPauseClosesOwner;
     if (paused)
-        tunnelUpStreamPause(f.tls, f.line);
+        tunnelUpstreamPause(f.tls, f.line);
     twfRequire(trace->len == 0, "receiver pressure escaped before branch Init");
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
@@ -244,7 +244,7 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
         twfRequire(actual == expected, "selected branch received stale or missing receiver pressure");
         if (expected)
         {
-            tunnelUpStreamResume(f.tls, f.line);
+            tunnelUpstreamResume(f.tls, f.line);
             twfRequire(trace->seq[trace->len - 1] == 'R', "selected branch did not receive receiver Resume");
         }
     }
@@ -338,7 +338,7 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
             {
                 twfRequire(! f.fallback.capture_len && ! g_fallback_finish_task.pending,
                            "delayed transcript bypassed the final Init Pause");
-                tunnelDownStreamResume(f.tls, f.line);
+                tunnelDownstreamResume(f.tls, f.line);
             }
         }
         twfRequire(f.fallback.capture_len == n + 5 && memcmp(f.captured, bytes, n) == 0 &&

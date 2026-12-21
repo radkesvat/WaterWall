@@ -57,13 +57,13 @@ WW_EXPORT api_result_t keepaliveclientTunnelApi(tunnel_t *instance, sbuf_t *mess
 
 void keepaliveclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void keepaliveclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void keepaliveclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void keepaliveclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void keepaliveclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void keepaliveclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void keepaliveclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void keepaliveclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void keepaliveclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
+void keepaliveclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void keepaliveclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 
 void keepaliveclientLinestateInitialize(keepaliveclient_lstate_t *ls, line_t *l, bool splice_output);
 void keepaliveclientLinestateDestroy(tunnel_t *t, line_t *l);

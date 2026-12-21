@@ -26,7 +26,7 @@ int tunnelsAbortVlessClientUdpInitCase(void)
         return kAbortCaseAllocationFailed;
     vlessclient_lstate_t *ls = lineGetState(l, t);
     ls->kind                 = kVlessClientLineKindUdpApplication;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }

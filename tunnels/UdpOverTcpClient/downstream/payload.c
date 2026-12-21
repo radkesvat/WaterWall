@@ -2,7 +2,7 @@
 
 #include "tunnel_frame_reader.h"
 
-void udpovertcpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void udpovertcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     udpovertcpclient_lstate_t *ls = lineGetState(l, t);
     if (! tunnelBeginFrameInput(t, l, &ls->input, buf, udpovertcpclientLinestateDestroy, "UdpOverTcpClient"))
@@ -19,7 +19,7 @@ void udpovertcpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         if (! spliceframereaderBodyReady(&ls->input, length))
             break;
         sbuf_t *body = spliceframereaderTakeFrame(&ls->input, length);
-        tunnelPrevDownStreamPayload(t, l, body);
+        tunnelPrevDownstreamPayload(t, l, body);
     }
     /* Draining leaves at most 65,536 bytes in an incomplete frame, including its two-byte header. */
     assert(spliceframereaderLength(&ls->input) < kHeaderSize + UINT16_MAX);

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetcounterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void packetcounterTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     // Absorbing this is the whole job. PacketCounter terminates the chain, so

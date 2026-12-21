@@ -34,7 +34,7 @@ static void bridgeStart(tunnel_t *t, line_t *line)
 {
     easyRequire(t == bridge.target && line == bridge.line, "Bridge Init used the wrong branch");
     if (! line->is_packet_line)
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
     else
         ++bridge.established;
 }
@@ -68,18 +68,18 @@ static tunnel_t *fixtureBridge(void)
     static node_t node = {.type = (char *) "Bridge", .flags = kNodeFlagSupportsSplice};
     tunnel_t     *t    = tunnelCreate(&node, sizeof(bridge_tstate_t), 0);
     easyRequire(t != NULL, "create Bridge");
-    t->fnInitU    = bridgeTunnelUpStreamInit;
-    t->fnInitD    = bridgeTunnelDownStreamInit;
-    t->fnEstU     = bridgeTunnelUpStreamEst;
-    t->fnEstD     = bridgeTunnelDownStreamEst;
-    t->fnPayloadU = bridgeTunnelUpStreamPayload;
-    t->fnPayloadD = bridgeTunnelDownStreamPayload;
-    t->fnPauseU   = bridgeTunnelUpStreamPause;
-    t->fnPauseD   = bridgeTunnelDownStreamPause;
-    t->fnResumeU  = bridgeTunnelUpStreamResume;
-    t->fnResumeD  = bridgeTunnelDownStreamResume;
-    t->fnFinU     = bridgeTunnelUpStreamFinish;
-    t->fnFinD     = bridgeTunnelDownStreamFinish;
+    t->fnInitU    = bridgeTunnelUpstreamInit;
+    t->fnInitD    = bridgeTunnelDownstreamInit;
+    t->fnEstU     = bridgeTunnelUpstreamEst;
+    t->fnEstD     = bridgeTunnelDownstreamEst;
+    t->fnPayloadU = bridgeTunnelUpstreamPayload;
+    t->fnPayloadD = bridgeTunnelDownstreamPayload;
+    t->fnPauseU   = bridgeTunnelUpstreamPause;
+    t->fnPauseD   = bridgeTunnelDownstreamPause;
+    t->fnResumeU  = bridgeTunnelUpstreamResume;
+    t->fnResumeD  = bridgeTunnelDownstreamResume;
+    t->fnFinishU  = bridgeTunnelUpstreamFinish;
+    t->fnFinishD  = bridgeTunnelDownstreamFinish;
     return t;
 }
 
@@ -106,13 +106,13 @@ static void bridgeRoute(bool splice, bool packet, bool destination)
     tunnel_t       *path[] = {source, a, b, target};
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), packet);
     source->fnEstD         = bridgeEst;
-    source->fnFinD         = bridgeFinish;
+    source->fnFinishD      = bridgeFinish;
     source->fnPayloadD     = bridgeReceive;
     source->fnPayloadU     = bridgeReceive;
     target->fnInitU        = bridgeStart;
     target->fnInitD        = bridgeStart;
-    target->fnFinU         = bridgeFinish;
-    target->fnFinD         = bridgeFinish;
+    target->fnFinishU      = bridgeFinish;
+    target->fnFinishD      = bridgeFinish;
     target->fnPayloadU     = bridgeReceive;
     target->fnPayloadD     = bridgeReceive;
     target->fnPauseU       = bridgePause;
@@ -126,42 +126,42 @@ static void bridgeRoute(bool splice, bool packet, bool destination)
     if (! packet)
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     if (! destination)
-        tunnelNextUpStreamInit(source, line);
+        tunnelNextUpstreamInit(source, line);
     else if (packet)
-        tunnelPrevDownStreamInit(source, line);
+        tunnelPrevDownstreamInit(source, line);
     else
-        tunnelSelectUpStreamInit(source, line, bridgeDestinationEntry(source));
+        tunnelSelectUpstreamInit(source, line, bridgeDestinationEntry(source));
     easyRequire(bridge.established == 1, "Bridge failed to establish one route");
 
     bridge.expected = easyPayload(splice);
     if (packet && destination)
     {
-        tunnelPrevDownStreamPause(source, line);
-        tunnelPrevDownStreamResume(source, line);
-        tunnelPrevDownStreamPayload(source, line, bridge.expected);
+        tunnelPrevDownstreamPause(source, line);
+        tunnelPrevDownstreamResume(source, line);
+        tunnelPrevDownstreamPayload(source, line, bridge.expected);
     }
     else
     {
-        tunnelNextUpStreamPause(source, line);
-        tunnelNextUpStreamResume(source, line);
-        tunnelNextUpStreamPayload(source, line, bridge.expected);
+        tunnelNextUpstreamPause(source, line);
+        tunnelNextUpstreamResume(source, line);
+        tunnelNextUpstreamPayload(source, line, bridge.expected);
     }
     easyRequire(bridge.expected == NULL && bridge.paused == 1 && bridge.resumed == 1, "Bridge lost body or pressure");
     bridge.target   = source;
     bridge.expected = easyPayload(splice);
     if (packet && ! destination)
-        tunnelNextUpStreamPayload(target, line, bridge.expected);
+        tunnelNextUpstreamPayload(target, line, bridge.expected);
     else
-        tunnelPrevDownStreamPayload(target, line, bridge.expected);
+        tunnelPrevDownstreamPayload(target, line, bridge.expected);
     easyRequire(bridge.expected == NULL, "Bridge lost the return path");
 
     if (packet)
     {
         bridge.target = target;
         if (destination)
-            tunnelPrevDownStreamFinish(source, line);
+            tunnelPrevDownstreamFinish(source, line);
         else
-            tunnelNextUpStreamFinish(source, line);
+            tunnelNextUpstreamFinish(source, line);
         easyRequire(lineIsAlive(line), "Bridge retired the worker packet line");
     }
     else

@@ -93,18 +93,18 @@ typedef struct halfduplexserver_lstate_s
 
     halfduplex_pair_id_t pair_id;
     // Only the owned main line attaches/owns startup resources.
-    sbuf_t          *startup_initial;
-    buffer_pool_t   *startup_pool;
-    buffer_budget_t  startup_budget;
-    buffer_queue_t   startup_pending;
-    bool             startup_active;
-    tunnel_feedback_t                  startup_feedback;
-    bool             next_paused;
-    bool             source_paused;
+    sbuf_t                            *startup_initial;
+    buffer_pool_t                     *startup_pool;
+    buffer_budget_t                    startup_budget;
+    buffer_queue_t                     startup_pending;
+    bool                               startup_active;
+    tunnel_feedback_wait_t             startup_feedback;
+    bool                               next_paused;
+    bool                               source_paused;
     struct halfduplexserver_lstate_s  *next_service;
     struct halfduplexserver_lstate_s **service_link;
-    close_drain_t    close_drain;
-    wloop_deferred_t close_deferred;
+    close_drain_t                      close_drain;
+    wloop_deferred_t                   close_deferred;
 } halfduplexserver_lstate_t;
 
 typedef struct halfduplexserver_detached_upload_s
@@ -141,17 +141,17 @@ WW_EXPORT tunnel_t    *halfduplexserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t halfduplexserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void halfduplexserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
-void halfduplexserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void halfduplexserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void halfduplexserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void halfduplexserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void halfduplexserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void halfduplexserverLinestateInitialize(halfduplexserver_lstate_t *ls);
 void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls);

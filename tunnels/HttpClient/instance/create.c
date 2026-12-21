@@ -80,16 +80,16 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &httpclientTunnelUpStreamInit;
-    t->fnFinU     = &httpclientTunnelUpStreamFinish;
-    t->fnPayloadU = &httpclientTunnelUpStreamPayload;
-    t->fnPauseU   = &httpclientTunnelUpStreamPause;
-    t->fnResumeU  = &httpclientTunnelUpStreamResume;
-    t->fnEstD     = &httpclientTunnelDownStreamEst;
-    t->fnFinD     = &httpclientTunnelDownStreamFinish;
-    t->fnPayloadD = &httpclientTunnelDownStreamPayload;
-    t->fnPauseD   = &httpclientTunnelDownStreamPause;
-    t->fnResumeD  = &httpclientTunnelDownStreamResume;
+    t->fnInitU    = &httpclientTunnelUpstreamInit;
+    t->fnFinishU  = &httpclientTunnelUpstreamFinish;
+    t->fnPayloadU = &httpclientTunnelUpstreamPayload;
+    t->fnPauseU   = &httpclientTunnelUpstreamPause;
+    t->fnResumeU  = &httpclientTunnelUpstreamResume;
+    t->fnEstD     = &httpclientTunnelDownstreamEst;
+    t->fnFinishD  = &httpclientTunnelDownstreamFinish;
+    t->fnPayloadD = &httpclientTunnelDownstreamPayload;
+    t->fnPauseD   = &httpclientTunnelDownstreamPause;
+    t->fnResumeD  = &httpclientTunnelDownstreamResume;
 
     t->onDestroy    = &httpclientTunnelDestroy;
     t->onWorkerStop = httpclientTunnelOnWorkerStop;

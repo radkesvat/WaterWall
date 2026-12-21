@@ -74,9 +74,9 @@ static void sendBytes(stream_t *s, bool up, size_t n)
         s->first_up = min(n, (size_t) kMuxMaxDataFrameLength);
     *sent += n;
     if (up)
-        tunnelNextUpStreamPayload(pair->source, s->app, buf);
+        tunnelNextUpstreamPayload(pair->source, s->app, buf);
     else
-        tunnelPrevDownStreamPayload(pair->sink, s->service, buf);
+        tunnelPrevDownstreamPayload(pair->sink, s->service, buf);
 }
 
 static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
@@ -107,9 +107,9 @@ static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
          * payload and storage limits, but exceeds Mux staging by charge. */
         sbuf_t *reply                     = bufferpoolGetBestFit(pair->env.pool, kParentLimit, 32);
         *sbufAppendSpaceInPlace(reply, 1) = pattern(s, false, s->sent_down++);
-        tunnelPrevDownStreamPayload(pair->sink, s->service, reply);
-        tunnelUpStreamPayload(pair->wire, pair->parent, suffix);
-        twfRequire(linePendingDispatchCount(line) && linePendingDispatchCount(pair->parent),
+        tunnelPrevDownstreamPayload(pair->sink, s->service, reply);
+        tunnelUpstreamPayload(pair->wire, pair->parent, suffix);
+        twfRequire(lineRunnableEventCount(line) && lineRunnableEventCount(pair->parent),
                    "crossed reply and carrier suffix did not queue");
     }
 }
@@ -172,7 +172,7 @@ static void serviceInit(tunnel_t *sink, line_t *line)
     ++pair->services;
     lineRef(line);
     if (s->pause_in_init)
-        tunnelPrevDownStreamPause(sink, line);
+        tunnelPrevDownstreamPause(sink, line);
     if (lineIsAlive(line) && s->on_init)
         sendBytes(s, false, s->on_init);
     if (lineIsAlive(line) && s->finish_in_init)
@@ -192,9 +192,9 @@ static void wireInit(tunnel_t *wire, line_t *line)
     pair->parent = line;
     ++pair->parents;
     lineRef(line);
-    tunnelNextUpStreamInit(wire, line);
+    tunnelNextUpstreamInit(wire, line);
     if (lineIsAlive(line) && pair->pause_start)
-        tunnelPrevDownStreamPause(wire, line);
+        tunnelPrevDownstreamPause(wire, line);
 }
 
 static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
@@ -204,16 +204,16 @@ static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
     if (pair->pause_write)
     {
         pair->pause_write = false;
-        tunnelPrevDownStreamPause(wire, line);
+        tunnelPrevDownstreamPause(wire, line);
     }
-    tunnelNextUpStreamPayload(wire, line, buf);
+    tunnelNextUpstreamPayload(wire, line, buf);
 }
 
 static void wireDown(tunnel_t *wire, line_t *line, sbuf_t *buf)
 {
     ++pair->down_writes;
     pair->splice_writes += sbufIsSplice(buf);
-    tunnelPrevDownStreamPayload(wire, line, buf);
+    tunnelPrevDownstreamPayload(wire, line, buf);
 }
 
 static void setupPair(pair_t *f, bool adaptive_server, bool one_parent_budget)
@@ -265,7 +265,7 @@ static void setupPair(pair_t *f, bool adaptive_server, bool one_parent_budget)
     f->source->fnPayloadD = consume;
     f->source->fnPauseD   = pauseProducer;
     f->source->fnResumeD  = resumeProducer;
-    f->source->fnFinD     = applicationFinish;
+    f->source->fnFinishD  = applicationFinish;
     f->wire->fnInitU      = wireInit;
     f->wire->fnPayloadU   = wireUp;
     f->wire->fnPayloadD   = wireDown;
@@ -273,7 +273,7 @@ static void setupPair(pair_t *f, bool adaptive_server, bool one_parent_budget)
     f->sink->fnPayloadU   = consume;
     f->sink->fnPauseU     = pauseProducer;
     f->sink->fnResumeU    = resumeProducer;
-    f->sink->fnFinU       = serviceFinish;
+    f->sink->fnFinishU    = serviceFinish;
 
     tunnel_t *nodes[] = {f->source, f->client, f->wire, f->server, f->sink};
     f->chain          = tunnelchainCreate(1);
@@ -301,7 +301,7 @@ static void openApplication(stream_t *s)
     pair->opening = s;
     s->app        = twfObservedLine(pair->source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(s->app), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(pair->source, s->app);
+    tunnelNextUpstreamInit(pair->source, s->app);
 }
 
 static void settle(void)
@@ -375,32 +375,32 @@ static void nestedStartupAndClose(void)
     openApplication(s);
     twfRequire(s->app_paused && ! s->on_pause && ! s->service && ! f.up_writes && ! f.down_writes,
                "paused startup failed to retain the Est payload and nested late bytes");
-    tunnelPrevDownStreamResume(f.wire, f.parent);
+    tunnelPrevDownstreamResume(f.wire, f.parent);
     settle();
     twfRequire(s->service && ! s->app_paused && ! s->on_resume, "preface did not release the startup hold");
     checkStream(s);
 
-    tunnelPrevDownStreamPause(f.sink, s->service);
-    tunnelNextUpStreamPause(f.source, s->app);
+    tunnelPrevDownstreamPause(f.sink, s->service);
+    tunnelNextUpstreamPause(f.source, s->app);
     settle();
     twfRequire(s->app_paused && s->service_paused, "both directions must honor FlowPause independently");
     sendBytes(s, true, 255);
     sendBytes(s, false, 309);
     twfRequire(s->received_up < s->sent_up && s->received_down < s->sent_down, "traffic bypassed a peer hold");
-    tunnelPrevDownStreamResume(f.sink, s->service);
+    tunnelPrevDownstreamResume(f.sink, s->service);
     settle();
     twfRequire(! s->app_paused && s->service_paused && s->sent_up == s->received_up,
                "one Resume cleared both independent directions");
-    tunnelNextUpStreamResume(f.source, s->app);
+    tunnelNextUpstreamResume(f.source, s->app);
     settle();
     checkStream(s);
 
-    tunnelNextUpStreamPause(f.wire, f.parent);
+    tunnelNextUpstreamPause(f.wire, f.parent);
     const unsigned before = f.down_writes;
     sendBytes(s, false, kMuxMaxDataFrameLength + 51);
     finishService(s);
     twfRequire(f.down_writes == before && lineIsAlive(s->app), "service close bypassed carrier Pause");
-    tunnelNextUpStreamResume(f.wire, f.parent);
+    tunnelNextUpstreamResume(f.wire, f.parent);
     settle();
     checkStream(s);
     twfRequire(! lineIsAlive(s->app), "application missed the service close after trailing DATA");
@@ -439,7 +439,7 @@ static void checkFreshProducer(bool release_due)
     sendBytes(s, true, 7);
     settle();
     twfRequire(s->app_paused, "queued transport Pause missed its writer");
-    tunnelPrevDownStreamResume(f.wire, f.parent);
+    tunnelPrevDownstreamResume(f.wire, f.parent);
     settle();
     twfRequire(! s->app_paused, "transport Resume stranded an empty writer");
     checkStream(s);
@@ -466,8 +466,8 @@ static void closeAfterFinalData(tunnel_t *wire, line_t *line)
      * loses its socket. Both forward events must enter the worker FIFO. */
     sbuf_t *buf     = pair->held_wire;
     pair->held_wire = NULL;
-    tunnelNextUpStreamPayload(wire, line, buf);
-    twfRequire(linePendingDispatchCount(line) != 0, "last DATA was not queued");
+    tunnelNextUpstreamPayload(wire, line, buf);
+    twfRequire(lineRunnableEventCount(line) != 0, "last DATA was not queued");
     tunnelCloseFrom(wire, line, NULL);
 }
 
@@ -508,7 +508,7 @@ static void checkFinalCarrierData(bool coalesced, bool reset)
         lineReuseBuffer(f.parent, f.held_wire);
         f.held_wire = batch;
     }
-    tunnelPrevDownStreamPause(f.server, f.parent);
+    tunnelPrevDownstreamPause(f.server, f.parent);
     settle();
     /* The first handoff transfers before Reset, which cancels only
      * the packed suffix. Close must preserve the whole batch. */
@@ -531,7 +531,7 @@ static void returnDataDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
     lineReuseBuffer(parent, buf);
     sbuf_t *final   = pair->held_wire;
     pair->held_wire = NULL;
-    tunnelPrevDownStreamPayload(wire, parent, final);
+    tunnelPrevDownstreamPayload(wire, parent, final);
     tunnelCloseFrom(wire, parent, NULL);
 }
 
@@ -583,7 +583,7 @@ static void crossedResetDuringDelivery(void)
     sbufSetLength(f.held_wire, 1);
     sbufWrite(f.held_wire, sbufGetRawPtr(prefix) + kMuxFrameLength + 1, 1);
     sbufReduceLength(prefix, 1);
-    tunnelNextUpStreamPayload(f.wire, f.parent, prefix);
+    tunnelNextUpstreamPayload(f.wire, f.parent, prefix);
     settle();
     twfRequire(! f.held_wire && s->received_up == 4 && s->sent_down == 1 && ! s->received_down,
                "reset lost its delivered prefix or forwarded canceled data");
@@ -616,7 +616,7 @@ static void scarceOpeningCredit(void)
     blocked->pause_in_init = true;
     openApplication(blocked);
     settle();                                  // Exchange prefaces before suppressing server feedback.
-    tunnelNextUpStreamPause(f.wire, f.parent); // Withhold FlowPause and RELEASE.
+    tunnelNextUpstreamPause(f.wire, f.parent); // Withhold FlowPause and RELEASE.
     sendBytes(blocked, true, offer.child - 8);
     settle();
     twfRequire(blocked->service && blocked->received_up == 0, "the stalled child received DATA");
@@ -631,11 +631,11 @@ static void scarceOpeningCredit(void)
     checkStream(small);
 
     f.opening = waiting;
-    tunnelPrevDownStreamResume(f.sink, blocked->service);
+    tunnelPrevDownstreamResume(f.sink, blocked->service);
     settle();
     checkStream(blocked);
     twfRequire(! waiting->service, "unpublished progress granted credit");
-    tunnelNextUpStreamResume(f.wire, f.parent);
+    tunnelNextUpstreamResume(f.wire, f.parent);
     settle();
     twfRequire(waiting->service && ! waiting->app_paused && f.services == 3,
                "waiting Open missed returned shared credit");
@@ -665,29 +665,29 @@ static void independentSenderWindows(void)
     settle();
     // Withhold the server's Release. An adaptive sender must still accept
     // a fixed peer's entire upload up to its advertised hard limit.
-    tunnelNextUpStreamPause(f.wire, f.parent);
+    tunnelNextUpstreamPause(f.wire, f.parent);
     sendBytes(s, true, 5U << 20);
     settle();
     checkStream(s);
     twfRequire(! s->app_paused, "server imposed its local target on the fixed client");
-    tunnelNextUpStreamResume(f.wire, f.parent);
+    tunnelNextUpstreamResume(f.wire, f.parent);
     settle();
 
     // Reverse the hold. The server stops at its initial target until the
     // first Release, then has enough room for a second uninterrupted burst.
-    tunnelPrevDownStreamPause(f.wire, f.parent);
+    tunnelPrevDownstreamPause(f.wire, f.parent);
     sendBytes(s, false, 5U << 20);
     settle();
     twfRequire(s->received_down == (4U << 20) && s->service_paused, "server ignored its adaptive target");
-    tunnelPrevDownStreamResume(f.wire, f.parent);
+    tunnelPrevDownstreamResume(f.wire, f.parent);
     settle();
     checkStream(s);
-    tunnelPrevDownStreamPause(f.wire, f.parent);
+    tunnelPrevDownstreamPause(f.wire, f.parent);
     sendBytes(s, false, 5U << 20);
     settle();
     checkStream(s);
     twfRequire(! s->service_paused, "server failed to grow on a coalesced Release");
-    tunnelPrevDownStreamResume(f.wire, f.parent);
+    tunnelPrevDownstreamResume(f.wire, f.parent);
     settle();
     teardown();
 }
@@ -701,8 +701,8 @@ static void replaceParent(bool budgeted)
     openApplication(old);
     settle();
     twfRequire(old->service, "failed to attach the first service");
-    tunnelPrevDownStreamPause(f.wire, f.parent);
-    tunnelNextUpStreamPause(f.source, old->app);
+    tunnelPrevDownstreamPause(f.wire, f.parent);
+    tunnelNextUpstreamPause(f.source, old->app);
     sendBytes(old, false, 333);
     settle();
     twfRequire(! old->received_down, "paused destination unexpectedly received a payload");
@@ -717,7 +717,7 @@ static void replaceParent(bool budgeted)
         openApplication(early);
         twfRequire(f.parents == 1 && ! lineIsAlive(early->app) && lineIsAlive(old->app),
                    "detached input lost its reservation or was evicted to open a parent");
-        tunnelNextUpStreamResume(f.source, old->app);
+        tunnelNextUpstreamResume(f.source, old->app);
         settle();
         checkStream(old);
     }
@@ -730,7 +730,7 @@ static void replaceParent(bool budgeted)
     checkStream(fresh);
     if (! budgeted)
     {
-        tunnelNextUpStreamResume(f.source, old->app);
+        tunnelNextUpstreamResume(f.source, old->app);
         settle();
         checkStream(old);
     }
@@ -805,9 +805,9 @@ static void sendSplice(stream_t *s, bool up)
         s->first_up = sizeof(bytes);
     *sent += sizeof(bytes);
     if (up)
-        tunnelNextUpStreamPayload(pair->source, s->app, buf);
+        tunnelNextUpstreamPayload(pair->source, s->app, buf);
     else
-        tunnelPrevDownStreamPayload(pair->sink, s->service, buf);
+        tunnelPrevDownstreamPayload(pair->sink, s->service, buf);
 }
 
 static void spliceAndStagedSuffix(void)
@@ -824,15 +824,15 @@ static void spliceAndStagedSuffix(void)
     checkStream(s);
     twfRequire(f.splice_writes == 2, "eligible direct writes unnecessarily materialized the private pipe");
 
-    tunnelNextUpStreamPause(f.wire, f.parent);
-    tunnelPrevDownStreamPause(f.sink, s->service);
+    tunnelNextUpstreamPause(f.wire, f.parent);
+    tunnelPrevDownstreamPause(f.sink, s->service);
     sendSplice(s, true);  // FlowPause is still waiting, retain in server receive queue.
     sendSplice(s, false); // A blocked server write must stage the full logical range.
     settle();
     twfRequire(s->received_up < s->sent_up && s->received_down < s->sent_down,
                "blocked pipe data escaped the staging or receive queue");
-    tunnelPrevDownStreamResume(f.sink, s->service);
-    tunnelNextUpStreamResume(f.wire, f.parent);
+    tunnelPrevDownstreamResume(f.sink, s->service);
+    tunnelNextUpstreamResume(f.wire, f.parent);
     settle();
     checkStream(s);
     teardown();

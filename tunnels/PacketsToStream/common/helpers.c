@@ -110,10 +110,10 @@ static void packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, p
 
     if (! created)
     {
-        tunnelNextUpStreamPayload(t, stream_line, buf);
+        tunnelNextUpstreamPayload(t, stream_line, buf);
         return;
     }
-    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf) && ls->line == stream_line &&
+    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpstreamPayload, t, buf) && ls->line == stream_line &&
         ! ls->paused)
         packetstostreamResumePacketSource(t, packet_line, ls);
 }
@@ -300,7 +300,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(new_line), ts->transport_offer);
     ls->line = new_line;
 
-    if (! lineCallWithRef(new_line, tunnelNextUpStreamInit, t))
+    if (! lineCallWithRef(new_line, tunnelNextUpstreamInit, t))
         return NULL;
     if (ls->line != new_line)
         return NULL;
@@ -316,7 +316,7 @@ static void releasePacketSource(void *userdata)
     // Pause and carrier detach cancel this exact decision before replacement.
     assert(ls->line != NULL);
     ls->paused = false;
-    tunnelPrevDownStreamResume(t, packet_line);
+    tunnelPrevDownstreamResume(t, packet_line);
 }
 
 void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)

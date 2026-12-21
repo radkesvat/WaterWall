@@ -123,7 +123,7 @@ static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbuf_t       *nested    = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
         sbufSetLength(nested, sizeof(request));
         memoryCopy(sbufGetMutablePtr(nested), request, sizeof(request));
-        tunnelNextUpStreamPayload(t, l, nested);
+        tunnelNextUpstreamPayload(t, l, nested);
         if (action == 2)
         {
             socks5server_tstate_t                *ts     = tunnelGetState(test->server);
@@ -157,7 +157,7 @@ static void setupTestEnv(test_env_t *test)
 
     *(test_env_t **) tunnelGetState(test->client_peer)                       = test;
     test->client_peer->fnPayloadD                                            = clientPeerPayloadD;
-    test->client_peer->fnFinD                                                = clientPeerFinishD;
+    test->client_peer->fnFinishD                                             = clientPeerFinishD;
     *(dynamic_mock_provider_t **) tunnelGetState(test->mock_listener_tunnel) = &test->mock_provider;
     tunnelBind(test->client_peer, test->server);
 
@@ -190,7 +190,7 @@ static void setupTestEnv(test_env_t *test)
     user_handle_t empty_handle = userHandleEmpty();
     lineAddUser(test->control_line, &empty_handle, NULL, NULL);
 
-    tunnelNextUpStreamInit(test->client_peer, test->control_line);
+    tunnelNextUpstreamInit(test->client_peer, test->control_line);
     twfRequire(addresscontextGetTransportOffer(lineGetDestinationAddressContext(test->control_line)) ==
                    kAddressContextTransportTcp,
                "a flexible offer on a TCP control line must become TCP");
@@ -230,7 +230,7 @@ static void testUdpAssociateSuccessFlow(void)
     sbufSetLength(req_buf, sizeof(method_req));
     memoryCopy(sbufGetMutablePtr(req_buf), method_req, sizeof(method_req));
 
-    tunnelNextUpStreamPayload(test.client_peer, test.control_line, req_buf);
+    tunnelNextUpstreamPayload(test.client_peer, test.control_line, req_buf);
 
     twfRequireEqualU32(test.client_payload_calls, 1, "method reply not received");
     twfRequire(test.last_received_payload != NULL, "method reply buffer is null");
@@ -244,7 +244,7 @@ static void testUdpAssociateSuccessFlow(void)
     sbufSetLength(req_buf, sizeof(assoc_req));
     memoryCopy(sbufGetMutablePtr(req_buf), assoc_req, sizeof(assoc_req));
 
-    tunnelNextUpStreamPayload(test.client_peer, test.control_line, req_buf);
+    tunnelNextUpstreamPayload(test.client_peer, test.control_line, req_buf);
 
     twfRequireEqualU32(test.client_payload_calls, 2, "UDP ASSOCIATE reply not received");
     twfRequireEqualU32(test.mock_provider.open_calls, 1, "provider.open was not called");
@@ -320,7 +320,7 @@ static void testUdpClientDynamicLineValidation(void)
                                  .bound_local_port = 25000,
     };
 
-    tunnelNextUpStreamInit(test.client_peer, valid_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, valid_udp_line);
     socks5server_lstate_t *valid_ls = lineGetState(valid_udp_line, test.server);
     twfRequireEqualU32(
         valid_ls->kind, kSocks5ServerLineKindUdpClient, "valid dynamic UDP line must be accepted as UdpClient");
@@ -337,7 +337,7 @@ static void testUdpClientDynamicLineValidation(void)
         sbuf_t *datagram = bufferpoolGetSmallBuffer(lineGetBufferPool(valid_udp_line));
         sbufSetLength(datagram, (uint32_t) lengths[i]);
         memoryCopy(sbufGetMutablePtr(datagram), malformed[i], lengths[i]);
-        tunnelNextUpStreamPayload(test.client_peer, valid_udp_line, datagram);
+        tunnelNextUpstreamPayload(test.client_peer, valid_udp_line, datagram);
         twfRequire(lineIsAlive(valid_udp_line) && valid_ls->kind == kSocks5ServerLineKindUdpClient &&
                        socks5server_remote_map_t_size(&valid_ls->udp_remote_lines) == 0,
                    "malformed address closed association or created a backend");
@@ -347,7 +347,7 @@ static void testUdpClientDynamicLineValidation(void)
     twfReleaseObservedLine(valid_udp_line);
     valid_udp_line                                             = createUdpIngressLine(&test, 30000);
     lineGetRoutingContext(valid_udp_line)->local_listener_port = 25000;
-    tunnelNextUpStreamInit(test.client_peer, valid_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, valid_udp_line);
     valid_ls = lineGetState(valid_udp_line, test.server);
 
     // 2. Line with unknown / rogue generation
@@ -360,7 +360,7 @@ static void testUdpClientDynamicLineValidation(void)
         .bound_local_port = 25000,
     };
 
-    tunnelNextUpStreamInit(test.client_peer, rogue_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, rogue_udp_line);
     socks5server_lstate_t *rogue_ls = lineGetState(rogue_udp_line, test.server);
     twfRequireEqualU32(rogue_ls->kind,
                        kSocks5ServerLineKindRejected,
@@ -370,7 +370,7 @@ static void testUdpClientDynamicLineValidation(void)
     addresscontextSetProtocol(lineGetSourceAddressContext(mixed_source), IP_PROTO_TCP);
     addresscontextSetProtocol(lineGetSourceAddressContext(mixed_source), IP_PROTO_UDP);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(mixed_source), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(test.client_peer, mixed_source);
+    tunnelNextUpstreamInit(test.client_peer, mixed_source);
     const socks5server_lstate_t *mixed_ls = lineGetState(mixed_source, test.server);
     twfRequireEqualU32(mixed_ls->kind, kSocks5ServerLineKindRejected, "mixed source admitted an exact ingress role");
     tunnelCloseFrom(test.client_peer, mixed_source, NULL);
@@ -379,7 +379,7 @@ static void testUdpClientDynamicLineValidation(void)
     // Sending payload on rejected line drops safely
     sbuf_t *dummy_buf = bufferpoolGetSmallBuffer(lineGetBufferPool(rogue_udp_line));
     sbufSetLength(dummy_buf, 10);
-    tunnelNextUpStreamPayload(test.client_peer, rogue_udp_line, dummy_buf);
+    tunnelNextUpstreamPayload(test.client_peer, rogue_udp_line, dummy_buf);
 
     /* An endpoint can be syntactically dynamic yet belong to another (or an
      * unregistered) worker. This is an ordinary fail-closed association
@@ -394,7 +394,7 @@ static void testUdpClientDynamicLineValidation(void)
                                      .handle           = {.owner_wid = 1, .generation = gen},
                                      .bound_local_port = 25000,
     };
-    tunnelNextUpStreamInit(test.client_peer, wrong_wid_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, wrong_wid_udp_line);
     socks5server_lstate_t *wrong_wid_ls = lineGetState(wrong_wid_udp_line, test.server);
     twfRequireEqualU32(wrong_wid_ls->kind,
                        kSocks5ServerLineKindRejected,
@@ -409,7 +409,7 @@ static void testUdpClientDynamicLineValidation(void)
                                             .handle           = {.owner_wid = 2, .generation = gen},
                                             .bound_local_port = 25000,
     };
-    tunnelNextUpStreamInit(test.client_peer, unregistered_wid_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, unregistered_wid_udp_line);
     socks5server_lstate_t *unregistered_wid_ls = lineGetState(unregistered_wid_udp_line, test.server);
     twfRequireEqualU32(unregistered_wid_ls->kind,
                        kSocks5ServerLineKindRejected,
@@ -425,7 +425,7 @@ static void testUdpClientDynamicLineValidation(void)
     line_t *static_udp_line                                     = createUdpIngressLine(&test, 30004);
     lineGetRoutingContext(static_udp_line)->local_listener_port = 25000;
     test.mock_provider.mock_line_is_dynamic                     = false;
-    tunnelNextUpStreamInit(test.client_peer, static_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, static_udp_line);
     socks5server_lstate_t *static_ls = lineGetState(static_udp_line, test.server);
     twfRequireEqualU32(static_ls->kind,
                        kSocks5ServerLineKindRejected,
@@ -446,7 +446,7 @@ static void testUdpClientDynamicLineValidation(void)
                                  .handle           = {.owner_wid = 0, .generation = gen},
                                  .bound_local_port = 25000,
     };
-    tunnelNextUpStreamInit(test.client_peer, stale_udp_line);
+    tunnelNextUpstreamInit(test.client_peer, stale_udp_line);
     socks5server_lstate_t *stale_ls = lineGetState(stale_udp_line, test.server);
     twfRequireEqualU32(stale_ls->kind,
                        kSocks5ServerLineKindUdpClient,
@@ -454,7 +454,7 @@ static void testUdpClientDynamicLineValidation(void)
     socks5server_assoc_map_t_erase(&ts->worker_associations[0], gen);
     dummy_buf = bufferpoolGetSmallBuffer(lineGetBufferPool(stale_udp_line));
     sbufSetLength(dummy_buf, 10);
-    tunnelNextUpStreamPayload(test.client_peer, stale_udp_line, dummy_buf);
+    tunnelNextUpstreamPayload(test.client_peer, stale_udp_line, dummy_buf);
     twfRequireEqualU32(stale_ls->kind,
                        kSocks5ServerLineKindRejected,
                        "removed association generation did not reject the first UDP payload");
@@ -468,7 +468,7 @@ static void testUdpClientDynamicLineValidation(void)
     test.mock_provider.mock_line_is_dynamic = false;
     dummy_buf                               = bufferpoolGetSmallBuffer(lineGetBufferPool(valid_udp_line));
     sbufSetLength(dummy_buf, 10);
-    tunnelNextUpStreamPayload(test.client_peer, valid_udp_line, dummy_buf);
+    tunnelNextUpstreamPayload(test.client_peer, valid_udp_line, dummy_buf);
     twfRequireEqualU32(valid_ls->kind,
                        kSocks5ServerLineKindRejected,
                        "provider metadata changed after Init must reject first UDP payload");
@@ -547,7 +547,7 @@ static void testValidUdpClientAssociationOnNonzeroWorker(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(udp_line), IP_PROTO_UDP);
     lineGetRoutingContext(udp_line)->local_listener_port = 25000;
 
-    tunnelNextUpStreamInit(provider_tunnel, udp_line);
+    tunnelNextUpstreamInit(provider_tunnel, udp_line);
     socks5server_lstate_t *ls = lineGetState(udp_line, server);
     twfRequireEqualU32(ls->kind,
                        kSocks5ServerLineKindUdpClient,
@@ -575,14 +575,14 @@ static void testUdpAssociateRejectsForeignPeerHint(void)
     sbuf_t       *req_buf      = bufferpoolGetSmallBuffer(lineGetBufferPool(test.control_line));
     sbufSetLength(req_buf, sizeof(method_req));
     memoryCopy(sbufGetMutablePtr(req_buf), method_req, sizeof(method_req));
-    tunnelNextUpStreamPayload(test.client_peer, test.control_line, req_buf);
+    tunnelNextUpstreamPayload(test.client_peer, test.control_line, req_buf);
 
     /* UDP ASSOCIATE 127.0.0.2:53000 from a control connection at 127.0.0.1. */
     const uint8_t assoc_req[] = {0x05, 0x03, 0x00, 0x01, 0x7F, 0x00, 0x00, 0x02, 0xCF, 0x08};
     req_buf                   = bufferpoolGetSmallBuffer(lineGetBufferPool(test.control_line));
     sbufSetLength(req_buf, sizeof(assoc_req));
     memoryCopy(sbufGetMutablePtr(req_buf), assoc_req, sizeof(assoc_req));
-    tunnelNextUpStreamPayload(test.client_peer, test.control_line, req_buf);
+    tunnelNextUpstreamPayload(test.client_peer, test.control_line, req_buf);
 
     twfRequireEqualU32(test.mock_provider.open_calls, 0, "foreign peer hint must not open a UDP endpoint");
     twfRequireEqualU32(test.client_payload_calls, 2, "foreign peer hint must receive a command failure reply");
@@ -655,12 +655,12 @@ static void wrongWorkerEntryBody(void *argument)
     if (entry == kSocks5ServerWrongWorkerInit)
     {
         testWorkerUnbindWID();
-        socks5serverTunnelUpStreamInit(server, line);
+        socks5serverTunnelUpstreamInit(server, line);
         return;
     }
 
     testWorkerUnbindWID();
-    socks5serverTunnelUpStreamPayload(server, line, NULL);
+    socks5serverTunnelUpstreamPayload(server, line, NULL);
 }
 
 static void testWrongWorkerCallbacksAbortBeforeLineStateAccess(void)
@@ -691,13 +691,13 @@ static void testUdpReplyReentry(void)
         sbufSetLength(buf, sizeof(request));
         memoryCopy(sbufGetMutablePtr(buf), request, sizeof(request));
         udp_reply_reentry = action;
-        tunnelNextUpStreamPayload(test.client_peer, line, buf);
+        tunnelNextUpstreamPayload(test.client_peer, line, buf);
         twfRequire(test.client_payload_calls == 2 && test.mock_provider.open_calls == 1,
                    "UDP reentry repeated reply or association");
         if (lineIsAlive(line))
         {
             socks5server_lstate_t *ls = lineGetState(line, test.server);
-            twfRequire(bufferstreamIsEmpty(&ls->in_stream) && linePendingDispatchCount(line) == 0,
+            twfRequire(bufferstreamIsEmpty(&ls->in_stream) && lineRunnableEventCount(line) == 0,
                        "UDP control retained unused TCP tail");
             tunnelCloseFrom(test.client_peer, line, NULL);
         }

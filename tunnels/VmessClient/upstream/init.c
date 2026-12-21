@@ -3,7 +3,7 @@
 #include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
-void vmessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     vmessclient_tstate_t *ts     = tunnelGetState(t);
     vmessclient_lstate_t *ls     = lineGetState(l, t);

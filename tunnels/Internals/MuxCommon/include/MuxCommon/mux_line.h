@@ -103,9 +103,9 @@ struct mux_line_s
     mux_pressure_reactive_t *pressure;
     mux_deferred_close_t     deferred_close;
     buffer_queue_t           pending_child_data; // First insertion allocates storage.
-    tunnel_feedback_t       *handoff;            // Allocated only for blocked child delivery.
+    tunnel_feedback_wait_t  *handoff;            // Allocated only for blocked child delivery.
     union {
-        tunnel_feedback_t *startup; // Client child Init/Est.
+        tunnel_feedback_wait_t *startup; // Client child Init/Est.
         struct
         {
             mux_line_t        *detached_prev, *detached_next;
@@ -167,7 +167,7 @@ void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t
 void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_budget_t *budget, unsigned *depth,
                    bool keepalive, bool adaptive);
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
-void muxCancelWait(tunnel_feedback_t **wait);
+void muxCancelWait(tunnel_feedback_wait_t **wait);
 
 void muxJoinConnection(mux_line_t *parent, mux_line_t *child);
 // Parent loss preserves decoded input for the detached drain. Child

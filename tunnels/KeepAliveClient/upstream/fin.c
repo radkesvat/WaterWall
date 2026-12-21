@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void keepaliveclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void keepaliveclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     keepaliveclientLinestateDestroy(t, l);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }

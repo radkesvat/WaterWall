@@ -313,11 +313,11 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
     f->adapter_node.instance     = f->adapter;
     f->sink_node.instance        = f->sink;
     f->adapter->fnPayloadD       = wgAdapterPayload;
-    f->adapter->fnFinD           = wgAdapterFinish;
+    f->adapter->fnFinishD        = wgAdapterFinish;
     f->adapter->fnEstD           = wgAdapterEst;
     f->sink->fnInitU             = wgSinkInit;
     f->sink->fnPayloadU          = wgSinkPayload;
-    f->sink->fnFinU              = wgSinkFinish;
+    f->sink->fnFinishU           = wgSinkFinish;
     f->chain                     = tunnelchainCreate(workers);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
@@ -372,7 +372,7 @@ static line_t *wgServerFixtureIngress(wg_server_fixture_t *f, wid_t wid)
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), "192.0.2.1", 51820, 17);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
     line->routing_context.peer_source_port = 42000;
-    twfRequire(lineCallWithRef(line, tunnelNextUpStreamInit, f->adapter) && f->ingress[wid] == line &&
+    twfRequire(lineCallWithRef(line, tunnelNextUpstreamInit, f->adapter) && f->ingress[wid] == line &&
                    lineCanStartWork(line, f->adapter),
                "ingress Init unexpectedly refused");
     discard tosSetCurrentWorker(previous);
@@ -389,7 +389,7 @@ static void wgServerFixtureExchangeClientOnWorker(wg_server_fixture_t *f, wiregu
         const unsigned count = f->server_count;
         f->server_count      = 0;
         for (unsigned i = 0; i < count; ++i)
-            tunnelNextUpStreamPayload(f->adapter, f->ingress[wid], f->to_server[i]);
+            tunnelNextUpstreamPayload(f->adapter, f->ingress[wid], f->to_server[i]);
         wgServerFixturePump(f);
         discard   tosSetCurrentWorker(0);
         ip_addr_t source;

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Payload");
     socks5server_lstate_t *ls = lineGetState(l, t);
@@ -32,7 +32,7 @@ void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     case kSocks5ServerLineKindNone:
     default:
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         return;
     }
 }

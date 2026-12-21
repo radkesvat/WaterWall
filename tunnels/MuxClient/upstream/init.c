@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
+void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(child_l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -35,7 +35,7 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
 
     child_ls->child_flow.source_starting = true;
     // Est reverses direction. The child's first Pause or write must wait for Init to return.
-    tunnelPrevDownStreamEst(t, child_l);
+    tunnelPrevDownstreamEst(t, child_l);
     if (parent_ls->parent_state->credit != NULL)
     {
         // Credit startup independently gates staging before negotiation.

@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void tcpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void tcpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tcpconnector_lstate_t *ls = lineGetState(l, t);
     tcpconnectorApplyReadPreference(ls);
@@ -19,5 +19,5 @@ void tcpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         localidletableKeepIdleItemForAtleast(tcpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kReadWriteTimeoutMs);
     }
     if (tcpAdapterPauseWrite(ls->io, direct, tcpconnectorOnWriteComplete))
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
 }

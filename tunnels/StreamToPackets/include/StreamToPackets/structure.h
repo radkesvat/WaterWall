@@ -79,30 +79,30 @@ typedef struct streamtopackets_tstate_s
 
 typedef struct streamtopackets_writer_s
 {
-    buffer_queue_t     pending;
-    buffer_budget_t    budget;
-    wloop_deferred_t   wake;
-    tunnel_feedback_t  writable;
-    tunnel_feedback_t  pong;
-    tunnel_t          *owner;
-    line_t            *carrier;
-    routing_context_t *route;
+    buffer_queue_t         pending;
+    buffer_budget_t        budget;
+    wloop_deferred_t       wake;
+    tunnel_feedback_wait_t writable;
+    tunnel_feedback_wait_t pong;
+    tunnel_t              *owner;
+    line_t                *carrier;
+    routing_context_t     *route;
 } streamtopackets_writer_t;
 
 /* Delayed returns and Pongs need a fresh generation check at handoff.
  * Keep the original packet and route in their respective owners. */
 static inline bool streamtopacketsWritePending(tunnel_t *t, line_t *l)
 {
-    return tunnelPayloadPending(l, false) || tunnelNextPayloadBlocked(t, l, false);
+    return tunnelPayloadPending(l, false) || tunnelNeighborPayloadBlocked(t, l, false);
 }
 
-static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l, tunnel_feedback_t *wait, WLoopDeferredFn run,
-                                               void *owner)
+static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l, tunnel_feedback_wait_t *wait,
+                                               WLoopDeferredFn run, void *owner)
 {
-    const bool blocked = tunnelNextPayloadBlocked(t, l, false);
+    const bool blocked = tunnelNeighborPayloadBlocked(t, l, false);
     if (! blocked && ! tunnelDeliveryPending(l, false))
         return false;
-    const bool waiting = blocked ? tunnelAfterNextPayload(t, l, false, wait, run, owner)
+    const bool waiting = blocked ? tunnelAfterNeighborGateClears(t, l, false, wait, run, owner)
                                  : tunnelAfterPayload(l, false, wait, run, owner);
     discard    waiting;
     return true;
@@ -155,19 +155,19 @@ void streamtopacketsTunnelOnStart(tunnel_t *t);
 void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3);
 void streamtopacketsTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void streamtopacketsTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void streamtopacketsTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void streamtopacketsTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void streamtopacketsTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void streamtopacketsTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void streamtopacketsTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void streamtopacketsTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);

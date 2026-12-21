@@ -5,6 +5,6 @@
 WW_EXPORT node_t nodeSynReplyGet(void);
 
 tunnel_t *synreplyTunnelCreate(node_t *node);
-void      synreplyTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void      synreplyTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload);
-void      synreplyTunnelDownStreamFinish(tunnel_t *t, line_t *line);
+void      synreplyTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void      synreplyTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload);
+void      synreplyTunnelDownstreamFinish(tunnel_t *t, line_t *line);

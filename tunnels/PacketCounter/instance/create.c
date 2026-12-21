@@ -276,19 +276,19 @@ tunnel_t *packetcounterTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &packetcounterTunnelUpStreamInit;
-    t->fnEstU     = &packetcounterTunnelUpStreamEst;
-    t->fnFinU     = &packetcounterTunnelUpStreamFinish;
-    t->fnPayloadU = &packetcounterTunnelUpStreamPayload;
-    t->fnPauseU   = &packetcounterTunnelUpStreamPause;
-    t->fnResumeU  = &packetcounterTunnelUpStreamResume;
+    t->fnInitU    = &packetcounterTunnelUpstreamInit;
+    t->fnEstU     = &packetcounterTunnelUpstreamEst;
+    t->fnFinishU  = &packetcounterTunnelUpstreamFinish;
+    t->fnPayloadU = &packetcounterTunnelUpstreamPayload;
+    t->fnPauseU   = &packetcounterTunnelUpstreamPause;
+    t->fnResumeU  = &packetcounterTunnelUpstreamResume;
 
-    t->fnInitD    = &packetcounterTunnelDownStreamInit;
-    t->fnEstD     = &packetcounterTunnelDownStreamEst;
-    t->fnFinD     = &packetcounterTunnelDownStreamFinish;
-    t->fnPayloadD = &packetcounterTunnelDownStreamPayload;
-    t->fnPauseD   = &packetcounterTunnelDownStreamPause;
-    t->fnResumeD  = &packetcounterTunnelDownStreamResume;
+    t->fnInitD    = &packetcounterTunnelDownstreamInit;
+    t->fnEstD     = &packetcounterTunnelDownstreamEst;
+    t->fnFinishD  = &packetcounterTunnelDownstreamFinish;
+    t->fnPayloadD = &packetcounterTunnelDownstreamPayload;
+    t->fnPauseD   = &packetcounterTunnelDownstreamPause;
+    t->fnResumeD  = &packetcounterTunnelDownstreamResume;
 
     t->onPrepare = &packetcounterTunnelOnPrepair;
     t->onStart   = &packetcounterTunnelOnStart;

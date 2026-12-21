@@ -226,9 +226,9 @@ or only part of the prefix arrived, the expiry counts as a failure.
 
 A connecting reverse link enters the unused pool when the next node reports Est.
 Activation can also arrive during or after the handshake send, before Est.
-Completing it moves the link directly from connecting to active. Late or repeated Est marks
-transport readiness without changing an active pair's counters or creating
-another replacement spare.
+Completing it moves the link directly from connecting to active.
+An unused or active link ignores late or repeated Est. The counters stay
+unchanged and the worker opens no additional spare.
 
 ### Node Metadata
 

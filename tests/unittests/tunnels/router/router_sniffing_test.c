@@ -958,8 +958,8 @@ static line_t *createRouterLine(tunnel_t *router)
     tunnel_t *owner = tunnelCreate(NULL, 0, 0);
     require(owner != NULL, "could not allocate Router line owner");
     tunnelBind(owner, router);
-    router->fnInitU                      = routerTunnelUpStreamInit;
-    router->fnFinU                       = routerTunnelUpStreamFinish;
+    router->fnInitU                      = routerTunnelUpstreamInit;
+    router->fnFinishU                    = routerTunnelUpstreamFinish;
     router_tstate_t *ts                  = tunnelGetState(router);
     tunnel_t        *nodes[kMaxChainLen] = {owner, router};
     uint16_t         count               = 2;
@@ -973,7 +973,7 @@ static line_t *createRouterLine(tunnel_t *router)
         nodes[count++] = entry;
     }
     for (uint16_t i = 2; i < count; ++i)
-        nodes[i]->fnFinU = finishBranch;
+        nodes[i]->fnFinishU = finishBranch;
     twfChainCreate(nodes, count, false);
     return twfObservedLine(owner);
 }
@@ -1091,7 +1091,7 @@ static void testRouterInitMatchesResolverDns(void)
             addresscontextSetResolverDns(dest, marked);
             dest->detected_protocols = kAddressContextProtocolTls;
 
-            tunnelNextUpStreamInit(router->prev, line);
+            tunnelNextUpstreamInit(router->prev, line);
             require(gRouterTargetInitCalls == (marked == wanted),
                     "resolver DNS route selected incorrectly during Init");
             require(gRouterFallbackInitCalls == (marked != wanted),
@@ -1300,7 +1300,7 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
         line_mark_t mark;
         require(lineMarkParseHex("0123456789abcdef0123456789abcdef", &mark), "invalid fixture line mark");
         lineSetMark(line, &mark);
-        tunnelNextUpStreamInit(router->prev, line);
+        tunnelNextUpstreamInit(router->prev, line);
         require(lineGetMark(line) != NULL && memoryEqual(lineGetMark(line)->bytes, mark.bytes, kLineMarkSize),
                 "Router consumed or altered the mark during Init");
         router_lstate_t *ls = lineGetState(line, router);
@@ -1356,7 +1356,7 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     addresscontextSetDestinationPinned(dest, true);
     addresscontextSetResolverDns(dest, true);
 
-    tunnelNextUpStreamInit(router->prev, line);
+    tunnelNextUpstreamInit(router->prev, line);
 
     router_lstate_t *ls = lineGetState(line, router);
     require(dest->detected_protocols == 0, "Router Init retained previous protocol observations");
@@ -1394,7 +1394,7 @@ static void testRouterInitCommitsStaticRoute(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "198.51.100.10", 443, IP_PROTO_TCP),
             "failed to set static Router destination");
 
-    tunnelNextUpStreamInit(router->prev, line);
+    tunnelNextUpstreamInit(router->prev, line);
 
     router_lstate_t *ls = lineGetState(line, router);
     require(gRouterTargetInitCalls == 1, "static Router target was not initialized during Init");

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void loggertunnelTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void loggertunnelTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
-    tunnelNextUpStreamPause(t, l);
+    tunnelNextUpstreamPause(t, l);
 }

@@ -29,7 +29,7 @@ static void continueInput(void *userdata)
     tunnel_t              *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(ls->application_line, false))
+    if (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(ls->application_line, false))
     {
         if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
@@ -50,8 +50,8 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
     for (;;)
     {
         if (bufferreaderLength(&ls->reader) != 0 &&
-            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
-             tunnelPayloadShouldYield(application, false) || linePendingDispatchCount(application) >= kTrojanUdpBurst))
+            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
+             tunnelPayloadShouldYield(application, false) || lineRunnableEventCount(application) >= kTrojanUdpBurst))
         {
             if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             {
@@ -70,14 +70,14 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
             break;
         sbuf_t *body = trojanclientExtractUdpBody(ls);
         /* Parser cursor and accounting are committed before any reentrant callback. */
-        tunnelPrevDownStreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
+        tunnelPrevDownstreamPayload(t, application, body);
+        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(application, false)))
             remaining = 0;
     }
     settleUdpInput(ls);
 }
 
-void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kTrojanClientPhaseClosed)
@@ -88,7 +88,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
     if (UNLIKELY(sbufGetLength(buf) == 0))

@@ -28,16 +28,16 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU          = quicclientTunnelUpStreamInit;
-    t->fnPayloadU       = quicclientTunnelUpStreamPayload;
-    t->fnPayloadD       = quicclientTunnelDownStreamPayload;
-    t->fnFinU           = quicclientTunnelUpStreamFinish;
-    t->fnFinD           = quicclientTunnelDownStreamFinish;
-    t->fnEstD           = quicclientTunnelDownStreamEst;
-    t->fnPauseU         = quicclientTunnelUpStreamPause;
-    t->fnPauseD         = quicclientTunnelDownStreamPause;
-    t->fnResumeU        = quicclientTunnelUpStreamResume;
-    t->fnResumeD        = quicclientTunnelDownStreamResume;
+    t->fnInitU          = quicclientTunnelUpstreamInit;
+    t->fnPayloadU       = quicclientTunnelUpstreamPayload;
+    t->fnPayloadD       = quicclientTunnelDownstreamPayload;
+    t->fnFinishU        = quicclientTunnelUpstreamFinish;
+    t->fnFinishD        = quicclientTunnelDownstreamFinish;
+    t->fnEstD           = quicclientTunnelDownstreamEst;
+    t->fnPauseU         = quicclientTunnelUpstreamPause;
+    t->fnPauseD         = quicclientTunnelDownstreamPause;
+    t->fnResumeU        = quicclientTunnelUpstreamResume;
+    t->fnResumeD        = quicclientTunnelDownstreamResume;
     t->onQuiesceRequest = quicclientTunnelOnQuiesceRequest;
     t->onWorkerQuiesce  = quicclientTunnelOnWorkerQuiesce;
     t->onWorkerStop     = quicclientTunnelOnWorkerStop;

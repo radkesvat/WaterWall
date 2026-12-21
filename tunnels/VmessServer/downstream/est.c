@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vmessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void vmessserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
@@ -16,5 +16,5 @@ void vmessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
     }
 
     assert(ls->phase == kVmessServerPhaseFallback);
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

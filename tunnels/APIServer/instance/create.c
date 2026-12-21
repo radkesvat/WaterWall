@@ -13,11 +13,11 @@ tunnel_t *apiserverTunnelCreate(node_t *node)
     tunnel_t *t = tunnelCreate(node, sizeof(apiserver_tstate_t), sizeof(apiserver_lstate_t));
     if (! t)
         return NULL;
-    t->fnInitU             = apiserverUpStreamInit;
-    t->fnFinU              = apiserverUpStreamFinish;
-    t->fnPayloadU          = apiserverUpStreamPayload;
-    t->fnPauseU            = apiserverUpStreamPause;
-    t->fnResumeU           = apiserverUpStreamResume;
+    t->fnInitU             = apiserverUpstreamInit;
+    t->fnFinishU           = apiserverUpstreamFinish;
+    t->fnPayloadU          = apiserverUpstreamPayload;
+    t->fnPauseU            = apiserverUpstreamPause;
+    t->fnResumeU           = apiserverUpstreamResume;
     t->onPrepare           = apiserverOnPrepair;
     t->onQuiesceRequest    = apiserverOnQuiesceRequest;
     t->onWorkerQuiesce     = apiserverOnWorkerQuiesce;

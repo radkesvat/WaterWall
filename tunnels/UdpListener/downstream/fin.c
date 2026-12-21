@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void udplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void udplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     udplistenerRequireCurrentLineWorker(l, "downstream Finish");
     udplistener_lstate_t *lstate = lineGetState(l, t);

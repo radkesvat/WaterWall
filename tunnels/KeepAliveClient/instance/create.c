@@ -45,12 +45,12 @@ tunnel_t *keepaliveclientTunnelCreate(node_t *node)
 
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
 
-    t->fnInitU    = &keepaliveclientTunnelUpStreamInit;
-    t->fnFinU     = &keepaliveclientTunnelUpStreamFinish;
-    t->fnPayloadU = &keepaliveclientTunnelUpStreamPayload;
-    t->fnFinD     = &keepaliveclientTunnelDownStreamFinish;
-    t->fnPayloadD = &keepaliveclientTunnelDownStreamPayload;
-    t->fnEstD     = &keepaliveclientTunnelDownStreamEst;
+    t->fnInitU    = &keepaliveclientTunnelUpstreamInit;
+    t->fnFinishU  = &keepaliveclientTunnelUpstreamFinish;
+    t->fnPayloadU = &keepaliveclientTunnelUpstreamPayload;
+    t->fnFinishD  = &keepaliveclientTunnelDownstreamFinish;
+    t->fnPayloadD = &keepaliveclientTunnelDownstreamPayload;
+    t->fnEstD     = &keepaliveclientTunnelDownstreamEst;
 
     t->onWorkerQuiesce = &keepaliveclientTunnelOnWorkerQuiesce;
     t->onDestroy       = &keepaliveclientTunnelDestroy;

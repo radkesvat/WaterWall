@@ -446,13 +446,13 @@ static void flowAffinityTunnelClose(tunnel_t *t, line_t *line)
 static void flowAffinityTunnelFinishUp(tunnel_t *t, line_t *line)
 {
     flowAffinityTunnelClose(t, line);
-    tunnelNextUpStreamFinish(t, line);
+    tunnelNextUpstreamFinish(t, line);
 }
 
 static void flowAffinityTunnelFinishDown(tunnel_t *t, line_t *line)
 {
     flowAffinityTunnelClose(t, line);
-    tunnelPrevDownStreamFinish(t, line);
+    tunnelPrevDownstreamFinish(t, line);
 }
 
 static void flowAffinityTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
@@ -482,16 +482,16 @@ tunnel_t *flowAffinityTunnelCreate(flow_affinity_direction_t direction)
     t->node                                   = &state->node;
     state->node.instance                      = t;
     state->affinity                           = packetAffinityCreate(
-        t, direction == kFlowAffinityUpstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload);
+        t, direction == kFlowAffinityUpstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload);
     if (state->affinity == NULL)
     {
         tunnelDestroy(t);
         return NULL;
     }
-    t->fnPayloadU = direction == kFlowAffinityUpstream ? flowAffinityTunnelPayload : tunnelNextUpStreamPayload;
-    t->fnPayloadD = direction == kFlowAffinityDownstream ? flowAffinityTunnelPayload : tunnelPrevDownStreamPayload;
-    t->fnFinU     = flowAffinityTunnelFinishUp;
-    t->fnFinD     = flowAffinityTunnelFinishDown;
+    t->fnPayloadU = direction == kFlowAffinityUpstream ? flowAffinityTunnelPayload : tunnelNextUpstreamPayload;
+    t->fnPayloadD = direction == kFlowAffinityDownstream ? flowAffinityTunnelPayload : tunnelPrevDownstreamPayload;
+    t->fnFinishU  = flowAffinityTunnelFinishUp;
+    t->fnFinishD  = flowAffinityTunnelFinishDown;
     t->onDestroy  = flowAffinityTunnelDestroy;
     return t;
 }

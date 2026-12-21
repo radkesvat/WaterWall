@@ -9,7 +9,7 @@ static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, ipv4stream_input_
     if (! input->paused)
     {
         input->paused = true;
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     }
 }
 
@@ -72,7 +72,7 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
         {
             input->paused = false;
-            tunnelPrevDownStreamResume(t, l);
+            tunnelPrevDownstreamResume(t, l);
             return;
         }
     }
@@ -106,7 +106,7 @@ static void streamtopacketsContinueInput(void *userdata)
     streamtopacketsDrainInput(t, l, packet_line, ls);
 }
 
-void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     streamtopackets_tstate_t       *ts          = tunnelGetState(t);
     streamtopackets_lstate_t       *line_ls     = lineGetState(l, t);

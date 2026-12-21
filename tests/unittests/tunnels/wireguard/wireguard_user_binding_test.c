@@ -148,7 +148,7 @@ static void existingTraffic(server_t *state, line_t *line)
     sbuf_t *packet = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(packet, 19);
     sbufWriteZeros(packet, 19);
-    tunnelNextUpStreamPayload(state->ptc, line, packet);
+    tunnelNextUpstreamPayload(state->ptc, line, packet);
 }
 node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, const char *name);
 node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, const char *name)
@@ -193,7 +193,7 @@ static line_t *prepareFixtureLine(server_t *state, const binding_t *binding, con
 static line_t *openFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
 {
     line_t *line = prepareFixtureLine(state, binding, source, datagram);
-    tunnelNextUpStreamInit(state->ptc, line);
+    tunnelNextUpstreamInit(state->ptc, line);
     return line;
 }
 static void addAccount(users_t *users, uint64_t id, const char *password, const char *range, uint8_t key[32])
@@ -258,7 +258,7 @@ int main(void)
                                                             .output        = proofOutput}),
                "engine setup failed");
     state->ptc                                   = tunnelCreate(NULL, 0, sizeof(ptc_lstate_t));
-    state->ptc->fnFinD                           = fixtureOwnedFinish;
+    state->ptc->fnFinishD                        = fixtureOwnedFinish;
     state->binder                                = tunnelCreate(NULL, sizeof(server_t *), 0);
     *(server_t **) tunnelGetState(state->binder) = state;
     state->binder->fnInitU                       = wireguardserverBindingInit;
@@ -270,7 +270,7 @@ int main(void)
     state->controller->onPrepare(state->controller);
     tunnel_t *sink   = tunnelCreate(NULL, 0, 0);
     sink->fnInitU    = fixtureOpened;
-    sink->fnFinU     = fixtureFinished;
+    sink->fnFinishU  = fixtureFinished;
     sink->fnPayloadU = fixturePayload;
     tunnelBind(state->ptc, state->binder);
     tunnelBind(state->binder, state->controller);
@@ -320,12 +320,12 @@ int main(void)
                    ! authenticationclientUserShouldClose(auth, lineGetCurrentUser(a), 0),
                "control rejection revoked an eligible established binding");
     line_t *blocked = delayed_tcp;
-    tunnelNextUpStreamInit(state->ptc, blocked);
+    tunnelNextUpstreamInit(state->ptc, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "delayed TCP Init bypassed rejection or disturbed old reservations");
     twfReleaseObservedLine(blocked);
     blocked = delayed_udp;
-    tunnelNextUpStreamInit(state->ptc, blocked);
+    tunnelNextUpstreamInit(state->ptc, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "UDP Init bypassed rejection or disturbed old reservations");
     twfReleaseObservedLine(blocked);

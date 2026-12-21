@@ -58,7 +58,7 @@ Both values are fixed ASCII `5`-byte markers.
 - buffers upstream bytes until at least `5` bytes are available
 - validates that the first `5` bytes match the client probe
 - sends the `5`-byte reply back downstream
-- calls `tunnelNextUpStreamInit()` only after the probe is valid and the first application payload arrives
+- calls `tunnelNextUpstreamInit()` only after the probe is valid and the first application payload arrives
 - forwards any buffered bytes after the first `5` upstream once the next side exists
 - closes the line if the first `5` bytes do not match the probe
 
@@ -77,7 +77,8 @@ first body. Later input waits in the worker FIFO and consumes none of
 that allowance. A partial probe retains at most
 four bytes. The five-byte marker is separate from the body allowance.
 
-The `FISH!` reply and transport Est notifications queue behind the current
+The `FISH!` reply confirms the probe. Only downstream `Est` reports transport
+readiness. Both notifications queue behind the current
 upstream traversal. Repeated Est still reaches the owner. Application data
 can proceed without waiting for Est. A closing receiver discards any later
 delivery addressed to its retired slot.

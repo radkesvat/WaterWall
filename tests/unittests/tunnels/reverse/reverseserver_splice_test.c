@@ -95,7 +95,7 @@ static void setup(reverse_fixture_t *f)
     f->next->fnPauseD   = twfNextPause;
     f->next->fnResumeD  = twfNextResume;
     f->prev->fnPayloadD = f->next->fnPayloadD = receive;
-    f->prev->fnFinD = f->next->fnFinD = ownerFinish;
+    f->prev->fnFinishD = f->next->fnFinishD = ownerFinish;
     f->reverse                        = tunnelCreate(
         NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_worker_state_t), sizeof(reverseserver_lstate_t));
     twfRequire(f->reverse != NULL, "construct reverse fixture");
@@ -106,12 +106,12 @@ static void setup(reverse_fixture_t *f)
     ts->activation_min_size = ts->activation_max_size = 64;
     f->u                                              = createTcpLine(f->next);
     f->d                                              = createTcpLine(f->prev);
-    tunnelNextUpStreamInit(f->d->creator, f->d);
+    tunnelNextUpstreamInit(f->d->creator, f->d);
 }
 
 static void initUser(reverse_fixture_t *f)
 {
-    tunnelNextUpStreamInit(f->u->creator, f->u);
+    tunnelNextUpstreamInit(f->u->creator, f->u);
 }
 
 static void teardown(reverse_fixture_t *f)
@@ -187,22 +187,22 @@ static void testPairing(bool local_first, bool splice, bool close_on_replay)
     if (local_first)
     {
         initUser(&f);
-        tunnelNextUpStreamPayload(f.u->creator, f.u, payload("lo", 2, splice, 0));
+        tunnelNextUpstreamPayload(f.u->creator, f.u, payload("lo", 2, splice, 0));
         requireOrdinaryPending(f.u, "lo", 2);
-        tunnelNextUpStreamPayload(f.u->creator, f.u, payload("cal", 3, ! splice && WW_HAVE_SPLICE, 0));
+        tunnelNextUpstreamPayload(f.u->creator, f.u, payload("cal", 3, ! splice && WW_HAVE_SPLICE, 0));
         requireOrdinaryPending(f.u, "local", 5);
     }
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, 1, splice, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, 1, splice, 0));
     twfRequire(((reverseserver_lstate_t *) lineGetState(f.d, f.reverse))->handshake_read == 1,
                "split handshake did not retain its bounded parser position");
     const uint8_t rest[] = {2, 3, 'r', 'e'};
     f.close_on_payload   = close_on_replay && local_first;
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(rest, sizeof(rest), splice, splice ? 1 : 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(rest, sizeof(rest), splice, splice ? 1 : 0));
     settleReplay();
     if (! local_first)
     {
         requireOrdinaryPending(f.d, "re", 2);
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload("mote", 4, splice, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload("mote", 4, splice, 0));
         requireOrdinaryPending(f.d, "remote", 6);
         f.close_on_payload = close_on_replay;
         initUser(&f);
@@ -210,7 +210,7 @@ static void testPairing(bool local_first, bool splice, bool close_on_replay)
         if (! close_on_replay)
         {
             f.expected_identity = payload("local", 5, splice, 0);
-            tunnelNextUpStreamPayload(f.u->creator, f.u, f.expected_identity);
+            tunnelNextUpstreamPayload(f.u->creator, f.u, f.expected_identity);
             f.expected_identity = NULL;
         }
     }
@@ -233,15 +233,15 @@ static void testPairing(bool local_first, bool splice, bool close_on_replay)
         for (uint32_t i = 0; i < sizeof(opaque); ++i)
             opaque[i] = (uint8_t) i;
         f.expected_identity = payload(opaque, sizeof(opaque), splice, splice ? 4 : 0);
-        tunnelNextUpStreamPayload(f.d->creator, f.d, f.expected_identity);
+        tunnelNextUpstreamPayload(f.d->creator, f.d, f.expected_identity);
         twfRequire(memcmp(f.upstream + strlen(expected), opaque, sizeof(opaque)) == 0, "opaque upstream differs");
         f.expected_identity = payload(opaque, sizeof(opaque), splice, splice ? 4 : 0);
-        tunnelNextUpStreamPayload(f.u->creator, f.u, f.expected_identity);
+        tunnelNextUpstreamPayload(f.u->creator, f.u, f.expected_identity);
         twfRequire(memcmp(f.downstream + 5, opaque, sizeof(opaque)) == 0, "opaque downstream differs");
-        tunnelNextUpStreamPause(f.d->creator, f.d);
-        tunnelNextUpStreamResume(f.d->creator, f.d);
-        tunnelNextUpStreamPause(f.u->creator, f.u);
-        tunnelNextUpStreamResume(f.u->creator, f.u);
+        tunnelNextUpstreamPause(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamPause(f.u->creator, f.u);
+        tunnelNextUpstreamResume(f.u->creator, f.u);
         settleReplay();
         twfRequireEqualText(f.next_trace.seq, "EURUR", "paired upstream pressure mapping changed");
         twfRequireEqualText(f.prev_trace.seq, "eurur", "paired downstream pressure mapping changed");
@@ -259,7 +259,7 @@ static void testUnpairedClose(bool splice, unsigned mode)
     if (mode < 2)
     {
         const uint8_t invalid[] = {1, 2, 9};
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload(invalid, mode ? 1 : 3, splice, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload(invalid, mode ? 1 : 3, splice, 0));
         twfRequire(lineIsAlive(f.d) == (mode == 1), "invalid/incomplete handshake closure changed");
     }
     else
@@ -267,7 +267,7 @@ static void testUnpairedClose(bool splice, unsigned mode)
         const bool local = mode == 2;
         line_t    *line  = local ? f.u : f.d;
         if (! local)
-            tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
+            tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
         uint8_t bytes[4096];
         memorySet(bytes, 'x', sizeof(bytes));
         uint32_t limit = kReverseServerPendingBytes;
@@ -279,12 +279,12 @@ static void testUnpairedClose(bool splice, unsigned mode)
             sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(count, 96));
             sbufWrite(buf, bytes, count);
             sbufSetLength(buf, count);
-            tunnelNextUpStreamPayload(line->creator, line, buf);
+            tunnelNextUpstreamPayload(line->creator, line, buf);
             total += count;
         }
         twfRequire(lineIsAlive(line), "waiting closed at the exact byte limit");
         sbuf_t *buf = payload(bytes, 1, splice, 0);
-        tunnelNextUpStreamPayload(line->creator, line, buf);
+        tunnelNextUpstreamPayload(line->creator, line, buf);
         twfRequire(! lineIsAlive(line), "waiting overflow did not close its owner");
     }
     teardown(&f);
@@ -302,20 +302,20 @@ static void testFragmentedHandshakeRejection(bool splice, uint32_t mismatch_offs
 
     for (uint32_t i = 0; i < sizeof(candidate) - 1; ++i)
     {
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload(candidate + i, 1, splice, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload(candidate + i, 1, splice, 0));
         twfRequire(lineIsAlive(f.d), "partial handshake exposed a mismatching prefix through early close");
         reverseserver_lstate_t *ls = lineGetState(f.d, f.reverse);
         reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
         twfRequire(ls->handshake_read == i + 1 && ls->phase == kReverseHalfOpening && ! ls->source_paused &&
                        atomicLoad(&ts->workers[0].reverse_links.count) == 0,
                    "partial handshake was admitted, paused or lost its received offset");
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload("", 0, false, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload("", 0, false, 0));
         twfRequire(lineIsAlive(f.d) && f.activation_count == 0 && f.prev_trace.prev_finish == 0,
                    "empty input exposed a partial handshake result");
     }
 
     const uint8_t final[] = {candidate[sizeof(candidate) - 1], 't', 'a', 'i', 'l'};
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(final, sizeof(final), splice, splice ? 1 : 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(final, sizeof(final), splice, splice ? 1 : 0));
     twfRequire(! lineIsAlive(f.d) && lineIsAlive(f.u) && f.prev_trace.prev_finish == 1 && f.next_trace.next_finish == 0,
                "complete mismatching handshake did not close only its reverse owner");
     twfRequire(f.activation_count == 0 && f.upstream_length == 0 && f.downstream_length == 0,
@@ -331,19 +331,19 @@ static void testSilentPairing(bool user_first, bool splice, bool paused)
     if (user_first)
         initUser(&f);
     if (paused)
-        tunnelNextUpStreamPause(f.d->creator, f.d);
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
+        tunnelNextUpstreamPause(f.d->creator, f.d);
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
     settleReplay();
     if (! user_first)
         initUser(&f);
     settleReplay();
     twfRequire(f.activation_count == 1 && f.downstream_length == 0, "silent user did not activate exactly once");
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload("SSH-2.0-test\r\n", 14, false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload("SSH-2.0-test\r\n", 14, false, 0));
     twfRequire(f.upstream_length == 14 && memcmp(f.upstream, "SSH-2.0-test\r\n", 14) == 0,
                "silent user missed the server greeting");
     if (paused)
     {
-        tunnelNextUpStreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
         settleReplay();
         twfRequire(f.activation_count == 1, "silent user's activation repeated on Resume");
     }
@@ -358,23 +358,23 @@ static void testPausedActivation(bool close_waiting, bool splice, uint32_t activ
     reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
     ts->activation_min_size = ts->activation_max_size = activation_size;
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("queued", 6, splice, 0));
-    tunnelNextUpStreamPause(f.d->creator, f.d);
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("queued", 6, splice, 0));
+    tunnelNextUpstreamPause(f.d->creator, f.d);
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
     settleReplay();
     twfRequire(f.activation_count == 1 && f.downstream_length == 0,
                "Pause blocked activation or released user backlog");
     requireOrdinaryPending(f.u, "queued", 6);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("tail", 4, splice, 0));
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("tail", 4, splice, 0));
     twfRequire(f.activation_count == 1 && f.downstream_length == 0, "new input bypassed older paused user backlog");
     if (! close_waiting)
     {
-        tunnelNextUpStreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
         settleReplay();
         twfRequire(f.activation_count == 1 && f.downstream_length == 10 && memcmp(f.downstream, "queuedtail", 10) == 0,
                    "Resume did not preserve application FIFO or repeated activation");
         f.expected_identity = payload("direct", 6, splice, 0);
-        tunnelNextUpStreamPayload(f.u->creator, f.u, f.expected_identity);
+        tunnelNextUpstreamPayload(f.u->creator, f.u, f.expected_identity);
         twfRequire(f.downstream_length == 16 && memcmp(f.downstream + 10, "direct", 6) == 0,
                    "unpaused paired forwarding changed direct payload");
     }
@@ -396,7 +396,7 @@ static void ownerLoss(tunnel_t *t, line_t *line)
 static void postOwnerLoss(line_t *line)
 {
     line->creator->fnResumeD = ownerLoss;
-    tunnelDownStreamResume(line->creator, line);
+    tunnelDownstreamResume(line->creator, line);
 }
 
 static void closeDestinationOnPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -435,20 +435,20 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), splice, 0));
     settleReplay();
     line_t *source      = from_user ? f.u : f.d;
     line_t *destination = from_user ? f.d : f.u;
-    tunnelNextUpStreamPause(destination->creator, destination);
+    tunnelNextUpstreamPause(destination->creator, destination);
     const char body[] = "queuedtail";
     if (scenario != kCloseWithoutPayload)
     {
-        tunnelNextUpStreamPayload(source->creator, source, payload(body, 6, splice, 0));
-        tunnelNextUpStreamPayload(source->creator, source, payload(body + 6, 4, splice, 0));
+        tunnelNextUpstreamPayload(source->creator, source, payload(body, 6, splice, 0));
+        tunnelNextUpstreamPayload(source->creator, source, payload(body + 6, 4, splice, 0));
     }
     const uint32_t *received = from_user ? &f.downstream_length : &f.upstream_length;
     twfRequire(*received == 0, "paired payload bypassed destination Pause");
-    f.prev->fnFinD = f.next->fnFinD = requireCloseAfterPayload;
+    f.prev->fnFinishD = f.next->fnFinishD = requireCloseAfterPayload;
     f.expected_close_bytes          = scenario == kCloseAfterResume ? sizeof(body) - 1 : 0;
     fixtureFinishHalf(&f, source);
     settleReplay();
@@ -458,7 +458,7 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
                    "source Finish bypassed the surviving destination Pause");
         reverseserver_lstate_t *receiver    = lineGetState(destination, f.reverse);
         const uint64_t          deadline_ms = receiver->close_drain.deadline_ms;
-        tunnelNextUpStreamPause(destination->creator, destination);
+        tunnelNextUpstreamPause(destination->creator, destination);
         twfRequire(deadline_ms != 0 && receiver->close_drain.deadline_ms == deadline_ms,
                    "duplicate Pause restarted the close deadline");
         if (scenario == kClosePeerBeforeResume)
@@ -484,7 +484,7 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
                 else
                     f.next->fnPayloadD = closeDestinationOnPayload;
             }
-            tunnelNextUpStreamResume(destination->creator, destination);
+            tunnelNextUpstreamResume(destination->creator, destination);
         }
     }
     settleReplay();
@@ -504,21 +504,21 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
 
 static void queueDuringActivation(reverse_fixture_t *f)
 {
-    tunnelNextUpStreamPayload(f->u->creator, f->u, payload("tail", 4, WW_HAVE_SPLICE, 0));
-    tunnelNextUpStreamPayload(f->d->creator, f->d, payload("new", 3, WW_HAVE_SPLICE, 0));
+    tunnelNextUpstreamPayload(f->u->creator, f->u, payload("tail", 4, WW_HAVE_SPLICE, 0));
+    tunnelNextUpstreamPayload(f->d->creator, f->d, payload("new", 3, WW_HAVE_SPLICE, 0));
     twfRequire(f->downstream_length == 0 && f->upstream_length == 0,
                "reentrant input or Resume bypassed the activation handoff barrier");
 }
 
 static void resumeDuringActivation(reverse_fixture_t *f)
 {
-    tunnelNextUpStreamResume(f->d->creator, f->d);
+    tunnelNextUpstreamResume(f->d->creator, f->d);
     queueDuringActivation(f);
 }
 
 static void pauseDuringActivation(reverse_fixture_t *f)
 {
-    tunnelNextUpStreamPause(f->d->creator, f->d);
+    tunnelNextUpstreamPause(f->d->creator, f->d);
     queueDuringActivation(f);
 }
 
@@ -528,12 +528,12 @@ static void testActivationReentry(bool splice, bool resume)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("head", 4, splice, 0));
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("head", 4, splice, 0));
     if (resume)
-        tunnelNextUpStreamPause(f.d->creator, f.d);
+        tunnelNextUpstreamPause(f.d->creator, f.d);
     f.on_activation         = resume ? resumeDuringActivation : pauseDuringActivation;
     const uint8_t initial[] = {1, 2, 3, 'o', 'l', 'd'};
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(initial, sizeof(initial), splice, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(initial, sizeof(initial), splice, 0));
     settleReplay();
     twfRequire(f.activation_count == 1 && f.upstream_length == 6 && memcmp(f.upstream, "oldnew", 6) == 0,
                "activation reordered reverse-side startup data");
@@ -541,7 +541,7 @@ static void testActivationReentry(bool splice, bool resume)
     {
         twfRequire(f.downstream_length == 0, "Pause during activation released application backlog");
         requireOrdinaryPending(f.u, "headtail", 8);
-        tunnelNextUpStreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
         settleReplay();
     }
     twfRequire(f.activation_count == 1 && f.downstream_length == 8 && memcmp(f.downstream, "headtail", 8) == 0,
@@ -553,8 +553,8 @@ static void resumeBeforeActivation(tunnel_t *t, line_t *d)
 {
     reverse_fixture_t *f = fixture;
     twfRequire(t == f->prev && d == f->d, "startup Pause reached the wrong half");
-    tunnelNextUpStreamResume(f->d->creator, f->d);
-    tunnelNextUpStreamPayload(f->u->creator, f->u, payload("tail", 4, false, 0));
+    tunnelNextUpstreamResume(f->d->creator, f->d);
+    tunnelNextUpstreamPayload(f->u->creator, f->u, payload("tail", 4, false, 0));
 }
 
 static void closeBeforeActivation(tunnel_t *t, line_t *d)
@@ -574,7 +574,7 @@ static void testActivationPauseReentry(bool close)
         // spare. A later user must remain eligible for a new connection.
         setup(&f);
         f.prev->fnPauseD = closeBeforeActivation;
-        tunnelNextUpStreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
         initUser(&f);
         settleReplay();
         twfRequire(lineIsAlive(f.u) && ! lineIsAlive(f.d) && f.activation_count == 0 && f.downstream_length == 0,
@@ -583,10 +583,10 @@ static void testActivationPauseReentry(bool close)
     }
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
-    tunnelNextUpStreamPause(f.d->creator, f.d);
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
+    tunnelNextUpstreamPause(f.d->creator, f.d);
     f.prev->fnPauseD = close ? closeBeforeActivation : resumeBeforeActivation;
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
     settleReplay();
     if (close)
     {
@@ -652,10 +652,10 @@ static void testWaitingPause(void)
     teardown(&f);
 
     setup(&f);
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, 1, false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, 1, false, 0));
     settleReplay();
     twfRequireEqualText(f.prev_trace.seq, "e", "reverse source paused before the complete handshake");
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake + 1, 2, false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake + 1, 2, false, 0));
     settleReplay();
     twfRequireEqualText(f.prev_trace.seq, "eu", "authenticated waiting reverse source was not paused");
     initUser(&f);
@@ -669,13 +669,13 @@ static void testWaitingPause(void)
 static void admitSecondUserDuringReversePause(tunnel_t *t, line_t *line)
 {
     twfRequire(t == fixture->prev && line == fixture->d, "waiting Pause reached the wrong reverse link");
-    tunnelNextUpStreamInit(fixture->second->creator, fixture->second);
+    tunnelNextUpstreamInit(fixture->second->creator, fixture->second);
 }
 
 static void secondUserPayloadDuringEst(tunnel_t *t, line_t *line)
 {
     twfRequire(t == fixture->next && line == fixture->second, "unexpected user Est");
-    tunnelNextUpStreamPayload(line->creator, line, payload("second", 6, false, 0));
+    tunnelNextUpstreamPayload(line->creator, line, payload("second", 6, false, 0));
 }
 
 static void testOldestUserFirst(bool nested_init, bool nested_payload)
@@ -684,7 +684,7 @@ static void testOldestUserFirst(bool nested_init, bool nested_payload)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("first", 5, false, 0));
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("first", 5, false, 0));
     f.second = createTcpLine(f.next);
 
     if (nested_init)
@@ -696,14 +696,14 @@ static void testOldestUserFirst(bool nested_init, bool nested_payload)
     else
     {
         line_t *departing = createTcpLine(f.next);
-        tunnelNextUpStreamInit(departing->creator, departing);
+        tunnelNextUpstreamInit(departing->creator, departing);
         tunnelCloseFrom(departing->creator, departing, NULL);
         twfRequireLineStateZeroed(departing, f.reverse, "departing user remained linked");
         twfReleaseObservedLine(departing);
-        tunnelNextUpStreamInit(f.second->creator, f.second);
+        tunnelNextUpstreamInit(f.second->creator, f.second);
     }
 
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
     settleReplay();
     twfRequire(f.activation_count == 1 && f.downstream_length == 5 && memoryEqual(f.downstream, "first", 5),
                "a newer user took the oldest user's reverse link");
@@ -730,10 +730,10 @@ static void testNewestReverseLinkFirst(void)
     setup(&f);
     const uint8_t older[] = {1, 2, 3, 'a'};
     const uint8_t newer[] = {1, 2, 3, 'b'};
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(older, sizeof(older), false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(older, sizeof(older), false, 0));
     f.second = createTcpLine(f.prev);
-    tunnelNextUpStreamInit(f.second->creator, f.second);
-    tunnelNextUpStreamPayload(f.second->creator, f.second, payload(newer, sizeof(newer), false, 0));
+    tunnelNextUpstreamInit(f.second->creator, f.second);
+    tunnelNextUpstreamPayload(f.second->creator, f.second, payload(newer, sizeof(newer), false, 0));
     initUser(&f);
     settleReplay();
     twfRequire(f.activation_count == 1 && f.upstream_length == 1 && f.upstream[0] == 'b',
@@ -747,7 +747,7 @@ static void testNewestReverseLinkFirst(void)
 static void pauseUserConsumerOnEst(tunnel_t *t, line_t *u)
 {
     discard t;
-    tunnelNextUpStreamPause(u->creator, u);
+    tunnelNextUpstreamPause(u->creator, u);
 }
 
 static void testPendingBudget(bool user, bool entries, bool paired)
@@ -758,7 +758,7 @@ static void testPendingBudget(bool user, bool entries, bool paired)
     if (user)
         initUser(&f);
     else
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
     line_t        *line  = user ? f.u : f.d;
     const uint32_t count = 1;
     const uint32_t size  = entries ? 1 : kReverseServerPendingBytes;
@@ -768,7 +768,7 @@ static void testPendingBudget(bool user, bool entries, bool paired)
                               : bufferpoolGetBestFit(f.env.pool, size, 96);
         memorySet(sbufGetMutablePtr(buf), 'x', size);
         sbufSetLength(buf, size);
-        tunnelNextUpStreamPayload(line->creator, line, buf);
+        tunnelNextUpstreamPayload(line->creator, line, buf);
     }
     reverseserver_lstate_t *ls = lineGetState(line, f.reverse);
     twfRequire(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->pending) == count &&
@@ -778,8 +778,8 @@ static void testPendingBudget(bool user, bool entries, bool paired)
     {
         if (user)
         {
-            tunnelNextUpStreamPause(f.d->creator, f.d);
-            tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+            tunnelNextUpstreamPause(f.d->creator, f.d);
+            tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
         }
         else
         {
@@ -792,11 +792,11 @@ static void testPendingBudget(bool user, bool entries, bool paired)
     }
     for (unsigned i = 0; i < 3; ++i)
     {
-        tunnelNextUpStreamPayload(line->creator, line, payload("", 0, false, 0));
+        tunnelNextUpstreamPayload(line->creator, line, payload("", 0, false, 0));
     }
     twfRequire(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->pending) == count,
                "empty application input consumed backlog entries");
-    tunnelNextUpStreamPayload(line->creator, line, payload("x", 1, false, 0));
+    tunnelNextUpstreamPayload(line->creator, line, payload("x", 1, false, 0));
     twfRequire(! lineIsAlive(line), "retention accepted bytes or charge above its hard limit");
     if (paired)
         twfRequire(! lineIsAlive(f.u) && ! lineIsAlive(f.d), "paired budget refusal left a live half");
@@ -809,22 +809,22 @@ static void testCombinedConsumerHolds(void)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("user", 4, false, 0));
-    tunnelNextUpStreamPause(f.d->creator, f.d);
-    tunnelNextUpStreamPause(f.u->creator, f.u);
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("user", 4, false, 0));
+    tunnelNextUpstreamPause(f.d->creator, f.d);
+    tunnelNextUpstreamPause(f.u->creator, f.u);
     const uint8_t initial[] = {1, 2, 3, 'p', 'e', 'e', 'r'};
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(initial, sizeof(initial), false, 0));
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(initial, sizeof(initial), false, 0));
     settleReplay();
     twfRequire(f.activation_count == 1 && f.upstream_length == 0 && f.downstream_length == 0,
                "pairing released a paused application backlog");
     twfRequireEqualText(f.next_trace.seq, "EU", "pairing sent a premature user Resume");
     twfRequireEqualText(f.prev_trace.seq, "eu", "pairing sent a premature reverse Resume");
-    tunnelNextUpStreamResume(f.d->creator, f.d);
+    tunnelNextUpstreamResume(f.d->creator, f.d);
     settleReplay();
     twfRequire(f.downstream_length == 4 && f.upstream_length == 0,
                "one Resume released the wrong application direction");
     twfRequireEqualText(f.prev_trace.seq, "eu", "reverse source resumed while the user consumer remained paused");
-    tunnelNextUpStreamResume(f.u->creator, f.u);
+    tunnelNextUpstreamResume(f.u->creator, f.u);
     settleReplay();
     twfRequire(f.upstream_length == 4 && memcmp(f.upstream, "peer", 4) == 0, "user Resume lost reverse backlog");
     twfRequireEqualText(f.next_trace.seq, "EUR", "user source was not resumed once");
@@ -837,7 +837,7 @@ static void resumeAfterBacklog(tunnel_t *t, line_t *u)
     reverse_fixture_t *f = fixture;
     twfRequire(t == f->next && u == f->u && f->downstream_length == 4 && memcmp(f->downstream, "head", 4) == 0,
                "source Resume overtook older application backlog");
-    tunnelNextUpStreamPayload(u->creator, u, payload("after", 5, false, 0));
+    tunnelNextUpstreamPayload(u->creator, u, payload("after", 5, false, 0));
 }
 
 static void closeOnUserPause(tunnel_t *t, line_t *u)
@@ -859,20 +859,20 @@ static void closeFirstPairWhileMatching(tunnel_t *t, line_t *survivor)
     reverse_fixture_t *f = fixture;
     if (t == f->prev)
     {
-        tunnelNextUpStreamPause(survivor->creator, survivor);
+        tunnelNextUpstreamPause(survivor->creator, survivor);
         initUser(f);
-        tunnelNextUpStreamPayload(f->u->creator, f->u, payload("first", 5, false, 0));
+        tunnelNextUpstreamPayload(f->u->creator, f->u, payload("first", 5, false, 0));
         postOwnerLoss(f->u);
-        tunnelNextUpStreamInit(f->second->creator, f->second);
+        tunnelNextUpstreamInit(f->second->creator, f->second);
     }
     else
     {
-        tunnelNextUpStreamPause(survivor->creator, survivor);
-        tunnelNextUpStreamPayload(f->d->creator, f->d, payload(handshake, sizeof(handshake), false, 0));
-        tunnelNextUpStreamPayload(f->d->creator, f->d, payload("first", 5, false, 0));
+        tunnelNextUpstreamPause(survivor->creator, survivor);
+        tunnelNextUpstreamPayload(f->d->creator, f->d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamPayload(f->d->creator, f->d, payload("first", 5, false, 0));
         postOwnerLoss(f->d);
-        tunnelNextUpStreamInit(f->second->creator, f->second);
-        tunnelNextUpStreamPayload(f->second->creator, f->second, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamInit(f->second->creator, f->second);
+        tunnelNextUpstreamPayload(f->second->creator, f->second, payload(handshake, sizeof(handshake), false, 0));
     }
 }
 
@@ -885,7 +885,7 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
     if (reverse_survives)
     {
         f.prev->fnPauseD = closeFirstPairWhileMatching;
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
     }
     else
     {
@@ -904,9 +904,9 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
     twfRequire(f.activation_count == (unsigned) reverse_survives && f.upstream_length == 0 && f.downstream_length == 0,
                "another connection received the first pair's bytes");
     if (reverse_survives)
-        tunnelNextUpStreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
     else
-        tunnelNextUpStreamResume(f.u->creator, f.u);
+        tunnelNextUpstreamResume(f.u->creator, f.u);
     settleReplay();
     twfRequire(f.upstream_length == (reverse_survives ? 0U : 5U) &&
                    f.downstream_length == (reverse_survives ? 5U : 0U) &&
@@ -925,12 +925,12 @@ static void testSourceResumeClose(void)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
-    tunnelNextUpStreamPause(f.d->creator, f.d);
-    tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
+    tunnelNextUpstreamPause(f.d->creator, f.d);
+    tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
     settleReplay();
     f.next->fnResumeD = closeOnUserResume;
-    tunnelNextUpStreamResume(f.d->creator, f.d);
+    tunnelNextUpstreamResume(f.d->creator, f.d);
     settleReplay();
     twfRequire(! lineIsAlive(f.u) && ! lineIsAlive(f.d) && f.activation_count == 1 && f.prev_trace.prev_finish == 1 &&
                    f.next_trace.next_finish == 0,
@@ -953,11 +953,11 @@ static void testSourceCallbackReentry(bool close)
     else
     {
         initUser(&f);
-        tunnelNextUpStreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
-        tunnelNextUpStreamPause(f.d->creator, f.d);
-        tunnelNextUpStreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelNextUpstreamPayload(f.u->creator, f.u, payload("head", 4, false, 0));
+        tunnelNextUpstreamPause(f.d->creator, f.d);
+        tunnelNextUpstreamPayload(f.d->creator, f.d, payload(handshake, sizeof(handshake), false, 0));
         f.next->fnResumeD = resumeAfterBacklog;
-        tunnelNextUpStreamResume(f.d->creator, f.d);
+        tunnelNextUpstreamResume(f.d->creator, f.d);
         settleReplay();
         twfRequire(f.activation_count == 1 && f.downstream_length == 9 && memcmp(f.downstream, "headafter", 9) == 0,
                    "reentrant source Resume reordered data or activation");
@@ -972,9 +972,9 @@ static void testCloseBeforeReplay(bool stop)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.next, f.u, payload("tail", 4, false, 0));
-    tunnelNextUpStreamPause(f.prev, f.d);
-    tunnelNextUpStreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.next, f.u, payload("tail", 4, false, 0));
+    tunnelNextUpstreamPause(f.prev, f.d);
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
     twfRequire(! f.activation_count && ! f.downstream_length, "activation nested in the matching input");
     if (stop)
     {
@@ -989,7 +989,7 @@ static void testCloseBeforeReplay(bool stop)
         settleReplay();
         twfRequire(f.activation_count == 1 && ! f.downstream_length && ! lineIsAlive(f.u) && lineIsAlive(f.d),
                    "activation stalled behind pressure or the surviving output was lost");
-        tunnelNextUpStreamResume(f.prev, f.d);
+        tunnelNextUpstreamResume(f.prev, f.d);
         settleReplay();
         twfRequire(f.activation_count == 1 && f.downstream_length == 4 && memoryEqual(f.downstream, "tail", 4),
                    "detached replay lost bytes or repeated the activation");
@@ -1022,8 +1022,8 @@ static void testCanceledTransfers(void)
 static void yieldActivationPause(reverse_fixture_t *f)
 {
     for (unsigned i = 0; i < 80; ++i)
-        tunnelNextUpStreamResume(f->prev, f->d);
-    tunnelNextUpStreamPause(f->prev, f->d);
+        tunnelNextUpstreamResume(f->prev, f->d);
+    tunnelNextUpstreamPause(f->prev, f->d);
 }
 
 static void testDelayedPressure(void)
@@ -1032,15 +1032,15 @@ static void testDelayedPressure(void)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.next, f.u, payload("head", 4, false, 0));
+    tunnelNextUpstreamPayload(f.next, f.u, payload("head", 4, false, 0));
     f.on_activation = yieldActivationPause;
-    tunnelNextUpStreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
     discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(f.activation_count == 1 && linePendingDispatchCount(f.d) != 0 && f.downstream_length == 0,
+    twfRequire(f.activation_count == 1 && lineRunnableEventCount(f.d) != 0 && f.downstream_length == 0,
                "activation released user output before yielded pressure");
     settleReplay();
     twfRequire(f.downstream_length == 0, "queued Resume cleared a newer Pause");
-    tunnelNextUpStreamResume(f.prev, f.d);
+    tunnelNextUpstreamResume(f.prev, f.d);
     settleReplay();
     twfRequire(f.downstream_length == 4 && memoryEqual(f.downstream, "head", 4), "resumed startup lost user payload");
     teardown(&f);
@@ -1052,13 +1052,13 @@ static void testParkedActivation(void)
     reverse_fixture_t f;
     setup(&f);
     initUser(&f);
-    tunnelNextUpStreamPayload(f.next, f.u, payload("head", 4, false, 0));
-    tunnelNextUpStreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.next, f.u, payload("head", 4, false, 0));
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
     tunnelBlockDownstreamPayload(f.prev, f.d);
     settleReplay();
     reverseserver_lstate_t *user = lineGetState(f.u, f.reverse);
     twfRequire(! f.activation_count && ! f.downstream_length && tunnelPayloadPending(f.d, false) &&
-                   ! tunnelDispatchHasFeedback(f.d) && bufferqueueGetEntryCount(&user->pending) == 1 &&
+                   ! tunnelDispatchHasRunnableEntries(f.d) && bufferqueueGetEntryCount(&user->pending) == 1 &&
                    user->source_paused,
                "parked activation advanced replay or released the user");
     tunnelUnblockDownstreamPayload(f.prev, f.d);
@@ -1081,9 +1081,9 @@ static void testParkedDirection(void)
     setup(&f);
     initUser(&f);
     f.on_activation = blockAfterActivation;
-    tunnelNextUpStreamPayload(f.next, f.u, payload("user", 4, false, 0));
+    tunnelNextUpstreamPayload(f.next, f.u, payload("user", 4, false, 0));
     const uint8_t initial[] = {1, 2, 3, 'p', 'e', 'e', 'r'};
-    tunnelNextUpStreamPayload(f.prev, f.d, payload(initial, sizeof(initial), false, 0));
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(initial, sizeof(initial), false, 0));
     settleReplay();
     twfRequire(f.activation_count == 1 && tunnelPayloadPending(f.d, false) && ! f.downstream_length &&
                    f.upstream_length == 4 && memoryEqual(f.upstream, "peer", 4),

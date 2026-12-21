@@ -15,16 +15,16 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     if (! t)
         return NULL;
     hps_tstate_t *ts   = tunnelGetState(t);
-    t->fnInitU         = httpproxyserverTunnelUpStreamInit;
-    t->fnFinU          = httpproxyserverTunnelUpStreamFinish;
-    t->fnPayloadU      = httpproxyserverTunnelUpStreamPayload;
-    t->fnPauseU        = httpproxyserverTunnelUpStreamPause;
-    t->fnResumeU       = httpproxyserverTunnelUpStreamResume;
-    t->fnEstD          = httpproxyserverTunnelDownStreamEst;
-    t->fnFinD          = httpproxyserverTunnelDownStreamFinish;
-    t->fnPayloadD      = httpproxyserverTunnelDownStreamPayload;
-    t->fnPauseD        = httpproxyserverTunnelDownStreamPause;
-    t->fnResumeD       = httpproxyserverTunnelDownStreamResume;
+    t->fnInitU         = httpproxyserverTunnelUpstreamInit;
+    t->fnFinishU       = httpproxyserverTunnelUpstreamFinish;
+    t->fnPayloadU      = httpproxyserverTunnelUpstreamPayload;
+    t->fnPauseU        = httpproxyserverTunnelUpstreamPause;
+    t->fnResumeU       = httpproxyserverTunnelUpstreamResume;
+    t->fnEstD          = httpproxyserverTunnelDownstreamEst;
+    t->fnFinishD       = httpproxyserverTunnelDownstreamFinish;
+    t->fnPayloadD      = httpproxyserverTunnelDownstreamPayload;
+    t->fnPauseD        = httpproxyserverTunnelDownstreamPause;
+    t->fnResumeD       = httpproxyserverTunnelDownstreamResume;
     t->onChain         = httpproxyserverTunnelOnChain;
     t->onPrepare       = httpproxyserverTunnelOnPrepair;
     t->onWorkerQuiesce = httpproxyserverTunnelOnWorkerQuiesce;

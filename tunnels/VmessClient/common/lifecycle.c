@@ -100,7 +100,7 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
         {
             sbuf_t *final = termination(wire, carrier);
             if (final != NULL)
-                tunnelNextUpStreamPayload(t, wire, final);
+                tunnelNextUpstreamPayload(t, wire, final);
         }
     }
 
@@ -115,7 +115,7 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     if (! direct)
         return;
     if (origin == kVmessClientCloseFromPrev)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     else
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }

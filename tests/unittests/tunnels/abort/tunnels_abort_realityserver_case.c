@@ -26,7 +26,7 @@ int tunnelsAbortRealityServerClosingEstCase(void)
         return kAbortCaseAllocationFailed;
     realityserver_lstate_t *ls = lineGetState(l, t);
     ls->terminal_closing       = true;
-    tunnelUpStreamEst(t, l);
+    tunnelUpstreamEst(t, l);
 
     return 0;
 }

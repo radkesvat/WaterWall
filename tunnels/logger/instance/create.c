@@ -144,19 +144,19 @@ tunnel_t *loggertunnelTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &loggertunnelTunnelUpStreamInit;
-    t->fnEstU     = &loggertunnelTunnelUpStreamEst;
-    t->fnFinU     = &loggertunnelTunnelUpStreamFinish;
-    t->fnPayloadU = &loggertunnelTunnelUpStreamPayload;
-    t->fnPauseU   = &loggertunnelTunnelUpStreamPause;
-    t->fnResumeU  = &loggertunnelTunnelUpStreamResume;
+    t->fnInitU    = &loggertunnelTunnelUpstreamInit;
+    t->fnEstU     = &loggertunnelTunnelUpstreamEst;
+    t->fnFinishU  = &loggertunnelTunnelUpstreamFinish;
+    t->fnPayloadU = &loggertunnelTunnelUpstreamPayload;
+    t->fnPauseU   = &loggertunnelTunnelUpstreamPause;
+    t->fnResumeU  = &loggertunnelTunnelUpstreamResume;
 
-    t->fnInitD    = &loggertunnelTunnelDownStreamInit;
-    t->fnEstD     = &loggertunnelTunnelDownStreamEst;
-    t->fnFinD     = &loggertunnelTunnelDownStreamFinish;
-    t->fnPayloadD = &loggertunnelTunnelDownStreamPayload;
-    t->fnPauseD   = &loggertunnelTunnelDownStreamPause;
-    t->fnResumeD  = &loggertunnelTunnelDownStreamResume;
+    t->fnInitD    = &loggertunnelTunnelDownstreamInit;
+    t->fnEstD     = &loggertunnelTunnelDownstreamEst;
+    t->fnFinishD  = &loggertunnelTunnelDownstreamFinish;
+    t->fnPayloadD = &loggertunnelTunnelDownstreamPayload;
+    t->fnPauseD   = &loggertunnelTunnelDownstreamPause;
+    t->fnResumeD  = &loggertunnelTunnelDownstreamResume;
 
     t->onStop    = &loggertunnelTunnelOnStop;
     t->onDestroy = &loggertunnelTunnelDestroy;

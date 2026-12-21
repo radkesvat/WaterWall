@@ -214,7 +214,7 @@ void tunnelchainDestroy(tunnel_chain_t *tc)
     {
         if (tc->packet_lines && tc->packet_lines[i])
         {
-            lineDestroy(tc->packet_lines[i]);
+            lineReleaseUnregistered(tc->packet_lines[i]);
         }
     }
     /* Final release uses either the exact owner-local pool or the pool family's

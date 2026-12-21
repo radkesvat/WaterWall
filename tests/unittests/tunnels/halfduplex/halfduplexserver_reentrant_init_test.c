@@ -248,16 +248,16 @@ static tunnel_t *makeServer(tunnel_t *owner)
         ts->upload_line_map                     = hmap_cons_t_with_capacity(kHmapCap);
         ts->download_line_map                   = hmap_cons_t_with_capacity(kHmapCap);
     }
-    t->fnInitU    = halfduplexserverTunnelUpStreamInit;
-    t->fnPauseU   = halfduplexserverTunnelUpStreamPause;
-    t->fnResumeU  = halfduplexserverTunnelUpStreamResume;
-    t->fnPayloadU = halfduplexserverTunnelUpStreamPayload;
-    t->fnFinU     = halfduplexserverTunnelUpStreamFinish;
-    t->fnEstD     = halfduplexserverTunnelDownStreamEst;
-    t->fnPauseD   = halfduplexserverTunnelDownStreamPause;
-    t->fnResumeD  = halfduplexserverTunnelDownStreamResume;
-    t->fnPayloadD = halfduplexserverTunnelDownStreamPayload;
-    t->fnFinD     = halfduplexserverTunnelDownStreamFinish;
+    t->fnInitU    = halfduplexserverTunnelUpstreamInit;
+    t->fnPauseU   = halfduplexserverTunnelUpstreamPause;
+    t->fnResumeU  = halfduplexserverTunnelUpstreamResume;
+    t->fnPayloadU = halfduplexserverTunnelUpstreamPayload;
+    t->fnFinishU  = halfduplexserverTunnelUpstreamFinish;
+    t->fnEstD     = halfduplexserverTunnelDownstreamEst;
+    t->fnPauseD   = halfduplexserverTunnelDownstreamPause;
+    t->fnResumeD  = halfduplexserverTunnelDownstreamResume;
+    t->fnPayloadD = halfduplexserverTunnelDownstreamPayload;
+    t->fnFinishD  = halfduplexserverTunnelDownstreamFinish;
     return t;
 }
 
@@ -271,7 +271,7 @@ static void fixtureSetup(halfduplexserver_fixture_t *fixture)
     fixture->next       = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->prev, fixture->halfduplex);
     tunnelBind(fixture->halfduplex, fixture->next);
-    fixture->prev->fnFinD  = transportOwnerDownstreamFinish;
+    fixture->prev->fnFinishD = transportOwnerDownstreamFinish;
     fixture->next->fnInitU = rejectMainLineInit;
 
     fixture->upload_tunnel = fixture->download_tunnel = fixture->halfduplex;
@@ -280,7 +280,7 @@ static void fixtureSetup(halfduplexserver_fixture_t *fixture)
         fixture->peer      = makeServer(fixture->halfduplex);
         fixture->peer_prev = twfCreatePrevTunnel(&fixture->trace);
         tunnelBind(fixture->peer_prev, fixture->peer);
-        fixture->peer_prev->fnFinD = transportOwnerDownstreamFinish;
+        fixture->peer_prev->fnFinishD = transportOwnerDownstreamFinish;
         if (ingress_mode == 1 || ingress_mode == 3)
             fixture->upload_tunnel = fixture->peer;
         if (ingress_mode == 2 || ingress_mode == 3)
@@ -297,7 +297,7 @@ static line_t *createTransportLine(halfduplexserver_fixture_t *fixture, bool upl
     tunnel_t *ingress = upload ? fixture->upload_tunnel : fixture->download_tunnel;
     line_t   *line    = twfObservedLine(ingress->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(ingress->prev, line);
+    tunnelNextUpstreamInit(ingress->prev, line);
     return line;
 }
 
@@ -330,7 +330,7 @@ static sbuf_t *createIntroBuffer(halfduplexserver_fixture_t *fixture, bool uploa
 
 static void sendIntro(halfduplexserver_fixture_t *fixture, line_t *line, bool upload)
 {
-    tunnelUpStreamPayload(
+    tunnelUpstreamPayload(
         upload ? fixture->upload_tunnel : fixture->download_tunnel, line, createIntroBuffer(fixture, upload));
 }
 
@@ -496,7 +496,7 @@ static void protocolTransportFinish(tunnel_t *prev, line_t *line)
                "protocol fixture finished through the wrong transport predecessor");
     if (fixture->paired_owner != NULL)
     {
-        tunnelPrevDownStreamFinish(prev, line);
+        tunnelPrevDownstreamFinish(prev, line);
         return;
     }
     twfRequire(fixture->closing_transport == NULL || fixture->closing_transport == line,
@@ -515,7 +515,7 @@ static void pairedTransportUpstreamFinish(tunnel_t *middle, line_t *line)
 {
     halfduplexserver_protocol_fixture_t *fixture = g_protocol_fixture;
     twfRequire(fixture->closing_transport != line, "download Finish returned to the closing upload transform");
-    tunnelNextUpStreamFinish(middle, line);
+    tunnelNextUpstreamFinish(middle, line);
 }
 
 static void pairedOwnerDownstreamFinish(tunnel_t *t, line_t *line)
@@ -582,7 +582,7 @@ static void protocolFixtureSetupOwner(halfduplexserver_protocol_fixture_t *fixtu
     fixture->next       = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->prev, fixture->halfduplex);
     tunnelBind(fixture->halfduplex, fixture->next);
-    fixture->prev->fnFinD     = protocolTransportFinish;
+    fixture->prev->fnFinishD  = protocolTransportFinish;
     fixture->next->fnInitU    = protocolMainInit;
     fixture->next->fnPayloadU = protocolMainPayload;
 
@@ -591,19 +591,19 @@ static void protocolFixtureSetupOwner(halfduplexserver_protocol_fixture_t *fixtu
         fixture->peer      = makeServer(fixture->halfduplex);
         fixture->peer_prev = twfCreatePrevTunnel(&fixture->trace);
         tunnelBind(fixture->peer_prev, fixture->peer);
-        fixture->peer_prev->fnFinD = protocolTransportFinish;
+        fixture->peer_prev->fnFinishD = protocolTransportFinish;
     }
     if (paired)
     {
         fixture->paired_owner = tunnelCreate(NULL, 0, 0);
         twfRequire(fixture->paired_owner != NULL, "failed to create paired transport owner");
-        fixture->paired_owner->fnFinD = pairedOwnerDownstreamFinish;
+        fixture->paired_owner->fnFinishD = pairedOwnerDownstreamFinish;
         tunnelBind(fixture->paired_owner, fixture->prev);
-        fixture->prev->fnFinU = pairedTransportUpstreamFinish;
+        fixture->prev->fnFinishU = pairedTransportUpstreamFinish;
         if (fixture->peer_prev != NULL)
         {
             tunnelBindDown(fixture->paired_owner, fixture->peer_prev);
-            fixture->peer_prev->fnFinU = pairedTransportUpstreamFinish;
+            fixture->peer_prev->fnFinishU = pairedTransportUpstreamFinish;
         }
     }
     tunnel_t *path[] = {
@@ -638,9 +638,9 @@ static line_t *protocolCreateTransport(halfduplexserver_protocol_fixture_t *fixt
             fixture->observed[fixture->observed_count++] = line;
             addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
             if (fixture->paired_owner != NULL)
-                tunnelSelectUpStreamInit(owner, line, entry);
+                tunnelSelectUpstreamInit(owner, line, entry);
             else
-                tunnelNextUpStreamInit(owner, line);
+                tunnelNextUpstreamInit(owner, line);
             return line;
         }
     }
@@ -656,7 +656,7 @@ static void protocolSendBytes(halfduplexserver_protocol_fixture_t *fixture, line
                                       length,
                                       splice_inputs && length <= 64000,
                                       (uint16_t) (length > 4096 ? length - 1000 : length / 2));
-    tunnelUpStreamPayload(protocolIngress(fixture, line), line, buf);
+    tunnelUpstreamPayload(protocolIngress(fixture, line), line, buf);
 }
 
 static void protocolBuildIntro(uint8_t intro[kHLFDIntroSize], uint8_t command, const uint8_t pair_id[kHLFDPairIdSize])
@@ -733,10 +733,10 @@ static void flushLastIntro(tunnel_t *middle, line_t *line)
         protocolBuildIntro(intro, upload ? kHLFDCmdUpload : kHLFDCmdDownload, drain_pair_id);
         intro[kHLFDIntroSize] = 'u';
         last_intro_line       = NULL;
-        tunnelNextUpStreamPayload(
+        tunnelNextUpstreamPayload(
             middle, line, halfduplexTestBytes(f->env.pool, intro, kHLFDIntroSize + upload, splice_inputs, 3));
     }
-    tunnelNextUpStreamFinish(middle, line);
+    tunnelNextUpstreamFinish(middle, line);
 }
 
 static void caseLastIntroDuringWorkerDrain(bool late_upload)
@@ -755,7 +755,7 @@ static void caseLastIntroDuringWorkerDrain(bool late_upload)
     twfRequire(hmap_cons_t_size(late_upload ? &ts->download_line_map : &ts->upload_line_map) == 1,
                "first half did not wait for the late intro");
     last_intro_line                         = last;
-    protocolIngress(&f, last)->prev->fnFinU = flushLastIntro;
+    protocolIngress(&f, last)->prev->fnFinishU = flushLastIntro;
     wloopBeginQuiesce(f.env.loop);
     tunnelDispatchQuiesce(&f.env.worker);
     halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
@@ -1025,7 +1025,8 @@ static void     waitingPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     discard t;
     twfRequire(! sbufIsSplice(buf) && sbufGetHeadroom(buf) >= 64, "waiting replay representation/padding changed");
     const uint32_t length = sbufGetLength(buf);
-    twfRequire(length <= kTunnelPayloadHandoff && length <= waiting_expected - g_protocol_fixture->forwarded_length,
+    twfRequire(length <= kTunnelPayloadHandoffBytes &&
+                   length <= waiting_expected - g_protocol_fixture->forwarded_length,
                "waiting HalfDuplex body exceeded its handoff or remaining length");
     for (uint32_t i = 0; i < length; ++i)
         twfRequire(sbufGetMutablePtr(buf)[i] == 0x71, "waiting HalfDuplex body bytes changed");
@@ -1058,7 +1059,7 @@ static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, boo
     }
     else
         protocolSendBytes(&fixture, upload, data, total);
-    for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoff)
+    for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoffBytes)
         protocolDispatchPendingTransport(&fixture);
     if (available)
         twfRequire(fixture.forwarded_length == waiting_expected, "available peer was limited as waiting input");
@@ -1071,7 +1072,7 @@ static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, boo
         uint8_t intro[kHLFDIntroSize];
         protocolBuildIntro(intro, kHLFDCmdDownload, id);
         protocolSendBytes(&fixture, protocolCreateTransport(&fixture), intro, sizeof(intro));
-        for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoff)
+        for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoffBytes)
             protocolDispatchPendingTransport(&fixture);
         twfRequire(fixture.forwarded_length == waiting_expected, "HalfDuplex waiting data did not pair");
     }
@@ -1107,7 +1108,7 @@ static void caseSpliceFragments(void)
             line_t *down = protocolCreateTransport(&fixture);
             if (download_first)
                 protocolSendBytes(&fixture, down, download, 17);
-            tunnelUpStreamPayload(protocolIngress(&fixture, up),
+            tunnelUpstreamPayload(protocolIngress(&fixture, up),
                                   up,
                                   halfduplexTestBytes(fixture.env.pool, upload, split, split % 2 == 0, split / 2));
             halfduplexserver_lstate_t *ls = lineGetState(up, protocolIngress(&fixture, up));
@@ -1131,10 +1132,10 @@ static void caseSpliceFragments(void)
             if (fixture.peer_prev != NULL)
                 fixture.peer_prev->fnPayloadD = protocolDirect;
             expected_direct = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-            tunnelUpStreamPayload(protocolIngress(&fixture, up), up, expected_direct);
+            tunnelUpstreamPayload(protocolIngress(&fixture, up), up, expected_direct);
             expected_direct = halfduplexTestBytes(fixture.env.pool, "later", 5, true, 2);
-            tunnelDownStreamPayload(fixture.halfduplex, fixture.main_line, expected_direct);
-            tunnelUpStreamPayload(
+            tunnelDownstreamPayload(fixture.halfduplex, fixture.main_line, expected_direct);
+            tunnelUpstreamPayload(
                 protocolIngress(&fixture, down), down, halfduplexTestBytes(fixture.env.pool, "ignored", 7, true, 0));
 #endif
             protocolFixtureTeardown(&fixture);
@@ -1161,7 +1162,7 @@ static void caseSetupClosureAndRefusal(void)
                 // before any access to this synthetic body length.
                 buf      = halfduplexTestMaterialize(fixture.env.pool, buf);
                 buf->len = UINT32_MAX;
-                tunnelUpStreamPayload(protocolIngress(&fixture, up), up, buf);
+                tunnelUpstreamPayload(protocolIngress(&fixture, up), up, buf);
                 twfRequire(fixture.transport_finish_count == 1, "setup refusal did not close borrowed input");
                 halfduplexserver_tstate_t *ts = tunnelGetState(fixture.halfduplex);
                 twfRequire(hmap_cons_t_size(&ts->upload_line_map) == 0, "setup refusal left waiting entry");
@@ -1204,7 +1205,7 @@ static void orderClose(unsigned side)
     if (side == 0)
     {
         f->next->fnResumeU = serviceLost;
-        tunnelUpStreamResume(f->next, f->main_line);
+        tunnelUpstreamResume(f->next, f->main_line);
         return;
     }
     line_t *half = side == 1 ? order.upload : order.download;
@@ -1212,7 +1213,7 @@ static void orderClose(unsigned side)
         order.upload_closed = true;
     f->closing_owner             = half;
     half->creator->fnEstD        = transportLost;
-    tunnelDownStreamEst(half->creator, half);
+    tunnelDownstreamEst(half->creator, half);
 }
 static void orderNextFinish(tunnel_t *t, line_t *line)
 {
@@ -1248,11 +1249,11 @@ static void orderResume(tunnel_t *t, line_t *line)
     else
     {
         order.direct = halfduplexTestBytes(f->env.pool, order.resumes == 2 ? "F" : "E", 1, true, 0);
-        tunnelUpStreamPayload(protocolIngress(f, order.upload), order.upload, order.direct);
+        tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, order.direct);
         if (order.mode == 5 && order.resumes == 1)
         {
-            tunnelDownStreamPause(f->halfduplex, f->main_line);
-            tunnelDownStreamResume(f->halfduplex, f->main_line);
+            tunnelDownstreamPause(f->halfduplex, f->main_line);
+            tunnelDownstreamResume(f->halfduplex, f->main_line);
         }
     }
 }
@@ -1287,13 +1288,13 @@ static void orderPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         order.replayed = true;
         orderSend("D");
         if (order.mode == 3)
-            tunnelDownStreamPause(f->halfduplex, line);
+            tunnelDownstreamPause(f->halfduplex, line);
     }
     else if (order.mode == 1 && ! order.tail_seen)
     {
         order.tail_seen = true;
         order.direct    = halfduplexTestBytes(f->env.pool, "E", 1, true, 0);
-        tunnelUpStreamPayload(protocolIngress(f, order.upload), order.upload, order.direct);
+        tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, order.direct);
     }
 }
 static void orderInit(tunnel_t *t, line_t *line)
@@ -1308,11 +1309,11 @@ static void orderInit(tunnel_t *t, line_t *line)
         orderClose(order.close_side);
     else if (order.mode == 2 || order.mode == 4 || order.mode == 5 || order.close_stage == 4)
     {
-        tunnelDownStreamPause(g_protocol_fixture->halfduplex, line);
+        tunnelDownstreamPause(g_protocol_fixture->halfduplex, line);
         if (order.close_stage != 4)
-            tunnelDownStreamResume(g_protocol_fixture->halfduplex, line);
+            tunnelDownstreamResume(g_protocol_fixture->halfduplex, line);
         if (order.mode == 2)
-            tunnelDownStreamPause(g_protocol_fixture->halfduplex, line);
+            tunnelDownstreamPause(g_protocol_fixture->halfduplex, line);
     }
     order.in_init = false;
 }
@@ -1322,7 +1323,7 @@ static void orderSetup(halfduplexserver_protocol_fixture_t *f, unsigned mode, un
     order               = (startup_order_test_t) {.mode = mode, .close_stage = stage, .close_side = side};
     f->next->fnInitU    = orderInit;
     f->next->fnPayloadU = orderPayload;
-    f->next->fnFinU     = orderNextFinish;
+    f->next->fnFinishU  = orderNextFinish;
     f->prev->fnPauseD   = orderPause;
     f->prev->fnResumeD  = orderResume;
     if (f->peer_prev != NULL)
@@ -1346,7 +1347,7 @@ static void submitPair(halfduplexserver_protocol_fixture_t *f, bool download_fir
     if (fragmented)
     {
         // Mix an ordinary partial intro with a potentially splice-backed tail.
-        tunnelUpStreamPayload(
+        tunnelUpstreamPayload(
             protocolIngress(f, order.upload), order.upload, halfduplexTestBytes(f->env.pool, up, 7, false, 0));
         protocolSendBytes(f, order.upload, up + 7, length - 7);
     }
@@ -1376,7 +1377,7 @@ static void casePairingOrder(void)
                 {
                     twfRequire(order.resumes == 0, "source resumed with older startup obligation");
                     twfRequire(f.forwarded_length == (mode == 2 ? 0 : 1), "Pause did not hold startup backlog");
-                    tunnelDownStreamResume(f.halfduplex, f.main_line);
+                    tunnelDownstreamResume(f.halfduplex, f.main_line);
                     protocolDispatchPendingTransport(&f);
                 }
                 const char *expected = mode == 6            ? ""
@@ -1396,7 +1397,7 @@ static void casePairingOrder(void)
                 if (mode < 5)
                     twfRequire(order.pauses == 1 && order.resumes == 1, "startup and service holds lost or duplicated");
                 order.direct = halfduplexTestBytes(f.env.pool, "Z", 1, true, 0);
-                tunnelUpStreamPayload(protocolIngress(&f, order.upload), order.upload, order.direct);
+                tunnelUpstreamPayload(protocolIngress(&f, order.upload), order.upload, order.direct);
                 protocolFixtureTeardown(&f);
             }
     for (unsigned stage = 1; stage <= 4; ++stage)
@@ -1406,7 +1407,7 @@ static void casePairingOrder(void)
             orderSetup(&f, 4, stage, side);
             orderPair(&f, false, false, false);
             if (side == 1 && f.main_line != NULL)
-                tunnelDownStreamResume(f.halfduplex, f.main_line);
+                tunnelDownstreamResume(f.halfduplex, f.main_line);
             protocolDispatchServiceAndTransport(&f);
             twfRequire(f.main_line == NULL && f.transport_finish_count == 2,
                        "close during startup callback leaked association");
@@ -1421,8 +1422,8 @@ static void holdAfterTail(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (order.callbacks != 2)
         return;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamResume(t, line);
-    tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamResume(t, line);
+    tunnelPrevDownstreamPause(t, line);
 }
 
 static void caseTailPressure(void)
@@ -1433,12 +1434,12 @@ static void caseTailPressure(void)
     f.next->fnPayloadU = holdAfterTail;
     orderPair(&f, false, false, false);
     twfRequire(f.forwarded_length == 6 && memoryEqual(f.forwarded_payload, "OLDNEW", 6) && order.callbacks == 2 &&
-                   order.pauses == 1 && order.resumes == 0 && linePendingDispatchCount(f.main_line) == 1,
+                   order.pauses == 1 && order.resumes == 0 && lineRunnableEventCount(f.main_line) == 1,
                "a Resume escaped before the final Pause across a yield");
     protocolDispatchPendingTransport(&f);
-    twfRequire(order.pauses == 1 && order.resumes == 0 && linePendingDispatchCount(f.main_line) == 0,
+    twfRequire(order.pauses == 1 && order.resumes == 0 && lineRunnableEventCount(f.main_line) == 0,
                "the settled tail lost its hold or duplicated Pause");
-    tunnelPrevDownStreamResume(f.next, f.main_line);
+    tunnelPrevDownstreamResume(f.next, f.main_line);
     twfRequire(order.resumes == 1 && order.callbacks == 2, "final permission stranded or duplicated the upload");
     protocolFixtureTeardown(&f);
 }
@@ -1452,7 +1453,7 @@ static void caseParkedService(void)
     tunnelBlockUpstreamPayload(f.next, f.main_line);
     protocolDispatchServiceAndTransport(&f);
     halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
-    twfRequire(tunnelPayloadPending(f.main_line, true) && ! tunnelDispatchHasFeedback(f.main_line) &&
+    twfRequire(tunnelPayloadPending(f.main_line, true) && ! tunnelDispatchHasRunnableEntries(f.main_line) &&
                    ! wloopDeferPending(&service->close_deferred) && ! order.resumes && ! f.forwarded_length &&
                    bufferqueueGetEntryCount(&service->startup_pending) == 1,
                "parked service handoff advanced replay or released the upload");
@@ -1477,7 +1478,7 @@ static void caseUploadFinishDrainsPausedService(bool service_closes)
         order.close_stage = 2;
         order.close_side  = 0;
     }
-    tunnelDownStreamResume(f.halfduplex, f.main_line);
+    tunnelDownstreamResume(f.halfduplex, f.main_line);
     protocolDispatchServiceAndTransport(&f);
     const size_t length = service_closes ? 1 : 3;
     twfRequire(f.main_line == NULL && order.next_finishes == ! service_closes && f.transport_finish_count == 2 &&
@@ -1491,7 +1492,7 @@ static void orderDrainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     halfduplexserver_protocol_fixture_t *f = g_protocol_fixture;
     twfRequire(f->closing_transport == NULL, "service output ran inside the originating upload close");
     orderPayload(t, line, buf);
-    tunnelDownStreamPayload(f->halfduplex, line, halfduplexTestBytes(f->env.pool, "R", 1, false, 0));
+    tunnelDownstreamPayload(f->halfduplex, line, halfduplexTestBytes(f->env.pool, "R", 1, false, 0));
 }
 
 static void orderDrainResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -1528,7 +1529,7 @@ static void caseUploadDrainWaitsForOwnerTurn(unsigned mode)
 
     /* Permission can change before the originating close frame has returned.
      * Record it without delivering retained output in this frame. */
-    tunnelDownStreamResume(f.halfduplex, service);
+    tunnelDownstreamResume(f.halfduplex, service);
     twfRequire(f.forwarded_length == 0 && order.next_finishes == 0 && lineIsAlive(service),
                "service drain escaped the owner-turn boundary");
     f.closing_transport = NULL;
@@ -1604,7 +1605,7 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     halfduplexserver_protocol_fixture_t f;
     protocolFixtureSetupOwner(&f, true);
     order          = (startup_order_test_t) {0};
-    f.next->fnFinU = orderNextFinish;
+    f.next->fnFinishU = orderNextFinish;
 
     master_pool_t *messages = masterpoolCreateWithCapacity(16);
     workerMessagesInstallMasterPoolCallbacks(messages);
@@ -1696,8 +1697,8 @@ static void finishDownloadDuringServiceFinish(tunnel_t *next, line_t *main)
     orderNextFinish(next, main);
     halfduplexserver_protocol_fixture_t *f       = g_protocol_fixture;
     tunnel_t                            *ingress = protocolIngress(f, order.download);
-    tunnelUpStreamPause(ingress, order.download);
-    tunnelUpStreamResume(ingress, order.download);
+    tunnelUpstreamPause(ingress, order.download);
+    tunnelUpstreamResume(ingress, order.download);
     protocolSendBytes(f, order.download, (const uint8_t *) "D", 1);
     orderClose(2);
 }
@@ -1708,10 +1709,10 @@ static void caseDownloadFinishesDuringServiceFinish(void)
     halfduplexserver_protocol_fixture_t f;
     orderSetup(&f, 2, 0, 0);
     orderPair(&f, false, false, false);
-    f.next->fnFinU = finishDownloadDuringServiceFinish;
+    f.next->fnFinishU = finishDownloadDuringServiceFinish;
     orderClose(1);
     lineRef(order.download);
-    tunnelDownStreamResume(f.halfduplex, f.main_line);
+    tunnelDownstreamResume(f.halfduplex, f.main_line);
     protocolDispatchServiceAndTransport(&f);
     twfRequire(order.next_finishes == 1 && f.main_line == NULL && f.forwarded_length == 3 &&
                    memoryEqual(f.forwarded_payload, "ABC", 3),
@@ -1728,7 +1729,7 @@ static void caseUploadEofBeforeDownload(unsigned mode)
     halfduplexserver_protocol_fixture_t f;
     protocolFixtureSetup(&f);
     order          = (startup_order_test_t) {0};
-    f.next->fnFinU = orderNextFinish;
+    f.next->fnFinishU = orderNextFinish;
     order.upload   = protocolCreateTransport(&f);
     order.download = protocolCreateTransport(&f);
     uint8_t id[16] = {9}, up[20], down[17];
@@ -1807,7 +1808,7 @@ static void budgetInit(tunnel_t *t, line_t *line)
         memorySet(sbufGetMutablePtr(buf), 0x71, size);
         if (budget_dimension == 1)
             twfRequire(sbufGetQueueCharge(buf) == 2 * 1024 * 1024, "charge equality fixture geometry changed");
-        tunnelUpStreamPayload(protocolIngress(f, order.upload), order.upload, buf);
+        tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, buf);
     }
     twfRequire(bufferbudgetGetUsage(&ls->startup_budget).charge == 0 && budget_delivered == 0,
                "cross-line upload was admitted inside service Init");
@@ -1826,7 +1827,7 @@ static void checkBudgetBeforeReplay(halfduplexserver_protocol_fixture_t *f)
     {
         sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(budget_dimension == 0 ? 1 : 0, 64));
         sbufSetLength(buf, budget_dimension == 0 ? 1 : 0);
-        tunnelUpStreamPayload(protocolIngress(f, order.upload), order.upload, buf);
+        tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, buf);
     }
 }
 
@@ -1880,7 +1881,7 @@ static void caseStartupBudget(void)
             buf->len = UINT32_MAX; // Geometry refusal before materialization, after real Init.
         else
             fail_queue = true;
-        tunnelUpStreamPayload(protocolIngress(&f, order.upload), order.upload, buf);
+        tunnelUpstreamPayload(protocolIngress(&f, order.upload), order.upload, buf);
         protocolDispatchServiceAndTransport(&f);
         twfRequire(f.main_line == NULL && f.transport_finish_count == 2 && order.next_finishes == 1,
                    "startup storage refusal leaked association");
@@ -1926,9 +1927,9 @@ static void pressureInit(tunnel_t *t, line_t *line)
     transport_pressure.in_init                   = true;
     tunnel_t *download                           = protocolIngress(fixture, transport_pressure.download);
     if (transport_pressure.init_action == 1 || transport_pressure.init_action == 2)
-        tunnelUpStreamPause(download, transport_pressure.download);
+        tunnelUpstreamPause(download, transport_pressure.download);
     if (transport_pressure.init_action == 2 || transport_pressure.init_action == 3)
-        tunnelUpStreamResume(download, transport_pressure.download);
+        tunnelUpstreamResume(download, transport_pressure.download);
     transport_pressure.in_init = false;
 }
 
@@ -1949,9 +1950,9 @@ static void caseEarlyTransportPressure(void)
                 fixture.next->fnInitU       = pressureInit;
                 fixture.next->fnPauseU      = pressurePause;
                 fixture.next->fnResumeU     = pressureResume;
-                tunnelUpStreamPause(upload, transport_pressure.upload);
+                tunnelUpstreamPause(upload, transport_pressure.upload);
                 if (early)
-                    tunnelUpStreamPause(download, transport_pressure.download);
+                    tunnelUpstreamPause(download, transport_pressure.download);
                 const uint8_t id[kHLFDPairIdSize] = {0xA9};
                 uint8_t       up[kHLFDIntroSize], down[kHLFDIntroSize];
                 protocolBuildIntro(up, kHLFDCmdUpload, id);
@@ -1965,8 +1966,8 @@ static void caseEarlyTransportPressure(void)
                 // follows the already submitted pre-Init hold.
                 unsigned expected_pauses  = early + (action == 1 || action == 2);
                 unsigned expected_resumes = action == 2 || action == 3;
-                tunnelPrevDownStreamEst(fixture.next, fixture.main_line);
-                tunnelPrevDownStreamEst(fixture.next, fixture.main_line);
+                tunnelPrevDownstreamEst(fixture.next, fixture.main_line);
+                tunnelPrevDownstreamEst(fixture.next, fixture.main_line);
                 twfRequire(fixture.trace.prev_est == 2, "repeated service Est escaped to a transport");
                 twfRequire(fixture.main_init_count == 1 && transport_pressure.pauses == expected_pauses &&
                                transport_pressure.resumes == expected_resumes,
@@ -1974,14 +1975,14 @@ static void caseEarlyTransportPressure(void)
                 halfduplexserver_lstate_t *main = lineGetState(fixture.main_line, fixture.halfduplex);
                 twfRequire(main->upload_tunnel == upload && main->download_tunnel == download,
                            "main line did not retain both ingress identities");
-                tunnelUpStreamResume(upload, transport_pressure.upload);
+                tunnelUpstreamResume(upload, transport_pressure.upload);
                 twfRequire(transport_pressure.resumes == expected_resumes,
                            "upload write pressure resumed the application");
-                tunnelUpStreamResume(download, transport_pressure.download);
+                tunnelUpstreamResume(download, transport_pressure.download);
                 twfRequire(transport_pressure.resumes == expected_resumes + 1,
                            "download Resume did not reach the primary application");
                 transport_pressure.close_on_pause = true;
-                tunnelUpStreamPause(download, transport_pressure.download);
+                tunnelUpstreamPause(download, transport_pressure.download);
                 twfRequire(fixture.main_line == NULL &&
                                fixture.transport_finish_count == (download == fixture.halfduplex),
                            "application close must defer the surviving sibling");

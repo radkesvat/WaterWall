@@ -23,15 +23,15 @@ enum
 WW_EXPORT tunnel_t    *obfuscatorserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t obfuscatorserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void obfuscatorserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void obfuscatorserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void obfuscatorserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void obfuscatorserverLinestateInitialize(obfuscatorserver_lstate_t *ls, line_t *l);
 void obfuscatorserverLinestateDestroy(tunnel_t *t, line_t *l);
 
-void obfuscatorserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void obfuscatorserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void obfuscatorserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void obfuscatorserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void obfuscatorserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void obfuscatorserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void obfuscatorserverEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf);
 void obfuscatorserverDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf);

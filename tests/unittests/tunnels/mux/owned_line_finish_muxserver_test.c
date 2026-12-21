@@ -55,7 +55,7 @@ static line_t *createServerParent(muxserver_fixture_t *fixture)
 {
     line_t *parent = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, parent);
+    tunnelNextUpstreamInit(fixture->prev, parent);
     return parent;
 }
 
@@ -110,7 +110,7 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
                "failed to create the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
     muxJoinConnection(parent_ls, child_ls);
-    tunnelNextUpStreamInit(fixture->mux, fixture->child_l);
+    tunnelNextUpstreamInit(fixture->mux, fixture->child_l);
     requireLiveChildResources(fixture, 1, "fixture child was not both reserved and armed");
 }
 
@@ -175,7 +175,7 @@ static void caseInternalOwnerFinishKillsChildOnly(void)
     twfRequireEqualU32(parent_ls->children_count, 0, "the closed child must be unlinked from its parent");
     twfRequire(parent_ls->child_next == NULL, "the closed child must be unlinked from the sibling list");
 
-    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelDownStreamFinish");
+    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelDownstreamFinish");
     fixtureTeardown(&fixture);
 }
 
@@ -196,7 +196,7 @@ static void caseParentFinishKillsOwnedChildren(void)
     tunnelCloseFrom(fixture.prev, fixture.parent_l, NULL);
 
     twfRequire(! lineIsAlive(fixture.child_l),
-               "muxserverTunnelUpStreamFinish returned with an owned child line still alive");
+               "muxserverTunnelUpstreamFinish returned with an owned child line still alive");
     twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "the closed child's line state must be destroyed");
 
     // The parent's prev finished us, so the child's still-open next side is the
@@ -207,7 +207,7 @@ static void caseParentFinishKillsOwnedChildren(void)
     twfRequire(! lineIsAlive(fixture.parent_l), "the carrier survived its owner and borrower");
     twfRequireLineStateZeroed(fixture.parent_l, fixture.mux, "the parent's own line state must still be destroyed");
 
-    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelUpStreamFinish");
+    twfRequireOwnedLineReclaimed(fixture.child_l, "muxserverTunnelUpstreamFinish");
 
     fixtureTeardown(&fixture);
 }
@@ -264,7 +264,7 @@ static line_t *createPausedServerChild(muxserver_fixture_t *fixture, muxserver_l
     muxserverArmChildIdle(fixture->mux, child_ls);
     child_ls->paused = true;
     muxJoinConnection(parent_ls, child_ls);
-    tunnelNextUpStreamInit(fixture->mux, child_l);
+    tunnelNextUpstreamInit(fixture->mux, child_l);
     return child_l;
 }
 
@@ -422,7 +422,7 @@ static void casePeerCloseWaitsForOwnedChildResume(bool child_finishes)
                        "peer-close setup did not retain two parent allocation charges");
 
     sbuf_t *close = muxControlFrame(fixture.mux, fixture.parent_l, kTestChildCid, kMuxFlagClose, false);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, close);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, close);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "peer Close forced Payload through child Pause");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "peer Close finished the owned child before its queue drained");
     twfRequire(child_ls->close_state == kMuxChildClosePeerDraining, "peer Close did not publish server drain state");
@@ -434,7 +434,7 @@ static void casePeerCloseWaitsForOwnedChildResume(bool child_finishes)
         fixture.next->fnPayloadU = finishChildDuringQueuedPayload;
     }
     lineRef(fixture.child_l);
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(fixture.child_l), "peer-close completion left the owned child alive");
     twfRequireEqualText(fixture.trace.seq, child_finishes ? "UP" : "UPPF", "server peer-close callback order is wrong");
@@ -504,7 +504,7 @@ static void caseParentLossRegistersAndDrainsOwnedChild(void)
     twfReleaseObservedLine(fixture.parent_l);
     fixture.parent_l = NULL;
     lineRef(fixture.child_l);
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
 
     twfRequire(! lineIsAlive(fixture.child_l), "detached Resume left the owned child alive");
@@ -556,7 +556,7 @@ static void caseParentLossRetainsPausedEmptyOwnedChild(void)
     twfReleaseObservedLine(fixture.parent_l);
     fixture.parent_l = NULL;
     lineRef(fixture.child_l);
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
 
     twfRequire(! lineIsAlive(fixture.child_l), "empty detached owned child survived Resume");
@@ -592,7 +592,7 @@ static void caseDetachedLocalFinishAbortsResidualQueue(void)
                        0,
                        "detached local Finish retained queue-charge accounting");
     requireLiveChildResources(&fixture, 0, "detached local abort did not release slot and timer once");
-    twfRequireOwnedLineReclaimed(fixture.child_l, "detached muxserverTunnelDownStreamFinish");
+    twfRequireOwnedLineReclaimed(fixture.child_l, "detached muxserverTunnelDownstreamFinish");
 
     fixtureTeardown(&fixture);
 }
@@ -608,7 +608,7 @@ static void caseWorkerStopDiscardsDetachedQueue(void)
 
     lineRef(fixture.child_l);
     muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "Resume dispatched detached data after worker quiescence");
 
     muxserver_tstate_t *ts = tunnelGetState(fixture.mux);
@@ -644,7 +644,7 @@ static void caseWorkerStopSettlesDeferredParentLoss(bool timer_refused)
 
     muxserver_lstate_t *parent  = lineGetState(fixture.parent_l, fixture.mux);
     line_t             *sibling = createPausedServerChild(&fixture, parent, kTestChildCid + 1U);
-    tunnelPrevDownStreamResume(fixture.next, sibling);
+    tunnelPrevDownstreamResume(fixture.next, sibling);
     muxTestSettle();
     lineRef(fixture.child_l);
     lineRef(sibling);
@@ -801,7 +801,7 @@ static void casePopulatedDetachedRegistrySupportsEveryRemovalPosition(void)
     size_t              head_charge = bufferqueueGetCharge(&head_ls->pending_child_data);
     muxserver_lstate_t *head_next   = head_ls->detached_next;
     lineRef(head_l);
-    tunnelPrevDownStreamResume(fixture.next, head_l);
+    tunnelPrevDownstreamResume(fixture.next, head_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(head_l), "draining the detached registry head left it alive");
     twfRequireLineStateZeroed(head_l, fixture.mux, "draining the detached registry head retained state");
@@ -889,7 +889,7 @@ static void runMuxserverDetachedByteLimitCase(bool unlimited)
         twfRequire(lineIsAlive(new_child), "zero server detached byte limit rejected the new owned child");
         requireDetachedRegistryLinks(
             registry, 2, 2U * entry_charge, "zero server detached byte limit lost registry accounting");
-        tunnelPrevDownStreamResume(fixture.next, new_child);
+        tunnelPrevDownstreamResume(fixture.next, new_child);
         muxTestSettle();
         twfRequire(! lineIsAlive(new_child), "unlimited detached server child did not drain normally");
         twfRequireLineStateZeroed(new_child, fixture.mux, "unlimited detached server child retained state");
@@ -908,7 +908,7 @@ static void runMuxserverDetachedByteLimitCase(bool unlimited)
     twfReleaseObservedLine(new_parent);
 
     lineRef(fixture.child_l);
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(fixture.child_l), "older detached server child did not drain after limit handling");
     twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "older detached server child retained state");
@@ -944,7 +944,7 @@ static void pauseServerChildAfterFirstPayload(tunnel_t *next, line_t *child_l, s
     if (g_reentrant_pause_mux != NULL)
     {
         g_reentrant_pause_mux = NULL;
-        tunnelPrevDownStreamPause(next, child_l);
+        tunnelPrevDownstreamPause(next, child_l);
     }
 }
 
@@ -982,7 +982,7 @@ static void caseDetachedDrainStopsOnReentrantPause(void)
 
     fixture.next->fnPayloadU = twfNextPayload;
     lineRef(fixture.child_l);
-    tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
+    tunnelPrevDownstreamResume(fixture.next, fixture.child_l);
     muxTestSettle();
 
     twfRequire(! lineIsAlive(fixture.child_l), "second Resume left the detached owned child alive");

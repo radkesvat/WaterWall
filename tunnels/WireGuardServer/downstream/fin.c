@@ -1,7 +1,7 @@
 #include "WireGuardServer/structure.h"
 #include "loggers/network_logger.h"
 
-void wireguardserverTunnelDownStreamFinish(tunnel_t *t, line_t *line)
+void wireguardserverTunnelDownstreamFinish(tunnel_t *t, line_t *line)
 {
     discard t;
     discard line;

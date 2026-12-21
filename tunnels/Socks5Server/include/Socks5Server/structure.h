@@ -129,16 +129,16 @@ WW_EXPORT api_result_t socks5serverTunnelApi(tunnel_t *instance, sbuf_t *message
 void socks5serverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void socks5serverTunnelOnPrepare(tunnel_t *t);
 
-void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void socks5serverTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void socks5serverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void socks5serverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void socks5serverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void socks5serverTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void socks5serverTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void socks5serverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void socks5serverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void socks5serverTunnelDownstreamResume(tunnel_t *t, line_t *l);

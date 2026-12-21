@@ -43,10 +43,10 @@ static void nextInit(tunnel_t *t, line_t *l)
     require(l == fixture->line, "wrong backend line");
     ++fixture->next_init;
     if (fixture->resume_in_init)
-        tunnelNextUpStreamResume(fixture->prev, l);
+        tunnelNextUpstreamResume(fixture->prev, l);
     if (fixture->close_during_init == 1)
     {
-        tunnelUpStreamPause(fixture->prev, l);
+        tunnelUpstreamPause(fixture->prev, l);
         require(lineIsAlive(l) && ! lineCanStartWork(l, fixture->prev), "owner loss did not wait for Init");
     }
     else if (fixture->close_during_init == 2)
@@ -59,7 +59,7 @@ static void nextInit(tunnel_t *t, line_t *l)
         sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
         sbufSetLength(buf, 1);
         sbufGetMutablePtr(buf)[0] = 'y';
-        tunnelNextUpStreamPayload(fixture->prev, l, buf);
+        tunnelNextUpstreamPayload(fixture->prev, l, buf);
         require(fixture->next_payload == 0, "nested input escaped the opening FIFO during Init");
     }
 }
@@ -129,18 +129,18 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
     f->next = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->server != NULL && f->next != NULL, "failed to create test tunnels");
     f->prev->fnPauseU     = ownerAbort;
-    f->prev->fnFinD       = prevFinish;
-    f->server->fnInitU    = preconnectserverTunnelUpStreamInit;
-    f->server->fnFinU     = preconnectserverTunnelUpStreamFinish;
-    f->server->fnFinD     = preconnectserverTunnelDownStreamFinish;
-    f->server->fnPayloadU = preconnectserverTunnelUpStreamPayload;
-    f->server->fnPauseU   = preconnectserverTunnelUpStreamPause;
+    f->prev->fnFinishD    = prevFinish;
+    f->server->fnInitU    = preconnectserverTunnelUpstreamInit;
+    f->server->fnFinishU  = preconnectserverTunnelUpstreamFinish;
+    f->server->fnFinishD  = preconnectserverTunnelDownstreamFinish;
+    f->server->fnPayloadU = preconnectserverTunnelUpstreamPayload;
+    f->server->fnPauseU   = preconnectserverTunnelUpstreamPause;
     f->next->fnInitU      = nextInit;
     f->next->fnPauseU     = nextPause;
-    f->server->fnResumeU  = preconnectserverTunnelUpStreamResume;
+    f->server->fnResumeU  = preconnectserverTunnelUpstreamResume;
     f->next->fnResumeU    = nextResume;
     f->next->fnPayloadU   = nextPayload;
-    f->next->fnFinU       = nextFinish;
+    f->next->fnFinishU    = nextFinish;
     tunnelBind(f->prev, f->server);
     tunnelBind(f->server, f->next);
     tunnel_t *path[]                 = {f->prev, f->server, f->next};
@@ -150,7 +150,7 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
     if (! initialize)
         return;
-    tunnelNextUpStreamInit(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
     require(lineIsAlive(f->line) && ! lineState()->gate.opened && lineState()->idle_handle != NULL && f->next_init == 0,
             "server did not install its first-payload deadline");
 }
@@ -165,14 +165,14 @@ static void sendFirst(void)
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture->line));
     sbufSetLength(buf, 4);
     memorySet(sbufGetMutablePtr(buf), 'x', 4);
-    tunnelNextUpStreamPayload(fixture->prev, fixture->line, buf);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->line, buf);
 }
 
 static void sendEmpty(void)
 {
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture->line));
     sbufSetLength(buf, 0);
-    tunnelNextUpStreamPayload(fixture->prev, fixture->line, buf);
+    tunnelNextUpstreamPayload(fixture->prev, fixture->line, buf);
 }
 
 static void ownerClose(void)
@@ -228,7 +228,7 @@ static void testEmptyBeforeFirstByte(void)
     deadline_fixture_t f;
     setup(&f);
     const uint64_t deadline = lineState()->idle_handle->expire_at_ms;
-    tunnelNextUpStreamPause(f.prev, f.line);
+    tunnelNextUpstreamPause(f.prev, f.line);
     fake_now_us = (deadline - 1U) * 1000U;
     sendEmpty();
     require(lineIsAlive(f.line) && f.next_init == 0 && f.next_pause == 0 && ! lineState()->gate.opened &&
@@ -247,19 +247,19 @@ static void testStartupPressure(bool in_init)
     deadline_fixture_t f;
     setup(&f);
     f.resume_in_init = in_init;
-    tunnelNextUpStreamPause(f.prev, f.line);
-    tunnelNextUpStreamPause(f.prev, f.line);
+    tunnelNextUpstreamPause(f.prev, f.line);
+    tunnelNextUpstreamPause(f.prev, f.line);
     if (! in_init)
-        tunnelNextUpStreamResume(f.prev, f.line);
+        tunnelNextUpstreamResume(f.prev, f.line);
     sendFirst();
     require(f.next_pause == in_init && f.next_resume == in_init && f.next_payload == 4,
             "wrong early pressure after opening");
     if (in_init)
     {
-        tunnelNextUpStreamPause(f.prev, f.line);
-        tunnelNextUpStreamPause(f.prev, f.line);
-        tunnelNextUpStreamResume(f.prev, f.line);
-        tunnelNextUpStreamResume(f.prev, f.line);
+        tunnelNextUpstreamPause(f.prev, f.line);
+        tunnelNextUpstreamPause(f.prev, f.line);
+        tunnelNextUpstreamResume(f.prev, f.line);
+        tunnelNextUpstreamResume(f.prev, f.line);
         require(f.next_pause == 3 && f.next_resume == 3, "transparent forwarding suppressed repeated pressure");
     }
     teardown();
@@ -285,7 +285,7 @@ static void testFreshDeadlineOnExistingTable(void)
     state()->initial_idle_timeout_ms = 25;
     /* A long callback left the owner loop's cached time older than the entire wait. */
     fake_now_us = wloopNowLoopRunTime(f.env.loop) + 35000U;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     require(lineState()->idle_handle != NULL &&
                 lineState()->idle_handle->expire_at_ms == fake_now_us / 1000U + state()->initial_idle_timeout_ms,
             "first-byte timeout started from a stale loop timestamp");
@@ -348,7 +348,7 @@ static void testLateInit(bool have_table)
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
     }
     require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before Init");
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 && ! lineState()->gate.opened &&
                 lineState()->idle_handle != NULL && ! wloopIsQuiescing(f.env.loop),
             "stop request revoked a waiting Init before the owner quiesced");
@@ -425,7 +425,7 @@ static void testRejectedInit(bool quiescing)
     }
     else
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && state()->waiting_lines[0] == NULL,
             "refused Init left an expiry item or opened a backend");
     teardown();

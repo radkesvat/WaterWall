@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetstostreamTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void packetstostreamTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
 
     discard t;

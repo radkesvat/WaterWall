@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
 

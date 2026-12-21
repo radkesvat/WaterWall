@@ -2,7 +2,7 @@
 
 #include "../../Internals/AuthenticationCommon/stream.h"
 
-void authenticationclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     authenticationclient_lstate_t *ls = lineGetState(l, t);
     const uint32_t                 max_message =

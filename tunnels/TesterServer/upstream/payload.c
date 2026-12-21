@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
     if (ts->upstream_affinity != NULL)
@@ -10,10 +10,10 @@ void testerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         packetAffinityForward(ts->upstream_affinity, l, buf);
         return;
     }
-    testerserverTunnelUpStreamPayloadAfterAffinity(t, l, buf);
+    testerserverTunnelUpstreamPayloadAfterAffinity(t, l, buf);
 }
 
-void testerserverTunnelUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
+void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
     testerserver_tstate_t *ts = tunnelGetState(t);

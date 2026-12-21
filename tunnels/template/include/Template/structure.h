@@ -28,17 +28,17 @@ void templateTunnelOnPrepair(tunnel_t *t);
 void templateTunnelOnStart(tunnel_t *t);
 void templateTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void templateTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void templateTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void templateTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void templateTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void templateTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void templateTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void templateTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void templateTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void templateTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void templateTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void templateTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void templateTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void templateTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void templateTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void templateTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void templateTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void templateTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void templateTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void templateTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void templateTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void templateLinestateInitialize(template_lstate_t *ls);
 void templateLinestateDestroy(tunnel_t *t, line_t *l);

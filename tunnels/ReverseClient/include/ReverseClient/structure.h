@@ -8,14 +8,14 @@ typedef struct reverseclient_pair_s reverseclient_pair_t;
 
 typedef struct reverseclient_worker_state_s
 {
-    reverseclient_pair_t *owned_pairs;
-    tunnel_feedback_t     open_feedback; // One Init or handshake outcome, never waits for remote Est.
-    local_idle_table_t   *spare_deadlines;
-    wtimer_t             *retry_timer;
-    uint32_t              unused_count;
-    uint32_t              connecting_count; // Includes queued opens until dispatch or cancellation.
-    uint32_t              retry_base_ms;    // Zero during normal refill.
-    bool                  stopping;
+    reverseclient_pair_t  *owned_pairs;
+    tunnel_feedback_wait_t open_feedback; // One Init or handshake outcome, never waits for remote Est.
+    local_idle_table_t    *spare_deadlines;
+    wtimer_t              *retry_timer;
+    uint32_t               unused_count;
+    uint32_t               connecting_count; // Includes queued opens until dispatch or cancellation.
+    uint32_t               retry_base_ms;    // Zero during normal refill.
+    bool                   stopping;
 } reverseclient_worker_state_t;
 
 typedef struct reverseclient_tstate_s
@@ -61,14 +61,14 @@ typedef struct reverseclient_activation_s
 
 struct reverseclient_pair_s
 {
-    reverseclient_pair_t *next;
-    reverseclient_pair_t *prev;
-    local_idle_item_t    *idle_handle;
-    wloop_deferred_t      wake;
-    tunnel_feedback_t     delivery;
-    close_drain_t         drain;
-    unsigned              refs;
-    bool                  closing;
+    reverseclient_pair_t  *next;
+    reverseclient_pair_t  *prev;
+    local_idle_item_t     *idle_handle;
+    wloop_deferred_t       wake;
+    tunnel_feedback_wait_t delivery;
+    close_drain_t          drain;
+    unsigned               refs;
+    bool                   closing;
 
     tunnel_t                       *t;
     line_t                         *transport_line;
@@ -120,13 +120,13 @@ void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_
 void reverseclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void reverseclientVerifyDrained(const reverseclient_tstate_t *ts);
 
-void reverseclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
+void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 
-void reverseclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void reverseclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void reverseclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void reverseclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void reverseclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);

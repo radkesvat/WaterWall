@@ -26,7 +26,7 @@ enum
 {
     kInit,
     kEst,
-    kFin,
+    kFinish,
     kPause,
     kResume,
     kPayload
@@ -61,8 +61,8 @@ RECORD_EVENT(recordInitU, kInit, true)
 RECORD_EVENT(recordInitD, kInit, false)
 RECORD_EVENT(recordEstU, kEst, true)
 RECORD_EVENT(recordEstD, kEst, false)
-RECORD_EVENT(recordFinU, kFin, true)
-RECORD_EVENT(recordFinD, kFin, false)
+RECORD_EVENT(recordFinishU, kFinish, true)
+RECORD_EVENT(recordFinishD, kFinish, false)
 RECORD_EVENT(recordPauseU, kPause, true)
 RECORD_EVENT(recordPauseD, kPause, false)
 RECORD_EVENT(recordResumeU, kResume, true)
@@ -92,8 +92,8 @@ static void installRecorders(tunnel_t *t)
     t->fnInitD    = recordInitD;
     t->fnEstU     = recordEstU;
     t->fnEstD     = recordEstD;
-    t->fnFinU     = recordFinU;
-    t->fnFinD     = recordFinD;
+    t->fnFinishU  = recordFinishU;
+    t->fnFinishD  = recordFinishD;
     t->fnPauseU   = recordPauseU;
     t->fnPauseD   = recordPauseD;
     t->fnResumeU  = recordResumeU;
@@ -113,8 +113,8 @@ static sbuf_t *makePayload(void)
 
 static void requireAllEnabled(const line_t *line, const char *message)
 {
-    for (size_t word = 0; word < ARRAY_SIZE(line->active_tunnels_mask); ++word)
-        require(line->active_tunnels_mask[word] == UINT64_MAX, message);
+    for (size_t word = 0; word < ARRAY_SIZE(line->enabled_tunnels_mask); ++word)
+        require(line->enabled_tunnels_mask[word] == UINT64_MAX, message);
 }
 
 static void requireOnlyCreator(line_t *line, tunnel_t **path, tunnel_t *owner)
@@ -134,7 +134,7 @@ static void testSingleParticipant(tunnel_t **path)
         requireOnlyCreator(line, path, path[i]);
         require(lineHasParticipants(line) && lineIsAlive(line), "sole creator missed by participant scan");
         tunnelCloseFrom(path[i], line, NULL);
-        require(! tunnelIsActiveForLine(path[i], line), "retired creator became fresh");
+        require(! tunnelIsEnabledForLine(path[i], line), "retired creator became fresh");
         twfReleaseObservedLine(line);
     }
 }
@@ -142,15 +142,15 @@ static void testSingleParticipant(tunnel_t **path)
 static void requireOnlyBypassed(const line_t *line, tunnel_t **tunnels, const bool *bypassed)
 {
     for (unsigned i = 0; i < kMaxChainLen; ++i)
-        require(tunnelIsActiveForLine(tunnels[i], line) == ! bypassed[i],
+        require(tunnelIsEnabledForLine(tunnels[i], line) == ! bypassed[i],
                 "bypassing one tunnel changed another index or mask word");
-    for (unsigned word = 0; word < ARRAY_SIZE(line->active_tunnels_mask); ++word)
+    for (unsigned word = 0; word < ARRAY_SIZE(line->enabled_tunnels_mask); ++word)
     {
         uint64_t expected = UINT64_MAX;
         for (unsigned bit = 0; bit < 64 && word * 64 + bit < kMaxChainLen; ++bit)
             if (bypassed[word * 64 + bit])
                 expected &= ~(UINT64_C(1) << bit);
-        require(line->active_tunnels_mask[word] == expected, "bypass cleared the wrong mask word or bit");
+        require(line->enabled_tunnels_mask[word] == expected, "bypass cleared the wrong mask word or bit");
     }
 }
 
@@ -162,21 +162,21 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
         TunnelFlowRoutineInit neighbor[2];
         TunnelFlowRoutineInit defaults[2];
     } events[] = {
-        {{tunnelDownStreamInit, tunnelUpStreamInit},
-         {tunnelPrevDownStreamInit, tunnelNextUpStreamInit},
-         {NULL, tunnelDefaultUpStreamInit}},
-        {{tunnelDownStreamEst, tunnelUpStreamEst},
-         {tunnelPrevDownStreamEst, tunnelNextUpStreamEst},
-         {tunnelDefaultDownStreamEst, NULL}},
-        {{tunnelDownStreamFin, tunnelUpStreamFin},
-         {tunnelPrevDownStreamFinish, tunnelNextUpStreamFinish},
-         {tunnelDefaultDownStreamFinish, tunnelDefaultUpStreamFin}},
-        {{tunnelDownStreamPause, tunnelUpStreamPause},
-         {tunnelPrevDownStreamPause, tunnelNextUpStreamPause},
-         {tunnelDefaultDownStreamPause, tunnelDefaultUpStreamPause}},
-        {{tunnelDownStreamResume, tunnelUpStreamResume},
-         {tunnelPrevDownStreamResume, tunnelNextUpStreamResume},
-         {tunnelDefaultDownStreamResume, tunnelDefaultUpStreamResume}},
+        {{tunnelDownstreamInit, tunnelUpstreamInit},
+         {tunnelPrevDownstreamInit, tunnelNextUpstreamInit},
+         {NULL, tunnelDefaultUpstreamInit}},
+        {{tunnelDownstreamEst, tunnelUpstreamEst},
+         {tunnelPrevDownstreamEst, tunnelNextUpstreamEst},
+         {tunnelDefaultDownstreamEst, NULL}},
+        {{tunnelDownstreamFinish, tunnelUpstreamFinish},
+         {tunnelPrevDownstreamFinish, tunnelNextUpstreamFinish},
+         {tunnelDefaultDownstreamFinish, tunnelDefaultUpstreamFinish}},
+        {{tunnelDownstreamPause, tunnelUpstreamPause},
+         {tunnelPrevDownstreamPause, tunnelNextUpstreamPause},
+         {tunnelDefaultDownstreamPause, tunnelDefaultUpstreamPause}},
+        {{tunnelDownstreamResume, tunnelUpstreamResume},
+         {tunnelPrevDownstreamResume, tunnelNextUpstreamResume},
+         {tunnelDefaultDownstreamResume, tunnelDefaultUpstreamResume}},
     };
     expected_line = line;
     for (unsigned up = 0; up < 2; ++up)
@@ -195,11 +195,11 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
                 {
                     sbuf_t *buf = makePayload();
                     if (mode == 0)
-                        (up ? tunnelUpStreamPayload : tunnelDownStreamPayload)(initial, line, buf);
+                        (up ? tunnelUpstreamPayload : tunnelDownstreamPayload)(initial, line, buf);
                     else if (mode == 1)
-                        (up ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload)(sender, line, buf);
+                        (up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(sender, line, buf);
                     else if (mode == 2)
-                        (up ? tunnelDefaultUpStreamPayload : tunnelDefaultDownStreamPayload)(sender, line, buf);
+                        (up ? tunnelDefaultUpstreamPayload : tunnelDefaultDownstreamPayload)(sender, line, buf);
                     else
                     {
                         context_t context = {.line = line, .payload = buf};
@@ -222,7 +222,7 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
                     context_t context = {.line   = line,
                                          .init   = event == kInit,
                                          .est    = event == kEst,
-                                         .fin    = event == kFin,
+                                         .finish = event == kFinish,
                                          .pause  = event == kPause,
                                          .resume = event == kResume};
                     (up ? contextApplyOnTunnelU : contextApplyOnTunnelD)(&context, initial);
@@ -275,7 +275,7 @@ static bool visitForwardingTunnel(tunnel_t *t, line_t *line, unsigned event, boo
     require(forwarding_visits < kMaxChainLen, "full active path delivered too many callbacks");
     unsigned position = upstream ? forwarding_visits : kMaxChainLen - 1 - forwarding_visits;
     require(t == forwarding_path[position], "full active path skipped or reordered an enabled tunnel");
-    require(tunnelIsActiveForLine(t, line), "full active path reached a disabled tunnel");
+    require(tunnelIsEnabledForLine(t, line), "full active path reached a disabled tunnel");
     return ++forwarding_visits == kMaxChainLen;
 }
 
@@ -290,16 +290,16 @@ static bool visitForwardingTunnel(tunnel_t *t, line_t *line, unsigned event, boo
         next(t, line);                                                                                                 \
     }
 
-FORWARD_EVENT(forwardInitU, kInit, true, tunnelNextUpStreamInit)
-FORWARD_EVENT(forwardInitD, kInit, false, tunnelPrevDownStreamInit)
-FORWARD_EVENT(forwardEstU, kEst, true, tunnelNextUpStreamEst)
-FORWARD_EVENT(forwardEstD, kEst, false, tunnelPrevDownStreamEst)
-FORWARD_EVENT(forwardFinU, kFin, true, tunnelNextUpStreamFinish)
-FORWARD_EVENT(forwardFinD, kFin, false, tunnelPrevDownStreamFinish)
-FORWARD_EVENT(forwardPauseU, kPause, true, tunnelNextUpStreamPause)
-FORWARD_EVENT(forwardPauseD, kPause, false, tunnelPrevDownStreamPause)
-FORWARD_EVENT(forwardResumeU, kResume, true, tunnelNextUpStreamResume)
-FORWARD_EVENT(forwardResumeD, kResume, false, tunnelPrevDownStreamResume)
+FORWARD_EVENT(forwardInitU, kInit, true, tunnelNextUpstreamInit)
+FORWARD_EVENT(forwardInitD, kInit, false, tunnelPrevDownstreamInit)
+FORWARD_EVENT(forwardEstU, kEst, true, tunnelNextUpstreamEst)
+FORWARD_EVENT(forwardEstD, kEst, false, tunnelPrevDownstreamEst)
+FORWARD_EVENT(forwardFinishU, kFinish, true, tunnelNextUpstreamFinish)
+FORWARD_EVENT(forwardFinishD, kFinish, false, tunnelPrevDownstreamFinish)
+FORWARD_EVENT(forwardPauseU, kPause, true, tunnelNextUpstreamPause)
+FORWARD_EVENT(forwardPauseD, kPause, false, tunnelPrevDownstreamPause)
+FORWARD_EVENT(forwardResumeU, kResume, true, tunnelNextUpstreamResume)
+FORWARD_EVENT(forwardResumeD, kResume, false, tunnelPrevDownstreamResume)
 
 static void forwardPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
 {
@@ -308,7 +308,7 @@ static void forwardPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream
         recordPayload(t, line, buf, upstream);
         return;
     }
-    (upstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload)(t, line, buf);
+    (upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(t, line, buf);
 }
 
 static void forwardPayloadU(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -330,8 +330,8 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
         path[i]->fnInitD    = forwardInitD;
         path[i]->fnEstU     = forwardEstU;
         path[i]->fnEstD     = forwardEstD;
-        path[i]->fnFinU     = forwardFinU;
-        path[i]->fnFinD     = forwardFinD;
+        path[i]->fnFinishU  = forwardFinishU;
+        path[i]->fnFinishD  = forwardFinishD;
         path[i]->fnPauseU   = forwardPauseU;
         path[i]->fnPauseD   = forwardPauseD;
         path[i]->fnResumeU  = forwardResumeU;
@@ -340,11 +340,11 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
         path[i]->fnPayloadD = forwardPayloadD;
     }
     const TunnelFlowRoutineInit events[][2] = {
-        {tunnelDownStreamInit, tunnelUpStreamInit},
-        {tunnelDownStreamEst, tunnelUpStreamEst},
-        {tunnelDownStreamFin, tunnelUpStreamFin},
-        {tunnelDownStreamPause, tunnelUpStreamPause},
-        {tunnelDownStreamResume, tunnelUpStreamResume},
+        {tunnelDownstreamInit, tunnelUpstreamInit},
+        {tunnelDownstreamEst, tunnelUpstreamEst},
+        {tunnelDownstreamFinish, tunnelUpstreamFinish},
+        {tunnelDownstreamPause, tunnelUpstreamPause},
+        {tunnelDownstreamResume, tunnelUpstreamResume},
     };
     line_t *line = tunnelchainGetWorkerPacketLine(chain, 0);
     for (unsigned up = 0; up < 2; ++up)
@@ -357,15 +357,15 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
             expected_upstream = up != 0;
             forwarding_visits = deliveries = 0;
             if (event == kPayload)
-                (up ? tunnelUpStreamPayload
-                    : tunnelDownStreamPayload)(path[up ? 0 : kMaxChainLen - 1], line, makePayload());
+                (up ? tunnelUpstreamPayload
+                    : tunnelDownstreamPayload)(path[up ? 0 : kMaxChainLen - 1], line, makePayload());
             else
                 events[event][up](path[up ? 0 : kMaxChainLen - 1], line);
             require(forwarding_visits == kMaxChainLen && deliveries == 1,
                     "full active path did not visit all 256 tunnels");
             twfRequirePacketHold(line);
             requireAllEnabled(line, "full active path disabled a tunnel");
-            require(atomicLoadU32Relaxed(&line->refc) == 1, "full packet traversal leaked a reference");
+            require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "full packet traversal leaked a reference");
         }
     }
     /* The creator is already attached. Drive all 255 receivers through
@@ -378,12 +378,12 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
     expected_upstream = true;
     forwarding_visits = 1;
     deliveries        = 0;
-    tunnelNextUpStreamInit(path[0], flow);
+    tunnelNextUpstreamInit(path[0], flow);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
-        require(lineTunnelIsAttached(flow, path[i]) && tunnelIsActiveForLine(path[i], flow),
+        require(lineTunnelIsAttached(flow, path[i]) && tunnelIsEnabledForLine(path[i], flow),
                 "Init failed to activate a normal participant");
     expected_tunnel   = path[0];
-    expected_event    = kFin;
+    expected_event    = kFinish;
     expected_upstream = false;
     forwarding_visits = 1;
     deliveries        = 0;
@@ -391,7 +391,7 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
     require(! lineIsAlive(flow) && forwarding_visits == kMaxChainLen && deliveries == 1,
             "full normal close did not retire the chain");
     for (unsigned i = 0; i < kMaxChainLen; ++i)
-        require(! lineTunnelIsAttached(flow, path[i]) && ! tunnelIsActiveForLine(path[i], flow),
+        require(! lineTunnelIsAttached(flow, path[i]) && ! tunnelIsEnabledForLine(path[i], flow),
                 "Finish left a live or fresh slot");
     twfReleaseObservedLine(flow);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
@@ -400,7 +400,7 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
 
 static void establishDuringInit(tunnel_t *t, line_t *line)
 {
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 
 static void acceptInit(tunnel_t *t, line_t *line)
@@ -408,18 +408,11 @@ static void acceptInit(tunnel_t *t, line_t *line)
     require(lineTunnelIsAttached(line, t), "tail did not attach on Init");
 }
 
-static void markEstablished(tunnel_t *t, line_t *line)
-{
-    record(t, line, kEst, false);
-    lineMarkEstablished(line);
-}
-
 static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
 {
     line_t *line = tunnelchainGetWorkerPacketLine(chain, getCurrentWorkerWID());
-    require(! lineIsEstablished(line), "new line was already established");
-    path[0]->fnEstD   = markEstablished; // Model a listener consuming transport notifications.
-    path[1]->fnEstD   = tunnelDefaultDownStreamEst;
+    path[0]->fnEstD   = recordEstD;
+    path[1]->fnEstD   = tunnelDefaultDownstreamEst;
     expected_tunnel   = path[0];
     expected_line     = line;
     expected_event    = kEst;
@@ -430,8 +423,8 @@ static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
         if (notification == 2)
             tunnelBypassLine(path[1], line);
         deliveries = 0;
-        tunnelPrevDownStreamEst(path[2], line);
-        require(deliveries == 1 && lineIsEstablished(line), "repeated Est was lost or changed establishment");
+        tunnelPrevDownstreamEst(path[2], line);
+        require(deliveries == 1, "repeated Est did not reach the listener exactly once");
     }
 
     installRecorders(path[0]);
@@ -454,12 +447,12 @@ static void checkAdvisoryPauseResume(line_t *line, tunnel_t *owner, tunnel_t *ta
             tunnel_t *sender  = expected_upstream ? owner : tail;
             deliveries        = 0;
             if (events[i] == kPayload)
-                (expected_upstream ? tunnelNextUpStreamPayload
-                                   : tunnelPrevDownStreamPayload)(sender, line, makePayload());
+                (expected_upstream ? tunnelNextUpstreamPayload
+                                   : tunnelPrevDownstreamPayload)(sender, line, makePayload());
             else if (events[i] == kPause)
-                (up ? tunnelNextUpStreamPause : tunnelPrevDownStreamPause)(sender, line);
+                (up ? tunnelNextUpstreamPause : tunnelPrevDownstreamPause)(sender, line);
             else
-                (up ? tunnelNextUpStreamResume : tunnelPrevDownStreamResume)(sender, line);
+                (up ? tunnelNextUpstreamResume : tunnelPrevDownstreamResume)(sender, line);
             require(deliveries == 1, "transparent defaults lost an advisory signal or payload");
         }
     }
@@ -470,12 +463,12 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
     line_t *line = tunnelchainGetWorkerPacketLine(chain, getCurrentWorkerWID());
     for (unsigned i = 1; i <= 2; ++i)
     {
-        path[i]->fnPauseU   = tunnelDefaultUpStreamPause;
-        path[i]->fnPauseD   = tunnelDefaultDownStreamPause;
-        path[i]->fnResumeU  = tunnelDefaultUpStreamResume;
-        path[i]->fnResumeD  = tunnelDefaultDownStreamResume;
-        path[i]->fnPayloadU = tunnelDefaultUpStreamPayload;
-        path[i]->fnPayloadD = tunnelDefaultDownStreamPayload;
+        path[i]->fnPauseU   = tunnelDefaultUpstreamPause;
+        path[i]->fnPauseD   = tunnelDefaultDownstreamPause;
+        path[i]->fnResumeU  = tunnelDefaultUpstreamResume;
+        path[i]->fnResumeD  = tunnelDefaultDownstreamResume;
+        path[i]->fnPayloadU = tunnelDefaultUpstreamPayload;
+        path[i]->fnPayloadD = tunnelDefaultDownstreamPayload;
     }
 
     checkAdvisoryPauseResume(line, path[0], path[3]);
@@ -486,7 +479,7 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
 
 static void releaseRelay(tunnel_t *t, line_t *line)
 {
-    require(line == transparent_line && lineTunnelIsAttached(line, t) && tunnelIsActiveForLine(t, line) &&
+    require(line == transparent_line && lineTunnelIsAttached(line, t) && tunnelIsEnabledForLine(t, line) &&
                 ! lineCanStartWork(line, t),
             "cleanup ran after retirement or with protocol admission open");
     uint8_t *state = lineGetState(line, t);
@@ -505,7 +498,7 @@ static void relayInit(tunnel_t *t, line_t *line)
         return; // On the companion line this same instance remains an active endpoint.
     if (t->lstate_size != 0)
         memorySet(lineGetState(line, t), 0xA5, t->lstate_size);
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
     tunnelMakeTransparent(t, line, releaseRelay);
 }
 
@@ -516,11 +509,11 @@ static void testTransparentRoute(tunnel_t **path)
     for (unsigned i = 1; i + 1 < kMaxChainLen; ++i)
         path[i]->fnInitU = relayInit;
     tail->fnInitU = establishDuringInit;
-    owner->fnEstD = markEstablished;
+    owner->fnEstD = recordEstD;
 
     line_t *other = lineCreateForTunnel(owner, 0);
     lineRef(other);
-    tunnelNextUpStreamInit(owner, other);
+    tunnelNextUpstreamInit(owner, other);
 
     uintptr_t previous = 0;
     for (unsigned up = 0; up < 2; ++up)
@@ -538,8 +531,8 @@ static void testTransparentRoute(tunnel_t **path)
         expected_event    = kEst;
         expected_upstream = false;
         relay_cleanups = deliveries = 0;
-        tunnelNextUpStreamInit(owner, line);
-        require(deliveries == 1 && lineIsEstablished(line), "Est queued before transition missed the owner");
+        tunnelNextUpstreamInit(owner, line);
+        require(deliveries == 1, "Est queued before transition missed the owner");
         require(relay_cleanups == kMaxChainLen - 2, "wrong relay cleanup count during Init");
         // A companion of this route must not inherit its attachments or disabled protocols.
         line_t *companion = twfObservedLine(tail);
@@ -561,29 +554,29 @@ static void testTransparentRoute(tunnel_t **path)
         for (unsigned i = 0; i < 2; ++i)
         {
             deliveries = 0;
-            tunnelPrevDownStreamEst(tail, line);
+            tunnelPrevDownstreamEst(tail, line);
             require(deliveries == 1, "transparent relay lost a repeated Est");
         }
         checkAdvisoryPauseResume(line, owner, tail);
-        require(linePendingDispatchCount(line) == 0 && line->lifetime_holds == 0, "line failed to go idle");
+        require(lineRunnableEventCount(line) == 0 && line->lifetime_holds == 0, "line failed to go idle");
 
         expected_line     = other;
         expected_tunnel   = path[1];
         expected_event    = kPayload;
         expected_upstream = true;
         deliveries        = 0;
-        tunnelNextUpStreamPayload(owner, other, makePayload());
+        tunnelNextUpstreamPayload(owner, other, makePayload());
         require(deliveries == 1 && lineCanStartWork(other, path[1]), "transparency changed another line");
         checkAdvisoryPauseResume(line, owner, tail);
 
         expected_tunnel   = up ? tail : owner;
-        expected_event    = kFin;
+        expected_event    = kFinish;
         expected_upstream = up != 0;
         deliveries        = 0;
         tunnelCloseFrom(up ? owner : tail, line, NULL);
         require(deliveries == 1 && relay_cleanups == kMaxChainLen - 2, "Finish lost a hop or repeated cleanup");
         for (unsigned i = 0; i < kMaxChainLen; ++i)
-            require(! lineTunnelIsAttached(line, path[i]) && ! tunnelIsActiveForLine(path[i], line),
+            require(! lineTunnelIsAttached(line, path[i]) && ! tunnelIsEnabledForLine(path[i], line),
                     "Finish left an attachment or restored a protocol");
         transparent_line = NULL;
         twfReleaseObservedLine(line);
@@ -592,7 +585,7 @@ static void testTransparentRoute(tunnel_t **path)
 
     expected_line     = other;
     expected_tunnel   = path[1];
-    expected_event    = kFin;
+    expected_event    = kFinish;
     expected_upstream = true;
     deliveries        = 0;
     tunnelCloseFrom(owner, other, NULL);
@@ -609,7 +602,7 @@ static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t
     if (! packet)
     {
         t->fnInitU = acceptInit;
-        tunnelNextUpStreamInit(t->prev, line);
+        tunnelNextUpstreamInit(t->prev, line);
     }
     uint8_t *state = lineGetState(line, t);
     require(t->lstate_offset != 0 && t->lstate_size == 64, "fixture must exercise an offset and aligned padding");
@@ -644,7 +637,7 @@ static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t
     if (packet)
     {
         tunnelBypassLine(t, line);
-        require(! tunnelIsActiveForLine(t, line), "destroyed packet state could not be bypassed");
+        require(! tunnelIsEnabledForLine(t, line), "destroyed packet state could not be bypassed");
     }
     else
     {
@@ -705,8 +698,8 @@ static void pauseCompanion(tunnel_t *t, line_t *line)
 {
     if (line == finishing_line)
     {
-        tunnelPrevDownStreamPause(t, companion_line);
-        require(deliveries == 0 && linePendingDispatchCount(companion_line) == 1,
+        tunnelPrevDownstreamPause(t, companion_line);
+        require(deliveries == 0 && lineRunnableEventCount(companion_line) == 1,
                 "a companion interrupted received Finish");
     }
 }
@@ -729,13 +722,13 @@ static void testFinishQueuesCompanion(tunnel_t **path, line_t *line)
     companion_line = lineCreateForTunnel(path[1], 0);
     lineRef(line);
     lineRef(companion_line);
-    path[1]->fnInitU  = tunnelNextUpStreamInit;
-    path[1]->fnFinU   = tunnelNextUpStreamFinish;
+    path[1]->fnInitU   = tunnelNextUpstreamInit;
+    path[1]->fnFinishU = tunnelNextUpstreamFinish;
     path[1]->fnPauseD = closeAfterCompanionFinish;
     path[2]->fnInitU  = acceptInit;
-    path[2]->fnFinU   = pauseCompanion;
-    tunnelNextUpStreamInit(path[1], companion_line);
-    tunnelNextUpStreamInit(path[0], line);
+    path[2]->fnFinishU = pauseCompanion;
+    tunnelNextUpstreamInit(path[1], companion_line);
+    tunnelNextUpstreamInit(path[0], line);
     expected_tunnel   = path[1];
     expected_line     = companion_line;
     expected_event    = kPause;
@@ -767,7 +760,7 @@ static void attemptManagedDisposal(tunnel_t *owner, line_t *line)
     // The creator still identifies this as a managed lifetime.
     if (line->creator != owner || lineHasParticipants(line) || line->lifetime_holds != 1)
         _Exit(25);
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     _Exit(24);
 }
 
@@ -781,7 +774,7 @@ static void loseTemporaryHold(tunnel_t *owner, line_t *line)
 
 static void testTemporaryHoldGuards(tunnel_t *owner, line_t *line)
 {
-    require(lineCanStartWork(line, owner) && ! linePendingDispatchCount(line) && line->lifetime_holds == 0,
+    require(lineCanStartWork(line, owner) && ! lineRunnableEventCount(line) && line->lifetime_holds == 0,
             "hold tests need an eligible inline delivery");
     const struct
     {
@@ -801,7 +794,7 @@ static void testTemporaryHoldGuards(tunnel_t *owner, line_t *line)
         {
             owner->fnPauseD      = cases[i].callback;
             line->lifetime_holds = cases[i].holds;
-            tunnelDownStreamPause(owner, line);
+            tunnelDownstreamPause(owner, line);
             _Exit(24);
         }
         int status;
@@ -811,7 +804,7 @@ static void testTemporaryHoldGuards(tunnel_t *owner, line_t *line)
 
 static void requireCreatorRejected(line_t *line, tunnel_t *unused, const char *message)
 {
-    require(! lineTunnelIsAttached(line, unused) && tunnelIsActiveForLine(unused, line),
+    require(! lineTunnelIsAttached(line, unused) && tunnelIsEnabledForLine(unused, line),
             "replacement must target a fresh slot");
     pid_t child = fork();
     require(child >= 0, "could not fork creator registration test");
@@ -839,35 +832,35 @@ static void testSelectedCreatorRetirement(void)
     tunnelBindDown(owner, chosen);
     owner->fnPauseD       = closeOnPause;
     chosen->fnInitU       = acceptInit;
-    chosen->fnFinU        = recordFinU;
+    chosen->fnFinishU     = recordFinishU;
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {owner, unused, chosen}, 3, false);
     line_t         *line  = twfObservedLine(owner);
-    tunnelSelectUpStreamInit(owner, line, chosen);
+    tunnelSelectUpstreamInit(owner, line, chosen);
 
     // Keep the reverse Finish queued until the owner has returned from Pause.
     wloopEnterOperation();
-    tunnelPrevDownStreamPause(chosen, line);
+    tunnelPrevDownstreamPause(chosen, line);
     require(lineIsAlive(line) && line->creator == owner && line->lifetime_holds == 0 && line->selected_route != NULL &&
-                ! lineTunnelIsAttached(line, owner) && ! tunnelIsActiveForLine(owner, line) &&
-                lineCanStartWork(line, chosen) && linePendingDispatchCount(line) == 1 &&
-                atomicLoadU32Relaxed(&line->refc) == 3,
+                ! lineTunnelIsAttached(line, owner) && ! tunnelIsEnabledForLine(owner, line) &&
+                lineCanStartWork(line, chosen) && lineRunnableEventCount(line) == 1 &&
+                atomicLoadU32Relaxed(&line->allocation_refs) == 3,
             "creator retirement lost the surviving branch or released the route early");
     requireCreatorRejected(line, unused, "a live line replaced its retired creator");
     expected_line     = line;
     expected_tunnel   = chosen;
-    expected_event    = kFin;
+    expected_event    = kFinish;
     expected_upstream = true;
     deliveries        = 0;
     wloopLeaveOperation(getCurrentWorker()->loop);
     require(deliveries == 1 && ! lineIsAlive(line) && line->creator == owner && line->selected_route == NULL &&
-                ! lineTunnelIsAttached(line, chosen) && ! tunnelIsActiveForLine(chosen, line),
+                ! lineTunnelIsAttached(line, chosen) && ! tunnelIsEnabledForLine(chosen, line),
             "last branch Finish lost the creator identity or retained the route");
     requireCreatorRejected(line, unused, "a dead line registered a new creator");
     twfReleaseObservedLine(line);
     // No remembered creator exists to reject registration after raw disposal.
     line_t *raw = lineCreate(chain->line_pools, 0);
     lineRef(raw);
-    lineDestroy(raw);
+    lineReleaseUnregistered(raw);
     requireCreatorRejected(raw, unused, "creator registration revived a disposed allocation");
     twfReleaseObservedLine(raw);
     twfChainDestroy(chain);
@@ -878,13 +871,13 @@ static void testSelectedCreatorRetirement(void)
 
 static void attemptDownstreamInit(tunnel_t *t, line_t *line)
 {
-    tunnelPrevDownStreamInit(t, line);
+    tunnelPrevDownstreamInit(t, line);
     _Exit(24); // Even a deferred attempt must fail before returning to the sender.
 }
 
 static void attemptUpstreamEst(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamEst(t, line);
+    tunnelNextUpstreamEst(t, line);
     _Exit(24);
 }
 
@@ -896,7 +889,7 @@ static void attemptForeignClose(tunnel_t *t, line_t *line)
 
 static void attemptForeignTransparency(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
     tunnelMakeTransparent(t->next, line, unexpectedDelivery);
     _Exit(24);
 }
@@ -904,7 +897,7 @@ static void attemptForeignTransparency(tunnel_t *t, line_t *line)
 static void attemptAlternateTransparency(tunnel_t *t, line_t *line)
 {
     tunnel_t *alternate = t->next->next;
-    tunnelSelectUpStreamInit(t, line, alternate);
+    tunnelSelectUpstreamInit(t, line, alternate);
     if (! lineTunnelIsAttached(line, alternate) || lineTunnelIsAttached(line, t->next))
         _Exit(25);
     tunnelMakeTransparent(t, line, NULL);
@@ -928,7 +921,7 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
     const struct
     {
         TunnelFlowRoutineInit init;
-        TunnelFlowRoutineFin  finish;
+        TunnelFlowRoutineFinish finish;
         const char           *failure;
     } cases[] = {
         {attemptForeignClose, unexpectedDelivery, "a callback closed its caller's slot"},
@@ -944,10 +937,10 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
         if (child == 0)
         {
             path[1]->fnInitU = cases[i].init;
-            path[1]->fnFinU  = cases[i].finish;
+            path[1]->fnFinishU = cases[i].finish;
             path[2]->fnInitU = acceptInit;
             path[3]->fnInitU = acceptInit;
-            tunnelNextUpStreamInit(path[0], line);
+            tunnelNextUpstreamInit(path[0], line);
             tunnelCloseFrom(path[0], line, NULL);
             _Exit(25);
         }
@@ -980,7 +973,7 @@ static void testInitRejectsForeignChain(void)
     require(child >= 0, "could not fork mismatched Init test");
     if (child == 0)
     {
-        tunnelUpStreamInit(pairs[1][1], line);
+        tunnelUpstreamInit(pairs[1][1], line);
         _Exit(24);
     }
     int status;
@@ -1009,7 +1002,7 @@ static void testNormalDirections(tunnel_t **path, line_t *line)
             path[0]->fnEstD  = attemptUpstreamEst;
             path[1]->fnInitU = est ? establishDuringInit : attemptDownstreamInit;
             path[1]->fnEstU  = unexpectedDelivery;
-            tunnelNextUpStreamInit(path[0], line);
+            tunnelNextUpstreamInit(path[0], line);
             _Exit(25);
         }
         int status;
@@ -1038,7 +1031,7 @@ static void testPacketDispatchGuards(tunnel_t *t, line_t *packet)
             else
                 testWorkerUnbindWID();
             t->fnPauseU = unexpectedDelivery;
-            tunnelUpStreamPause(t, packet);
+            tunnelUpstreamPause(t, packet);
             _Exit(24);
         }
         int status;

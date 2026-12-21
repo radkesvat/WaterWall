@@ -2,7 +2,7 @@
 
 /* Client input is admitted before authentication, branch selection and body
  * forwarding. The shared pump calls hpsProcessRequest() below when a header is ready. */
-void httpproxyserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpproxyserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;

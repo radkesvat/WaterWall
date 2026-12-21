@@ -82,7 +82,7 @@ static void fixtureSetup(junk_fixture_t *fixture, bool packet_role)
     ts->selected_protocol_mask      = UINT64_C(1) << kJunkDatagramSenderProtocolDns;
     ts->keep_sending_max_ms         = 1;
 
-    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    tunnelNextUpstreamInit(fixture->prev, fixture->line);
     twfRequire(addresscontextGetTransportOffer(lineGetDestinationAddressContext(fixture->line)) ==
                    (packet_role ? kAddressContextTransportNone : kAddressContextTransportUdp),
                "JunkDatagramSender selected the wrong normal-line transport or modified a packet line");
@@ -128,7 +128,7 @@ static void finishFromFirstJunk(tunnel_t *next, line_t *line, sbuf_t *buf)
          * traversal. A normal recipient closes its own slot. Its reverse
          * Finish must wait for the caller's admitted batch to unwind. */
         if (fixture->packet_role)
-            tunnelNextUpStreamFinish(fixture->prev, line);
+            tunnelNextUpstreamFinish(fixture->prev, line);
         else
         {
             tunnelCloseFrom(next, line, NULL);
@@ -152,7 +152,7 @@ static void caseReentrantPacketFinishStopsImmediateProgress(void)
     ts->keep_sending_max_ms         = 0;
 
     const wid_t previous_wid = tosSetCurrentWorker(0);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
 
     twfRequireEqualU32(fixture.trace.next_payload, 1, "payload progress continued after re-entrant packet Finish");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "re-entrant packet Finish did not propagate toward next");
@@ -175,7 +175,7 @@ static void casePacketFinishSuppressesDelayedJunk(void)
     fixtureSetup(&fixture, true);
 
     const wid_t previous_wid = tosSetCurrentWorker(0);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
 
     twfRequireEqualU32(
         fixture.trace.next_payload, 2, "the immediate junk and original packet were not both published before Finish");
@@ -183,7 +183,7 @@ static void casePacketFinishSuppressesDelayedJunk(void)
         (uint32_t) fixture.env.loops[0]->ntimers, 1, "the delayed junk copy did not arm its owner-worker timer");
     twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "the delayed junk copy did not retain the packet line");
 
-    tunnelPrevDownStreamFinish(fixture.next, fixture.line);
+    tunnelPrevDownstreamFinish(fixture.next, fixture.line);
     junkdatagramsender_lstate_t *ls = lineGetState(fixture.line, fixture.junk);
     twfRequire(! ls->publication_open, "packet Finish left delayed publication open");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "downstream packet Finish did not propagate toward prev");
@@ -229,9 +229,9 @@ static void submitDownstreamBatch(tunnel_t *self, line_t *line)
 
 static void fixtureQueueBothDirections(junk_fixture_t *fixture)
 {
-    tunnelNextUpStreamPayload(fixture->prev, fixture->line, fixturePayload(fixture->line));
+    tunnelNextUpstreamPayload(fixture->prev, fixture->line, fixturePayload(fixture->line));
     fixture->junk->fnResumeD = submitDownstreamBatch;
-    tunnelPrevDownStreamResume(fixture->next, fixture->line);
+    tunnelPrevDownstreamResume(fixture->next, fixture->line);
 
     twfRequireEqualU32(fixture->trace.next_payload, 2, "upstream junk and application payload did not publish");
     twfRequireEqualU32(fixture->trace.prev_payload, 1, "downstream immediate junk did not publish");
@@ -271,8 +271,8 @@ static void caseNormalFinishSuppressesDelayedJunk(bool upstream)
     twfRequire(g_twf_buffers.last_recycle_pool == lineGetBufferPool(fixture.line),
                "normal delayed copy was not recycled through its line's pool");
 
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, fixturePayload(fixture.line));
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, fixturePayload(fixture.line));
     twfRequireEqualU32(fixture.trace.next_payload, 2, "upstream input published after normal Finish");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "downstream input published after normal Finish");
     twfRequireEqualU32(fixture.trace.next_finish, upstream ? 1 : 0, "late work added or reflected upstream Finish");
@@ -300,7 +300,7 @@ static void caseReceiverCloseDuringBatch(bool delayed)
 
     const uint32_t baseline = twfLineRefCount(fixture.line);
     sbuf_t        *original = fixturePayload(fixture.line);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, original);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, original);
 
     twfRequireEqualU32(
         fixture.trace.next_payload, 1, "junk batch or original payload continued after nested normal Finish");
@@ -347,7 +347,7 @@ static void caseNormalActivePublication(void)
 
     twfRequireEqualU32(fixture.trace.next_payload, 3, "active upstream delayed junk did not publish");
     twfRequireEqualU32(fixture.trace.prev_payload, 2, "active downstream delayed junk did not publish");
-    tunnelPrevDownStreamPayload(fixture.next, fixture.line, fixturePayload(fixture.line));
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, fixturePayload(fixture.line));
     twfRequireEqualU32(fixture.trace.prev_payload, 3, "active downstream application payload did not publish");
     twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "active delayed tasks retained their line references");
     twfRequireEqualU32(g_twf_buffers.total_acquired, 6, "active output acquired unexpected buffers");
@@ -366,7 +366,7 @@ static void caseOwnerDestroysBeforeDelayedJunk(void)
 
     junk_fixture_t fixture;
     fixtureSetup(&fixture, false);
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fixturePayload(fixture.line));
     twfRequireEqualU32(twfLineRefCount(fixture.line), 3, "delayed copy did not retain the normal line");
 
     fixtureFinish(&fixture, false);
@@ -386,9 +386,9 @@ static void caseConstructorPreservesUpstreamEst(void)
 {
     junk_fixture_t fixture;
     fixtureSetup(&fixture, true);
-    tunnelPrevDownStreamInit(fixture.next, fixture.line);
-    tunnelNextUpStreamEst(fixture.prev, fixture.line);
-    tunnelNextUpStreamEst(fixture.prev, fixture.line);
+    tunnelPrevDownstreamInit(fixture.next, fixture.line);
+    tunnelNextUpstreamEst(fixture.prev, fixture.line);
+    tunnelNextUpstreamEst(fixture.prev, fixture.line);
     twfRequireEqualU32(fixture.trace.prev_init, 1, "missing downstream packet Init");
     twfRequireEqualU32(fixture.trace.next_est, 2, "production tunnel lost upstream Est forwarding");
     fixtureTeardown(&fixture);
@@ -411,11 +411,11 @@ static void caseDisabledTriggerPreservesOffer(void)
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), offers[i]);
         const uint32_t initial_inits    = fixture.trace.next_init;
         const uint32_t initial_payloads = fixture.trace.next_payload;
-        tunnelNextUpStreamInit(fixture.prev, line);
+        tunnelNextUpstreamInit(fixture.prev, line);
         twfRequire(fixture.trace.next_init == initial_inits + 1 &&
                        addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == offers[i],
                    "zero triggers refused or narrowed the live offer");
-        tunnelNextUpStreamPayload(fixture.prev, line, fixturePayload(line));
+        tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line));
         twfRequireEqualU32(fixture.trace.next_payload, initial_payloads + 1, "disabled node emitted junk");
         tunnelCloseFrom(fixture.prev, line, NULL);
         twfReleaseObservedLine(line);
@@ -431,7 +431,7 @@ static void caseRejectStream(void)
     fixtureCreate(&fixture, true, NULL);
     line_t *line = twfObservedLine(fixture.prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(fixture.prev, line);
+    tunnelNextUpstreamInit(fixture.prev, line);
     twfRequireEqualU32(fixture.trace.next_init, 0, "stream refusal opened a branch");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "stream refusal closed an unopened branch");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "stream refusal did not close the owner");

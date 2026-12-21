@@ -28,18 +28,18 @@ void packetsplitstreamTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void packetsplitstreamTunnelOnStart(tunnel_t *t);
 void packetsplitstreamTunnelOnPrepair(tunnel_t *t);
 
-void packetsplitstreamTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetsplitstreamTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetsplitstreamTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void packetsplitstreamTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void packetsplitstreamTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void packetsplitstreamLinestateInitializePacket(packetsplitstream_lstate_t *ls);
 

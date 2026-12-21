@@ -215,8 +215,8 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         /* The TLS startup hold absorbs the duplicate Pause. Transport
          * Est still reaches the owner and can close during this write. */
-        tunnelPrevDownStreamPause(backend, l);
-        tunnelPrevDownStreamEst(backend, l);
+        tunnelPrevDownstreamPause(backend, l);
+        tunnelPrevDownstreamEst(backend, l);
     }
 }
 static void insertTransportHelper(tunnel_t *t, tunnel_chain_t *tc)
@@ -241,7 +241,7 @@ static void openLine(const char *settings)
     static node_t source = {.type = (char *) "Source", .flags = kNodeFlagSupportsSplice};
     previous             = tunnelCreate(&source, 0, 0);
     twfRequire(previous != NULL, "source constructor failed");
-    previous->fnFinD      = previousFinish;
+    previous->fnFinishD   = previousFinish;
     previous->fnEstD      = previousEst;
     previous->fnPauseD    = previousSignal;
     previous->fnResumeD   = previousSignal;
@@ -251,7 +251,7 @@ static void openLine(const char *settings)
     backend->onChain      = insertTransportHelper;
     backend->fnInitU      = nextInit;
     backend->fnPayloadU   = nextPayload;
-    backend->fnFinU       = nextFinish;
+    backend->fnFinishU    = nextFinish;
     transport_helper      = tunnelCreate(&helper_node, 0, 0);
     twfRequire(transport_helper != NULL, "transport helper constructor failed");
     tunnelBind(previous, tls);
@@ -272,7 +272,7 @@ static void openLine(const char *settings)
     twfRequire(! chain->supports_splice && chain->sum_padding_left == 64, "TLS splice block/padding changed");
     line = twfObservedLine(previous);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(previous, line);
+    tunnelNextUpstreamInit(previous, line);
     twfRequire(next_inits == 1, "transport Init count");
 }
 static void closeLine(void)
@@ -344,17 +344,17 @@ int main(void)
     memoryCopy(expected, sbufGetRawPtr(fs->head->buf), expected_size);
     // A held upload at TLS already occupies the direction. The initial
     // flight must still reach a ready transport to allow that upload.
-    sbuf_t *upload = bufferpoolGetBestFit(env.pool, 2 * kTunnelPayloadHandoff, 64);
-    sbufSetLength(upload, 2 * kTunnelPayloadHandoff);
+    sbuf_t *upload = bufferpoolGetBestFit(env.pool, 2 * kTunnelPayloadHandoffBytes, 64);
+    sbufSetLength(upload, 2 * kTunnelPayloadHandoffBytes);
     memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
-    tunnelNextUpStreamPayload(previous, line, upload);
+    tunnelNextUpstreamPayload(previous, line, upload);
     twfRequire(tunnelReceiverPayloadPending(tls, line, true), "missing held application input");
-    tunnelPrevDownStreamPause(backend, line);
-    tunnelPrevDownStreamEst(backend, line);
+    tunnelPrevDownstreamPause(backend, line);
+    tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && prev_est == 1 && ! writes,
                "wire Pause stopped Est or leaked fragments");
     tunnelBlockUpstreamPayload(transport_helper, line);
-    tunnelPrevDownStreamResume(backend, line);
+    tunnelPrevDownstreamResume(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && fs->head && ! wloopDeferPending(&fs->wake),
                "fragmenter polled or wrote through the blocked transport helper");
     tunnelUnblockUpstreamPayload(transport_helper, line);
@@ -364,7 +364,7 @@ int main(void)
                    memoryCompare(wire, expected, expected_size) == 0 && tunnelReceiverPayloadPending(tls, line, true),
                "fragmented ClientHello stalled behind the held upload or changed bytes");
     twfRequire(tunnelIsTransparentForLine(fragment, line), "completed private fragment helper still active");
-    tunnelPrevDownStreamResume(backend, line);
+    tunnelPrevDownstreamResume(backend, line);
     twfRequire(writes == 3, "Resume repeated completed output");
     closeLine();
 
@@ -380,7 +380,7 @@ int main(void)
     twfRequire(fragment_settings->tls_hello_fragment && fragment_settings->tls_hello_timeout_ms == 1000 &&
                    fs->head != NULL && fs->head->kind == kStreamFragmenterJobHello && ! fs->timer,
                "TlsClient nested TLS hello settings or collection");
-    tunnelPrevDownStreamEst(backend, line);
+    tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
     twfRequire(writes == 3 && lengths[0] == 255 && lengths[1] == 55 && wire_size > 310,
                "nested TLS record cut endpoints");
@@ -410,7 +410,7 @@ int main(void)
         close_at_est     = event == 0;
         close_at_payload = event == 1;
         if (event < 2)
-            tunnelPrevDownStreamEst(backend, line);
+            tunnelPrevDownstreamEst(backend, line);
         else
             tunnelCloseFrom(backend, line, NULL);
         twfRequire(! lineIsAlive(line) && writes == (event == 1 ? 1U : 0U) && next_finishes == (event == 2 ? 0U : 1U),
@@ -429,7 +429,7 @@ int main(void)
     stringNPrintf(
         json, sizeof(json), "%s,\"fragment\":{\"mode\":\"counter\",\"count\":1,\"cuts\":[[250,60000,100]]}}", prefix);
     openLine(json);
-    tunnelPrevDownStreamEst(backend, line);
+    tunnelPrevDownstreamEst(backend, line);
     fs = lineGetState(line, tls->next);
     twfRequire(fs->timer != NULL && ! writes, "delayed fragment missing");
     wtimerTestMakePendingOneShot(fs->timer);

@@ -11,7 +11,7 @@
 #include "tricks/sniblender/trick.h"
 #include "tricks/tcpbitchange/trick.h"
 
-void ipmanipulatorDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
@@ -59,41 +59,41 @@ void ipmanipulatorDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    ipmanipulatorDownStreamPayloadAfterDecode(t, l, buf);
+    ipmanipulatorDownstreamPayloadAfterDecode(t, l, buf);
 }
 
-void ipmanipulatorDownStreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorDownstreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
-    if (state->trick_smuggle_fin && smugglefintrickDownStreamPayload(t, l, buf))
+    if (state->trick_smuggle_fin && smugglefintrickDownstreamPayload(t, l, buf))
     {
         return;
     }
 
-    ipmanipulatorDownStreamPayloadAfterSmuggleFin(t, l, buf);
+    ipmanipulatorDownstreamPayloadAfterSmuggleFin(t, l, buf);
 }
 
-void ipmanipulatorDownStreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
-    if (state->trick_ech_sni && echsnitrickDownStreamPayload(t, l, buf))
+    if (state->trick_ech_sni && echsnitrickDownstreamPayload(t, l, buf))
     {
         return;
     }
 
-    if (state->trick_overlap_sni && overlapsnitrickDownStreamPayload(t, l, buf))
+    if (state->trick_overlap_sni && overlapsnitrickDownstreamPayload(t, l, buf))
     {
         return;
     }
 
     if (state->trick_tcp_bit_changes)
     {
-        tcpbitchangetrickDownStreamPayload(t, l, &buf);
+        tcpbitchangetrickDownstreamPayload(t, l, &buf);
         if (buf == NULL)
         {
             return;
@@ -102,12 +102,12 @@ void ipmanipulatorDownStreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_
 
     if (state->trick_sni_blender)
     {
-        sniblendertrickDownStreamPayload(t, l, buf);
+        sniblendertrickDownstreamPayload(t, l, buf);
     }
 
     if (state->trick_smuggle_sni)
     {
-        smugglesnitrickLogDownStreamServerHello(t, l, buf);
+        smugglesnitrickLogDownstreamServerHello(t, l, buf);
     }
 
     ipmanipulatorSendDownstreamFinal(t, l, buf);

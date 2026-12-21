@@ -1419,7 +1419,7 @@ void echsnitrickDestroyState(tunnel_t *t)
 
 /* ------------------------------------------------------------ downstream -- */
 
-bool echsnitrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool echsnitrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 
@@ -1478,7 +1478,7 @@ bool echsnitrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 /* -------------------------------------------------------------- upstream -- */
 
-bool echsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool echsnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 

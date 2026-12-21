@@ -26,9 +26,9 @@ void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
     // before a source callback can admit nested input or finish the line.
     ls->source_paused = paused;
     if (paused)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     else
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
 }
 
 void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
@@ -87,7 +87,7 @@ static bool deliverPending(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
         route             = popDatagramRoute(ls);
         ls->current_route = &route;
     }
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     const bool open = lineCanStartWork(l, t) && ls->phase == kDomainResolverPhaseOpen;
     if (routed)
     {
@@ -139,7 +139,7 @@ static bool scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->action                  = action;
     ls->replay                      = replay;
     if (action == kDomainResolverAwaitReceiver
-            ? tunnelAfterNextPayload(t, l, true, &replay->receiver, replayPending, replay)
+            ? tunnelAfterNeighborGateClears(t, l, true, &replay->receiver, replayPending, replay)
             : wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
         return true;
     domainresolverCloseLine(t, l);
@@ -184,7 +184,7 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
         if (! empty && ls->next_paused)
             break;
         /* The connector borrows the detached route only during delivery. */
-        if (! empty && ! l->is_packet_line && tunnelNextPayloadBlocked(t, l, true))
+        if (! empty && ! l->is_packet_line && tunnelNeighborPayloadBlocked(t, l, true))
         {
             if (! scheduleReplay(t, l, ls, kDomainResolverAwaitReceiver))
                 return;
@@ -193,7 +193,7 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
 
         /* A worker yield can leave the last write's Pause queued. Wait
          * for feedback before both the next write and the final release. */
-        if (! tunnelDispatchCanStartBatch(l) || (! empty && (entries == 64 || bytes >= kTunnelPayloadHandoff)))
+        if (! tunnelDispatchCanStartBatch(l) || (! empty && (entries == 64 || bytes >= kTunnelPayloadHandoffBytes)))
         {
             if (! scheduleReplay(t, l, ls, kDomainResolverReplayWrites))
                 return;
@@ -235,7 +235,7 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
     ls->init_dispatching = true;
     if (ls->capture_datagram_routes)
         tunnelSnapshotPayloadRoute(t, l, NULL);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if ((independent && ! lineCanStartWork(l, t)) || ls->phase != kDomainResolverPhaseOpen)
         return;
 
@@ -243,7 +243,7 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
     if (ls->prev_paused && ! ls->read_pause_sent)
     {
         ls->read_pause_sent = true;
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
         if (independent && ! lineCanStartWork(l, t))
             return;
     }
@@ -255,7 +255,7 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
             /* A literal or already resolved destination normally needs
              * no startup hold. Input submitted to this busy Init still
              * needs its ordered turn and final feedback. */
-            if (! tunnelPayloadWaiting(t, l))
+            if (! tunnelFrameHasQueuedReplay(t, l))
             {
                 tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
                 return;
@@ -267,7 +267,7 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
         return;
     }
 
-    if (tunnelPayloadWaiting(t, l))
+    if (tunnelFrameHasQueuedReplay(t, l))
         ls->pending_source_hold = true;
     domainresolverDrainPending(t, l, independent);
 }
@@ -543,8 +543,8 @@ void domainresolverCloseLine(tunnel_t *t, line_t *l)
         const bool notify_next = ls->phase == kDomainResolverPhaseOpen;
         domainresolverLinestateDestroy(t, l);
         if (notify_next)
-            tunnelNextUpStreamFinish(t, l);
-        tunnelPrevDownStreamFinish(t, l);
+            tunnelNextUpstreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
         return;
     }
     tunnelCloseFrom(t, l, domainresolverLinestateDestroy);

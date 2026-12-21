@@ -33,10 +33,10 @@ static void requireServerStateZero(fallback_finish_fixture_t *fallback, line_t *
 static void injectServerNonterminal(fallback_finish_fixture_t *fallback, line_t *line)
 {
     tunnel_t *branch = fallback->fallback;
-    tunnelPrevDownStreamPayload(branch, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
-    tunnelPrevDownStreamEst(branch, line);
-    tunnelPrevDownStreamPause(branch, line);
-    tunnelPrevDownStreamResume(branch, line);
+    tunnelPrevDownstreamPayload(branch, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
+    tunnelPrevDownstreamEst(branch, line);
+    tunnelPrevDownstreamPause(branch, line);
+    tunnelPrevDownstreamResume(branch, line);
 }
 
 static void injectServerBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
@@ -46,7 +46,7 @@ static void injectServerBranchFinish(fallback_finish_fixture_t *fallback, line_t
 
 static void injectServerPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelPrevDownStreamPause(fallback->fallback, line);
+    tunnelPrevDownstreamPause(fallback->fallback, line);
 }
 
 /* The fixture creates this owned normal line; both protocol nodes borrow it. */
@@ -67,13 +67,13 @@ static void fixtureSetupUnselected(fallback_server_fixture_t *fixture, uint32_t 
     twfRequire(fixture->node != NULL, "failed to create the fallback server tunnel");
     tunnelBind(fixture->prev, fixture->node);
     fixture->node->fnInitU    = fixtureServerInit;
-    fixture->node->fnFinU     = fallbackServerTunnelUpStreamFinish;
-    fixture->node->fnPayloadU = fallbackServerTunnelUpStreamPayload;
-    fixture->node->fnPayloadD = fallbackServerTunnelDownStreamPayload;
-    fixture->node->fnEstD     = fallbackServerTunnelDownStreamEst;
-    fixture->node->fnPauseD   = fallbackServerTunnelDownStreamPause;
-    fixture->node->fnResumeD  = fallbackServerTunnelDownStreamResume;
-    fixture->node->fnFinD     = fallbackServerTunnelDownStreamFinish;
+    fixture->node->fnFinishU  = fallbackServerTunnelUpstreamFinish;
+    fixture->node->fnPayloadU = fallbackServerTunnelUpstreamPayload;
+    fixture->node->fnPayloadD = fallbackServerTunnelDownstreamPayload;
+    fixture->node->fnEstD     = fallbackServerTunnelDownstreamEst;
+    fixture->node->fnPauseD   = fallbackServerTunnelDownstreamPause;
+    fixture->node->fnResumeD  = fallbackServerTunnelDownstreamResume;
+    fixture->node->fnFinishD  = fallbackServerTunnelDownstreamFinish;
 
     fixture->fallback.node                    = fixture->node;
     fixture->fallback.require_node_state_zero = requireServerStateZero;
@@ -89,7 +89,7 @@ static void fixtureSetupUnselected(fallback_server_fixture_t *fixture, uint32_t 
         twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->node, fixture->fallback.fallback}, 3, false);
     fixture->line = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    tunnelNextUpstreamInit(fixture->prev, fixture->line);
     fallbackFinishResetScheduledTask();
 }
 
@@ -261,10 +261,10 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
                "a due batch ran through Pause or retried its timer");
-    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
     twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
-    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
     twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
@@ -279,7 +279,7 @@ static void injectNestedPayload(fallback_finish_fixture_t *fallback, line_t *lin
 {
     const uint32_t calls            = fallback->payload_calls;
     fallback->inject_during_payload = NULL;
-    tunnelUpStreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-held"));
+    tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-held"));
     twfRequireEqualU32(fallback->payload_calls, calls, "nested fallback input recursed into branch Payload");
 }
 
@@ -329,7 +329,7 @@ static void caseZeroDelayWithoutBacklogDoesNotSchedule(void)
     twfSetCase("zero-delay fallback without retained input completes inline");
     fallback_server_fixture_t fixture;
     fixtureSetupWithDelay(&fixture, 0);
-    tunnelUpStreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "inline"));
+    tunnelUpstreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "inline"));
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback did not complete inline");
     twfRequireEqualText((const char *) fixture.fallback.received, "inline", "inline fallback changed bytes");
     twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 0 && ! g_fallback_finish_task.pending,
@@ -347,7 +347,7 @@ static void caseAlreadyPausedCloseFlushesLocalBatch(void)
     fixtureSetup(&fixture);
     fallback_server_lstate_t *ls = lineGetState(fixture.line, fixture.node);
 
-    tunnelPrevDownStreamPause(fixture.fallback.fallback, fixture.line);
+    tunnelPrevDownstreamPause(fixture.fallback.fallback, fixture.line);
     twfRequire(fallbackServerSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "final")),
                "paused fallback payload was not retained locally");
@@ -369,7 +369,7 @@ static void retainInitialTranscript(fallback_server_fixture_t *fixture)
 
 static void injectInputDuringInit(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelUpStreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-init"));
+    tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-init"));
     twfRequireEqualU32(fallback->payload_calls, 0, "fallback replay entered unfinished branch Init");
     twfRequire(! g_fallback_finish_task.pending, "unfinished branch Init scheduled replay");
 }
@@ -388,7 +388,7 @@ static void caseInitialTranscriptWithNestedInitAndPayload(void)
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay transcript was not one inline batch");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "prefix-tail-init", "initial transcript FIFO changed");
-    tunnelUpStreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "-later"));
+    tunnelUpstreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "-later"));
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "later input overtook retained initial replay input");
     twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 1, "nested initial replay did not drain on a later turn");
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "retained initial replay input was not one batch");
@@ -449,12 +449,12 @@ static void caseDelayedPayloadReentrySchedulesAnotherTurn(void)
     fallback_server_fixture_t fixture;
     fixtureSetup(&fixture);
     fixture.fallback.inject_during_payload = injectNestedPayload;
-    tunnelUpStreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "first"));
+    tunnelUpstreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "first"));
     fallbackFinishDriveDelayedTask();
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "delayed nested input ran within the same drain");
     twfRequire(g_fallback_finish_task.pending, "delayed nested input did not schedule another turn");
     twfRequireEqualU32(g_fallback_finish_task.delay_ms, 7, "nested input changed the configured delay");
-    tunnelUpStreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "-later"));
+    tunnelUpstreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "-later"));
     fallbackFinishDriveDelayedTask();
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "delayed nested input did not coalesce");
     twfRequireEqualText((const char *) fixture.fallback.received, "first-held-later", "delayed nested FIFO changed");
@@ -491,7 +491,7 @@ static void caseSourceCloseDuringPayload(uint32_t delay_ms)
     fixtureSetupWithDelay(&fixture, delay_ms);
     fixture.prev->fnEstD                   = fallbackFinishOwnerClosesOnEst;
     fixture.fallback.inject_during_payload = fallbackFinishBranchEst;
-    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
     if (delay_ms != 0)
     {
         twfRequire(lineIsAlive(fixture.line) && g_fallback_finish_task.pending, "delayed replay ran inline");
@@ -533,7 +533,7 @@ static void caseBlockedLargeReplay(bool finish)
     fixtureSetup(&fixture);
     fallback_server_lstate_t *ls = lineGetState(fixture.line, fixture.node);
     tunnelBlockUpstreamPayload(fixture.fallback.fallback, fixture.line);
-    const size_t size = kTunnelPayloadHandoff + 13;
+    const size_t size = kTunnelPayloadHandoffBytes + 13;
     sbuf_t      *body = bufferpoolGetBestFit(fixture.env.pool, size, 0);
     sbufSetLength(body, size);
     memorySet(sbufGetMutablePtr(body), 'L', size);

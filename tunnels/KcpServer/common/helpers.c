@@ -20,7 +20,7 @@ static void releaseServiceReadHold(kcpserver_session_t *session, bool resume)
     kcpserverSetCarrierReadHold(session, false);
     if (resume && carrier->carrier_read_holds == 0 && carrierCanDrain(carrier))
     {
-        kcpserverRelayToCarrier(carrier, tunnelPrevDownStreamResume);
+        kcpserverRelayToCarrier(carrier, tunnelPrevDownstreamResume);
     }
 }
 
@@ -121,13 +121,13 @@ static void sessionEmit(void *user, sbuf_t *packet)
 {
     kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
-    tunnelPrevDownStreamPayload(carrier->tunnel, carrier->line, packet);
+    tunnelPrevDownstreamPayload(carrier->tunnel, carrier->line, packet);
 }
 
 static void sessionPayload(void *user, sbuf_t *payload)
 {
     kcpserver_session_t *session = user;
-    tunnelNextUpStreamPayload(session->carrier->tunnel, session->service, payload);
+    tunnelNextUpstreamPayload(session->carrier->tunnel, session->service, payload);
 }
 
 static void sessionPeerClose(void *user)

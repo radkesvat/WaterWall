@@ -677,7 +677,7 @@ Fixed connection count mode:
 - `connection-capacity` is only valid in counter mode.
 - `per-worker-connections-count` is only valid in fixed connection count mode.
 - A local child Finish or orderly process shutdown may release a residual detached queue instead of forwarding it.
-- `UpStreamEst` and `DownStreamInit` are disabled in the current implementation, so this node is not meant to be used as a generic chain endpoint.
+- `UpstreamEst` and `DownstreamInit` are disabled in the current implementation, so this node is not meant to be used as a generic chain endpoint.
 
 ## Advanced behavior
 

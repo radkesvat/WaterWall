@@ -88,10 +88,10 @@ Frame kinds are:
 ### Directional Behavior
 
 - upstream payload is treated as a framed byte stream
-- normal upstream frames are decoded and forwarded with `tunnelNextUpStreamPayload()`
+- normal upstream frames are decoded and forwarded with `tunnelNextUpstreamPayload()`
 - upstream `ping` frames are answered with downstream `pong` frames
 - upstream `pong` frames are ignored
-- downstream payload is encoded into framed output and sent with `tunnelPrevDownStreamPayload()`
+- downstream payload is encoded into framed output and sent with `tunnelPrevDownstreamPayload()`
 
 ### Finish Behavior
 

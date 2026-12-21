@@ -66,7 +66,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         // A terminal on the carrier initiates its own close. Delivery on
         // this other line must wait for the packet frame to return.
-        tunnelNextUpStreamResume(g_fixture.p2s, g_fixture.stream_line);
+        tunnelNextUpstreamResume(g_fixture.p2s, g_fixture.stream_line);
         twfRequire(lineCanStartWork(g_fixture.stream_line, g_fixture.next), "a different line nested");
     }
 }
@@ -91,9 +91,9 @@ static void fixtureSetup(void)
 
     g_fixture.prev->fnPayloadD = recordPrevPayload;
     g_fixture.next->fnResumeU  = closeOnPacket;
-    g_fixture.p2s->fnInitU     = packetstostreamTunnelUpStreamInit;
-    g_fixture.p2s->fnPayloadD  = packetstostreamTunnelDownStreamPayload;
-    g_fixture.p2s->fnFinD      = packetstostreamTunnelDownStreamFinish;
+    g_fixture.p2s->fnInitU     = packetstostreamTunnelUpstreamInit;
+    g_fixture.p2s->fnPayloadD  = packetstostreamTunnelDownstreamPayload;
+    g_fixture.p2s->fnFinishD   = packetstostreamTunnelDownstreamFinish;
 
     packetstostream_tstate_t *ts = tunnelGetState(g_fixture.p2s);
     ts->packet_validation_level  = kPacketsToStreamPacketValidationNone;
@@ -104,7 +104,7 @@ static void fixtureSetup(void)
     g_fixture.chain     = twfChainCreateForWorkers(path, 3, true, kTestWorkers);
     for (wid_t wi = 0; wi < kTestWorkers; ++wi)
         g_fixture.packet_lines[wi] = tunnelchainGetWorkerPacketLine(g_fixture.chain, wi);
-    tunnelNextUpStreamInit(g_fixture.prev, g_fixture.packet_lines[0]);
+    tunnelNextUpstreamInit(g_fixture.prev, g_fixture.packet_lines[0]);
     tosPumpWorker(&g_fixture.env, 0);
     const packetstostream_lstate_t *ls = lineGetState(g_fixture.packet_lines[0], g_fixture.p2s);
     g_fixture.stream_line              = ls->line;
@@ -177,7 +177,7 @@ static void feedDownstreamPacket(uint16_t src_port)
     sbufSetLength(buf, kTestPacketLength);
     buildIpv4(sbufGetMutablePtr(buf), 0x0A000001U, src_port, 0xC0000201U, 443);
 
-    tunnelPrevDownStreamPayload(g_fixture.next, g_fixture.stream_line, buf);
+    tunnelPrevDownstreamPayload(g_fixture.next, g_fixture.stream_line, buf);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -194,7 +194,7 @@ static void feedTwoDownstreamPackets(uint16_t first_port, uint16_t second_port)
     buildIpv4(raw, 0x0A000001U, first_port, 0xC0000201U, 443);
     buildIpv4(raw + kTestPacketLength, 0x0A000001U, second_port, 0xC0000201U, 443);
 
-    tunnelPrevDownStreamPayload(g_fixture.next, g_fixture.stream_line, buf);
+    tunnelPrevDownstreamPayload(g_fixture.next, g_fixture.stream_line, buf);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -300,7 +300,7 @@ static void caseUnrelatedWorkerAdmissionCannotBlockDecode(void)
     pumpAllWorkers();
     twfRequireEqualU32(g_prev_payload_count, 1, "decoded packet was delivered twice");
     twfRequireNoLeakedBuffers();
-    twfRequireEqualU32((uint32_t) atomicLoadU32Relaxed(&g_fixture.packet_lines[3]->refc),
+    twfRequireEqualU32((uint32_t) atomicLoadU32Relaxed(&g_fixture.packet_lines[3]->allocation_refs),
                        1,
                        "decoded packet retained an unrelated worker line reference");
     twfRequire(workerMessagesOpenAdmission(&g_fixture.env.workers[3]), "could not reopen unrelated worker admission");

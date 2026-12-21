@@ -47,7 +47,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
 void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
 {
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, t);
-    LOGD("MuxServer: UpStreamPayload: Open frame received, cid: %u", cid);
+    LOGD("MuxServer: UpstreamPayload: Open frame received, cid: %u", cid);
 
     muxserver_tstate_t *ts       = tunnelGetState(t);
     muxserver_lstate_t *existing = muxFindChildByConnectionId(parent_ls, cid);
@@ -119,7 +119,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
 
     new_child_ls->child_flow.source_starting = true;
     lineRef(child_l);
-    tunnelNextUpStreamInit(t, child_l);
+    tunnelNextUpstreamInit(t, child_l);
     if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
         muxserverChildSourceStarted(t, child_l);
     lineUnref(child_l);

@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void authenticationclientTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("AuthenticationClient: UpStreamPause is disabled");
+    LOGF("AuthenticationClient: UpstreamPause is disabled");
     abortProgramNow(1);
 }

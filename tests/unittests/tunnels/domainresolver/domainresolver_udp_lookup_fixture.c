@@ -72,7 +72,7 @@ static void setDomain(line_t *line, const char *name)
 void routeFixtureBeginLookup(tunnel_t *source, line_t *line)
 {
     setDomain(line, initial_domain);
-    tunnelNextUpStreamInit(source, line);
+    tunnelNextUpstreamInit(source, line);
     twfRequire(initial_callback != NULL && initial_line == line, "initial DNS did not wait");
 }
 
@@ -94,7 +94,7 @@ static void sendMarker(tunnel_t *source, line_t *line, char marker)
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(buf, 1);
     sbufGetMutablePtr(buf)[0] = (uint8_t) marker;
-    tunnelNextUpStreamPayload(source, line, buf);
+    tunnelNextUpstreamPayload(source, line, buf);
 }
 
 static void observeEstablished(tunnel_t *source, line_t *line)

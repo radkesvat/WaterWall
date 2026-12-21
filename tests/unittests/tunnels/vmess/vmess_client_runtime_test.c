@@ -80,11 +80,11 @@ static sbuf_t *bytes(line_t *l, const void *data, size_t length)
 }
 static void sendApplication(const void *data, size_t length)
 {
-    tunnelNextUpStreamPayload(f.prev, f.application, bytes(f.application, data, length));
+    tunnelNextUpstreamPayload(f.prev, f.application, bytes(f.application, data, length));
 }
 static void sendWire(const void *data, size_t length)
 {
-    tunnelPrevDownStreamPayload(f.next, f.carrier, bytes(f.carrier, data, length));
+    tunnelPrevDownstreamPayload(f.next, f.carrier, bytes(f.carrier, data, length));
 }
 static void expectOnlyReason(vmessclient_reason_t expected)
 {
@@ -182,12 +182,12 @@ static void queueAtLimit(bool upload, bool oversized)
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), (uint8_t) i, length);
         if (upload)
-            tunnelNextUpStreamPayload(f.prev, f.application, buf);
+            tunnelNextUpstreamPayload(f.prev, f.application, buf);
         else
-            tunnelPrevDownStreamPayload(f.next, f.carrier, buf);
+            tunnelPrevDownstreamPayload(f.next, f.carrier, buf);
         const bool refused = oversized || step > 0;
         twfRequire((upload ? f.up_calls : f.down_calls) == calls &&
-                       linePendingDispatchCount(f.application) == i + ! refused &&
+                       lineRunnableEventCount(f.application) == i + ! refused &&
                        lineCanStartWork(f.application, f.client) == ! refused,
                    "busy input entered early or crossed the dispatcher allowance");
     }
@@ -212,7 +212,7 @@ static void act(unsigned boundary)
             /* The transport sends Est, and the application owner closes from its Est callback. */
             f.boundary = 2;
             f.action   = action;
-            tunnelPrevDownStreamEst(f.next, f.carrier);
+            tunnelPrevDownstreamEst(f.next, f.carrier);
         }
         else
             finishApplication();
@@ -232,7 +232,7 @@ static void act(unsigned boundary)
     if (action == 5)
         reply("nested");
     if (action == 6)
-        tunnelDownStreamPause(f.client, f.carrier);
+        tunnelDownstreamPause(f.client, f.carrier);
     if (action == 7 || action == 8)
     {
         vmessclient_lstate_t      *ls      = lineGetState(f.carrier, f.client);
@@ -247,7 +247,7 @@ static void act(unsigned boundary)
         f.queued_bytes     = count * sizeof(chunk);
         for (size_t i = 0; i < count; ++i)
             sendApplication(chunk, sizeof(chunk));
-        twfRequire(lineCanStartWork(f.carrier, f.client) && linePendingDispatchCount(f.carrier) == count &&
+        twfRequire(lineCanStartWork(f.carrier, f.client) && lineRunnableEventCount(f.carrier) == count &&
                        bufferbudgetGetUsage(&ls->upstream_budget).charge == initial.charge,
                    "queued writes changed the active transmit reservation");
     }
@@ -268,7 +268,7 @@ static void act(unsigned boundary)
         f.queued_bytes     = count * (sizeof(body) - 1);
         for (size_t i = 0; i < count; ++i)
             reply(body);
-        twfRequire(lineCanStartWork(f.carrier, f.client) && linePendingDispatchCount(f.carrier) == count &&
+        twfRequire(lineCanStartWork(f.carrier, f.client) && lineRunnableEventCount(f.carrier) == count &&
                        bufferbudgetGetUsage(&ls->downstream_budget).charge == initial,
                    "queued replies changed the active receive reservation");
     }
@@ -284,7 +284,7 @@ static void act(unsigned boundary)
         memorySet(data, 'b', remaining);
         sendApplication(data, remaining);
         memoryFree(data);
-        twfRequire(linePendingDispatchCount(f.carrier) == 1 && lineCanStartWork(f.carrier, f.client) &&
+        twfRequire(lineRunnableEventCount(f.carrier) == 1 && lineCanStartWork(f.carrier, f.client) &&
                        bufferbudgetGetUsage(&ls->upstream_budget).bytes == retained,
                    "queued write changed the active transmit suffix");
     }
@@ -297,16 +297,16 @@ static void act(unsigned boundary)
             sbuf_t      *oversized = twfTrackAcquired(sbufCreateWithPadding(capacity, 64));
             sbufSetLength(oversized, 1);
             sbufGetMutablePtr(oversized)[0] = 'x';
-            tunnelNextUpStreamPayload(f.prev, f.application, oversized);
+            tunnelNextUpstreamPayload(f.prev, f.application, oversized);
         }
-        twfRequire(linePendingDispatchCount(f.carrier) == f.queued_bytes && lineCanStartWork(f.carrier, f.client),
+        twfRequire(lineRunnableEventCount(f.carrier) == f.queued_bytes && lineCanStartWork(f.carrier, f.client),
                    "dispatcher rejected small writes in large allocations");
     }
     if (action == kInitEstWithPayload)
     {
         f.boundary = 2;
         f.action   = 1;
-        tunnelDownStreamEst(f.client, f.carrier);
+        tunnelDownstreamEst(f.client, f.carrier);
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
         twfRequire(ls->first_payload.started == f.udp && f.est_count == 0,
                    "queued Init or Est changed the first-payload deadline");
@@ -423,8 +423,8 @@ static cJSON *configuration(const char *security, bool udp)
 static void queueCarrier(tunnel_t *owner, line_t *application)
 {
     for (unsigned i = 0; i < queued_before_init; ++i)
-        tunnelDownStreamResume(owner, application);
-    tunnelNextUpStreamInit(owner, application);
+        tunnelDownstreamResume(owner, application);
+    tunnelNextUpstreamInit(owner, application);
     vmessclient_lstate_t *app = lineGetState(application, f.client);
     f.carrier                 = app->carrier_line;
     twfRequire(f.carrier != NULL && ! lineTunnelIsAttached(f.carrier, f.next) && f.init_count == 0,
@@ -489,8 +489,8 @@ static void begin(cJSON *settings, bool udp)
     if (initial_protocol == 2)
         addresscontextSetOnlyProtocol(context, 0);
     addresscontextSetDestinationPinned(context, initial_pinned);
-    f.prev->fnFinD     = ownerFinish;
-    f.next->fnFinU     = nextFinish;
+    f.prev->fnFinishD  = ownerFinish;
+    f.next->fnFinishU  = nextFinish;
     f.next->fnInitU    = nextInit;
     f.prev->fnEstD     = established;
     f.prev->fnPayloadD = f.next->fnPayloadU = payload;
@@ -513,16 +513,16 @@ static void begin(cJSON *settings, bool udp)
     if (initial_action == kInitQueuedCarrier || initial_action == kInitStopBeforeCarrier)
     {
         f.prev->fnPauseU = queueCarrier;
-        tunnelUpStreamPause(f.prev, f.application);
+        tunnelUpstreamPause(f.prev, f.application);
         return;
     }
-    tunnelNextUpStreamInit(f.prev, f.application);
+    tunnelNextUpstreamInit(f.prev, f.application);
 }
 static void end(void)
 {
     if (lineIsAlive(f.application))
     {
-        twfRequire(tunnelIsActiveForLine(f.client, f.application), "VMess bypassed persistent codec");
+        twfRequire(tunnelIsEnabledForLine(f.client, f.application), "VMess bypassed persistent codec");
         finishApplication();
     }
     if (f.carrier != NULL && f.carrier != f.application)
@@ -621,8 +621,8 @@ static void bootstrap(void)
                    "synchronous server response missed published session state");
         f.boundary = 2;
         f.action   = 1;
-        tunnelDownStreamEst(f.client, f.carrier);
-        tunnelDownStreamEst(f.client, f.carrier);
+        tunnelDownstreamEst(f.client, f.carrier);
+        tunnelDownstreamEst(f.client, f.carrier);
         twfRequire(f.est_count == (udp ? 1U : 2U), "transport Est repeats/mapping changed");
         expectTx("firstnested", 11);
         twfRequire(! lineIsAuthenticated(f.application) && ! lineIsAuthenticated(f.carrier),
@@ -644,7 +644,7 @@ static void timing(void)
         twfRequire(ls->first_payload.timer != NULL && f.up_calls == 0, "live Init did not arm one idle timer");
         pump(25);
         twfRequire(udp ? f.up_size == 0 : f.up_size != 0, "idle header pressure semantics changed");
-        tunnelDownStreamResume(f.client, f.carrier);
+        tunnelDownstreamResume(f.client, f.carrier);
         twfRequire(f.up_calls == 1 && f.est_count == 0, "idle request did not send exactly once without Est");
         readRequest();
         twfRequire(f.up_size == f.request_size, "idle request contains body");
@@ -712,8 +712,8 @@ static void timing(void)
         twfRequire(ls->first_payload.timer != NULL, "rearm refusal case did not arm a timer");
         wtimer_t      *timer    = ls->first_payload.timer;
         const uint64_t deadline = ls->first_payload.deadline_us;
-        tunnelDownStreamEst(f.client, f.carrier);
-        tunnelDownStreamEst(f.client, f.carrier);
+        tunnelDownstreamEst(f.client, f.carrier);
+        tunnelDownstreamEst(f.client, f.carrier);
         twfRequire(ls->first_payload.timer == timer && ls->first_payload.deadline_us == deadline,
                    "late or repeated Est rearmed the first-payload window");
         refuse_first_payload_reset = true;
@@ -760,7 +760,7 @@ static void queuedCarrierStartup(void)
                    "carrier startup ignored the worker quantum");
         for (unsigned turn = 0; turn <= counts[i] / kTunnelDispatchQuantum + 2 &&
                                 (lineIsAlive(f.application) || lineIsAlive(f.carrier) ||
-                                 linePendingDispatchCount(f.application) || linePendingDispatchCount(f.carrier));
+                                 lineRunnableEventCount(f.application) || lineRunnableEventCount(f.carrier));
              ++turn)
             discard wloopProcessEvents(f.env.loop, 0);
         twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier), "queued close stranded an association");
@@ -786,8 +786,8 @@ static void queueCarrierPressure(tunnel_t *owner, line_t *application)
     discard owner;
     discard application;
     for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamEst(f.next, f.carrier);
-    tunnelPrevDownStreamPause(f.next, f.carrier);
+        tunnelPrevDownstreamEst(f.next, f.carrier);
+    tunnelPrevDownstreamPause(f.next, f.carrier);
 }
 
 static void queuedCarrierTimer(void)
@@ -796,9 +796,9 @@ static void queuedCarrierTimer(void)
     {
         begin(configuration("aes-128-gcm", true), true);
         f.prev->fnPauseU = queueCarrierPressure;
-        tunnelUpStreamPause(f.prev, f.application);
+        tunnelUpstreamPause(f.prev, f.application);
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
-        twfRequire(linePendingDispatchCount(f.carrier) > kTunnelDispatchQuantum && f.pauses == 0,
+        twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum && f.pauses == 0,
                    "carrier pressure did not wait beyond the worker turn");
         ls->first_payload.deadline_us = getHRTimeUs() - 1;
         wtimerTestMakePendingOneShot(ls->first_payload.timer);
@@ -814,7 +814,7 @@ static void queuedCarrierTimer(void)
             twfRequire(f.est_count == 1 && f.pauses == 1 && f.up_calls == 0 &&
                            firstPayloadWindowIsDue(&ls->first_payload),
                        "idle header overtook queued pressure or lost the elapsed timer");
-            tunnelPrevDownStreamResume(f.next, f.carrier);
+            tunnelPrevDownstreamResume(f.next, f.carrier);
             twfRequire(f.up_calls == 1 && ! firstPayloadWindowIsDue(&ls->first_payload),
                        "carrier failed to deliver the due idle header once");
         }
@@ -828,7 +828,7 @@ static void queueWireBatch(tunnel_t *owner, line_t *application)
     discard application;
     sbuf_t *batch = f.wire_batch;
     f.wire_batch  = NULL;
-    tunnelPrevDownStreamPayload(f.next, f.carrier, batch);
+    tunnelPrevDownstreamPayload(f.next, f.carrier, batch);
     twfRequire(f.down_calls == 0, "wire callback entered the borrowed line synchronously");
 }
 
@@ -853,7 +853,7 @@ static void coalescedUdp(void)
         f.wire_batch = bytes(f.carrier, wire, used);
         memoryFree(wire);
         f.prev->fnPauseU = queueWireBatch;
-        tunnelUpStreamPause(f.prev, f.application);
+        tunnelUpstreamPause(f.prev, f.application);
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
         twfRequire(lineCanStartWork(f.application, f.client) && f.down_calls > 0 &&
                        f.down_calls <= kTunnelDispatchQuantum &&
@@ -868,7 +868,7 @@ static void coalescedUdp(void)
                 /* Let the last queued application delivery finish. The
                  * next callback will run from the independent input wake. */
                 discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(linePendingDispatchCount(f.application) == 0 && wloopDeferPending(&ls->input_wake),
+                twfRequire(lineRunnableEventCount(f.application) == 0 && wloopDeferPending(&ls->input_wake),
                            "wire suffix did not survive its first dispatch turn");
                 f.boundary = 4;
                 f.action   = kCloseApplication;
@@ -925,15 +925,15 @@ static void reentryAndPressure(void)
     for (unsigned udp = 0; udp < 2; ++udp)
     {
         begin(configuration("aes-128-gcm", udp), udp);
-        tunnelDownStreamPause(f.client, f.carrier);
-        tunnelDownStreamPause(f.client, f.carrier);
+        tunnelDownstreamPause(f.client, f.carrier);
+        tunnelDownstreamPause(f.client, f.carrier);
         sendApplication("A", 1);
         f.boundary = 3;
         f.action   = 1;
         sendApplication("B", 1);
         expectTx("ABnested", 8);
-        tunnelDownStreamResume(f.client, f.carrier);
-        tunnelDownStreamResume(f.client, f.carrier);
+        tunnelDownstreamResume(f.client, f.carrier);
+        tunnelDownstreamResume(f.client, f.carrier);
         if (! udp)
             twfRequire(f.pauses == 2 && f.resumes == 2, "direct TCP suppressed duplicate pressure");
         f.boundary = 4;
@@ -966,10 +966,10 @@ static void reentryAndPressure(void)
             size += response(wire + size, sizeof(wire) - size, "tail", 4, false);
             sendWire(wire, size);
         }
-        const size_t turns = linePendingDispatchCount(f.application) / kTunnelDispatchQuantum + 2;
-        for (size_t i = 0; i < turns && linePendingDispatchCount(f.application); ++i)
+        const size_t turns = lineRunnableEventCount(f.application) / kTunnelDispatchQuantum + 2;
+        for (size_t i = 0; i < turns && lineRunnableEventCount(f.application); ++i)
             discard wloopProcessEvents(f.env.loop, 0);
-        twfRequire(! linePendingDispatchCount(f.application) && lineIsAlive(f.application) && f.queued_bytes > 0,
+        twfRequire(! lineRunnableEventCount(f.application) && lineIsAlive(f.application) && f.queued_bytes > 0,
                    "VMess did not settle the queued writes");
         const vmessclient_tstate_t *ts = tunnelGetState(f.client);
         if (action == 9)
@@ -1004,7 +1004,7 @@ static void closeAndMalformed(void)
                     f.boundary = boundary;
                     f.action   = action;
                     if (boundary == 2)
-                        tunnelPrevDownStreamEst(f.next, f.carrier);
+                        tunnelPrevDownstreamEst(f.next, f.carrier);
                     else
                     {
                         sendApplication("A", 1);
@@ -1331,11 +1331,10 @@ static void busyInputLimits(void)
                     sendApplication("C", 1);
                 else
                     sendWire("C", 1);
-                for (unsigned turn = 0;
-                     turn <= 1024 / kTunnelDispatchQuantum && linePendingDispatchCount(f.application);
+                for (unsigned turn = 0; turn <= 1024 / kTunnelDispatchQuantum && lineRunnableEventCount(f.application);
                      ++turn)
                     discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(! linePendingDispatchCount(f.application) && lineIsAlive(f.application) == (step <= 0),
+                twfRequire(! lineRunnableEventCount(f.application) && lineIsAlive(f.application) == (step <= 0),
                            "VMess did not settle busy input");
                 if (step > 0)
                 {
@@ -1657,7 +1656,7 @@ static void packetAddressReentry(void)
                 f.boundary = boundary;
                 f.action   = action;
                 if (boundary == 2)
-                    tunnelPrevDownStreamEst(f.next, f.carrier);
+                    tunnelPrevDownstreamEst(f.next, f.carrier);
                 else
                 {
                     sendApplication("A", 1);

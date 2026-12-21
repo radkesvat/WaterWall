@@ -245,8 +245,8 @@ The UDP destination context carries the local destination IP and logical listene
 
 The first accepted datagram creates a line. If the line remains open
 and reads are enabled, the listener forwards that datagram after Init.
-A downstream Est marks the line established. The first send can precede
-that notification.
+Downstream `Est` reports transport readiness. The listener accepts repeated
+notifications and can forward the first datagram before any `Est` arrives.
 
 #### Pause behavior
 

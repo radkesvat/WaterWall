@@ -49,7 +49,7 @@ static line_t *openIngress(wg_server_fixture_t *f, wid_t wid, uint16_t port)
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), "192.0.2.1", 51820, IP_PROTO_UDP);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
     lineGetRoutingContext(line)->peer_source_port = port;
-    const bool accepted                           = lineCallWithRef(line, tunnelNextUpStreamInit, f->adapter);
+    const bool accepted                           = lineCallWithRef(line, tunnelNextUpstreamInit, f->adapter);
     discard    tosSetCurrentWorker(previous);
     return accepted ? line : NULL;
 }
@@ -67,7 +67,7 @@ static void echoPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
     twfRequire(user != NULL && user->user_id == expected_user && sbufGetLength(packet) == 1,
                "UDP payload reached the wrong inner account");
     ++echoed;
-    tunnelPrevDownStreamPayload(t, line, packet);
+    tunnelPrevDownstreamPayload(t, line, packet);
 }
 
 static void receiveEcho(void *context, sbuf_t *packet, wireguard_peer_t *peer)
@@ -175,7 +175,7 @@ static void orphanAdmissionPressure(void)
     testCaseSet("WireGuard ingress admission after account expiry and roaming");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 2, ",\"max-unauthenticated-ingress\":2");
-    f.adapter->fnFinD     = ingressFinish;
+    f.adapter->fnFinishD  = ingressFinish;
     f.adapter->fnPayloadD = outputOnIngress;
     f.sink->fnPayloadU    = echoPayload;
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "pressure server startup failed");
@@ -225,7 +225,7 @@ static void orphanAdmissionPressure(void)
     }
     discard tosSetCurrentWorker(1);
     sbuf_t *arrived = bufferpoolGetSmallBuffer(f.env.pools[1]);
-    tunnelNextUpStreamPayload(f.adapter, lines[2], arrived);
+    tunnelNextUpstreamPayload(f.adapter, lines[2], arrived);
     twfRequire(! lineIsAlive(lines[2]) && lineIsAlive(lines[3]), "owner-side input failed to close its orphan");
     discard tosSetCurrentWorker(0);
     twfRequire(workerMessagesOpenAdmission(&f.env.workers[1]), "could not resume owner queue");
@@ -259,7 +259,7 @@ int main(void)
     testCaseSet("wireguard_server_capacity_test");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 1, ",\"max-unauthenticated-ingress\":2");
-    f.adapter->fnFinD     = ingressFinish;
+    f.adapter->fnFinishD  = ingressFinish;
     f.adapter->fnPayloadD = outputOnIngress;
     f.sink->fnPayloadU    = echoPayload;
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "scale server startup failed");

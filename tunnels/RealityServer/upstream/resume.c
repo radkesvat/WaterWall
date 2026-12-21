@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void realityserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void realityserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
 
@@ -12,12 +12,12 @@ void realityserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     ls->pending_protected_pause = false;
     if (ls->mode == kRealityServerModeAuthorized)
     {
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
         return;
     }
 
     if (ls->peer != NULL)
     {
-        tunnelNextUpStreamResume(t, ls->peer);
+        tunnelNextUpstreamResume(t, ls->peer);
     }
 }

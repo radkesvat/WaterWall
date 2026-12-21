@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+void speedtestserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

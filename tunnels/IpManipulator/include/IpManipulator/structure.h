@@ -597,13 +597,13 @@ void ipmanipulatorOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *conte
 void ipmanipulatorOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void ipmanipulatorOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void ipmanipulatorUpStreamInit(tunnel_t *t, line_t *l);
-void ipmanipulatorUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ipmanipulatorUpStreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ipmanipulatorUpstreamInit(tunnel_t *t, line_t *l);
+void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void ipmanipulatorDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ipmanipulatorDownStreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ipmanipulatorDownStreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ipmanipulatorDownstreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf);
+void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void ipmanipulatorLinestateInitialize(ipmanipulator_lstate_t *ls);
 void ipmanipulatorLinestateDestroy(ipmanipulator_lstate_t *ls);

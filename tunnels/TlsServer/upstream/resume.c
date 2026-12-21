@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void tlsserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void tlsserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
     if (ls->upstream_finished)
@@ -9,7 +9,7 @@ void tlsserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     ls->prev_paused = false;
     if (ls->fallback_mode)
     {
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
         return;
     }
     if (! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && ls->shaping_output_timer == NULL)

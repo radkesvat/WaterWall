@@ -61,7 +61,7 @@ static bool deliverDecoded(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, 
     *selected                = service;
     vmessserver_tstate_t *ts = tunnelGetState(t);
     atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-    tunnelNextUpStreamPayload(t, service, payload);
+    tunnelNextUpstreamPayload(t, service, payload);
     return true;
 }
 
@@ -87,7 +87,7 @@ static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls, lin
         }
         if (tunnelPayloadShouldYield(target, true))
             return kVmessServerBurst;
-        pending += linePendingDispatchCount(target);
+        pending += lineRunnableEventCount(target);
     }
     return pending;
 }
@@ -101,7 +101,7 @@ static void continueInput(void *userdata)
         return;
     line_t *waiting = NULL;
     discard pendingDeliveries(t, ls, &waiting);
-    if (waiting || tunnelDispatchHasFeedback(line))
+    if (waiting || tunnelDispatchHasRunnableEntries(line))
     {
         if (! tunnelAfterLinkedPayload(line, waiting, true, &ls->input_ready, continueInput, ls))
             vmessserverCloseLineBidirectional(t, line);
@@ -123,9 +123,10 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
         /* A direct handoff can retire its receiver while reverse Finish
          * still waits. Preserve the unread records for a replacement
          * backend, or let wire/service loss cancel the reader. */
-        if (used >= kVmessServerBurst || initial - ls->input_bytes >= kTunnelPayloadHandoff ||
+        if (used >= kVmessServerBurst || initial - ls->input_bytes >= kTunnelPayloadHandoffBytes ||
             (selected && tunnelPayloadShouldYield(selected, true)) ||
-            (independent && (tunnelDispatchHasFeedback(l) || (selected && tunnelDeliveryPending(selected, true)))))
+            (independent &&
+             (tunnelDispatchHasRunnableEntries(l) || (selected && tunnelDeliveryPending(selected, true)))))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;
@@ -138,12 +139,12 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             sbuf_t *out = receiveHead(ls);
             if (! out)
                 return true;
-            if (sbufGetLength(out) > kTunnelPayloadHandoff)
+            if (sbufGetLength(out) > kTunnelPayloadHandoffBytes)
             {
                 buffer_pool_t *pool = lineGetBufferPool(l);
-                out = bufferpoolGetBestFit(pool, kTunnelPayloadHandoff, bufferpoolGetLargeBufferPadding(pool));
-                sbufReadRangeToMemory(ls->input_head, sbufGetMutablePtr(out), kTunnelPayloadHandoff);
-                sbufSetLength(out, kTunnelPayloadHandoff);
+                out = bufferpoolGetBestFit(pool, kTunnelPayloadHandoffBytes, bufferpoolGetLargeBufferPadding(pool));
+                sbufReadRangeToMemory(ls->input_head, sbufGetMutablePtr(out), kTunnelPayloadHandoffBytes);
+                sbufSetLength(out, kTunnelPayloadHandoffBytes);
                 bufferbudgetReservationSetBytes(&ls->input_reservation, sbufGetLength(ls->input_head));
             }
             else

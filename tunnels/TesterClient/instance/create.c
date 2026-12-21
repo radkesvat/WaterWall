@@ -314,17 +314,17 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &testerclientTunnelUpStreamInit;
-    t->fnFinU     = &testerclientTunnelUpStreamFinish;
-    t->fnPayloadU = &testerclientTunnelUpStreamPayload;
-    t->fnPauseU   = &testerclientTunnelUpStreamPause;
-    t->fnResumeU  = &testerclientTunnelUpStreamResume;
-    t->fnInitD    = &testerclientTunnelDownStreamInit;
-    t->fnEstD     = &testerclientTunnelDownStreamEst;
-    t->fnFinD     = &testerclientTunnelDownStreamFinish;
-    t->fnPayloadD = &testerclientTunnelDownStreamPayload;
-    t->fnPauseD   = &testerclientTunnelDownStreamPause;
-    t->fnResumeD  = &testerclientTunnelDownStreamResume;
+    t->fnInitU    = &testerclientTunnelUpstreamInit;
+    t->fnFinishU  = &testerclientTunnelUpstreamFinish;
+    t->fnPayloadU = &testerclientTunnelUpstreamPayload;
+    t->fnPauseU   = &testerclientTunnelUpstreamPause;
+    t->fnResumeU  = &testerclientTunnelUpstreamResume;
+    t->fnInitD    = &testerclientTunnelDownstreamInit;
+    t->fnEstD     = &testerclientTunnelDownstreamEst;
+    t->fnFinishD  = &testerclientTunnelDownstreamFinish;
+    t->fnPayloadD = &testerclientTunnelDownstreamPayload;
+    t->fnPauseD   = &testerclientTunnelDownstreamPause;
+    t->fnResumeD  = &testerclientTunnelDownstreamResume;
 
     t->onPrepare    = &testerclientTunnelOnPrepair;
     t->onWorkerStop = &testerclientTunnelOnWorkerStop;
@@ -443,7 +443,7 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
 
     if (ts->packet_ipv4_worker_affine_flow)
     {
-        ts->downstream_affinity = packetAffinityCreate(t, testerclientTunnelDownStreamPayloadAfterAffinity);
+        ts->downstream_affinity = packetAffinityCreate(t, testerclientTunnelDownstreamPayloadAfterAffinity);
         if (ts->downstream_affinity == NULL)
         {
             LOGE("TesterClient: failed to initialize packet worker affinity");

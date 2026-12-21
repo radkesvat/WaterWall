@@ -67,16 +67,16 @@ static void tlsserverInfoCallback(const SSL *ssl, int where, int ret)
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &tlsserverTunnelUpStreamInit;
-    t->fnFinU     = &tlsserverTunnelUpStreamFinish;
-    t->fnPayloadU = &tlsserverTunnelUpStreamPayload;
-    t->fnPauseD   = tlsserverTunnelDownStreamPause;
-    t->fnResumeD  = tlsserverTunnelDownStreamResume;
-    t->fnPauseU   = &tlsserverTunnelUpStreamPause;
-    t->fnResumeU  = &tlsserverTunnelUpStreamResume;
-    t->fnEstD     = &tlsserverTunnelDownStreamEst;
-    t->fnFinD     = &tlsserverTunnelDownStreamFinish;
-    t->fnPayloadD = &tlsserverTunnelDownStreamPayload;
+    t->fnInitU    = &tlsserverTunnelUpstreamInit;
+    t->fnFinishU  = &tlsserverTunnelUpstreamFinish;
+    t->fnPayloadU = &tlsserverTunnelUpstreamPayload;
+    t->fnPauseD   = tlsserverTunnelDownstreamPause;
+    t->fnResumeD  = tlsserverTunnelDownstreamResume;
+    t->fnPauseU   = &tlsserverTunnelUpstreamPause;
+    t->fnResumeU  = &tlsserverTunnelUpstreamResume;
+    t->fnEstD     = &tlsserverTunnelDownstreamEst;
+    t->fnFinishD  = &tlsserverTunnelDownstreamFinish;
+    t->fnPayloadD = &tlsserverTunnelDownstreamPayload;
 
     t->onDestroy = &tlsserverTunnelDestroy;
 }

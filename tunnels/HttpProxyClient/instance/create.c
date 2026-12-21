@@ -7,13 +7,13 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
     if (! t)
         return NULL;
     hpc_tstate_t *ts   = tunnelGetState(t);
-    t->fnInitU         = httpproxyclientTunnelUpStreamInit;
-    t->fnPayloadU      = httpproxyclientTunnelUpStreamPayload;
-    t->fnFinU          = httpproxyclientTunnelUpStreamFinish;
-    t->fnPayloadD      = httpproxyclientTunnelDownStreamPayload;
-    t->fnFinD          = httpproxyclientTunnelDownStreamFinish;
-    t->fnPauseD        = httpproxyclientTunnelDownStreamPause;
-    t->fnResumeD       = httpproxyclientTunnelDownStreamResume;
+    t->fnInitU         = httpproxyclientTunnelUpstreamInit;
+    t->fnPayloadU      = httpproxyclientTunnelUpstreamPayload;
+    t->fnFinishU       = httpproxyclientTunnelUpstreamFinish;
+    t->fnPayloadD      = httpproxyclientTunnelDownstreamPayload;
+    t->fnFinishD       = httpproxyclientTunnelDownstreamFinish;
+    t->fnPauseD        = httpproxyclientTunnelDownstreamPause;
+    t->fnResumeD       = httpproxyclientTunnelDownstreamResume;
     t->onDestroy       = httpproxyclientTunnelDestroy;
     t->onWorkerQuiesce = httpproxyclientTunnelOnWorkerQuiesce;
     if (! hpcParseSettings(ts, node))

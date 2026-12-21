@@ -1031,7 +1031,7 @@ static void synfinsnitrickSendOutputs(tunnel_t *t, line_t *l, synfinsnitrick_pac
         if (packet == NULL)
             continue;
         sbufSetRecalculateChecksum(packet, false);
-        ipmanipulatorEmitUpstream(t, l, packet, tunnelNextUpStreamPayload);
+        ipmanipulatorEmitUpstream(t, l, packet, tunnelNextUpstreamPayload);
         sequence->packets[i] = NULL;
     }
 
@@ -1225,7 +1225,7 @@ void synfinsnitrickDestroyState(tunnel_t *t)
     ipmanipulatorFlowTableDestroy(&state->synfin_table);
 }
 
-bool synfinsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool synfinsnitrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
 

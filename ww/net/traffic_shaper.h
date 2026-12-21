@@ -69,7 +69,7 @@ typedef struct traffic_shaper_s
     sbuf_t                         *candidate;
     wtimer_t                       *timer;
     wloop_deferred_t                continuation;
-    tunnel_feedback_t              *handoff; // Only while the receiving hop is blocked.
+    tunnel_feedback_wait_t         *handoff; // Only while the receiving hop is blocked.
     tunnel_t                       *owner;
     traffic_shaper_route_t         *first_route;
     traffic_shaper_route_t         *last_route;

@@ -238,7 +238,7 @@ static void speedtestclientSendHello(tunnel_t *t, line_t *l, speedtestclient_lst
         ls->last_report_ms   = ls->measure_start_ms;
         ls->hello_sent       = true;
     }
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static bool speedtestclientTryComplete(tunnel_t *t, line_t *l);
@@ -282,7 +282,7 @@ static void speedtestclientSendEnd(tunnel_t *t, line_t *l, speedtestclient_lstat
                                                  speedtestclientNowUs(),
                                                  ls->sender.bytes,
                                                  ls->sender.packets);
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     }
 
     speedtestclientSettleSend(ls, speedtestclientEndSettled);
@@ -478,7 +478,7 @@ static void speedtestclientSendData(tunnel_t *t, line_t *l, speedtestclient_lsta
                 ls->sender.valid_packets += state->verify_payload ? 1U : 0U;
             }
         }
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     }
 
     speedtestclientSettleSend(ls, speedtestclientNextBurst);

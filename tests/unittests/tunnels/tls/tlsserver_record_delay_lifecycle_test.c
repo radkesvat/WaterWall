@@ -159,31 +159,31 @@ static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         context->cleartext_finish_on_prev_payload = false;
         context->finish_on_next_pause             = true;
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
         return;
     }
     if (context->queue_pause)
     {
         context->queue_pause = false;
         for (unsigned i = 0; i < kTunnelDispatchQuantum + 1U; ++i)
-            tunnelNextUpStreamResume(t, l);
-        tunnelNextUpStreamPause(t, l);
+            tunnelNextUpstreamResume(t, l);
+        tunnelNextUpstreamPause(t, l);
     }
     if (context->upstream_payload_on_prev_payload != NULL)
     {
         sbuf_t *upstream_payload                  = context->upstream_payload_on_prev_payload;
         context->upstream_payload_on_prev_payload = NULL;
-        tunnelUpStreamPayload(context->tls, l, upstream_payload);
+        tunnelUpstreamPayload(context->tls, l, upstream_payload);
     }
     if (context->pause_on_prev_payload)
     {
         context->pause_on_prev_payload = false;
-        tunnelUpStreamPause(context->tls, l);
+        tunnelUpstreamPause(context->tls, l);
     }
     if (context->resume_on_prev_payload)
     {
         context->resume_on_prev_payload = false;
-        tunnelUpStreamResume(context->tls, l);
+        tunnelUpstreamResume(context->tls, l);
     }
 }
 
@@ -233,7 +233,7 @@ static void serverNextResume(tunnel_t *t, line_t *l)
         sbuf_t *payload                            = context->downstream_payload_on_next_resume;
         context->downstream_payload_on_next_resume = NULL;
         context->downstream_resume_payload_sent    = true;
-        tunnelDownStreamPayload(context->tls, l, payload);
+        tunnelDownstreamPayload(context->tls, l, payload);
     }
     if (context->finish_on_next_resume)
     {
@@ -385,12 +385,12 @@ static void serverFixtureBeforeHandshake(server_delay_fixture_t *fixture, bool s
     *(server_delay_context_t **) tunnelGetState(fixture->prev) = &fixture->context;
     *(server_delay_context_t **) tunnelGetState(fixture->next) = &fixture->context;
     fixture->prev->fnPayloadD                                  = serverPrevPayload;
-    fixture->prev->fnFinD                                      = serverPrevFinish;
+    fixture->prev->fnFinishD                                   = serverPrevFinish;
     fixture->next->fnPayloadU                                  = serverNextPayload;
     fixture->next->fnEstU                                      = serverNextEst;
     fixture->next->fnPauseU                                    = serverNextPause;
     fixture->next->fnResumeU                                   = serverNextResume;
-    fixture->next->fnFinU                                      = serverNextFinish;
+    fixture->next->fnFinishU                                   = serverNextFinish;
 
     tlsrecordshaping_config_t config                                      = serverDelayConfig();
     config.enabled                                                        = shape_records;
@@ -580,7 +580,7 @@ static sbuf_t *serverPrepareClientFinished(server_delay_fixture_t *fixture, size
         sbuf_t *flight = serverDrainBio(fixture, SSL_get_wbio(fixture->client));
         if (complete)
             return flight;
-        tunnelUpStreamPayload(fixture->tls, fixture->line, flight);
+        tunnelUpstreamPayload(fixture->tls, fixture->line, flight);
         requireServer(lineIsAlive(fixture->line) && ! ls->handshake_completed,
                       "server closed or completed without client Finished");
     }
@@ -591,7 +591,7 @@ static sbuf_t *serverPrepareClientFinished(server_delay_fixture_t *fixture, size
 static bool serverSubmitApplication(tunnel_t *tls, line_t *line, tlsserver_lstate_t *ls, sbuf_t *buf)
 {
     requireServer(ls == lineGetState(line, tls), "server application slot");
-    tunnelPrevDownStreamPayload(tls->next, line, buf);
+    tunnelPrevDownstreamPayload(tls->next, line, buf);
     return lineCanStartWork(line, tls);
 }
 
@@ -609,12 +609,12 @@ static void testServerHandshakeBacklogOrder(void)
     /* No tickets, so the first post-Finished handoff carries A. Its wire
      * Resume causes C to arrive while the older B is still pending. */
     sbuf_t *finished = serverPrepareClientFinished(&fixture, 0);
-    tunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "A", 1));
-    tunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "B", 1));
+    tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "A", 1));
+    tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "B", 1));
     fixture.context.downstream_payload_on_next_resume = serverMakeBytes(&fixture, (const uint8_t *) "C", 1);
     fixture.context.pause_on_prev_payload             = true;
     fixture.context.resume_on_prev_payload            = true;
-    tunnelUpStreamPayload(fixture.tls, fixture.line, finished);
+    tunnelUpstreamPayload(fixture.tls, fixture.line, finished);
     runServerOutput(&fixture);
 
     requireServer(lineIsAlive(fixture.line) && fixture.context.downstream_resume_payload_sent &&
@@ -631,7 +631,7 @@ static void testServerFinishDuringHandshakeOutput(void)
     fixture.context.pause_on_prev_payload  = true;
     fixture.context.resume_on_prev_payload = true;
     fixture.context.finish_on_next_resume  = true;
-    tunnelUpStreamPayload(fixture.tls, fixture.line, finished);
+    tunnelUpstreamPayload(fixture.tls, fixture.line, finished);
     runServerOutput(&fixture);
     requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && fixture.context.next_resume == 1 &&
                       fixture.context.captured_close_notify && fixture.context.prev_finish == 1 &&
@@ -659,7 +659,7 @@ static void testServerLargeWrite(bool finish_on_resume)
     fixture.context.pause_on_prev_payload             = true;
     fixture.context.resume_on_prev_payload            = true;
     fixture.context.finish_on_next_resume             = finish_on_resume;
-    tunnelDownStreamPayload(fixture.tls, fixture.line, input);
+    tunnelDownstreamPayload(fixture.tls, fixture.line, input);
     requireServer(fixture.context.downstream_resume_payload_sent && fixture.context.pattern_remaining == 0 &&
                       fixture.context.captured_length == 3 && memcmp(fixture.context.captured_plaintext, "end", 3) == 0,
                   "server lost the active write or its reentrant suffix");
@@ -700,10 +700,10 @@ static void testServerReentrantReadOrder(void)
 
     /* A makes a response ready before its timer runs. The wire callback for
      * that response delivers B while A is still awaiting backend delivery. */
-    tunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "X", 1));
+    tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "X", 1));
     requireServer(fixture.context.prev_payload == 0 && fixture.loops[0]->ntimers == 1, "response was not delayed");
     fixture.loops[0]->cur_hrtime += 1000U * 1000U;
-    tunnelUpStreamPayload(fixture.tls, fixture.line, first);
+    tunnelUpstreamPayload(fixture.tls, fixture.line, first);
     requireServer(lineIsAlive(fixture.line) && fixture.context.upstream_payload_on_prev_payload == NULL &&
                       fixture.context.captured_length == 2 && memcmp(fixture.context.captured_plaintext, "AB", 2) == 0,
                   "nested wire data overtook older decrypted plaintext");
@@ -810,13 +810,13 @@ static void testServerRetiresBeforeReentrantProducerResume(void)
         serverSubmitApplication(fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, first, sizeof(first))) &&
             ls->shaping_producer_paused && ! ls->shaping_retired,
         "server delayed final record did not establish its local barrier");
-    tunnelUpStreamPause(fixture.tls, fixture.line);
+    tunnelUpstreamPause(fixture.tls, fixture.line);
     fixture.context.downstream_payload_on_next_resume = serverMakeBytes(&fixture, second, sizeof(second));
     requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true, true), "server final drain failed");
     requireServer(ls->shaping_retired && fixture.context.next_resume == 0 &&
                       ! fixture.context.downstream_resume_payload_sent,
                   "server retirement released source while wire pressure remained");
-    tunnelUpStreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
     requireServer(ls->shaping_retired && fixture.context.downstream_resume_payload_sent &&
                       fixture.context.next_resume == 1 && fixture.context.prev_payload == 2 &&
                       ! ls->shaping_output.initialized,
@@ -832,18 +832,18 @@ static void testServerRetirementSurvivesReentrantFinalPause(void)
     serverUseSingleRecordScope(&fixture, 0);
     ls->shaping_state.application_records_seen = 1;
     serverQueueRecordWithDelay(&fixture, 32, 0);
-    tunnelUpStreamPause(fixture.tls, fixture.line);
+    tunnelUpstreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_prev_payload = true;
     requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ! ls->shaping_retired &&
                       fixture.context.prev_payload == 0,
                   "paused server released shaping");
-    tunnelUpStreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
     runServerOutput(&fixture);
     requireServer(ls->shaping_retired && ! ls->shaping_output.initialized && fixture.context.prev_payload == 1 &&
                       fixture.context.next_pause == 2,
                   "server failed to retire after the final write paused the wire");
-    tunnelUpStreamResume(fixture.tls, fixture.line);
-    tunnelUpStreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
     requireServer(fixture.context.next_resume == 2 && fixture.context.prev_payload == 1,
                   "server repeated Resume did not relay transparently after retirement");
     serverFixtureTeardown(&fixture);
@@ -868,7 +868,7 @@ static void testServerLastWriteFeedback(void)
     requireServer(ls->prev_paused && ! ls->shaping_producer_paused && ! fixture.context.next_resume &&
                       fixture.context.prev_payload == 1,
                   "server lost late Pause");
-    tunnelNextUpStreamResume(fixture.prev, fixture.line);
+    tunnelNextUpstreamResume(fixture.prev, fixture.line);
     requireServer(fixture.context.next_resume == 1 && ! ls->prev_paused, "server missed wire release");
     serverFixtureTeardown(&fixture);
 }
@@ -905,7 +905,7 @@ static void testServerPausedRetiredCloseNotifyFinishes(void)
                       fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, plaintext, sizeof(plaintext))) &&
                       ls->shaping_retired,
                   "server paused-close fixture did not retire shaping");
-    tunnelUpStreamPause(fixture.tls, fixture.line);
+    tunnelUpstreamPause(fixture.tls, fixture.line);
     tunnelCloseFrom(fixture.next, fixture.line, NULL);
     requireServer(fixture.context.prev_payload == 2 && fixture.context.prev_finish == 1 &&
                       fixture.context.next_resume == 0 && serverStateIsZero(&fixture),
@@ -932,13 +932,13 @@ static void testServerCombinesWireAndShapingPressure(void)
                           ls->shaping_output_timer != NULL,
                       "server pressure blocked the ciphertext delay timer");
         wtimer_t *timer = ls->shaping_output_timer;
-        tunnelUpStreamPause(fixture.tls, fixture.line);
-        tunnelUpStreamPause(fixture.tls, fixture.line);
+        tunnelUpstreamPause(fixture.tls, fixture.line);
+        tunnelUpstreamPause(fixture.tls, fixture.line);
         requireServer(ls->prev_paused && ls->shaping_output_timer == timer, "server Pause canceled the delay timer");
         if (! local_first)
         {
-            tunnelUpStreamResume(fixture.tls, fixture.line);
-            tunnelUpStreamResume(fixture.tls, fixture.line);
+            tunnelUpstreamResume(fixture.tls, fixture.line);
+            tunnelUpstreamResume(fixture.tls, fixture.line);
             requireServer(ls->shaping_producer_paused && ! ls->prev_paused && fixture.context.next_resume == 0,
                           "server wire Resume released local shaping pressure");
         }
@@ -950,8 +950,8 @@ static void testServerCombinesWireAndShapingPressure(void)
         {
             requireServer(ls->prev_paused && fixture.context.next_resume == 0,
                           "server local release cleared wire pressure");
-            tunnelUpStreamResume(fixture.tls, fixture.line);
-            tunnelUpStreamResume(fixture.tls, fixture.line);
+            tunnelUpstreamResume(fixture.tls, fixture.line);
+            tunnelUpstreamResume(fixture.tls, fixture.line);
             requireServer(fixture.context.next_resume == 2, "server unheld duplicate Resume was suppressed");
         }
         else
@@ -1017,10 +1017,10 @@ static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
     wloop_t *loop = fixture.loops[0];
     wloopUpdateTime(loop);
     const uint64_t enqueue_time_us = loop->cur_hrtime;
-    tunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, first, sizeof(first)));
+    tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, first, sizeof(first)));
     // Arming the timer refreshes the loop clock. Queue both records at the same cached time.
     loop->cur_hrtime = enqueue_time_us;
-    tunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
+    tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
                       loop->ntimers == 1 && fixture.context.prev_payload == 0,
@@ -1085,18 +1085,18 @@ static void testServerReadyDrainStopsAtPause(void)
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     serverQueueRecordWithDelay(&fixture, 32, 0);
     serverQueueRecordWithDelay(&fixture, 32, 0);
-    tunnelUpStreamPause(fixture.tls, fixture.line);
+    tunnelUpstreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_prev_payload = true;
     requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
                       tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && fixture.context.prev_payload == 0 &&
                       ! wloopDeferPending(&ls->output_wake),
                   "server started a delayed send while paused");
-    tunnelUpStreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
     runServerOutput(&fixture);
     requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 && fixture.context.prev_payload == 1 &&
                       fixture.context.next_pause == 2 && fixture.context.next_resume == 0,
                   "server did not stop after the wire paused the first record");
-    tunnelUpStreamResume(fixture.tls, fixture.line);
+    tunnelUpstreamResume(fixture.tls, fixture.line);
     runServerOutput(&fixture);
     requireServer(tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.prev_payload == 2 &&
                       fixture.context.next_resume == 1,
@@ -1154,21 +1154,21 @@ static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay
     }
     if (pause_output)
     {
-        tunnelUpStreamPause(fixture.tls, fixture.line);
+        tunnelUpstreamPause(fixture.tls, fixture.line);
         fixture.context.pause_on_prev_payload = true;
     }
     if (delay_ms != 0)
     {
         /* Scope exhaustion holds later plaintext until shaped output is ready.
          * A peer close must cancel that input without starting another write. */
-        tunnelPrevDownStreamPayload(
+        tunnelPrevDownstreamPayload(
             fixture.next, fixture.line, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
-        tunnelPrevDownStreamPayload(
+        tunnelPrevDownstreamPayload(
             fixture.next, fixture.line, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
         requireServer(tunnelReceiverPayloadPending(fixture.tls, fixture.line, false), "missing held backend input");
     }
 
-    tunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
+    tunnelUpstreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 1, "peer close_notify did not retire the backend exactly once");
     requireServer(fixture.context.prev_finish == 1 && fixture.context.next_finish == 1 &&
                       fixture.context.captured_close_notify && fixture.context.captured_length == sizeof(plaintext) &&
@@ -1189,7 +1189,7 @@ static void testServerPeerCloseNotifyWithoutProtectedBranch(void)
     serverDriveHandshake(&fixture, ls);
     ls->tls_committed = true;
     requireServer(! lineTunnelIsAttached(fixture.line, fixture.next), "unexpected protected service");
-    tunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
+    tunnelUpstreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 0 && fixture.context.prev_finish == 1 &&
                       fixture.context.captured_close_notify && serverStateIsZero(&fixture),
                   "peer close_notify finished an unopened protected branch or left its frontend open");
@@ -1209,7 +1209,7 @@ static void testServerPeerCloseNotifySurvivesFrontendClose(bool shape_records)
                       "server could not queue ciphertext before reentrant wire close");
     }
     fixture.context.finish_on_prev_payload = true;
-    tunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
+    tunnelUpstreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 1 && fixture.context.prev_finish == 0 &&
                       fixture.context.prev_payload == 1 && serverStateIsZero(&fixture) && ! lineIsAlive(fixture.line),
                   "peer close_notify continued through reentrant source Finish or reflected closure");
@@ -1227,7 +1227,7 @@ static void testServerPeerCloseNotifyIgnoresLateInvalidInput(void)
         "server could not queue output before final-write failure");
     static const uint8_t invalid[]                   = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
     fixture.context.upstream_payload_on_prev_payload = serverMakeBytes(&fixture, invalid, sizeof(invalid));
-    tunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
+    tunnelUpstreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(! lineIsAlive(fixture.line) && fixture.context.next_finish == 1 && fixture.context.prev_finish == 1 &&
                       fixture.context.prev_payload == 2 && fixture.loops[0]->ntimers == 0 &&
                       fixture.context.upstream_payload_on_prev_payload == NULL && serverStateIsZero(&fixture),
@@ -1261,7 +1261,7 @@ static void testServerQueuedCloseNotifyFollowsDecryptedPayload(void)
     requireServer(server_write == (int) sizeof(server_plaintext) && BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) > 0,
                   "server could not prepare the output that triggers flush re-entry");
 
-    tunnelUpStreamPayload(fixture.tls, fixture.line, client_application);
+    tunnelUpstreamPayload(fixture.tls, fixture.line, client_application);
     requireServer(serverStateIsZero(&fixture) && fixture.context.upstream_payload_on_prev_payload == NULL &&
                       fixture.context.prev_payload >= 2 && fixture.context.prev_finish == 1 &&
                       fixture.context.next_finish == 1 && fixture.context.next_payload == 1,
@@ -1295,7 +1295,7 @@ static void testServerKeyUpdateFlushSurvivesReentrantCloseNotify(void)
     requireServer(shutdown_result == 0 || shutdown_result == 1, "client could not emit close_notify after KeyUpdate");
     fixture.context.upstream_payload_on_prev_payload = serverDrainBio(&fixture, SSL_get_wbio(fixture.client));
 
-    tunnelUpStreamPayload(fixture.tls, fixture.line, key_update);
+    tunnelUpstreamPayload(fixture.tls, fixture.line, key_update);
     requireServer(serverStateIsZero(&fixture) && fixture.context.upstream_payload_on_prev_payload == NULL &&
                       fixture.context.prev_payload >= 2 && fixture.context.prev_finish == 1 &&
                       fixture.context.next_finish == 1 && fixture.context.next_payload == 0,

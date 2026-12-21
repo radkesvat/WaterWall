@@ -1,10 +1,8 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void tcplistenerTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void tcplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
+    // The listener owns the line. Its read loop already starts after Init feedback.
     discard t;
     discard l;
-    lineMarkEstablished(l);
 }

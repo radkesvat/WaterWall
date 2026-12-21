@@ -80,12 +80,12 @@ bool protoswapApply(tunnel_t *t, line_t *l, sbuf_t *buf)
     return true;
 }
 
-void protoswaptrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void protoswaptrickUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard protoswapApply(t, l, buf);
 }
 
-void protoswaptrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void protoswaptrickDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard protoswapApply(t, l, buf);
 }

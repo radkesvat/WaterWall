@@ -32,7 +32,7 @@ typedef struct httpclient_chunked_fixture_s
 static void responseInit(tunnel_t *http, line_t *line)
 {
     httpclientLinestateInitialize(lineGetState(line, http), http, line);
-    tunnelNextUpStreamInit(http, line);
+    tunnelNextUpstreamInit(http, line);
 }
 
 static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
@@ -49,11 +49,11 @@ static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
     tunnelBind(fixture->http, fixture->next);
 
     fixture->http->fnInitU    = responseInit;
-    fixture->http->fnPayloadD = httpclientTunnelDownStreamPayload;
-    fixture->http->fnFinD     = httpclientTunnelDownStreamFinish;
+    fixture->http->fnPayloadD = httpclientTunnelDownstreamPayload;
+    fixture->http->fnFinishD  = httpclientTunnelDownstreamFinish;
     discard httpTestChain(fixture->http);
     fixture->line = httpTestLine(fixture->prev);
-    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    tunnelNextUpstreamInit(fixture->prev, fixture->line);
     httpclient_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     ls->runtime_proto     = kHttpClientRuntimeHttp1;
     ls->h1_headers_parsed = true;
@@ -66,7 +66,7 @@ static void fixtureFeed(httpclient_chunked_fixture_t *fixture, const char *bytes
     sbuf_t        *buf = bufferpoolGetLargeBuffer(fixture->env.pool);
     sbufSetLength(buf, len);
     sbufWrite(buf, bytes, len);
-    tunnelPrevDownStreamPayload(fixture->next, fixture->line, buf);
+    tunnelPrevDownstreamPayload(fixture->next, fixture->line, buf);
 }
 
 static void fixtureTeardown(httpclient_chunked_fixture_t *fixture)

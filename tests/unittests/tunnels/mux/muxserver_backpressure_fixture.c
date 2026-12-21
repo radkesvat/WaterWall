@@ -37,14 +37,14 @@ void mxbMuxServerCreate(mxb_fixture_t *fixture)
     fixture->parent_peer = tunnelCreate(NULL, sizeof(mxb_fixture_t *), 0);
     mxbRequire(fixture->mux != NULL && fixture->parent_peer != NULL, "failed to create MuxServer composition tunnels");
 
-    fixture->mux->fnPayloadU = muxserverTunnelUpStreamPayload;
-    fixture->mux->fnFinU     = muxserverTunnelUpStreamFinish;
-    fixture->mux->fnPauseD   = muxserverTunnelDownStreamPause;
-    fixture->mux->fnResumeD  = muxserverTunnelDownStreamResume;
+    fixture->mux->fnPayloadU = muxserverTunnelUpstreamPayload;
+    fixture->mux->fnFinishU  = muxserverTunnelUpstreamFinish;
+    fixture->mux->fnPauseD   = muxserverTunnelDownstreamPause;
+    fixture->mux->fnResumeD  = muxserverTunnelDownstreamResume;
 
     *(mxb_fixture_t **) tunnelGetState(fixture->parent_peer) = fixture;
     fixture->parent_peer->fnPayloadD                         = mxbServerParentPayload;
-    fixture->parent_peer->fnFinD                             = mxbServerParentFinish;
+    fixture->parent_peer->fnFinishD                          = mxbServerParentFinish;
     tunnelBind(fixture->parent_peer, fixture->mux);
 
     muxserver_tstate_t *ts            = tunnelGetState(fixture->mux);
@@ -59,21 +59,21 @@ void mxbMuxServerCreate(mxb_fixture_t *fixture)
     ts->workers_count                 = 1;
     ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
     ts->limits.max_children                  = 16;
-    fixture->mux->fnInitU                 = muxserverTunnelUpStreamInit;
+    fixture->mux->fnInitU                    = muxserverTunnelUpstreamInit;
     ts->max_live_children                 = 16;
     ts->memory_fallback_max_live_children = 16;
     ts->memory_high_watermark_percent     = 85;
     ts->memory_low_watermark_percent      = 75;
     ts->initial_child_idle_timeout_ms     = kMuxDefaultInitialChildIdleTimeoutMs;
     ts->active_child_idle_timeout_ms      = kMuxDefaultActiveChildIdleTimeoutMs;
-    fixture->mux->fnFinD                  = muxserverTunnelDownStreamFinish;
+    fixture->mux->fnFinishD                  = muxserverTunnelDownstreamFinish;
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 }
 
 void mxbMuxServerFeedParent(mxb_fixture_t *fixture, bool include_close)
 {
-    tunnelNextUpStreamPayload(fixture->parent_peer, fixture->parent, mxbMakeParentBatch(fixture, 1, include_close));
+    tunnelNextUpstreamPayload(fixture->parent_peer, fixture->parent, mxbMakeParentBatch(fixture, 1, include_close));
 }
 
 void mxbMuxServerFinishParent(mxb_fixture_t *fixture)

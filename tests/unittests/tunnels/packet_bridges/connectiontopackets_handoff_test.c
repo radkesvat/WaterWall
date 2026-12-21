@@ -308,7 +308,7 @@ static void caseRecoveryAckDrains(tunnel_t *t, ctp_netif_ctx_t *ctx, worker_t *w
     sbuf_t *ack_buffer      = bufferpoolGetBestFit(worker->buffer_pool, sizeof(packet), 0);
     sbufSetLength(ack_buffer, sizeof(packet));
     memoryCopy(sbufGetMutablePtr(ack_buffer), packet, sizeof(packet));
-    tunnelPrevDownStreamPayload(t->next, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), ack_buffer);
+    tunnelPrevDownstreamPayload(t->next, tunnelchainGetWorkerPacketLine(tunnelGetChain(t), 0), ack_buffer);
     twfRequire(queued_count == 1, "recovery ACK queue admission");
     const ctp_inject_msg_t *msg = queued[0].args[0];
     twfRequire(msg->recovery_reserved, "ACK did not use reserved compact storage");
@@ -414,7 +414,7 @@ int main(void)
     twfRequire(t != NULL && next != NULL, "handoff tunnel creation failed");
     tunnelBind(t, next);
     next->fnPayloadU            = packetOutput;
-    t->fnPayloadD               = ctpTunnelDownStreamPayload;
+    t->fnPayloadD               = ctpTunnelDownstreamPayload;
     tunnel_t       *path[]      = {t, next};
     tunnel_chain_t *chain       = twfChainCreate(path, 2, true);
     line_t         *packet_line = tunnelchainGetWorkerPacketLine(chain, 0);

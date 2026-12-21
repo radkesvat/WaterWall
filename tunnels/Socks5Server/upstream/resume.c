@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void socks5serverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void socks5serverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Resume");
     socks5server_lstate_t *ls = lineGetState(l, t);
@@ -9,9 +9,9 @@ void socks5serverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         ls->pending_read_pause = false;
         if (ls->phase != kSocks5ServerPhaseConnectStarting && ls->phase != kSocks5ServerPhaseTcpEstablished)
             return;
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
         return;
     }
     if (ls->kind == kSocks5ServerLineKindNone)
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
 }

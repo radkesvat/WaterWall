@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void encryptionserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void encryptionserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     encryptionserverLinestateDestroy(t, l);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }

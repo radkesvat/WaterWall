@@ -84,7 +84,7 @@ static void replayServicePause(vmessserver_lstate_t *ls)
     if (ls->response_paused)
     {
         ls->response_paused = false;
-        tunnelNextUpStreamPause(ls->tunnel, ls->tcp_service_line);
+        tunnelNextUpstreamPause(ls->tunnel, ls->tcp_service_line);
     }
 }
 
@@ -128,8 +128,8 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
      * a newer permission, superseding the remembered Pause. Keep the
      * first body in the charged reader until both lines settle. */
     const bool independent = ls->response_paused && tunnelDispatchCanStartBatch(line);
-    tunnelNextUpStreamInit(t, service);
-    if (independent && (tunnelDispatchHasFeedback(service) || tunnelDispatchHasFeedback(line)))
+    tunnelNextUpstreamInit(t, service);
+    if (independent && (tunnelDispatchHasRunnableEntries(service) || tunnelDispatchHasRunnableEntries(line)))
     {
         if (! tunnelAfterLinkedFeedback(line, service, &ls->branch_feedback, serviceReady, ls))
             vmessserverCloseLineBidirectional(t, line);
@@ -228,7 +228,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         /* The authenticated carrier itself is the local UDP association endpoint.
          * No magic address is ever published to a resolver or connector. */
         ls->transport_est_sent = true;
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
         return true;
     }
     address_context_t target = {0};

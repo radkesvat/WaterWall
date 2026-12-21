@@ -47,12 +47,12 @@ tunnel_t *blackholeTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &blackholeTunnelUpStreamInit;
-    t->fnEstU     = &blackholeTunnelUpStreamEst;
-    t->fnFinU     = &blackholeTunnelUpStreamFinish;
-    t->fnPayloadU = &blackholeTunnelUpStreamPayload;
-    t->fnPauseU   = &blackholeTunnelUpStreamPause;
-    t->fnResumeU  = &blackholeTunnelUpStreamResume;
+    t->fnInitU    = &blackholeTunnelUpstreamInit;
+    t->fnEstU     = &blackholeTunnelUpstreamEst;
+    t->fnFinishU  = &blackholeTunnelUpstreamFinish;
+    t->fnPayloadU = &blackholeTunnelUpstreamPayload;
+    t->fnPauseU   = &blackholeTunnelUpstreamPause;
+    t->fnResumeU  = &blackholeTunnelUpstreamResume;
 
     blackhole_tstate_t *state = tunnelGetState(t);
 

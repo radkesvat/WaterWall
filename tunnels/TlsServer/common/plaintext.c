@@ -6,24 +6,24 @@
 void tlsserverPauseBackend(tunnel_t *t, line_t *l)
 {
     tunnelBlockDownstreamPayload(t, l);
-    tunnelNextUpStreamPause(t, l);
+    tunnelNextUpstreamPause(t, l);
 }
 
 static void resumeBackend(void *userdata)
 {
     tlsserver_lstate_t *ls = userdata;
     if (lineCanStartWork(ls->line, ls->tunnel) && ! ls->prev_paused && ! ls->shaping_producer_paused)
-        tunnelNextUpStreamResume(ls->tunnel, ls->line);
+        tunnelNextUpstreamResume(ls->tunnel, ls->line);
 }
 
 void tlsserverResumeBackend(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     if (! ls->handshake_completed)
     {
-        tunnelNextUpStreamResume(t, l);
+        tunnelNextUpstreamResume(t, l);
         return;
     }
-    if (tunnelReceiverPayloadPending(t, l, false) || tunnelDispatchHasFeedback(l))
+    if (tunnelReceiverPayloadPending(t, l, false) || tunnelDispatchHasRunnableEntries(l))
     {
         /* Publish the waiter first. In a timer, unblock can run replay. */
         const bool admitted = tunnelAfterReceiverPayload(t, l, false, &ls->release, resumeBackend, ls);
@@ -32,5 +32,5 @@ void tlsserverResumeBackend(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
         return;
     }
     tunnelUnblockDownstreamPayload(t, l);
-    tunnelNextUpStreamResume(t, l);
+    tunnelNextUpstreamResume(t, l);
 }

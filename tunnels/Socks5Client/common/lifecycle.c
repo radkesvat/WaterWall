@@ -79,9 +79,9 @@ void socks5clientCloseLine(tunnel_t *t, line_t *l, socks5client_close_origin_t o
     if (! direct)
         return;
     if (origin == kSocks5ClientCloseFromPrev)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     else
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
 }
 
 void socks5clientCloseLineBidirectional(tunnel_t *t, line_t *l)

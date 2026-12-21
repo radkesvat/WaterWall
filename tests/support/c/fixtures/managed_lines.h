@@ -67,7 +67,8 @@ static inline line_t *twfObservedLine(tunnel_t *owner)
     line_t *line = lineCreateForTunnel(owner, getCurrentWorkerWID());
     twfRequire(line->creator == owner && line->lifetime_holds == 0 && lineCanStartWork(line, owner),
                "creator failed to take over the allocation hold before Init");
-    twfRequireEqualU32(atomicLoadU32Relaxed(&line->refc), 1, "creator registration changed the reference count");
+    twfRequireEqualU32(
+        atomicLoadU32Relaxed(&line->allocation_refs), 1, "creator registration changed the reference count");
     lineRef(line);
     return line;
 }
@@ -77,10 +78,10 @@ static inline line_t *twfObservedLine(tunnel_t *owner)
  * concurrent checkouts or returns on this chain may race the balance check. */
 static inline void twfReleaseObservedLine(line_t *line)
 {
-    twfRequire(! lineIsAlive(line) && line->lifetime_holds == 0 && linePendingDispatchCount(line) == 0,
+    twfRequire(! lineIsAlive(line) && line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0,
                "line, lifetime hold or queued work survived close");
     twfRequire(line->selected_route == NULL && ! line->init_queued, "line retained route or Init metadata");
-    twfRequireEqualU32(atomicLoadU32Relaxed(&line->refc), 1, "expected only the observer reference");
+    twfRequireEqualU32(atomicLoadU32Relaxed(&line->allocation_refs), 1, "expected only the observer reference");
     for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
         twfRequire(line->attached_tunnels_mask[i] == 0, "participant survived close");
     generic_pool_t *pool = line->pools[lineGetWID(line)];

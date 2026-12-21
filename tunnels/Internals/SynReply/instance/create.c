@@ -65,9 +65,9 @@ tunnel_t *synreplyTunnelCreate(node_t *node)
     state->ttl                 = (uint8_t) ttl;
     state->fake_checksum       = cJSON_IsTrue(fake_checksum);
 
-    t->fnPayloadU = synreplyTunnelUpStreamPayload;
-    t->fnPayloadD = tunnelDefaultDownStreamPayload;
-    t->fnFinU     = synreplyTunnelUpStreamFinish;
-    t->fnFinD     = synreplyTunnelDownStreamFinish;
+    t->fnPayloadU = synreplyTunnelUpstreamPayload;
+    t->fnPayloadD = tunnelDefaultDownstreamPayload;
+    t->fnFinishU  = synreplyTunnelUpstreamFinish;
+    t->fnFinishD  = synreplyTunnelDownstreamFinish;
     return t;
 }

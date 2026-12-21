@@ -103,9 +103,9 @@ static void sendn(bool down, const void *bytes, size_t length)
     require(lineIsAlive(line), "send after death in fixture");
     sbuf_t *b = input(bytes, length);
     if (down)
-        tunnelDownStreamPayload(proxy, line, b);
+        tunnelDownstreamPayload(proxy, line, b);
     else
-        tunnelUpStreamPayload(entry, line, b);
+        tunnelUpstreamPayload(entry, line, b);
     settleClient();
 }
 static void sendText(bool down, const char *bytes)
@@ -158,7 +158,7 @@ static void previousPause(tunnel_t *t, line_t *l)
     if (resume_from_pause)
     {
         resume_from_pause = false;
-        tunnelDownStreamResume(proxy, line);
+        tunnelDownstreamResume(proxy, line);
     }
     if (inject_pause_input)
     {
@@ -181,7 +181,7 @@ static void previousResume(tunnel_t *t, line_t *l)
     if (pause_from_resume)
     {
         pause_from_resume = false;
-        tunnelDownStreamPause(proxy, line);
+        tunnelDownstreamPause(proxy, line);
     }
     if (inject_resume_input)
     {
@@ -220,25 +220,25 @@ static void action(tunnel_t *owner, unsigned which)
          * refusal must close admission before the next replayed write. */
         sbuf_t *overflow = bufferpoolGetBestFit(lineGetBufferPool(line), kHpcDeliveryLimit + 1U, 0);
         sbufSetLength(overflow, kHpcDeliveryLimit + 1U);
-        tunnelNextUpStreamPayload(prev, line, overflow);
+        tunnelNextUpstreamPayload(prev, line, overflow);
         require(! lineCanStartWork(line, proxy), "same-direction refusal left input admission open");
     }
     if (which == 13)
     {
         for (unsigned i = 0; i < 130; ++i)
-            tunnelPrevDownStreamEst(owner, line);
-        tunnelPrevDownStreamPause(owner, line);
+            tunnelPrevDownstreamEst(owner, line);
+        tunnelPrevDownstreamPause(owner, line);
     }
     if (which == 12)
-        tunnelDownStreamResume(proxy, line);
+        tunnelDownstreamResume(proxy, line);
     if (which == 1)
         sendText(false, "new");
     if (which == 2)
-        tunnelDownStreamPause(proxy, line);
+        tunnelDownstreamPause(proxy, line);
     if (which == 3)
     {
-        tunnelDownStreamPause(proxy, line);
-        tunnelDownStreamResume(proxy, line);
+        tunnelDownstreamPause(proxy, line);
+        tunnelDownstreamResume(proxy, line);
         sendText(false, "new");
     }
     /* Reach the other endpoint through a control delivery. Its own
@@ -250,7 +250,7 @@ static void action(tunnel_t *owner, unsigned which)
         else
         {
             close_source = true;
-            tunnelDownStreamEst(prev, line);
+            tunnelDownstreamEst(prev, line);
         }
     }
     if (which == 5)
@@ -260,7 +260,7 @@ static void action(tunnel_t *owner, unsigned which)
         else
         {
             close_next = true;
-            tunnelUpStreamResume(next, line);
+            tunnelUpstreamResume(next, line);
         }
     }
     if (which == 6)
@@ -268,7 +268,7 @@ static void action(tunnel_t *owner, unsigned which)
     if (which == 7)
     {
         sendText(false, "new");
-        tunnelDownStreamPause(proxy, line);
+        tunnelDownstreamPause(proxy, line);
     }
     if (which == 8)
         sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
@@ -276,14 +276,14 @@ static void action(tunnel_t *owner, unsigned which)
         sendText(true, "new");
     if (which == 10)
     {
-        tunnelUpStreamPause(proxy, line);
+        tunnelUpstreamPause(proxy, line);
         sendText(true, "new");
     }
     if (which == 11)
     {
-        tunnelDownStreamPause(proxy, line);
-        tunnelDownStreamResume(proxy, line);
-        tunnelDownStreamEst(proxy, line);
+        tunnelDownstreamPause(proxy, line);
+        tunnelDownstreamResume(proxy, line);
+        tunnelDownstreamEst(proxy, line);
         sendText(true, "ignored");
         tunnelCloseFrom(next, line, NULL);
     }
@@ -341,23 +341,23 @@ static void nextInit(tunnel_t *t, line_t *l)
     }
     if (init_est)
     {
-        tunnelDownStreamEst(proxy, l);
+        tunnelDownstreamEst(proxy, l);
         if (! lineIsAlive(l))
         {
             in_init = false;
             return;
         }
-        tunnelDownStreamEst(proxy, l);
+        tunnelDownstreamEst(proxy, l);
     }
     if (init_pause)
-        tunnelDownStreamPause(proxy, l);
+        tunnelDownstreamPause(proxy, l);
     if (! lineIsAlive(l))
     {
         in_init = false;
         return;
     }
     if (init_resume)
-        tunnelDownStreamResume(proxy, l);
+        tunnelDownstreamResume(proxy, l);
     if (init_finish)
         tunnelCloseFrom(t, l, NULL);
     if (quiesce_in_init)
@@ -393,13 +393,13 @@ static void openLine(const char *settings)
     if (entry != proxy)
         tunnelBind(entry, proxy);
     tunnelBind(proxy, next);
-    prev->fnFinD                = previousFinish;
+    prev->fnFinishD             = previousFinish;
     prev->fnEstD                = previousEst;
     prev->fnPayloadD            = previousPayload;
     prev->fnPauseD              = previousPause;
     prev->fnResumeD             = previousResume;
     next->fnInitU               = nextInit;
-    next->fnFinU                = nextFinish;
+    next->fnFinishU             = nextFinish;
     next->fnPayloadU            = nextPayload;
     next->fnPauseU              = nextPause;
     next->fnResumeU             = nextResume;
@@ -422,7 +422,7 @@ static void openLine(const char *settings)
         httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
     if (! defer_start)
     {
-        tunnelNextUpStreamInit(prev, line);
+        tunnelNextUpstreamInit(prev, line);
         settleClient();
     }
     require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
@@ -480,7 +480,7 @@ static void pinnedDestinations(void)
                 addresscontextSetDestinationPinned(dest, true);
                 next->fnInitU  = pinnedDestinationNextInit;
                 rewrite_target = true;
-                tunnelUpStreamInit(entry, line);
+                tunnelUpstreamInit(entry, line);
                 char        expected[256];
                 const char *authority = family ? "[2001:db8::53]:5353" : "192.0.2.53:5353";
                 stringNPrintf(expected,
@@ -564,8 +564,8 @@ static void startup(void)
     require(writes == 1 && established == 0, "immediate header requires neither input nor Est");
     sendText(false, "early");
     require(writes == 1 && source_paused, "CONNECT early upload escaped");
-    tunnelDownStreamEst(proxy, line);
-    tunnelDownStreamEst(proxy, line);
+    tunnelDownstreamEst(proxy, line);
+    tunnelDownstreamEst(proxy, line);
     require(established == 2, "repeated Est was suppressed");
     sendText(true, "HTTP/1.1 200 OK\r\nContent-Length: bad\r\nTransfer-Encoding: gzip\r\n\r\nreply");
     require(writes == 2 && strstr(sent, "\r\n\r\nearly") && ! stringCompare(received, "reply") && ! source_paused,
@@ -578,13 +578,13 @@ static void startup(void)
     unsigned previous_pauses = pauses[0], previous_resumes = resumes[0];
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelDownStreamPause(proxy, line);
-        tunnelUpStreamPause(proxy, line);
+        tunnelDownstreamPause(proxy, line);
+        tunnelUpstreamPause(proxy, line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelDownStreamResume(proxy, line);
-        tunnelUpStreamResume(proxy, line);
+        tunnelDownstreamResume(proxy, line);
+        tunnelUpstreamResume(proxy, line);
     }
     require(pauses[0] == previous_pauses + 2 && resumes[0] == previous_resumes + 2 && pauses[1] == 2 &&
                 resumes[1] == 2 && writes == 5,
@@ -620,10 +620,10 @@ static void combinedPressure(void)
         require(source_paused && tunnelReceiverPayloadPending(proxy, line, true) && ! ls->accepted && writes == 1,
                 "CONNECT did not hold the source while waiting for acceptance");
         for (unsigned repeat = 0; repeat < 2; ++repeat)
-            tunnelDownStreamPause(proxy, line);
+            tunnelDownstreamPause(proxy, line);
         if (external_first)
             for (unsigned repeat = 0; repeat < 2; ++repeat)
-                tunnelDownStreamResume(proxy, line);
+                tunnelDownstreamResume(proxy, line);
         sendText(false, "new");
         require(pauses[0] == 1 && resumes[0] == 0 && source_paused && writes == 1,
                 "external notifications released CONNECT's local hold or repeated its Pause");
@@ -634,7 +634,7 @@ static void combinedPressure(void)
             require(source_paused && writes == 1 && pauses[0] == 1 && resumes[0] == 0 &&
                         tunnelReceiverPayloadPending(proxy, line, true),
                     "protocol completion released the external hold or its blocked uploads");
-            tunnelDownStreamResume(proxy, line);
+            tunnelDownstreamResume(proxy, line);
         }
         require(! source_paused && ! tunnelPayloadPending(line, true) && resumes[0] == 1 &&
                     strstr(sent, "\r\n\r\noldnew"),
@@ -652,7 +652,7 @@ static void combinedPressure(void)
     require(! pause_from_resume && ! inject_resume_input && source_paused && pauses[0] == 2 && resumes[0] == 1 &&
                 strstr(sent, "\r\n\r\noldresume"),
             "Resume reentry lost the new external hold or reordered admitted input");
-    tunnelDownStreamResume(proxy, line);
+    tunnelDownstreamResume(proxy, line);
     require(! source_paused && resumes[0] == 2, "new reentrant external hold did not release");
     closeLine();
 }
@@ -692,7 +692,7 @@ static void blockedUpload(void)
                     tunnelSubmitPayload(prev, line, true, input("two", 3), NULL, &trace) == kTunnelPayloadQueued,
                 "blocked inputs did not transfer to the dispatcher");
         require(! count.entered && ! count.delivered && ! count.canceled && writes == 1 && ls->progress_at == before &&
-                    ! tunnelDispatchHasFeedback(line) && tunnelReceiverPayloadPending(proxy, line, true),
+                    ! tunnelDispatchHasRunnableEntries(line) && tunnelReceiverPayloadPending(proxy, line, true),
                 "blocked input entered the upload handler, moved idle time or caused a retry");
         if (! outcome)
         {
@@ -724,7 +724,7 @@ static void acceptAndFinish(void *userdata)
 {
     discard     userdata;
     const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
-    tunnelPrevDownStreamPayload(next, line, input(reply, stringLength(reply)));
+    tunnelPrevDownstreamPayload(next, line, input(reply, stringLength(reply)));
     require(writes == 1 && ((hpc_lstate_t *) lineGetState(line, proxy))->accepted &&
                 tunnelReceiverPayloadPending(proxy, line, true),
             "acceptance replayed uploads inside the owner callback");
@@ -758,15 +758,15 @@ static void delayedUploadFeedback(bool cancel)
     on_write          = 2;
     write_action      = 13;
     const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
-    tunnelPrevDownStreamPayload(next, line, input(reply, stringLength(reply)));
-    require(linePendingDispatchCount(line) && writes == 2 && source_paused && ! resumes[0],
+    tunnelPrevDownstreamPayload(next, line, input(reply, stringLength(reply)));
+    require(lineRunnableEventCount(line) && writes == 2 && source_paused && ! resumes[0],
             "a second upload crossed the feedback boundary");
     settleClient();
     require(writes == 2 && established == 130 && source_paused && ! resumes[0] &&
-                tunnelReceiverPayloadPending(proxy, line, true) && ! tunnelDispatchHasFeedback(line),
+                tunnelReceiverPayloadPending(proxy, line, true) && ! tunnelDispatchHasRunnableEntries(line),
             "a late Pause failed to block replay without polling");
     sendText(false, "arrival");
-    require(writes == 2 && ! tunnelDispatchHasFeedback(line), "new input bypassed the blocked suffix");
+    require(writes == 2 && ! tunnelDispatchHasRunnableEntries(line), "new input bypassed the blocked suffix");
     if (cancel)
     {
         sourceClose();
@@ -776,7 +776,7 @@ static void delayedUploadFeedback(bool cancel)
     }
     else
     {
-        tunnelPrevDownStreamResume(next, line);
+        tunnelPrevDownstreamResume(next, line);
         require(! source_paused && resumes[0] == 1 && writes == 4 && strstr(sent, "\r\n\r\noldnewarrival"),
                 "last feedback hold did not release the ordered uploads and source");
     }
@@ -795,7 +795,7 @@ static void closedAdmission(void)
     line_t *held = line;
     line         = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     require(! lineIsAlive(line) && next_inits == 1 && ! finishes && previous_finishes == 1 && wloopNTimers(loop) == 1,
             "timer refusal initialized the proxy transport");
     twfReleaseObservedLine(line);
@@ -979,7 +979,7 @@ static void reentry(void)
     require(finishes == 0 && previous_finishes == 0 && established == 0, "terminal callback reflected Finish/Est");
     closeLine();
     openLine(chunk_settings);
-    tunnelDownStreamPause(proxy, line);
+    tunnelDownstreamPause(proxy, line);
     unsigned before = writes;
     sourceClose();
     require(writes == before + 1 && strstr(sent, "0\r\n\r\n"), "advisory Pause suppressed terminal chunk");
@@ -1005,17 +1005,17 @@ static void directBuffers(void)
     sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
     sbuf_t   *b        = input("opaque", 6);
     uintptr_t identity = (uintptr_t) b;
-    tunnelUpStreamPayload(entry, line, b);
+    tunnelUpstreamPayload(entry, line, b);
     require(last_up == identity, "CONNECT upload copied");
     b        = input("opaque", 6);
     identity = (uintptr_t) b;
-    tunnelDownStreamPayload(proxy, line, b);
+    tunnelDownstreamPayload(proxy, line, b);
     require(last_down == identity, "CONNECT download copied");
     closeLine();
     openLine(fixed_settings);
     b        = input("abcdef", 6);
     identity = (uintptr_t) b;
-    tunnelUpStreamPayload(entry, line, b);
+    tunnelUpstreamPayload(entry, line, b);
     require(last_up == identity, "fixed upload copied");
     closeLine();
     openLine(chunk_settings);
@@ -1023,7 +1023,7 @@ static void directBuffers(void)
     identity     = (uintptr_t) b;
     on_write     = 2;
     write_action = 2;
-    tunnelUpStreamPayload(entry, line, b);
+    tunnelUpstreamPayload(entry, line, b);
     require(second_up == identity && strstr(sent, "6\r\nabcdef\r\n") && writes == 3, "chunk body/tail bytes");
     closeLine();
     const char *headers[] = {"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n",
@@ -1035,11 +1035,11 @@ static void directBuffers(void)
         sendText(true, headers[i]);
         b        = input("abc", 3);
         identity = (uintptr_t) b;
-        tunnelDownStreamPayload(proxy, line, b);
+        tunnelDownstreamPayload(proxy, line, b);
         require(last_down == identity, "body-only download copied");
         b        = input("def", 3);
         identity = (uintptr_t) b;
-        tunnelDownStreamPayload(proxy, line, b);
+        tunnelDownstreamPayload(proxy, line, b);
         require(last_down == identity, "exact body boundary copied");
         if (i == 2)
             sendText(true, "\r\n0\r\n\r\nTAIL");
@@ -1069,11 +1069,11 @@ static void ordinaryReadPreferences(void)
         representation     = i;
         sbuf_t   *upload   = input("abc", 3);
         uintptr_t identity = (uintptr_t) upload;
-        tunnelUpStreamPayload(proxy, line, upload);
+        tunnelUpstreamPayload(proxy, line, upload);
         require(last_up == identity, "read preference changed opaque upload forwarding");
         sbuf_t *download = input("def", 3);
         identity         = (uintptr_t) download;
-        tunnelDownStreamPayload(proxy, line, download);
+        tunnelDownstreamPayload(proxy, line, download);
         require(last_down == identity, "read preference changed opaque download forwarding");
     }
     require(linePrefersOrdinaryReadUpstream(line) && linePrefersOrdinaryReadDownstream(line) &&
@@ -1156,15 +1156,15 @@ static void additionalBoundaries(void)
     sbuf_t *b = hpcBuffer(line, kHpcDeliveryLimit);
     memorySet(sbufGetMutablePtr(b), 0, kHpcDeliveryLimit);
     sbufSetLength(b, kHpcDeliveryLimit);
-    tunnelUpStreamPayload(entry, line, b);
+    tunnelUpstreamPayload(entry, line, b);
     hpc_lstate_t *ls = lineGetState(line, proxy);
     require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
             "exact upload payload budget admission");
     /* A full upload budget cannot block a response in the other direction. */
-    tunnelDownStreamPause(proxy, line);
+    tunnelDownstreamPause(proxy, line);
     sendText(true, "HTTP/1.1 200 OK\r\n\r\nreply");
     require(! stringCompare(received, "reply") && writes == 1, "full upload blocked response or bypassed Pause");
-    tunnelDownStreamResume(proxy, line);
+    tunnelDownstreamResume(proxy, line);
     settleClient();
     require(lineIsAlive(line) && writes == 2 && ! tunnelPayloadPending(line, true) && ! source_paused,
             "full upload did not drain on Resume");
@@ -1172,7 +1172,7 @@ static void additionalBoundaries(void)
     openLine(connect_settings);
     b = hpcBuffer(line, kHpcDeliveryLimit);
     sbufSetLength(b, kHpcDeliveryLimit);
-    tunnelUpStreamPayload(entry, line, b);
+    tunnelUpstreamPayload(entry, line, b);
     sendText(false, "x");
     require(! lineIsAlive(line), "one-byte upload excess accepted");
     closeLine();
@@ -1243,9 +1243,9 @@ static void additionalBoundaries(void)
         loop->cur_hrtime = (start + duration - 1) * 1000;
         ls->timer->cb((wevent_t *) ls->timer);
         require(lineIsAlive(line), "deadline early");
-        tunnelDownStreamPause(proxy, line);
-        tunnelDownStreamResume(proxy, line);
-        tunnelDownStreamEst(proxy, line);
+        tunnelDownstreamPause(proxy, line);
+        tunnelDownstreamResume(proxy, line);
+        tunnelDownstreamEst(proxy, line);
         loop->cur_hrtime = (start + duration) * 1000;
         ls->timer->cb((wevent_t *) ls->timer);
         require(! lineIsAlive(line), "cached deadline missed");
@@ -1264,7 +1264,7 @@ static void limitsAndTimers(void)
         sbuf_t *small = hpcBuffer(line, charge - 128);
         require(sbufGetQueueCharge(small) == charge, "small-buffer charge fixture");
         sbufAppendBytesInPlace(small, "x", 1);
-        tunnelUpStreamPayload(entry, line, small);
+        tunnelUpstreamPayload(entry, line, small);
     }
     require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
             "small-buffer retention was capped before its charge budget");
@@ -1303,7 +1303,7 @@ static void limitsAndTimers(void)
     openLine(connect_settings);
     ls             = lineGetState(line, proxy);
     ls->connect_at = hpcNow(line) - 30000;
-    tunnelDownStreamPause(proxy, line);
+    tunnelDownstreamPause(proxy, line);
     timer = ls->timer;
     timer->cb((wevent_t *) timer);
     require(! lineIsAlive(line), "paused CONNECT deadline");

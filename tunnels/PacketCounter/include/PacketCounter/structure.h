@@ -51,19 +51,19 @@ WW_EXPORT tunnel_t *packetcounterTunnelCreate(node_t *node);
 void packetcounterTunnelOnPrepair(tunnel_t *t);
 void packetcounterTunnelOnStart(tunnel_t *t);
 
-void packetcounterTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void packetcounterTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void packetcounterTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void packetcounterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetcounterTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void packetcounterTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void packetcounterTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void packetcounterTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void packetcounterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void packetcounterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetcounterTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void packetcounterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void packetcounterTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void packetcounterTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void packetcounterTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void packetcounterTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetcounterTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void packetcounterTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void packetcounterTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void packetcounterTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void packetcounterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void packetcounterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void packetcounterTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void packetcounterTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void packetcounterPrepareRuntime(tunnel_t *t);
 void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf);

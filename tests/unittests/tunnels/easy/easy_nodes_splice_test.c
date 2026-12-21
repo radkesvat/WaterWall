@@ -159,7 +159,7 @@ void easySetup(easy_fixture_t *f, tunnel_t *node)
     f->next = tunnelCreate(NULL, 0, 0);
     easyRequire(f->prev && f->next, "create endpoint fixtures");
     f->prev->fnPayloadD = f->next->fnPayloadU = receive;
-    f->prev->fnFinD = f->next->fnFinU = finish;
+    f->prev->fnFinishD = f->next->fnFinishU = finish;
     f->prev->fnInitD = f->next->fnInitU = init;
     f->prev->fnEstD                     = established;
     tunnelBind(f->prev, node);
@@ -191,7 +191,7 @@ static void testBlackHoleSplice(bool splice)
         node.node_settings_json = cJSON_Parse(active ? "{\"mode\":\"active\"}" : "{\"mode\":\"passive\"}");
         easy_fixture_t f;
         easySetup(&f, node.createHandle(&node));
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         if (active)
             easyRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.established == 0,
                         "active sink must close during Init");
@@ -200,7 +200,7 @@ static void testBlackHoleSplice(bool splice)
             easyRequire(f.established == 1, "passive sink must establish");
             sbuf_t *buf = easyPayload(splice);
             easyWatch(buf);
-            tunnelNextUpStreamPayload(f.prev, f.line, buf);
+            tunnelNextUpstreamPayload(f.prev, f.line, buf);
             easyRequireDisposed();
             easyRequire(lineIsAlive(f.line) && f.finishes == 0, "passive sink must borrow its line");
             tunnelCloseFrom(f.prev, f.line, NULL);

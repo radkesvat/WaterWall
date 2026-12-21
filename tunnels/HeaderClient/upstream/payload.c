@@ -146,7 +146,7 @@ static uint32_t headerclientBuildHeader(tunnel_t *t, line_t *l, uint8_t out[kHea
     }
 }
 
-void headerclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     uint8_t  header[kHeaderClientMaxHeaderSize];
     uint32_t header_len = headerclientBuildHeader(t, l, header);
@@ -160,6 +160,6 @@ void headerclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     sbufShiftLeft(buf, header_len);
     sbufWrite(buf, header, header_len);
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l, headerclientLinestateDestroy);
 }

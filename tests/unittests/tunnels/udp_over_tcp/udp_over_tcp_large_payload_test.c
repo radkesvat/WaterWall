@@ -15,12 +15,12 @@
 #include "UdpOverTcpServer/interface.h"
 #include "UdpOverTcpServer/structure.h"
 #define nodeGet        nodeUdpOverTcpServerGet
-#define encodeDatagram tunnelDownStreamPayload
+#define encodeDatagram tunnelDownstreamPayload
 #else
 #include "UdpOverTcpClient/interface.h"
 #include "UdpOverTcpClient/structure.h"
 #define nodeGet        nodeUdpOverTcpClientGet
-#define encodeDatagram tunnelUpStreamPayload
+#define encodeDatagram tunnelUpstreamPayload
 #endif
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
@@ -78,7 +78,7 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
     line_t         *line   = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 #ifdef TEST_UOT_SERVER
     twfRequire(lineGetDestinationAddressContext(line)->proto_udp && ! lineGetDestinationAddressContext(line)->proto_tcp,
                "UOT server did not initialize UDP destination");

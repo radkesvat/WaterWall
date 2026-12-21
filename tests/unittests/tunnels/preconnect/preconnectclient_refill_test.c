@@ -145,9 +145,9 @@ static void nextInit(tunnel_t *t, line_t *l)
         {
             sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
             sbufSetLength(buf, 0);
-            tunnelNextUpStreamPause(fixture->prev, l);
-            tunnelNextUpStreamResume(fixture->prev, l);
-            tunnelNextUpStreamPayload(fixture->prev, l, buf);
+            tunnelNextUpstreamPause(fixture->prev, l);
+            tunnelNextUpstreamResume(fixture->prev, l);
+            tunnelNextUpstreamPayload(fixture->prev, l, buf);
         }
         return;
     }
@@ -162,7 +162,7 @@ static void nextInit(tunnel_t *t, line_t *l)
         return;
     }
     if (fixture->establish)
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
 }
 
 static void nextFinish(tunnel_t *t, line_t *l)
@@ -205,7 +205,7 @@ static bool closeDuringHandoff(line_t *application, unsigned event)
     if (fixture->handoff_close_from_carrier)
     {
         fixture->next->fnPauseU = loseCarrier;
-        tunnelUpStreamPause(fixture->next, carrier);
+        tunnelUpstreamPause(fixture->next, carrier);
     }
     else
         tunnelCloseFrom(fixture->prev, application, NULL);
@@ -250,7 +250,7 @@ static void prevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     fixture->delivered += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
     if (fixture->pause_on_first && fixture->handoff_payload == 1)
-        tunnelNextUpStreamPause(t, l);
+        tunnelNextUpstreamPause(t, l);
     discard closeDuringHandoff(l, 3);
 }
 
@@ -266,24 +266,24 @@ static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
                              sizeof(preconnectclient_lstate_t));
     f->next      = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->client != NULL && f->next != NULL, "could not create fixture tunnels");
-    f->client->fnInitU    = preconnectclientTunnelUpStreamInit;
-    f->client->fnPayloadU = preconnectclientTunnelUpStreamPayload;
-    f->client->fnPauseU   = preconnectclientTunnelUpStreamPause;
-    f->client->fnResumeU  = preconnectclientTunnelUpStreamResume;
-    f->client->fnFinU     = preconnectclientTunnelUpStreamFinish;
-    f->client->fnEstD     = preconnectclientTunnelDownStreamEst;
-    f->client->fnPayloadD = preconnectclientTunnelDownStreamPayload;
-    f->client->fnPauseD   = preconnectclientTunnelDownStreamPause;
-    f->client->fnResumeD  = preconnectclientTunnelDownStreamResume;
-    f->client->fnFinD     = preconnectclientTunnelDownStreamFinish;
+    f->client->fnInitU    = preconnectclientTunnelUpstreamInit;
+    f->client->fnPayloadU = preconnectclientTunnelUpstreamPayload;
+    f->client->fnPauseU   = preconnectclientTunnelUpstreamPause;
+    f->client->fnResumeU  = preconnectclientTunnelUpstreamResume;
+    f->client->fnFinishU  = preconnectclientTunnelUpstreamFinish;
+    f->client->fnEstD     = preconnectclientTunnelDownstreamEst;
+    f->client->fnPayloadD = preconnectclientTunnelDownstreamPayload;
+    f->client->fnPauseD   = preconnectclientTunnelDownstreamPause;
+    f->client->fnResumeD  = preconnectclientTunnelDownstreamResume;
+    f->client->fnFinishD  = preconnectclientTunnelDownstreamFinish;
     f->next->fnPauseU     = nextPause;
     f->next->fnResumeU    = nextResume;
     f->prev->fnEstD     = prevEst;
     f->prev->fnPauseD   = prevPause;
-    f->prev->fnFinD     = prevFinish;
+    f->prev->fnFinishD    = prevFinish;
     f->prev->fnPayloadD = prevPayload;
     f->next->fnInitU    = nextInit;
-    f->next->fnFinU     = nextFinish;
+    f->next->fnFinishU    = nextFinish;
     tunnelBind(f->prev, f->client);
     tunnelBind(f->client, f->next);
     tunnel_t *path[]           = {f->prev, f->client, f->next};
@@ -346,7 +346,7 @@ static void sendHeld(uint32_t size)
     sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(l), size, 0);
     memorySet(sbufGetMutablePtr(buf), 'x', size);
     sbufSetLength(buf, size);
-    tunnelPrevDownStreamPayload(fixture->next, l, buf);
+    tunnelPrevDownstreamPayload(fixture->next, l, buf);
 }
 
 static void requireBackoff(unsigned streak)
@@ -426,7 +426,7 @@ static void testHeldChargeRefusal(void)
     sbufSetLength(buf, 1);
     sbufWrite(buf, "x", 1);
     require(sbufGetQueueCharge(buf) > kPreConnectClientHeldCharge, "fixture did not exceed the charge limit");
-    tunnelPrevDownStreamPayload(f.next, f.upstream, buf);
+    tunnelPrevDownstreamPayload(f.next, f.upstream, buf);
     requireRetired();
     require(f.finishes == 1 && f.delivered == 0, "charge refusal did not retire the spare exactly once");
     requireBackoff(1);
@@ -468,7 +468,7 @@ static void testRecovery(bool expire, bool close_during_take)
         sendHeld(4);
         f.close_during_take = close_during_take;
         line_t *d           = applicationLine();
-        tunnelNextUpStreamInit(f.prev, d);
+        tunnelNextUpstreamInit(f.prev, d);
         if (close_during_take)
         {
             requireRetired();
@@ -491,7 +491,7 @@ static void exerciseMiss(void)
 {
     line_t        *d      = applicationLine();
     const unsigned before = fixture->bypass_opens;
-    require(lineCallWithRef(d, tunnelNextUpStreamInit, fixture->prev), "pool miss closed the application");
+    require(lineCallWithRef(d, tunnelNextUpstreamInit, fixture->prev), "pool miss closed the application");
     require(tunnelIsTransparentForLine(fixture->client, d) && fixture->bypass_opens == before + 1,
             "a real application miss waited for the retry deadline");
     closeBypassedApplication(d);
@@ -581,7 +581,7 @@ static void testSingleFlightRecovery(void)
             "refill overlapped a connecting trial");
 
     // A synchronous Est is not proof of recovery; only another delayed trial is allowed.
-    tunnelPrevDownStreamEst(f.next, f.upstream);
+    tunnelPrevDownstreamEst(f.next, f.upstream);
     require(box()->failure_streak == 2 && box()->ready_count == 1 && box()->connecting_count == 0,
             "Est prematurely left recovery");
     requireBackoff(2);
@@ -590,7 +590,7 @@ static void testSingleFlightRecovery(void)
     // A real take cancels even a pending retry callback and restores healthy filling.
     wtimerTestMakePendingOneShot(box()->retry_timer);
     line_t *d = applicationLine();
-    tunnelNextUpStreamInit(f.prev, d);
+    tunnelNextUpstreamInit(f.prev, d);
     require(box()->failure_streak == 0 && box()->retry_timer == NULL && f.pending_count == 4 &&
                 box()->connecting_count == 4,
             "successful take did not cancel retry and refill normally");
@@ -669,7 +669,7 @@ static void testExpiredSelection(bool have_fresh)
 
     line_t *d   = applicationLine();
     fake_now_us = deadline * 1000U;
-    require(lineCallWithRef(d, tunnelNextUpStreamInit, f.prev), "spare expiry closed the application");
+    require(lineCallWithRef(d, tunnelNextUpstreamInit, f.prev), "spare expiry closed the application");
     fake_now_us = 0;
     require(lineIsAlive(d) && f.finishes == 1 && box()->ready_count == 0, "expired spare was not retired exactly once");
     require(localidletableGetItemCount(box()->unused_spares) == 0, "expired/taken spare retained an idle item");
@@ -711,7 +711,7 @@ static void testLateEst(void)
     f.establish = false;
     runOpen();
     fake_now_us = box()->owned_spares->idle_handle->expire_at_ms * 1000U;
-    tunnelPrevDownStreamEst(f.next, f.upstream);
+    tunnelPrevDownstreamEst(f.next, f.upstream);
     fake_now_us = 0;
     requireRetired();
     requireBackoff(1);
@@ -738,7 +738,7 @@ static void testHealthyOpeningWindow(void)
     /* Complete the already-initialized opens, then allow queued healthy
      * replenishments to reach the configured maximum. */
     for (preconnectclient_spare_t *s = box()->owned_spares; s != NULL; s = s->owned_next)
-        tunnelPrevDownStreamEst(f.next, s->carrier);
+        tunnelPrevDownstreamEst(f.next, s->carrier);
     while (f.pending_count != 0)
     {
         require(box()->connecting_count <= kPreConnectClientMaxOpening, "refill exceeded the opening window");
@@ -756,7 +756,7 @@ static void testFlexibleApplication(void)
     fixtureSetup(&f);
     line_t *miss = applicationLine();
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(miss), kAddressContextTransportBoth);
-    require(lineCallWithRef(miss, tunnelNextUpStreamInit, f.prev), "pool miss closed the application");
+    require(lineCallWithRef(miss, tunnelNextUpstreamInit, f.prev), "pool miss closed the application");
     require(f.bypass_opens == 1 && tunnelIsTransparentForLine(f.client, miss) &&
                 addresscontextGetTransportOffer(lineGetDestinationAddressContext(miss)) == kAddressContextTransportBoth,
             "pool miss narrowed the offer before the next node could choose");
@@ -765,7 +765,7 @@ static void testFlexibleApplication(void)
     runOpen();
     line_t *hit = applicationLine();
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(hit), kAddressContextTransportBoth);
-    require(lineCallWithRef(hit, tunnelNextUpStreamInit, f.prev), "pool hit closed the application");
+    require(lineCallWithRef(hit, tunnelNextUpstreamInit, f.prev), "pool hit closed the application");
     require(f.handoff_est == 1 && box()->ready_count == 0 && f.bypass_opens == 1,
             "flexible application did not take its TCP spare");
     fixtureTeardown();
@@ -778,7 +778,7 @@ static void testFallbackApplicationBypass(void)
     runOpen();
     line_t *application = applicationLine();
     lineMarkFallback(application);
-    require(lineCallWithRef(application, tunnelNextUpStreamInit, f.prev), "fallback application closed");
+    require(lineCallWithRef(application, tunnelNextUpstreamInit, f.prev), "fallback application closed");
     require(f.bypass_opens == 1 && box()->ready_count == 1 && tunnelIsTransparentForLine(f.client, application) &&
                 f.bypass_was_fallback,
             "fallback application lost its close policy or consumed a spare");
@@ -797,7 +797,7 @@ static void testPinnedApplicationBypass(void)
     addresscontextSetPort(dest, 1234);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
     addresscontextSetDestinationPinned(dest, true);
-    require(lineCallWithRef(d, tunnelNextUpStreamInit, f.prev), "pinned application closed");
+    require(lineCallWithRef(d, tunnelNextUpstreamInit, f.prev), "pinned application closed");
     require(f.bypass_opens == 1 && box()->ready_count == 1 && tunnelIsTransparentForLine(f.client, d),
             "pinned application was attached to a context-free spare");
     require(addresscontextDestinationIsPinned(dest) && dest->port == 1234, "normal open lost its destination pin");
@@ -826,7 +826,7 @@ static void testLateInitAndQueuedOpen(bool have_table)
 
     line_t *d = applicationLine();
     lineRef(d);
-    tunnelNextUpStreamInit(f.prev, d);
+    tunnelNextUpstreamInit(f.prev, d);
     require(lineIsAlive(d) && f.bypass_opens == 0 &&
                 ((preconnectclient_lstate_t *) lineGetState(d, f.client))->spare != NULL,
             "final normal turn failed to attach an available spare");
@@ -857,7 +857,7 @@ static void testHandoffOrdering(void)
     sendHeld(1);
     sendHeld(2);
     line_t *application = applicationLine();
-    require(lineCallWithRef(application, tunnelNextUpStreamInit, f.prev), "handoff closed the application");
+    require(lineCallWithRef(application, tunnelNextUpstreamInit, f.prev), "handoff closed the application");
     require(f.handoff_est == 1 && f.handoff_payload == 3, "handoff did not drain all pending input");
     sendHeld(4);
     require(f.handoff_payload == 4, "active connection retained new input after handoff");
@@ -873,17 +873,18 @@ static void testBlockedHandoff(void)
     sendHeld(2);
     f.block_handoff = f.pause_on_first = true;
     line_t *application                = applicationLine();
-    tunnelNextUpStreamInit(f.prev, application);
+    tunnelNextUpstreamInit(f.prev, application);
     preconnectclient_spare_t *spare = box()->owned_spares;
     require(! f.delivered && f.read_pauses == 1 && ! f.read_resumes && tunnelPayloadPending(application, false) &&
-                ! tunnelDispatchHasFeedback(application) && bufferqueueGetEntryCount(&spare->pending_payloads) == 1,
+                ! tunnelDispatchHasRunnableEntries(application) &&
+                bufferqueueGetEntryCount(&spare->pending_payloads) == 1,
             "blocked owner did not keep the carrier held with the second piece unsent");
     sendHeld(3);
     require(tunnelReceiverPayloadPending(f.client, f.upstream, false), "in-flight input overtook held server data");
     tunnelUnblockDownstreamPayload(f.prev, application);
     require(f.delivered == 1 && f.read_pauses == 1 && ! f.read_resumes,
             "first handoff's Pause did not hold later data");
-    tunnelNextUpStreamResume(f.prev, application);
+    tunnelNextUpstreamResume(f.prev, application);
     require(f.delivered == 6 && f.handoff_payload == 3 && f.read_pauses == 1 && f.read_resumes == 1,
             "final handoff did not release carrier reads exactly once");
     fixtureTeardown();
@@ -899,10 +900,10 @@ static void testPausedHandoffFinish(void)
     f.pause_on_first    = true;
     line_t *application = applicationLine();
     lineRef(application);
-    tunnelNextUpStreamInit(f.prev, application);
+    tunnelNextUpstreamInit(f.prev, application);
     require(f.delivered == 1 && f.read_pauses == 1 && ! f.read_resumes, "application failed to hold the suffix");
     f.next->fnPauseU = loseCarrier;
-    tunnelUpStreamPause(f.next, f.upstream);
+    tunnelUpstreamPause(f.next, f.upstream);
     require(! lineIsAlive(application) && f.prev_finishes == 1 && ! f.finishes && f.delivered == 1 && ! f.read_resumes,
             "carrier Finish flushed a paused suffix or reflected closure");
     twfReleaseObservedLine(application);
@@ -917,12 +918,12 @@ static void testHandoffClose(unsigned event, bool from_carrier)
     runOpen();
     sendHeld(4);
     sendHeld(3);
-    tunnelPrevDownStreamPause(f.next, f.upstream);
+    tunnelPrevDownstreamPause(f.next, f.upstream);
     f.handoff_close_event        = event;
     f.handoff_close_from_carrier = from_carrier;
     line_t *application          = applicationLine();
     lineRef(application);
-    tunnelNextUpStreamInit(f.prev, application);
+    tunnelNextUpstreamInit(f.prev, application);
     require(! lineIsAlive(application), "handoff callback returned with the application still open");
     require(f.handoff_est == 1 && f.handoff_pause == (from_carrier || event >= 2 ? 1U : 0U) &&
                 f.handoff_payload == (from_carrier ? 2U
@@ -969,13 +970,13 @@ static void testDirectReentry(void)
     f.reenter_direct    = true;
     line_t *application = applicationLine();
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(f.prev, application);
+    tunnelNextUpstreamInit(f.prev, application);
     require(f.direct_payload == 1 && f.direct_pressure == 2 && f.bypass_opens == 1 && box()->ready_count == 1 &&
                 tunnelIsTransparentForLine(f.client, application),
             "direct Init reentry did not settle before transparent handoff");
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(application));
     sbufSetLength(buf, 0);
-    tunnelNextUpStreamPayload(f.prev, application, buf);
+    tunnelNextUpstreamPayload(f.prev, application, buf);
     require(f.direct_payload == 2, "transparent relay lost an empty datagram");
     closeBypassedApplication(application);
     fixtureTeardown();
@@ -984,8 +985,8 @@ static void testDirectReentry(void)
 static void queuePressure(tunnel_t *t, line_t *l)
 {
     for (unsigned i = 0; i < fixture->queued_pressure; ++i)
-        tunnelPrevDownStreamPause(t, l);
-    tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamPause(t, l);
+    tunnelPrevDownstreamResume(t, l);
 }
 
 static void testQueuedPressure(void)
@@ -997,18 +998,18 @@ static void testQueuedPressure(void)
         runOpen();
         f.next->fnPauseU  = queuePressure;
         f.queued_pressure = i;
-        tunnelUpStreamPause(f.next, f.upstream);
+        tunnelUpstreamPause(f.next, f.upstream);
         const bool wait = i >= kTunnelDispatchQuantum;
         require(wloopDeferPending(&f.env.worker.dispatch.wake) == wait, "wrong pressure yield");
         line_t *application = applicationLine();
-        tunnelNextUpStreamInit(f.prev, application);
+        tunnelNextUpstreamInit(f.prev, application);
         if (wait)
         {
             require(f.bypass_opens == 1 && box()->ready_count == 1, "took a carrier with older feedback");
             closeBypassedApplication(application);
             discard wloopProcessEvents(f.env.loop, 0);
             application = applicationLine();
-            tunnelNextUpStreamInit(f.prev, application);
+            tunnelNextUpstreamInit(f.prev, application);
         }
         require(box()->ready_count == 0 && f.handoff_pause == 0 && f.handoff_est == 1,
                 "missed Resume or lost the eligible spare after yield");
@@ -1022,11 +1023,11 @@ static void closeWithPendingCarrierInput(tunnel_t *t, line_t *application)
     tunnelCloseFrom(t, application, NULL);
     /* Each event is ahead of the carrier's local close but behind the
      * application Finish that detaches the association. */
-    tunnelPrevDownStreamEst(fixture->next, carrier);
-    tunnelPrevDownStreamPause(fixture->next, carrier);
+    tunnelPrevDownstreamEst(fixture->next, carrier);
+    tunnelPrevDownstreamPause(fixture->next, carrier);
     sendHeld(1);
-    tunnelPrevDownStreamResume(fixture->next, carrier);
-    tunnelUpStreamPause(fixture->next, carrier);
+    tunnelPrevDownstreamResume(fixture->next, carrier);
+    tunnelUpstreamPause(fixture->next, carrier);
 }
 
 static void testDetachedCarrier(void)
@@ -1038,7 +1039,7 @@ static void testDetachedCarrier(void)
     f.next->fnPauseU = loseCarrier;
     line_t *app    = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(app), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(f.prev, app);
+    tunnelNextUpstreamInit(f.prev, app);
     require(f.delivered == 0 && f.prev_finishes == 0 && f.finishes == 0,
             "retiring carrier followed a stale association or reflected Finish");
     twfReleaseObservedLine(app);

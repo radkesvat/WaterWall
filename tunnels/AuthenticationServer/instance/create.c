@@ -135,16 +135,16 @@ static bool authenticationserverParseNormalBackups(authenticationserver_tstate_t
 
 static void authenticationserverInitializeCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &authenticationserverTunnelUpStreamInit;
-    t->fnFinU     = &authenticationserverTunnelUpStreamFinish;
-    t->fnPayloadU = &authenticationserverTunnelUpStreamPayload;
-    t->fnPauseU   = &authenticationserverTunnelUpStreamPause;
-    t->fnResumeU  = &authenticationserverTunnelUpStreamResume;
-    t->fnEstD     = &authenticationserverTunnelDownStreamEst;
-    t->fnFinD     = &authenticationserverTunnelDownStreamFinish;
-    t->fnPayloadD = &authenticationserverTunnelDownStreamPayload;
-    t->fnPauseD   = &authenticationserverTunnelDownStreamPause;
-    t->fnResumeD  = &authenticationserverTunnelDownStreamResume;
+    t->fnInitU    = &authenticationserverTunnelUpstreamInit;
+    t->fnFinishU  = &authenticationserverTunnelUpstreamFinish;
+    t->fnPayloadU = &authenticationserverTunnelUpstreamPayload;
+    t->fnPauseU   = &authenticationserverTunnelUpstreamPause;
+    t->fnResumeU  = &authenticationserverTunnelUpstreamResume;
+    t->fnEstD     = &authenticationserverTunnelDownstreamEst;
+    t->fnFinishD  = &authenticationserverTunnelDownstreamFinish;
+    t->fnPayloadD = &authenticationserverTunnelDownstreamPayload;
+    t->fnPauseD   = &authenticationserverTunnelDownstreamPause;
+    t->fnResumeD  = &authenticationserverTunnelDownstreamResume;
 
     t->onStart         = &authenticationserverTunnelOnStart;
     t->onWorkerQuiesce = &authenticationserverTunnelOnWorkerQuiesce;

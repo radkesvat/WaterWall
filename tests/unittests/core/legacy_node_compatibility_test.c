@@ -274,8 +274,11 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     tunnel_t *tunnel = nodemanagerCreateTunnelInstance(&node);
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
     tunnel_t owner    = {.node = &node, .chain_index = 2};
-    tunnel_t observer = {
-        .node = &node, .chain_index = 1, .fnPauseU = observeForward, .fnInitU = observeInit, .fnFinU = observeForward};
+    tunnel_t        observer = {.node        = &node,
+                                .chain_index = 1,
+                                .fnPauseU    = observeForward,
+                                .fnInitU     = observeInit,
+                                .fnFinishU   = observeForward};
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelchainInsert(chain, &owner);
     tunnelchainInsert(chain, tunnel);
@@ -291,22 +294,23 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
-    tunnelUpStreamPause(tunnel, packet);
+    tunnelUpstreamPause(tunnel, packet);
     require(packet->watch_paused_eof, "external node could not forward a flow event");
     /* A header-only relay needs the host for both the transition and
      * admission checks during cleanup. Keep its packet role independent. */
     line_t *line = lineCreateForTunnel(&owner, 0);
     require(is_alive(line), "external node missed the idle creator's attachment");
     lineRef(line);
-    require(atomicLoadU32Relaxed(&line->refc) == 2 && lineGetWID(line) == 0,
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
             "taking the observer reference changed the owner or lost the creator reference");
-    tunnelNextUpStreamInit(&owner, line);
+    tunnelNextUpstreamInit(&owner, line);
     require(line->watch_paused_eof && tunnelIsTransparentForLine(tunnel, line) &&
-                lineTunnelIsAttached(line, &observer) && tunnelIsActiveForLine(tunnel, packet),
+                lineTunnelIsAttached(line, &observer) && tunnelIsEnabledForLine(tunnel, packet),
             "external node could not settle its protocol on one normal line");
     line->watch_paused_eof = false;
     tunnelCloseFrom(&owner, line, NULL);
-    require(line->watch_paused_eof && ! lineIsAlive(line) && ! is_alive(line) && atomicLoadU32Relaxed(&line->refc) == 1,
+    require(line->watch_paused_eof && ! lineIsAlive(line) && ! is_alive(line) &&
+                atomicLoadU32Relaxed(&line->allocation_refs) == 1,
             "external relay lost Finish or disagreed with the host about retirement and the remaining observer");
     lineUnref(line);
     tunnelchainDestroy(chain);

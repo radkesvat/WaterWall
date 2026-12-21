@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void wireguardclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *packet)
+void wireguardclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *packet)
 {
     assert(tunnelchainIsWorkerPacketLine(t->chain, l));
     discard l;

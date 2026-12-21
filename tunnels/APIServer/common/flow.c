@@ -129,7 +129,7 @@ static bool scheduleRunnableWork(apiserver_lstate_t *ls)
     const bool request_ready = ls->requests && ! ls->job && ! ls->output;
     if (! parse_more && ! request_ready && ! (ls->output && ! ls->output_paused))
         return true;
-    if (! parse_more && tunnelPayloadPending(ls->line, false) && ! tunnelDispatchHasFeedback(ls->line))
+    if (! parse_more && tunnelPayloadPending(ls->line, false) && ! tunnelDispatchHasRunnableEntries(ls->line))
         return tunnelAfterPayload(ls->line, false, &ls->delivery, continueSession, ls);
     return wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation, continueSession, ls);
 }
@@ -214,9 +214,9 @@ static bool pressure(apiserver_lstate_t *ls)
     tunnel_t *t      = ls->tunnel;
     line_t   *line   = ls->line;
     if (paused)
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamPause(t, line);
     else
-        tunnelPrevDownStreamResume(t, line);
+        tunnelPrevDownstreamResume(t, line);
     return tunnelNeighborIsAttached(t, line, false);
 }
 
@@ -259,7 +259,7 @@ void apiserverProgress(tunnel_t *t, line_t *line)
         output_bytes += n;
         /* Transfer ownership and retire this chunk's local reservation before reentry. */
         apiserverRelease(ls, fit.allocation_charge);
-        tunnelPrevDownStreamPayload(t, line, out);
+        tunnelPrevDownstreamPayload(t, line, out);
         if (! tunnelNeighborIsAttached(t, line, false))
             return;
         if (ls->output_offset == ls->output_size)

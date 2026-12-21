@@ -51,7 +51,7 @@ static bool tlsclientSetShapingPressure(tunnel_t *t, line_t *l, tlsclient_lstate
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
         return true;
-    if (! pause && tunnelDispatchHasFeedback(l))
+    if (! pause && tunnelDispatchHasRunnableEntries(l))
     {
         tlsclientYieldOutput(ls);
         return true;
@@ -137,14 +137,15 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
             const sbuf_t *head = tlsrecordshapingOutputQueuePeekReady(&ls->shaping_output, now_ms);
             if (head == NULL)
                 break;
-            if (sent == kTlsRecordShapingTurnRecords || tunnelDispatchHasFeedback(l))
+            if (sent == kTlsRecordShapingTurnRecords || tunnelDispatchHasRunnableEntries(l))
             {
                 tlsclientYieldOutput(ls);
                 break;
             }
-            if (tunnelNextPayloadBlocked(t, l, true) || ! tunnelNextPayloadFits(t, l, true, head))
+            if (tunnelNeighborPayloadBlocked(t, l, true) || ! tunnelNeighborPayloadFits(t, l, true, head))
             {
-                if (! tunnelAfterNextPayload(t, l, true, &ls->shaping_output.wire_ready, tlsclientContinueOutput, ls))
+                if (! tunnelAfterNeighborGateClears(
+                        t, l, true, &ls->shaping_output.wire_ready, tlsclientContinueOutput, ls))
                     return false;
                 break;
             }

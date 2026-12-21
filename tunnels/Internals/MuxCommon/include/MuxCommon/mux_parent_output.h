@@ -4,19 +4,19 @@
 
 typedef struct mux_parent_output_s
 {
-    buffer_queue_t pending;
-    tunnel_feedback_t wake;
-    wloop_deferred_t  turn;
-    tunnel_t        *owner;
-    line_t          *carrier;
-    line_t          *writer; // Borrowed only while the matching child remains linked.
-    uint64_t       throttle_started_us;
-    uint64_t       last_throttle_us;
-    bool           transport_paused;
-    bool           sources_throttled;
-    bool           pumping;
-    bool           notifying;
-    bool             notify_pending;
+    buffer_queue_t         pending;
+    tunnel_feedback_wait_t wake;
+    wloop_deferred_t       turn;
+    tunnel_t              *owner;
+    line_t                *carrier;
+    line_t                *writer; // Borrowed only while the matching child remains linked.
+    uint64_t               throttle_started_us;
+    uint64_t               last_throttle_us;
+    bool                   transport_paused;
+    bool                   sources_throttled;
+    bool                   pumping;
+    bool                   notifying;
+    bool                   notify_pending;
 } mux_parent_output_t;
 
 /* A resumed writer can refill the FIFO before another child may run.

@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void reverseclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("ReverseClient: UpStream Init is disabled");
+    LOGF("ReverseClient: Upstream Init is disabled");
     abortProgramNow(1);
 }

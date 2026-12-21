@@ -42,7 +42,7 @@ struct domainresolver_socket_s
     ares_socket_t               handle;
     sockaddr_u                  peer;
     buffer_queue_t              input;
-    tunnel_feedback_t           writable;
+    tunnel_feedback_wait_t      writable;
     int                         family;
     uint8_t                     refs; /* Owner worker only. One handle and at most one DNS line. */
     bool                        tcp;
@@ -408,7 +408,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
         }
     }
     /* The egress can close the DNS line before this outer Init returns. */
-    tunnelSelectUpStreamInit(transport->creator, line, transport->egress);
+    tunnelSelectUpstreamInit(transport->creator, line, transport->egress);
     if (! lineCanStartWork(line, transport->creator))
         goto failed;
     lineUnref(line);
@@ -461,7 +461,7 @@ static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, siz
     sbufWrite(buf, data, accepted);
     /* c-ares owns its write memory. Only this copied, pool-owned buffer crosses
      * the tunnel boundary; a TCP short write leaves its suffix with c-ares. */
-    tunnelUpStreamPayload(transport->egress, line, buf);
+    tunnelUpstreamPayload(transport->egress, line, buf);
     if (socket->line != NULL)
         dnsTransportSettleWrite(socket);
     return (ares_ssize_t) accepted;
@@ -513,7 +513,7 @@ static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t
         bufferqueueGetLength(&socket->input) <= kDnsTransportReadLow)
     {
         socket->read_paused = false;
-        tunnelUpStreamResume(transport->egress, socket->line);
+        tunnelUpstreamResume(transport->egress, socket->line);
     }
     return (ares_ssize_t) copied;
 }
@@ -860,7 +860,7 @@ void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
     if (! socket->read_paused && bufferqueueGetLength(&socket->input) >= kDnsTransportReadHigh)
     {
         socket->read_paused = true;
-        tunnelUpStreamPause(socket->transport->egress, line);
+        tunnelUpstreamPause(socket->transport->egress, line);
     }
 }
 

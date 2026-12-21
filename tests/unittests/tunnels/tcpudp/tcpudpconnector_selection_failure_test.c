@@ -8,7 +8,7 @@
  *
  * Unsupported or ambiguous protocol flags describe one line's metadata, not a broken process. The connector is
  * selected before any line state is committed, so a rejected line must close only its previous side and never
- * reach tunnelUpStreamInit() on a connector branch.
+ * reach tunnelUpstreamInit() on a connector branch.
  */
 #include "TcpUdpConnector/structure.h"
 
@@ -48,12 +48,12 @@ static void fixtureSetup(tcpudpconnector_fixture_t *fixture)
     fixture->tcp_connector = twfCreateNextTunnel(&fixture->tcp);
     fixture->udp_connector = twfCreateNextTunnel(&fixture->udp);
 
-    fixture->connector->fnInitU    = tcpudpconnectorTunnelUpStreamInit;
-    fixture->connector->fnPayloadU = tcpudpconnectorTunnelUpStreamPayload;
-    fixture->connector->fnPauseU   = tcpudpconnectorTunnelUpStreamPause;
-    fixture->connector->fnResumeU  = tcpudpconnectorTunnelUpStreamResume;
-    fixture->connector->fnFinU     = tcpudpconnectorTunnelUpStreamFinish;
-    fixture->connector->fnFinD     = tcpudpconnectorTunnelDownStreamFinish;
+    fixture->connector->fnInitU    = tcpudpconnectorTunnelUpstreamInit;
+    fixture->connector->fnPayloadU = tcpudpconnectorTunnelUpstreamPayload;
+    fixture->connector->fnPauseU   = tcpudpconnectorTunnelUpstreamPause;
+    fixture->connector->fnResumeU  = tcpudpconnectorTunnelUpstreamResume;
+    fixture->connector->fnFinishU  = tcpudpconnectorTunnelUpstreamFinish;
+    fixture->connector->fnFinishD  = tcpudpconnectorTunnelDownstreamFinish;
 
     tunnelBind(fixture->prev, fixture->connector);
     tunnelBindDown(fixture->connector, fixture->tcp_entry);
@@ -116,7 +116,7 @@ static void requireRejected(const char *case_name, protocol_flags_t destination,
     applyFlags(&l->routing_context.src_ctx, source);
     addresscontextSetDestinationPinned(&l->routing_context.dest_ctx, pinned);
 
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
 
     twfRequireEqualText(fixture.trace.seq, "f", "the rejected line did not close exactly the previous side");
     twfRequireEqualU32(fixture.tcp.next_init, 0, "the TCP connector branch was initialized for a rejected line");
@@ -140,7 +140,7 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
     applyFlags(&l->routing_context.dest_ctx, destination);
     applyFlags(&l->routing_context.src_ctx, source);
 
-    tunnelNextUpStreamInit(fixture.prev, l);
+    tunnelNextUpstreamInit(fixture.prev, l);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "a valid line was closed instead of connected");
     twfRequireEqualU32(fixture.tcp.next_init, expect_tcp ? 1U : 0U, "the TCP connector branch selection is wrong");
@@ -150,7 +150,7 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
     twfRequire(ls->selected_connector == (expect_tcp ? fixture.tcp_entry : fixture.udp_entry),
                "the committed line state points at the wrong connector");
 
-    twfRequire(tcpudpconnectorGetSelectedUpStreamTunnel(fixture.connector, l) == ls->selected_connector,
+    twfRequire(tcpudpconnectorGetSelectedUpstreamTunnel(fixture.connector, l) == ls->selected_connector,
                "the selected connector could not be read back");
 
     tunnel_t    *child     = expect_tcp ? fixture.tcp_connector : fixture.udp_connector;
@@ -163,10 +163,10 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
                "selected child did not see an exact destination");
     // Mutating routing metadata after selection cannot switch branches.
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), expect_tcp ? IP_PROTO_UDP : IP_PROTO_TCP);
-    tunnelNextUpStreamPause(fixture.prev, l);
-    tunnelNextUpStreamResume(fixture.prev, l);
-    tunnelNextUpStreamPayload(fixture.prev, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
-    tunnelPrevDownStreamEst(child, l);
+    tunnelNextUpstreamPause(fixture.prev, l);
+    tunnelNextUpstreamResume(fixture.prev, l);
+    tunnelNextUpstreamPayload(fixture.prev, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
+    tunnelPrevDownstreamEst(child, l);
     tunnelCloseFrom(fixture.prev, l, NULL);
     twfRequireEqualText(receiving->seq, "IURPF", "selected branch lost events during close");
     twfRequireEqualText(other->seq, "", "unused branch received events");
@@ -178,7 +178,7 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
 static void fillReverseQueue(tunnel_t *child, line_t *line)
 {
     for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(child, line);
+        tunnelPrevDownstreamPause(child, line);
 }
 
 static void testSimultaneousSelection(bool drain)
@@ -190,20 +190,20 @@ static void testSimultaneousSelection(bool drain)
     line_t *udp = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(tcp), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(udp), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(f.prev, tcp);
-    tunnelNextUpStreamInit(f.prev, udp);
+    tunnelNextUpstreamInit(f.prev, tcp);
+    tunnelNextUpstreamInit(f.prev, udp);
     if (drain)
     {
         f.udp_connector->fnPauseU = fillReverseQueue;
-        tunnelNextUpStreamPause(f.prev, udp);
-        twfRequire(linePendingDispatchCount(udp) == 1 && f.trace.len == kTunnelDispatchQuantum &&
+        tunnelNextUpstreamPause(f.prev, udp);
+        twfRequire(lineRunnableEventCount(udp) == 1 && f.trace.len == kTunnelDispatchQuantum &&
                        lineCanStartWork(udp, f.udp_connector),
                    "UDP feedback did not span a worker turn");
         f.trace.len = 0;
     }
     else
         tunnelCloseFrom(f.udp_entry, udp, NULL);
-    tunnelNextUpStreamPause(f.prev, tcp);
+    tunnelNextUpstreamPause(f.prev, tcp);
     tunnelDispatchQuiesce(&f.env.worker);
     tunnelDispatchDrain(&f.env.worker);
     twfRequireEqualText(f.udp.seq, "IF", "UDP participant was stranded or called twice");

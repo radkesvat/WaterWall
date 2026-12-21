@@ -89,19 +89,19 @@ void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_contex
 void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void usercontrollerTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void usercontrollerTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void usercontrollerTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void usercontrollerTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void usercontrollerTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void usercontrollerTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void usercontrollerTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void usercontrollerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void usercontrollerTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void usercontrollerTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void usercontrollerTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void usercontrollerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void usercontrollerTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void usercontrollerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line);
 bool usercontrollerResolvePayloadMode(tunnel_t *t, line_t *l, usercontroller_payload_mode_t *mode);

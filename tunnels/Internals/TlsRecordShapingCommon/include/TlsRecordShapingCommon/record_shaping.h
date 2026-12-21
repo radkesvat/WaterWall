@@ -86,7 +86,7 @@ typedef struct tlsrecordshaping_output_queue_s
     size_t                            pending_metadata_count;
     size_t                            output_count;
     buffer_budget_t                   budget;
-    tunnel_feedback_t                 wire_ready;
+    tunnel_feedback_wait_t            wire_ready;
     uint64_t                          previous_release_at_ms;
     bool                              initialized;
 } tlsrecordshaping_output_queue_t;

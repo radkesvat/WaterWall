@@ -3,7 +3,7 @@
 #include "loggers/network_logger.h"
 #include "net/datagram_peer.h"
 
-void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     encryptionserver_lstate_t       *ls            = lineGetState(l, t);
     const encryptionserver_tstate_t *ts            = tunnelGetState(t);
@@ -31,7 +31,7 @@ void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
                 tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
                 return;
             }
-            tunnelPrevDownStreamPayload(t, l, frame);
+            tunnelPrevDownstreamPayload(t, l, frame);
         }
         return;
     }
@@ -62,5 +62,5 @@ void encryptionserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         return;
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

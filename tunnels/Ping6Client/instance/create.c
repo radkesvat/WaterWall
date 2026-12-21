@@ -162,8 +162,8 @@ tunnel_t *ping6clientCreate(node_t *node)
         return NULL;
     }
 
-    t->fnPayloadU = &ping6clientUpStreamPayload;
-    t->fnPayloadD = &ping6clientDownStreamPayload;
+    t->fnPayloadU = &ping6clientUpstreamPayload;
+    t->fnPayloadD = &ping6clientDownstreamPayload;
     t->onPrepare  = &ping6clientOnPrepair;
     t->onStart    = &ping6clientOnStart;
 

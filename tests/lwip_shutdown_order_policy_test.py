@@ -85,14 +85,14 @@ def main():
     require_order(shared, ("wwLwipRuntimeFinalize()", "wwLwipEraseProtocolState()"),
                   "ISN secret must outlive every engine")
 
-    payload_body = function_body("tunnels/PacketsToConnection/upstream/payload.c", "ptcTunnelUpStreamPayload")
+    payload_body = function_body("tunnels/PacketsToConnection/upstream/payload.c", "ptcTunnelUpstreamPayload")
     require_order(payload_body,
                   ("atomicLoadRelaxed(&state->stopping)", "packettunnelFinalizeChecksumRequest(",
                    "atomicIncU64Relaxed(&state->fragment_drops)",
                    "packetAffinityForward(state->input_affinity, l, buf)"),
                   "PTC validates and rejects fragments before assigning its consumer worker")
     owner_body = function_body("tunnels/PacketsToConnection/upstream/payload.c",
-                               "ptcTunnelUpStreamPayloadAfterAffinity")
+                               "ptcTunnelUpstreamPayloadAfterAffinity")
     require_order(owner_body,
                   ("atomicLoadRelaxed(&state->stopping)", "wwLwipRuntimeGet(lineGetWID(l))",
                    "wwLwipEngineEnter(engine, &previous)", "atomicLoadRelaxed(&state->stopping)",

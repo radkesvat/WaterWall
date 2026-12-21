@@ -171,14 +171,14 @@ void mxbTlsServerCreate(mxb_fixture_t *fixture)
     fixture->wire = tunnelCreate(NULL, sizeof(mxb_fixture_t *), 0);
     mxbRequire(fixture->tls != NULL && fixture->wire != NULL, "failed to create TlsServer composition tunnels");
 
-    fixture->tls->fnPayloadD = tlsserverTunnelDownStreamPayload;
-    fixture->tls->fnFinD     = tlsserverTunnelDownStreamFinish;
-    fixture->tls->fnPauseU   = tlsserverTunnelUpStreamPause;
-    fixture->tls->fnResumeU  = tlsserverTunnelUpStreamResume;
+    fixture->tls->fnPayloadD = tlsserverTunnelDownstreamPayload;
+    fixture->tls->fnFinishD  = tlsserverTunnelDownstreamFinish;
+    fixture->tls->fnPauseU   = tlsserverTunnelUpstreamPause;
+    fixture->tls->fnResumeU  = tlsserverTunnelUpstreamResume;
 
     *(mxb_fixture_t **) tunnelGetState(fixture->wire) = fixture;
     fixture->wire->fnPayloadD                         = mxbTlsServerWirePayload;
-    fixture->wire->fnFinD                             = mxbTlsServerWireFinish;
+    fixture->wire->fnFinishD                          = mxbTlsServerWireFinish;
     fixture->wire->fnPauseD                           = mxbTlsServerWireFlow;
     fixture->wire->fnResumeD                          = mxbTlsServerWireFlow;
     tunnelBind(fixture->wire, fixture->tls);
@@ -231,12 +231,12 @@ void mxbTlsServerInitializeLine(mxb_fixture_t *fixture)
 
 void mxbTlsServerPauseWire(mxb_fixture_t *fixture)
 {
-    tunnelNextUpStreamPause(fixture->wire, fixture->child);
+    tunnelNextUpstreamPause(fixture->wire, fixture->child);
 }
 
 void mxbTlsServerResumeWire(mxb_fixture_t *fixture)
 {
-    tunnelNextUpStreamResume(fixture->wire, fixture->child);
+    tunnelNextUpstreamResume(fixture->wire, fixture->child);
 }
 
 bool mxbTlsServerForceReadyOutput(mxb_fixture_t *fixture)

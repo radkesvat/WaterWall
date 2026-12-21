@@ -344,12 +344,12 @@ tunnel_t *packetgeneratorTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitD    = &packetgeneratorTunnelDownStreamInit;
-    t->fnEstD     = &packetgeneratorTunnelDownStreamEst;
-    t->fnFinD     = &packetgeneratorTunnelDownStreamFinish;
-    t->fnPayloadD = &packetgeneratorTunnelDownStreamPayload;
-    t->fnPauseD   = &packetgeneratorTunnelDownStreamPause;
-    t->fnResumeD  = &packetgeneratorTunnelDownStreamResume;
+    t->fnInitD    = &packetgeneratorTunnelDownstreamInit;
+    t->fnEstD     = &packetgeneratorTunnelDownstreamEst;
+    t->fnFinishD  = &packetgeneratorTunnelDownstreamFinish;
+    t->fnPayloadD = &packetgeneratorTunnelDownstreamPayload;
+    t->fnPauseD   = &packetgeneratorTunnelDownstreamPause;
+    t->fnResumeD  = &packetgeneratorTunnelDownstreamResume;
 
     t->onPrepare = &packetgeneratorTunnelOnPrepair;
     t->onStart   = &packetgeneratorTunnelOnStart;

@@ -63,7 +63,7 @@ static bool ipoverriderApplyRule(ipoverrider_rule_t *rule, sbuf_t *buf, ipv4_che
     return true;
 }
 
-void ipoverriderApplyUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipoverriderApplyUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ipoverrider_tstate_t *state = tunnelGetState(t);
 
@@ -77,10 +77,10 @@ void ipoverriderApplyUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
-void ipoverriderApplyDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ipoverriderApplyDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ipoverrider_tstate_t *state = tunnelGetState(t);
 
@@ -94,5 +94,5 @@ void ipoverriderApplyDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
     }
 
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

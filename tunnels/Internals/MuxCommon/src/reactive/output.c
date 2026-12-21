@@ -99,7 +99,7 @@ static void muxReleaseLocalHolds(tunnel_t *t, line_t *parent_l)
             if (child->parent == parent && child->close_state == kMuxChildCloseOpen &&
                 child->child_flow.parent_write_paused && ! child->child_flow.source_starting)
             {
-                if (muxResumeChildSource(t, parent_l, child, false, true) && linePendingDispatchCount(lines[i]) != 0 &&
+                if (muxResumeChildSource(t, parent_l, child, false, true) && lineRunnableEventCount(lines[i]) != 0 &&
                     lineIsAlive(lines[i]))
                 {
                     waitForFeedback(&parent->parent_state->output, lines[i]);
@@ -130,7 +130,7 @@ static void muxHoldWriter(tunnel_t *t, line_t *carrier, line_t *writer_l)
     mux_parent_output_t *output = &parent->parent_state->output;
     if (writer->parent == parent && writer->close_state == kMuxChildCloseOpen &&
         (output->transport_paused || output->sources_throttled ||
-         (! tunnelDispatchHasFeedback(carrier) && tunnelPayloadPending(carrier, muxToCarrierUpstream(parent))) ||
+         (! tunnelDispatchHasRunnableEntries(carrier) && tunnelPayloadPending(carrier, muxToCarrierUpstream(parent))) ||
          (! muxParentOutputBusy(output) && ! tunnelDispatchCanStartBatch(carrier) &&
           bufferqueueGetEntryCount(&output->pending))))
         discard muxPauseChildSource(t, carrier, writer, false, true);

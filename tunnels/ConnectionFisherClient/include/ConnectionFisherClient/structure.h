@@ -28,8 +28,8 @@ struct connectionfisherclient_lstate_s
     connectionfisherclient_role_e role;
     tunnel_t                     *owner;
     line_t                       *line;
-    wloop_deferred_t              wake;
-    tunnel_feedback_t             feedback;
+    wloop_deferred_t              wake;     // Winning child's upload drain.
+    tunnel_feedback_wait_t        feedback; // Wait for earlier uploads and their replies.
     buffer_queue_t                pending_up;
 
     /* The main owns the association until loss or an orderly drain. */
@@ -41,14 +41,14 @@ struct connectionfisherclient_lstate_s
     line_t                          **child_lines;
     line_t                           *selected_child;
     bool                              main_est_forwarded;
-    bool                              prev_paused;
-    bool                              prev_pause_sent;
+    bool                              pause_from_prev;    // The application asked to pause replies.
+    bool                              pause_sent_to_prev; // We asked the application to pause uploads.
 
     /* A detached winner keeps its own output until Finish or timeout. */
     uint32_t        child_slot;
     line_t         *main_line;
     bool            child_handshake_complete;
-    bool            next_paused;
+    bool            pause_from_next; // The child's transport asked to pause uploads.
     buffer_stream_t read_stream;
     close_drain_t   close_drain;
 };
@@ -66,17 +66,17 @@ enum
 WW_EXPORT tunnel_t    *connectionfisherclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t connectionfisherclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void connectionfisherclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void connectionfisherclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void connectionfisherclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void connectionfisherclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void connectionfisherclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void connectionfisherclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void connectionfisherclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void connectionfisherclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 bool connectionfisherclientLinestateInitializeMain(tunnel_t *t, line_t *line, uint32_t child_count);
 void connectionfisherclientLinestateInitializeChild(tunnel_t *t, line_t *line, line_t *main, uint32_t slot);
@@ -85,9 +85,8 @@ void connectionfisherclientLinestateDestroyChild(tunnel_t *t, line_t *line);
 void connectionfisherclientUnregisterMain(connectionfisherclient_lstate_t *ls);
 
 void connectionfisherclientSendPing(tunnel_t *t, line_t *child);
-void connectionfisherclientReportEst(tunnel_t *t, line_t *child);
 void connectionfisherclientPauseMain(tunnel_t *t, line_t *main);
-void connectionfisherclientScheduleReplay(connectionfisherclient_lstate_t *child);
+void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *child);
 void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void connectionfisherclientCloseMainLine(tunnel_t *t, line_t *main);

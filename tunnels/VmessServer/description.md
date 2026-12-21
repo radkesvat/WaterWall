@@ -289,7 +289,8 @@ branch receives Init. The service inherits source and observed listener context,
 authenticated identity, the selected destination and the logical request's routing mark.
 An observed name attached to the source IP is explicitly copied into independent service
 storage. The authenticated VMess target replaces the cover transport's destination metadata.
-Its transport establishment, read preferences and tunnel states start independently.
+The service has its own read preferences and tunnel state. VmessServer relays
+each downstream `Est` from the TCP service to the associated wire line.
 The extra line represents a lifetime boundary; it adds no socket, dial or user session.
 Managed UserController sees decoded application traffic once, on the service leg.
 

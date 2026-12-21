@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
+void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -18,13 +18,13 @@ void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *line)
     if (! user)
     {
         state->migrated = pipeIsCompanion(t, line);
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
         return;
     }
 
     reverseserver_tstate_t *ts = tunnelGetState(t);
     reverseserverEnterWaiting(&ts->workers[lineGetWID(line)].users, state);
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
     reverseserverReconcileSource(t, line);
     reverseserverMatchUser(t, line);
 }

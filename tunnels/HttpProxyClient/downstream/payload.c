@@ -22,7 +22,7 @@ static void advanceBody(hpc_lstate_t *ls, size_t n)
     }
 }
 
-void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+void httpproxyclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
@@ -157,7 +157,7 @@ void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
             memoryCopy(sbufGetMutablePtr(out), sbufGetRawPtr(b), used);
             sbufSetLength(out, used);
             sbufShiftRight(b, used);
-            tunnelPrevDownStreamPayload(t, l, out);
+            tunnelPrevDownstreamPayload(t, l, out);
             if (ls->body.kind == kHpsBodyDone)
                 goto close;
         }
@@ -185,7 +185,7 @@ void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     return;
 
 deliver:
-    tunnelPrevDownStreamPayload(t, l, b);
+    tunnelPrevDownstreamPayload(t, l, b);
     if (! ts->connect && ls->body.kind == kHpsBodyDone)
         hpcClose(t, l);
     return;

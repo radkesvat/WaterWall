@@ -25,7 +25,7 @@ static void realityserverSendPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
         else
             sbufShiftRight(buf, chunk);
-        tunnelPrevDownStreamPayload(t, l, frame);
+        tunnelPrevDownstreamPayload(t, l, frame);
     }
 }
 
@@ -86,7 +86,7 @@ static void realityserverSendCover(tunnel_t *t, line_t *l, sbuf_t *buf)
         else
             buf = NULL;
 
-        tunnelPrevDownStreamPayload(t, l, prefix);
+        tunnelPrevDownstreamPayload(t, l, prefix);
 
         if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
         {
@@ -102,7 +102,7 @@ static void realityserverSendCover(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 }
 
-void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *source, sbuf_t *buf)
+void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *source, sbuf_t *buf)
 {
     line_t *l = realityserverFrontend(t, source);
     if (l == NULL)
@@ -122,7 +122,7 @@ void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *source, sbuf_t *b
      * and cannot execute callbacks until the visitor returns. */
     const realityserver_lstate_t *ls = lineGetState(l, t);
     if (ls->mode == kRealityServerModeVisitor)
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     else
         realityserverSendCover(t, l, buf);
 }

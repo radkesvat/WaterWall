@@ -10,11 +10,11 @@
  * outstanding amount even if Finish wins before reverse feedback settles. */
 typedef struct ww_lwip_bridge_credit_s
 {
-    tunnel_feedback_t delivery;
-    tunnel_feedback_t writer;
-    sbuf_t           *tail;
-    uint32_t          pending;
-    bool              finishing;
+    tunnel_feedback_wait_t delivery;
+    tunnel_feedback_wait_t writer;
+    sbuf_t                *tail;
+    uint32_t               pending;
+    bool                   finishing;
 } ww_lwip_bridge_credit_t;
 
 static inline void wwLwipBridgeAppendReceive(sbuf_t *dest, const sbuf_t *buf)
@@ -98,7 +98,7 @@ static inline bool wwLwipBridgeContinueReceive(ww_lwip_bridge_credit_t *credit, 
 {
     if (! paused && credit->tail != NULL &&
         (! credit->finishing ||
-         (! tunnelPayloadPending(line, upstream) && ! tunnelNextPayloadBlocked(t, line, upstream))))
+         (! tunnelPayloadPending(line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))))
     {
         sbuf_t *buf  = credit->tail;
         credit->tail = NULL;

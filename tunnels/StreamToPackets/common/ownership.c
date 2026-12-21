@@ -806,7 +806,7 @@ static void drainSelectedWrites(void *userdata)
             lineReuseBuffer(l, buf);
             continue;
         }
-        lineDeliverRoutedPayload(l, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
     }
 
     if (bufferqueueGetEntryCount(&writer->pending) != 0)
@@ -832,7 +832,7 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
     if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l) &&
         ! streamtopacketsWritePending(t, l))
     {
-        lineDeliverRoutedPayload(l, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
         return;
     }
 

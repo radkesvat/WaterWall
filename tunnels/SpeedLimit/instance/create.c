@@ -193,17 +193,17 @@ tunnel_t *speedlimitTunnelCreate(node_t *node)
 
     t->onWorkerQuiesce = speedlimitTunnelWorkerQuiesce;
     t->onWorkerStop    = speedlimitTunnelWorkerStop;
-    t->fnEstU          = &speedlimitTunnelUpStreamEst;
-    t->fnEstD          = &speedlimitTunnelDownStreamEst;
-    t->fnInitU         = &speedlimitTunnelUpStreamInit;
-    t->fnFinU          = &speedlimitTunnelUpStreamFinish;
-    t->fnPayloadU      = &speedlimitTunnelUpStreamPayload;
-    t->fnPauseU        = &speedlimitTunnelUpStreamPause;
-    t->fnResumeU       = &speedlimitTunnelUpStreamResume;
-    t->fnFinD          = &speedlimitTunnelDownStreamFinish;
-    t->fnPayloadD      = &speedlimitTunnelDownStreamPayload;
-    t->fnPauseD        = &speedlimitTunnelDownStreamPause;
-    t->fnResumeD       = &speedlimitTunnelDownStreamResume;
+    t->fnEstU          = &speedlimitTunnelUpstreamEst;
+    t->fnEstD          = &speedlimitTunnelDownstreamEst;
+    t->fnInitU         = &speedlimitTunnelUpstreamInit;
+    t->fnFinishU       = &speedlimitTunnelUpstreamFinish;
+    t->fnPayloadU      = &speedlimitTunnelUpstreamPayload;
+    t->fnPauseU        = &speedlimitTunnelUpstreamPause;
+    t->fnResumeU       = &speedlimitTunnelUpstreamResume;
+    t->fnFinishD       = &speedlimitTunnelDownstreamFinish;
+    t->fnPayloadD      = &speedlimitTunnelDownstreamPayload;
+    t->fnPauseD        = &speedlimitTunnelDownstreamPause;
+    t->fnResumeD       = &speedlimitTunnelDownstreamResume;
 
     const cJSON         *settings = node->node_settings_json;
     speedlimit_tstate_t *state    = tunnelGetState(t);

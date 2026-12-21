@@ -16,13 +16,13 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
     }
 
     t->onPrepare  = reverseserverTunnelOnPrepair;
-    t->fnInitU    = &reverseserverTunnelUpStreamInit;
-    t->fnFinU     = &reverseserverTunnelUpStreamFinish;
-    t->fnPayloadU = &reverseserverTunnelUpStreamPayload;
-    t->fnPauseU   = &reverseserverTunnelUpStreamPause;
-    t->fnResumeU  = &reverseserverTunnelUpStreamResume;
+    t->fnInitU    = &reverseserverTunnelUpstreamInit;
+    t->fnFinishU  = &reverseserverTunnelUpstreamFinish;
+    t->fnPayloadU = &reverseserverTunnelUpstreamPayload;
+    t->fnPauseU   = &reverseserverTunnelUpstreamPause;
+    t->fnResumeU  = &reverseserverTunnelUpstreamResume;
 
-    t->fnEstD     = &reverseserverTunnelDownStreamEst;
+    t->fnEstD = &reverseserverTunnelDownstreamEst;
 
     t->onWorkerQuiesce = &reverseserverQuiesceDrains;
     t->onWorkerStop    = &reverseserverStopDrains;

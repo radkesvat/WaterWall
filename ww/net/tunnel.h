@@ -51,7 +51,7 @@ enum
     // Worker-owned line states share cache lines; aligned zeroing requires 32 bytes.
     kTunnelLineStateAlignment = 32,
     // Stream producers leave space for framing. Datagram boundaries are indivisible.
-    kTunnelPayloadHandoff = 1U << 20
+    kTunnelPayloadHandoffBytes = 1U << 20
 };
 
 typedef void (*TunnelStatusCb)(tunnel_t *);
@@ -80,7 +80,7 @@ typedef enum tunnel_flow_kind_e
 {
     kTunnelFlowInit,
     kTunnelFlowEst,
-    kTunnelFlowFin,
+    kTunnelFlowFinish,
     kTunnelFlowPayload,
     kTunnelFlowPause,
     kTunnelFlowResume
@@ -88,6 +88,8 @@ typedef enum tunnel_flow_kind_e
 
 typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
+/* Report transport readiness through Est, including for a reused connection.
+ * Est can repeat. Each tunnel keeps any one-time guard in its own line state. */
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
 /*
  * Finish closes the sender's direction: never reflect any callback on that line.
@@ -106,10 +108,10 @@ typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
  * reviving the association. Packet lines remain chain-owned. See Part 2,
  * "Closing a normal line" and "Sibling notifications during Finish".
  */
-typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
+typedef void (*TunnelFlowRoutineFinish)(tunnel_t *, line_t *line);
 /* Settle resources and zero the aligned slot once. Cleanup cannot start
  * another send on this line. Its own admission is already closed. */
-typedef void (*TunnelLineCleanup)(tunnel_t *, line_t *line);
+typedef void (*TunnelSlotCleanup)(tunnel_t *, line_t *line);
 /*
  * Pause/Resume are repeatable advisory notifications, not counted holds or a
  * core Payload gate. Tunnels that never originate Pause use forwarding defaults.
@@ -154,9 +156,9 @@ struct tunnel_s
     // Packet lines only. Handle downstream initialization toward prev.
     TunnelFlowRoutineInit fnInitD;
     // Handle Finish from prev: clean up local line state and never send a callback back toward prev.
-    TunnelFlowRoutineFin fnFinU;
+    TunnelFlowRoutineFinish fnFinishU;
     // Handle Finish from next: clean up local line state and never send a callback back toward next.
-    TunnelFlowRoutineFin fnFinD;
+    TunnelFlowRoutineFinish fnFinishD;
     // Receive repeatable advisory Pause from prev; ordinary middle tunnels forward toward next.
     TunnelFlowRoutinePause fnPauseU;
     // Receive repeatable advisory Pause from next; ordinary middle tunnels forward toward prev.
@@ -209,8 +211,8 @@ struct tunnel_s
 /* Bound by the host alongside dispatch_flow, including for external nodes. */
 typedef struct tunnel_line_ops_s
 {
-    void (*close)(tunnel_t *, line_t *, TunnelLineCleanup);
-    void (*make_transparent)(tunnel_t *, line_t *, TunnelLineCleanup);
+    void (*close)(tunnel_t *, line_t *, TunnelSlotCleanup);
+    void (*make_transparent)(tunnel_t *, line_t *, TunnelSlotCleanup);
     void (*bypass_packet)(tunnel_t *, line_t *);
     bool (*retiring)(const line_t *, const tunnel_t *);
     bool (*neighbor_attached)(tunnel_t *, line_t *, bool upstream);
@@ -296,7 +298,7 @@ bool tunnelInsertBefore(tunnel_t *target, tunnel_t *inserted, tunnel_chain_t *ch
  *
  * When a tunnel binds another node below itself (a fallback, route target,
  * destination, or helper branch) and later drives it directly through
- * tunnelUpStream*() / tunnelDownStream*(), it must call the branch *entry*, not
+ * tunnelUpstream*() / tunnelDownstream*(), it must call the branch *entry*, not
  * the raw node instance it was given. A target may insert internal tunnels in
  * front of itself while chaining (for example a connector's domain-setup +
  * DomainResolver pair), in which case the real entry is the head that ends up
@@ -321,7 +323,7 @@ tunnel_t *tunnelGetBranchEntry(tunnel_t *owner, tunnel_t *target);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultUpStreamInit(tunnel_t *self, line_t *line);
+void tunnelDefaultUpstreamInit(tunnel_t *self, line_t *line);
 
 /**
  * @brief Reject a packet line's upstream Est unless the tunnel handles it.
@@ -329,7 +331,7 @@ void tunnelDefaultUpStreamInit(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultUpStreamEst(tunnel_t *self, line_t *line);
+void tunnelDefaultUpstreamEst(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default upstream finish function.
@@ -337,7 +339,7 @@ void tunnelDefaultUpStreamEst(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultUpStreamFin(tunnel_t *self, line_t *line);
+void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default upstream payload function.
@@ -346,7 +348,7 @@ void tunnelDefaultUpStreamFin(tunnel_t *self, line_t *line);
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-void tunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
+void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
 
 /**
  * @brief Default upstream pause function.
@@ -354,7 +356,7 @@ void tunnelDefaultUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultUpStreamPause(tunnel_t *self, line_t *line);
+void tunnelDefaultUpstreamPause(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default upstream resume function.
@@ -362,7 +364,7 @@ void tunnelDefaultUpStreamPause(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultUpStreamResume(tunnel_t *self, line_t *line);
+void tunnelDefaultUpstreamResume(tunnel_t *self, line_t *line);
 
 /**
  * @brief Reject a packet line's downstream Init unless the tunnel handles it.
@@ -370,7 +372,7 @@ void tunnelDefaultUpStreamResume(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultDownStreamInit(tunnel_t *self, line_t *line);
+void tunnelDefaultDownstreamInit(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default downstream establishment function.
@@ -378,7 +380,7 @@ void tunnelDefaultDownStreamInit(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultDownStreamEst(tunnel_t *self, line_t *line);
+void tunnelDefaultDownstreamEst(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default downstream finish function.
@@ -386,7 +388,7 @@ void tunnelDefaultDownStreamEst(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultDownStreamFinish(tunnel_t *self, line_t *line);
+void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default downstream payload function.
@@ -395,7 +397,7 @@ void tunnelDefaultDownStreamFinish(tunnel_t *self, line_t *line);
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-void tunnelDefaultDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
+void tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
 
 /**
  * @brief Default downstream pause function.
@@ -403,7 +405,7 @@ void tunnelDefaultDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payloa
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultDownStreamPause(tunnel_t *self, line_t *line);
+void tunnelDefaultDownstreamPause(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default downstream resume function.
@@ -411,7 +413,7 @@ void tunnelDefaultDownStreamPause(tunnel_t *self, line_t *line);
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-void tunnelDefaultDownStreamResume(tunnel_t *self, line_t *line);
+void tunnelDefaultDownstreamResume(tunnel_t *self, line_t *line);
 
 /**
  * @brief Default function to handle tunnel chaining.
@@ -607,16 +609,16 @@ static uint32_t tunnelGetCorrectAlignedLineStateSize(size_t size)
     return aligned_size;
 }
 
-static_assert(sizeof(((line_t *) 0)->active_tunnels_mask) * CHAR_BIT >= kMaxChainLen,
-              "Every tunnel must fit in the line's active mask");
+static_assert(sizeof(((line_t *) 0)->enabled_tunnels_mask) * CHAR_BIT >= kMaxChainLen,
+              "Every tunnel must fit in the line's enabled mask");
 
 /* Normal lines visit every hop. A new slot starts enabled and unattached.
  * Init attaches it, transparency disables the protocol, and retirement
  * clears both bits. Packet lines use only the enabled bit for route bypass. */
-static inline bool tunnelIsActiveForLine(const tunnel_t *t, const line_t *line)
+static inline bool tunnelIsEnabledForLine(const tunnel_t *t, const line_t *line)
 {
     assert(t != NULL && line != NULL && t->chain_index < kMaxChainLen);
-    return (line->active_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
+    return (line->enabled_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
             (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
 }
 
@@ -630,7 +632,7 @@ static inline bool lineTunnelIsAttached(const line_t *line, const tunnel_t *t)
 
 static inline bool tunnelIsTransparentForLine(const tunnel_t *t, const line_t *line)
 {
-    return ! line->is_packet_line && lineTunnelIsAttached(line, t) && ! tunnelIsActiveForLine(t, line);
+    return ! line->is_packet_line && lineTunnelIsAttached(line, t) && ! tunnelIsEnabledForLine(t, line);
 }
 
 /* Inspect the actual normal-line hop, including transparent slots and
@@ -665,22 +667,23 @@ static inline void tunnelUnblockDownstreamPayload(tunnel_t *self, line_t *line)
     self->line_ops->block_payload(self, line, false, false);
 }
 
-/* HasFeedback tests runnable work only. CanStartBatch also
+/* Only entries in this line's worker FIFO count as runnable. Input held
+ * at a blocked receiver waits separately. CanStartBatch also
  * requires a live line, open dispatch and no active traversal or FIFO drive.
  * The producer still checks its own slot, resources and pressure. */
-bool tunnelDispatchHasFeedback(const line_t *line);
+bool tunnelDispatchHasRunnableEntries(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
 
 /* In-tree owner-worker queries. Fits checks queue space without reserving
  * it or taking the buffer. Inline delivery needs no space. Pending includes
  * empty buffers. The receiver query covers only its parked input. */
-bool tunnelPayloadFits(const line_t *line, bool upstream, const sbuf_t *buf);
+bool tunnelPayloadFitsQueue(const line_t *line, bool upstream, const sbuf_t *buf);
 /* Include an inline handoff to the selected neighbor. Useful when a middle
  * writer's parked input already occupies the directional allowance. */
-bool tunnelNextPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
+bool tunnelNeighborPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
 /* A released FIFO still holds independent writers. A received Finish can
  * append fitting final bytes behind ready work until the receiver reblocks. */
-bool tunnelNextPayloadBlocked(tunnel_t *self, line_t *line, bool upstream);
+bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream);
 bool tunnelPayloadPending(const line_t *line, bool upstream);
 bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream);
 
@@ -688,7 +691,7 @@ bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream);
  * queued control event and a payload parked outside the worker FIFO. */
 static inline bool tunnelDeliveryPending(const line_t *line, bool upstream)
 {
-    return tunnelDispatchHasFeedback(line) || tunnelPayloadPending(line, upstream);
+    return tunnelDispatchHasRunnableEntries(line) || tunnelPayloadPending(line, upstream);
 }
 
 /* Owner-only decision after the current root and the line's queued feedback.
@@ -700,7 +703,7 @@ static inline bool tunnelDeliveryPending(const line_t *line, bool upstream)
  * The record is idle during run. A direct call outside a callback can run
  * before return. Identical pending requests coalesce. Quiescence unlinks
  * without calling run, so the owner keeps all resource cleanup obligations. */
-typedef struct tunnel_feedback_s
+typedef struct tunnel_feedback_wait_s
 {
     struct list_node node, order;
     line_t          *line, *companion;
@@ -708,32 +711,33 @@ typedef struct tunnel_feedback_s
     void (*run)(void *);
     void *userdata;
     bool  wait_payload, wait_open, upstream;
-} tunnel_feedback_t;
+} tunnel_feedback_wait_t;
 
 /* Wait for runnable feedback and either all outstanding handoffs in
  * this direction or only this receiver's input. These waits are independent
  * of the ordered feedback list so a blocked sender cannot delay its release. */
-WW_MUST_USE bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_t *item, void (*run)(void *),
+WW_MUST_USE bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_wait_t *item, void (*run)(void *),
                                     void *userdata);
 /* Resume after the destination handoff and both lines' feedback.
  * A NULL destination waits only for source feedback. */
-WW_MUST_USE bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream, tunnel_feedback_t *item,
-                                          void (*run)(void *), void *userdata);
-WW_MUST_USE bool tunnelAfterReceiverPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item,
+WW_MUST_USE bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream,
+                                          tunnel_feedback_wait_t *item, void (*run)(void *), void *userdata);
+WW_MUST_USE bool tunnelAfterReceiverPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_wait_t *item,
                                             void (*run)(void *), void *userdata);
-/* Also wait for an empty block at the selected neighbor to open. */
-WW_MUST_USE bool tunnelAfterNextPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item,
-                                        void (*run)(void *), void *userdata);
+/* Wait for the selected neighbor's input gate to open and drain, plus
+ * runnable work on the line. An empty gate can open without new input. */
+WW_MUST_USE bool tunnelAfterNeighborGateClears(tunnel_t *self, line_t *line, bool upstream,
+                                               tunnel_feedback_wait_t *item, void (*run)(void *), void *userdata);
 
-WW_MUST_USE bool               tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_t *item,
+WW_MUST_USE bool               tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_wait_t *item,
                                                          void (*run)(void *), void *userdata);
-WW_MUST_USE static inline bool tunnelAfterFeedback(line_t *line, tunnel_feedback_t *item, void (*run)(void *),
+WW_MUST_USE static inline bool tunnelAfterFeedback(line_t *line, tunnel_feedback_wait_t *item, void (*run)(void *),
                                                    void *userdata)
 {
     return tunnelAfterLinkedFeedback(line, NULL, item, run, userdata);
 }
-void               tunnelCancelFeedback(tunnel_feedback_t *item);
-static inline bool tunnelFeedbackPending(const tunnel_feedback_t *item)
+void               tunnelCancelFeedback(tunnel_feedback_wait_t *item);
+static inline bool tunnelFeedbackPending(const tunnel_feedback_wait_t *item)
 {
     return item->line != NULL;
 }
@@ -743,7 +747,7 @@ static inline bool tunnelFeedbackPending(const tunnel_feedback_t *item)
  * flow frame can be using this normal slot. On another line cleanup
  * follows earlier submissions in the worker FIFO. A received Finish owns
  * its cleanup and forwards only away from the sender. */
-static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
+static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelSlotCleanup cleanup)
 {
     self->line_ops->close(self, line, cleanup);
 }
@@ -753,7 +757,7 @@ static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelLineClean
  * events in both directions. A competing local close takes priority.
  * Creators, endpoints, transforms and owners of routing or local pressure
  * must remain active. */
-static inline void tunnelMakeTransparent(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
+static inline void tunnelMakeTransparent(tunnel_t *self, line_t *line, TunnelSlotCleanup cleanup)
 {
     self->line_ops->make_transparent(self, line, cleanup);
 }
@@ -791,7 +795,7 @@ static inline void tunnelDispatchFlow(tunnel_t *start, line_t *line, tunnel_flow
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelUpStreamInit(tunnel_t *self, line_t *line)
+static inline void tunnelUpstreamInit(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowInit, true, NULL, NULL);
 }
@@ -799,7 +803,7 @@ static inline void tunnelUpStreamInit(tunnel_t *self, line_t *line)
 /* Select the callable entry of a normal branch and submit its Init. The
  * worker records the exact edge before dispatch. Later resolved calls use
  * this same entry, including any private predecessor of the target. */
-static inline void tunnelSelectUpStreamInit(tunnel_t *self, line_t *line, tunnel_t *entry)
+static inline void tunnelSelectUpstreamInit(tunnel_t *self, line_t *line, tunnel_t *entry)
 {
     assert(entry != NULL && ! line->is_packet_line);
     tunnelDispatchFlow(entry, line, kTunnelFlowInit, true, NULL, self);
@@ -811,7 +815,7 @@ static inline void tunnelSelectUpStreamInit(tunnel_t *self, line_t *line, tunnel
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelUpStreamEst(tunnel_t *self, line_t *line)
+static inline void tunnelUpstreamEst(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowEst, true, NULL, NULL);
 }
@@ -822,9 +826,9 @@ static inline void tunnelUpStreamEst(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelUpStreamFin(tunnel_t *self, line_t *line)
+static inline void tunnelUpstreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelDispatchFlow(self, line, kTunnelFlowFin, true, NULL, NULL);
+    tunnelDispatchFlow(self, line, kTunnelFlowFinish, true, NULL, NULL);
 }
 
 /**
@@ -834,7 +838,7 @@ static inline void tunnelUpStreamFin(tunnel_t *self, line_t *line)
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-static inline void tunnelUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static inline void tunnelUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowPayload, true, payload, NULL);
 }
@@ -845,7 +849,7 @@ static inline void tunnelUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *p
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelUpStreamPause(tunnel_t *self, line_t *line)
+static inline void tunnelUpstreamPause(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowPause, true, NULL, NULL);
 }
@@ -856,7 +860,7 @@ static inline void tunnelUpStreamPause(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelUpStreamResume(tunnel_t *self, line_t *line)
+static inline void tunnelUpstreamResume(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowResume, true, NULL, NULL);
 }
@@ -867,7 +871,7 @@ static inline void tunnelUpStreamResume(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelDownStreamInit(tunnel_t *self, line_t *line)
+static inline void tunnelDownstreamInit(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowInit, false, NULL, NULL);
 }
@@ -878,7 +882,7 @@ static inline void tunnelDownStreamInit(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelDownStreamEst(tunnel_t *self, line_t *line)
+static inline void tunnelDownstreamEst(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowEst, false, NULL, NULL);
 }
@@ -889,9 +893,9 @@ static inline void tunnelDownStreamEst(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelDownStreamFin(tunnel_t *self, line_t *line)
+static inline void tunnelDownstreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelDispatchFlow(self, line, kTunnelFlowFin, false, NULL, NULL);
+    tunnelDispatchFlow(self, line, kTunnelFlowFinish, false, NULL, NULL);
 }
 
 /**
@@ -901,7 +905,7 @@ static inline void tunnelDownStreamFin(tunnel_t *self, line_t *line)
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-static inline void tunnelDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static inline void tunnelDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowPayload, false, payload, NULL);
 }
@@ -912,7 +916,7 @@ static inline void tunnelDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t 
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelDownStreamPause(tunnel_t *self, line_t *line)
+static inline void tunnelDownstreamPause(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowPause, false, NULL, NULL);
 }
@@ -923,7 +927,7 @@ static inline void tunnelDownStreamPause(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelDownStreamResume(tunnel_t *self, line_t *line)
+static inline void tunnelDownstreamResume(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self, line, kTunnelFlowResume, false, NULL, NULL);
 }
@@ -934,7 +938,7 @@ static inline void tunnelDownStreamResume(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelNextUpStreamInit(tunnel_t *self, line_t *line)
+static inline void tunnelNextUpstreamInit(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->next, line, kTunnelFlowInit, true, NULL, self);
 }
@@ -945,7 +949,7 @@ static inline void tunnelNextUpStreamInit(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelNextUpStreamEst(tunnel_t *self, line_t *line)
+static inline void tunnelNextUpstreamEst(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->next, line, kTunnelFlowEst, true, NULL, self);
 }
@@ -956,9 +960,9 @@ static inline void tunnelNextUpStreamEst(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelNextUpStreamFinish(tunnel_t *self, line_t *line)
+static inline void tunnelNextUpstreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelDispatchFlow(self->next, line, kTunnelFlowFin, true, NULL, self);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowFinish, true, NULL, self);
 }
 
 /**
@@ -968,7 +972,7 @@ static inline void tunnelNextUpStreamFinish(tunnel_t *self, line_t *line)
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-static inline void tunnelNextUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static inline void tunnelNextUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     tunnelDispatchFlow(self->next, line, kTunnelFlowPayload, true, payload, self);
 }
@@ -979,7 +983,7 @@ static inline void tunnelNextUpStreamPayload(tunnel_t *self, line_t *line, sbuf_
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelNextUpStreamPause(tunnel_t *self, line_t *line)
+static inline void tunnelNextUpstreamPause(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->next, line, kTunnelFlowPause, true, NULL, self);
 }
@@ -990,7 +994,7 @@ static inline void tunnelNextUpStreamPause(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelNextUpStreamResume(tunnel_t *self, line_t *line)
+static inline void tunnelNextUpstreamResume(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->next, line, kTunnelFlowResume, true, NULL, self);
 }
@@ -1001,7 +1005,7 @@ static inline void tunnelNextUpStreamResume(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelPrevDownStreamInit(tunnel_t *self, line_t *line)
+static inline void tunnelPrevDownstreamInit(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->prev, line, kTunnelFlowInit, false, NULL, self);
 }
@@ -1012,7 +1016,7 @@ static inline void tunnelPrevDownStreamInit(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelPrevDownStreamEst(tunnel_t *self, line_t *line)
+static inline void tunnelPrevDownstreamEst(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->prev, line, kTunnelFlowEst, false, NULL, self);
 }
@@ -1023,9 +1027,9 @@ static inline void tunnelPrevDownStreamEst(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelPrevDownStreamFinish(tunnel_t *self, line_t *line)
+static inline void tunnelPrevDownstreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelDispatchFlow(self->prev, line, kTunnelFlowFin, false, NULL, self);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowFinish, false, NULL, self);
 }
 
 /**
@@ -1035,7 +1039,7 @@ static inline void tunnelPrevDownStreamFinish(tunnel_t *self, line_t *line)
  * @param line Pointer to the line.
  * @param payload Pointer to the payload.
  */
-static inline void tunnelPrevDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static inline void tunnelPrevDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
     tunnelDispatchFlow(self->prev, line, kTunnelFlowPayload, false, payload, self);
 }
@@ -1046,7 +1050,7 @@ static inline void tunnelPrevDownStreamPayload(tunnel_t *self, line_t *line, sbu
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelPrevDownStreamPause(tunnel_t *self, line_t *line)
+static inline void tunnelPrevDownstreamPause(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->prev, line, kTunnelFlowPause, false, NULL, self);
 }
@@ -1057,7 +1061,7 @@ static inline void tunnelPrevDownStreamPause(tunnel_t *self, line_t *line)
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
-static inline void tunnelPrevDownStreamResume(tunnel_t *self, line_t *line)
+static inline void tunnelPrevDownstreamResume(tunnel_t *self, line_t *line)
 {
     tunnelDispatchFlow(self->prev, line, kTunnelFlowResume, false, NULL, self);
 }

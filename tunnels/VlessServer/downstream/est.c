@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vlessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void vlessserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
 
@@ -16,7 +16,7 @@ void vlessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 
     if (ls->phase == kVlessServerPhaseFallback)
     {
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
         return;
     }
 

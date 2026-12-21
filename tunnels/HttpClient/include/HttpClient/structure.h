@@ -149,8 +149,8 @@ typedef struct httpclient_lstate_s
     h2_data_queue_t h2_data;
     h2_output_t     h2_output;
     union {
-        tunnel_feedback_t h2_resume; // independent carrier
-        tunnel_startup_t  startup;   // direct WebSocket or raw Upgrade
+        tunnel_feedback_wait_t h2_resume; // independent carrier
+        tunnel_startup_t       startup;   // direct WebSocket or raw Upgrade
     };
 
     httpclient_runtime_proto_t runtime_proto;
@@ -233,19 +233,19 @@ WW_EXPORT void         httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_c
 WW_EXPORT tunnel_t    *httpclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t httpclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void httpclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void httpclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void httpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void httpclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused);
 void httpclientResumeHttp2(void *userdata);
-void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void httpclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void httpclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t *l);
 void httpclientCleanupLine(tunnel_t *t, line_t *l);
@@ -300,14 +300,14 @@ void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_l
 
 bool httpclientSplitIsEnabled(tunnel_t *t);
 bool httpclientSplitGenerateId(char *out, size_t out_capacity);
-void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l);
-void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l);
+void httpclientSplitUpstreamInit(tunnel_t *t, line_t *l);
+void httpclientSplitUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void httpclientSplitUpstreamFinish(tunnel_t *t, line_t *l);
 void httpclientSplitCancelStartup(httpclient_lstate_t *ls);
-void httpclientSplitDownStreamFinish(tunnel_t *t, line_t *l);
+void httpclientSplitDownstreamFinish(tunnel_t *t, line_t *l);
 
 /* Internal receive dispatch; public split input uses the serialized Payload entry. */
-bool httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool httpclientSplitProcessDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpclientSplitRejectInput(tunnel_t *t, line_t *l);
 void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful);

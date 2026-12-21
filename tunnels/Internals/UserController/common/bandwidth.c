@@ -171,9 +171,9 @@ static void usercontrollerBandwidthForward(void *context, sbuf_t *buf)
     if (! direction->line->is_packet_line)
         discard usercontrollerSubmitGrant(direction, buf);
     else if (direction->upstream)
-        tunnelNextUpStreamPayload(direction->tunnel, direction->line, buf);
+        tunnelNextUpstreamPayload(direction->tunnel, direction->line, buf);
     else
-        tunnelPrevDownStreamPayload(direction->tunnel, direction->line, buf);
+        tunnelPrevDownstreamPayload(direction->tunnel, direction->line, buf);
 }
 
 static void usercontrollerBandwidthPressure(void *context, bool paused)
@@ -182,16 +182,16 @@ static void usercontrollerBandwidthPressure(void *context, bool paused)
     if (direction->upstream)
     {
         if (paused)
-            tunnelPrevDownStreamPause(direction->tunnel, direction->line);
+            tunnelPrevDownstreamPause(direction->tunnel, direction->line);
         else
-            tunnelPrevDownStreamResume(direction->tunnel, direction->line);
+            tunnelPrevDownstreamResume(direction->tunnel, direction->line);
     }
     else
     {
         if (paused)
-            tunnelNextUpStreamPause(direction->tunnel, direction->line);
+            tunnelNextUpstreamPause(direction->tunnel, direction->line);
         else
-            tunnelNextUpStreamResume(direction->tunnel, direction->line);
+            tunnelNextUpstreamResume(direction->tunnel, direction->line);
     }
 }
 

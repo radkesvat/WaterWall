@@ -289,7 +289,7 @@ sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bo
     const size_t   headroom = sbufGetHeadroom(payload);
     const size_t   tailroom = sbufGetTailroom(payload);
     const uint32_t limit =
-        ! client && headroom >= kHttp1ChunkPrefix && tailroom >= 2 ? kTunnelPayloadHandoff : kHttp1ChunkBody;
+        ! client && headroom >= kHttp1ChunkPrefix && tailroom >= 2 ? kTunnelPayloadHandoffBytes : kHttp1ChunkBody;
     const uint32_t body_len = min(length, limit);
     char           prefix[kHttp1ChunkPrefix + 1];
     const int      prefix_len = snprintf(prefix, sizeof(prefix), "%x\r\n", body_len);
@@ -297,7 +297,7 @@ sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bo
 
     sbuf_t *frame;
     if (length == body_len && headroom >= (size_t) prefix_len && tailroom >= 2 &&
-        (! cross_line || sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoff))
+        (! cross_line || sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoffBytes))
     {
         frame   = payload;
         *source = NULL;

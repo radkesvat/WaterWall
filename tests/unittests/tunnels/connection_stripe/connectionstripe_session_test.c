@@ -168,8 +168,8 @@ static void clientTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         f.delayed_pause = false;
         for (unsigned i = 0; i < 80; ++i)
-            tunnelPrevDownStreamEst(t, line);
-        tunnelPrevDownStreamPause(t, line);
+            tunnelPrevDownstreamEst(t, line);
+        tunnelPrevDownstreamPause(t, line);
     }
     if (reject)
         tunnelCloseFrom(t, line, NULL);
@@ -197,7 +197,7 @@ static void clientTransportFinish(tunnel_t *t, line_t *line)
     if (f.retire_application_during_transport_finish && ! f.injected_finish && lineIsAlive(f.client_main))
     {
         f.injected_finish = true;
-        tunnelDownStreamResume(f.application, f.client_main);
+        tunnelDownstreamResume(f.application, f.client_main);
     }
 }
 
@@ -219,7 +219,7 @@ static void serverTransportFinish(tunnel_t *t, line_t *line)
         lineIsAlive(f.server_main))
     {
         f.injected_finish = true;
-        tunnelUpStreamResume(f.backend, f.server_main);
+        tunnelUpstreamResume(f.backend, f.server_main);
     }
 }
 
@@ -273,13 +273,13 @@ static void backendInit(tunnel_t *t, line_t *line)
 
         return;
     }
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
     if (f.server_first && lineIsAlive(line))
     {
         if (f.server_first_length != 0)
             sendPattern(false, f.server_first_length, 211);
         else
-            tunnelPrevDownStreamPayload(t, line, payload("server first", 12));
+            tunnelPrevDownstreamPayload(t, line, payload("server first", 12));
         if (f.finish_server_first)
         {
             tunnelCloseFrom(t, line, NULL);
@@ -345,7 +345,7 @@ static void applicationResume(tunnel_t *t, line_t *line)
     if (f.application_resume_payload)
     {
         f.application_resume_payload = false;
-        tunnelNextUpStreamPayload(t, line, payload("sync", 4));
+        tunnelNextUpstreamPayload(t, line, payload("sync", 4));
         if (f.finish_resume_payload)
         {
             tunnelCloseFrom(t, line, NULL);
@@ -371,7 +371,7 @@ static void backendResume(tunnel_t *t, line_t *line)
     if (f.backend_resume_payload)
     {
         f.backend_resume_payload = false;
-        tunnelPrevDownStreamPayload(t, line, payload("sync", 4));
+        tunnelPrevDownstreamPayload(t, line, payload("sync", 4));
         if (f.finish_resume_payload)
         {
             tunnelCloseFrom(t, line, NULL);
@@ -398,9 +398,9 @@ static void clientTransportInit(tunnel_t *t, line_t *line)
     route->src_ctx.port = route->local_listener_port = kTestListenerPort;
     route->peer_source_port                          = (uint16_t) (kTestFirstPeerPort + f.lane_count - 1);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(lane->server), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(f.server_transport, lane->server);
+    tunnelNextUpstreamInit(f.server_transport, lane->server);
     if (lineIsAlive(line))
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
 }
 
 static void installServerMiddle(void);
@@ -458,19 +458,19 @@ static void setupWithSplicePolicy(unsigned count, bool disable_splice)
 
     f.application->fnEstD          = applicationEst;
     f.application->fnPayloadD      = applicationPayload;
-    f.application->fnFinD          = applicationFinish;
+    f.application->fnFinishD       = applicationFinish;
     f.application->fnPauseD        = applicationPause;
     f.application->fnResumeD       = applicationResume;
     f.client_transport->fnInitU    = clientTransportInit;
     f.client_transport->fnPayloadU = clientTransportPayload;
-    f.client_transport->fnFinU     = clientTransportFinish;
+    f.client_transport->fnFinishU  = clientTransportFinish;
     f.client_transport->fnPauseU = f.client_transport->fnResumeU = noop;
     f.server_transport->fnPayloadD                               = serverTransportPayload;
-    f.server_transport->fnFinD                                   = serverTransportFinish;
+    f.server_transport->fnFinishD                                = serverTransportFinish;
     f.server_transport->fnEstD = f.server_transport->fnPauseD = f.server_transport->fnResumeD = noop;
     f.backend->fnInitU                                                                        = backendInit;
     f.backend->fnPayloadU                                                                     = backendPayload;
-    f.backend->fnFinU                                                                         = backendFinish;
+    f.backend->fnFinishU                                                                      = backendFinish;
 
     f.backend->fnPauseU                                                                       = backendPause;
     f.backend->fnResumeU                                                                      = backendResume;
@@ -526,9 +526,9 @@ static bool deliver(unsigned lane_index, bool upload, size_t fragment)
             tunnelCloseFrom(f.client_transport, line, NULL);
     }
     else if (upload)
-        tunnelNextUpStreamPayload(f.server_transport, line, buf);
+        tunnelNextUpstreamPayload(f.server_transport, line, buf);
     else
-        tunnelPrevDownStreamPayload(f.client_transport, line, buf);
+        tunnelPrevDownstreamPayload(f.client_transport, line, buf);
     return true;
 }
 
@@ -556,7 +556,7 @@ static void pump(size_t fragment)
 
 static void start(size_t fragment)
 {
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     twfRequire(f.lane_count == f.expected_lanes, "client did not create the requested number of transports");
     pump(fragment);
 }
@@ -625,9 +625,9 @@ static void sendPattern(bool upload, size_t length, uint8_t seed)
         for (size_t i = 0; i < amount; ++i)
             bytes[i] = (uint8_t) ((offset + i) * 137U + seed);
         if (upload)
-            tunnelNextUpStreamPayload(f.application, f.client_main, payload(bytes, amount));
+            tunnelNextUpstreamPayload(f.application, f.client_main, payload(bytes, amount));
         else
-            tunnelPrevDownStreamPayload(f.backend, f.server_main, payload(bytes, amount));
+            tunnelPrevDownstreamPayload(f.backend, f.server_main, payload(bytes, amount));
         offset += amount;
     }
 }
@@ -672,9 +672,9 @@ static void caseServerFirst(void)
 static void pauseClientTransportDuringInit(tunnel_t *t, line_t *line)
 {
     clientTransportInit(t, line);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
     if (line != f.lanes[0].client)
-        tunnelPrevDownStreamResume(t, line);
+        tunnelPrevDownstreamResume(t, line);
     twfRequire(findLane(line, true)->upload_bytes == 0, "client dispatched JOIN before transport Init returned");
 }
 
@@ -682,7 +682,7 @@ static void resumeDuringFinalJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     t->fnPayloadU = clientTransportPayload;
     clientTransportPayload(t, line, buf);
-    tunnelPrevDownStreamResume(t, line);
+    tunnelPrevDownstreamResume(t, line);
     twfRequire(deliver(0, true, SIZE_MAX) && ! deliver(0, false, SIZE_MAX),
                "cross-line JOIN response ran inside the transport callback");
 }
@@ -697,8 +697,8 @@ static void casePausedClientJoin(void)
                "startup did not respect each member's Init pressure independently");
 
     f.client_transport->fnPayloadU = resumeDuringFinalJoin;
-    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
-    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownstreamResume(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownstreamResume(f.client_transport, f.lanes[0].client);
     pump(SIZE_MAX);
     twfRequire(f.lanes[0].upload_bytes == kStripeJoinSize && f.backend_inits == 1 && f.app_resumes == 1,
                "reentrant READY or duplicate Resume changed the final JOIN handoff");
@@ -729,13 +729,13 @@ static void caseServerFirstDataBeforeReady(void)
     setup(8);
     f.server_first        = true;
     f.server_first_length = 3 * 16384 + 113;
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     ownerTurn();
     twfRequire(f.lane_count == 8, "delayed READY fixture did not receive eight transports");
 
     /* Holding lane zero's DATA writes makes the first application record use
      * lane one, while READY still waits in lane zero's independent FIFO. */
-    tunnelNextUpStreamPause(f.server_transport, f.lanes[0].server);
+    tunnelNextUpstreamPause(f.server_transport, f.lanes[0].server);
     for (unsigned i = 0; i < f.lane_count; ++i)
         while (deliver(i, true, SIZE_MAX))
             ;
@@ -761,18 +761,18 @@ static void caseReceiveWindow(bool upload)
     setup(8);
     start(SIZE_MAX);
     if (upload)
-        tunnelPrevDownStreamPause(f.backend, f.server_main);
+        tunnelPrevDownstreamPause(f.backend, f.server_main);
     else
-        tunnelNextUpStreamPause(f.application, f.client_main);
+        tunnelNextUpstreamPause(f.application, f.client_main);
     const size_t length = 2 * kTestWindow + 113;
     sendPattern(upload, length, 37);
     pump(SIZE_MAX);
     twfRequire((upload ? f.upload_length : f.download_length) == 0, "paused application received striped payload");
     twfRequire((upload ? f.app_pauses : f.backend_pauses) != 0, "full receive window did not hold its producer");
     if (upload)
-        tunnelPrevDownStreamResume(f.backend, f.server_main);
+        tunnelPrevDownstreamResume(f.backend, f.server_main);
     else
-        tunnelNextUpStreamResume(f.application, f.client_main);
+        tunnelNextUpstreamResume(f.application, f.client_main);
     pump(317);
     requirePattern(upload, length, 37);
     twfRequire((upload ? f.app_resumes : f.backend_resumes) != 0,
@@ -877,9 +877,9 @@ static void caseResumePayload(bool upload, bool finish)
         twfRequire(f.lanes[i].upload.head == NULL && f.lanes[i].download.head == NULL,
                    "Resume fixture still has a pending wire event after setup");
         if (upload)
-            tunnelPrevDownStreamPause(f.client_transport, f.lanes[i].client);
+            tunnelPrevDownstreamPause(f.client_transport, f.lanes[i].client);
         else
-            tunnelNextUpStreamPause(f.server_transport, f.lanes[i].server);
+            tunnelNextUpstreamPause(f.server_transport, f.lanes[i].server);
     }
     twfRequire((upload ? f.app_pauses : f.backend_pauses) == pauses + 1,
                "pausing every transport did not hold the empty producer");
@@ -887,9 +887,9 @@ static void caseResumePayload(bool upload, bool finish)
     f.backend_resume_payload     = ! upload;
     f.finish_resume_payload      = finish;
     if (upload)
-        tunnelPrevDownStreamResume(f.client_transport, f.lanes[1].client);
+        tunnelPrevDownstreamResume(f.client_transport, f.lanes[1].client);
     else
-        tunnelNextUpStreamResume(f.server_transport, f.lanes[1].server);
+        tunnelNextUpstreamResume(f.server_transport, f.lanes[1].server);
     ownerTurn();
     twfRequire((upload ? f.app_resumes : f.backend_resumes) == resumes + 1 && ! f.application_resume_payload &&
                    ! f.backend_resume_payload,
@@ -972,7 +972,7 @@ static void serverMiddleUpstreamFinish(tunnel_t *t, line_t *line)
         twfRequire(! f.server_close_active, "sibling Finish reentered the original transport close from its owner");
         return;
     }
-    tunnelNextUpStreamFinish(t, line);
+    tunnelNextUpstreamFinish(t, line);
 }
 
 typedef enum
@@ -986,12 +986,12 @@ static void installServerMiddle(void)
 {
     f.server_middle = tunnelCreate(&f.endpoint, 0, 0);
     twfRequire(f.server_middle != NULL, "failed to create the test transport middle");
-    f.server_middle->fnInitU    = tunnelNextUpStreamInit;
-    f.server_middle->fnPayloadU = tunnelNextUpStreamPayload;
-    f.server_middle->fnPayloadD = tunnelPrevDownStreamPayload;
-    f.server_middle->fnEstD     = tunnelPrevDownStreamEst;
-    f.server_middle->fnFinU     = serverMiddleUpstreamFinish;
-    f.server_middle->fnFinD     = tunnelPrevDownStreamFinish;
+    f.server_middle->fnInitU    = tunnelNextUpstreamInit;
+    f.server_middle->fnPayloadU = tunnelNextUpstreamPayload;
+    f.server_middle->fnPayloadD = tunnelPrevDownstreamPayload;
+    f.server_middle->fnEstD     = tunnelPrevDownstreamEst;
+    f.server_middle->fnFinishU  = serverMiddleUpstreamFinish;
+    f.server_middle->fnFinishD  = tunnelPrevDownstreamFinish;
     tunnelBind(f.server_transport, f.server_middle);
     tunnelBind(f.server_middle, f.server_wrapper);
 }
@@ -1181,7 +1181,7 @@ static void caseJoinAfterQuiesce(void)
 {
     twfSetCase("ConnectionStripe pending JOIN cannot create an application after server quiescence");
     setup(8);
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     twfRequire(f.lane_count == 8 && f.backend_inits == 0,
                "quiesced JOIN fixture did not retain every introduction before backend setup");
     f.server->onWorkerQuiesce(f.server, 0, wwLifecycleProcessShutdown());
@@ -1199,19 +1199,19 @@ static void caseDuplexReceiveWindow(void)
     twfSetCase("ConnectionStripe independently reopens simultaneously full upload and download windows");
     setup(8);
     start(SIZE_MAX);
-    tunnelPrevDownStreamPause(f.backend, f.server_main);
-    tunnelNextUpStreamPause(f.application, f.client_main);
+    tunnelPrevDownstreamPause(f.backend, f.server_main);
+    tunnelNextUpstreamPause(f.application, f.client_main);
     const size_t length = 2 * kTestWindow + 71;
     sendPattern(true, length, 13);
     sendPattern(false, length, 193);
     pump(SIZE_MAX);
     twfRequire(f.upload_length == 0 && f.download_length == 0 && f.app_pauses != 0 && f.backend_pauses != 0,
                "simultaneously full windows failed to retain both streams and hold both producers");
-    tunnelPrevDownStreamResume(f.backend, f.server_main);
+    tunnelPrevDownstreamResume(f.backend, f.server_main);
     pump(401);
     requirePattern(true, length, 13);
     twfRequire(f.download_length == 0, "upload Resume released the independent download hold");
-    tunnelNextUpStreamResume(f.application, f.client_main);
+    tunnelNextUpstreamResume(f.application, f.client_main);
     pump(401);
     requirePattern(false, length, 193);
     teardown();
@@ -1223,16 +1223,16 @@ static void caseFrameWindow(bool upload)
     setup(8);
     start(SIZE_MAX);
     if (upload)
-        tunnelPrevDownStreamPause(f.backend, f.server_main);
+        tunnelPrevDownstreamPause(f.backend, f.server_main);
     else
-        tunnelNextUpStreamPause(f.application, f.client_main);
+        tunnelNextUpstreamPause(f.application, f.client_main);
     for (unsigned i = 0; i < 511; ++i)
     {
         const uint8_t byte = (uint8_t) (i * 137U + 51U);
         if (upload)
-            tunnelNextUpStreamPayload(f.application, f.client_main, payload(&byte, 1));
+            tunnelNextUpstreamPayload(f.application, f.client_main, payload(&byte, 1));
         else
-            tunnelPrevDownStreamPayload(f.backend, f.server_main, payload(&byte, 1));
+            tunnelPrevDownstreamPayload(f.backend, f.server_main, payload(&byte, 1));
     }
     pump(7);
     twfRequire((upload ? f.app_pauses : f.backend_pauses) != 0,
@@ -1240,9 +1240,9 @@ static void caseFrameWindow(bool upload)
     twfRequire((upload ? f.upload_length : f.download_length) == 0,
                "tiny frames bypassed application receive pressure");
     if (upload)
-        tunnelPrevDownStreamResume(f.backend, f.server_main);
+        tunnelPrevDownstreamResume(f.backend, f.server_main);
     else
-        tunnelNextUpStreamResume(f.application, f.client_main);
+        tunnelNextUpstreamResume(f.application, f.client_main);
     pump(7);
     requirePattern(upload, 511, 51);
     teardown();
@@ -1252,7 +1252,7 @@ static void caseInvalidJoin(unsigned mode)
 {
     twfSetCase("ConnectionStripe rejects duplicate, inconsistent and malformed introductions");
     setup(8);
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     ownerTurn();
     twfRequire(f.lane_count == 8, "invalid introduction fixture did not receive eight transports");
     wire_piece_t *join = f.lanes[1].upload.head;
@@ -1333,9 +1333,9 @@ static void caseDuplicateOrOverlap(bool upload, bool duplicate)
     setup(1);
     start(SIZE_MAX);
     if (upload)
-        tunnelPrevDownStreamPause(f.backend, f.server_main);
+        tunnelPrevDownstreamPause(f.backend, f.server_main);
     else
-        tunnelNextUpStreamPause(f.application, f.client_main);
+        tunnelNextUpstreamPause(f.application, f.client_main);
     sendPattern(upload, 32749, 23);
     ownerTurn();
     wire_queue_t *queue  = upload ? &f.lanes[0].upload : &f.lanes[0].download;
@@ -1505,7 +1505,7 @@ static void caseStripeTimerRefused(bool client)
     twfSetCase(client ? "Stripe client timer allocation refused" : "Stripe server timer allocation refused");
     setup(1);
     timers_until_refusal = client ? 1 : 2;
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     pump(SIZE_MAX);
     twfRequire(timers_until_refusal == 0 && f.backend_inits == 0 && f.app_finishes == 1 && ! lineIsAlive(f.client_main),
                "timer refusal retained the group or reached the backend");
@@ -1520,12 +1520,12 @@ static void caseDelayedTransportPressure(bool last)
     start(SIZE_MAX);
     const unsigned resumes = f.app_resumes;
     const size_t   length  = last ? kStripeMaxFrame : kStripeMaxFrame + 1;
-    tunnelPrevDownStreamPause(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownstreamPause(f.client_transport, f.lanes[0].client);
     sendPattern(true, length, 42);
     f.delayed_pause = true;
-    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownstreamResume(f.client_transport, f.lanes[0].client);
     ownerTurn();
-    twfRequire(! f.delayed_pause && linePendingDispatchCount(f.lanes[0].client) != 0,
+    twfRequire(! f.delayed_pause && lineRunnableEventCount(f.lanes[0].client) != 0,
                "transport feedback did not cross a dispatcher yield");
     twfRequire(f.lanes[0].upload_bytes == kStripeJoinSize + kStripeHeaderSize + kStripeMaxFrame &&
                    f.app_resumes == resumes,
@@ -1534,7 +1534,7 @@ static void caseDelayedTransportPressure(bool last)
     twfRequire(f.lanes[0].upload_bytes == kStripeJoinSize + kStripeHeaderSize + kStripeMaxFrame &&
                    f.app_resumes == resumes,
                "late Pause was overwritten by a queued producer release");
-    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownstreamResume(f.client_transport, f.lanes[0].client);
     pump(SIZE_MAX);
     requirePattern(true, length, 42);
     twfRequire(f.app_resumes == resumes + 1, "deferred feedback lost producer Resume");
@@ -1548,7 +1548,7 @@ static void caseStripeTimerAdmission(bool client)
     setup(1);
     /* Client Init registers its timer first, then initializes the server carrier. */
     timers_until_quiesce = client ? 1 : 2;
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     twfRequire(timers_until_quiesce == 0 && wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
                "selected timer registration did not leave a pending request in the active owner phase");
     twfRequire(f.lane_count == 1 && f.backend_inits == 0 && f.app_finishes == 0 && lineIsAlive(f.client_main) &&
@@ -1564,7 +1564,7 @@ static void caseStripePreReadyFinish(void)
 {
     twfSetCase("Stripe drains accepted bytes after the client application finishes before READY");
     setup(2);
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     twfRequire(f.app_established == 1 && f.backend_inits == 0, "fixture already completed group setup");
     const size_t length = 32749;
     sendPattern(true, length, 31);
@@ -1601,7 +1601,7 @@ static void caseStripePreReadyDeadline(void)
     short_deadline = true;
     setup(1);
     short_deadline = false;
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
     sendPattern(true, 17, 23);
     tunnelCloseFrom(f.application, f.client_main, NULL);
 
@@ -1621,7 +1621,7 @@ static void caseStripePreReadyDeadline(void)
 static void continueJoinFrameDuringInit(tunnel_t *t, line_t *line)
 {
     backendInit(t, line);
-    tunnelNextUpStreamPayload(f.server_transport, f.lanes[0].server, payload("llo", 3));
+    tunnelNextUpstreamPayload(f.server_transport, f.lanes[0].server, payload("llo", 3));
 }
 
 static void continueJoinFrameDuringReady(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -1629,7 +1629,7 @@ static void continueJoinFrameDuringReady(tunnel_t *t, line_t *line, sbuf_t *buf)
     const bool ready = sbufGetResidentView(buf).data[0] == kStripeReady;
     serverTransportPayload(t, line, buf);
     if (ready)
-        tunnelNextUpStreamPayload(f.server_transport, line, payload("llo", 3));
+        tunnelNextUpstreamPayload(f.server_transport, line, payload("llo", 3));
 }
 
 static void caseCompletingJoinWithFramePrefix(bool during_init)
@@ -1641,7 +1641,7 @@ static void caseCompletingJoinWithFramePrefix(bool during_init)
         f.backend->fnInitU = continueJoinFrameDuringInit;
     else
         f.server_transport->fnPayloadD = continueJoinFrameDuringReady;
-    tunnelNextUpStreamInit(f.application, f.client_main);
+    tunnelNextUpstreamInit(f.application, f.client_main);
 
     ownerTurn();
     wire_queue_t *wire = &f.lanes[0].upload;
@@ -1656,7 +1656,7 @@ static void caseCompletingJoinWithFramePrefix(bool during_init)
     PUT_BE32(data + 4, 5);
     memoryCopy(data + kStripeHeaderSize, "he", 2);
 
-    tunnelNextUpStreamPayload(f.server_transport, f.lanes[0].server, payload(batch, sizeof(batch)));
+    tunnelNextUpstreamPayload(f.server_transport, f.lanes[0].server, payload(batch, sizeof(batch)));
     ownerTurn();
     twfRequire(f.backend_inits == 1 && f.server_main != NULL && lineIsAlive(f.server_main) && f.upload_length == 5 &&
                    memoryEqual(f.upload, "hello", 5),
@@ -1770,7 +1770,7 @@ static void caseSplicePreservation(bool exhausted)
         held = testSpliceInventoryHoldAvailable(f.env.pool);
     /* Empty, 1-byte, resident-only, full frame, multi-frame and short tail. */
     sendPattern(true, 0, 19);
-    tunnelNextUpStreamPayload(f.application, f.client_main, payload(NULL, 0));
+    tunnelNextUpstreamPayload(f.application, f.client_main, payload(NULL, 0));
     const size_t length = 2 * 16384 + 179;
     sendPattern(true, length, 19);
     sendPattern(false, length, 27);
@@ -1811,9 +1811,9 @@ static void caseSpliceBatch(bool upload)
     memoryFree(first);
     memoryFree(second);
     if (upload)
-        tunnelNextUpStreamPayload(f.server_transport, f.lanes[0].server, payload(bytes, sizeof(bytes)));
+        tunnelNextUpstreamPayload(f.server_transport, f.lanes[0].server, payload(bytes, sizeof(bytes)));
     else
-        tunnelPrevDownStreamPayload(f.client_transport, f.lanes[0].client, payload(bytes, sizeof(bytes)));
+        tunnelPrevDownstreamPayload(f.client_transport, f.lanes[0].client, payload(bytes, sizeof(bytes)));
     pump(SIZE_MAX);
     requirePattern(upload, 32749, 61);
     teardown();
@@ -1828,13 +1828,13 @@ static void caseSpliceCanonicalInput(void)
     input_serial = 1;
     sbuf_t *buf  = payload("tiny", 4);
     buf->capacity += 1024 * 1024;
-    tunnelNextUpStreamPayload(f.application, f.client_main, buf);
+    tunnelNextUpstreamPayload(f.application, f.client_main, buf);
     ownerTurn();
     twfRequire(f.wire_ordinary[1] == 1 && f.wire_splice[1] == 0,
                "oversized splice input bypassed canonical transmit storage");
     /* All bytes are resident padding, even though the wrapper has a pipe flag. */
     input_serial = 0;
-    tunnelPrevDownStreamPayload(f.backend, f.server_main, payload("prefix", 6));
+    tunnelPrevDownstreamPayload(f.backend, f.server_main, payload("prefix", 6));
     ownerTurn();
     twfRequire(f.wire_ordinary[0] == 1 && f.wire_splice[0] == 0,
                "resident-only input unnecessarily became a pipe body");
@@ -1854,8 +1854,8 @@ static void caseSpliceRetentionCleanup(unsigned mode)
     start(SIZE_MAX);
     /* Leave queued transmit source, an incomplete parser body and
      * an out-of-order receive record alive together on both endpoints. */
-    tunnelPrevDownStreamPause(f.backend, f.server_main);
-    tunnelNextUpStreamPause(f.application, f.client_main);
+    tunnelPrevDownstreamPause(f.backend, f.server_main);
+    tunnelNextUpstreamPause(f.application, f.client_main);
     sendPattern(true, 32749, 7);
     sendPattern(false, 32749, 9);
     ownerTurn();
@@ -1865,8 +1865,8 @@ static void caseSpliceRetentionCleanup(unsigned mode)
     deliver(0, false, 25);
     for (unsigned i = 0; i < f.lane_count; ++i)
     {
-        tunnelPrevDownStreamPause(f.client_transport, f.lanes[i].client);
-        tunnelNextUpStreamPause(f.server_transport, f.lanes[i].server);
+        tunnelPrevDownstreamPause(f.client_transport, f.lanes[i].client);
+        tunnelNextUpstreamPause(f.server_transport, f.lanes[i].server);
     }
     sendPattern(true, 32749, 13);
     sendPattern(false, 32749, 15);

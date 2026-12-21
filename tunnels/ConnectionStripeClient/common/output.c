@@ -2,32 +2,32 @@
 
 static void connectionstripeclientInitOwned(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamInit(t, line);
+    tunnelNextUpstreamInit(t, line);
 }
 
 static void connectionstripeclientEstablishBorrowed(tunnel_t *t, line_t *line)
 {
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 
 static void connectionstripeclientSendTransport(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    tunnelNextUpStreamPayload(t, line, buf);
+    tunnelNextUpstreamPayload(t, line, buf);
 }
 
 static void connectionstripeclientSendApplication(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    tunnelPrevDownStreamPayload(t, line, buf);
+    tunnelPrevDownstreamPayload(t, line, buf);
 }
 
 static void connectionstripeclientPauseApplication(tunnel_t *t, line_t *line)
 {
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
 }
 
 static void connectionstripeclientResumeApplication(tunnel_t *t, line_t *line)
 {
-    tunnelPrevDownStreamResume(t, line);
+    tunnelPrevDownstreamResume(t, line);
 }
 
 /* The application is borrowed; this node creates every transport. */

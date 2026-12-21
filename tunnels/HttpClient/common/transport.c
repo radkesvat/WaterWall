@@ -33,7 +33,7 @@ bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t le
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
 
         if (UNLIKELY(! httpclientCanSendUpstream(ls)))
         {
@@ -68,7 +68,7 @@ bool httpclientSendRawUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t
         return httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false);
     }
 
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 
     return httpclientCanSendUpstream(ls);
 }
@@ -97,7 +97,7 @@ bool httpclientForwardDownstreamPayload(tunnel_t *t, line_t *l, httpclient_lstat
         lineReuseBuffer(l, buf);
         return false;
     }
-    tunnelPrevDownStreamPayload(t, target, buf);
+    tunnelPrevDownstreamPayload(t, target, buf);
     return true;
 }
 

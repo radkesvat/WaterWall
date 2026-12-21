@@ -69,7 +69,7 @@ static sbuf_t *spliceBytes(const void *data, uint32_t length, uint32_t prefix)
 }
 static void deliverSplice(const void *data, uint32_t length, uint32_t prefix)
 {
-    tunnelDownStreamPayload(client, control, spliceBytes(data, length, prefix));
+    tunnelDownstreamPayload(client, control, spliceBytes(data, length, prefix));
 }
 #endif
 static void deliver(const void *data, size_t len)
@@ -81,7 +81,7 @@ static void deliver(const void *data, size_t len)
         return;
     }
 #endif
-    tunnelDownStreamPayload(client, control, bytes(data, len));
+    tunnelDownstreamPayload(client, control, bytes(data, len));
 }
 static void noop(tunnel_t *t, line_t *l)
 {
@@ -139,7 +139,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
         if (pause_body)
         {
             pause_body = false;
-            tunnelUpStreamPause(client, l);
+            tunnelUpstreamPause(client, l);
         }
         if (inject_body)
         {
@@ -148,7 +148,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
             if (splice_replies)
             {
                 expected_down = spliceBytes("B", 1, 0);
-                tunnelDownStreamPayload(client, control, expected_down);
+                tunnelDownstreamPayload(client, control, expected_down);
             }
             else
 #endif
@@ -157,7 +157,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
         if (response_rounds)
         {
             --response_rounds;
-            tunnelUpStreamPayload(client, l, bytes("Q", 1));
+            tunnelUpstreamPayload(client, l, bytes("Q", 1));
         }
     }
     --body_depth;
@@ -220,12 +220,12 @@ static void nextInit(tunnel_t *t, line_t *l)
     if (lineGetDestinationAddressContext(l)->proto_udp)
     {
         relay = l;
-        tunnelDownStreamEst(client, l);
+        tunnelDownstreamEst(client, l);
     }
     else
     {
         control = l;
-        tunnelDownStreamEst(client, l);
+        tunnelDownstreamEst(client, l);
         twfRequire(greetings == 0, "synchronous Est started greeting before next Init returned");
     }
 }
@@ -241,12 +241,12 @@ static void setupBeforeInit(bool auth, bool udp)
     chain                  = twfChainCreate(path, ARRAY_SIZE(path), false);
     chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnEstD     = est;
-    prev->fnFinD     = ownerFinish;
+    prev->fnFinishD        = ownerFinish;
     prev->fnPayloadD = down;
     prev->fnPauseD = prev->fnResumeD = noop;
     next->fnInitU                    = nextInit;
     next->fnPayloadU                 = up;
-    next->fnFinU                     = noop;
+    next->fnFinishU                  = noop;
     next->fnPauseU                   = readPause;
     next->fnResumeU                  = readResume;
     application                      = twfObservedLine(prev);
@@ -272,8 +272,8 @@ static void setupBeforeInit(bool auth, bool udp)
 }
 static void initialize(void)
 {
-    tunnelUpStreamInit(client, application);
-    twfRequire(established == 1 && greetings == 1 && tunnelIsActiveForLine(client, application),
+    tunnelUpstreamInit(client, application);
+    twfRequire(established == 1 && greetings == 1 && tunnelIsEnabledForLine(client, application),
                "transport Est or greeting missing, or client turned transparent before negotiation");
 }
 static void setup(bool auth, bool udp)
@@ -317,10 +317,10 @@ static void teardown(void)
 static void pausedControlInit(tunnel_t *t, line_t *l)
 {
     nextInit(t, l);
-    tunnelDownStreamPause(client, l);
-    tunnelDownStreamResume(client, l);
+    tunnelDownstreamPause(client, l);
+    tunnelDownstreamResume(client, l);
     twfRequire(greetings == 0, "synchronous Resume started greeting before next Init returned");
-    tunnelDownStreamPause(client, l);
+    tunnelDownstreamPause(client, l);
 }
 
 static void udpControlGreetingWaitsForResume(void)
@@ -328,12 +328,12 @@ static void udpControlGreetingWaitsForResume(void)
     twfSetCase("UDP control greeting queues behind Init and later Pause holds the source");
     setupBeforeInit(false, true);
     next->fnInitU = pausedControlInit;
-    tunnelUpStreamInit(client, application);
+    tunnelUpstreamInit(client, application);
     twfRequire(established == 1 && greetings == 1 &&
                    ((socks5client_lstate_t *) lineGetState(control, client))->next_paused,
                "Init feedback lost the already submitted greeting or the transport Pause");
-    tunnelDownStreamResume(client, control);
-    tunnelDownStreamResume(client, control);
+    tunnelDownstreamResume(client, control);
+    tunnelDownstreamResume(client, control);
     twfRequire(greetings == 1, "UDP control Resume did not send the greeting exactly once");
     teardown();
 }
@@ -447,13 +447,13 @@ static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
     twfRequire(sbufGetLength(b) == 1 && *sbufGetRawPtr(b) == 'A', "reply tail did not arrive first");
     lineReuseBuffer(l, b);
     prev->fnPayloadD = down;
-    tunnelUpStreamPause(client, l);
+    tunnelUpstreamPause(client, l);
     for (unsigned i = 0; i < nested_entries; ++i)
     {
         sbuf_t *input = twfTrackAcquired(sbufCreateWithPadding(nested_bytes, 300));
         sbufSetLength(input, nested_bytes);
         memset(sbufGetMutablePtr(input), 'B', nested_bytes);
-        tunnelDownStreamPayload(client, control, input);
+        tunnelDownstreamPayload(client, control, input);
     }
     const unsigned empty_entries = 2000;
     for (unsigned i = 0; i < empty_entries; ++i)
@@ -461,9 +461,9 @@ static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
     sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(2U * 1024U * 1024U, 300));
     sbufSetLength(extra, 1);
     sbufWrite(extra, "X", 1);
-    tunnelDownStreamPayload(client, control, extra);
+    tunnelDownstreamPayload(client, control, extra);
     twfRequire(lineCanStartWork(application, client) && down_length == 0 &&
-                   linePendingDispatchCount(control) == nested_entries + empty_entries + 2,
+                   lineRunnableEventCount(control) == nested_entries + empty_entries + 2,
                "reply input was refused or ran before the tail callback returned");
 }
 static void queuedReplies(void)
@@ -480,10 +480,10 @@ static void queuedReplies(void)
         memoryCopy(wire, command_reply, sizeof(command_reply));
         wire[sizeof(command_reply)] = 'A';
         deliver(wire, sizeof(wire));
-        const size_t turns = linePendingDispatchCount(control) / kTunnelDispatchQuantum + 2;
-        for (size_t i = 0; i < turns && linePendingDispatchCount(control); ++i)
+        const size_t turns = lineRunnableEventCount(control) / kTunnelDispatchQuantum + 2;
+        for (size_t i = 0; i < turns && lineRunnableEventCount(control); ++i)
             discard wloopProcessEvents(env.loop, 0);
-        twfRequire(! linePendingDispatchCount(control) && lineIsAlive(application) && read_pauses == 1 &&
+        twfRequire(! lineRunnableEventCount(control) && lineIsAlive(application) && read_pauses == 1 &&
                        down_length == nested_entries * nested_bytes + 1 && downstream[0] == 'B' &&
                        downstream[down_length - 1] == 'X',
                    "queued reply bytes were lost or reordered across the TCP handoff");
@@ -557,8 +557,8 @@ static void blockedUdpRelay(void)
     twfSetCase("a blocked SOCKS UDP relay keeps the ordered startup suffix with the application");
     setup(false, true);
     negotiate();
-    tunnelUpStreamPayload(client, application, bytes("A", 1));
-    tunnelUpStreamPayload(client, application, bytes("B", 1));
+    tunnelUpstreamPayload(client, application, bytes("A", 1));
+    tunnelUpstreamPayload(client, application, bytes("B", 1));
     deliver(command_reply, sizeof(command_reply));
     tunnelBlockUpstreamPayload(next, relay);
     socks5client_lstate_t *ls = lineGetState(application, client);
@@ -567,7 +567,7 @@ static void blockedUdpRelay(void)
     twfRequire(up_length == 0 && ls->source_pause_sent && ! wloopDeferPending(&ls->wake) &&
                    bufferqueueGetEntryCount(&ls->pending_up) != 0,
                "UDP replay ran through a blocked relay");
-    tunnelUpStreamPayload(client, application, bytes("C", 1));
+    tunnelUpstreamPayload(client, application, bytes("C", 1));
     tunnelUnblockUpstreamPayload(next, relay);
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(up_length == 33 && upstream[10] == 'A' && upstream[21] == 'B' && upstream[32] == 'C' &&
@@ -617,10 +617,10 @@ static void udpWireVectors(void)
             twfRequire(sbufGetLength(b) == lengths[i] + 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 &&
                            memoryEqual(raw + 3, vectors[i], lengths[i]) && raw[3 + lengths[i]] == 'X',
                        "UDP encoder changed wire bytes");
-            tunnelDownStreamPayload(client, relay, b);
+            tunnelDownstreamPayload(client, relay, b);
         }
         twfRequire(down_length == 2 && memoryEqual(downstream, "XX", 2), "UDP source leaked into the body");
-        tunnelUpStreamPayload(client, application, bytes("A", 1));
+        tunnelUpstreamPayload(client, application, bytes("A", 1));
         const uint8_t outgoing[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'A'};
         twfRequire(up_length == sizeof(outgoing) && memoryEqual(upstream, outgoing, sizeof(outgoing)),
                    "UDP reply source replaced the application destination");
@@ -654,10 +654,10 @@ static void udpInvalidAddresses(void)
     deliver(command_reply, sizeof(command_reply));
     const uint8_t bad[]   = {0, 0, 0, 3, 0, 0, 80, 'X'};
     const uint8_t valid[] = {0, 0, 0, 3, 1, 'x', 0, 80, 'Y'};
-    tunnelDownStreamPayload(client, relay, bytes(bad, sizeof(bad)));
-    tunnelDownStreamPayload(client, relay, bytes(valid, sizeof(valid) - 2));
+    tunnelDownstreamPayload(client, relay, bytes(bad, sizeof(bad)));
+    tunnelDownstreamPayload(client, relay, bytes(valid, sizeof(valid) - 2));
     twfRequire(lineIsAlive(application) && down_length == 0, "invalid UDP source reached application or closed relay");
-    tunnelDownStreamPayload(client, relay, bytes(valid, sizeof(valid)));
+    tunnelDownstreamPayload(client, relay, bytes(valid, sizeof(valid)));
     twfRequire(down_length == 1 && downstream[0] == 'Y', "malformed UDP input blocked next valid datagram");
     teardown();
 }
@@ -668,7 +668,7 @@ static void rejection(void)
     {
         twfSetCase("proxy rejection disposes parser and queued application input");
         setup(scenario == 2, false);
-        tunnelUpStreamPayload(client, application, bytes("Q", 1));
+        tunnelUpstreamPayload(client, application, bytes("Q", 1));
         if (scenario < 2)
         {
             const uint8_t bad[] = {scenario == 0 ? 4 : 5, scenario == 0 ? 0 : 0xff};
@@ -697,7 +697,7 @@ static void rejection(void)
     {
         twfSetCase("nonzero reserved command byte rejects CONNECT and UDP ASSOCIATE");
         setup(false, udp != 0);
-        tunnelUpStreamPayload(client, application, bytes("Q", 1));
+        tunnelUpstreamPayload(client, application, bytes("Q", 1));
         negotiate();
         uint8_t bad[sizeof(command_reply)];
         memoryCopy(bad, command_reply, sizeof(bad));
@@ -722,7 +722,7 @@ static void spliceHandshake(void)
                            ! linePrefersOrdinaryReadDownstream(application),
                        "TCP handshake permanently disabled splice reads");
             expected_up = spliceBytes("queued", 6, 2);
-            tunnelUpStreamPayload(client, application, expected_up);
+            tunnelUpstreamPayload(client, application, expected_up);
             twfRequire(up_length == 0, "application body escaped before proxy acceptance");
 
             uint8_t wire[4 + sizeof(command_reply) + 4097];
@@ -767,9 +767,9 @@ static void spliceHandshake(void)
 
             ordinary_down = false;
             expected_up   = spliceBytes("direct-up", 9, 2);
-            tunnelUpStreamPayload(client, application, expected_up);
+            tunnelUpstreamPayload(client, application, expected_up);
             expected_down = spliceBytes("answer", 6, 3);
-            tunnelDownStreamPayload(client, control, expected_down);
+            tunnelDownstreamPayload(client, control, expected_down);
             twfRequire(expected_up == NULL && expected_down == NULL && up_length == 15 && down_length == 4103 &&
                            memoryEqual(upstream + 6, "direct-up", 9) && memoryEqual(downstream + 4097, "answer", 6),
                        "ready splice TCP bytes changed");
@@ -783,7 +783,7 @@ static void spliceReentry(void)
     twfSetCase("nested splice authentication replies serialize behind active input");
     setup(true, false);
     expected_up = spliceBytes("Q", 1, 0);
-    tunnelUpStreamPayload(client, application, expected_up);
+    tunnelUpstreamPayload(client, application, expected_up);
     automatic = splice_replies = true;
     const uint8_t method[]     = {5, 2};
     deliverSplice(method, sizeof(method), 0);
@@ -802,9 +802,9 @@ static void spliceReentry(void)
     tail[sizeof(command_reply)] = 'A';
     deliverSplice(tail, sizeof(tail), 3);
     twfRequire(expected_down == NULL && down_length == 2 && memoryEqual(downstream, "AB", 2) && read_pauses == 1 &&
-                   linePendingDispatchCount(control) == 0 && max_body_depth == 1,
+                   lineRunnableEventCount(control) == 0 && max_body_depth == 1,
                "nested splice response lost FIFO, representation or advisory drain");
-    tunnelUpStreamResume(client, application);
+    tunnelUpstreamResume(client, application);
     twfRequire(down_length == 2 && read_resumes == 1, "splice response Resume repeated payload");
     teardown();
 
@@ -818,7 +818,7 @@ static void spliceReentry(void)
 
     twfSetCase("splice proxy rejection releases incomplete input and queued pipe");
     setup(false, false);
-    tunnelUpStreamPayload(client, application, spliceBytes("Q", 1, 0));
+    tunnelUpstreamPayload(client, application, spliceBytes("Q", 1, 0));
     const uint8_t bad_method[] = {5, 0xff};
     deliverSplice(bad_method, 1, 0);
     deliverSplice(bad_method + 1, 1, 0);
@@ -849,16 +849,16 @@ static void spliceUdp(void)
     twfRequire(lineIsAlive(application) && relay != NULL && down_length == 0 &&
                    bufferstreamIsEmpty(&((socks5client_lstate_t *) lineGetState(control, client))->in_stream),
                "UDP control splice tail was not discarded");
-    twfRequire(tunnelIsActiveForLine(client, application) && tunnelIsActiveForLine(client, control) &&
-                   tunnelIsActiveForLine(client, relay),
+    twfRequire(tunnelIsEnabledForLine(client, application) && tunnelIsEnabledForLine(client, control) &&
+                   tunnelIsEnabledForLine(client, relay),
                "UDP association stopped mapping its lines");
     requireUdpOrdinaryReads(relay);
 
-    tunnelUpStreamPayload(client, application, spliceBytes("XY", 2, 1));
+    tunnelUpstreamPayload(client, application, spliceBytes("XY", 2, 1));
     const uint8_t encoded[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'X', 'Y'};
     twfRequire(up_length == sizeof(encoded) && memoryEqual(upstream, encoded, sizeof(encoded)),
                "UDP splice framing changed wire bytes");
-    tunnelDownStreamPayload(client, relay, spliceBytes(encoded, sizeof(encoded), 4));
+    tunnelDownstreamPayload(client, relay, spliceBytes(encoded, sizeof(encoded), 4));
     twfRequire(down_length == 2 && memoryEqual(downstream, "XY", 2), "UDP splice decoder changed datagram bytes");
 
     for (unsigned no_headroom = 0; no_headroom < 2; ++no_headroom)
@@ -885,10 +885,10 @@ static void spliceUdp(void)
     uint8_t rejected[sizeof(encoded)];
     memoryCopy(rejected, encoded, sizeof(rejected));
     rejected[2] = 1;
-    tunnelDownStreamPayload(client, relay, spliceBytes(rejected, sizeof(rejected), 0));
+    tunnelDownstreamPayload(client, relay, spliceBytes(rejected, sizeof(rejected), 0));
     twfRequire(lineIsAlive(application) && down_length == 2, "fragmented UDP splice datagram was forwarded");
     rejected[0] = 1;
-    tunnelDownStreamPayload(client, relay, spliceBytes(rejected, sizeof(rejected), 0));
+    tunnelDownstreamPayload(client, relay, spliceBytes(rejected, sizeof(rejected), 0));
     twfRequire(! lineIsAlive(application) && finishes == 1, "invalid UDP splice envelope did not close association");
     teardown();
 }
@@ -944,7 +944,7 @@ int main(int argc, char **argv)
     deliver(tail, sizeof(tail));
     twfRequire(down_length == 2 && memoryEqual(downstream, "AB", 2) && read_pauses == 1 && max_body_depth == 1,
                "advisory Pause blocked nested response or changed FIFO");
-    tunnelUpStreamResume(client, application);
+    tunnelUpstreamResume(client, application);
     twfRequire(down_length == 2 && read_resumes == 1, "Resume repeated nested response");
     teardown();
     twfSetCase("reply callback closes borrowed application");

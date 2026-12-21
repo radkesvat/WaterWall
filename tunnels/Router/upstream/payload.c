@@ -15,12 +15,12 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
         tunnelMakeTransparent(t, l, routerCleanup);
 }
 
-void routerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     router_lstate_t *ls = lineGetState(l, t);
     if (ls->selected != NULL)
     {
-        tunnelUpStreamPayload(ls->selected, l, buf);
+        tunnelUpstreamPayload(ls->selected, l, buf);
         return;
     }
 

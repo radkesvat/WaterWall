@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void httpserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
 
@@ -18,7 +18,7 @@ void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
     {
         if (ls->split_main_line != NULL)
         {
-            tunnelNextUpStreamPause(t, ls->split_main_line);
+            tunnelNextUpstreamPause(t, ls->split_main_line);
         }
         return;
     }
@@ -28,5 +28,5 @@ void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
     }
     if (ls->line_role == kHttpServerLineDirect && tunnelReceiverPayloadPending(t, l, false))
         tunnelBlockDownstreamPayload(t, l);
-    tunnelNextUpStreamPause(t, httpserverUpstreamTargetLine(ls, l));
+    tunnelNextUpstreamPause(t, httpserverUpstreamTargetLine(ls, l));
 }

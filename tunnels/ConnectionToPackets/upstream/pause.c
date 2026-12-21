@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void ctpTunnelUpStreamPause(tunnel_t *t, line_t *l)
+void ctpTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(ctpLineIsPacketLine(t, l)))
     {

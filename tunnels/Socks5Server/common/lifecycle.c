@@ -104,7 +104,7 @@ void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_ori
         sbuf_t *reply =
             final_reply != NULL ? final_reply : socks5serverCreateCommandReply(l, (uint8_t) reply_code, NULL);
         ls->connect_reply_sent = true;
-        tunnelPrevDownStreamPayload(t, l, reply);
+        tunnelPrevDownstreamPayload(t, l, reply);
     }
     if (origin == kSocks5ServerCloseInternal)
     {
@@ -113,9 +113,9 @@ void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_ori
     }
     socks5serverCleanup(t, l);
     if (origin == kSocks5ServerCloseFromNext)
-        tunnelPrevDownStreamFinish(t, l);
+        tunnelPrevDownstreamFinish(t, l);
     else if (opened)
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
 }
 
 void socks5serverCloseControlLineFromUpstream(tunnel_t *t, line_t *l)

@@ -72,7 +72,7 @@ static fallback_finish_fixture_t *fallbackFinishFixture(tunnel_t *t)
 
 static inline void fallbackFinishBranchEst(fallback_finish_fixture_t *fixture, line_t *line)
 {
-    tunnelPrevDownStreamEst(fixture->fallback, line);
+    tunnelPrevDownstreamEst(fixture->fallback, line);
 }
 
 static inline void fallbackFinishOwnerClosesOnEst(tunnel_t *owner, line_t *line)
@@ -176,7 +176,7 @@ static tunnel_t *fallbackFinishCreateBranch(fallback_finish_fixture_t *fixture)
     fallback->fnInitU                                        = fallbackFinishFallbackInit;
     fallback->fnPauseU                                       = fallbackFinishFallbackPause;
     fallback->fnPayloadU                                     = fallbackFinishFallbackPayload;
-    fallback->fnFinU                                         = fallbackFinishFallbackFinish;
+    fallback->fnFinishU                                      = fallbackFinishFallbackFinish;
     fixture->fallback                                        = fallback;
     return fallback;
 }

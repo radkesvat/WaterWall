@@ -244,16 +244,16 @@ tunnel_t *trojanclientTunnelCreate(node_t *node)
     trojanclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
-    t->fnInitU    = &trojanclientTunnelUpStreamInit;
-    t->fnFinU     = &trojanclientTunnelUpStreamFinish;
-    t->fnPayloadU = &trojanclientTunnelUpStreamPayload;
-    t->fnPauseU   = &trojanclientTunnelUpStreamPause;
-    t->fnResumeU  = &trojanclientTunnelUpStreamResume;
-    t->fnEstD     = &trojanclientTunnelDownStreamEst;
-    t->fnFinD     = &trojanclientTunnelDownStreamFinish;
-    t->fnPayloadD = &trojanclientTunnelDownStreamPayload;
-    t->fnPauseD   = &trojanclientTunnelDownStreamPause;
-    t->fnResumeD  = &trojanclientTunnelDownStreamResume;
+    t->fnInitU    = &trojanclientTunnelUpstreamInit;
+    t->fnFinishU  = &trojanclientTunnelUpstreamFinish;
+    t->fnPayloadU = &trojanclientTunnelUpstreamPayload;
+    t->fnPauseU   = &trojanclientTunnelUpstreamPause;
+    t->fnResumeU  = &trojanclientTunnelUpstreamResume;
+    t->fnEstD     = &trojanclientTunnelDownstreamEst;
+    t->fnFinishD  = &trojanclientTunnelDownstreamFinish;
+    t->fnPayloadD = &trojanclientTunnelDownstreamPayload;
+    t->fnPauseD   = &trojanclientTunnelDownstreamPause;
+    t->fnResumeD  = &trojanclientTunnelDownstreamResume;
 
     t->onChain   = &trojanclientTunnelOnChain;
     t->onDestroy = &trojanclientTunnelDestroy;

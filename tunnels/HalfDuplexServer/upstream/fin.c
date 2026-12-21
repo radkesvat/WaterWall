@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
     halfduplexserver_lstate_t *ls = lineGetState(l, t);
@@ -58,7 +58,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             service->download_tunnel = NULL;
             halfduplexserverLinestateDestroy(ls);
             if (release)
-                tunnelNextUpStreamResume(owner, main);
+                tunnelNextUpstreamResume(owner, main);
         }
         else
             halfduplexserverCloseGroup(t, main, l, NULL);
@@ -92,7 +92,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         /* A service on a secondary branch has a different owning tunnel.
          * Its next owner turn also orders any outstanding Init and bytes. */
         if (owner == t && service->startup_initial == NULL &&
-            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDispatchHasFeedback(main) &&
+            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDispatchHasRunnableEntries(main) &&
             ! tunnelPayloadPending(main, true))
             halfduplexserverCloseGroup(t, main, NULL, NULL);
         else

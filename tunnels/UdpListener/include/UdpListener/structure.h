@@ -92,12 +92,12 @@ void udplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t
 void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void udplistenerTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void udplistenerTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void udplistenerTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void udplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void udplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void udplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void udplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_t *t, udpsock_t *uio,
                                     const sockaddr_u *peer_addr, const sockaddr_u *local_addr,

@@ -75,9 +75,9 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetLength(nested, sizeof(nested_record));
         sbufWrite(nested, nested_record, sizeof(nested_record));
         if (decoder_receives_upstream)
-            tunnelUpStreamPayload(decoder, l, nested);
+            tunnelUpstreamPayload(decoder, l, nested);
         else
-            tunnelDownStreamPayload(decoder, l, nested);
+            tunnelDownstreamPayload(decoder, l, nested);
     }
     if (interruption == 1)
     {
@@ -87,9 +87,9 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_on_delivery)
     {
         if (t->prev != NULL)
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
         else
-            tunnelNextUpStreamPause(t, l);
+            tunnelNextUpstreamPause(t, l);
     }
 }
 
@@ -120,8 +120,8 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
     decoder                   = reverse ? client : server;
     decoder_receives_upstream = ! reverse;
     encoder                   = reverse ? server : client;
-    tunnelNextUpStreamInit(cp, cl);
-    tunnelNextUpStreamInit(sp, sl);
+    tunnelNextUpstreamInit(cp, cl);
+    tunnelNextUpstreamInit(sp, sl);
     cn->fnPayloadU = captureWire;
     sp->fnPayloadD = captureWire;
     cp->fnPayloadD = receive;
@@ -137,9 +137,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             sbufGetMutablePtr(input)[i] = pattern(i);
         const uintptr_t input_identity = (uintptr_t) input;
         if (reverse)
-            tunnelDownStreamPayload(server, sl, input);
+            tunnelDownstreamPayload(server, sl, input);
         else
-            tunnelUpStreamPayload(client, cl, input);
+            tunnelUpstreamPayload(client, cl, input);
         twfRequire(wire != NULL, "encoder dropped input");
         if (length <= UINT16_MAX && headroom >= 5)
             twfRequire((uintptr_t) wire == input_identity, "single record copied despite sufficient headroom");
@@ -180,35 +180,35 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             {
                 line_t *line = reverse ? cl : sl;
                 trace        = (twf_trace_t) {0};
-                tunnelUpStreamPause(decoder, line);
-                tunnelUpStreamPause(decoder, line);
-                tunnelDownStreamPause(decoder, line);
-                tunnelDownStreamPause(decoder, line);
+                tunnelUpstreamPause(decoder, line);
+                tunnelUpstreamPause(decoder, line);
+                tunnelDownstreamPause(decoder, line);
+                tunnelDownstreamPause(decoder, line);
                 twfRequire(strcmp(trace.seq, "UUuu") == 0, "repeated Pause was not relayed in both directions");
 
                 sbuf_t *partial = sbufCreateWithPadding(6, 128);
                 sbufMoveTo(partial, encoded, 6);
                 if (decoder_receives_upstream)
-                    tunnelUpStreamPayload(decoder, line, partial);
+                    tunnelUpstreamPayload(decoder, line, partial);
                 else
-                    tunnelDownStreamPayload(decoder, line, partial);
+                    tunnelDownstreamPayload(decoder, line, partial);
                 twfRequire(calls == 0, "decoder forwarded an incomplete record");
-                tunnelUpStreamResume(decoder, line);
-                tunnelUpStreamResume(decoder, line);
-                tunnelDownStreamResume(decoder, line);
-                tunnelDownStreamResume(decoder, line);
+                tunnelUpstreamResume(decoder, line);
+                tunnelUpstreamResume(decoder, line);
+                tunnelDownstreamResume(decoder, line);
+                tunnelDownstreamResume(decoder, line);
                 twfRequire(strcmp(trace.seq, "UUuuRRrr") == 0,
                            "incomplete record suppressed repeated Resume in either direction");
                 twfRequire(calls == 0, "Resume forwarded an incomplete record");
-                tunnelUpStreamPause(decoder, line);
-                tunnelUpStreamPause(decoder, line);
-                tunnelDownStreamPause(decoder, line);
-                tunnelDownStreamPause(decoder, line);
+                tunnelUpstreamPause(decoder, line);
+                tunnelUpstreamPause(decoder, line);
+                tunnelDownstreamPause(decoder, line);
+                tunnelDownstreamPause(decoder, line);
             }
             if (reverse)
-                tunnelDownStreamPayload(client, cl, encoded);
+                tunnelDownstreamPayload(client, cl, encoded);
             else
-                tunnelUpStreamPayload(server, sl, encoded);
+                tunnelUpstreamPayload(server, sl, encoded);
             if (interruption == 1 || interruption == 2)
             {
                 twfRequire(! lineIsAlive(reverse ? cl : sl), "decoder interruption did not close through owner");
@@ -225,10 +225,10 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             {
                 twfRequire(calls == 1 && received == length, "Pause delayed complete decoded output until Resume");
                 line_t *line = reverse ? cl : sl;
-                tunnelUpStreamResume(decoder, line);
-                tunnelUpStreamResume(decoder, line);
-                tunnelDownStreamResume(decoder, line);
-                tunnelDownStreamResume(decoder, line);
+                tunnelUpstreamResume(decoder, line);
+                tunnelUpstreamResume(decoder, line);
+                tunnelDownstreamResume(decoder, line);
+                tunnelDownstreamResume(decoder, line);
                 twfRequire(strcmp(trace.seq, reverse ? "UUuuRRrrUUuuURRrr" : "UUuuRRrrUUuuuRRrr") == 0,
                            "decoder suppressed or reordered repeated advisory signals");
             }
@@ -242,9 +242,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
                 sbuf_t  *part = sbufCreateWithPadding(n, 128);
                 sbufMoveTo(part, encoded, n);
                 if (reverse)
-                    tunnelDownStreamPayload(client, cl, part);
+                    tunnelDownstreamPayload(client, cl, part);
                 else
-                    tunnelUpStreamPayload(server, sl, part);
+                    tunnelUpstreamPayload(server, sl, part);
             }
             lineReuseBuffer(cl, encoded);
         }
@@ -322,7 +322,7 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *line   = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
 
     /* A complete one-byte record followed by all but five bytes of the next record. */
     const obfuscator_stream_t *state    = lineGetState(line, t);
@@ -342,9 +342,9 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
             sbufWrite(part, prefix, sizeof(prefix));
         sbufSetLength(part, step);
         if (server)
-            tunnelUpStreamPayload(t, line, part);
+            tunnelUpstreamPayload(t, line, part);
         else
-            tunnelDownStreamPayload(t, line, part);
+            tunnelDownstreamPayload(t, line, part);
     }
     const size_t charge  = bufferstreamGetCharge(stream);
     const size_t entries = bufferstreamGetEntryCount(stream);
@@ -361,9 +361,9 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
         sbuf_t       *last                  = bufferpoolGetSmallBuffer(env.pool);
         sbufAppendBytesInPlace(last, tail, sizeof(tail));
         if (server)
-            tunnelUpStreamPayload(t, line, last);
+            tunnelUpstreamPayload(t, line, last);
         else
-            tunnelDownStreamPayload(t, line, last);
+            tunnelDownstreamPayload(t, line, last);
         twfRequire(calls == 1 && bufferstreamGetEntryCount(stream) == 0 && state->retained_charge == 0,
                    "completed record retained storage or delivered more than once");
     }
@@ -399,13 +399,13 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     tunnel_t   *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
     tunnelBind(prev, t);
     tunnelBind(t, next);
-    prev->fnFinD = next->fnFinU = recordFinish;
+    prev->fnFinishD = next->fnFinishU = recordFinish;
     tunnel_t       *path[]      = {prev, t, next};
     tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *line        = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(prev, line);
-    tunnelUpStreamPause(t, line);
+    tunnelNextUpstreamInit(prev, line);
+    tunnelUpstreamPause(t, line);
 
     // The fixed decoder bound is 2 MiB plus one maximum five-byte-header record.
     const uint32_t limit = 2U * 1024U * 1024U + 65540U;
@@ -413,9 +413,9 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     sbufSetLength(input, limit);
     const uint32_t records = fillRecords(input, 0);
     if (server)
-        tunnelUpStreamPayload(t, line, input);
+        tunnelUpstreamPayload(t, line, input);
     else
-        tunnelDownStreamPayload(t, line, input);
+        tunnelDownstreamPayload(t, line, input);
     twfRequire(lineIsAlive(line) && (server ? trace.next_payload : trace.prev_payload) == 1 &&
                    (server ? trace.next_payload_bytes : trace.prev_payload_bytes) == limit - 5U * records,
                "Obfuscator refused its exact fixed retention boundary or waited for Resume");
@@ -425,24 +425,24 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     sbufSetLength(input, sizeof(partial_header));
     sbufWrite(input, partial_header, sizeof(partial_header));
     if (server)
-        tunnelUpStreamPayload(t, line, input);
+        tunnelUpstreamPayload(t, line, input);
     else
-        tunnelDownStreamPayload(t, line, input);
+        tunnelDownstreamPayload(t, line, input);
     twfRequire(lineIsAlive(line) && (server ? trace.next_payload : trace.prev_payload) == 1,
                "incomplete record was not retained");
     if (repeat_est)
     {
-        tunnelPrevDownStreamEst(next, line);
-        tunnelPrevDownStreamEst(next, line);
+        tunnelPrevDownstreamEst(next, line);
+        tunnelPrevDownstreamEst(next, line);
     }
     input = bufferpoolGetBestFit(env.pool, limit - sizeof(partial_header) + 1U, 128);
     sbufSetLength(input, limit - sizeof(partial_header) + 1U);
     // Complete that empty record and fill the rest with valid frames: only the admission limit should refuse it.
     fillRecords(input, 1);
     if (server)
-        tunnelUpStreamPayload(t, line, input);
+        tunnelUpstreamPayload(t, line, input);
     else
-        tunnelDownStreamPayload(t, line, input);
+        tunnelDownstreamPayload(t, line, input);
     twfRequire(! lineIsAlive(line), "Obfuscator retention limit grew with pool geometry");
     twfRequire(
         trace.prev_finish == 1 && trace.next_finish == 1 &&
@@ -483,10 +483,10 @@ static void testPacketClonePadding(bool server)
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
     line_t         *line   = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequire(tunnelchainIsWorkerPacketLine(chain, line), "fixture did not create the exact worker packet line");
-    tunnelNextUpStreamInit(prev, line);
-    tunnelPrevDownStreamInit(next, line);
-    tunnelNextUpStreamEst(prev, line);
-    tunnelPrevDownStreamEst(next, line);
+    tunnelNextUpstreamInit(prev, line);
+    tunnelPrevDownstreamInit(next, line);
+    tunnelNextUpstreamEst(prev, line);
+    tunnelPrevDownstreamEst(next, line);
 
     const uint32_t length = bufferpoolGetLargeBufferSize(env.pool) + 1;
     sbuf_t        *input  = twfTrackAcquired(sbufCreateWithPadding(length, 0));
@@ -495,9 +495,9 @@ static void testPacketClonePadding(bool server)
         sbufGetMutablePtr(input)[i] = pattern(i);
     wire = NULL;
     if (server)
-        tunnelDownStreamPayload(t, line, input);
+        tunnelDownstreamPayload(t, line, input);
     else
-        tunnelUpStreamPayload(t, line, input);
+        tunnelUpstreamPayload(t, line, input);
     twfRequire(wire != NULL && sbufGetLength(wire) == length + 5, "packet record framing changed");
     twfRequire(sbufGetHeadroom(wire) >= 123, "packet clone discarded onward padding");
     const uint8_t *bytes = sbufGetRawPtr(wire);
@@ -510,9 +510,9 @@ static void testPacketClonePadding(bool server)
     sbuf_t *encoded = wire;
     wire            = NULL;
     if (server)
-        tunnelUpStreamPayload(t, line, encoded);
+        tunnelUpstreamPayload(t, line, encoded);
     else
-        tunnelDownStreamPayload(t, line, encoded);
+        tunnelDownstreamPayload(t, line, encoded);
     twfRequire(wire != NULL && sbufGetLength(wire) == length, "packet decoder did not remove the wire header");
     bytes = sbufGetRawPtr(wire);
     for (uint32_t i = 0; i < length; ++i)
@@ -530,21 +530,21 @@ static void testPacketClonePadding(bool server)
         sbufSetLength(invalid, sizeof(invalid_records[i]));
         sbufWrite(invalid, invalid_records[i], sizeof(invalid_records[i]));
         if (server)
-            tunnelUpStreamPayload(t, line, invalid);
+            tunnelUpstreamPayload(t, line, invalid);
         else
-            tunnelDownStreamPayload(t, line, invalid);
+            tunnelDownstreamPayload(t, line, invalid);
         twfRequire(wire == NULL && lineIsAlive(line), "malformed packet escaped or destroyed its packet line");
     }
     sbuf_t *oversized = bufferpoolGetBestFit(env.pool, UINT16_MAX + 1U, 128);
     sbufSetLength(oversized, UINT16_MAX + 1U);
     memoryZero(sbufGetMutablePtr(oversized), UINT16_MAX + 1U);
     if (server)
-        tunnelDownStreamPayload(t, line, oversized);
+        tunnelDownstreamPayload(t, line, oversized);
     else
-        tunnelUpStreamPayload(t, line, oversized);
+        tunnelUpstreamPayload(t, line, oversized);
     twfRequire(wire == NULL && lineIsAlive(line), "oversized packet escaped or destroyed its packet line");
-    tunnelUpStreamFin(t, line);
-    tunnelDownStreamFin(t, line);
+    tunnelUpstreamFinish(t, line);
+    tunnelDownstreamFinish(t, line);
     twfRequire(lineIsAlive(line) && strcmp(trace.seq, "IiEeFf") == 0 && twfLineRefCount(line) == 1,
                "packet lifecycle was not forwarded without destroying its line");
     twfChainDestroy(chain);
@@ -575,7 +575,7 @@ static void testDatagrams(bool server, bool framed)
     line_t         *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     line_t         *line   = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportUdp);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     if (framed)
     {
         twfRequire(strcmp(trace.seq, "f") == 0, "UDP refusal initialized an unvisited receiver");
@@ -589,19 +589,19 @@ static void testDatagrams(bool server, bool framed)
         {
             line_t *active = i == 0 ? line : packet;
             if (i != 0)
-                tunnelPrevDownStreamInit(next, active);
+                tunnelPrevDownstreamInit(next, active);
             for (unsigned size = 0; size <= 1; ++size)
             {
                 const uint8_t value = 37;
                 sbuf_t       *buf   = bufferpoolGetSmallBuffer(env.pool);
                 sbufAppendBytesInPlace(buf, &value, size);
-                tunnelNextUpStreamPayload(prev, active, buf);
+                tunnelNextUpstreamPayload(prev, active, buf);
                 twfRequire(wire == buf && sbufGetLength(wire) == size &&
                                (size == 0 || sbufGetRawPtr(wire)[0] == (value ^ 90)) &&
                                sbufGetRecalculateChecksum(wire) == (active == packet),
                            "raw XOR length, bytes or checksum");
                 wire = NULL;
-                tunnelPrevDownStreamPayload(next, active, buf);
+                tunnelPrevDownstreamPayload(next, active, buf);
                 twfRequire(wire == buf && sbufGetLength(wire) == size && (size == 0 || sbufGetRawPtr(wire)[0] == value),
                            "raw datagram failed round trip");
                 lineReuseBuffer(active, wire);
@@ -609,7 +609,7 @@ static void testDatagrams(bool server, bool framed)
             }
         }
         tunnelCloseFrom(prev, line, NULL);
-        tunnelPrevDownStreamFinish(next, packet);
+        tunnelPrevDownstreamFinish(next, packet);
         twfRequire(strcmp(trace.seq, "IiFf") == 0, "wrong raw lifecycle or packet identity");
     }
     twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "datagram teardown retired a worker packet line");

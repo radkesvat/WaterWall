@@ -272,7 +272,7 @@ static void probeCancellation(tunnel_t *t, line_t *line, line_task_cancel_reason
 
     atomicStoreExplicit(&probe->reason, (int) reason, memory_order_relaxed);
     atomicStoreExplicit(&probe->callback_wid, workerWIDForLog(getWID()), memory_order_relaxed);
-    atomicStoreExplicit(&probe->callback_refcount, atomicLoadU32Relaxed(&line->refc), memory_order_relaxed);
+    atomicStoreExplicit(&probe->callback_refcount, atomicLoadU32Relaxed(&line->allocation_refs), memory_order_relaxed);
     atomicStoreExplicit(
         &probe->buffer_was_live_during_cancel, atomicLoadRelaxed(&probe->buffer_releases) == 0, memory_order_relaxed);
     atomicAddExplicit(&probe->cancellations, 1, memory_order_release);
@@ -280,7 +280,7 @@ static void probeCancellation(tunnel_t *t, line_t *line, line_task_cancel_reason
     // Only the two exclusive, synchronous rejection cases request raw disposal.
     if (probe->destroy_line_during_cancel)
     {
-        lineDestroy(line);
+        lineReleaseUnregistered(line);
     }
 }
 
@@ -348,7 +348,7 @@ static void liveGateDestroy(line_live_gate_t *gate)
     gate->line   = NULL;
     if (line != NULL && lineIsAlive(line))
     {
-        lineDestroy(line);
+        lineReleaseUnregistered(line);
     }
     mutexUnlock(&gate->mutex);
     mutexDestroy(&gate->mutex);
@@ -414,7 +414,7 @@ static void testSuccessfulSubmissions(line_task_test_env_t *env)
     require(probeTerminalCount(&probe) == 0, "owner immediate task executed inline");
     pumpOwnerUntilTerminal(&probe, "owner immediate task did not execute");
     requireTaskDisposition(&probe, "owner immediate task violated task XOR cancellation");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "owner immediate task leaked a scheduling record");
 
     probeReset(&probe);
@@ -428,7 +428,7 @@ static void testSuccessfulSubmissions(line_task_test_env_t *env)
     requireTaskDisposition(&probe, "owner buffered task violated task XOR cancellation");
     require(atomicLoadRelaxed(&probe.buffer_releases) == 1,
             "executed buffered task did not take and settle ownership exactly once");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "owner buffered task leaked a scheduling record");
 
     probeReset(&probe);
@@ -439,7 +439,7 @@ static void testSuccessfulSubmissions(line_task_test_env_t *env)
     require(probeTerminalCount(&probe) == 0, "delayed-zero task executed inline");
     pumpOwnerUntilTerminal(&probe, "delayed-zero task did not run on a later iteration");
     requireTaskDisposition(&probe, "delayed-zero task violated task XOR cancellation");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "delayed-zero task leaked a scheduling record");
 
     probeReset(&probe);
@@ -457,7 +457,7 @@ static void testSuccessfulSubmissions(line_task_test_env_t *env)
     requireTaskDisposition(&probe, "owner positive-delay task violated task XOR cancellation");
     require(atomicLoadRelaxed(&probe.task_time_us) >= start + ((uint64_t) delay * 1000ULL),
             "positive-delay task ran before its true deadline");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "owner positive-delay task leaked pooled records");
 
     probeReset(&probe);
@@ -513,7 +513,7 @@ static void testSynchronousRefusals(line_task_test_env_t *env)
             "unavailable target did not report RejectedSettled");
     requireCancelDisposition(
         &probe, kLineTaskCancelTargetUnavailable, "unavailable target violated task XOR cancellation");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "unavailable-target refusal leaked a scheduling record");
 
     probeReset(&probe);
@@ -522,7 +522,7 @@ static void testSynchronousRefusals(line_task_test_env_t *env)
     require(lineScheduleTask(line, probeTask, probe_tunnel, probeCancellation) == kLineTaskSubmitRejectedSettled,
             "closed admission did not report RejectedSettled");
     requireCancelDisposition(&probe, kLineTaskCancelAdmissionClosed, "closed admission violated task XOR cancellation");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "admission refusal leaked a scheduling record");
 
     const worker_message_enqueue_test_failure_e failures[] = {
@@ -537,7 +537,7 @@ static void testSynchronousRefusals(line_task_test_env_t *env)
                 "enqueue failure did not report RejectedSettled");
         requireCancelDisposition(
             &probe, kLineTaskCancelEnqueueFailure, "enqueue failure violated task XOR cancellation");
-        lineDestroy(line);
+        lineReleaseUnregistered(line);
         requirePoolBaseline(env, "enqueue refusal leaked a scheduling record");
     }
     tunnelDestroy(probe_tunnel);
@@ -554,7 +554,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
     lineRef(line);
     require(lineScheduleTask(line, probeTask, probe_tunnel, probeCancellation) == kLineTaskSubmitAcceptedAsync,
             "line-death immediate task was not admitted");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     pumpOwnerUntilTerminal(&probe, "dead immediate line did not cancel its task");
     requireCancelDisposition(&probe, kLineTaskCancelLineDead, "dead immediate line violated task XOR cancellation");
     lineUnref(line);
@@ -565,7 +565,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
     lineRef(line);
     require(lineScheduleDelayedTask(line, probeTask, 5, probe_tunnel, probeCancellation) == kLineTaskSubmitTimerArmed,
             "line-death delayed task was not armed");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     pumpOwnerUntilTerminal(&probe, "dead delayed line did not cancel its task");
     requireCancelDisposition(&probe, kLineTaskCancelLineDead, "dead delayed line violated task XOR cancellation");
     lineUnref(line);
@@ -579,7 +579,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
     require(lineScheduleTaskWithBuf(line, probeTaskWithBuf, probe_tunnel, dead_immediate, probeCancellation) ==
                 kLineTaskSubmitAcceptedAsync,
             "buffered immediate line-death task was not admitted");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     pumpOwnerUntilTerminal(&probe, "dead buffered immediate line did not cancel its task");
     requireCancelDisposition(
         &probe, kLineTaskCancelLineDead, "dead buffered immediate line violated task XOR cancellation");
@@ -601,7 +601,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
     require(lineScheduleDelayedTaskWithBuf(line, probeTaskWithBuf, 5, probe_tunnel, dead_delayed, probeCancellation) ==
                 kLineTaskSubmitTimerArmed,
             "buffered delayed line-death task was not armed");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     pumpOwnerUntilTerminal(&probe, "dead buffered delayed line did not cancel its task");
     requireCancelDisposition(
         &probe, kLineTaskCancelLineDead, "dead buffered delayed line violated task XOR cancellation");
@@ -626,7 +626,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
             "NULL cancellation unexpectedly notified user code");
     require(atomicLoadRelaxed(&probe.buffer_releases) == 1,
             "NULL-cancellation path did not settle its buffer exactly once");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     requirePoolBaseline(env, "NULL-cancellation buffered refusal leaked a scheduling record");
 
     probeReset(&probe);
@@ -700,7 +700,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
 static void consumeTurn(tunnel_t *t, line_t *line)
 {
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamPause(t, line);
 }
 
 static void finishLater(tunnel_t *t, line_t *line)
@@ -712,7 +712,7 @@ static void finishLater(tunnel_t *t, line_t *line)
 static void pauseLater(tunnel_t *t, line_t *line)
 {
     consumeTurn(t, line);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
 }
 
 static void acceptWhileActive(tunnel_t *t, line_t *line)
@@ -745,26 +745,26 @@ static line_t *createManagedLine(tunnel_t *owner, tunnel_t *relay, tunnel_t *pee
     {
         tunnelBind(owner, relay);
         tunnelBind(relay, peer);
-        relay->fnFinU      = unexpectedRelaySignal;
-        relay->fnFinD      = unexpectedRelaySignal;
+        relay->fnFinishU = unexpectedRelaySignal;
+        relay->fnFinishD = unexpectedRelaySignal;
     }
     else
         tunnelBind(owner, peer);
     owner->fnPauseD    = acceptWhileActive;
-    owner->fnFinD      = acceptFinish;
-    peer->fnFinU       = acceptFinish;
+    owner->fnFinishD   = acceptFinish;
+    peer->fnFinishU    = acceptFinish;
     peer->fnInitU      = init;
     tunnel_t *slots[]  = {owner, peer, relay};
     discard   twfChainCreate(slots, relay ? 3 : 2, false);
     line_t   *line = twfObservedLine(owner);
-    tunnelNextUpStreamInit(owner, line);
+    tunnelNextUpstreamInit(owner, line);
     return line;
 }
 
 static line_t *createBackloggedLine(tunnel_t *owner, tunnel_t *relay, tunnel_t *peer, TunnelFlowRoutineInit init)
 {
     line_t *line = createManagedLine(owner, relay, peer, init);
-    require(lineCanStartWork(line, owner) && linePendingDispatchCount(line) == 1 &&
+    require(lineCanStartWork(line, owner) && lineRunnableEventCount(line) == 1 &&
                 wloopDeferPending(&getWorker(0)->dispatch.wake),
             "expected one callback to span a loop turn");
     return line;
@@ -830,7 +830,7 @@ static void testRoutedTask(line_task_test_env_t *env)
                     "task mutated live routing context");
         }
         require(atomicLoadRelaxed(&probe.buffer_releases) == 1 && ! lineIsAlive(line) &&
-                    atomicLoadU32Relaxed(&line->refc) == 1,
+                    atomicLoadU32Relaxed(&line->allocation_refs) == 1,
                 "routed task retained a buffer or line reference");
         twfReleaseObservedLine(line);
         twfChainDestroy(owner->chain);
@@ -881,7 +881,8 @@ static void testParticipantRetirement(line_task_test_env_t *env, bool buffered)
         require(atomicLoadRelaxed(&probe.buffer_was_live_during_cancel) &&
                     atomicLoadRelaxed(&probe.buffer_releases) == 1,
                 "closing task buffer lifetime violated");
-    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->refc) == 1, "Finish did not settle on the owner turn");
+    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,
+            "Finish did not settle on the owner turn");
     twfReleaseObservedLine(line);
     twfChainDestroy(owner->chain);
     tunnelDestroy(peer);
@@ -896,8 +897,8 @@ static void retireTaskPeer(tunnel_t *t, line_t *line)
 
 static void triggerTaskRetirement(tunnel_t *owner, line_t *line)
 {
-    tunnelNextUpStreamPause(owner, line);
-    require(! lineCanStartWork(line, owner->next) && lineIsAlive(line) && linePendingDispatchCount(line) == 1,
+    tunnelNextUpstreamPause(owner, line);
+    require(! lineCanStartWork(line, owner->next) && lineIsAlive(line) && lineRunnableEventCount(line) == 1,
             "first task did not leave the peer retired and owner Finish pending");
 }
 
@@ -908,7 +909,7 @@ static void triggerTaskAbort(tunnel_t *owner, line_t *line)
     sbuf_t *buf = sbufCreate(8U << 20);
     sbufSetLength(buf, 1);
     sbufGetMutablePtr(buf)[0] = 0;
-    tunnelNextUpStreamPayload(owner, line, buf);
+    tunnelNextUpstreamPayload(owner, line, buf);
     require(line->aborting && lineIsAlive(line) && lineTunnelIsAttached(line, owner->next) &&
                 ! lineCanStartWork(line, owner->next),
             "overflow did not close admission before retiring the attached peer");
@@ -979,21 +980,21 @@ static void testTransparentParticipant(line_task_test_env_t *env, bool delayed)
     requireCancelDisposition(&probe, kLineTaskCancelTunnelRetired, "task ran after protocol cleanup");
     require(atomicLoadRelaxed(&probe.buffer_was_live_during_cancel) && atomicLoadRelaxed(&probe.buffer_releases) == 1,
             "stale task did not settle its buffer once");
-    require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->refc) == 2, "stale task retained the line");
+    require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 2, "stale task retained the line");
 
     /* A real forwarding call from the peer remains valid. The old protocol
      * cannot manufacture new output after surrendering its state. */
-    tunnelPrevDownStreamPause(peer, line);
+    tunnelPrevDownstreamPause(peer, line);
     for (unsigned up = 0; up < 2; ++up)
     {
         atomicStoreRelaxed(&probe.buffer_releases, 0);
         buf = createTrackedPooledBuffer(line, &probe, &lifetime);
-        (up ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload)(relay, line, buf);
-        require(atomicLoadRelaxed(&probe.buffer_releases) == 1 && linePendingDispatchCount(line) == 0,
+        (up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(relay, line, buf);
+        require(atomicLoadRelaxed(&probe.buffer_releases) == 1 && lineRunnableEventCount(line) == 0,
                 "late protocol output retained a buffer or queued work");
     }
     tunnelCloseFrom(owner, line, NULL);
-    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->refc) == 1,
+    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,
             "transparent relay blocked retirement after task cancellation");
     twfReleaseObservedLine(line);
     twfChainDestroy(owner->chain);
@@ -1017,14 +1018,14 @@ static void testTaskDuringBacklog(line_task_test_env_t *env)
         kExtraPauses = 8192
     };
     for (unsigned i = 0; i < kExtraPauses; ++i)
-        tunnelPrevDownStreamPause(peer, line);
-    require(linePendingDispatchCount(line) == kExtraPauses + 1 && lineCanStartWork(line, owner),
+        tunnelPrevDownstreamPause(peer, line);
+    require(lineRunnableEventCount(line) == kExtraPauses + 1 && lineCanStartWork(line, owner),
             "queued controls prevented independent work");
     pumpOwnerUntilTerminal(&probe, "task did not run during a dispatch backlog");
     requireTaskDisposition(&probe, "accepted task was canceled under load");
-    for (unsigned i = 0; i <= kExtraPauses / kTunnelDispatchQuantum && linePendingDispatchCount(line); ++i)
+    for (unsigned i = 0; i <= kExtraPauses / kTunnelDispatchQuantum && lineRunnableEventCount(line); ++i)
         discard wloopProcessEvents(getWorkerLoop(0), 0);
-    require(lineIsAlive(line) && ! linePendingDispatchCount(line), "pending controls did not drain normally");
+    require(lineIsAlive(line) && ! lineRunnableEventCount(line), "pending controls did not drain normally");
     tunnelCloseFrom(owner, line, NULL);
     twfReleaseObservedLine(line);
     twfChainDestroy(owner->chain);
@@ -1087,7 +1088,7 @@ static void testQuiescenceSettlement(void)
             "failed to request line-task quiescence");
     workerPerformQuiesce(worker, testShutdownContext());
     require(! wloopDeferPending(&worker->dispatch.wake) && lineIsAlive(closing_line) &&
-                tunnelIsTransparentForLine(relay, closing_line) && linePendingDispatchCount(closing_line) == 1,
+                tunnelIsTransparentForLine(relay, closing_line) && lineRunnableEventCount(closing_line) == 1,
             "quiescence retained a wakeup or lost the pending line");
 
     requireCancelDisposition(
@@ -1107,12 +1108,12 @@ static void testQuiescenceSettlement(void)
     require(wloopNTimers(getWorkerLoop(0)) == 0, "quiescence retained a scheduler or component timer after settlement");
 
     liveGateDestroy(&gate);
-    lineDestroy(armed_line);
-    lineDestroy(buffered_line);
+    lineReleaseUnregistered(armed_line);
+    lineReleaseUnregistered(buffered_line);
     require(workerRequestDrain(worker), "failed to request queued line drain");
     workerPerformDrain(worker, testShutdownContext());
-    require(! lineIsAlive(closing_line) && atomicLoadU32Relaxed(&closing_line->refc) == 1 &&
-                ! lineTunnelIsAttached(closing_line, relay) && linePendingDispatchCount(closing_line) == 0,
+    require(! lineIsAlive(closing_line) && atomicLoadU32Relaxed(&closing_line->allocation_refs) == 1 &&
+                ! lineTunnelIsAttached(closing_line, relay) && lineRunnableEventCount(closing_line) == 0,
             "worker drain stranded a queued Finish");
     twfReleaseObservedLine(closing_line);
     twfChainDestroy(armed_tunnel->chain);
@@ -1177,8 +1178,8 @@ static void testTeardownSettlement(void)
 
     requirePoolBaseline(&env, "teardown cancellation leaked a scheduling record");
 
-    lineDestroy(line);
-    lineDestroy(buffered_line);
+    lineReleaseUnregistered(line);
+    lineReleaseUnregistered(buffered_line);
     tunnelDestroy(buffered_tunnel);
     tunnelDestroy(probe_tunnel);
     tunnelchainDestroy(env.chain);
@@ -1221,7 +1222,7 @@ static void testTimerInstallAdmissionBoundary(void)
     requireCancelDisposition(&probe, kLineTaskCancelAdmissionClosed, "effective closure reported the wrong refusal");
     requirePoolBaseline(&env, "closed timer admission retained scheduler state");
 
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     tunnelDestroy(probe_tunnel);
     lineTaskEnvTeardown(&env);
 }

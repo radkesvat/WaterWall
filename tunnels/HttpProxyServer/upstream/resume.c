@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void httpproxyserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void httpproxyserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;

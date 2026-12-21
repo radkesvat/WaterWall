@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-void vmessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void vmessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind != kVmessClientLineKindUdpApplication);

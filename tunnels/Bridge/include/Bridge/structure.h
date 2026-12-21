@@ -13,16 +13,16 @@ WW_EXPORT api_result_t bridgeTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void bridgeTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
-void bridgeTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void bridgeTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void bridgeTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void bridgeTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void bridgeTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void bridgeTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void bridgeTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void bridgeTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void bridgeTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void bridgeTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void bridgeTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void bridgeTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void bridgeTunnelDownStreamInit(tunnel_t *t, line_t *l);
-void bridgeTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void bridgeTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void bridgeTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void bridgeTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void bridgeTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void bridgeTunnelDownstreamInit(tunnel_t *t, line_t *l);
+void bridgeTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void bridgeTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void bridgeTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void bridgeTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void bridgeTunnelDownstreamResume(tunnel_t *t, line_t *l);

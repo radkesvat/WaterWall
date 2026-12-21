@@ -7,12 +7,12 @@
  * The owner must have a deadline or another terminal path for the wait. */
 typedef struct tunnel_startup_s
 {
-    tunnel_feedback_t release;
-    tunnel_t         *owner;
-    line_t           *line;
-    TunnelLineCleanup transparent_cleanup;
-    bool              ready;
-    bool              next_paused;
+    tunnel_feedback_wait_t release;
+    tunnel_t              *owner;
+    line_t                *line;
+    TunnelSlotCleanup      transparent_cleanup;
+    bool                   ready;
+    bool                   next_paused;
 } tunnel_startup_t;
 
 /* Start inside upstream Init, before handing control to another producer. */
@@ -21,7 +21,7 @@ static inline void tunnelStartupHold(tunnel_startup_t *startup, tunnel_t *t, lin
     assert(! line->is_packet_line && startup->owner == NULL);
     *startup = (tunnel_startup_t) {.owner = t, .line = line};
     tunnelBlockUpstreamPayload(t, line);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
 }
 
 /* During negotiation a Resume can clear only the transport's hold.
@@ -32,9 +32,9 @@ static inline void tunnelStartupPressure(tunnel_startup_t *startup, tunnel_t *t,
     if (startup->owner == NULL)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, line);
+            tunnelPrevDownstreamPause(t, line);
         else
-            tunnelPrevDownStreamResume(t, line);
+            tunnelPrevDownstreamResume(t, line);
         return;
     }
 
@@ -58,14 +58,14 @@ static inline void tunnelStartupSettled(void *userdata)
         return;
 
     const bool        paused  = startup->next_paused;
-    TunnelLineCleanup cleanup = startup->transparent_cleanup;
+    TunnelSlotCleanup cleanup = startup->transparent_cleanup;
     *startup                  = (tunnel_startup_t) {0};
     /* A last-write Pause already matches the source's permission. Once
      * the backlog is empty, future in-flight input can pass as usual. */
     if (paused)
         tunnelUnblockUpstreamPayload(t, line);
     else
-        tunnelPrevDownStreamResume(t, line);
+        tunnelPrevDownstreamResume(t, line);
     if (cleanup != NULL && lineCanStartWork(line, t))
         tunnelMakeTransparent(t, line, cleanup);
 }
@@ -74,7 +74,7 @@ static inline void tunnelStartupSettled(void *userdata)
  * an earlier hop on the same line may itself be waiting for our Resume.
  * Pass a destructor to become transparent after the last write's feedback.
  * On refusal the caller closes its slot. Cancel release before teardown. */
-WW_MUST_USE static inline bool tunnelStartupOpen(tunnel_startup_t *startup, TunnelLineCleanup cleanup)
+WW_MUST_USE static inline bool tunnelStartupOpen(tunnel_startup_t *startup, TunnelSlotCleanup cleanup)
 {
     tunnel_t *t    = startup->owner;
     line_t   *line = startup->line;

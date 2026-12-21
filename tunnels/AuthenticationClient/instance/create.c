@@ -6,16 +6,16 @@
 
 static void authenticationclientInitializeCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &authenticationclientTunnelUpStreamInit;
-    t->fnFinU     = &authenticationclientTunnelUpStreamFinish;
-    t->fnPayloadU = &authenticationclientTunnelUpStreamPayload;
-    t->fnPauseU   = &authenticationclientTunnelUpStreamPause;
-    t->fnResumeU  = &authenticationclientTunnelUpStreamResume;
-    t->fnEstD     = &authenticationclientTunnelDownStreamEst;
-    t->fnFinD     = &authenticationclientTunnelDownStreamFinish;
-    t->fnPayloadD = &authenticationclientTunnelDownStreamPayload;
-    t->fnPauseD   = &authenticationclientTunnelDownStreamPause;
-    t->fnResumeD  = &authenticationclientTunnelDownStreamResume;
+    t->fnInitU    = &authenticationclientTunnelUpstreamInit;
+    t->fnFinishU  = &authenticationclientTunnelUpstreamFinish;
+    t->fnPayloadU = &authenticationclientTunnelUpstreamPayload;
+    t->fnPauseU   = &authenticationclientTunnelUpstreamPause;
+    t->fnResumeU  = &authenticationclientTunnelUpstreamResume;
+    t->fnEstD     = &authenticationclientTunnelDownstreamEst;
+    t->fnFinishD  = &authenticationclientTunnelDownstreamFinish;
+    t->fnPayloadD = &authenticationclientTunnelDownstreamPayload;
+    t->fnPauseD   = &authenticationclientTunnelDownstreamPause;
+    t->fnResumeD  = &authenticationclientTunnelDownstreamResume;
 
     t->onStart          = &authenticationclientTunnelOnStart;
     t->onQuiesceRequest = &authenticationclientTunnelOnQuiesceRequest;

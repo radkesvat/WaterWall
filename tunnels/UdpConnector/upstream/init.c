@@ -199,7 +199,7 @@ void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *co
     addresscontextReset(&ls->packet_base_dest_ctx);
 }
 
-void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l)))
     {
@@ -272,7 +272,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     /* The embedded resolver holds application input until this Init returns. */
     ls->established = true;
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
     return;
 
 fail:

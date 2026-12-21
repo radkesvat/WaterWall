@@ -10,7 +10,7 @@
  * be the line the forward packet arrived on. While that pool is unchanged, the
  * symmetric flow hash keeps one flow on one line.
  */
-void streamtopacketsTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const bool recalculate_checksum = packettunnelTakeChecksumRequest(buf);
     uint64_t   flow_hash            = 0;

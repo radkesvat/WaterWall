@@ -15,7 +15,7 @@ static void deliver(void *userdata)
     {
         if (spare->read_paused)
             return;
-        tunnelPrevDownStreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
+        tunnelPrevDownstreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
         preconnectclientAwaitDelivery(spare);
         return;
     }
@@ -31,7 +31,7 @@ static void deliver(void *userdata)
     spare->handing_off = false;
     tunnelUnblockDownstreamPayload(t, carrier);
     if (! spare->read_paused)
-        tunnelNextUpStreamResume(t, carrier);
+        tunnelNextUpstreamResume(t, carrier);
 }
 
 void preconnectclientAwaitDelivery(preconnectclient_spare_t *spare)
@@ -48,18 +48,18 @@ void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *applicatio
     spare->application = application;
     preconnectclientLinestateInitialize(lineGetState(application, t), spare);
 
-    tunnelPrevDownStreamEst(t, application);
+    tunnelPrevDownstreamEst(t, application);
     if (spare->pending_pause)
     {
         spare->pending_pause = false;
-        tunnelPrevDownStreamPause(t, application);
+        tunnelPrevDownstreamPause(t, application);
     }
 
     if (bufferqueueGetEntryCount(&spare->pending_payloads))
     {
         spare->handing_off = true;
         tunnelBlockDownstreamPayload(t, spare->carrier);
-        tunnelNextUpStreamPause(t, spare->carrier);
+        tunnelNextUpstreamPause(t, spare->carrier);
         preconnectclientAwaitDelivery(spare);
     }
 }

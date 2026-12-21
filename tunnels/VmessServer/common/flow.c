@@ -47,7 +47,7 @@ static void sendTermination(tunnel_t *t, line_t *line)
         lineReuseBuffer(line, frame);
         return;
     }
-    tunnelPrevDownStreamPayload(t, line, frame);
+    tunnelPrevDownstreamPayload(t, line, frame);
 }
 
 /* Every caller has a carrier frame, a backend's association reference
@@ -141,7 +141,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
             bufferbudgetReservationRelease(&ls->response_reservation);
             lineReuseBuffer(line, out);
         }
-        tunnelPrevDownStreamPayload(t, line, frame);
+        tunnelPrevDownstreamPayload(t, line, frame);
     }
     if (ls->next_finished)
     {
@@ -177,7 +177,7 @@ bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf, size_t a
         return false;
     }
     atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.tx_application_bytes, application_bytes);
-    return vmessserverDrainResponse(t, line, ! older && linePendingDispatchCount(line) < kVmessServerBurst);
+    return vmessserverDrainResponse(t, line, ! older && lineRunnableEventCount(line) < kVmessServerBurst);
 }
 
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
@@ -196,6 +196,6 @@ void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate
     if (tcp || ! client_ls->transport_est_sent)
     {
         client_ls->transport_est_sent = true;
-        tunnelPrevDownStreamEst(t, client);
+        tunnelPrevDownstreamEst(t, client);
     }
 }

@@ -1,5 +1,5 @@
 #include "internal.h"
-void httpproxyclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     hpc_tstate_t *ts = tunnelGetState(t);
     hpc_lstate_t *ls = lineGetState(l, t);
@@ -17,12 +17,12 @@ void httpproxyclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
     if (ts->connect)
         tunnelStartupHold(&ls->startup, t, l);
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     if (! hpcAllowed(t, l))
         return;
 
     sbuf_t *request = ls->request;
     ls->request     = NULL;
     ls->connect_at = ls->progress_at = hpcNow(l);
-    tunnelNextUpStreamPayload(t, l, request);
+    tunnelNextUpstreamPayload(t, l, request);
 }

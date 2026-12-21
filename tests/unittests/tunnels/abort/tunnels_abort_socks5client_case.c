@@ -32,7 +32,7 @@ static int rejectUdpInit(socks5client_line_kind_t kind)
         return kAbortCaseAllocationFailed;
     socks5client_lstate_t *ls = lineGetState(l, t);
     ls->kind                  = kind;
-    tunnelDownStreamInit(t, l);
+    tunnelDownstreamInit(t, l);
 
     return 0;
 }

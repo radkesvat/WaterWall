@@ -37,17 +37,17 @@ typedef struct kcpserver_lstate_s
 
 struct kcpserver_session_s
 {
-    kcpserver_carrier_t *carrier;
-    kcpserver_session_t *next;
-    kcpserver_session_t *prev;
-    kcp_session_t       *engine;
-    line_t              *service; // Managed creator slot, detached before Finish callouts.
-    tunnel_feedback_t    resume_feedback;
-    session_output_t     output;
-    bool                 service_paused; // Last combined pressure delivered to this service.
-    bool                 carrier_read_held;
-    bool                 service_est_delivered;
-    kcp_settings_t       offered_settings;
+    kcpserver_carrier_t   *carrier;
+    kcpserver_session_t   *next;
+    kcpserver_session_t   *prev;
+    kcp_session_t         *engine;
+    line_t                *service; // Managed creator slot, detached before Finish callouts.
+    tunnel_feedback_wait_t resume_feedback;
+    session_output_t       output;
+    bool                   service_paused; // Last combined pressure delivered to this service.
+    bool                   carrier_read_held;
+    bool                   service_est_delivered;
+    kcp_settings_t         offered_settings;
 };
 
 struct kcpserver_carrier_s
@@ -79,16 +79,16 @@ void                   kcpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_co
 void                   kcpserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void                   kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                   kcpserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void                   kcpserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void                   kcpserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void                   kcpserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void                   kcpserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void                   kcpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void                   kcpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool                   kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t);
 void                   kcpserverServiceCleanup(tunnel_t *t, line_t *l);
 void                   kcpserverCarrierRetain(kcpserver_carrier_t *carrier);

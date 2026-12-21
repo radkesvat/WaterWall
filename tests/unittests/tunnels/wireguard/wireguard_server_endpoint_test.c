@@ -77,7 +77,7 @@ static void exchange(tunnel_t *server, line_t *line, wireguard_device_t *client)
     for (unsigned i = 0; i < 16 && (server_output.count != 0 || client_output.count != 0); ++i)
     {
         while (client_output.count != 0)
-            tunnelUpStreamPayload(server, line, take(&client_output));
+            tunnelUpstreamPayload(server, line, take(&client_output));
         while (server_output.count != 0)
             wireguardCommonReceive(client, take(&server_output), &server_ip, 26951);
     }
@@ -304,9 +304,9 @@ int main(void)
     tunnel_t *owner    = tunnelCreate(NULL, 0, 0);
     owner->fnEstD      = established;
     tunnel_t *server   = tunnelCreate(NULL, sizeof(server_t), sizeof(server_line_t));
-    server->fnInitU    = wireguardserverTunnelUpStreamInit;
-    server->fnFinU     = wireguardserverTunnelUpStreamFinish;
-    server->fnPayloadU = wireguardserverTunnelUpStreamPayload;
+    server->fnInitU    = wireguardserverTunnelUpstreamInit;
+    server->fnFinishU  = wireguardserverTunnelUpstreamFinish;
+    server->fnPayloadU = wireguardserverTunnelUpstreamPayload;
     tunnelBind(owner, server);
     tunnel_t       *path[]      = {owner, server};
     tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
@@ -354,13 +354,13 @@ int main(void)
         addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(lines[i]), "192.0.2.1", 26951, 17);
         lineGetRoutingContext(lines[i])->peer_source_port = (uint16_t) (26960 + i);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(lines[i]), IP_PROTO_UDP);
-        tunnelNextUpStreamInit(owner, lines[i]);
+        tunnelNextUpstreamInit(owner, lines[i]);
         server_line_t *ls = lineGetState(lines[i], server);
         twfRequire(ls->ingress != NULL && ls->ingress->port == 26960 + i,
                    "ingress used the local listener port instead of the remote source port");
     }
     twfRequire(wireguardifStartHandshake(&client, client.first_peer, true) == ERR_OK, "initiation failed");
-    tunnelUpStreamPayload(server, lines[0], take(&client_output));
+    tunnelUpstreamPayload(server, lines[0], take(&client_output));
     requireEndpoint(state, lines[0], 26960, "authenticated initiation learned the wrong endpoint");
     /* A cookie arriving on another ingress only updates the cookie cache. */
     wireguard_peer_t      *peer = state->engine.first_peer;
@@ -374,7 +374,7 @@ int main(void)
     sbuf_t *cookie_packet = bufferpoolGetSmallBuffer(environment.pool);
     sbufSetLength(cookie_packet, sizeof(cookie));
     sbufWrite(cookie_packet, &cookie, sizeof(cookie));
-    tunnelUpStreamPayload(server, lines[1], cookie_packet);
+    tunnelUpstreamPayload(server, lines[1], cookie_packet);
     twfRequire(peer->cookie_valid && server_output.count == 1 && output_port == 26960,
                "valid cookie failed to cache or emitted another response");
     requireEndpoint(state, lines[0], 26960, "cookie alone roamed the server binding");
@@ -382,19 +382,19 @@ int main(void)
     wireguardCommonSendInner(&client, innerPacket(environment.pool, 20, 1, 2));
     sbuf_t *packet = take(&client_output);
     sbuf_t *replay = sbufDuplicate(packet);
-    tunnelUpStreamPayload(server, lines[0], packet);
+    tunnelUpstreamPayload(server, lines[0], packet);
     twfRequire(delivered_count == 1, "authenticated packet was not delivered");
-    tunnelUpStreamPayload(server, lines[1], replay);
+    tunnelUpstreamPayload(server, lines[1], replay);
     requireEndpoint(state, lines[0], 26960, "replay roamed the server binding");
     twfRequire(delivered_count == 1, "replay published a packet");
     wireguardCommonSendInner(&client, innerPacket(environment.pool, 20, 1, 2));
     packet      = take(&client_output);
     sbuf_t *bad = sbufDuplicate(packet);
     sbufGetMutablePtr(bad)[sbufGetLength(bad) - 1] ^= 1;
-    tunnelUpStreamPayload(server, lines[1], bad);
+    tunnelUpstreamPayload(server, lines[1], bad);
     requireEndpoint(state, lines[0], 26960, "invalid authentication roamed the server binding");
     twfRequire(delivered_count == 1, "invalid authentication published a packet");
-    tunnelUpStreamPayload(server, lines[1], packet);
+    tunnelUpstreamPayload(server, lines[1], packet);
     requireEndpoint(state, lines[1], 26961, "fresh authenticated data failed source-port roaming");
     twfRequire(delivered_count == 2, "roaming packet was not delivered");
     wireguardifSendKeepalive(&state->engine, peer);

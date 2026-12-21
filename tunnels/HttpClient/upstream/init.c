@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
@@ -15,7 +15,7 @@ void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     if (httpclientSplitIsEnabled(t))
     {
-        httpclientSplitUpStreamInit(t, l);
+        httpclientSplitUpstreamInit(t, l);
         return;
     }
 
@@ -48,7 +48,7 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
 
     /* An owned carrier Init can still be queued. Publish its association
      * first and submit all opening bytes through the same ordered edge. */
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     bool ok;
     if (ts->start_mode == kHttpClientStartHttp2)
     {

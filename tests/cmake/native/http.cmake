@@ -178,7 +178,7 @@ if(TARGET HttpServer)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(httpserver_split_callback_boundary_test HttpServer)
   target_link_options(httpserver_split_callback_boundary_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=pipeTo" "-Wl,--wrap=pipeReplayUpStreamPayload" "-Wl,--wrap=sbufAppendMerge" "-Wl,--wrap=sbufCreateWithPadding")
+    "-Wl,--wrap=pipeTo" "-Wl,--wrap=pipeReplayUpstreamPayload" "-Wl,--wrap=sbufAppendMerge" "-Wl,--wrap=sbufCreateWithPadding")
   target_link_libraries(httpserver_split_callback_boundary_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.httpserver_split_callback_boundary_unit

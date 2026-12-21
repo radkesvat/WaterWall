@@ -88,7 +88,7 @@ Later upstream payloads are wrapped with a random non-OPEN BGP type. Downstream 
 
 The body length is encoded in network byte order and covers the BGP type byte plus body bytes. `settings.password` is accepted but ignored; it provides neither encryption nor authentication.
 
-`Bgp4Client` initializes line state during `UpStreamInit`, initializes its receive frame reader before forwarding `Init`, and destroys local line state before forwarding directional `Finish`. It advertises enough left padding for the largest first OPEN prefix. It is a normal layer-4 stream tunnel, not a packet-line tunnel.
+`Bgp4Client` initializes line state during `UpstreamInit`, initializes its receive frame reader before forwarding `Init`, and destroys local line state before forwarding directional `Finish`. It advertises enough left padding for the largest first OPEN prefix. It is a normal layer-4 stream tunnel, not a packet-line tunnel.
 
 ### Node Metadata
 

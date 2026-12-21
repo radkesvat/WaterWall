@@ -245,16 +245,16 @@ tunnel_t *encryptionserverTunnelCreate(node_t *node)
     }
     if (packet_mode)
     {
-        t->fnPayloadU = &encryptionserverPacketUpStreamPayload;
-        t->fnPayloadD = &encryptionserverPacketDownStreamPayload;
+        t->fnPayloadU = &encryptionserverPacketUpstreamPayload;
+        t->fnPayloadD = &encryptionserverPacketDownstreamPayload;
     }
     else
     {
-        t->fnInitU    = &encryptionserverTunnelUpStreamInit;
-        t->fnFinU     = &encryptionserverTunnelUpStreamFinish;
-        t->fnPayloadU = &encryptionserverTunnelUpStreamPayload;
-        t->fnFinD     = &encryptionserverTunnelDownStreamFinish;
-        t->fnPayloadD = &encryptionserverTunnelDownStreamPayload;
+        t->fnInitU    = &encryptionserverTunnelUpstreamInit;
+        t->fnFinishU  = &encryptionserverTunnelUpstreamFinish;
+        t->fnPayloadU = &encryptionserverTunnelUpstreamPayload;
+        t->fnFinishD  = &encryptionserverTunnelDownstreamFinish;
+        t->fnPayloadD = &encryptionserverTunnelDownstreamPayload;
     }
     t->onDestroy = &encryptionserverTunnelDestroy;
     return t;

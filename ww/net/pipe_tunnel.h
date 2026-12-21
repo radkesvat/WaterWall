@@ -31,8 +31,8 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  * replay. Each receiving worker retains paused payload in FIFO order until Resume.
  *
  * Both wrapper and child have already joined this transport. On success
- * transfer setup bytes through pipeReplayUpStreamPieces() for a stream,
- * or pipeReplayUpStreamPayload() for a whole datagram. Detach any
+ * transfer setup bytes through pipeReplayUpstreamPieces() for a stream,
+ * or pipeReplayUpstreamPayload() for a whole datagram. Detach any
  * local protocol duties. The original child remains a participant until it
  * receives upstream Finish. A refusal leaves the original attachment intact.
  *
@@ -55,24 +55,28 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line);
  * caller to submit the next piece immediately without an intervening callback.
  * On false, release the remaining locally owned pieces.
  */
-bool pipeReplayUpStreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload);
+bool pipeReplayUpstreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload);
 
 /* A saved stream prefix can span more than one dispatch allowance.
  * Transfer every piece before later carrier input, honoring the wrapper's
  * permission after each post. Consumes the buffer on both outcomes.
- * Datagram callers always use pipeReplayUpStreamPayload() for a whole record. */
-static inline bool pipeReplayUpStreamPieces(tunnel_t *child, line_t *line, sbuf_t *buf)
+ * Datagram callers always use pipeReplayUpstreamPayload() for a whole record. */
+static inline bool pipeReplayUpstreamPieces(tunnel_t *child, line_t *line, sbuf_t *buf)
 {
     buffer_pool_t *pool = lineGetBufferPool(line);
-    while (sbufGetLength(buf) > kTunnelPayloadHandoff)
+    while (sbufGetLength(buf) > kTunnelPayloadHandoffBytes)
     {
-        sbuf_t *piece = sbufMoveRangeTo(
-            pool, buf, NULL, kTunnelPayloadHandoff, kTunnelPayloadHandoff, bufferpoolGetLargeBufferPadding(pool));
-        if (! pipeReplayUpStreamPayload(child, line, piece))
+        sbuf_t *piece = sbufMoveRangeTo(pool,
+                                        buf,
+                                        NULL,
+                                        kTunnelPayloadHandoffBytes,
+                                        kTunnelPayloadHandoffBytes,
+                                        bufferpoolGetLargeBufferPadding(pool));
+        if (! pipeReplayUpstreamPayload(child, line, piece))
         {
             bufferpoolReuseBuffer(pool, buf);
             return false;
         }
     }
-    return pipeReplayUpStreamPayload(child, line, buf);
+    return pipeReplayUpstreamPayload(child, line, buf);
 }

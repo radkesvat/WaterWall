@@ -120,7 +120,7 @@ static void queueStaleUdpReply(line_t *line)
     PUT_BE16(p + 24, 16);
     memcpy(p + 28, "stale001", 8);
     CHECK(calcFullPacketChecksum(p, 36));
-    tunnelPrevDownStreamPayload(wire, packet_line, buf);
+    tunnelPrevDownstreamPayload(wire, packet_line, buf);
     const uint64_t    old_generation = ls->generation;
     ww_lwip_engine_t *previous;
     CHECK(wwLwipEngineEnter(ls->engine, &previous));
@@ -147,7 +147,7 @@ static void sendUdpRequest(tunnel_t *t, line_t *l)
     // Begin outside a normal-line callback. The old generation must reach
     // the CTP packet reader before the fixture replaces its registration.
     queueStaleUdpReply(l);
-    tunnelNextUpStreamPayload(t, l, bytes(l, "udp-echo"));
+    tunnelNextUpstreamPayload(t, l, bytes(l, "udp-echo"));
 }
 
 static void sourceEst(tunnel_t *t, line_t *l)
@@ -157,7 +157,7 @@ static void sourceEst(tunnel_t *t, line_t *l)
     if (protocolOf(l) == 1)
         CHECK(lineScheduleTask(l, sendUdpRequest, t, NULL) == kLineTaskSubmitAcceptedAsync);
     else
-        tunnelNextUpStreamPayload(t, l, bytes(l, "tcp-echo"));
+        tunnelNextUpstreamPayload(t, l, bytes(l, "tcp-echo"));
 }
 
 static void udpLengthMatrix(line_t *line)
@@ -189,7 +189,7 @@ static void udpLengthMatrix(line_t *line)
         memcpy(p + 28, udp_length_payload, row->available - 8);
         CHECK(calcFullPacketChecksum(p, length));
         udpLengthSetHeader(p, input);
-        tunnelPrevDownStreamPayload(wire, packet_line, buf);
+        tunnelPrevDownstreamPayload(wire, packet_line, buf);
         CHECK(lineIsAlive(packet_line));
         CHECK(ls->flow_registered && ls->generation == udp_length_generation[wid]);
     }
@@ -234,12 +234,12 @@ static void sourceFinish(tunnel_t *t, line_t *l)
 static void echoInit(tunnel_t *t, line_t *l)
 {
     CHECK(wwLwipEngineCurrent() == NULL);
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }
 static void echoPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     CHECK(wwLwipEngineCurrent() == NULL);
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 static void absorb(tunnel_t *t, line_t *l)
 {
@@ -265,7 +265,7 @@ static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
     CHECK(hashed == lineGetWID(l));
     if (owner == 0 && hashed != owner)
         ++routed_other[key.protocol == 6 ? 0 : 1];
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -283,7 +283,7 @@ static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetRecalculateChecksum(buf, true);
         ++requested_returns[wid][proto];
     }
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 static uint16_t chooseRemotePort(unsigned proto, uint16_t local)
 {
@@ -336,7 +336,7 @@ static void openClients(wid_t wid)
         clients[wid][proto] = l;
         addresscontextSetIpPortProtocol(
             lineGetDestinationAddressContext(l), &remote, ports[proto], proto == 0 ? 6 : 17);
-        CHECK(lineCallWithRef(l, tunnelNextUpStreamInit, source));
+        CHECK(lineCallWithRef(l, tunnelNextUpstreamInit, source));
         CHECK(lineCanStartWork(l, source));
         ctp_lstate_t *ls = lineGetState(l, ctp);
         CHECK(ls->flow_registered && ls->engine == wwLwipRuntimeGet(wid));
@@ -421,7 +421,7 @@ int main(void)
     CHECK(source && wire && echo);
     source->fnEstD     = sourceEst;
     source->fnPayloadD = sourcePayload;
-    source->fnFinD     = sourceFinish;
+    source->fnFinishD  = sourceFinish;
     source->fnPauseD   = absorb;
     source->fnResumeD  = absorb;
     wire->fnInitU      = absorb;
@@ -429,7 +429,7 @@ int main(void)
     wire->fnPayloadD   = wireDown;
     echo->fnInitU      = echoInit;
     echo->fnPayloadU   = echoPayload;
-    echo->fnFinU       = absorb;
+    echo->fnFinishU    = absorb;
     tunnelBind(source, resolver);
     tunnelBind(resolver, ctp);
     tunnelBind(ctp, wire);

@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void domainresolverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void domainresolverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
 
@@ -15,5 +15,5 @@ void domainresolverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

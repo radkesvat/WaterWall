@@ -349,10 +349,11 @@ arrive after this handoff. Repeated `Est`, `Pause` and `Resume` still pass throu
 | downstream callbacks before header | No next participant has joined yet. |
 | downstream callbacks after header | Forward to the previous node. |
 
-In constant mode, the line starts established during upstream `Init`, so normal
-upstream and downstream callbacks are forwarded directionally.
+In constant mode, the server sets the destination port and forwards upstream
+`Init` immediately. It relays each downstream `Est` when the transport reports
+readiness.
 
-`UpStreamEst` and `DownStreamInit` are disabled callbacks for this node.
+`UpstreamEst` and `DownstreamInit` are disabled callbacks for this node.
 
 ### Finish Behavior
 

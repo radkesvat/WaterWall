@@ -6,7 +6,7 @@
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
  * casePairedChunkBatch, caseMigrationReplay, caseSplitPathTemplates, caseSplitLongTarget, caseSplitHeaderBytes,
  * caseSplitIngressContext
- * Limits: Migration substitutes pipeTo and pipeReplayUpStreamPayload; real cross-worker delivery remains
+ * Limits: Migration substitutes pipeTo and pipeReplayUpstreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit
  */
@@ -129,17 +129,17 @@ static void fixtureSetup(httpserver_split_callback_fixture_t *fixture)
     fixture->next = callbackCaptureCreateNext(&fixture->next_capture);
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
 
-    fixture->http->fnInitU    = httpserverTunnelUpStreamInit;
-    fixture->http->fnPayloadU = httpserverTunnelUpStreamPayload;
-    fixture->http->fnFinU     = httpserverTunnelUpStreamFinish;
-    fixture->http->fnPayloadD = httpserverTunnelDownStreamPayload;
-    fixture->http->fnFinD     = httpserverTunnelDownStreamFinish;
-    fixture->http->fnPauseU   = httpserverTunnelUpStreamPause;
-    fixture->http->fnResumeU  = httpserverTunnelUpStreamResume;
-    fixture->http->fnEstD     = httpserverTunnelDownStreamEst;
-    fixture->next->fnFinU     = callbackCaptureFinish;
-    fixture->http->fnPauseD   = httpserverTunnelDownStreamPause;
-    fixture->http->fnResumeD  = httpserverTunnelDownStreamResume;
+    fixture->http->fnInitU    = httpserverTunnelUpstreamInit;
+    fixture->http->fnPayloadU = httpserverTunnelUpstreamPayload;
+    fixture->http->fnFinishU  = httpserverTunnelUpstreamFinish;
+    fixture->http->fnPayloadD = httpserverTunnelDownstreamPayload;
+    fixture->http->fnFinishD  = httpserverTunnelDownstreamFinish;
+    fixture->http->fnPauseU   = httpserverTunnelUpstreamPause;
+    fixture->http->fnResumeU  = httpserverTunnelUpstreamResume;
+    fixture->http->fnEstD     = httpserverTunnelDownstreamEst;
+    fixture->next->fnFinishU  = callbackCaptureFinish;
+    fixture->http->fnPauseD   = httpserverTunnelDownstreamPause;
+    fixture->http->fnResumeD  = httpserverTunnelDownstreamResume;
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
     discard              httpTestChain(fixture->http);
@@ -151,7 +151,7 @@ static void fixtureSetup(httpserver_split_callback_fixture_t *fixture)
 static line_t *fixtureCreateInitializedLine(httpserver_split_callback_fixture_t *fixture)
 {
     line_t *line = httpTestLine(fixture->prev);
-    tunnelNextUpStreamInit(fixture->prev, line);
+    tunnelNextUpstreamInit(fixture->prev, line);
     return line;
 }
 
@@ -164,7 +164,7 @@ static line_t *fixtureCreateMain(httpserver_split_callback_fixture_t *fixture)
 
 static void fixtureInitializeNextForMain(httpserver_split_callback_fixture_t *fixture, line_t *main_line)
 {
-    tunnelNextUpStreamInit(fixture->http, main_line);
+    tunnelNextUpstreamInit(fixture->http, main_line);
 
     twfRequireEqualText(fixture->next_capture.events, "I", "the main line did not initialize next exactly once");
     twfRequire(fixture->next_capture.lines[0] == main_line,
@@ -234,8 +234,8 @@ static void finishServiceFromNext(tunnel_t *next, line_t *line)
 
 static void invokePauseResume(tunnel_t *http, line_t *l)
 {
-    tunnelUpStreamPause(http, l);
-    tunnelUpStreamResume(http, l);
+    tunnelUpstreamPause(http, l);
+    tunnelUpstreamResume(http, l);
 }
 
 static void requireNoNextCallbacks(const callback_capture_t *capture, const char *message)
@@ -299,8 +299,8 @@ static void casePairedDownloadMapsBackpressureToMain(void)
     const uint32_t download_refc = twfLineRefCount(download);
     const uint32_t main_refc     = twfLineRefCount(main);
 
-    tunnelUpStreamPause(fixture.http, download);
-    tunnelUpStreamResume(fixture.http, download);
+    tunnelUpstreamPause(fixture.http, download);
+    tunnelUpstreamResume(fixture.http, download);
 
     twfRequireEqualText(
         fixture.next_capture.events, "UR", "a paired download did not map only Pause and Resume to its main line");
@@ -379,8 +379,8 @@ static void caseFinishedNextSuppressesBackpressure(void)
     const uint32_t download_refc = twfLineRefCount(download);
     const uint32_t main_refc     = twfLineRefCount(main);
 
-    tunnelUpStreamPause(fixture.http, download);
-    tunnelUpStreamResume(fixture.http, download);
+    tunnelUpstreamPause(fixture.http, download);
+    tunnelUpstreamResume(fixture.http, download);
 
     requireNoNextCallbacks(&fixture.next_capture, "next_finished did not suppress split backpressure reflection");
     requireLineUnchanged(download, download_refc, "next_finished backpressure changed its transport line");
@@ -418,7 +418,7 @@ static void      waitingBody(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbuf_t *nested = bufferpoolGetBestFit(lineGetBufferPool(waiting_upload), waiting_nested_length, 0);
         sbufSetLength(nested, waiting_nested_length);
         memorySet(sbufGetMutablePtr(nested), 'r', waiting_nested_length);
-        tunnelUpStreamPayload(waiting_http, waiting_upload, nested);
+        tunnelUpstreamPayload(waiting_http, waiting_upload, nested);
     }
     --waiting_depth;
 }
@@ -444,13 +444,13 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     mutexInit(&ts->split_upload_map_mutex);
     mutexInit(&ts->split_download_map_mutex);
     ts->split_maps_initialized = true;
-    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD    = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = waitingBody;
-    fixture.next->fnFinU     = callbackCaptureFinish;
+    fixture.next->fnFinishU    = callbackCaptureFinish;
     if (complete_tail)
         fixture.next->fnInitU = callbackCaptureReferencedInit;
     line_t *upload = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, upload);
     const uint64_t limit = httpserverSplitWaitingLimit(upload);
     sbuf_t        *data  = bufferpoolGetLargeBuffer(fixture.env.pool);
     data                 = sbufReserveSpace(data, length + 256);
@@ -464,9 +464,9 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     {
         sbuf_t *prefix = bufferpoolGetSmallBuffer(fixture.env.pool);
         sbufMoveTo(prefix, data, header);
-        tunnelUpStreamPayload(fixture.http, upload, prefix);
+        tunnelUpstreamPayload(fixture.http, upload, prefix);
     }
-    tunnelUpStreamPayload(fixture.http, upload, data);
+    tunnelUpstreamPayload(fixture.http, upload, data);
     if (length > limit && ! bypass)
     {
         twfRequire(fixture.prev_trace.prev_finish == 1, "split waiting overflow survived");
@@ -476,13 +476,13 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     {
         twfRequire(fixture.prev_trace.prev_finish == 0, "split valid header/body delivery closed");
         line_t *download = createObservedTransport(&fixture);
-        tunnelUpStreamInit(fixture.http, download);
+        tunnelUpstreamInit(fixture.http, download);
         const char *request = "GET /download?id=seven HTTP/1.1\r\nHost: example.test\r\n\r\n";
         sbuf_t     *peer    = bufferpoolGetSmallBuffer(fixture.env.pool);
         sbufWrite(peer, request, strlen(request));
         sbufSetLength(peer, strlen(request));
         waiting_bytes = 0;
-        tunnelUpStreamPayload(fixture.http, download, peer);
+        tunnelUpstreamPayload(fixture.http, download, peer);
         httpTestSettle(fixture.env.loop);
         twfRequire(waiting_bytes == (complete_tail ? 1 : length), "split partner arrival lost waiting data");
         httpserver_lstate_t *upload_ls = lineGetState(upload, fixture.http);
@@ -572,9 +572,9 @@ static void signalDuringSplitInit(tunnel_t *t, line_t *main)
         /* Different-line input waits behind the already submitted Init,
          * saved hold and first body. No newer signal is elided. */
         if (signal_during_main_init == kInitPause)
-            tunnelUpStreamPause(t->prev, ls->split_download_line);
+            tunnelUpstreamPause(t->prev, ls->split_download_line);
         else
-            tunnelUpStreamResume(t->prev, ls->split_download_line);
+            tunnelUpstreamResume(t->prev, ls->split_download_line);
     }
 }
 
@@ -595,7 +595,7 @@ static void submitSplitBytes(tunnel_t *t, line_t *l, const char *request, size_t
     sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
     sbufWrite(buf, request, length);
     sbufSetLength(buf, length);
-    tunnelUpStreamPayload(t, l, buf);
+    tunnelUpstreamPayload(t, l, buf);
 }
 
 static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
@@ -615,14 +615,14 @@ static void caseSplitFraming(const char *wire, size_t length, size_t split, requ
     twfSetCase("HTTP split validates all framing fields before pairing");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD          = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD       = recordOwnedTransportFinish;
     fixture.next->fnPayloadU      = checkBinaryBody;
-    fixture.next->fnFinU          = callbackCaptureFinish;
+    fixture.next->fnFinishU       = callbackCaptureFinish;
     httpserver_tstate_t *ts       = tunnelGetState(fixture.http);
     line_t              *download = createObservedTransport(&fixture);
     line_t              *upload   = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, download);
-    tunnelUpStreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, upload);
     submitSplitRequest(fixture.http, download, "GET /download?id=pair HTTP/1.1\r\nHost: unit.test\r\n\r\n");
     if (split != 0)
     {
@@ -670,7 +670,7 @@ static void caseUnmatchedDeparture(bool upload, bool owner_timeout)
     twfSetCase("HttpServer duplicate half preserves the original through transport expiry or Stop");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD         = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD      = recordOwnedTransportFinish;
     httpserver_tstate_t *ts      = tunnelGetState(fixture.http);
     const char          *request = upload ? "POST /upload?id=half HTTP/1.1\r\nContent-Length: 9\r\n\r\nfirst"
                                           : "GET /download?id=half HTTP/1.1\r\nHost: unit.test\r\n\r\n";
@@ -701,20 +701,20 @@ static void caseSplitHeaderBytes(void)
     twfSetCase("HttpServer validates the complete split header before pairing");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD  = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = captureSplitBody;
     httpserver_tstate_t *ts  = tunnelGetState(fixture.http);
     ts->split_id_placement   = kHttpSplitPlacementHeader;
 
     /* A binary body can start with zero in the same delivery as the header. */
     line_t *upload = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, upload);
     static const char up[] = "POST /upload HTTP/1.1\r\nHost: example.test\r\nid: pair\r\nContent-Length: 2\r\n\r\n\0";
     submitSplitBytes(fixture.http, upload, up, sizeof(up) - 1);
     twfRequire(lineIsAlive(upload), "split header validation included the binary body");
 
     line_t *invalid = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, invalid);
+    tunnelUpstreamInit(fixture.http, invalid);
     static const char bad[] = "GET /download HTTP/1.1\r\nHost: example.test\r\nid: pair\r\nX-Note: a\0b\r\n\r\n";
     submitSplitBytes(fixture.http, invalid, bad, sizeof(bad) - 1);
     requireNoNextCallbacks(&fixture.next_capture, "split published a pair before validating all fields");
@@ -722,14 +722,14 @@ static void caseSplitHeaderBytes(void)
     twfRequire(lineIsAlive(upload), "invalid split header closed the waiting upload");
 
     invalid = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, invalid);
+    tunnelUpstreamInit(fixture.http, invalid);
     submitSplitRequest(
         fixture.http, invalid, "GET /download HTTP/1.1\r\nid: pair\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n");
     requireNoNextCallbacks(&fixture.next_capture, "conflicting download lengths consumed the waiting upload");
     releaseClosedTransport(invalid);
 
     line_t *download = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, download);
     static const char down[] = "GET /download HTTP/1.1\r\nHost: example.test\r\nX-Note:\r\nid: pair\r\n\r\n";
     submitSplitBytes(fixture.http, download, down, sizeof(down) - 1);
     twfRequireEqualText(fixture.next_capture.events, "IB", "empty field hid the pairing ID or lost the upload body");
@@ -745,7 +745,7 @@ static void caseSplitLongTarget(void)
     twfSetCase("HttpServer matches a split query ID after a long path");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD  = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = captureSplitBody;
     httpserver_tstate_t *ts  = tunnelGetState(fixture.http);
     char                 path[2048];
@@ -756,8 +756,8 @@ static void caseSplitLongTarget(void)
 
     line_t *upload   = createObservedTransport(&fixture);
     line_t *download = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
-    tunnelUpStreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, download);
     char      request[kTestLargeBufferSize];
     const int length = snprintf(
         request, sizeof(request), "POST %s?id=pair HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nq", path);
@@ -777,7 +777,7 @@ static void caseSplitPathTemplates(bool download_first)
     twfSetCase("HttpServer pairs substituted split paths and consumes the complete literal suffix");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD          = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD       = recordOwnedTransportFinish;
     fixture.next->fnPayloadU      = captureSplitBody;
     httpserver_tstate_t *ts       = tunnelGetState(fixture.http);
     ts->split_download_method     = ts->split_upload_method;
@@ -796,15 +796,15 @@ static void caseSplitPathTemplates(bool download_first)
     for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
     {
         line_t *line = createObservedTransport(&fixture);
-        tunnelUpStreamInit(fixture.http, line);
+        tunnelUpstreamInit(fixture.http, line);
         submitSplitRequest(fixture.http, line, invalid[i]);
         releaseClosedTransport(line);
     }
 
     line_t *upload   = createObservedTransport(&fixture);
     line_t *download = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
-    tunnelUpStreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, download);
     const char *up =
         "POST /ww/upload/key/123/pair.bin?cb=u HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nq";
     const char *down = "POST /ww/pair/download/456/key.bin?cb=d HTTP/1.1\r\nHost: example.test\r\n\r\n";
@@ -868,13 +868,13 @@ static line_t *setupSplitClose(httpserver_split_callback_fixture_t *fixture, spl
 {
     fixtureSetupSplitPairing(fixture);
     fixture->next->fnInitU = callbackCaptureReferencedInit;
-    fixture->next->fnFinU  = callbackCaptureFinish;
-    fixture->prev->fnFinD  = captureTransportFinish;
+    fixture->next->fnFinishU = callbackCaptureFinish;
+    fixture->prev->fnFinishD = captureTransportFinish;
     split_close_capture    = capture;
     capture->upload        = createObservedTransport(fixture);
     capture->download      = createObservedTransport(fixture);
-    tunnelUpStreamInit(fixture->http, capture->upload);
-    tunnelUpStreamInit(fixture->http, capture->download);
+    tunnelUpstreamInit(fixture->http, capture->upload);
+    tunnelUpstreamInit(fixture->http, capture->download);
     submitSplitRequest(fixture->http, capture->upload, upload_request);
     submitSplitRequest(
         fixture->http, capture->download, "GET /download?id=close HTTP/1.1\r\nHost: example.test\r\n\r\n");
@@ -900,7 +900,7 @@ static void pauseDuringFinalHeaders(tunnel_t *prev, line_t *download, sbuf_t *bu
     twfPrevPayload(prev, download, buf);
     prev->fnPayloadD = captureFinalOutput;
     for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
-        tunnelNextUpStreamPause(prev, download);
+        tunnelNextUpstreamPause(prev, download);
 }
 
 static void caseFinalHeadersYield(void)
@@ -911,7 +911,7 @@ static void caseFinalHeadersYield(void)
     line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
     fixture.prev->fnPayloadD                    = pauseDuringFinalHeaders;
     finishServiceFromNext(fixture.next, main);
-    twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0 && linePendingDispatchCount(capture.download) != 0,
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0 && lineRunnableEventCount(capture.download) != 0,
                "download output did not cross a worker yield");
     twfRequireEqualText(fixture.prev_trace.seq, "p", "upload Finish overtook the final download chunk");
     dispatchSplitClose(&fixture);
@@ -930,10 +930,10 @@ static void nestedSplitResponse(tunnel_t *prev, line_t *download, sbuf_t *buf)
     sbuf_t              *nested = bufferpoolGetSmallBuffer(lineGetBufferPool(main));
     sbufSetLength(nested, 1);
     sbufWrite(nested, "B", 1);
-    tunnelDownStreamPayload(prev->next, main, nested);
+    tunnelDownstreamPayload(prev->next, main, nested);
     /* Submit a service-side close after this reply. Neither may enter
      * during the active download callback. */
-    tunnelUpStreamPause(prev->next->next, main);
+    tunnelUpstreamPause(prev->next->next, main);
     twfRequire(lineIsAlive(main), "nested callback ran the service inline");
 }
 
@@ -951,7 +951,7 @@ static void caseNestedSplitResponse(void)
     sbuf_t *body                                  = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(body, 1);
     sbufWrite(body, "A", 1);
-    tunnelPrevDownStreamPayload(fixture.next, main, body);
+    tunnelPrevDownstreamPayload(fixture.next, main, body);
     dispatchSplitClose(&fixture);
     const char *separator = strstr((const char *) wire, "\r\n\r\n");
     twfRequire(separator != NULL, "split response omitted headers");
@@ -970,7 +970,7 @@ static void caseServiceFinishesSplit(bool close_on_output, bool download_closes_
     sbuf_t                             *tail    = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufWrite(tail, "tail", 4);
     sbufSetLength(tail, 4);
-    tunnelPrevDownStreamPayload(fixture.next, main, tail);
+    tunnelPrevDownstreamPayload(fixture.next, main, tail);
     twfRequireEqualText(fixture.prev_trace.seq, "pp", "response headers or tail did not precede the close");
 
     fixture.prev->fnPayloadD  = captureFinalOutput;
@@ -1018,8 +1018,8 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
                    "unexpected split continuation admission result");
         if (! timer_refused)
             twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
-        tunnelPrevDownStreamPause(fixture.next, main);
-        tunnelPrevDownStreamResume(fixture.next, main);
+        tunnelPrevDownstreamPause(fixture.next, main);
+        tunnelPrevDownstreamResume(fixture.next, main);
         twfRequireEqualText(fixture.prev_trace.seq, "", "retired main mapped control to a closed upload");
         finishOwnedTransport(fixture.prev, capture.download);
     }
@@ -1112,8 +1112,8 @@ static void checkSplitIngressAtInit(tunnel_t *next, line_t *main)
                    lineGetAuthenticatedUsername(main) != lineGetAuthenticatedUsername(upload),
                "split service Init did not inherit the upload user independently");
     twfRequire(addresscontextGetTransportOffer(dest) == kAddressContextTransportTcp && dest->port == 0 &&
-                   ! addresscontextIsIp(dest) && ! lineIsEstablished(main),
-               "split service inherited the transport destination or establishment state");
+                   ! addresscontextIsIp(dest),
+               "split service inherited the transport destination");
 }
 
 static void caseSplitIngressContext(bool download_first)
@@ -1121,7 +1121,7 @@ static void caseSplitIngressContext(bool download_first)
     twfSetCase("HttpServer split uses the upload ingress for service routing in either arrival order");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD        = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD     = recordOwnedTransportFinish;
     fixture.next->fnInitU       = checkSplitIngressAtInit;
     line_t            *upload   = createObservedTransport(&fixture);
     line_t            *download = createObservedTransport(&fixture);
@@ -1136,13 +1136,12 @@ static void caseSplitIngressContext(bool download_first)
     upload->routing_context.peer_source_port    = 4040;
     const line_mark_t mark                      = {{0x12, 0x34}};
     lineSetMark(upload, &mark);
-    lineMarkEstablished(upload);
     const user_handle_t user = {.generation = 3, .user_id = 42};
     lineAddUser(upload, &user, "upload-user", NULL);
     lineAddAuthenticatedCredentials(download, "download-user", NULL);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(download), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(fixture.prev, upload);
-    tunnelNextUpStreamInit(fixture.prev, download);
+    tunnelNextUpstreamInit(fixture.prev, upload);
+    tunnelNextUpstreamInit(fixture.prev, download);
     const char *get = "GET /download?id=close HTTP/1.1\r\nHost: example.test\r\n\r\n";
     submitSplitRequest(
         fixture.http, download_first ? download : upload, download_first ? get : kIncompleteUploadRequest);
@@ -1162,7 +1161,7 @@ static void casePendingDownloadPressure(bool download_first, bool cancel_before_
     twfSetCase("HttpServer split preserves the pending download Pause across pairing");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD  = recordOwnedTransportFinish;
     fixture.next->fnInitU    = signalDuringSplitInit;
     fixture.next->fnPayloadU = captureSplitBody;
     if (finish_on_pause)
@@ -1170,17 +1169,17 @@ static void casePendingDownloadPressure(bool download_first, bool cancel_before_
     signal_during_main_init = during_init;
     line_t *upload          = createObservedTransport(&fixture);
     line_t *download        = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
-    tunnelUpStreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, download);
     const char *get  = "GET /download?id=hold HTTP/1.1\r\nHost: example.test\r\n\r\n";
     const char *post = "POST /upload?id=hold HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nq";
     if (download_first)
         submitSplitRequest(fixture.http, download, get);
     else
         submitSplitRequest(fixture.http, upload, post);
-    tunnelUpStreamPause(fixture.http, download);
+    tunnelUpstreamPause(fixture.http, download);
     if (cancel_before_pairing)
-        tunnelUpStreamResume(fixture.http, download);
+        tunnelUpstreamResume(fixture.http, download);
     requireNoNextCallbacks(&fixture.next_capture, "unpaired transport exposed producer pressure");
     if (download_first)
         submitSplitRequest(fixture.http, upload, post);
@@ -1213,7 +1212,7 @@ static void casePairedChunkBatch(bool late_download)
     twfSetCase("HttpServer delivers the entire coalesced chunk batch across worker turns");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD                = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD             = recordOwnedTransportFinish;
     fixture.next->fnPayloadU            = waitingBody;
     line_t              *upload         = fixtureCreateInitializedLine(&fixture);
     line_t              *download       = fixtureCreateInitializedLine(&fixture);
@@ -1245,7 +1244,7 @@ static void casePairedChunkBatch(bool late_download)
         memoryCopy(wire + 6 + kBody, "\r\n", 2);
     }
     sbufSetLength(batch, kChunks * kChunk);
-    tunnelNextUpStreamPayload(fixture.prev, upload, batch);
+    tunnelNextUpstreamPayload(fixture.prev, upload, batch);
     if (late_download)
     {
         requireNoNextCallbacks(&fixture.next_capture, "unpaired chunk batch opened a service");
@@ -1266,13 +1265,13 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
     twfSetCase("HttpServer paired split progressively drains a 1 GiB declared chunk");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
-    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.prev->fnFinishD  = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = waitingBody;
 
     line_t *upload   = createObservedTransport(&fixture);
     line_t *download = createObservedTransport(&fixture);
-    tunnelUpStreamInit(fixture.http, upload);
-    tunnelUpStreamInit(fixture.http, download);
+    tunnelUpstreamInit(fixture.http, upload);
+    tunnelUpstreamInit(fixture.http, download);
     waiting_bytes = waiting_depth = waiting_max_depth = 0;
     waiting_nested_after                              = nested_pair ? 32771U : 0;
     waiting_nested_length                             = nested_pair ? 131U : 0;
@@ -1288,13 +1287,13 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
         sbuf_t *request = bufferpoolGetSmallBuffer(fixture.env.pool);
         sbufWrite(request, requests[i], strlen(requests[i]));
         sbufSetLength(request, strlen(requests[i]));
-        tunnelUpStreamPayload(fixture.http, lines[i], request);
+        tunnelUpstreamPayload(fixture.http, lines[i], request);
         if (i == 0 && nested_pair)
         {
             sbuf_t *body = bufferpoolGetBestFit(fixture.env.pool, waiting_nested_after, 0);
             sbufSetLength(body, waiting_nested_after);
             memorySet(sbufGetMutablePtr(body), 'q', waiting_nested_after);
-            tunnelUpStreamPayload(fixture.http, upload, body);
+            tunnelUpstreamPayload(fixture.http, upload, body);
             twfRequireEqualU32(waiting_bytes, 0, "unpaired split upload exposed its body before pairing");
         }
     }
@@ -1310,7 +1309,7 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
         sbuf_t  *body   = bufferpoolGetBestFit(fixture.env.pool, length, 0);
         sbufSetLength(body, length);
         memorySet(sbufGetMutablePtr(body), 'q', length);
-        tunnelUpStreamPayload(fixture.http, upload, body);
+        tunnelUpstreamPayload(fixture.http, upload, body);
         offset += length;
         httpTestSettle(fixture.env.loop);
         twfRequireEqualU32(waiting_bytes, initial + offset, "paired split waited for the whole declared chunk");
@@ -1370,8 +1369,8 @@ bool __wrap_pipeTo(tunnel_t *t, line_t *l, wid_t target_wid)
     return migration_capture->attached;
 }
 
-bool __wrap_pipeReplayUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool __wrap_pipeReplayUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool __wrap_pipeReplayUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool __wrap_pipeReplayUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     migration_capture_t *capture = migration_capture;
     twfRequire(capture != NULL && t == capture->http && l == capture->upload && capture->attached && lineIsAlive(l),
@@ -1431,7 +1430,7 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
 
     static const char request[] =
         "POST /upload?id=remote HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1073741824\r\n\r\n";
-    const uint32_t body_length   = large ? 2 * kTunnelPayloadHandoff + 65537 : 65537;
+    const uint32_t body_length   = large ? 2 * kTunnelPayloadHandoffBytes + 65537 : 65537;
     const uint32_t input_length  = sizeof(request) - 1 + body_length;
     uint8_t       *expected      = memoryAllocate(input_length);
     memoryCopy(expected, request, sizeof(request) - 1);
@@ -1448,13 +1447,13 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
         .result              = result,
         .expected_deliveries = expected_deliveries,
         .piece_lengths       = {kHttpReceiveSliceBytes,
-                          large ? kTunnelPayloadHandoff : input_length - kHttpReceiveSliceBytes,
-                                kTunnelPayloadHandoff,
-                                input_length - kHttpReceiveSliceBytes - (large ? 2 * kTunnelPayloadHandoff : 0)}};
+                          large ? kTunnelPayloadHandoffBytes : input_length - kHttpReceiveSliceBytes,
+                                kTunnelPayloadHandoffBytes,
+                                input_length - kHttpReceiveSliceBytes - (large ? 2 * kTunnelPayloadHandoffBytes : 0)}};
     migration_capture = &capture;
     if (paused)
-        tunnelUpStreamPause(fixture.http, upload);
-    tunnelUpStreamPayload(fixture.http, upload, input);
+        tunnelUpstreamPause(fixture.http, upload);
+    tunnelUpstreamPayload(fixture.http, upload, input);
     twfRequire(capture.piped, "coalesced split input did not request remote pairing");
     bool dormant = result == kMigrationComplete || result == kMigrationDetached;
     twfRequire(capture.deliveries == expected_deliveries && lineIsAlive(upload) == dormant,

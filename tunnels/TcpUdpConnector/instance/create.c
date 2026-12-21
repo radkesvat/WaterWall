@@ -4,13 +4,13 @@
 
 static void tcpudpconnectorConfigureCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &tcpudpconnectorTunnelUpStreamInit;
-    t->fnFinU     = &tcpudpconnectorTunnelUpStreamFinish;
-    t->fnPayloadU = &tcpudpconnectorTunnelUpStreamPayload;
-    t->fnPauseU   = &tcpudpconnectorTunnelUpStreamPause;
-    t->fnResumeU  = &tcpudpconnectorTunnelUpStreamResume;
+    t->fnInitU    = &tcpudpconnectorTunnelUpstreamInit;
+    t->fnFinishU  = &tcpudpconnectorTunnelUpstreamFinish;
+    t->fnPayloadU = &tcpudpconnectorTunnelUpstreamPayload;
+    t->fnPauseU   = &tcpudpconnectorTunnelUpstreamPause;
+    t->fnResumeU  = &tcpudpconnectorTunnelUpstreamResume;
 
-    t->fnFinD = &tcpudpconnectorTunnelDownStreamFinish;
+    t->fnFinishD = &tcpudpconnectorTunnelDownstreamFinish;
 
     t->onChain      = &tcpudpconnectorTunnelOnChain;
     t->onDestroy    = &tcpudpconnectorTunnelDestroy;

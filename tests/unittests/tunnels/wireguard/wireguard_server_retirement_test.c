@@ -243,14 +243,14 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
     memcpy(expected_datagram, sbufGetRawPtr(first), sizeof(expected_datagram));
     line_t      *line         = tunnelchainGetWorkerPacketLine(f.chain, 0);
     const size_t before_bytes = (size_t) atomicLoad(&f.state->dispatch.bytes);
-    tunnelPrevDownStreamPayload(f.state->ptc, line, first);
+    tunnelPrevDownstreamPayload(f.state->ptc, line, first);
     const size_t after_bytes = (size_t) atomicLoad(&f.state->dispatch.bytes);
     twfRequire(after_bytes > before_bytes, "initial submission did not charge dispatch bytes");
     const size_t job_charge = after_bytes - before_bytes;
     sbuf_t      *second     = packet(&f, 17, false, true, 0);
     sbufGetMutablePtr(second)[28] ^= 1;
     twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(second), sbufGetLength(second)), "checksum failed");
-    tunnelPrevDownStreamPayload(f.state->ptc, line, second);
+    tunnelPrevDownstreamPayload(f.state->ptc, line, second);
     wgServerFixturePump(&f);
     wireguardserverTick(f.state->timer);
     wgServerFixturePump(&f);
@@ -265,14 +265,14 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
         /* A new key may become usable during Pause. The next fresh datagram or
          * timer tick after Resume must respect the occupied slot and dispatch capacity. */
         discard tosSetCurrentWorker(1);
-        tunnelNextUpStreamPause(f.adapter, f.ingress[1]);
+        tunnelNextUpstreamPause(f.adapter, f.ingress[1]);
         discard tosSetCurrentWorker(0);
         wgServerFixtureExchange(&f);
         twfRequire(wireguardCommonPeerCanSend(peer) && f.state->binding_head->pending == first &&
                        f.state->pending_rekey_bytes == first_charge && f.delivered == 0,
                    "response during Pause failed to install a key and retain the original packet");
         discard tosSetCurrentWorker(1);
-        tunnelNextUpStreamResume(f.adapter, f.ingress[1]);
+        tunnelNextUpstreamResume(f.adapter, f.ingress[1]);
         discard tosSetCurrentWorker(0);
         twfRequire(f.state->binding_head->pending == first && f.state->pending_rekey_bytes == first_charge &&
                        f.state->has_pending && f.delivered == 0 && f.client_count == 0 &&
@@ -289,7 +289,7 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
             sbuf_t *fresh = packet(&f, 17, false, true, 0);
             sbufGetMutablePtr(fresh)[28] ^= 2;
             twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(fresh), sbufGetLength(fresh)), "checksum failed");
-            tunnelPrevDownStreamPayload(f.state->ptc, line, fresh);
+            tunnelPrevDownstreamPayload(f.state->ptc, line, fresh);
             wgServerFixtureExchange(&f);
             twfRequire(f.delivered == 1 && f.state->binding_head->pending == NULL && f.state->pending_rekey_bytes == 0,
                        "fresh packet did not service and release the occupied rekey slot");
@@ -368,7 +368,7 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
                        "expected fresh packet B to have a smaller allocation than held packet A");
             const size_t sim_bytes = kWireGuardDispatchMaxBytes - b_job_charge;
             atomicStore(&dispatch->bytes, sim_bytes);
-            tunnelPrevDownStreamPayload(f.state->ptc, line, fresh_b);
+            tunnelPrevDownstreamPayload(f.state->ptc, line, fresh_b);
             twfRequire(atomicLoad(&dispatch->count) == 1 &&
                            (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes,
                        "smaller fresh packet B was not admitted into remaining dispatch space");
@@ -395,7 +395,7 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
         peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
         keypairDestroy(&peer->prev_keypair);
         sbuf_t *pending = packet(&f, 17, false, true, 0);
-        tunnelPrevDownStreamPayload(f.state->ptc, line, pending);
+        tunnelPrevDownstreamPayload(f.state->ptc, line, pending);
         wgServerFixturePump(&f);
         twfRequire(twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
                    "fresh demand did not retain its packet");
@@ -530,7 +530,7 @@ static void scenario(wid_t workers)
     twfRequire(published_retiring_flow != NULL, "no published flow from the retiring binding");
     lineRef(published_retiring_flow);
     const unsigned finished = f.finished;
-    f.sink->fnFinU          = observeRetiredFlowFinish;
+    f.sink->fnFinishU       = observeRetiredFlowFinish;
     refresh(&f, 0);
     wireguardserverReconcile(f.state, false);
     twfRequire(wireguardserverBindingByEpoch(f.state, old_epoch) == binding && binding->usable,
@@ -543,10 +543,10 @@ static void scenario(wid_t workers)
     const wid_t ingress_wid = workers - 1;
     discard     tosSetCurrentWorker(ingress_wid);
     for (unsigned i = 0; i < f.server_count; ++i)
-        tunnelNextUpStreamPayload(f.adapter, f.ingress[ingress_wid], f.to_server[i]);
+        tunnelNextUpstreamPayload(f.adapter, f.ingress[ingress_wid], f.to_server[i]);
     f.server_count = 0;
     discard tosSetCurrentWorker(0);
-    tunnelDownStreamPayload(f.server, tunnelchainGetWorkerPacketLine(f.chain, 0), packet(&f, 17, false, true, 0));
+    tunnelDownstreamPayload(f.server, tunnelchainGetWorkerPacketLine(f.chain, 0), packet(&f, 17, false, true, 0));
     sbuf_t *old_send = bufferpoolGetSmallBuffer(f.env.pools[0]);
     sbufSetLength(old_send, 32);
     sbufWriteZeros(old_send, 32);
@@ -568,7 +568,7 @@ static void scenario(wid_t workers)
     twfRequire(calcFullPacketChecksum(bytes, sbufGetLength(deferred)), "deferred checksum failed");
     discard        tosSetCurrentWorker(workers - 1);
     const unsigned before_deferred = held_count;
-    tunnelNextUpStreamPayload(f.server, tunnelchainGetWorkerPacketLine(f.chain, workers - 1), deferred);
+    tunnelNextUpstreamPayload(f.server, tunnelchainGetWorkerPacketLine(f.chain, workers - 1), deferred);
     if (held_count == before_deferred + 1)
         releaseMessage(before_deferred); /* Cross-worker affinity first reaches the protocol owner. */
     twfRequire(held_count >= before_deferred + 2 && owned(&f, workers - 1, "10.50.0.5") >= 2,
@@ -631,7 +631,7 @@ static void scenario(wid_t workers)
     twfRequire(f.opened == opened + 1 && usersLookupByIdentifier(&f.users, 43)->runtime.active_cons_out == 1,
                "fresh replacement traffic did not use current identity/reservation");
     twfRequire(usersLookupByIdentifier(&f.users, 44)->runtime.active_cons_out == 1, "unaffected reservation changed");
-    f.sink->fnFinU = wgSinkFinish;
+    f.sink->fnFinishU = wgSinkFinish;
     lineUnref(published_retiring_flow);
     published_retiring_flow = NULL;
     wg_submit_hook = NULL;

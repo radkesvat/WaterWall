@@ -55,7 +55,7 @@ static void freeArgument(void *argument)
     memoryFree(argument);
 }
 
-void wireguardserverTunnelDownStreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+void wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
 {
     server_t *state = tunnelGetState(t);
     assert(tunnelchainIsWorkerPacketLine(t->chain, line));

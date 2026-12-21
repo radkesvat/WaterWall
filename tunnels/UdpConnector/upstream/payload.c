@@ -38,7 +38,7 @@ static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer
                                    bufferbudgetGetUsage(&ls->write_budget).charge >= kUdpMinPauseQueueSize))
     {
         ls->queue_pause_sent = true;
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     }
     return true;
 }
@@ -129,7 +129,7 @@ static void releaseQueuedSender(void *userdata)
         udpconnectorGetLineWorkerPool(tunnelGetState(ls->tunnel), ls->line)->quiescing)
         return;
     ls->queue_pause_sent = false;
-    tunnelPrevDownStreamResume(ls->tunnel, ls->line);
+    tunnelPrevDownstreamResume(ls->tunnel, ls->line);
 }
 
 static void udpconnectorMaybeResumeQueuedSender(udpconnector_lstate_t *ls)
@@ -498,7 +498,7 @@ static udpconnector_packet_peer_result_e udpconnectorSelectPacketPeer(tunnel_t *
     return kUdpConnectorPacketPeerReady;
 }
 
-void udpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     udpconnector_tstate_t *ts = tunnelGetState(t);
     udpconnector_lstate_t *ls = lineGetState(l, t);

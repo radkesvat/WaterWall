@@ -16,14 +16,14 @@ typedef enum reverseserver_phase_e
 
 typedef struct reverseserver_lstate_s
 {
-    struct reverseserver_lstate_s *prev;
-    struct reverseserver_lstate_s *next;
+    struct reverseserver_lstate_s  *prev;
+    struct reverseserver_lstate_s  *next;
     struct reverseserver_lstate_s  *next_active;
     struct reverseserver_lstate_s **active_link;
     tunnel_t                       *tunnel;
     line_t                         *line;
     wloop_deferred_t                wake;
-    tunnel_feedback_t               delivery;
+    tunnel_feedback_wait_t          delivery;
     /* Only the opening side is set until pairing. Both lines are borrowed. */
     line_t *user_line;
     line_t *reverse_line;
@@ -84,13 +84,13 @@ WW_EXPORT void         reverseserverTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *reverseserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t reverseserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *line);
-void reverseserverTunnelUpStreamFinish(tunnel_t *t, line_t *line);
-void reverseserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void reverseserverTunnelUpStreamPause(tunnel_t *t, line_t *line);
-void reverseserverTunnelUpStreamResume(tunnel_t *t, line_t *line);
+void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
+void reverseserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
+void reverseserverTunnelUpstreamPause(tunnel_t *t, line_t *line);
+void reverseserverTunnelUpstreamResume(tunnel_t *t, line_t *line);
 
-void reverseserverTunnelDownStreamEst(tunnel_t *t, line_t *user_line);
+void reverseserverTunnelDownstreamEst(tunnel_t *t, line_t *user_line);
 
 reverseserver_lstate_t *reverseserverLinestateInitialize(tunnel_t *t, line_t *line, bool user);
 void reverseserverLinestateDestroy(reverseserver_lstate_t *ls);

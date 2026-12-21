@@ -4,7 +4,7 @@
 
 /* Each accepted payload is submitted in order, including through Pause.
  * There is no application FIFO or Est gate: the transport owns connecting writes. */
-void trojanclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void trojanclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls     = lineGetState(l, t);
     const size_t           length = sbufGetLength(buf);
@@ -40,5 +40,5 @@ void trojanclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
     }
-    tunnelNextUpStreamPayload(t, next, buf);
+    tunnelNextUpstreamPayload(t, next, buf);
 }

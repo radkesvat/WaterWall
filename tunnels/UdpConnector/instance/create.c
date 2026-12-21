@@ -6,11 +6,11 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &udpconnectorTunnelUpStreamInit;
-    t->fnFinU     = &udpconnectorTunnelUpStreamFinish;
-    t->fnPayloadU = &udpconnectorTunnelUpStreamPayload;
-    t->fnPauseU   = &udpconnectorTunnelUpStreamPause;
-    t->fnResumeU  = &udpconnectorTunnelUpStreamResume;
+    t->fnInitU    = &udpconnectorTunnelUpstreamInit;
+    t->fnFinishU  = &udpconnectorTunnelUpstreamFinish;
+    t->fnPayloadU = &udpconnectorTunnelUpstreamPayload;
+    t->fnPauseU   = &udpconnectorTunnelUpstreamPause;
+    t->fnResumeU  = &udpconnectorTunnelUpstreamResume;
 
     t->onChain         = &udpconnectorTunnelOnChain;
     t->onWorkerQuiesce = &udpconnectorTunnelOnWorkerQuiesce;

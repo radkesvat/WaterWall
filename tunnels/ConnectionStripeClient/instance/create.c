@@ -6,15 +6,15 @@ tunnel_t *connectionstripeclientTunnelCreate(node_t *node)
     if (! t)
         return NULL;
 
-    t->fnInitU    = connectionstripeclientTunnelUpStreamInit;
-    t->fnPayloadU = connectionstripeclientTunnelUpStreamPayload;
-    t->fnPayloadD = connectionstripeclientTunnelDownStreamPayload;
-    t->fnFinU     = connectionstripeclientTunnelUpStreamFinish;
-    t->fnFinD     = connectionstripeclientTunnelDownStreamFinish;
-    t->fnEstD     = connectionstripeclientTunnelDownStreamEst;
-    t->fnPauseU   = connectionstripeclientTunnelUpStreamPause;
-    t->fnPauseD   = connectionstripeclientTunnelDownStreamPause;
-    t->fnResumeU  = connectionstripeclientTunnelUpStreamResume;
-    t->fnResumeD  = connectionstripeclientTunnelDownStreamResume;
+    t->fnInitU    = connectionstripeclientTunnelUpstreamInit;
+    t->fnPayloadU = connectionstripeclientTunnelUpstreamPayload;
+    t->fnPayloadD = connectionstripeclientTunnelDownstreamPayload;
+    t->fnFinishU  = connectionstripeclientTunnelUpstreamFinish;
+    t->fnFinishD  = connectionstripeclientTunnelDownstreamFinish;
+    t->fnEstD     = connectionstripeclientTunnelDownstreamEst;
+    t->fnPauseU   = connectionstripeclientTunnelUpstreamPause;
+    t->fnPauseD   = connectionstripeclientTunnelDownstreamPause;
+    t->fnResumeU  = connectionstripeclientTunnelUpstreamResume;
+    t->fnResumeD  = connectionstripeclientTunnelDownstreamResume;
     return t;
 }

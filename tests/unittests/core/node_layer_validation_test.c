@@ -1530,7 +1530,7 @@ static void fakePacketMiddleInitU(tunnel_t *t, line_t *l)
     test_packet_lstate_t *ls = lineGetState(l, t);
     ls->magic                = 0xCAFEBABE;
     ls->init_count++;
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
 }
 
 static void fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -1538,7 +1538,7 @@ static void fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
     test_packet_lstate_t *ls = lineGetState(l, t);
     require(ls->magic == 0xCAFEBABE, "Payload observed zero/uninitialized line state!");
     ls->payload_count++;
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 static void absorbPacketInit(tunnel_t *t, line_t *l)
@@ -1588,7 +1588,7 @@ static void testPacketLineInitAndPayloadExecution(void)
     };
 
     // The manager starts at the next node for an ordinary packet head.
-    tunnel_t t_head = {.node = &n_head, .fnInitU = absorbPacketInit, .fnPayloadU = tunnelNextUpStreamPayload};
+    tunnel_t t_head = {.node = &n_head, .fnInitU = absorbPacketInit, .fnPayloadU = tunnelNextUpstreamPayload};
     tunnel_t t_mid  = {
          .node        = &n_mid,
          .lstate_size = sizeof(test_packet_lstate_t),
@@ -1631,7 +1631,7 @@ static void testPacketLineInitAndPayloadExecution(void)
 
     // 3. Execute Payload callback on worker packet line
     sbuf_t dummy_buf = {0};
-    tunnelUpStreamPayload(&t_head, pkt_line, &dummy_buf);
+    tunnelUpstreamPayload(&t_head, pkt_line, &dummy_buf);
     require(ls->payload_count == 1, "Payload callback did not run");
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);

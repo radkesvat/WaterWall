@@ -22,9 +22,9 @@ enum blackhole_mode_e
 WW_EXPORT tunnel_t    *blackholeTunnelCreate(node_t *node);
 WW_EXPORT api_result_t blackholeTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void blackholeTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void blackholeTunnelUpStreamEst(tunnel_t *t, line_t *l);
-void blackholeTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void blackholeTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void blackholeTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void blackholeTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void blackholeTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void blackholeTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void blackholeTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void blackholeTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void blackholeTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void blackholeTunnelUpstreamResume(tunnel_t *t, line_t *l);

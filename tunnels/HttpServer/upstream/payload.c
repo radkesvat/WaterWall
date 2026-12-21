@@ -110,7 +110,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         if (ls->split_role == kHttpServerSplitRoleUnknown || ls->split_role == kHttpServerSplitRoleUpload ||
             ls->split_role == kHttpServerSplitRoleDownload)
         {
-            if (! httpserverSplitProcessUpStreamPayload(t, l, slice))
+            if (! httpserverSplitProcessUpstreamPayload(t, l, slice))
                 return false;
             if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_request_finished)
             {
@@ -201,7 +201,7 @@ void httpserverResumeInput(tunnel_t *t, line_t *l)
         discard drainReceivedInput(t, l, ls);
 }
 
-void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->prev_finished || ls->split_role == kHttpServerSplitRoleMoved ||

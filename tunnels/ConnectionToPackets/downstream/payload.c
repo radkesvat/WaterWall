@@ -319,7 +319,7 @@ static ctp_inject_msg_t *ctpAllocatePacketMessage(ctp_handoff_budget_t *budget, 
  * This callback only validates/copies bytes and consults the synchronized
  * registry. Injection always queues to the normal line's owner engine.
  */
-void ctpTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     bool recalculate_checksum = packettunnelTakeChecksumRequest(buf);
 

@@ -79,11 +79,11 @@ typedef struct tcpconnector_destination_s
 
 typedef struct tcpconnector_lstate_s
 {
-    tunnel_t          *tunnel;      // reference to the tunnel (TcpConnector)
-    line_t            *line;        // reference to the line
-    wio_t             *io;          // IO handle for the connection (socket)
-    local_idle_item_t *idle_handle; // reference to the idle item for this connection
-    tunnel_feedback_t  resume_feedback;
+    tunnel_t              *tunnel;      // reference to the tunnel (TcpConnector)
+    line_t                *line;        // reference to the line
+    wio_t                 *io;          // IO handle for the connection (socket)
+    local_idle_item_t     *idle_handle; // reference to the idle item for this connection
+    tunnel_feedback_wait_t resume_feedback;
     bool               read_paused : 1;
 
 } tcpconnector_lstate_t;
@@ -143,11 +143,11 @@ void tcpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void tcpconnectorTunnelOnStart(tunnel_t *t);
 void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void tcpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void tcpconnectorTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcpconnectorTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void tcpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void tcpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void tcpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tcpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void tcpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 

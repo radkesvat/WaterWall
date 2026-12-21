@@ -275,7 +275,7 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
 
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;
-    tunnelNextUpStreamInit(fixture.client, line);
+    tunnelNextUpstreamInit(fixture.client, line);
     authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
 
     twfRequire(ts->control_line == NULL, "worker stop retained the control-line inventory slot");

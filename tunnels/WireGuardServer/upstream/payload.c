@@ -38,7 +38,7 @@ static void receive(tunnel_t *t, sbuf_t *packet, void *argument)
         wireguardserverClearBinding(state, state->provisional);
 }
 
-void wireguardserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+void wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
 {
     server_t      *state = tunnelGetState(t);
     server_line_t *ls    = lineGetState(line, t);

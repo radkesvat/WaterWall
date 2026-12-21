@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vmessserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void vmessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     vmessserverCloseLineFromUpstream(t, l);
 }

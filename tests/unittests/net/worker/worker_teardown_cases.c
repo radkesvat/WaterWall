@@ -281,7 +281,7 @@ static WTHREAD_ROUTINE(lineFinalReleaseRoutine)
     /* The line reference count is deliberately the only publication channel.
      * This relaxed poll supplies no ordering: lineUnref()'s final RMW and
      * acquire semantics must acquire the owner's 2 -> 1 release. */
-    while (atomicLoadU32Explicit(&publication->line->refc, memory_order_relaxed) != 1U)
+    while (atomicLoadU32Explicit(&publication->line->allocation_refs, memory_order_relaxed) != 1U)
     {
         YIELD_THREAD();
     }
@@ -301,7 +301,7 @@ static void exerciseRefcountPublication(line_t *line, tunnel_t *owner)
     const size_t shared_returns_before = atomicLoadExplicit(&pool->mp->len, memory_order_acquire);
 #endif
     lineRef(line);
-    require(atomicLoadU32Relaxed(&line->refc) == 2 && linePendingDispatchCount(line) == 0,
+    require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineRunnableEventCount(line) == 0,
             "expected one initial reference and one foreign reference");
 
     line_refcount_publication_t publication = {.line = line};
@@ -317,7 +317,7 @@ static void exerciseRefcountPublication(line_t *line, tunnel_t *owner)
     if (owner == NULL)
     {
         memoryZero(line->tunnels_line_state, kCpuLineCacheSize);
-        lineDestroy(line);
+        lineReleaseUnregistered(line);
     }
     else
     {
@@ -420,7 +420,7 @@ static void exerciseForeignFinalLineReleaseDuringDetach(void)
     line_t        *control                         = lineCreateForWorker(0, pools, 0);
     const uint32_t local_len_before_control_return = pool->len;
     require(genericpoolGetInUse(pool) == 1, "line pool did not account for its checked-out control line");
-    lineDestroy(control);
+    lineReleaseUnregistered(control);
     require(genericpoolGetInUse(pool) == 0 && pool->len == local_len_before_control_return + 1,
             "event-worker final release did not return to the local line pool");
 
@@ -450,10 +450,11 @@ static void exerciseForeignFinalLineReleaseDuringDetach(void)
             "failed to create out-of-range line-refusal poster");
     waitForEnqueueSeamHits(2, "line-refusal posters did not both retain their lines before detach");
 
-    require(atomicLoadU32Relaxed(&plain_line->refc) == 2 && atomicLoadU32Relaxed(&unregistered_line->refc) == 2,
+    require(atomicLoadU32Relaxed(&plain_line->allocation_refs) == 2 &&
+                atomicLoadU32Relaxed(&unregistered_line->allocation_refs) == 2,
             "line-refusal posters did not hold exactly one scheduling reference");
-    lineDestroy(plain_line);
-    lineDestroy(unregistered_line);
+    lineReleaseUnregistered(plain_line);
+    lineReleaseUnregistered(unregistered_line);
     require(! lineIsAlive(plain_line) && ! lineIsAlive(unregistered_line),
             "owner destruction did not make both refused-task lines logically dead");
 

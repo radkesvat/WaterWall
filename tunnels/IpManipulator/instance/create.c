@@ -297,14 +297,14 @@ static void ipmanipulatorFinishUp(tunnel_t *t, line_t *packet)
 {
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet));
     tunnelBypassLine(t, packet);
-    tunnelNextUpStreamFinish(t, packet);
+    tunnelNextUpstreamFinish(t, packet);
 }
 
 static void ipmanipulatorFinishDown(tunnel_t *t, line_t *packet)
 {
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), packet));
     tunnelBypassLine(t, packet);
-    tunnelPrevDownStreamFinish(t, packet);
+    tunnelPrevDownstreamFinish(t, packet);
 }
 
 tunnel_t *ipmanipulatorCreate(node_t *node)
@@ -315,11 +315,11 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU          = &ipmanipulatorUpStreamInit;
-    t->fnFinU           = &ipmanipulatorFinishUp;
-    t->fnFinD           = &ipmanipulatorFinishDown;
-    t->fnPayloadU       = &ipmanipulatorUpStreamPayload;
-    t->fnPayloadD       = &ipmanipulatorDownStreamPayload;
+    t->fnInitU          = &ipmanipulatorUpstreamInit;
+    t->fnFinishU        = &ipmanipulatorFinishUp;
+    t->fnFinishD        = &ipmanipulatorFinishDown;
+    t->fnPayloadU       = &ipmanipulatorUpstreamPayload;
+    t->fnPayloadD       = &ipmanipulatorDownstreamPayload;
     t->onChain          = &ipmanipulatorOnChain;
     t->onPrepare        = &ipmanipulatorOnPrepair;
     t->onStart          = &ipmanipulatorOnStart;
@@ -1023,14 +1023,14 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
                           state->trick_synfin_sni || state->trick_ech_sni || state->trick_smuggle_fin;
     if (stateful)
     {
-        state->upstream_affinity = packetAffinityCreate(t, ipmanipulatorUpStreamPayloadAfterAffinity);
+        state->upstream_affinity = packetAffinityCreate(t, ipmanipulatorUpstreamPayloadAfterAffinity);
         if (state->upstream_affinity == NULL)
         {
             LOGE("IpManipulator: failed to initialize upstream packet affinity");
             ipmanipulatorDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
-        state->downstream_affinity = packetAffinityCreate(t, ipmanipulatorDownStreamPayloadAfterDecode);
+        state->downstream_affinity = packetAffinityCreate(t, ipmanipulatorDownstreamPayloadAfterDecode);
         if (state->downstream_affinity == NULL)
         {
             LOGE("IpManipulator: failed to initialize downstream packet affinity");

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void udpovertcpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void udpovertcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(buf != NULL);
     assert(spliceframereaderIsAttached(&((udpovertcpserver_lstate_t *) lineGetState(l, t))->input));
@@ -18,5 +18,5 @@ void udpovertcpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kHeaderSize);
     sbufShiftLeft(buf, kHeaderSize);
     sbufWriteUnAlignedUI16(buf, htons((uint16_t) length));
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }

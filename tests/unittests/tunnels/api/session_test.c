@@ -281,7 +281,7 @@ static void onOutput(tunnel_t *t, line_t *l, sbuf_t *buffer)
     ++writes;
     lineReuseBuffer(l, buffer);
     if (pause_output)
-        tunnelUpStreamPause(api, l);
+        tunnelUpstreamPause(api, l);
     if (close_output)
         sourceCloseLine(l);
     if (nested_fragments)
@@ -304,7 +304,7 @@ static void secondLine(void)
 {
     line = twfObservedLine(source);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
-    tunnelNextUpStreamInit(source, line);
+    tunnelNextUpstreamInit(source, line);
 }
 
 static void releaseLine(line_t *l)
@@ -338,7 +338,7 @@ static void openSettings(const char *text)
     nodeApiFreeze();
     source             = tunnelCreate(NULL, 0, 0);
     require(source != NULL, "fixture source creation");
-    source->fnFinD     = onFinish;
+    source->fnFinishD  = onFinish;
     source->fnEstD     = onEst;
     source->fnPauseD   = onPause;
     source->fnResumeD  = onResume;
@@ -396,7 +396,7 @@ static void sendBytes(const void *bytes, size_t size)
     if (size)
         memcpy(sbufGetMutablePtr(buffer), bytes, size);
     sbufSetLength(buffer, (uint32_t) size);
-    tunnelUpStreamPayload(api, line, buffer);
+    tunnelUpstreamPayload(api, line, buffer);
 }
 
 static uint8_t *frame(const char *json, size_t *size)
@@ -611,12 +611,12 @@ static void incompletePressure(void)
     openSettings(text);
     memoryFree(text);
     cJSON_Delete(json);
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     for (unsigned i = 0; i < 9; ++i)
         sendRequest(request);
     sendBytes(bytes, 1000000);
     require(producer_paused, "older complete requests did not exert pressure");
-    tunnelUpStreamResume(api, line);
+    tunnelUpstreamResume(api, line);
     for (unsigned i = 0; i < 100 && lineIsAlive(line) && (producer_paused || state()->input_head); ++i)
         pump();
     require(lineIsAlive(line) && ! producer_paused && resumes && state()->frame_used == 1000000 - 4,
@@ -667,7 +667,7 @@ static void predictivePressure(void)
         openSettings(text);
         memoryFree(text);
         cJSON_Delete(json);
-        tunnelUpStreamPause(api, line);
+        tunnelUpstreamPause(api, line);
         sendAsProducer(first, first_size);
         require(producer_paused && pauses == 1 && state()->input_bytes == first_size,
                 "retained request did not predict maximum successor pressure");
@@ -687,7 +687,7 @@ static void predictivePressure(void)
             sendBytes(next + 1, 3);
             require(producer_paused && state()->frame_size == 4096, "known maximum frame lost hold");
             close_resume = mode == 3;
-            tunnelUpStreamResume(api, line);
+            tunnelUpstreamResume(api, line);
             if (mode == 3)
                 require(! lineIsAlive(line) && resumes == 1, "synchronous Resume Finish was unsafe");
             else
@@ -736,7 +736,7 @@ static void predictiveKnownFrame(void)
     openSettings(text);
     memoryFree(text);
     cJSON_Delete(json);
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     sendAsProducer(first, first_size);
     for (unsigned i = 0; i < 4; ++i)
         pump();
@@ -754,7 +754,7 @@ static void predictiveKnownFrame(void)
     sendAsProducer(next + 4, next_size - 4);
     require(state()->request_count == 2 && calls == 1 && captured_size == 0,
             "small successor bypassed the held older response");
-    tunnelUpStreamResume(api, line);
+    tunnelUpstreamResume(api, line);
     settle(2);
     size_t offset      = 0;
     cJSON *first_reply = reply(&offset), *next_reply = reply(&offset);
@@ -929,15 +929,15 @@ static void quietRuntimeRequests(void)
 static void pressureAndReentry(void)
 {
     openLine();
-    tunnelUpStreamPause(api, line);
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     for (unsigned i = 0; i < 9; ++i)
         sendRequest(request);
     for (unsigned i = 0; i < 6; ++i)
         pump();
     require(calls == 1 && captured_size == 0 && pauses > 0, "paused FIFO admission");
-    tunnelUpStreamResume(api, line);
-    tunnelUpStreamResume(api, line);
+    tunnelUpstreamResume(api, line);
+    tunnelUpstreamResume(api, line);
     settle(9);
     require(resumes > 0 && state()->requests == NULL, "FIFO drain did not autonomously resume input");
     closeLine();
@@ -1023,23 +1023,23 @@ static void resumeQueuedErrors(wevent_t *event)
 {
     bool *ran = weventGetUserdata(event);
     *ran      = true;
-    tunnelUpStreamResume(api, line);
+    tunnelUpstreamResume(api, line);
 }
 
 static void pauseFromFirstQueuedReply(void)
 {
     openLine();
-    tunnelNextUpStreamPause(source, line);
+    tunnelNextUpstreamPause(source, line);
     for (unsigned i = 0; i < 9; ++i)
         sendNumberedOperation(i, "unlisted");
     pause_output = true;
-    tunnelNextUpStreamResume(source, line);
+    tunnelNextUpstreamResume(source, line);
     require(writes == 1 && state()->output_paused && state()->request_count == 8,
             "a queued write overtook feedback from the first resumed reply");
     pump();
     require(writes == 1 && ! wloopDeferPending(&state()->continuation), "paused replies continued polling or writing");
     pause_output = false;
-    tunnelNextUpStreamResume(source, line);
+    tunnelNextUpstreamResume(source, line);
     expectQueuedResponsesDrained(9, false);
     closeLine();
 }
@@ -1064,13 +1064,13 @@ static void queuedErrorsContinueAfterResume(void)
     for (unsigned extra_resume = 0; extra_resume < 2; ++extra_resume)
     {
         openLine();
-        tunnelUpStreamPause(api, line);
+        tunnelUpstreamPause(api, line);
         for (unsigned i = 0; i < 9; ++i)
             sendNumberedOperation(i, "unlisted");
         require(calls == 0 && captured_size == 0 && state()->request_count == 9 && state()->input_head == NULL &&
                     state()->input_paused && pauses > 0,
                 "paused immediate-error queue fixture did not reach input pressure");
-        tunnelUpStreamResume(api, line);
+        tunnelUpstreamResume(api, line);
         require(writes == 1 && wloopDeferPending(&state()->continuation) && state()->timer &&
                     state()->timer->next_timeout > now_us + 1000,
                 "ready replies did not yield with their real request deadline intact");
@@ -1266,7 +1266,7 @@ static void deadlinesAndRefusal(void)
     require(! lineIsAlive(line), "request timeout failed to close");
     closeLine();
     openLine();
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     sendRequest(request);
     for (unsigned i = 0; i < 4; ++i)
         pump();
@@ -1279,7 +1279,7 @@ static void deadlinesAndRefusal(void)
     require(! lineIsAlive(line) && captured_size == 0, "paused output deadline failed");
     closeLine();
     openLine();
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     sendRequest(request);
     sendRequest(request);
     for (unsigned i = 0; i < 4; ++i)
@@ -1332,7 +1332,7 @@ static void responsePublicationDeadline(void)
     }
 
     openLine();
-    tunnelUpStreamPause(api, line);
+    tunnelUpstreamPause(api, line);
     sendRequest(request);
     const uint64_t deadline   = state()->requests->deadline_ms;
     response_serialized_at_ms = deadline - 1;
@@ -1344,7 +1344,7 @@ static void responsePublicationDeadline(void)
                     deadline - 1 + ((apiserver_tstate_t *) tunnelGetState(api))->limits.output_timeout_ms,
             "timely serialization did not start the independent output window");
     require(lineIsAlive(line) && captured_size == 0, "paused timely response outlived its request window incorrectly");
-    tunnelUpStreamResume(api, line);
+    tunnelUpstreamResume(api, line);
     settle(1);
     size_t offset = 0;
     cJSON *json   = reply(&offset);
@@ -1414,7 +1414,7 @@ static void hardLimits(void)
                 ts->limits.max_line_memory - bufferbudgetGetUsage(&state()->budget).charge,
             "line-budget fixture did not exceed retained allocation allowance");
     sbufSetLength(oversized_charge, 1);
-    tunnelUpStreamPayload(api, line, oversized_charge);
+    tunnelUpstreamPayload(api, line, oversized_charge);
     require(! lineIsAlive(line) && calls == 0 && captured_size == 0,
             "small logical payload bypassed retained allocation limit");
     closeLine();

@@ -52,7 +52,7 @@ void trojanserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, trojanserver_
     ls->phase = kTrojanServerPhaseClosing;
     fallbackReplayCloseFromPrev(&ls->fallback, l);
     trojanserverCleanup(t, l);
-    tunnelNextUpStreamFinish(t, l);
+    tunnelNextUpstreamFinish(t, l);
 }
 
 bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
@@ -79,7 +79,7 @@ bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls
     ls->branch           = kTrojanServerBranchFallback;
     ls->next_initialized = true;
     lineMarkFallback(l);
-    tunnelSelectUpStreamInit(t, l, ts->fallback_tunnel);
+    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
     if (! lineCanStartWork(l, t))
         return false;
     /* Init is complete even while replaying the remembered receiver Pause. */

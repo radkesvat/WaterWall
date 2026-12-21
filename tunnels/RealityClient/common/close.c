@@ -37,7 +37,7 @@ void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
     memoryZero(alert_bytes, sizeof(alert_bytes));
 
     if (frame != NULL)
-        tunnelNextUpStreamPayload(t, l, frame);
+        tunnelNextUpstreamPayload(t, l, frame);
     tunnelCloseFrom(t, l, realityclientCleanup);
 }
 

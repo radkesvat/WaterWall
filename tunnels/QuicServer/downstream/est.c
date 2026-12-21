@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void quicserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void quicserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     quicRelayEst(t, l);
 }

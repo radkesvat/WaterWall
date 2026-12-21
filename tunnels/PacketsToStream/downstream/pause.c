@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetstostreamTunnelDownStreamPause(tunnel_t *t, line_t *l)
+void packetstostreamTunnelDownstreamPause(tunnel_t *t, line_t *l)
 {
     line_t                 *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     packetstostream_lstate_t *ls        = lineGetState(packet_line, t);
@@ -12,6 +12,6 @@ void packetstostreamTunnelDownStreamPause(tunnel_t *t, line_t *l)
     if (! ls->paused)
     {
         ls->paused = true;
-        tunnelPrevDownStreamPause(t, packet_line);
+        tunnelPrevDownstreamPause(t, packet_line);
     }
 }

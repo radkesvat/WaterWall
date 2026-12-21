@@ -34,11 +34,11 @@ static bool pingipv4Transform(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream
             // The reversed reply queues. The original remains owned by this flow frame.
             if (upstream)
             {
-                tunnelPrevDownStreamPayload(t, l, reply);
+                tunnelPrevDownstreamPayload(t, l, reply);
             }
             else
             {
-                tunnelNextUpStreamPayload(t, l, reply);
+                tunnelNextUpstreamPayload(t, l, reply);
             }
         }
         return true;
@@ -76,7 +76,7 @@ static void pingipv4Upstream(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (pingipv4Transform(t, l, buf, true))
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
     }
 }
 
@@ -84,7 +84,7 @@ static void pingipv4Downstream(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (pingipv4Transform(t, l, buf, false))
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 }
 

@@ -107,7 +107,7 @@ int main(void)
                 fail(dest, source, "ConnectionToPackets", "rejection modified the output protocol");
             }
 
-            tunnel_t *selected = tcpudpconnectorSelectUpStreamTunnel(selector, &line);
+            tunnel_t *selected = tcpudpconnectorSelectUpstreamTunnel(selector, &line);
             tunnel_t *wanted   = expected == IP_PROTO_TCP ? tcp : (expected == IP_PROTO_UDP ? udp : NULL);
             if (selected != wanted)
             {

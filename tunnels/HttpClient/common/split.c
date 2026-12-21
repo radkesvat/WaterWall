@@ -6,10 +6,10 @@
  * Preserve its expanded target and exact unsent suffix across feedback. */
 typedef struct httpclient_split_start_s
 {
-    wloop_deferred_t wake;
-    tunnel_feedback_t handoff;
-    http1_header_t   header;
-    size_t           offset;
+    wloop_deferred_t       wake;
+    tunnel_feedback_wait_t handoff;
+    http1_header_t         header;
+    size_t                 offset;
     enum
     {
         kSplitUploadHeader,
@@ -175,7 +175,8 @@ static void splitDrainCloses(httpclient_worker_state_t *ws, struct list_head *pe
         /* A fragmented terminator can queue behind a reverse signal on
          * the upload. Let those writes and the upload Finish run before
          * finishing its companion. Other pairs can progress independently. */
-        if (! ws->split_stopping && ls->split_upload_line != NULL && tunnelDispatchHasFeedback(ls->split_upload_line))
+        if (! ws->split_stopping && ls->split_upload_line != NULL &&
+            tunnelDispatchHasRunnableEntries(ls->split_upload_line))
         {
             list_add_tail(&ls->split_close_node, &ws->split_closes);
             continue;
@@ -302,9 +303,9 @@ void httpclientSplitPressure(tunnel_t *t, httpclient_lstate_t *ls, bool paused)
     if (ls->split_role == kHttpClientSplitRoleUpload && ! main->split_source_held)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, main->line);
+            tunnelPrevDownstreamPause(t, main->line);
         else
-            tunnelPrevDownStreamResume(t, main->line);
+            tunnelPrevDownstreamResume(t, main->line);
     }
     if (! paused && start && ! wloopDeferPending(&start->wake) && ! tunnelFeedbackPending(&start->handoff))
         scheduleStartup(main);
@@ -347,7 +348,7 @@ static void splitStart(void *userdata)
                 {
                     ls->split_source_held = false;
                     if (! uls->next_paused)
-                        tunnelPrevDownStreamResume(t, main);
+                        tunnelPrevDownstreamResume(t, main);
                 }
                 return;
             }
@@ -392,7 +393,7 @@ fail:
     splitCloseMain(t, main, false);
 }
 
-void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
+void httpclientSplitUpstreamInit(tunnel_t *t, line_t *l)
 {
     httpclient_tstate_t *ts = tunnelGetState(t);
     if (ts->workers[lineGetWID(l)].split_stopping)
@@ -435,12 +436,12 @@ void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
     httpclientSplitInitTransportState(
         t, download_line, l, upload_line, download_line, kHttpClientSplitRoleDownload, ls->split_id);
 
-    tunnelNextUpStreamInit(t, upload_line);
-    tunnelNextUpStreamInit(t, download_line);
+    tunnelNextUpstreamInit(t, upload_line);
+    tunnelNextUpstreamInit(t, download_line);
     scheduleStartup(ls);
 }
 
-void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpclientSplitUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls          = lineGetState(l, t);
     line_t              *upload_line = ls->split_upload_line;
@@ -498,7 +499,7 @@ void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         ls->split_source_held = true;
         if (! uls->next_paused)
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
     }
     if (! ls->split_start)
     {
@@ -508,7 +509,7 @@ void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 }
 
-void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l)
+void httpclientSplitUpstreamFinish(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
     if (! ls->split_retiring)
@@ -516,7 +517,7 @@ void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l)
     httpclientLinestateDestroy(ls);
 }
 
-bool httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool httpclientSplitProcessDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
 
@@ -552,7 +553,7 @@ bool httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     return ok;
 }
 
-void httpclientSplitDownStreamFinish(tunnel_t *t, line_t *l)
+void httpclientSplitDownstreamFinish(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
 

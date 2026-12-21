@@ -235,8 +235,8 @@ static void quicForwardCarrierFlow(quic_context_t *context, bool paused)
     assert(context->attached && carrier != NULL && lineIsAlive(carrier));
     tunnel_t            *t      = context->tunnel;
     const quic_tstate_t *state  = tunnelGetState(t);
-    LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)
-                                                : (paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume);
+    LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpstreamPause : tunnelNextUpstreamResume)
+                                                : (paused ? tunnelPrevDownstreamPause : tunnelPrevDownstreamResume);
     signal(t, carrier);
 }
 
@@ -311,7 +311,7 @@ void quicRelayEst(tunnel_t *t, line_t *l)
     const quic_tstate_t *state  = tunnelGetState(t);
     line_t              *target = state->client ? context->application_line : context->carrier_line;
     if (target != NULL)
-        tunnelPrevDownStreamEst(t, target);
+        tunnelPrevDownstreamEst(t, target);
 }
 
 static void resumeCarrier(void *userdata)

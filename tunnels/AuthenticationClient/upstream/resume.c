@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
+void authenticationclientTunnelUpstreamResume(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("AuthenticationClient: UpStreamResume is disabled");
+    LOGF("AuthenticationClient: UpstreamResume is disabled");
     abortProgramNow(1);
 }

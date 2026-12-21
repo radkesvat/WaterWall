@@ -131,7 +131,7 @@ and the [client/server configuration files](examples/tls-kcp) for setup and exec
 - The first upstream payload is special because it carries the pairing intro for the upload side.
 - The intro is exactly 17 bytes: one role byte and one fresh 128-bit pair ID.
 - The download line sends only the intro at startup and is then used mainly for return traffic.
-- `UpStreamEst` and `DownStreamInit` are disabled in the current implementation.
+- `UpstreamEst` and `DownstreamInit` are disabled in the current implementation.
 
 ## Implementation details
 

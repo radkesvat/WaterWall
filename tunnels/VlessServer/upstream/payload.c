@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->line_kind != kVlessServerLineKindUdpRemote);
@@ -16,7 +16,7 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->phase == kVlessServerPhaseTcp)
     {
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         return;
     }
     /* An empty first callback still selects fallback. */

@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void ctpTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void ctpTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;

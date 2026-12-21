@@ -1,7 +1,7 @@
 #include "structure.h"
 
-void routerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void routerTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     routerCleanup(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownstreamFinish(t, l);
 }

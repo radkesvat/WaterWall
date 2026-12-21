@@ -51,16 +51,16 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &muxserverTunnelUpStreamInit;
-    t->fnFinU     = &muxserverTunnelUpStreamFinish;
-    t->fnPayloadU = &muxserverTunnelUpStreamPayload;
-    t->fnPauseU   = &muxserverTunnelUpStreamPause;
-    t->fnResumeU  = &muxserverTunnelUpStreamResume;
-    t->fnEstD     = &muxserverTunnelDownStreamEst;
-    t->fnFinD     = &muxserverTunnelDownStreamFinish;
-    t->fnPayloadD = &muxserverTunnelDownStreamPayload;
-    t->fnPauseD   = &muxserverTunnelDownStreamPause;
-    t->fnResumeD  = &muxserverTunnelDownStreamResume;
+    t->fnInitU    = &muxserverTunnelUpstreamInit;
+    t->fnFinishU  = &muxserverTunnelUpstreamFinish;
+    t->fnPayloadU = &muxserverTunnelUpstreamPayload;
+    t->fnPauseU   = &muxserverTunnelUpstreamPause;
+    t->fnResumeU  = &muxserverTunnelUpstreamResume;
+    t->fnEstD     = &muxserverTunnelDownstreamEst;
+    t->fnFinishD  = &muxserverTunnelDownstreamFinish;
+    t->fnPayloadD = &muxserverTunnelDownstreamPayload;
+    t->fnPauseD   = &muxserverTunnelDownstreamPause;
+    t->fnResumeD  = &muxserverTunnelDownstreamResume;
 
     t->onWorkerQuiesce = &muxserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &muxserverTunnelOnWorkerStop;

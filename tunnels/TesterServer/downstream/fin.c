@@ -8,7 +8,7 @@
  * the chain end, so there is no next tunnel that could ever send a downstream
  * Finish. Neither is a peer-selectable verdict.
  */
-void testerserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void testerserverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
 
@@ -20,6 +20,6 @@ void testerserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    LOGF("TesterServer: downStreamFinish disabled");
+    LOGF("TesterServer: downstreamFinish disabled");
     abortProgramNow(1);
 }

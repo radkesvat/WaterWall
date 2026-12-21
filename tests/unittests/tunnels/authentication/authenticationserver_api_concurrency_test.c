@@ -307,7 +307,7 @@ static void testConcurrentTransactions(tunnel_t *server)
         twfRequire(threadJoin(readers[i]) == 0, "owned reader join failed");
     semaphoreDestroy(&reader.ready);
     twfRequire(atomic_load(&reader.successes) != 0, "concurrent readers never acquired a snapshot");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     requireQuery(server, "get-user", NULL);
 }

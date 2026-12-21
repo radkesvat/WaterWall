@@ -1,7 +1,7 @@
 #include "auth.h"
 #include "internal.h"
 
-void vmessserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+void vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
     assert(ls->line_kind == kVmessServerLineKindClient);

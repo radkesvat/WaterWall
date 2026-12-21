@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void muxclientTunnelUpStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
+void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
 {
     muxclient_tstate_t *ts = tunnelGetState(t);
     // Neighbours may flush final bytes before Finish, even after MUX worker drain.

@@ -509,7 +509,7 @@ the [paired TCP examples](../MuxClient/description.md#paired-tcp-examples).
 ### Notes And Caveats
 
 - `MuxServer` is intended to be paired with `MuxClient`.
-- `UpStreamEst` and `DownStreamInit` are disabled in the current implementation.
+- `UpstreamEst` and `DownstreamInit` are disabled in the current implementation.
 - A duplicate `Open` for an already indexed `cid` is a protocol violation that closes the parent.
 - A service-side Finish or orderly worker shutdown may discard residual detached data. Worker shutdown forwards no
   queued Payload, even for a writable child, before closing every remaining owned child.

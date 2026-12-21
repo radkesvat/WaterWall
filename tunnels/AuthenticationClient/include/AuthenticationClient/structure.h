@@ -209,7 +209,7 @@ typedef struct authenticationclient_tstate_s
 
     /* Worker 0 clears this slot under control_mutex before destroying the line. */
     line_t                        *control_line;
-    tunnel_feedback_t              control_writes; // Only worker 0 touches the pending decision.
+    tunnel_feedback_wait_t         control_writes; // Only worker 0 touches the pending decision.
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;
     wtimer_t                      *reconnect_timer;
@@ -329,17 +329,17 @@ void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_
 void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void authenticationclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void authenticationclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void authenticationclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void authenticationclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void authenticationclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void authenticationclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void authenticationclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void authenticationclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void authenticationclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void authenticationclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationclientLinestateInitialize(authenticationclient_lstate_t *ls, buffer_pool_t *pool);
 void authenticationclientLinestateDestroy(authenticationclient_lstate_t *ls);

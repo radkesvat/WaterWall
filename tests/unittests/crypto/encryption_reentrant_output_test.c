@@ -15,8 +15,8 @@
 #define nodeGet             nodeEncryptionClientGet
 #define encryption_tstate_t encryptionclient_tstate_t
 #define encryption_lstate_t encryptionclient_lstate_t
-#define encodePayload       tunnelUpStreamPayload
-#define decodePayload       tunnelDownStreamPayload
+#define encodePayload       tunnelUpstreamPayload
+#define decodePayload       tunnelDownstreamPayload
 #define ENCODE_UPSTREAM     true
 #elif defined(TEST_ENCRYPTION_SERVER)
 #include "EncryptionServer/interface.h"
@@ -24,8 +24,8 @@
 #define nodeGet             nodeEncryptionServerGet
 #define encryption_tstate_t encryptionserver_tstate_t
 #define encryption_lstate_t encryptionserver_lstate_t
-#define encodePayload       tunnelDownStreamPayload
-#define decodePayload       tunnelUpStreamPayload
+#define encodePayload       tunnelDownstreamPayload
+#define decodePayload       tunnelUpstreamPayload
 #define ENCODE_UPSTREAM     false
 #else
 #error "select an Encryption tunnel test role"
@@ -117,9 +117,9 @@ static void captureDatagram(tunnel_t *t, line_t *line, sbuf_t *buffer)
         sbuf_t *nested  = reentrant_input;
         reentrant_input = NULL;
         if (expect_upstream)
-            tunnelPrevDownStreamPause(t, line);
+            tunnelPrevDownstreamPause(t, line);
         else
-            tunnelNextUpStreamPause(t, line);
+            tunnelNextUpstreamPause(t, line);
 
         if (encoding)
             encodePayload(encryption, line, nested);
@@ -143,7 +143,7 @@ static line_t *newLine(uint8_t source_protocol, uint8_t destination_protocol)
     line_t *line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), destination_protocol);
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     return line;
 }
 
@@ -322,7 +322,7 @@ static void nestedStream(tunnel_t *t, line_t *line, sbuf_t *buf)
             encodePayload(encryption, line, nested);
         else
             decodePayload(encryption, line, nested);
-        twfRequire(outputs == 1 && finishes == 0 && linePendingDispatchCount(line) == 1,
+        twfRequire(outputs == 1 && finishes == 0 && lineRunnableEventCount(line) == 1,
                    "nested input reentered the active record drain or skipped its FIFO position");
     }
 }
@@ -382,7 +382,7 @@ static void testStreamTail(void)
 
 enum
 {
-    kQueuedPlaintextBytes = kTunnelPayloadHandoff
+    kQueuedPlaintextBytes = kTunnelPayloadHandoffBytes
 };
 
 static size_t delivered_bytes;
@@ -403,7 +403,7 @@ static void measureStream(tunnel_t *t, line_t *line, sbuf_t *buf)
     sbufSetLength(pending, kQueuedPlaintextBytes);
     memoryZero(sbufGetMutablePtr(pending), kQueuedPlaintextBytes);
     encodePayload(encryption, line, pending);
-    twfRequire(outputs == 1 && ! finishes && linePendingDispatchCount(line) == 1,
+    twfRequire(outputs == 1 && ! finishes && lineRunnableEventCount(line) == 1,
                "large input interrupted the current encoder");
 }
 
@@ -491,7 +491,7 @@ static void testReplySender(void)
     line->wants_datagram_peer      = true;
     address_context_t *destination = lineGetDestinationAddressContext(line);
     twfRequire(addresscontextSetIpAddressPortProtocol(destination, "192.0.2.1", 53, IP_PROTO_UDP), "invalid route");
-    tunnelNextUpStreamInit(prev, line);
+    tunnelNextUpstreamInit(prev, line);
     for (unsigned i = 0; i < ARRAY_SIZE(peers); ++i)
     {
         sbuf_t *buf;
@@ -513,7 +513,7 @@ static void testReplySender(void)
         sockaddr_u sender = {0};
         sockaddrSetIpAddressPort(&sender, peers[i], 8010 + i);
         datagramPeerStore(buf, &sender);
-        tunnelPrevDownStreamPayload(next, line, buf);
+        tunnelPrevDownstreamPayload(next, line, buf);
         twfRequire(outputs == i + 1 && destination->port == 53, "encrypted reply delivery or route changed");
     }
     retire(line);
@@ -632,11 +632,11 @@ int main(void)
     tunnelBind(prev, encryption);
     tunnelBind(encryption, next);
     prev->fnPayloadD        = capture;
-    prev->fnFinD            = ownerFinish;
+    prev->fnFinishD         = ownerFinish;
     prev->fnPauseD          = capturePause;
     next->fnInitU           = tailInit;
     next->fnPayloadU        = capture;
-    next->fnFinU            = tailFinish;
+    next->fnFinishU         = tailFinish;
     next->fnPauseU          = capturePause;
     encryption_tstate_t *ts = tunnelGetState(encryption);
     ts->algorithm           = kEncryptionAlgorithmChaCha20Poly1305;
@@ -644,7 +644,7 @@ int main(void)
     tunnel_t       *path[]  = {prev, encryption, next};
     tunnel_chain_t *chain   = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *invalid = twfObservedLine(prev);
-    tunnelNextUpStreamInit(prev, invalid);
+    tunnelNextUpstreamInit(prev, invalid);
     twfRequire(finishes == 1, "invalid offer reached next or did not close its owner");
     twfReleaseObservedLine(invalid);
     testEncodeClose();

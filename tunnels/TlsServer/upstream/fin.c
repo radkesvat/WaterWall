@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void tlsserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void tlsserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
@@ -30,6 +30,6 @@ void tlsserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (forward_upstream)
     {
-        tunnelNextUpStreamFinish(t, l);
+        tunnelNextUpstreamFinish(t, l);
     }
 }

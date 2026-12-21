@@ -311,7 +311,7 @@ static void unauthenticatedRefusals(const char *path)
                    "unauthenticated administration did not retain its protocol refusal");
         lineReuseBuffer(line, response);
     }
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     authenticationserver_audit_snapshot_t snapshot;
     authenticationserverAuditSnapshot(state()->audit, &snapshot);
@@ -547,7 +547,7 @@ static void producerRollback(const char *path)
                    usersLookupByPassword(&state()->store.users, "PRIVATE_PASSWORD_ROLLED_BACK") == NULL &&
                    usersValidate(&state()->store.users),
                "producer rollback retained account/index state or changed revision");
-    lineDestroy(line);
+    lineReleaseUnregistered(line);
     twfLinePoolTeardown(&lines);
     stopAudit();
     twfRequire(inspectFile(path, false) == 1, "producer rollback did not record exactly one outcome");

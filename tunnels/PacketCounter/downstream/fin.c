@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetcounterTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void packetcounterTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     // The mirror of the upstream handler: PacketCounter can sit at either end of

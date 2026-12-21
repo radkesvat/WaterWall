@@ -79,7 +79,7 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
     lineRef(packet_line);
 #endif
 
-    lineDeliverPayloadSnapshot(packet_line, tunnelNextUpStreamPayload, t, buf, route);
+    lineDeliverPayloadSnapshot(packet_line, tunnelNextUpstreamPayload, t, buf, route);
 
 #ifdef DEBUG
     if (! lineIsAlive(packet_line))

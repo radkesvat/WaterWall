@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     const bool           service = ls->line_role == kHttpServerLineService;
@@ -17,7 +17,7 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->split_role == kHttpServerSplitRoleMain)
     {
-        httpserverSplitDownStreamPayload(t, l, buf);
+        httpserverSplitDownstreamPayload(t, l, buf);
         return;
     }
 

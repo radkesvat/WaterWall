@@ -19,7 +19,7 @@ static bool waitForWireInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     return lineCanStartWork(l, t);
 }
 
-void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void httpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->line_role == kHttpServerLineService)
@@ -38,7 +38,7 @@ bool httpserverFinishResponse(tunnel_t *t, line_t *l)
 
     if (ls->split_role == kHttpServerSplitRoleMain)
     {
-        httpserverSplitDownStreamFinish(t, l);
+        httpserverSplitDownstreamFinish(t, l);
         return false;
     }
 

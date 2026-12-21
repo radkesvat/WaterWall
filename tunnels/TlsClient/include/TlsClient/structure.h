@@ -129,16 +129,16 @@ WW_EXPORT tlsclient_post_handshake_result_t tlsclientTunnelConsumePostHandshakeR
                                                                                       sbuf_t *record);
 WW_EXPORT bool                              tlsclientTunnelCompleteTakeover(tunnel_t *t, line_t *l);
 
-void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void tlsclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tlsclientYieldOutput(tlsclient_lstate_t *ls);
 
-void tlsclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tlsclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void tlsclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void tlsclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void tlsclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 typedef enum tlsclient_handshake_result_e
 {

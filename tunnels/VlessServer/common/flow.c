@@ -34,7 +34,7 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
     vlessserver_lstate_t *ls = lineGetState(l, t);
     if (ls->response_sent)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
@@ -65,14 +65,14 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         /* The backend owns this frame. Keep the association for later
          * datagram framing and pressure, including backend replacement. */
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
     /* The request and original tail completed before this first reply.
      * Subsequent TCP events, including queued replies, use the defaults. */
     assert(bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferreaderLength(&ls->reader) == 0);
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l, vlessserverCleanup);
 }
 
@@ -86,9 +86,9 @@ void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
      * the client or install a paused replacement backend. */
     client->udp_source_pause_sent = client->udp_backend_paused;
     if (client->udp_source_pause_sent)
-        tunnelPrevDownStreamPause(t, client_l);
+        tunnelPrevDownstreamPause(t, client_l);
     else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        tunnelPrevDownStreamResume(t, client_l);
+        tunnelPrevDownstreamResume(t, client_l);
 }
 
 void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
@@ -102,10 +102,10 @@ void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate
         if (! client_ls->transport_est_sent)
         {
             client_ls->transport_est_sent = true;
-            tunnelPrevDownStreamEst(t, client);
+            tunnelPrevDownstreamEst(t, client);
         }
         return;
     }
 
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

@@ -54,7 +54,7 @@ static sbuf_t *makePayload(line_t *l)
 static void echo(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ++upstream;
-    tunnelPrevDownStreamPayload(t, l, buf);
+    tunnelPrevDownstreamPayload(t, l, buf);
 }
 
 static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -70,7 +70,7 @@ static void setUpOwner(void)
     owner = tunnelCreate(NULL, 0, 0);
     twfRequire(owner != NULL, "create owner");
     owner->fnEstD     = recordEst;
-    owner->fnFinD     = recordFinish;
+    owner->fnFinishD  = recordFinish;
     owner->fnPayloadD = receive;
     owner->fnPauseD   = recordPause;
     owner->fnResumeD  = recordResume;
@@ -92,25 +92,25 @@ static void testSink(bool active)
     tunnel_t       *path[] = {owner, logger, terminal};
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), true);
     line_t         *packet = tunnelchainGetWorkerPacketLine(chain, 0);
-    tunnelNextUpStreamInit(owner, packet);
+    tunnelNextUpstreamInit(owner, packet);
     twfRequire(established == ! active && finishes == active, "incorrect packet bootstrap response");
     if (! active)
     {
-        tunnelNextUpStreamPayload(owner, packet, makePayload(packet));
-        tunnelNextUpStreamEst(owner, packet);
-        tunnelNextUpStreamFinish(owner, packet);
+        tunnelNextUpstreamPayload(owner, packet, makePayload(packet));
+        tunnelNextUpstreamEst(owner, packet);
+        tunnelNextUpstreamFinish(owner, packet);
         twfRequire(finishes == 0, "passive sink reflected packet Finish");
     }
     twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "sink retired a chain-owned line");
 
     line_t *l = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_UDP);
-    tunnelNextUpStreamInit(owner, l);
+    tunnelNextUpstreamInit(owner, l);
     twfRequire(established == 2U * ! active && finishes == 2U * active, "normal sink used the packet lifecycle");
     if (! active)
     {
         twfRequire(lineTunnelIsAttached(l, terminal), "passive sink never attached");
-        tunnelNextUpStreamPayload(owner, l, makePayload(l));
+        tunnelNextUpstreamPayload(owner, l, makePayload(l));
         tunnelCloseFrom(owner, l, NULL);
         twfRequire(finishes == 0, "sink reflected normal Finish");
     }
@@ -136,22 +136,22 @@ static void testMergedSink(bool active)
     tunnel_t *other               = tunnelCreate(NULL, 0, 0);
     twfRequire(sink && other, "create merged sink");
     other->fnEstD = recordEst;
-    other->fnFinD = recordFinish;
+    other->fnFinishD = recordFinish;
     tunnelBindUp(owner, sink);
     tunnelBindUp(other, sink);
     tunnel_t       *path[] = {other, sink, owner};
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *a      = twfObservedLine(owner);
     line_t         *b      = twfObservedLine(other);
-    tunnelNextUpStreamInit(owner, a);
-    tunnelNextUpStreamInit(other, b);
+    tunnelNextUpstreamInit(owner, a);
+    tunnelNextUpstreamInit(other, b);
     twfRequire(! sink->prev && established == 2U * ! active && finishes == 2U * active,
                "sink used a static predecessor or lost a return");
     if (! active)
     {
         tunnelCloseFrom(owner, a, NULL);
         twfRequire(! lineIsAlive(a) && lineCanStartWork(b, sink), "one source retired the second sink");
-        tunnelNextUpStreamPayload(other, b, makePayload(b));
+        tunnelNextUpstreamPayload(other, b, makePayload(b));
         tunnelCloseFrom(other, b, NULL);
     }
     twfReleaseObservedLine(a);
@@ -182,18 +182,18 @@ static void testRelay(void)
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
     line_t         *l      = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
-    tunnelNextUpStreamInit(owner, l);
+    tunnelNextUpstreamInit(owner, l);
     twfRequire(lineTunnelIsAttached(l, next), "Template missed Init");
     /* Make release of even the placeholder reservation observable. */
     memorySet(lineGetState(l, relay), 0x55, relay->lstate_size);
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelPrevDownStreamEst(next, l);
-        tunnelNextUpStreamPause(owner, l);
-        tunnelPrevDownStreamPause(next, l);
-        tunnelNextUpStreamResume(owner, l);
-        tunnelPrevDownStreamResume(next, l);
-        tunnelNextUpStreamPayload(owner, l, makePayload(l));
+        tunnelPrevDownstreamEst(next, l);
+        tunnelNextUpstreamPause(owner, l);
+        tunnelPrevDownstreamPause(next, l);
+        tunnelNextUpstreamResume(owner, l);
+        tunnelPrevDownstreamResume(next, l);
+        tunnelNextUpstreamPayload(owner, l, makePayload(l));
     }
     twfRequire(established == 2 && upstream == 2 && downstream == 2 && pauses == 4 && resumes == 4,
                "Template lost a repeated signal or payload");

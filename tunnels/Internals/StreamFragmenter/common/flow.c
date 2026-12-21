@@ -47,9 +47,9 @@ static void updatePressure(tunnel_t *t, line_t *l)
     if (ls->next_paused)
         return;
     if (paused)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     else
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
 }
 
 bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind)
@@ -206,7 +206,7 @@ static sbuf_t *takeSlice(streamfragmenter_lstate_t *ls, const streamfragmenter_t
             job->kind == kStreamFragmenterJobHello ? job->mapped_cuts[job->next_cut] : ts->cuts[job->next_cut].offset;
         interval = offset - job->consumed;
     }
-    const uint32_t length = min(interval, (uint32_t) kTunnelPayloadHandoff);
+    const uint32_t length = min(interval, (uint32_t) kTunnelPayloadHandoffBytes);
     if (length < available)
     {
         buffer_pool_t *pool   = lineGetBufferPool(ls->line);
@@ -244,21 +244,21 @@ void streamfragmenterFlushReady(tunnel_t *t, line_t *l)
     while (ls->head && ls->head->kind != kStreamFragmenterJobCandidate && ! remainingDelay(ls->head, ts))
     {
         sbuf_t *output = takeSlice(ls, ts);
-        if (! tunnelNextPayloadFits(t, l, true, output))
+        if (! tunnelNeighborPayloadFits(t, l, true, output))
         {
             lineReuseBuffer(l, output);
             break;
         }
-        tunnelNextUpStreamPayload(t, l, output);
+        tunnelNextUpstreamPayload(t, l, output);
     }
 }
 
 static bool waitForOutput(streamfragmenter_lstate_t *ls)
 {
-    if (! tunnelNextPayloadBlocked(ls->tunnel, ls->line, true))
+    if (! tunnelNeighborPayloadBlocked(ls->tunnel, ls->line, true))
         return false;
     ls->draining       = false;
-    const bool waiting = tunnelAfterNextPayload(ls->tunnel, ls->line, true, &ls->handoff, continueDrain, ls);
+    const bool waiting = tunnelAfterNeighborGateClears(ls->tunnel, ls->line, true, &ls->handoff, continueDrain, ls);
     discard    waiting; // Quiescence leaves jobs with owner cleanup.
     return true;
 }
@@ -307,7 +307,7 @@ static void drain(tunnel_t *t, line_t *l, bool independent)
             break;
         if (waitForOutput(ls))
             return;
-        if (bytes >= kTunnelPayloadHandoff || entries == 64 || ! tunnelNextPayloadFits(t, l, true, job->buf))
+        if (bytes >= kTunnelPayloadHandoffBytes || entries == 64 || ! tunnelNeighborPayloadFits(t, l, true, job->buf))
         {
             streamfragmenterYieldDrain(ls);
             return;
@@ -318,10 +318,10 @@ static void drain(tunnel_t *t, line_t *l, bool independent)
         sbuf_t *output = takeSlice(ls, ts);
         bytes += sbufGetLength(output);
         ++entries;
-        tunnelNextUpStreamPayload(t, l, output);
+        tunnelNextUpstreamPayload(t, l, output);
         if (independent && ! lineCanStartWork(l, t))
             return;
-        if (tunnelDispatchHasFeedback(l) && (ls->head || ls->source_paused))
+        if (tunnelDispatchHasRunnableEntries(l) && (ls->head || ls->source_paused))
         {
             streamfragmenterYieldDrain(ls);
             return;

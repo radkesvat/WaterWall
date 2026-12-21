@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-tunnel_t *tcpudpconnectorSelectUpStreamTunnel(tunnel_t *t, line_t *l)
+tunnel_t *tcpudpconnectorSelectUpstreamTunnel(tunnel_t *t, line_t *l)
 {
     tcpudpconnector_tstate_t *ts          = tunnelGetState(t);
     address_context_t        *destination = lineGetDestinationAddressContext(l);
@@ -14,7 +14,7 @@ tunnel_t *tcpudpconnectorSelectUpStreamTunnel(tunnel_t *t, line_t *l)
     return transport == kAddressContextTransportTcp ? ts->tcp_entry : ts->udp_entry;
 }
 
-tunnel_t *tcpudpconnectorGetSelectedUpStreamTunnel(tunnel_t *t, line_t *l)
+tunnel_t *tcpudpconnectorGetSelectedUpstreamTunnel(tunnel_t *t, line_t *l)
 {
     tcpudpconnector_lstate_t *ls = lineGetState(l, t);
 

@@ -161,8 +161,8 @@ All non-payload callbacks are pure pass-through operations:
 
 Payload logging happens before forwarding in both directions:
 
-- upstream payload is logged first, then forwarded with `tunnelNextUpStreamPayload()` when `t->next != NULL`
-- downstream payload is logged first, then forwarded with `tunnelPrevDownStreamPayload()` when `t->prev != NULL`
+- upstream payload is logged first, then forwarded with `tunnelNextUpstreamPayload()` when `t->next != NULL`
+- downstream payload is logged first, then forwarded with `tunnelPrevDownstreamPayload()` when `t->prev != NULL`
 
 No payload bytes are rewritten or consumed by the tunnel.
 

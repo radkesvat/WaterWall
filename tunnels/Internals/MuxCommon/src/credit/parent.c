@@ -10,7 +10,7 @@ enum
     kQuantum      = 64 * 1024,
     kChildStage   = 8 * 1024 * 1024,
     kParentStage  = 64 * 1024 * 1024,
-    kPumpBytes    = 2 * kTunnelPayloadHandoff,
+    kPumpBytes    = 2 * kTunnelPayloadHandoffBytes,
     kPumpSteps    = 256
 };
 
@@ -916,9 +916,9 @@ static void sendData(mux_credit_parent_t *p, mux_session_t *s, uint32_t room)
         p->config.close(p->t, s->child);
         return;
     }
-    if (s->child && ! tunnelDispatchHasFeedback(p->parent) && ! carrierWritable(p))
+    if (s->child && ! tunnelDispatchHasRunnableEntries(p->parent) && ! carrierWritable(p))
         enqueue(p, s, kTransport);
-    else if (s->child && tunnelDispatchHasFeedback(p->parent))
+    else if (s->child && tunnelDispatchHasRunnableEntries(p->parent))
         p->pending_writer = s->cid;
     if (s->closing || s->head || ! available(p, s))
         enqueue(p, s, kReady);
@@ -1166,7 +1166,7 @@ static bool settleInput(mux_credit_parent_t *p)
 static bool pumpMustDefer(const mux_credit_parent_t *p)
 {
     return *p->config.close_depth || p->config.output->pumping ||
-           (tunnelDispatchHasFeedback(p->parent) && ! (p->input_ready && muxCreditReady(p)));
+           (tunnelDispatchHasRunnableEntries(p->parent) && ! (p->input_ready && muxCreditReady(p)));
 }
 
 static void carrierReady(void *userdata)
@@ -1191,7 +1191,7 @@ void muxCreditPump(mux_credit_parent_t *p)
     /* A queued handoff has no transport verdict yet. A synthetic Pause
      * on every such write would discard unrelated incoming datagrams.
      * Resolve the CID after feedback, before admitting the next writer. */
-    if (p->pending_writer && ! tunnelDispatchHasFeedback(parent))
+    if (p->pending_writer && ! tunnelDispatchHasRunnableEntries(parent))
     {
         mux_session_t *writer = lookup(p, p->pending_writer);
         p->pending_writer     = 0;
@@ -1207,7 +1207,7 @@ void muxCreditPump(mux_credit_parent_t *p)
     while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->config.worker->quiesced && ! p->input_failed &&
            p->turn_bytes < kPumpBytes && n < kPumpSteps)
     {
-        if (tunnelDispatchHasFeedback(parent))
+        if (tunnelDispatchHasRunnableEntries(parent))
         {
             /* Pending carrier feedback blocks the next write. It must not
              * block the current received bytes. The next event may be a
@@ -1234,7 +1234,7 @@ void muxCreditPump(mux_credit_parent_t *p)
                 /* Observe real pressure before holding a fresh writer. A
                  * parked handoff then waits on its own delivery, with no poll. */
                 const bool waiting =
-                    tunnelDispatchHasFeedback(parent)
+                    tunnelDispatchHasRunnableEntries(parent)
                         ? tunnelAfterFeedback(parent, &p->config.output->wake, carrierReady, p)
                         : tunnelPayloadPending(parent, p->client) &&
                               tunnelAfterPayload(parent, p->client, &p->config.output->wake, carrierReady, p);

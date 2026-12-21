@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void trojanclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void trojanclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     trojanclient_tstate_t *ts     = tunnelGetState(t);
     trojanclient_lstate_t *ls     = lineGetState(l, t);

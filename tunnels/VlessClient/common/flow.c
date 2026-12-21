@@ -63,7 +63,7 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
      * its Init until the application frame returns. In either case the
      * first request cannot arrive before the deadline is armed. */
-    tunnelNextUpStreamInit(t, l);
+    tunnelNextUpstreamInit(t, l);
     assert(! ls->request_sent);
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
     firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
@@ -88,12 +88,12 @@ void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *
     if (ls->kind == kVlessClientLineKindDirect)
     {
         ls->phase = kVlessClientPhaseEstablished;
-        tunnelPrevDownStreamEst(t, l);
+        tunnelPrevDownstreamEst(t, l);
     }
     else if (ls->phase != kVlessClientPhaseEstablished)
     {
         ls->phase = kVlessClientPhaseEstablished;
-        tunnelPrevDownStreamEst(t, ls->application_line);
+        tunnelPrevDownstreamEst(t, ls->application_line);
     }
 }
 
@@ -106,9 +106,9 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     if (ls->kind == kVlessClientLineKindDirect)
     {
         if (paused)
-            tunnelPrevDownStreamPause(t, l);
+            tunnelPrevDownstreamPause(t, l);
         else
-            tunnelPrevDownStreamResume(t, l);
+            tunnelPrevDownstreamResume(t, l);
         return;
     }
     if (ls->carrier_paused == paused)
@@ -117,9 +117,9 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     ls->carrier_paused  = paused;
     if (paused)
     {
-        tunnelPrevDownStreamPause(t, application);
+        tunnelPrevDownstreamPause(t, application);
         return;
     }
-    tunnelPrevDownStreamResume(t, application);
+    tunnelPrevDownstreamResume(t, application);
     sendDueRequest(t, l);
 }

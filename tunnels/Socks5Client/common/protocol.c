@@ -14,7 +14,7 @@ void socks5clientSendGreeting(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
     ls->phase = kSocks5ClientPhaseWaitMethod;
     if (ts->verbose)
         LOGD("Socks5Client: sending method selection with %u method(s)", (unsigned int) methods);
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 void socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
@@ -33,7 +33,7 @@ void socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *
     ls->phase = kSocks5ClientPhaseWaitAuth;
     if (ts->verbose)
         LOGD("Socks5Client: sending username/password authentication request");
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
 }
 
 bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
@@ -66,6 +66,6 @@ bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
         LOGD("Socks5Client: sending proxy command %u for target port %u",
              (unsigned int) ptr[1],
              (unsigned int) target.port);
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     return true;
 }

@@ -152,17 +152,17 @@ static tunnel_chain_t *bindAdapter(tunnel_t *resolver)
 {
 #ifdef TCP_PAUSE_TEST_LISTENER
     twfRequire(resolver == NULL, "listener fixture has no resolver prefix");
-    adapter->fnPayloadD   = tcplistenerTunnelDownStreamPayload;
-    adapter->fnFinD       = tcplistenerTunnelDownStreamFinish;
-    adapter->fnPauseD     = tcplistenerTunnelDownStreamPause;
-    adapter->fnResumeD    = tcplistenerTunnelDownStreamResume;
+    adapter->fnPayloadD = tcplistenerTunnelDownstreamPayload;
+    adapter->fnFinishD  = tcplistenerTunnelDownstreamFinish;
+    adapter->fnPauseD   = tcplistenerTunnelDownstreamPause;
+    adapter->fnResumeD  = tcplistenerTunnelDownstreamResume;
     tunnelBind(adapter, neighbor);
     return twfChainCreate((tunnel_t *[]) {adapter, neighbor}, 2, false);
 #else
-    adapter->fnPayloadU = tcpconnectorTunnelUpStreamPayload;
-    adapter->fnFinU     = tcpconnectorTunnelUpStreamFinish;
-    adapter->fnPauseU   = tcpconnectorTunnelUpStreamPause;
-    adapter->fnResumeU  = tcpconnectorTunnelUpStreamResume;
+    adapter->fnPayloadU = tcpconnectorTunnelUpstreamPayload;
+    adapter->fnFinishU  = tcpconnectorTunnelUpstreamFinish;
+    adapter->fnPauseU   = tcpconnectorTunnelUpstreamPause;
+    adapter->fnResumeU  = tcpconnectorTunnelUpstreamResume;
     if (resolver != NULL)
     {
         tunnelBind(neighbor, resolver);
@@ -194,18 +194,18 @@ static line_t *createQueuedLine(tcp_progress_fixture_t *fixture)
 static void submit(line_t *line, sbuf_t *buf)
 {
 #ifdef TCP_PAUSE_TEST_LISTENER
-    tunnelPrevDownStreamPayload(neighbor, line, buf);
+    tunnelPrevDownstreamPayload(neighbor, line, buf);
 #else
-    tunnelNextUpStreamPayload(neighbor, line, buf);
+    tunnelNextUpstreamPayload(neighbor, line, buf);
 #endif
 }
 
 static void pauseAdapter(line_t *line)
 {
 #ifdef TCP_PAUSE_TEST_LISTENER
-    tunnelPrevDownStreamPause(neighbor, line);
+    tunnelPrevDownstreamPause(neighbor, line);
 #else
-    tunnelNextUpStreamPause(neighbor, line);
+    tunnelNextUpstreamPause(neighbor, line);
 #endif
 }
 
@@ -363,10 +363,10 @@ static void runCapacityCase(void)
     adapter_lstate_t      *ls   = lineGetState(line, adapter);
 
 #ifdef TCP_PAUSE_TEST_LISTENER
-    neighbor->fnFinU   = onOverflow;
+    neighbor->fnFinishU = onOverflow;
     neighbor->fnPauseU = onCapacityPause;
 #else
-    neighbor->fnFinD   = onOverflow;
+    neighbor->fnFinishD = onOverflow;
     neighbor->fnPauseD = onCapacityPause;
 #endif
     pause_calls              = 0;
@@ -558,7 +558,7 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     neighbor->fnInitU           = progressInit;
     neighbor->fnPauseU          = onCapacityPause;
     neighbor->fnResumeU         = progressResume;
-    neighbor->fnFinU            = progressFinish;
+    neighbor->fnFinishU                                      = progressFinish;
     struct sockaddr_in peer                                  = {
                                          .sin_family = AF_INET, .sin_port = htons(1234), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     wioSetPeerAddr(fixture->io, (struct sockaddr *) &peer, sizeof(peer));
@@ -580,11 +580,11 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     neighbor->fnEstD    = connectorEst;
     neighbor->fnPauseD  = onCapacityPause;
     neighbor->fnResumeD = progressResume;
-    neighbor->fnFinD    = progressFinish;
+    neighbor->fnFinishD = progressFinish;
     fixture->line       = twfObservedLine(neighbor);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
     if (fixture->resolver == NULL)
-        tunnelNextUpStreamInit(neighbor, fixture->line);
+        tunnelNextUpstreamInit(neighbor, fixture->line);
 #endif
     pause_calls = 0;
 }
@@ -1405,12 +1405,12 @@ static void queueReply(tcp_progress_fixture_t *fixture)
     sbufSetLength(buf, 2);
 #ifdef TCP_PAUSE_TEST_LISTENER
     neighbor->fnPayloadU = replyBeforeCompletion;
-    tunnelNextUpStreamPayload(adapter, fixture->line, buf);
+    tunnelNextUpstreamPayload(adapter, fixture->line, buf);
 #else
     neighbor->fnPayloadD = replyBeforeCompletion;
-    tunnelPrevDownStreamPayload(adapter, fixture->line, buf);
+    tunnelPrevDownstreamPayload(adapter, fixture->line, buf);
 #endif
-    twfRequire(linePendingDispatchCount(fixture->line) == 1, "reply did not wait for the outer operation");
+    twfRequire(lineRunnableEventCount(fixture->line) == 1, "reply did not wait for the outer operation");
 }
 
 static void completeBeforeReply(wio_t *io)
@@ -1424,7 +1424,7 @@ static void completeBeforeReply(wio_t *io)
     wioSetCallBackWrite(io, tcpconnectorOnWriteComplete);
 #endif
     wloopInvokeWriteCallback(io);
-    twfRequire(linePendingDispatchCount(fixture->line) == 1 && wioGetCallBackWrite(io) != NULL,
+    twfRequire(lineRunnableEventCount(fixture->line) == 1 && wioGetCallBackWrite(io) != NULL,
                "write completion consumed a Pause before an earlier reply reached the socket");
     short_write_fd = wioGetFD(io);
 }
@@ -1520,7 +1520,7 @@ static void failDirectWrite(wevent_t *event)
     sbufSetLength(first, 1);
     submit(fixture->line, first);
     requireRetiredSocket(fixture);
-    twfRequire(lineIsAlive(fixture->line) && observed_send_count == 1 && linePendingDispatchCount(fixture->line) == 1 &&
+    twfRequire(lineIsAlive(fixture->line) && observed_send_count == 1 && lineRunnableEventCount(fixture->line) == 1 &&
                    fixture->finishes == 0,
                "failed direct write did not queue a reverse Finish before returning");
 }
@@ -1582,7 +1582,7 @@ static void runTerminalSocketLoss(bool queued_reply)
     wioCloseWithError(fixture.io, ECONNRESET);
     requireRetiredSocket(&fixture);
     twfRequire(lineIsAlive(fixture.line) == queued_reply && fixture.finishes == ! queued_reply &&
-                   linePendingDispatchCount(fixture.line) == (queued_reply ? 2U : 0U) && twfRecycleCount() == recycled,
+                   lineRunnableEventCount(fixture.line) == (queued_reply ? 2U : 0U) && twfRecycleCount() == recycled,
                "socket loss bypassed the reply or deferred an idle Finish");
     wloopLeaveOperation(fixture.env.loop);
     twfRequire(progressSocketClosed(&fixture) && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
@@ -1670,11 +1670,11 @@ static void runReadRegistrationFailure(bool watch_eof)
         pauseAdapter(fixture.line);
     }
     else
-        tunnelPrevDownStreamResume(neighbor, fixture.line);
+        tunnelPrevDownstreamResume(neighbor, fixture.line);
 #else
-    tunnelNextUpStreamResume(neighbor, fixture.line);
+    tunnelNextUpstreamResume(neighbor, fixture.line);
 #endif
-    twfRequire(fail_read_registration == NULL && fixture.finishes == 0 && linePendingDispatchCount(fixture.line) == 1,
+    twfRequire(fail_read_registration == NULL && fixture.finishes == 0 && lineRunnableEventCount(fixture.line) == 1,
                "failed read registration did not queue reverse Finish");
     requireRetiredSocket(&fixture);
     wloopLeaveOperation(fixture.env.loop);
@@ -1764,7 +1764,7 @@ static void connectBeforeReply(wevent_t *event)
     tcp_progress_fixture_t *fixture = weventGetUserdata(event);
     wioConnectCallBack(fixture->io);
     adapter_lstate_t *ls = lineGetState(fixture->line, adapter);
-    twfRequire(linePendingDispatchCount(fixture->line) != 0 && fixture->est_calls == 1 &&
+    twfRequire(lineRunnableEventCount(fixture->line) != 0 && fixture->est_calls == 1 &&
                    wioGetCallBackWrite(ls->io) != NULL && fixture->resumes == 0 && pause_calls == 1,
                "connect callback consumed pressure before Est feedback");
 }
@@ -1800,7 +1800,7 @@ static void runEstReplyCase(bool close_line, twf_adapter_entry_t entry)
     }
     if (entry == kAdapterAfterYield)
     {
-        twfRequire(linePendingDispatchCount(fixture.line) != 0 && wioGetCallBackWrite(ls->io) != NULL &&
+        twfRequire(lineRunnableEventCount(fixture.line) != 0 && wioGetCallBackWrite(ls->io) != NULL &&
                        fixture.resumes == 0,
                    "yield let the connecting producer restart before its reply");
         twfAdapterYieldFinish(&test);
@@ -1914,7 +1914,7 @@ static void runResolverPreEstCase(bool literal)
     addresscontextSetPort(dest, 443);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
     connector_dns_callback = NULL;
-    tunnelNextUpStreamInit(neighbor, fixture.line);
+    tunnelNextUpstreamInit(neighbor, fixture.line);
     sbuf_t *first = bufferpoolGetLargeBuffer(fixture.env.pool);
     sbufWrite(first, "A", 1);
     sbufSetLength(first, 1);
@@ -1995,9 +1995,9 @@ static void connectorGreeting(tunnel_t *t, line_t *line, sbuf_t *buf)
 
 static void startAndResumeConnector(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpStreamInit(t, line);
-    tunnelNextUpStreamPause(t, line);
-    tunnelNextUpStreamResume(t, line);
+    tunnelNextUpstreamInit(t, line);
+    tunnelNextUpstreamPause(t, line);
+    tunnelNextUpstreamResume(t, line);
 }
 
 typedef enum greeting_mode_e
@@ -2026,7 +2026,7 @@ static void runConnectorGreetingCase(greeting_mode_t mode)
         fixture.resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLoopback, NULL);
     adapter_tstate_t *ts       = tunnelGetState(adapter);
     ts->domain_resolver_tunnel = fixture.resolver;
-    adapter->fnInitU           = tcpconnectorTunnelUpStreamInit;
+    adapter->fnInitU           = tcpconnectorTunnelUpstreamInit;
     neighbor->fnEstD           = connectorEst;
     neighbor->fnPayloadD       = connectorGreeting;
     fixture.chain              = bindAdapter(fixture.resolver);
@@ -2043,26 +2043,26 @@ static void runConnectorGreetingCase(greeting_mode_t mode)
         twf_adapter_yield_t test = {0};
         twfAdapterYieldStart(&test, 1);
         neighbor->fnResumeD = startAndResumeConnector;
-        tunnelDownStreamResume(neighbor, fixture.line);
-        twfRequire(linePendingDispatchCount(fixture.line) == 3, "connector startup missed the worker yield");
+        tunnelDownstreamResume(neighbor, fixture.line);
+        twfRequire(lineRunnableEventCount(fixture.line) == 3, "connector startup missed the worker yield");
         discard wloopProcessEvents(fixture.env.loop, 0);
-        twfRequire(linePendingDispatchCount(fixture.line) == 0, "connector startup did not drain");
+        twfRequire(lineRunnableEventCount(fixture.line) == 0, "connector startup did not drain");
         twfAdapterYieldFinish(&test);
     }
     else if (mode == kGreetingEarlyResume)
         startAndResumeConnector(neighbor, fixture.line);
     else
     {
-        tunnelNextUpStreamInit(neighbor, fixture.line);
+        tunnelNextUpstreamInit(neighbor, fixture.line);
         if (mode == kGreetingHeldPause)
-            tunnelNextUpStreamPause(neighbor, fixture.line);
+            tunnelNextUpstreamPause(neighbor, fixture.line);
     }
 
     twfRequire(lineCanStartWork(fixture.line, adapter), "connector did not start");
     adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
     fixture.io           = ls->io;
     fixture.fd           = wioGetFD(fixture.io);
-    neighbor->fnFinD     = progressFinish;
+    neighbor->fnFinishD  = progressFinish;
     twfRequire(wioIsOpened(fixture.io) && ! wioIsConnected(fixture.io) && fixture.est_calls == 0 &&
                    ls->read_paused == (mode == kGreetingHeldPause),
                "unexpected pressure or connect completion before polling");
@@ -2085,7 +2085,7 @@ static void runConnectorGreetingCase(greeting_mode_t mode)
             discard wloopProcessEvents(fixture.env.loop, 0);
         twfRequire(fixture.est_calls == 1 && fixture.greeting_bytes == 0 && ! (fixture.io->events & WW_READ),
                    "connect completion ignored Pause");
-        tunnelNextUpStreamResume(neighbor, fixture.line);
+        tunnelNextUpstreamResume(neighbor, fixture.line);
     }
     for (unsigned i = 0; i < 32 && fixture.greeting_bytes < bytes; ++i)
         discard wloopProcessEvents(fixture.env.loop, 0);
@@ -2123,8 +2123,8 @@ static void runLateInitCase(void)
         twfRequire(adapter != NULL && neighbor != NULL && resolver != NULL, "late Init fixture creation failed");
         domainresolverTunnelSetPrepareHook(
             resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLoopback, NULL);
-        adapter->fnInitU              = tcpconnectorTunnelUpStreamInit;
-        neighbor->fnFinD              = lateInitFinish;
+        adapter->fnInitU              = tcpconnectorTunnelUpstreamInit;
+        neighbor->fnFinishD           = lateInitFinish;
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
         local_idle_table_t *tables[1] = {stage < 2 ? localIdleTableCreate(env.loop) : NULL};
         ts->idle_tables               = tables;
@@ -2155,10 +2155,10 @@ static void runLateInitCase(void)
         created_connect_fd            = -1;
         // A final protocol replay can initialize this resolver prefix during drain.
         wloopEnterOperation();
-        tunnelNextUpStreamInit(neighbor, line);
+        tunnelNextUpstreamInit(neighbor, line);
         if (stage == 4)
             twfRequire(! lineTunnelIsAttached(line, adapter) && localidletableGetItemCount(tables[0]) == 0 &&
-                           late_init_finishes == 0 && linePendingDispatchCount(line) == 1,
+                           late_init_finishes == 0 && lineRunnableEventCount(line) == 1,
                        "synchronous connect refusal left the adapter waiting for socket notification");
         wloopLeaveOperation(env.loop);
         capture_connect_socket = false;
@@ -2251,6 +2251,14 @@ typedef enum direct_close_e
     kDirectFinishDuringReplay
 } direct_close_t;
 
+static unsigned direct_est_calls;
+
+static void observeDirectEst(tunnel_t *listener, line_t *line)
+{
+    twfRequire(line == expected_line && line->creator == listener, "Est reached the wrong accepted line");
+    ++direct_est_calls;
+}
+
 static void resolveBeforeDispatchWake(void *userdata)
 {
     worker_t *worker = userdata;
@@ -2268,7 +2276,7 @@ static void resolveDuringOtherLineYield(line_t *line)
     wloop_deferred_t dns = {0};
     twfRequire(wloopDefer(worker->loop, &dns, resolveBeforeDispatchWake, worker), "could not schedule DNS answer");
     twfAdapterYieldStart(&test, kTunnelDispatchQuantum - 1);
-    twfRequire(linePendingDispatchCount(line) == 0, "only the unrelated line should have pending dispatch");
+    twfRequire(lineRunnableEventCount(line) == 0, "only the unrelated line should have pending dispatch");
     discard wloopProcessEvents(worker->loop, 0);
     twfRequire(! lineIsAlive(test.line) && ! wloopDeferPending(&dns), "worker missed DNS or the unrelated Finish");
     twfAdapterYieldFinish(&test);
@@ -2292,7 +2300,7 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
         tcpconnector_lstate_t *out = lineGetState(line, connector);
         twfRequire(lineCanStartWork(line, connector) && wioGetWriteBufSize(out->io) == kTcpWritePauseBytes &&
                        write_queue_size(&out->io->write_queue) == 1 && wioGetCallBackWrite(out->io) != NULL &&
-                       ! lineIsEstablished(line),
+                       direct_est_calls == 0,
                    "the connecting socket did not retain the first write and request Pause");
         twfRequire(ls->read_paused && ! (io->events & WW_READ), "listener restarted while connector Pause was held");
         twfRequire(tunnelReceiverPayloadPending(resolver, line, true) == ! single,
@@ -2302,11 +2310,11 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
     }
     /* Est and the release of the final replay hold can span separate turns. */
     for (unsigned i = 0;
-         i < 100 && lineCanStartWork(line, listener) && (! lineIsEstablished(line) || (single && ls->read_paused));
+         i < 100 && lineCanStartWork(line, listener) && (direct_est_calls == 0 || (single && ls->read_paused));
          ++i)
         discard wloopProcessEvents(loop, 10);
-    twfRequire(lineCanStartWork(line, listener) && lineIsEstablished(line) && lineTunnelIsAttached(line, connector),
-               "connector did not establish the direct line");
+    twfRequire(lineCanStartWork(line, listener) && direct_est_calls == 1 && lineTunnelIsAttached(line, connector),
+               "connector Est did not reach the listener exactly once");
     const int peer = accept4(backend, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     twfRequire(peer >= 0, "connector did not reach the private loopback backend");
 
@@ -2325,8 +2333,8 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
         // A newer Pause in the same outer operation must defeat the scheduled
         // replay. The actual write completion then releases this hold.
         wloopEnterOperation();
-        tunnelPrevDownStreamResume(connector, line);
-        tunnelPrevDownStreamPause(connector, line);
+        tunnelPrevDownstreamResume(connector, line);
+        tunnelPrevDownstreamPause(connector, line);
         wloopLeaveOperation(loop);
         twfRequire(lineCanStartWork(line, listener) && ls->read_paused &&
                        tunnelReceiverPayloadPending(resolver, line, true),
@@ -2422,6 +2430,9 @@ static void runDirectionalPair(direct_close_t mode)
     tunnel_t *listener = source.instance = nodemanagerCreateTunnelInstance(&source);
     tunnel_t *connector = destination.instance = nodemanagerCreateTunnelInstance(&destination);
     twfRequire(listener != NULL && connector != NULL, "direct TCP construction failed");
+    // Observe the event where the listener normally consumes it.
+    direct_est_calls      = 0;
+    listener->fnEstD      = observeDirectEst;
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelBind(listener, connector);
     tunnelchainInsert(chain, listener);
@@ -2486,7 +2497,7 @@ static void runDirectionalPair(direct_close_t mode)
             sbuf_t *first = twfTrackAcquired(sbufCreate(kTcpWritePauseBytes));
             sbufSetLength(first, kTcpWritePauseBytes);
             memorySet(sbufGetMutablePtr(first), 'A', kTcpWritePauseBytes);
-            tunnelNextUpStreamPayload(listener, line, first);
+            tunnelNextUpstreamPayload(listener, line, first);
         }
         twfRequire(lineCanStartWork(line, listener) && ! (io->events & WW_READ),
                    "resolver hold did not stop the source before return");
@@ -2495,7 +2506,7 @@ static void runDirectionalPair(direct_close_t mode)
             sbuf_t *last = bufferpoolGetSmallBuffer(env.pool);
             sbufSetLength(last, 1);
             sbufWrite(last, "B", 1);
-            tunnelNextUpStreamPayload(listener, line, last);
+            tunnelNextUpstreamPayload(listener, line, last);
         }
         if (backend >= 0)
         {
@@ -2552,11 +2563,11 @@ static void pauseDuringInit(tunnel_t *t, line_t *line)
     expected_line = line;
     lineRef(line);
     linePreferOrdinaryReadUpstream(line);
-    tunnelPrevDownStreamPause(t, line);
+    tunnelPrevDownstreamPause(t, line);
     if (observed_read_io != NULL)
     {
-        tunnelPrevDownStreamResume(t, line);
-        tunnelPrevDownStreamPause(t, line);
+        tunnelPrevDownstreamResume(t, line);
+        tunnelPrevDownstreamPause(t, line);
     }
     adapter_lstate_t *ls = lineGetState(line, adapter);
     twfRequire(lineCanStartWork(line, adapter) && ! ls->read_paused,
@@ -2575,7 +2586,7 @@ static void replyDuringInit(tunnel_t *t, line_t *line)
     expectSocketFailure(observed_read_io, EPIPE);
     sbuf_t *reply = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufAppendBytesInPlace(reply, "A", 1);
-    tunnelPrevDownStreamPayload(t, line, reply);
+    tunnelPrevDownstreamPayload(t, line, reply);
     twfRequire(lineCanStartWork(line, adapter) && ! accepted_finishes, "reply reentered the listener during Init");
 }
 
@@ -2619,7 +2630,7 @@ static void runAcceptedAdmissionCase(void)
         neighbor = tunnelCreate(NULL, 0, 0);
         twfRequire(adapter != NULL && neighbor != NULL, "failed to create accept fixture");
         neighbor->fnInitU = pauseDuringInit;
-        neighbor->fnFinU  = acceptDrainFinish;
+        neighbor->fnFinishU = acceptDrainFinish;
 
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
         local_idle_table_t *old_table = stage == kIdleTimerStopNone ? localIdleTableCreate(env.loop) : NULL;
@@ -2660,7 +2671,7 @@ static void runAcceptedAdmissionCase(void)
         if (stage == kIdleTimerStopAfterAdd)
         {
             twfRequire(expected_line != NULL && tables[0] != NULL && localidletableGetItemCount(tables[0]) == 1 &&
-                           linePendingDispatchCount(expected_line) == 0 && wloopNTimers(env.loop) == 1 &&
+                           lineRunnableEventCount(expected_line) == 0 && wloopNTimers(env.loop) == 1 &&
                            ! (wioGetEvents(io) & WW_READ) && accepted_finishes == 0,
                        "late Init lost its inventory, admitted a new Pause or started reading after quiescence");
         }
@@ -2676,7 +2687,7 @@ static void runAcceptedAdmissionCase(void)
         if (stage == kIdleTimerStopAfterAdd)
         {
             twfRequire(! lineIsAlive(expected_line) && accepted_finishes == 1 &&
-                           linePendingDispatchCount(expected_line) == 0,
+                           lineRunnableEventCount(expected_line) == 0,
                        "accept drain failed to destroy its owned line after exactly one next Finish");
             twfRequireLineStateZeroed(expected_line, adapter, "forced drain retained accepted line state");
             twfReleaseObservedLine(expected_line);
@@ -2735,7 +2746,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
     neighbor->fnInitU             = mode == kAcceptedReject       ? rejectDuringInit
                                     : mode == kAcceptedSocketLoss ? replyDuringInit
                                                                   : pauseDuringInit;
-    neighbor->fnFinU              = mode == kAcceptedStop ? acceptAbortedFinish : acceptDrainFinish;
+    neighbor->fnFinishU           = mode == kAcceptedStop ? acceptAbortedFinish : acceptDrainFinish;
     adapter_tstate_t   *ts        = tunnelGetState(adapter);
     local_idle_table_t *tables[1] = {NULL};
     ts->idle_tables               = tables;
@@ -2780,7 +2791,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
     twfRequire(expected_line != NULL, "accepted line did not receive Init");
     if (entry == kAdapterAfterYield)
     {
-        twfRequire(linePendingDispatchCount(expected_line) != 0 && observed_read_starts == 0,
+        twfRequire(lineRunnableEventCount(expected_line) != 0 && observed_read_starts == 0,
                    "accept started reading before the yielded feedback");
         twfAdapterYieldFinish(&test);
         if (mode == kAcceptedStop)
@@ -2805,7 +2816,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
         twfRequire(ls->read_paused && ! (io->events & WW_READ) && observed_read_starts == 0,
                    "an intermediate Resume restarted reads during Init");
         twfRequire(! wioIsSpliceEnabled(io), "Init preference was not applied before starting reads");
-        tunnelPrevDownStreamResume(neighbor, expected_line);
+        tunnelPrevDownstreamResume(neighbor, expected_line);
         twfRequire(lineCanStartWork(expected_line, adapter) && ! ls->read_paused && (io->events & WW_READ) &&
                        observed_read_starts == 1,
                    "genuine Resume did not enable reads");
@@ -2898,9 +2909,9 @@ static void runReadPreferenceCase(void)
     pauseAdapter(fixture.line);
     twfRequire(wioEnableSplice(fixture.io) == 0, "could not switch stopped WIO mode");
 #ifdef TCP_PAUSE_TEST_LISTENER
-    tunnelPrevDownStreamResume(neighbor, fixture.line);
+    tunnelPrevDownstreamResume(neighbor, fixture.line);
 #else
-    tunnelNextUpStreamResume(neighbor, fixture.line);
+    tunnelNextUpstreamResume(neighbor, fixture.line);
 #endif
     twfRequire(! wioIsSpliceEnabled(fixture.io), "Resume did not reapply the persistent preference");
     progressTeardown(&fixture);

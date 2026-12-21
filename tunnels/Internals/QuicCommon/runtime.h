@@ -25,9 +25,9 @@ struct quic_context
     ww_quic_engine_t           *engine;
     wtimer_t                   *timer;
     wloop_deferred_t            pump_deferred;
-    tunnel_feedback_t           release_pressure;
-    tunnel_feedback_t           resume_carrier;
-    tunnel_feedback_t           output_ready;
+    tunnel_feedback_wait_t      release_pressure;
+    tunnel_feedback_wait_t      resume_carrier;
+    tunnel_feedback_wait_t      output_ready;
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;

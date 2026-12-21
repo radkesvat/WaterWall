@@ -104,7 +104,7 @@ static bool tlsserverSetShapingPressure(tunnel_t *t, line_t *l, tlsserver_lstate
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
         return true;
-    if (! pause && tunnelDispatchHasFeedback(l))
+    if (! pause && tunnelDispatchHasRunnableEntries(l))
     {
         tlsserverYieldOutput(ls);
         return true;
@@ -193,14 +193,15 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
             const sbuf_t *head = tlsrecordshapingOutputQueuePeekReady(&ls->shaping_output, now_ms);
             if (head == NULL)
                 break;
-            if (sent == kTlsRecordShapingTurnRecords || tunnelDispatchHasFeedback(l))
+            if (sent == kTlsRecordShapingTurnRecords || tunnelDispatchHasRunnableEntries(l))
             {
                 tlsserverYieldOutput(ls);
                 break;
             }
-            if (tunnelNextPayloadBlocked(t, l, false) || ! tunnelNextPayloadFits(t, l, false, head))
+            if (tunnelNeighborPayloadBlocked(t, l, false) || ! tunnelNeighborPayloadFits(t, l, false, head))
             {
-                if (! tunnelAfterNextPayload(t, l, false, &ls->shaping_output.wire_ready, tlsserverContinueOutput, ls))
+                if (! tunnelAfterNeighborGateClears(
+                        t, l, false, &ls->shaping_output.wire_ready, tlsserverContinueOutput, ls))
                     return false;
                 break;
             }
@@ -208,7 +209,7 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
         sbuf_t *record = tlsrecordshapingOutputQueuePopReady(&ls->shaping_output, now_ms, force);
         if (record == NULL)
             break;
-        tunnelPrevDownStreamPayload(t, l, record);
+        tunnelPrevDownstreamPayload(t, l, record);
         if (independent && (! lineCanStartWork(l, t) || ls->resources_released))
             return false;
         if (ls->shaping_retired)

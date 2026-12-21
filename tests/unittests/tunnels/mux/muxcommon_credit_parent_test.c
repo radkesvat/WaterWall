@@ -251,15 +251,15 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     f.owner               = twfCreatePrevTunnel(&f.trace);
     f.carrier             = twfCreateNextTunnel(&f.trace);
     f.owner->fnPayloadD   = sink;
-    f.owner->fnFinD       = ownerFinish;
+    f.owner->fnFinishD    = ownerFinish;
     f.carrier->fnPayloadU = captureCarrier;
     tunnelBind(f.owner, f.mux);
     tunnelBind(f.mux, f.carrier);
     f.mux->fnInitU = attachChild;
-    f.mux->fnFinU  = receiveFinish;
+    f.mux->fnFinishU = receiveFinish;
     discard twfChainCreate((tunnel_t *[]) {f.owner, f.mux, f.carrier}, 3, false);
     f.parent = lineCreateForTunnel(f.mux, 0);
-    tunnelNextUpStreamInit(f.mux, f.parent);
+    tunnelNextUpstreamInit(f.mux, f.parent);
     f.stream  = splicestreamCreate(f.env.pool, kMuxFrameLength);
     f.capture = splicestreamCreate(f.env.pool, kMuxFrameLength);
     twfRequire(f.stream && f.capture, "mux fixture stream allocation failed");
@@ -328,7 +328,7 @@ static app_state_t *attach(mux_cid_t cid)
     f.opening     = cid;
     line_t *child = lineCreateForTunnel(f.owner, 0);
     f.app[cid]    = child;
-    tunnelNextUpStreamInit(f.owner, child);
+    tunnelNextUpstreamInit(f.owner, child);
     f.opening = 0;
     return lineGetState(child, f.mux);
 }
@@ -778,7 +778,7 @@ static void testBlockedChildHandoff(void)
     receiveFrame(1, kMuxFlagData, 5);
     advanceClock(5);
     twfRequire(! f.delivered && bufferqueueGetLength(&slow->queue) == 5 && tunnelPayloadPending(f.app[1], false) &&
-                   ! tunnelDispatchHasFeedback(f.app[1]),
+                   ! tunnelDispatchHasRunnableEntries(f.app[1]),
                "parked handoff bypassed packed storage or reached the receiver");
     /* A blocked destination alone cannot hold up the opposite stream,
      * a sibling or a control frame. No Release has been earned. */
@@ -818,7 +818,7 @@ static void testBlockedCarrierHandoff(void)
     tunnelBlockUpstreamPayload(f.carrier, f.parent);
     produce(1, 2 * kWindow);
     advanceClock(5);
-    twfRequire(tunnelPayloadPending(f.parent, true) && ! tunnelDispatchHasFeedback(f.parent) &&
+    twfRequire(tunnelPayloadPending(f.parent, true) && ! tunnelDispatchHasRunnableEntries(f.parent) &&
                    app->flow.source_pause_notified,
                "blocked carrier lost a framed write or released the producer");
     expectQuiet();

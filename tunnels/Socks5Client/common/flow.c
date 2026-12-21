@@ -26,9 +26,9 @@ static void updateSourcePressure(tunnel_t *t, line_t *l)
         return;
     ls->source_pause_sent = paused;
     if (paused)
-        tunnelPrevDownStreamPause(t, l);
+        tunnelPrevDownstreamPause(t, l);
     else
-        tunnelPrevDownStreamResume(t, l);
+        tunnelPrevDownstreamResume(t, l);
 }
 
 void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -93,7 +93,7 @@ static void replay(void *userdata)
                 socks5clientCloseLineBidirectional(t, l);
             return;
         }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(l) ||
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(l) ||
             ! tunnelDispatchCanStartBatch(ls->control_line))
         {
             scheduleReplay(ls);

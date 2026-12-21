@@ -143,9 +143,9 @@ static void receive(mux_line_t *parent, sbuf_t *buf, bool keepalive)
                 return;
         }
         else if (upstream)
-            tunnelNextUpStreamPayload(t, child->l, body);
+            tunnelNextUpstreamPayload(t, child->l, body);
         else
-            tunnelPrevDownStreamPayload(t, child->l, body);
+            tunnelPrevDownstreamPayload(t, child->l, body);
     }
 
     if (muxOutputParent(t, carrier) && UNLIKELY(splicestreamLength(stream) > kMuxMaxBufferedFrameLength))

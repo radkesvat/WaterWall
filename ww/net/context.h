@@ -20,7 +20,7 @@ typedef struct context_s
     line_t *line;
     uint8_t init : 1;
     uint8_t est : 1;
-    uint8_t fin : 1;
+    uint8_t finish : 1;
     uint8_t pause : 1;
     uint8_t resume : 1;
 } context_t;
@@ -81,12 +81,12 @@ static inline context_t *contextCreateEst(line_t *const line)
  * @brief Create a finish-event context.
  *
  * @param l Target line.
- * @return context_t* Context with `fin` flag set.
+ * @return context_t* Context with `finish` flag set.
  */
-static inline context_t *contextCreateFin(line_t *const l)
+static inline context_t *contextCreateFinish(line_t *const l)
 {
     context_t *c = contextCreate(l);
-    c->fin       = true;
+    c->finish    = true;
     return c;
 }
 
@@ -94,12 +94,12 @@ static inline context_t *contextCreateFin(line_t *const l)
  * @brief Create a finish-event context from an existing context.
  *
  * @param source Source context.
- * @return context_t* Context with `fin` flag set.
+ * @return context_t* Context with `finish` flag set.
  */
-static inline context_t *contextCreateFinFrom(context_t *const source)
+static inline context_t *contextCreateFinishFrom(context_t *const source)
 {
     context_t *c = contextCreateFrom(source);
-    c->fin       = true;
+    c->finish    = true;
     return c;
 }
 

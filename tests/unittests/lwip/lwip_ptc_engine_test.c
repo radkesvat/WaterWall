@@ -278,7 +278,7 @@ static void inject(fixture_t *f, line_t *line, sbuf_t *buf)
         sbufShiftRight(shifted, 1);
         memcpy(sbufGetMutablePtr(shifted), bytes, length);
         lineReuseBuffer(line, buf);
-        tunnelUpStreamPayload(f->ptc, line, shifted);
+        tunnelUpstreamPayload(f->ptc, line, shifted);
         return;
     }
     uint8_t *raw = sbufGetMutablePtr(buf);
@@ -296,7 +296,7 @@ static void inject(fixture_t *f, line_t *line, sbuf_t *buf)
     }
     CHECK(candidate < 255);
     CHECK(calcFullPacketChecksum(raw, sbufGetLength(buf)));
-    tunnelUpStreamPayload(f->prev, line, buf);
+    tunnelUpstreamPayload(f->prev, line, buf);
 }
 
 static void injectForeignCancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
@@ -335,7 +335,7 @@ static void shiftedRequestedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (probe->tcp_input[1] == buf)
         probe->tcp_input[1] = NULL;
     lineReuseBuffer(line, buf);
-    tunnelNextUpStreamPayload(t, line, copy);
+    tunnelNextUpstreamPayload(t, line, copy);
 }
 static void emit(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
@@ -386,11 +386,11 @@ static void opened(tunnel_t *t, line_t *line)
         const unsigned input = port - kUdpLengthFirstPort;
         CHECK(udp_length_cases[input / 2].delivered >= 0);
         CHECK(++probes[lineGetWID(line)].udp_length_init[fixtureFor(t) - fixtures][input] == 1);
-        tunnelPrevDownStreamEst(t, line);
+        tunnelPrevDownstreamEst(t, line);
         return;
     }
     ++probes[lineGetWID(line)].init;
-    tunnelPrevDownStreamEst(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 static void startLengthMatrix(tunnel_t *t, line_t *packet_line)
 {
@@ -434,7 +434,7 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
     const bool  close        = lineGetDestinationAddressContext(line)->proto_tcp || fixtureFor(t) == &fixtures[1];
     const bool  start_matrix = ! lineGetDestinationAddressContext(line)->proto_tcp && fixtureFor(t) == &fixtures[1];
     const wid_t wid          = lineGetWID(line);
-    tunnelPrevDownStreamPayload(t, line, buf);
+    tunnelPrevDownstreamPayload(t, line, buf);
     if (start_matrix)
         queueLengthMatrix(&fixtures[0], wid);
     if (close)
@@ -634,7 +634,7 @@ static void udpLengthMatrix(fixture_t *fixture, line_t *packet_line)
         udpLengthSetHeader(bytes, input);
         /* Direct ingress preserves our declared-span checksum. The ordinary
          * fixture's tuple rewriter intentionally recalculates whole packets. */
-        tunnelUpStreamPayload(fixture->ptc, packet_line, buf);
+        tunnelUpstreamPayload(fixture->ptc, packet_line, buf);
         CHECK(lineIsAlive(packet_line));
         /* The bounded engine fixture has only eight shared UDP PCBs. Retire
          * each accepted test flow in its real delivery callback before the
@@ -762,14 +762,14 @@ int main(void)
         f->prev->fnPayloadD = emit;
         f->next->fnInitU    = opened;
         f->next->fnPayloadU = payload;
-        f->next->fnFinU     = finishedLine;
+        f->next->fnFinishU  = finishedLine;
         tunnelBind(f->ptc, f->next);
         if (i == 1)
         {
             f->shift = tunnelCreate(NULL, 0, 0);
             CHECK(f->shift);
             f->shift->fnPayloadU = shiftedRequestedInput;
-            f->shift->fnPayloadD = tunnelDefaultDownStreamPayload;
+            f->shift->fnPayloadD = tunnelDefaultDownstreamPayload;
             tunnelBind(f->prev, f->shift);
             tunnelBind(f->shift, f->ptc);
             tunnel_t *path[] = {f->prev, f->shift, f->ptc, f->next};

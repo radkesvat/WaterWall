@@ -309,7 +309,7 @@ In packet mode:
 
 #### Response send and backpressure
 
-Responses always go back on the downstream path with `tunnelPrevDownStreamPayload()`.
+Responses always go back on the downstream path with `tunnelPrevDownstreamPayload()`.
 
 In stream mode:
 

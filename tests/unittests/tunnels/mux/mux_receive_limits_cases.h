@@ -157,9 +157,9 @@ static void caseReceiveMultipleVictims(bool kill_parent)
     {
         receivePressureFixture = &f;
 #ifdef MUX_OUTPUT_CLIENT
-        f.prev->fnFinD = pqDieDuringPressureClose;
+        f.prev->fnFinishD = pqDieDuringPressureClose;
 #else
-        f.next->fnFinU = pqDieDuringPressureClose;
+        f.next->fnFinishU = pqDieDuringPressureClose;
 #endif
     }
     lineRef(f.parent_l);
@@ -187,9 +187,9 @@ static void caseReceiveMultipleVictims(bool kill_parent)
     else
     {
 #ifdef MUX_OUTPUT_CLIENT
-        f.prev->fnFinD = twfPrevFinish;
+        f.prev->fnFinishD = twfPrevFinish;
 #else
-        f.next->fnFinU = twfNextFinish;
+        f.next->fnFinishU = twfNextFinish;
 #endif
         for (unsigned i = 1; i < 3; ++i)
         {
@@ -289,8 +289,8 @@ static void caseThousandsOfChildren(void)
         }
     }
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
-    f.prev->fnFinD                         = pqQuietBorrowedFinish;
-    f.next->fnFinU                 = pqQuietBorrowedFinish;
+    f.prev->fnFinishD                      = pqQuietBorrowedFinish;
+    f.next->fnFinishU                      = pqQuietBorrowedFinish;
     const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
     discard                       wloopRequestQuiesce(f.env.loop);
     pqQuiesce(f.mux, 0, shutdown);

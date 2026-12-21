@@ -60,10 +60,10 @@ static void runAcceptedMuxPauseCase(bool yield_first)
     local_idle_table_t *tables[1] = {NULL};
     ts->idle_tables               = tables;
     ts->initial_idle_timeout_ms = ts->active_idle_timeout_ms = 60000;
-    adapter->fnEstD                                          = tcplistenerTunnelDownStreamEst;
-    adapter->fnFinD                                          = tcplistenerTunnelDownStreamFinish;
-    adapter->fnPauseD                                        = tcplistenerTunnelDownStreamPause;
-    adapter->fnResumeD                                       = tcplistenerTunnelDownStreamResume;
+    adapter->fnEstD                                          = tcplistenerTunnelDownstreamEst;
+    adapter->fnFinishD                                       = tcplistenerTunnelDownstreamFinish;
+    adapter->fnPauseD                                        = tcplistenerTunnelDownstreamPause;
+    adapter->fnResumeD                                       = tcplistenerTunnelDownstreamResume;
     twf_trace_t trace                                        = {0};
     tunnel_t   *transport                                    = twfCreateNextTunnel(&trace);
     pressured_parent                                         = NULL;
@@ -78,11 +78,11 @@ static void runAcceptedMuxPauseCase(bool yield_first)
     line_t           *first_line = first->line;
     lineRef(first_line);
     twfRequire(pressured_parent != NULL && (wioGetEvents(first_io) & WW_READ), "first child failed to start");
-    tunnelPrevDownStreamPause(transport, pressured_parent);
+    tunnelPrevDownstreamPause(transport, pressured_parent);
     sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
     sbufWrite(buf, "A", 1);
     sbufSetLength(buf, 1);
-    tunnelNextUpStreamPayload(adapter, first_line, buf);
+    tunnelNextUpstreamPayload(adapter, first_line, buf);
     for (unsigned i = 0; i < 8 && (! first->read_paused || ! list_empty(&env.loop->deferred)); ++i)
         discard wloopProcessEvents(env.loop, 0);
     twfRequire(first->read_paused && ! (wioGetEvents(first_io) & WW_READ) && trace.next_payload == 0,
@@ -97,7 +97,7 @@ static void runAcceptedMuxPauseCase(bool yield_first)
     lineRef(second_line);
     if (yield_first)
     {
-        twfRequire(linePendingDispatchCount(second_line) != 0 && observed_read_starts == 0,
+        twfRequire(lineRunnableEventCount(second_line) != 0 && observed_read_starts == 0,
                    "first read preceded the yielded startup feedback");
         twfAdapterYieldFinish(&test);
     }
@@ -106,7 +106,7 @@ static void runAcceptedMuxPauseCase(bool yield_first)
     twfRequire(second->read_paused && observed_read_starts == 0 && ! (wioGetEvents(second_io) & WW_READ) &&
                    trace.next_init == 1 && trace.next_payload == 0,
                "listener started a read before inherited parent pressure settled");
-    tunnelPrevDownStreamResume(transport, pressured_parent);
+    tunnelPrevDownstreamResume(transport, pressured_parent);
     for (unsigned i = 0; i < 8 && (first->read_paused || second->read_paused); ++i)
         discard wloopProcessEvents(env.loop, 0);
     twfRequire(observed_read_starts == 1 && (wioGetEvents(second_io) & WW_READ) && trace.next_payload != 0,

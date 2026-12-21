@@ -61,22 +61,22 @@ typedef struct stripe_state_s
 
 struct stripe_line_s
 {
-    stripe_session_t     *session;
-    line_t               *line;
-    tunnel_t             *tunnel;
-    stripe_line_t        *pending_prev;
-    stripe_line_t        *pending_next;
-    local_idle_item_t    *deadline;
-    tunnel_feedback_t    *handoff; // Allocated only for parked output on this member.
-    splice_frame_reader_t reader;
-    uint8_t               intro[kStripeJoinSize];
-    uint16_t              intro_have;
-    uint16_t              index;
-    stripe_line_role_t    role;
-    bool                  pending;
-    bool                  paused;
-    bool                  client_join_pending;
-    bool                  retiring;
+    stripe_session_t       *session;
+    line_t                 *line;
+    tunnel_t               *tunnel;
+    stripe_line_t          *pending_prev;
+    stripe_line_t          *pending_next;
+    local_idle_item_t      *deadline;
+    tunnel_feedback_wait_t *handoff; // Allocated only for parked output on this member.
+    splice_frame_reader_t   reader;
+    uint8_t                 intro[kStripeJoinSize];
+    uint16_t                intro_have;
+    uint16_t                index;
+    stripe_line_role_t      role;
+    bool                    pending;
+    bool                    paused;
+    bool                    client_join_pending;
+    bool                    retiring;
 };
 
 typedef struct stripe_record_s
@@ -107,7 +107,7 @@ struct stripe_session_s
     local_idle_item_t          *drain_deadline;
     wloop_deferred_t            finish_deferred;
     wloop_deferred_t            pump_deferred;
-    tunnel_feedback_t           feedback;
+    tunnel_feedback_wait_t      feedback;
     uint64_t                    tx_accepted;
     uint64_t                    tx_offset;
     uint64_t                    tx_index;
@@ -448,7 +448,7 @@ static void stripeSend(stripe_session_t *s, unsigned index, sbuf_t *buf)
     const bool             upstream = output->owned_line_role == kStripeTransportLine;
     assert(! tunnelPayloadPending(line, upstream));
     // A small DATA record can still occupy an oversized pool allocation.
-    if (! tunnelPayloadFits(line, upstream, buf))
+    if (! tunnelPayloadFitsQueue(line, upstream, buf))
         buf = stripeCanonicalCopy(s, buf);
     output->transport_payload(s->tunnel, line, buf);
 }
@@ -644,10 +644,10 @@ static bool stripePendingJoin(stripe_session_t *s)
 // A write can queue pressure on another lane or a reply on the application.
 static line_t *stripePendingFeedback(stripe_session_t *s)
 {
-    if (s->application && tunnelDispatchHasFeedback(s->application))
+    if (s->application && tunnelDispatchHasRunnableEntries(s->application))
         return s->application;
     for (unsigned i = 0; i < s->count; ++i)
-        if (s->lanes[i] && tunnelDispatchHasFeedback(s->lanes[i]))
+        if (s->lanes[i] && tunnelDispatchHasRunnableEntries(s->lanes[i]))
             return s->lanes[i];
     return NULL;
 }
@@ -1037,7 +1037,7 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
             // The local parser remains attached until the wrapper retires
             // this original transport. Only the companion processes JOIN.
             ls->retiring = true;
-            discard pipeReplayUpStreamPayload(t, line, replay);
+            discard pipeReplayUpstreamPayload(t, line, replay);
         }
         else
         {

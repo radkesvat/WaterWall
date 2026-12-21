@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void preconnectserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
@@ -10,5 +10,5 @@ void preconnectserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
     {
         return;
     }
-    tunnelPrevDownStreamEst(t, l);
+    tunnelPrevDownstreamEst(t, l);
 }

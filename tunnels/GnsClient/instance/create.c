@@ -8,15 +8,15 @@ tunnel_t *gnsclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = gnsclientTunnelUpStreamInit;
-    t->fnPayloadU = gnsclientTunnelUpStreamPayload;
-    t->fnPauseU   = gnsclientTunnelUpStreamPause;
-    t->fnResumeU  = gnsclientTunnelUpStreamResume;
-    t->fnFinU     = gnsclientTunnelUpStreamFinish;
-    t->fnEstD     = gnsclientTunnelDownStreamEst;
-    t->fnPayloadD = gnsclientTunnelDownStreamPayload;
-    t->fnPauseD   = gnsclientTunnelDownStreamPause;
-    t->fnResumeD  = gnsclientTunnelDownStreamResume;
-    t->fnFinD     = gnsclientTunnelDownStreamFinish;
+    t->fnInitU    = gnsclientTunnelUpstreamInit;
+    t->fnPayloadU = gnsclientTunnelUpstreamPayload;
+    t->fnPauseU   = gnsclientTunnelUpstreamPause;
+    t->fnResumeU  = gnsclientTunnelUpstreamResume;
+    t->fnFinishU  = gnsclientTunnelUpstreamFinish;
+    t->fnEstD     = gnsclientTunnelDownstreamEst;
+    t->fnPayloadD = gnsclientTunnelDownstreamPayload;
+    t->fnPauseD   = gnsclientTunnelDownstreamPause;
+    t->fnResumeD  = gnsclientTunnelDownstreamResume;
+    t->fnFinishD  = gnsclientTunnelDownstreamFinish;
     return t;
 }

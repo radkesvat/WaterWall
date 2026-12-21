@@ -175,7 +175,7 @@ static fallback_replay_result_e fallbackReplayDispatch(fallback_replay_t *replay
     replay->dispatching        = true;
     /* The flow frame or task holds the line. An independent drain can
      * lose its slot even when other participants keep the line alive. */
-    tunnelUpStreamPayload(replay->branch, line, payload);
+    tunnelUpstreamPayload(replay->branch, line, payload);
     if (! lineCanStartWork(line, owner) || replay->branch == NULL)
         return kFallbackReplayGone;
     replay->dispatching = was_dispatching;
@@ -282,13 +282,13 @@ static fallback_replay_result_e waitForBranch(fallback_replay_t *replay, tunnel_
         tunnelBlockUpstreamPayload(owner, line);
         if (! replay->paused)
         {
-            tunnelPrevDownStreamPause(owner, line);
+            tunnelPrevDownstreamPause(owner, line);
             if (! lineCanStartWork(line, owner))
                 return kFallbackReplayGone;
         }
     }
     if (! replay->paused &&
-        ! tunnelAfterNextPayload(owner, line, true, &replay->writable, fallbackReplayDeferred, replay))
+        ! tunnelAfterNeighborGateClears(owner, line, true, &replay->writable, fallbackReplayDeferred, replay))
         return kFallbackReplayRefused;
     return kFallbackReplayOk;
 }
@@ -303,9 +303,9 @@ void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *
         return;
     }
     if (paused)
-        tunnelPrevDownStreamPause(owner, line);
+        tunnelPrevDownstreamPause(owner, line);
     else
-        tunnelPrevDownStreamResume(owner, line);
+        tunnelPrevDownstreamResume(owner, line);
 }
 
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
@@ -319,10 +319,10 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
     if (replay->startup || replay->dispatching)
         return kFallbackReplayOk;
 
-    if (replay->paused || tunnelDispatchHasFeedback(line) || tunnelNextPayloadBlocked(owner, line, true))
+    if (replay->paused || tunnelDispatchHasRunnableEntries(line) || tunnelNeighborPayloadBlocked(owner, line, true))
         return waitForBranch(replay, owner, line);
 
-    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), kTunnelPayloadHandoff);
+    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), kTunnelPayloadHandoffBytes);
     if (batch != NULL)
     {
         /* A split suffix is already due. Prevent a second delay timer. */
@@ -338,7 +338,7 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
     {
         replay->held = false;
         tunnelUnblockUpstreamPayload(owner, line);
-        tunnelPrevDownStreamResume(owner, line);
+        tunnelPrevDownstreamResume(owner, line);
         if (! lineCanStartWork(line, owner))
             return kFallbackReplayGone;
     }
@@ -375,7 +375,7 @@ void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line)
     {
         sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), UINT32_MAX);
         if (batch != NULL)
-            tunnelUpStreamPayload(replay->branch, line, batch);
+            tunnelUpstreamPayload(replay->branch, line, batch);
     }
 }
 

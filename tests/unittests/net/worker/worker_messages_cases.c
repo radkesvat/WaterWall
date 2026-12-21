@@ -34,7 +34,7 @@ static void batchForward(tunnel_t *peer, line_t *line)
 {
     batch_boundary_t *probe = tunnelGetState(peer->prev);
     require(probe->in_message, "idle same-direction forward was delayed");
-    tunnelPrevDownStreamPause(peer, line);
+    tunnelPrevDownstreamPause(peer, line);
 }
 
 static void batchFinish(tunnel_t *peer, line_t *line)
@@ -71,10 +71,10 @@ static void batchMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
     const unsigned index = probe->messages++;
     probe->in_message    = true;
     if (index == 0)
-        tunnelNextUpStreamInit(owner, probe->line);
+        tunnelNextUpstreamInit(owner, probe->line);
     else if (index == kWorkerMessageDrainBatchSize)
-        tunnelNextUpStreamPause(owner, probe->line);
-    require(probe->reversals == index / kWorkerMessageDrainBatchSize && linePendingDispatchCount(probe->line) == 1,
+        tunnelNextUpstreamPause(owner, probe->line);
+    require(probe->reversals == index / kWorkerMessageDrainBatchSize && lineRunnableEventCount(probe->line) == 1,
             "queued callback ran between worker messages");
     probe->in_message = false;
 }
@@ -82,7 +82,7 @@ static void batchMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
 static void batchNextRoot(void *userdata)
 {
     batch_boundary_t *probe = userdata;
-    require(probe->reversals == 1 && ! linePendingDispatchCount(probe->line),
+    require(probe->reversals == 1 && ! lineRunnableEventCount(probe->line),
             "first reversal missed the next independent callback");
     probe->next_root = true;
 }
@@ -96,7 +96,7 @@ void testWorkerMessageTunnelBoundary(void)
     owner->fnPauseD              = batchReverse;
     peer->fnInitU                = batchForward;
     peer->fnPauseU               = batchForward;
-    peer->fnFinU                 = batchFinish;
+    peer->fnFinishU              = batchFinish;
     tunnel_t         *slots[]    = {owner, peer};
     tunnel_chain_t   *chain      = twfChainCreate(slots, 2, false);
     batch_boundary_t *probe      = tunnelGetState(owner);
@@ -123,7 +123,7 @@ void testWorkerMessageTunnelBoundary(void)
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
     atomicStoreExplicit(&g_fail_wakeup_post, false, memory_order_release);
 #endif
-    require(wloopProcessEvents(loop, 0) >= 0 && probe->reversals == 2 && ! linePendingDispatchCount(probe->line),
+    require(wloopProcessEvents(loop, 0) >= 0 && probe->reversals == 2 && ! lineRunnableEventCount(probe->line),
             "retry did not settle the second reversal once");
     tunnelCloseFrom(owner, probe->line, NULL);
     twfReleaseObservedLine(probe->line);

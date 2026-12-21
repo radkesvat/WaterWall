@@ -1,6 +1,6 @@
 #include "internal.h"
 
-void trojanserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void trojanserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
 

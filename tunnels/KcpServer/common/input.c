@@ -15,7 +15,7 @@ bool kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
         kcpserverCarrierClose(carrier, true);
         return false;
     }
-    tunnelPrevDownStreamPayload(carrier->tunnel, carrier->line, packet);
+    tunnelPrevDownstreamPayload(carrier->tunnel, carrier->line, packet);
     return true;
 }
 

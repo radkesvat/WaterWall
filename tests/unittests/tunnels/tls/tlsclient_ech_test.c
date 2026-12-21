@@ -154,7 +154,7 @@ static void connectionStart(ech_fixture_t *f)
     f->inner_psk            = false;
     f->server_accepted      = false;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
-    tunnelNextUpStreamInit(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
     require(lineIsAlive(f->line) && f->hello != NULL, "ordinary Init failed to emit a ClientHello");
 }
 
@@ -224,7 +224,7 @@ static void feedServerOutput(ech_fixture_t *f)
             sbufWrite(f->server_hello, sbufGetRawPtr(record), sbufGetLength(record));
             sbufSetLength(f->server_hello, sbufGetLength(record));
         }
-        tunnelPrevDownStreamPayload(f->next, f->line, record);
+        tunnelPrevDownstreamPayload(f->next, f->line, record);
     }
 }
 
@@ -258,7 +258,7 @@ static void exchangePayload(ech_fixture_t *f)
     sbuf_t *payload = bufferpoolGetSmallBuffer(f->pools[0]);
     sbufWrite(payload, "ping", 4);
     sbufSetLength(payload, 4);
-    tunnelNextUpStreamPayload(f->prev, f->line, payload);
+    tunnelNextUpstreamPayload(f->prev, f->line, payload);
     uint8_t received[4];
     require(SSL_read(f->server, received, sizeof(received)) == sizeof(received) &&
                 memoryCompare(received, "ping", sizeof(received)) == 0,
@@ -439,9 +439,9 @@ static void fixtureSetup(ech_fixture_t *f, bool correct_keys, bool secret_certif
     tunnelBind(f->tls, f->next);
     f->next->fnInitU    = nextInit;
     f->next->fnPayloadU = nextPayload;
-    f->next->fnFinU     = nextFinish;
+    f->next->fnFinishU  = nextFinish;
     f->prev->fnPayloadD = prevPayload;
-    f->prev->fnFinD     = prevFinish;
+    f->prev->fnFinishD  = prevFinish;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
     f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
     f->prev->fnPauseD   = nextFinish;
@@ -578,7 +578,7 @@ static void testRejected(bool correct_keys, bool verify)
     sbuf_t *pending = bufferpoolGetSmallBuffer(f.pools[0]);
     sbufWrite(pending, "ping", 4);
     sbufSetLength(pending, 4);
-    tunnelNextUpStreamPayload(f.prev, f.line, pending);
+    tunnelNextUpstreamPayload(f.prev, f.line, pending);
     require(! handshake(&f) && ! lineIsAlive(f.line) && f.plaintext_bytes == 0 && f.init_count == 1,
             "rejected ECH leaked application data or silently retried a cleartext connection");
     if (correct_keys)

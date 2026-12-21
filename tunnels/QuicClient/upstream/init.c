@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void quicclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void quicclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicBeginLineInit(t, l);
     if (context == NULL)
@@ -10,6 +10,6 @@ void quicclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     /* The new next-side line has independent ownership from the caller. */
-    tunnelNextUpStreamInit(t, quicNextLine(context));
+    tunnelNextUpstreamInit(t, quicNextLine(context));
     quicCompleteLineInit(context);
 }

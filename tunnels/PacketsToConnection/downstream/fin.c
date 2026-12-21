@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void ptcTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     if (UNLIKELY(tunnelchainIsWorkerPacketLine(t->chain, l)))
     {

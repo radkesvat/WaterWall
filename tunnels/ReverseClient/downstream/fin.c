@@ -1,6 +1,6 @@
 #include "structure.h"
 
-void reverseclientTunnelDownStreamFinish(tunnel_t *t, line_t *line)
+void reverseclientTunnelDownstreamFinish(tunnel_t *t, line_t *line)
 {
     reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(line, t))->pair;
     reverseclientClosePair(

@@ -167,10 +167,10 @@ static void testPeerWindowDefaults(void)
 
 static void clientInit(est_fixture_t *f, line_t *l)
 {
-    tunnelPrevDownStreamEst(f->next, l);
-    tunnelPrevDownStreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
     twfRequire(f->est_count == 0 && f->up_len == 0, "reverse Est interrupted carrier Init");
-    tunnelNextUpStreamPayload(f->prev, l, estBytes(l, "tail", 4));
+    tunnelNextUpstreamPayload(f->prev, l, estBytes(l, "tail", 4));
 }
 
 static int  startup_delta;
@@ -188,8 +188,8 @@ static void fillStartup(est_fixture_t *f, line_t *l)
         sbuf_t        *buf    = sbufCreateWithPadding(length, 0);
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 'a', length);
-        tunnelNextUpStreamPayload(f->prev, l, buf);
-        twfRequire(lineCanStartWork(l, f->node) && linePendingDispatchCount(l) == i + 1,
+        tunnelNextUpstreamPayload(f->prev, l, buf);
+        twfRequire(lineCanStartWork(l, f->node) && lineRunnableEventCount(l) == i + 1,
                    "RTMP startup input bypassed the FIFO or closed the session during Init");
     }
     twfRequire(f->up_len == 0 && lineIsAlive(l), "RTMP started or retired inside carrier Init");
@@ -208,13 +208,13 @@ static void testClientStartupLimits(void)
             f.on_init          = fillStartup;
             f.next->fnPayloadU = countClientWire;
             f.prev->fnPauseD   = estPause;
-            tunnelNextUpStreamInit(f.prev, f.line);
+            tunnelNextUpstreamInit(f.prev, f.line);
             // The handshake runs before queued input reaches the session.
             // An entry burst needs multiple turns to reach its last byte.
             twfRequire(f.up_len == 1537, "queued startup bytes prevented the initial handshake");
-            for (unsigned turn = 0; turn < 17 && linePendingDispatchCount(f.line) != 0; ++turn)
+            for (unsigned turn = 0; turn < 17 && lineRunnableEventCount(f.line) != 0; ++turn)
                 discard wloopProcessEvents(f.env.loop, 0);
-            twfRequire(linePendingDispatchCount(f.line) == 0, "RTMP startup did not drain its FIFO");
+            twfRequire(lineRunnableEventCount(f.line) == 0, "RTMP startup did not drain its FIFO");
             if (startup_delta > 0)
                 twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == 1,
                            "RTMP startup overflow did not close both sides on delivery");
@@ -238,15 +238,15 @@ static void testClientStartupPressure(void)
     f.prev->fnPauseD   = estPause;
     f.prev->fnResumeD  = countResume;
     resumes            = 0;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     twfRequire(f.init_count == 1 && f.up_len == 1537 && f.est_count == 2, "client started carrier incorrectly");
     twfRequire(f.pause_count == 1 && resumes == 0, "retained startup bytes did not hold the application producer");
     twfRequire(wloopNTimers(f.env.loop) == 1, "client setup timer is missing");
 
-    tunnelPrevDownStreamPause(f.next, f.line);
-    tunnelPrevDownStreamPause(f.next, f.line);
-    tunnelPrevDownStreamResume(f.next, f.line);
-    tunnelPrevDownStreamEst(f.next, f.line);
+    tunnelPrevDownstreamPause(f.next, f.line);
+    tunnelPrevDownstreamPause(f.next, f.line);
+    tunnelPrevDownstreamResume(f.next, f.line);
+    tunnelPrevDownstreamEst(f.next, f.line);
     twfRequire(f.pause_count == 1 && resumes == 0, "carrier signals cleared the local hold");
     twfRequire(f.est_count == 3 && f.up_len == 1537 && wloopNTimers(f.env.loop) == 1,
                "repeated Est restarted RTMP startup");
@@ -266,7 +266,7 @@ static void testClientFinishFromEst(void)
     f.on_init          = clientInit;
     f.on_est           = ownerFinish;
     f.next->fnPayloadU = countClientWire;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     twfRequire(f.est_count == 1 && f.up_len == 1537,
                "the first client handshake was withheld for Est or repeated after close");
     twfRequire(f.up_finish_count == 1 && f.down_finish_count == 0, "Finish went back toward the owner");
@@ -281,14 +281,14 @@ static void testSetupRefusal(void)
         node_t        metadata;
         setupFixture(&f, &metadata, server != 0);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         twfRequire(! lineIsAlive(f.line) && f.init_count == 0 && f.down_finish_count == 1,
                    "RTMP opened a stream on an incompatible application offer");
         destroyFixture(&f, &metadata);
 
         setupFixture(&f, &metadata, server != 0);
         wloopQuiesceNormalWork(f.env.loop);
-        tunnelNextUpStreamInit(f.prev, f.line);
+        tunnelNextUpstreamInit(f.prev, f.line);
         twfRequire(! lineIsAlive(f.line) && f.init_count == 0 && f.down_finish_count == 1,
                    "setup timer refusal left an RTMP session or notified an unopened peer");
         destroyFixture(&f, &metadata);
@@ -299,7 +299,7 @@ static void testSetupRefusal(void)
     setupFixture(&f, &metadata, false);
     f.on_init          = nextFinish;
     f.next->fnPayloadU = countClientWire;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     twfRequire(! lineIsAlive(f.line) && f.up_len == 0 && f.up_finish_count == 0 && f.down_finish_count == 1,
                "RTMP handshake or Finish reached a carrier that closed in Init");
     destroyFixture(&f, &metadata);
@@ -312,7 +312,7 @@ static void testClientFinishFromCarrierPayload(void)
     setupFixture(&f, &metadata, false);
     f.next->fnPayloadU = countClientWire;
     f.on_up            = nextFinish;
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     twfRequire(f.init_count == 1 && f.up_len == 1537 && ! lineIsAlive(f.line),
                "borrowed session survived close from a carrier callback");
     twfRequire(f.up_finish_count == 0 && f.down_finish_count == 1, "Finish went back toward the carrier");
@@ -324,9 +324,9 @@ static void testServerDelayedInit(void)
     est_fixture_t f;
     node_t        metadata;
     setupFixture(&f, &metadata, true);
-    tunnelNextUpStreamInit(f.prev, f.line);
+    tunnelNextUpstreamInit(f.prev, f.line);
     const uint8_t fragment[] = {3, 0, 0};
-    tunnelNextUpStreamPayload(f.prev, f.line, estBytes(f.line, fragment, sizeof(fragment)));
+    tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, fragment, sizeof(fragment)));
     twfRequire(f.init_count == 0 && f.est_count == 0 && f.up_len == 0 && f.down_len == 0,
                "incomplete handshake admitted the backend");
     twfRequire(wloopNTimers(f.env.loop) == 1, "server setup timer is missing");
@@ -385,7 +385,7 @@ static void exchangeWithPeer(rtmp_peer_fixture_t *fixture, TunnelFlowRoutinePayl
 static void pauseAfterDecodedPayload(est_fixture_t *f, line_t *l)
 {
     f->on_down = NULL;
-    tunnelNextUpStreamPause(f->prev, l);
+    tunnelNextUpstreamPause(f->prev, l);
 }
 
 static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
@@ -399,9 +399,9 @@ static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
     f->next->fnPayloadU = capturePeerInput;
     f->next->fnResumeU  = countResume;
     resumes             = 0;
-    tunnelNextUpStreamInit(f->prev, f->line);
-    tunnelPrevDownStreamEst(f->next, f->line);
-    exchangeWithPeer(fixture, tunnelDownStreamPayload);
+    tunnelNextUpstreamInit(f->prev, f->line);
+    tunnelPrevDownstreamEst(f->next, f->line);
+    exchangeWithPeer(fixture, tunnelDownstreamPayload);
     twfRequire(rtmpSessionIsActive(fixture->peer) && ! wloopNTimers(f->env.loop), "client did not reach active state");
 }
 
@@ -419,11 +419,11 @@ static void testClientBatchesDefaultBlock(void)
      * one-byte continuation headers all fit alongside the block in one carrier buffer. */
     const size_t   wire_size = sizeof(block) + 16 + 12 + 4;
     const unsigned before    = fixture.carrier_writes;
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, block, sizeof(block)));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, block, sizeof(block)));
     twfRequire(lineIsAlive(f->line) && fixture.carrier_writes == before + 1 &&
                    rtmpSessionPendingRx(fixture.peer) == wire_size,
                "default RTMP block did not reach the carrier in one handoff");
-    exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+    exchangeWithPeer(&fixture, tunnelDownstreamPayload);
     twfRequire(lineIsAlive(f->line) && rtmpSessionTakePlain(fixture.peer, decoded, sizeof(decoded)) == sizeof(block) &&
                    memcmp(decoded, block, sizeof(block)) == 0 && rtmpSessionPeekPlain(fixture.peer) == 0,
                "batched RTMP chunks changed or duplicated application bytes");
@@ -435,7 +435,7 @@ static void testClientBatchesDefaultBlock(void)
 static void pauseOnLastWireWrite(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     capturePeerInput(t, l, buf);
-    tunnelPrevDownStreamPause(t, l);
+    tunnelPrevDownstreamPause(t, l);
 }
 
 static void testLastWireWritePressure(void)
@@ -449,16 +449,16 @@ static void testLastWireWritePressure(void)
         f->prev->fnPauseD   = estPause;
         f->prev->fnResumeD  = countResume;
         f->next->fnPayloadU = pauseOnLastWireWrite;
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "last", 4));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "last", 4));
         twfRequire(f->pause_count == 1 && resumes == 0, "last RTMP chunk transiently resumed the producer");
         if (early)
-            tunnelPrevDownStreamResume(f->next, f->line);
+            tunnelPrevDownstreamResume(f->next, f->line);
         twfRequire(resumes == 0, "carrier cleared the local feedback hold");
         discard wloopProcessEvents(f->env.loop, 0);
         twfRequire(resumes == early, "feedback turn cleared a live carrier hold or stranded the producer");
         if (! early)
-            tunnelPrevDownStreamResume(f->next, f->line);
-        exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            tunnelPrevDownstreamResume(f->next, f->line);
+        exchangeWithPeer(&fixture, tunnelDownstreamPayload);
         uint8_t bytes[4];
         twfRequire(f->pause_count == 1 && resumes == 1 &&
                        rtmpSessionTakePlain(fixture.peer, bytes, sizeof(bytes)) == sizeof(bytes) &&
@@ -482,15 +482,15 @@ static void testBlockedWire(void)
         f->prev->fnResumeD    = countResume;
         const unsigned before = fixture.carrier_writes;
         tunnelBlockUpstreamPayload(f->next, f->line);
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
         discard wloopProcessEvents(f->env.loop, 0);
         twfRequire(f->pause_count == 1 && resumes == 0 && fixture.carrier_writes == before &&
-                       tunnelPayloadPending(f->line, true) && ! tunnelDispatchHasFeedback(f->line),
+                       tunnelPayloadPending(f->line, true) && ! tunnelDispatchHasRunnableEntries(f->line),
                    "RTMP released the producer with its last wire chunk parked");
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
         const uint8_t reply = 7;
         twfRequire(rtmpSessionQueuePlain(fixture.peer, &reply, 1), "could not queue a peer reply");
-        exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+        exchangeWithPeer(&fixture, tunnelDownstreamPayload);
         twfRequire(f->down_len == 1 && f->down[0] == reply && resumes == 0 && list_empty(&f->env.loop->deferred),
                    "a blocked wire handoff polled or stopped reverse traffic");
         if (finish)
@@ -502,12 +502,12 @@ static void testBlockedWire(void)
         {
             f->next->fnPayloadU = pauseOnLastWireWrite;
             tunnelUnblockUpstreamPayload(f->next, f->line);
-            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            exchangeWithPeer(&fixture, tunnelDownstreamPayload);
             twfRequire(resumes == 0 && fixture.carrier_writes == before + 1,
                        "wire backlog overtook the first chunk's Pause");
             f->next->fnPayloadU = capturePeerInput;
-            tunnelPrevDownStreamResume(f->next, f->line);
-            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            tunnelPrevDownstreamResume(f->next, f->line);
+            exchangeWithPeer(&fixture, tunnelDownstreamPayload);
             uint8_t a, b;
             twfRequire(resumes == 1 && fixture.carrier_writes == before + 2 &&
                            rtmpSessionTakePlain(fixture.peer, &a, 1) == 1 && a == 'a' &&
@@ -530,12 +530,12 @@ static void testApplicationFinishBeforePump(void)
         est_fixture_t *f   = &fixture.flow;
         f->prev->fnPauseD  = estPause;
         f->prev->fnResumeD = countResume;
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
         if (blocked == 1)
-            tunnelPrevDownStreamPause(f->next, f->line);
+            tunnelPrevDownstreamPause(f->next, f->line);
         if (blocked == 2)
             tunnelBlockUpstreamPayload(f->next, f->line);
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
         twfRequire(! list_empty(&f->env.loop->deferred), "fixture lost the final RTMP replay turn");
         ownerFinish(f, f->line);
         bool progress;
@@ -573,7 +573,7 @@ static void replenishOnResume(tunnel_t *t, line_t *l)
         replenish_requests_stop = false;
         twfRequire(wloopRequestQuiesce(f->env.loop), "could not request stop from the synchronous producer");
     }
-    tunnelNextUpStreamPayload(f->prev, l, estBytes(l, replenish_block, replenish_size));
+    tunnelNextUpstreamPayload(f->prev, l, estBytes(l, replenish_block, replenish_size));
 }
 
 static void failDuringPumpOutput(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -585,7 +585,7 @@ static void failDuringPumpOutput(tunnel_t *t, line_t *l, sbuf_t *buf)
     const uint32_t length = 1024 * 1024 + 1;
     sbuf_t        *large  = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
     sbufSetLength(large, length);
-    tunnelNextUpStreamPayload(f->prev, l, large);
+    tunnelNextUpstreamPayload(f->prev, l, large);
     twfRequire(! lineCanStartWork(l, f->node) && f->up_finish_count == 0 && f->down_finish_count == 0,
                "local RTMP failure did not precede the queued Finish callbacks");
 }
@@ -600,7 +600,7 @@ static void testInlineFailureDuringPump(void)
     replenish_size          = 1;
     replenish_remaining     = 1;
     replenish_requests_stop = false;
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "x", 1));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "x", 1));
     f->next->fnPayloadU = failDuringPumpOutput;
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(! lineIsAlive(f->line) && f->up_finish_count == 1 && f->down_finish_count == 1 &&
@@ -630,7 +630,7 @@ static void testReplenishingProducerYields(void)
         replenish_requests_stop = ending == kStopPending;
 
         const uint8_t byte = 0x36;
-        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, &byte, 1));
+        tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, &byte, 1));
         twfRequire(replenish_remaining == 256 && ! list_empty(&f->env.loop->deferred),
                    "producer resumed before the final wire write's feedback turn");
         discard wloopProcessEvents(f->env.loop, 0);
@@ -639,7 +639,7 @@ static void testReplenishingProducerYields(void)
         const unsigned pending = replenish_remaining;
         if (ending == kComplete)
         {
-            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            exchangeWithPeer(&fixture, tunnelDownstreamPayload);
             twfRequire(replenish_remaining == 0, "later turns did not resume the retained pump work");
             unsigned received = 0;
             uint8_t  decoded;
@@ -678,11 +678,11 @@ static void testClientApplicationPause(void)
     startClient(&fixture, &metadata);
     const uint8_t upload  = 0xfe;
     const uint8_t reply[] = {0x00, 0xff};
-    tunnelNextUpStreamPause(f->prev, f->line);
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, &upload, 1));
+    tunnelNextUpstreamPause(f->prev, f->line);
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, &upload, 1));
     for (size_t i = 0; i < sizeof(reply); ++i)
         twfRequire(rtmpSessionQueuePlain(fixture.peer, reply + i, 1), "could not queue in-flight peer replies");
-    exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+    exchangeWithPeer(&fixture, tunnelDownstreamPayload);
     uint8_t received;
     twfRequire(rtmpSessionTakePlain(fixture.peer, &received, 1) == 1 && received == upload,
                "client failed to send application bytes with available credit");
@@ -690,11 +690,11 @@ static void testClientApplicationPause(void)
                "a sendable upload released the carrier hold or delivered paused application bytes");
 
     f->on_down = pauseAfterDecodedPayload;
-    tunnelNextUpStreamResume(f->prev, f->line);
+    tunnelNextUpstreamResume(f->prev, f->line);
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(f->down_len == 1 && f->down[0] == reply[0] && f->pause_count == 2 && resumes == 1,
                "client failed to honor application Pause from inside the first decoded payload");
-    tunnelNextUpStreamResume(f->prev, f->line);
+    tunnelNextUpstreamResume(f->prev, f->line);
     twfRequire(resumes == 2 && f->down_len == sizeof(reply) && memcmp(f->down, reply, sizeof(reply)) == 0,
                "client failed to release the remaining decoded bytes in order");
     ownerFinish(f, f->line);
@@ -707,10 +707,10 @@ static void testClientApplicationPause(void)
 static void restoreBothHolds(void *userdata)
 {
     est_fixture_t *f = userdata;
-    tunnelNextUpStreamResume(f->prev, f->line);
-    tunnelPrevDownStreamResume(f->next, f->line);
-    tunnelNextUpStreamPause(f->prev, f->line);
-    tunnelPrevDownStreamPause(f->next, f->line);
+    tunnelNextUpstreamResume(f->prev, f->line);
+    tunnelPrevDownstreamResume(f->next, f->line);
+    tunnelNextUpstreamPause(f->prev, f->line);
+    tunnelPrevDownstreamPause(f->next, f->line);
 }
 
 static void testResumeRevokedDuringBatch(void)
@@ -721,18 +721,18 @@ static void testResumeRevokedDuringBatch(void)
     est_fixture_t *f   = &fixture.flow;
     f->prev->fnPauseD  = estPause;
     f->prev->fnResumeD = countResume;
-    tunnelNextUpStreamPause(f->prev, f->line);
-    tunnelPrevDownStreamPause(f->next, f->line);
+    tunnelNextUpstreamPause(f->prev, f->line);
+    tunnelPrevDownstreamPause(f->next, f->line);
     const uint8_t held = 0x37;
     twfRequire(rtmpSessionQueuePlain(fixture.peer, &held, 1), "could not queue a paused reply");
-    exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+    exchangeWithPeer(&fixture, tunnelDownstreamPayload);
     wloop_deferred_t wake = {0};
     twfRequire(wloopDefer(f->env.loop, &wake, restoreBothHolds, f), "could not schedule RTMP pressure changes");
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(! wloopDeferPending(&wake) && resumes == 0 && f->pause_count == 2 && f->down_len == 0,
                "a transient Resume released a producer or a held record");
-    tunnelNextUpStreamResume(f->prev, f->line);
-    tunnelPrevDownStreamResume(f->next, f->line);
+    tunnelNextUpstreamResume(f->prev, f->line);
+    tunnelPrevDownstreamResume(f->next, f->line);
     twfRequire(resumes == 2 && f->down_len == 1 && f->down[0] == held, "stable Resume left held work");
     ownerFinish(f, f->line);
     rtmpSessionDestroy(fixture.peer);
@@ -760,13 +760,13 @@ static void testHighWaterDuringFeedback(void)
         used += n;
         if (i == 1)
         {
-            tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, wire, used));
+            tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, wire, used));
             twfRequire(f->down_len == 1 && ! list_empty(&f->env.loop->deferred),
                        "first reply did not leave the second behind feedback");
             used = 0;
         }
     }
-    tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, wire, used));
+    tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, wire, used));
     memoryFree(wire);
     twfRequire(f->pause_count == 1 && f->down_len == 1, "deferred pump failed to stop a full carrier queue");
     ownerFinish(f, f->line);
@@ -778,7 +778,7 @@ static void testHighWaterDuringFeedback(void)
 static void injectEmptyCarrierPayload(est_fixture_t *f, line_t *l)
 {
     const uint8_t unused = 0;
-    tunnelNextUpStreamPayload(f->prev, l, estBytes(l, &unused, 0));
+    tunnelNextUpstreamPayload(f->prev, l, estBytes(l, &unused, 0));
 }
 
 static void initSynchronousBackend(est_fixture_t *f, line_t *l)
@@ -786,11 +786,11 @@ static void initSynchronousBackend(est_fixture_t *f, line_t *l)
     rtmp_peer_fixture_t *startup = (rtmp_peer_fixture_t *) f;
     startup->in_backend_init     = true;
     twfRequire(f->init_count == 1 && f->est_count == 0, "server entered backend twice or after transport Est");
-    tunnelPrevDownStreamEst(f->next, l);
-    tunnelPrevDownStreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
+    tunnelPrevDownstreamEst(f->next, l);
     twfRequire(f->est_count == 0, "backend Est interrupted the backend Init handler");
     twfRequire(f->pause_count == 0, "nested carrier input sent Pause before backend Init returned");
-    tunnelPrevDownStreamPayload(f->next, l, estBytes(l, backend_banner, sizeof(backend_banner)));
+    tunnelPrevDownstreamPayload(f->next, l, estBytes(l, backend_banner, sizeof(backend_banner)));
     startup->in_backend_init = false;
 }
 
@@ -808,8 +808,8 @@ static void initServer(rtmp_peer_fixture_t *startup, node_t *metadata, est_injec
     f->on_est           = injectEmptyCarrierPayload;
     resumes             = 0;
 
-    tunnelNextUpStreamInit(f->prev, f->line);
-    tunnelNextUpStreamPause(f->prev, f->line);
+    tunnelNextUpstreamInit(f->prev, f->line);
+    tunnelNextUpstreamPause(f->prev, f->line);
     twfRequire(f->init_count == 0 && f->pause_count == 0, "startup pressure reached the backend before Init");
 }
 
@@ -817,15 +817,15 @@ static void startServer(rtmp_peer_fixture_t *startup, node_t *metadata)
 {
     est_fixture_t *f = &startup->flow;
     initServer(startup, metadata, initSynchronousBackend);
-    exchangeWithPeer(startup, tunnelUpStreamPayload);
+    exchangeWithPeer(startup, tunnelUpstreamPayload);
     uint8_t received[sizeof(backend_banner)];
     twfRequire(lineIsAlive(f->line) && f->est_count == 2 && rtmpSessionIsActive(startup->peer) &&
                    rtmpSessionPeekPlain(startup->peer) == 0,
                "carrier hold blocked publication or released the backend Init banner early");
     twfRequire(f->pause_count == 1 && resumes == 0, "server did not retain the carrier's hold");
     twfRequire(wloopNTimers(f->env.loop) == 0, "active, drained server left a setup or send timer");
-    tunnelNextUpStreamResume(f->prev, f->line);
-    exchangeWithPeer(startup, tunnelUpStreamPayload);
+    tunnelNextUpstreamResume(f->prev, f->line);
+    exchangeWithPeer(startup, tunnelUpstreamPayload);
     twfRequire(rtmpSessionTakePlain(startup->peer, received, sizeof(received)) == sizeof(received) &&
                    memoryCompare(received, backend_banner, sizeof(received)) == 0,
                "server did not transfer the exact backend Init banner after Resume");
@@ -853,7 +853,7 @@ static void testServerRequestBeforeBackendEst(void)
     est_fixture_t       *f = &fixture.flow;
     initServer(&fixture, &metadata, NULL);
     twfRequire(rtmpSessionQueuePlain(fixture.peer, request, sizeof(request)), "could not queue the early request");
-    exchangeWithPeer(&fixture, tunnelUpStreamPayload);
+    exchangeWithPeer(&fixture, tunnelUpstreamPayload);
     twfRequire(rtmpSessionIsActive(fixture.peer) && f->init_count == 1 && f->est_count == 0 &&
                    f->up_len == sizeof(request) && memcmp(f->up, request, sizeof(request)) == 0,
                "server did not deliver the first request without a backend Est");
@@ -862,17 +862,17 @@ static void testServerRequestBeforeBackendEst(void)
     now_us += UINT64_C(11000000);
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line), "server expired an active session without a backend Est");
-    tunnelNextUpStreamResume(f->prev, f->line);
-    tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, backend_banner, sizeof(backend_banner)));
-    exchangeWithPeer(&fixture, tunnelUpStreamPayload);
+    tunnelNextUpstreamResume(f->prev, f->line);
+    tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, backend_banner, sizeof(backend_banner)));
+    exchangeWithPeer(&fixture, tunnelUpstreamPayload);
     uint8_t reply[sizeof(backend_banner)];
     twfRequire(rtmpSessionTakePlain(fixture.peer, reply, sizeof(reply)) == sizeof(reply) &&
                    memcmp(reply, backend_banner, sizeof(reply)) == 0,
                "server waited for backend Est before sending its response");
 
-    tunnelPrevDownStreamEst(f->next, f->line);
-    tunnelPrevDownStreamEst(f->next, f->line);
-    exchangeWithPeer(&fixture, tunnelUpStreamPayload);
+    tunnelPrevDownstreamEst(f->next, f->line);
+    tunnelPrevDownstreamEst(f->next, f->line);
+    exchangeWithPeer(&fixture, tunnelUpstreamPayload);
     twfRequire(lineIsAlive(f->line) && f->est_count == 2 && f->init_count == 1 && f->up_len == sizeof(request) &&
                    rtmpSessionIsActive(fixture.peer) && wloopNTimers(f->env.loop) == 0,
                "late or repeated Est restarted the publication or lost a transport notification");
@@ -887,7 +887,7 @@ static void testServerFinishFromBackendInit(void)
     node_t              metadata;
     est_fixture_t      *f = &fixture.flow;
     initServer(&fixture, &metadata, nextFinish);
-    exchangeWithPeer(&fixture, tunnelUpStreamPayload);
+    exchangeWithPeer(&fixture, tunnelUpstreamPayload);
 
     bool progress;
     do
@@ -913,7 +913,7 @@ static void testServerSendDeadline(void)
      * Fill the advertised 256 KiB window, then leave an accepted local tail. */
     for (unsigned i = 0; i < 40; ++i)
     {
-        tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
+        tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
         discard wloopProcessEvents(f->env.loop, 0);
         twfRequire(lineIsAlive(f->line), "send credit or test queue failed before the stall");
     }
@@ -921,7 +921,7 @@ static void testServerSendDeadline(void)
                "credit stall did not hold the producer and arm its deadline");
 
     now_us += UINT64_C(15000000);
-    tunnelPrevDownStreamEst(f->next, f->line);
+    tunnelPrevDownstreamEst(f->next, f->line);
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line), "send deadline expired early");
     now_us += UINT64_C(15001000);
@@ -945,14 +945,14 @@ static void testCarrierPressureAcrossReverseWrites(void)
     f->prev->fnPauseD                      = estPause;
     f->prev->fnResumeD                     = countResume;
     f->pause_count = resumes = 0;
-    tunnelPrevDownStreamPause(f->next, f->line);
+    tunnelPrevDownstreamPause(f->next, f->line);
     static const uint8_t block[8192] = {0x42};
-    tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, block, 1));
+    tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, block, 1));
     twfRequire(f->pause_count == 1 && resumes == 0, "sendable reverse byte reopened paused carrier");
 
     for (unsigned i = 0; i < 40; ++i)
     {
-        tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
+        tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
         discard wloopProcessEvents(f->env.loop, 0);
     }
     twfRequire(lineIsAlive(f->line) && f->pause_count == 1 && resumes == 1,
@@ -969,7 +969,7 @@ static void testCarrierPressureAcrossReverseWrites(void)
         size_t  n;
         while ((n = rtmpSessionTakeWire(startup.peer, wire, sizeof(wire), NULL)) != 0)
         {
-            tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, wire, n));
+            tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, wire, n));
             twfRequire(lineIsAlive(f->line), "server closed during credit exchange");
             progress = true;
         }
@@ -989,7 +989,7 @@ static void testCarrierPressureAcrossReverseWrites(void)
     twfRequire(received == 1 + 40 * sizeof(block) && f->pause_count == 2 && resumes == 1,
                "credit recovery did not drain the tail and restore carrier pressure");
     twfRequire(f->up_len == 0, "credit reads sent data to the paused application");
-    tunnelPrevDownStreamResume(f->next, f->line);
+    tunnelPrevDownstreamResume(f->next, f->line);
     twfRequire(resumes == 2 && f->up_len == sizeof(held) && memcmp(f->up, held, sizeof(held)) == 0,
                "application Resume did not release buffered receive data");
     nextFinish(f, f->line);
@@ -1030,18 +1030,18 @@ static void checkReceiveClose(bool server, receive_close_t close, bool finish_du
     else
         startClient(&startup, &metadata);
     est_fixture_t           *f        = &startup.flow;
-    TunnelFlowRoutinePayload receive  = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    TunnelFlowRoutinePayload receive  = server ? tunnelUpstreamPayload : tunnelDownstreamPayload;
     const size_t            *received = server ? &f->up_len : &f->down_len;
     const uint8_t           *bytes    = server ? f->up : f->down;
     if (server)
     {
-        f->next->fnFinU = finishAfterDecodedTail;
+        f->next->fnFinishU = finishAfterDecodedTail;
         if (finish_during_delivery)
             f->on_up = nextFinish;
     }
     else
     {
-        f->prev->fnFinD = finishAfterDecodedTail;
+        f->prev->fnFinishD = finishAfterDecodedTail;
         if (finish_during_delivery)
             f->on_down = ownerFinish;
     }
@@ -1061,9 +1061,9 @@ static void checkReceiveClose(bool server, receive_close_t close, bool finish_du
     if (close != kEofInSeparateRead)
     {
         if (server)
-            tunnelPrevDownStreamPause(f->next, f->line);
+            tunnelPrevDownstreamPause(f->next, f->line);
         else
-            tunnelNextUpStreamPause(f->prev, f->line);
+            tunnelNextUpstreamPause(f->prev, f->line);
     }
     if (close == kEofWithFinalData)
     {
@@ -1115,8 +1115,8 @@ static void replenishTerminalInput(est_fixture_t *f, line_t *l)
 {
     const uint8_t byte = 0xff;
     /* Both directions are closed to producers before any final handoff. */
-    tunnelNextUpStreamPayload(f->prev, l, estBytes(l, &byte, 1));
-    tunnelPrevDownStreamPayload(f->next, l, estBytes(l, &byte, 1));
+    tunnelNextUpstreamPayload(f->prev, l, estBytes(l, &byte, 1));
+    tunnelPrevDownstreamPayload(f->next, l, estBytes(l, &byte, 1));
 }
 
 static size_t accepted_batch_bytes;
@@ -1157,7 +1157,7 @@ static size_t encodeReceiveRecords(rtmp_session_t *peer, uint8_t *wire, size_t c
 static void queueFinalRecord(est_fixture_t *f, line_t *l)
 {
     rtmp_peer_fixture_t     *fixture = (rtmp_peer_fixture_t *) f;
-    TunnelFlowRoutinePayload receive = f->on_up != NULL ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    TunnelFlowRoutinePayload receive = f->on_up != NULL ? tunnelUpstreamPayload : tunnelDownstreamPayload;
     f->on_up = f->on_down = NULL;
     uint8_t      last, wire[64];
     const size_t n = encodeReceiveRecords(fixture->peer, wire, sizeof(wire) - sizeof(eof), &last, 0, 1);
@@ -1188,14 +1188,14 @@ static void testPeerCloseAtPumpLimit(void)
         uint8_t      expected[65], wire[2048];
         const size_t n                   = encodeReceiveRecords(fixture.peer, wire, sizeof(wire), expected, 0, 64);
         expected[64]                     = expected[0];
-        TunnelFlowRoutinePayload receive = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+        TunnelFlowRoutinePayload receive = server ? tunnelUpstreamPayload : tunnelDownstreamPayload;
         receive(f->node, f->line, estBytes(f->line, wire, n));
         twfRequire((server ? f->up_len : f->down_len) == 1, "decoded records overran the feedback boundary");
         discard wloopProcessEvents(f->env.loop, 0);
         if (lineIsAlive(f->line))
         {
             /* A reverse write before a deferred close used to discard the final decoded record. */
-            TunnelFlowRoutinePayload reverse = server ? tunnelDownStreamPayload : tunnelUpStreamPayload;
+            TunnelFlowRoutinePayload reverse = server ? tunnelDownstreamPayload : tunnelUpstreamPayload;
             reverse(f->node, f->line, estBytes(f->line, "x", 1));
         }
         twfRequire((server ? f->up_len : f->down_len) == sizeof(expected) &&
@@ -1221,7 +1221,7 @@ static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during
     else
         startClient(&fixture, &metadata);
     est_fixture_t           *f        = &fixture.flow;
-    TunnelFlowRoutinePayload receive  = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    TunnelFlowRoutinePayload receive  = server ? tunnelUpstreamPayload : tunnelDownstreamPayload;
     const size_t            *received = server ? &f->up_len : &f->down_len;
     const uint8_t           *bytes    = server ? f->up : f->down;
     uint8_t                  expected[403], wire[12000];
@@ -1256,7 +1256,7 @@ static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during
 
     if (server)
     {
-        f->next->fnFinU     = finishAfterAcceptedBatch;
+        f->next->fnFinishU  = finishAfterAcceptedBatch;
         f->prev->fnPayloadD = rejectFinishedCarrierPayload;
         f->prev->fnPauseD = f->prev->fnResumeD = rejectFinishedCarrierPressure;
         f->on_up                               = finish_during_delivery ? nextFinish : replenishTerminalInput;
@@ -1264,7 +1264,7 @@ static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during
     }
     else
     {
-        f->prev->fnFinD     = finishAfterAcceptedBatch;
+        f->prev->fnFinishD  = finishAfterAcceptedBatch;
         f->next->fnPayloadU = rejectFinishedCarrierPayload;
         f->next->fnPauseU = f->next->fnResumeU = rejectFinishedCarrierPressure;
         f->on_down                             = finish_during_delivery ? ownerFinish : replenishTerminalInput;
@@ -1292,7 +1292,7 @@ static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during
         tunnelDispatchQuiesce(&f->env.worker);
         tunnelDispatchDrain(&f->env.worker);
     }
-    twfRequire(*received == expected_length && linePendingDispatchCount(f->line) == 0 &&
+    twfRequire(*received == expected_length && lineRunnableEventCount(f->line) == 0 &&
                    list_empty(&f->env.loop->deferred),
                "carrier Finish left a runnable pump continuation");
     rtmpSessionDestroy(fixture.peer);
@@ -1325,7 +1325,7 @@ static void sendReverseBlock(est_fixture_t *f)
     static const uint8_t block[32 * 1024] = {0x44};
     twfRequire(f->pause_count == resumes, "reverse producer submitted data while paused");
     const bool waiting = ! list_empty(&f->env.loop->deferred);
-    tunnelPrevDownStreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
+    tunnelPrevDownstreamPayload(f->next, f->line, estBytes(f->line, block, sizeof(block)));
     if (! waiting)
         discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line), "reverse credit prefill closed the line");
@@ -1343,7 +1343,7 @@ static void testSendDeadlineDuringReceive(void)
         sendReverseBlock(f);
 
     /* Withhold ACKs. The eighth block exhausts credit while earlier input still needs several pump turns. */
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, wire, n));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, wire, n));
     sendReverseBlock(f);
     for (unsigned i = 0; i < 5; ++i)
         discard wloopProcessEvents(f->env.loop, 0);
@@ -1384,7 +1384,7 @@ static void testCarrierPauseDuringRefill(void)
     node_t              metadata;
     startClient(&fixture, &metadata);
     est_fixture_t *f = &fixture.flow;
-    tunnelNextUpStreamPause(f->prev, f->line);
+    tunnelNextUpstreamPause(f->prev, f->line);
     /* The first byte starts a feedback turn. Each refill then takes two
      * steps (encode, send). On step 64 only the first chunk of the final
      * block fits the remaining 256 KiB peer credit. */
@@ -1392,7 +1392,7 @@ static void testCarrierPauseDuringRefill(void)
     replenish_size          = sizeof(replenish_block);
     replenish_remaining     = 32;
     replenish_requests_stop = false;
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, replenish_block, 1));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, replenish_block, 1));
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line) && replenish_remaining == 0 && ! list_empty(&f->env.loop->deferred) &&
                    wloopNTimers(f->env.loop) == 1 && f->pause_count == 1 && resumes == 1,
@@ -1401,7 +1401,7 @@ static void testCarrierPauseDuringRefill(void)
     /* The ACK covers the old tail and every refill. The consumer still needs carrier reads paused. */
     replenish_size      = 1;
     replenish_remaining = 100;
-    deliverPeerAck(&fixture, tunnelDownStreamPayload);
+    deliverPeerAck(&fixture, tunnelDownstreamPayload);
     discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line) && replenish_remaining > 0 && replenish_remaining < 100,
                "the application did not refill the recovering sender across pump turns");
@@ -1431,36 +1431,36 @@ static void checkQuiescedSendDeadline(bool refresh, bool expire)
     twfRequire(wloopNTimers(f->env.loop) == (unsigned) refresh && f->pause_count == resumes + (unsigned) refresh,
                "initial send deadline and producer hold disagree with available credit");
 
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, first, first_len));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, first, first_len));
     twfRequire(f->up_len > 0 && f->up_len < 100 && ! list_empty(&f->env.loop->deferred),
                "the receive batch did not yield with retained records");
     if (refresh)
-        deliverPeerAck(&fixture, tunnelUpStreamPayload);
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, next, next_len));
+        deliverPeerAck(&fixture, tunnelUpstreamPayload);
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, next, next_len));
     if (! refresh)
     {
-        tunnelPrevDownStreamPause(f->next, f->line);
+        tunnelPrevDownstreamPause(f->next, f->line);
         sendReverseBlock(f);
         twfRequire(f->pause_count == resumes + 1 && wloopNTimers(f->env.loop) == 0,
                    "the pending pump did not retain the last reverse block before its first deadline");
     }
 
     wloopQuiesceNormalWork(f->env.loop);
-    tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, last, last_len));
+    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, last, last_len));
     twfRequire(lineIsAlive(f->line) && f->up_finish_count == 0 && f->down_finish_count == 0 &&
                    wloopNTimers(f->env.loop) == 0,
                "send-deadline scheduling during quiescence closed the line or armed a timer");
     if (expire)
     {
         now_us += UINT64_C(30001000);
-        tunnelPrevDownStreamResume(f->next, f->line);
+        tunnelPrevDownstreamResume(f->next, f->line);
         twfRequire(! lineIsAlive(f->line) && f->up_finish_count == 1 && f->down_finish_count == 1,
                    "a synchronous pump ignored the elapsed send deadline");
     }
     else
     {
         accepted_batch_bytes = sizeof(expected);
-        f->next->fnFinU      = finishAfterAcceptedBatch;
+        f->next->fnFinishU   = finishAfterAcceptedBatch;
         ownerFinish(f, f->line);
         twfRequire(f->up_len == sizeof(expected) && memcmp(f->up, expected, sizeof(expected)) == 0 &&
                        f->up_finish_count == 1 && f->down_finish_count == 0,

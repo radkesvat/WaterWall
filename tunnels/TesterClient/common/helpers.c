@@ -744,13 +744,13 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
 
     size_t bytes = 0;
     for (unsigned count = 0;
-         count < 64 && bytes < kTunnelPayloadHandoff && ! ls->request_paused && ls->request_tx_index < chunk_count &&
-         tunnelDispatchCanStartBatch(l) && ! tunnelPayloadPending(l, true);
+         count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->request_paused &&
+         ls->request_tx_index < chunk_count && tunnelDispatchCanStartBatch(l) && ! tunnelPayloadPending(l, true);
          ++count)
     {
         uint32_t chunk_size = testerclientGetChunkSize(t, ls->request_tx_index);
         uint32_t remaining  = chunk_size - ls->request_tx_offset;
-        uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoff);
+        uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
 
         if (ts->max_payload_size > 0 && ts->max_payload_size < max_len)
         {
@@ -779,7 +779,7 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
 
         /* Publish completion before the peer can reply. */
         ls->request_complete = ls->request_tx_index == chunk_count;
-        tunnelNextUpStreamPayload(t, l, buf);
+        tunnelNextUpstreamPayload(t, l, buf);
         if (ts->packet_mode && ls->terminal_failure)
             break;
         // A transport on another line can still be waiting to deliver Pause.

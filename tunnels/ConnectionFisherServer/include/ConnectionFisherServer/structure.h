@@ -21,13 +21,13 @@ enum
 WW_EXPORT tunnel_t    *connectionfisherserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t connectionfisherserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void connectionfisherserverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void connectionfisherserverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void connectionfisherserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void connectionfisherserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void connectionfisherserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void connectionfisherserverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void connectionfisherserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 
 void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l);
 void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l);

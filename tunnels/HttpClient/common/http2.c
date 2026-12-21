@@ -51,7 +51,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
             return false;
         if (ls->h2_output.waiting)
             return true;
-        if (ls->next_paused || tunnelDeliveryPending(l, true) || written >= kTunnelPayloadHandoff || frames >= 64)
+        if (ls->next_paused || tunnelDeliveryPending(l, true) || written >= kTunnelPayloadHandoffBytes || frames >= 64)
             return h2OutputWait(&ls->h2_output, l, true, ls->next_paused, httpclientResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
@@ -94,7 +94,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
             sbufSetLength(buf, chunk);
             sbufWriteLarge(buf, ptr, chunk);
 
-            tunnelNextUpStreamPayload(t, l, buf);
+            tunnelNextUpstreamPayload(t, l, buf);
 
             ptr += chunk;
             rem -= chunk;
@@ -116,7 +116,7 @@ static void releaseHttp2Source(void *userdata)
         return;
     ls->h2_source_paused = false;
     if (! ls->next_paused)
-        tunnelPrevDownStreamResume(t, ls->application_line);
+        tunnelPrevDownstreamResume(t, ls->application_line);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
@@ -132,7 +132,7 @@ static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     {
         ls->h2_source_paused = true;
         if (! ls->next_paused)
-            tunnelPrevDownStreamPause(t, ls->application_line);
+            tunnelPrevDownstreamPause(t, ls->application_line);
     }
     else if (ls->h2_source_paused && ! ls->h2_output.waiting && pending < kHttpClientHttp2ResumeDataBytes)
     {
@@ -190,7 +190,7 @@ static sbuf_t *httpclientCollectHttp2Startup(line_t *l, httpclient_lstate_t *ls)
 
 static bool httpclientSendHttp2Startup(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *startup)
 {
-    tunnelNextUpStreamPayload(t, l, startup);
+    tunnelNextUpstreamPayload(t, l, startup);
     return sendNghttp2Outbound(t, l, ls);
 }
 

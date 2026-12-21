@@ -8,7 +8,7 @@ static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf
 {
     const httpclient_tstate_t *ts = tunnelGetState(t);
     if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
-        return httpclientSplitProcessDownStreamPayload(t, l, buf);
+        return httpclientSplitProcessDownstreamPayload(t, l, buf);
 
     if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->response_complete)
     {
@@ -79,7 +79,7 @@ void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused)
     httpReceivePressure(&ls->receive, t, l, false, paused, resumeReceive);
 }
 
-void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
     if (ls->split_retiring || ls->next_finished || sbufGetLength(buf) == 0)
@@ -89,7 +89,7 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
     {
-        tunnelPrevDownStreamPayload(t, l, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
     /* A peer Close can follow the handshake in the same delivery. */

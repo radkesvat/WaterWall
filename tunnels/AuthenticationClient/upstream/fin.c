@@ -2,10 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
+void authenticationclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    LOGF("AuthenticationClient: UpStreamFinish is disabled");
+    LOGF("AuthenticationClient: UpstreamFinish is disabled");
     abortProgramNow(1);
 }

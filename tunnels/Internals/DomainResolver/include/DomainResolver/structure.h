@@ -82,8 +82,8 @@ typedef enum
 typedef struct domainresolver_replay_s
 {
     union {
-        wloop_deferred_t  wake;
-        tunnel_feedback_t receiver;
+        wloop_deferred_t       wake;
+        tunnel_feedback_wait_t receiver;
     };
     tunnel_t                      *resolver;
     line_t                        *line;
@@ -129,17 +129,17 @@ enum
 WW_EXPORT tunnel_t    *domainresolverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void domainresolverTunnelUpStreamInit(tunnel_t *t, line_t *l);
-void domainresolverTunnelUpStreamFinish(tunnel_t *t, line_t *l);
-void domainresolverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void domainresolverTunnelUpStreamPause(tunnel_t *t, line_t *l);
-void domainresolverTunnelUpStreamResume(tunnel_t *t, line_t *l);
+void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void domainresolverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void domainresolverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void domainresolverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void domainresolverTunnelDownStreamEst(tunnel_t *t, line_t *l);
-void domainresolverTunnelDownStreamFinish(tunnel_t *t, line_t *l);
-void domainresolverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void domainresolverTunnelDownStreamPause(tunnel_t *t, line_t *l);
-void domainresolverTunnelDownStreamResume(tunnel_t *t, line_t *l);
+void domainresolverTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void domainresolverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void domainresolverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void domainresolverTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void domainresolverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void  domainresolverLinestateInitialize(tunnel_t *t, domainresolver_lstate_t *ls);
 void  domainresolverLinestateDestroy(tunnel_t *t, line_t *l);

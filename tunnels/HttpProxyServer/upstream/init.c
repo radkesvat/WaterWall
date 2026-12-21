@@ -53,7 +53,7 @@ static void timeout(wtimer_t *timer)
     hpsRelease(s);
 }
 
-void httpproxyserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
+void httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)

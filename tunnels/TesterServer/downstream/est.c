@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
+void testerserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
 
@@ -10,7 +10,7 @@ void testerserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 
     if (! ts->packet_mode)
     {
-        LOGF("TesterServer: downStreamEst disabled");
+        LOGF("TesterServer: downstreamEst disabled");
         abortProgramNow(1);
     }
 }

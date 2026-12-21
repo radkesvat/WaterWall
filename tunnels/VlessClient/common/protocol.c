@@ -81,6 +81,6 @@ bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t 
     }
     firstPayloadWindowCancel(&ls->first_payload);
     ls->request_sent = true;
-    tunnelNextUpStreamPayload(t, l, buf);
+    tunnelNextUpstreamPayload(t, l, buf);
     return true;
 }

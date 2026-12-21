@@ -16,7 +16,7 @@ static bool                     activation_received;
 
 static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    twfRequire(sbufGetLength(buf) <= kTunnelPayloadHandoff, "reverse replay sent an oversized handoff");
+    twfRequire(sbufGetLength(buf) <= kTunnelPayloadHandoffBytes, "reverse replay sent an oversized handoff");
     if (! activation_received)
     {
         twfRequire(sbufGetLength(buf) >= 4 && reverseActivationReadSize(sbufGetRawPtr(buf)) == 4,
@@ -50,16 +50,16 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     ts->handshake_length                = sizeof(handshake);
     ts->activation_min_size = ts->activation_max_size = 4;
     line_t *u = createTcpLine(next), *d = createTcpLine(prev);
-    tunnelNextUpStreamInit(d->creator, d);
+    tunnelNextUpstreamInit(d->creator, d);
     if (local_first)
-        tunnelNextUpStreamInit(u->creator, u);
+        tunnelNextUpstreamInit(u->creator, u);
     const uint64_t limit = kReverseServerPendingBytes;
     if (available)
     {
         sbuf_t *hello = bufferpoolGetSmallBuffer(env.pool);
         sbufWrite(hello, handshake, sizeof(handshake));
         sbufSetLength(hello, sizeof(handshake));
-        tunnelNextUpStreamPayload(d->creator, d, hello);
+        tunnelNextUpstreamPayload(d->creator, d, hello);
         settleReplay();
     }
     sbuf_t *buf     = bufferpoolGetLargeBuffer(env.pool);
@@ -73,16 +73,17 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     sbufSetLength(buf, length + prefix);
     if (available)
     {
-        while (sbufGetLength(buf) > kTunnelPayloadHandoff)
+        while (sbufGetLength(buf) > kTunnelPayloadHandoffBytes)
         {
-            sbuf_t *part = sbufMoveRangeTo(env.pool, buf, NULL, kTunnelPayloadHandoff, kTunnelPayloadHandoff, 64);
-            tunnelNextUpStreamPayload(u->creator, u, part);
+            sbuf_t *part =
+                sbufMoveRangeTo(env.pool, buf, NULL, kTunnelPayloadHandoffBytes, kTunnelPayloadHandoffBytes, 64);
+            tunnelNextUpstreamPayload(u->creator, u, part);
         }
     }
     if (local_first)
-        tunnelNextUpStreamPayload(u->creator, u, buf);
+        tunnelNextUpstreamPayload(u->creator, u, buf);
     else
-        tunnelNextUpStreamPayload(d->creator, d, buf);
+        tunnelNextUpstreamPayload(d->creator, d, buf);
     if (! available && length > limit)
     {
         twfRequire(trace.next_finish + trace.prev_finish == 1, "waiting overflow did not close");
@@ -97,12 +98,12 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
             {
                 sbufWrite(peer, handshake, sizeof(handshake));
                 sbufSetLength(peer, sizeof(handshake));
-                tunnelNextUpStreamPayload(d->creator, d, peer);
+                tunnelNextUpstreamPayload(d->creator, d, peer);
             }
             else
             {
                 lineReuseBuffer(u, peer);
-                tunnelNextUpStreamInit(u->creator, u);
+                tunnelNextUpstreamInit(u->creator, u);
             }
         }
         settleReplay();

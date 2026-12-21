@@ -94,7 +94,7 @@ static void replayClose(void *userdata)
             cancelCloseDrain(&ls->close_drain, "close drain deadline ended");
             break;
         }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(line))
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(line))
         {
             reverseserverPumpClose(t, line);
             break;
@@ -103,7 +103,7 @@ static void replayClose(void *userdata)
         {
             // A departed peer no longer holds the survivor's read side.
             ls->source_paused = false;
-            tunnelPrevDownStreamResume(t, line);
+            tunnelPrevDownstreamResume(t, line);
             continue;
         }
         if (reverseserverOutputPending(ls))
@@ -113,7 +113,7 @@ static void replayClose(void *userdata)
             sbuf_t *activation = ls->activation;
             ls->activation     = NULL;
             bytes += sbufGetLength(activation);
-            tunnelPrevDownStreamPayload(t, line, activation);
+            tunnelPrevDownstreamPayload(t, line, activation);
             continue;
         }
         if (bufferqueueGetEntryCount(&ls->pending) == 0)
@@ -125,7 +125,7 @@ static void replayClose(void *userdata)
             break;
         sbuf_t *buf = tunnelPopStreamPiece(line, false, &ls->pending);
         bytes += sbufGetLength(buf);
-        tunnelPrevDownStreamPayload(t, line, buf);
+        tunnelPrevDownstreamPayload(t, line, buf);
     }
 }
 
