@@ -358,9 +358,7 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
         return NULL;
     }
 
-    *tunnel_ptr = (tunnel_t) {.dispatch_flow    = tunnelDispatchDirectional,
-                              .line_ops         = &tunnelLineOps,
-                              .fnInitU          = &tunnelDefaultUpstreamInit,
+    *tunnel_ptr = (tunnel_t) {.fnInitU          = &tunnelDefaultUpstreamInit,
                               .fnInitD          = &tunnelDefaultDownstreamInit,
                               .fnPayloadU       = &tunnelDefaultUpstreamPayload,
                               .fnPayloadD       = &tunnelDefaultDownstreamPayload,
@@ -385,6 +383,7 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
                               .tstate_size      = aligned_tstate_size,
                               .lstate_size      = aligned_lstate_size,
                               .node             = node};
+    tunnelBindHostCallbacks(tunnel_ptr);
     atomicLogRateLimiterInitialize(&tunnel_ptr->transport_refusal_log);
 
     return tunnel_ptr;

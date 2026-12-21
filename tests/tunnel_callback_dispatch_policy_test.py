@@ -2,7 +2,7 @@
 """Keep tunnel flow and retirement on the public dispatch helpers.
 
 Scan tunnel C sources and headers for callback-field reads, direct dispatch
-and access to line participation masks. Handler assignments are allowed.
+and access to line participation masks. Only node handlers may be assigned.
 The lexical scanner ignores comments and literals. CTest runs this check
 as waterwall.tunnel_callback_dispatch_policy.
 """
@@ -19,8 +19,8 @@ from wwtest.source_policy import line_of, mask_source
 
 CALLBACK_FIELD = re.compile(r"(?:->|\.)\s*(fn(?:Init|Est|Payload|Finish|Pause|Resume)[UD])\b")
 CORE_DISPATCH = re.compile(
-    r"\b(tunnelDispatchDirectional|tunnelDispatchFlow|lineRegisterParticipant|"
-    r"tunnelLineOps|dispatch_flow|line_ops|enabled_tunnels_mask|attached_tunnels_mask)\b"
+    r"\b(tunnelBindHostCallbacks|lineRegisterParticipant|enabled_tunnels_mask|attached_tunnels_mask|"
+    r"fn(?:DispatchFlow|CloseFrom|MakeTransparent|BypassPacket|SlotRetiring|NeighborAttached|SetPayloadBlocked))\b"
 )
 HANDLER_ASSIGNMENT = re.compile(r"\s*=(?!=)")
 
@@ -41,10 +41,13 @@ def check_examples():
         ("self->fnInitU = receive;\nself->fnFinishD = finish;", []),
         ("tunnelBypassLine(t, packet); lineReleaseUnregistered(unpublished);", []),
         ("lineRegisterCreator(l, t); lineTunnelIsAttached(l, t);", []),
-        ('log("line_ops"); /* l->attached_tunnels_mask */ // t->fnEstU', []),
+        ('log("fnCloseFrom"); /* l->attached_tunnels_mask */ // t->fnEstU', []),
         ("send(t->fnPayloadD);", [(1, "fnPayloadD")]),
         ("if (t.fnFinishU == NULL) return;", [(1, "fnFinishU")]),
-        ("t->line_ops->dispatch_flow();", [(1, "line_ops"), (1, "dispatch_flow")]),
+        ("t->fnDispatchFlow(next, l, kind, true, buf, t);", [(1, "fnDispatchFlow")]),
+        ("t->fnCloseFrom = close;", [(1, "fnCloseFrom")]),
+        ("save(t->fnSetPayloadBlocked);", [(1, "fnSetPayloadBlocked")]),
+        ("tunnelBindHostCallbacks(t);", [(1, "tunnelBindHostCallbacks")]),
         ("memoryCopy(dst->enabled_tunnels_mask,\n src->enabled_tunnels_mask, n);",
          [(1, "enabled_tunnels_mask"), (2, "enabled_tunnels_mask")]),
         ("l->attached_tunnels_mask[0] |= 1;", [(1, "attached_tunnels_mask")]),

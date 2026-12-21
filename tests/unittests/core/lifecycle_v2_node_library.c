@@ -84,6 +84,13 @@ static void fixturePause(tunnel_t *t, line_t *line)
     tunnelNextUpstreamPause(t, line);
 }
 
+static void fixtureFinish(tunnel_t *t, line_t *line)
+{
+    if (line->is_packet_line)
+        tunnelBypassLine(t, line);
+    tunnelNextUpstreamFinish(t, line);
+}
+
 static void fixtureCleanup(tunnel_t *t, line_t *line)
 {
     line->watch_eof_while_paused = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t) &&
@@ -172,7 +179,8 @@ static void fixtureDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
 static tunnel_t *fixtureCreate(node_t *node)
 {
-    const size_t allocation_size = offsetof(tunnel_t, state) + kCpuLineCacheSize;
+    snapshot.tunnel_state_offset = offsetof(tunnel_t, state);
+    const size_t allocation_size = snapshot.tunnel_state_offset + kCpuLineCacheSize;
 #ifdef OS_WIN
     tunnel_t *t = _aligned_malloc(allocation_size, kCpuLineCacheSize);
 #else
@@ -190,7 +198,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnPayloadD       = fixturePayload;
     t->fnEstU           = fixtureFlow;
     t->fnEstD           = fixtureFlow;
-    t->fnFinishU        = fixtureFlow;
+    t->fnFinishU        = fixtureFinish;
     t->fnFinishD        = fixtureFlow;
     t->fnPauseU         = fixturePause;
     t->fnPauseD         = fixtureFlow;

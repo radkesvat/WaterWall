@@ -1805,15 +1805,6 @@ static void makeTransparent(tunnel_t *self, line_t *line, TunnelSlotCleanup clea
     requestTransition(self, line, cleanup, kTransitionTransparent);
 }
 
-const tunnel_line_ops_t tunnelLineOps = {
-    .close             = closeFrom,
-    .make_transparent  = makeTransparent,
-    .bypass_packet     = bypassPacket,
-    .retiring          = slotRetiring,
-    .neighbor_attached = neighborAttached,
-    .block_payload     = blockPayload,
-};
-
 static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *start, line_t *line,
                                                    tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
                                                    tunnel_t *sender, bool *admitted,
@@ -1890,8 +1881,8 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
     return submitFlow(dispatch, start, line, kind, upstream, payload, admitted, delivery);
 }
 
-void tunnelDispatchDirectional(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
-                               tunnel_t *sender)
+static void dispatchFlow(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
+                         tunnel_t *sender)
 {
     worker_t *worker = dispatchWorker(line);
     const bool outer  = worker->dispatch.active == NULL;
@@ -1900,6 +1891,17 @@ void tunnelDispatchDirectional(tunnel_t *start, line_t *line, tunnel_flow_kind_t
     discard dispatchDirectional(worker, start, line, kind, upstream, payload, sender, NULL, NULL);
     if (outer)
         leaveDispatch(worker);
+}
+
+void tunnelBindHostCallbacks(tunnel_t *t)
+{
+    t->fnDispatchFlow      = dispatchFlow;
+    t->fnCloseFrom         = closeFrom;
+    t->fnMakeTransparent   = makeTransparent;
+    t->fnBypassPacket      = bypassPacket;
+    t->fnSlotRetiring      = slotRetiring;
+    t->fnNeighborAttached  = neighborAttached;
+    t->fnSetPayloadBlocked = blockPayload;
 }
 
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,

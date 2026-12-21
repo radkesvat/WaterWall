@@ -5,7 +5,7 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * the current external node can query line lifetime, forward and hand off cleanup to its host.
+ * the current external node agrees on state layout and uses host dispatch, cleanup and packet bypass.
  * Lifecycle stages run in order.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
@@ -273,6 +273,10 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(node.createHandle != NULL, "current external-node ABI fixture was rejected");
     tunnel_t *tunnel = nodemanagerCreateTunnelInstance(&node);
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
+    lifecycle_node_fixture_snapshot_t snapshot;
+    get_snapshot(&snapshot);
+    require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state),
+            "external node and host disagree on tunnel state offset");
     tunnel_t owner    = {.node = &node, .chain_index = 2};
     tunnel_t        observer = {.node        = &node,
                                 .chain_index = 1,
@@ -313,6 +317,10 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 atomicLoadU32Relaxed(&line->allocation_refs) == 1,
             "external relay lost Finish or disagreed with the host about retirement and the remaining observer");
     lineUnref(line);
+    packet->watch_eof_while_paused = false;
+    tunnelUpstreamFinish(tunnel, packet);
+    require(packet->watch_eof_while_paused && ! tunnelIsEnabledForLine(tunnel, packet) && is_alive(packet),
+            "external relay failed to bypass and forward Finish on the worker packet line");
     tunnelchainDestroy(chain);
     tunnel->prev  = NULL;
     tunnel->next  = NULL;
@@ -353,7 +361,6 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     tunnel->onStop(tunnel, &context);
     tunnel->onDestroy(tunnel, &context);
 
-    lifecycle_node_fixture_snapshot_t snapshot;
     get_snapshot(&snapshot);
     require(snapshot.count == kLifecycleNodeFixtureStageCount, "lifecycle fixture did not receive every stage");
     for (unsigned int i = 0; i < kLifecycleNodeFixtureStageCount; ++i)

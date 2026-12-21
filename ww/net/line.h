@@ -108,7 +108,7 @@ static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
             return false;
         if (line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0)
             return true;
-        return ! t->line_ops->retiring(line, t);
+        return ! t->fnSlotRetiring(line, t);
     }
     return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsEnabledForLine(t, line));
 }

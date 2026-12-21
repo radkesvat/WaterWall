@@ -2151,6 +2151,10 @@ int main(void)
     {
         tunnel_t *t = tunnelCreate(&node, 0, 1);
         twfRequire(t != NULL, "fixture tunnel allocation failed");
+        // Chain insertion binds these again and would hide a missing constructor binding.
+        twfRequire(t->fnDispatchFlow && t->fnCloseFrom && t->fnMakeTransparent && t->fnBypassPacket &&
+                       t->fnSlotRetiring && t->fnNeighborAttached && t->fnSetPayloadBlocked,
+                   "tunnelCreate left a host callback unbound");
         path[i] = t;
         if (i != kA)
             tunnelBind(path[i - 1], t);

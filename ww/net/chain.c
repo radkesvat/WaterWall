@@ -103,9 +103,8 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
     }
 
     // The host also binds helpers and external instances allocated outside tunnelCreate().
-    t->dispatch_flow = tunnelDispatchDirectional;
-    t->line_ops      = &tunnelLineOps;
-    t->chain         = tci;
+    tunnelBindHostCallbacks(t);
+    t->chain = tci;
 }
 
 void tunnelchainInsert(tunnel_chain_t *tci, tunnel_t *t)

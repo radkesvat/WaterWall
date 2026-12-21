@@ -11,8 +11,7 @@ enum
     kTunnelDispatchQuantum = 64
 };
 
-extern const tunnel_line_ops_t tunnelLineOps;
-void tunnelDispatchDirectional(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
-                               tunnel_t *sender);
+/* Install the host services without changing the node's own handlers. */
+void tunnelBindHostCallbacks(tunnel_t *t);
 void tunnelDispatchQuiesce(worker_t *worker);
 void tunnelDispatchDrain(worker_t *worker);
