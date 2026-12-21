@@ -13,19 +13,6 @@ static void ptcDeliverTcpReceiveTask(tunnel_t *t, line_t *l)
     ptcDeliverPayloadTask(t, l, buf);
 }
 
-static sbuf_t *ptcAcquireReceiveBuffer(buffer_pool_t *pool, uint32_t length)
-{
-    const uint16_t    padding = bufferpoolGetLargeBufferPadding(pool);
-    buffer_pool_fit_t fit;
-    const bool        fits = bufferpoolQueryBestFit(pool, length, padding, &fit);
-    assert(fits);
-    discard fits;
-    /* A custom oversized worker tier must not enlarge this bounded staging
-     * buffer. Dedicated storage still keeps the onward chain's padding. */
-    return fit.payload_capacity <= TCP_WND ? bufferpoolGetBestFit(pool, length, padding)
-                                           : sbufCreateWithPadding(length, padding);
-}
-
 void lwipThreadPtcTcpConnectionErrorCallback(void *arg, err_t err)
 {
     ptc_lstate_t *ls = arg;
@@ -107,22 +94,7 @@ err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf 
     const uint32_t    length   = pending + p->tot_len;
     const bool        schedule = buf == NULL;
     my_custom_pbuf_t *reuse    = schedule ? ptcReusableReceiveBuffer(p, pool, owner_wid) : NULL;
-    if (schedule)
-    {
-        buf = reuse != NULL ? reuse->sbuf : ptcAcquireReceiveBuffer(pool, length);
-    }
-    else if (sbufGetWritableCapacity(buf) < length)
-    {
-        const uint32_t capacity = sbufGetWritableCapacity(buf);
-        const uint32_t growth   = max(length, min((uint32_t) TCP_WND, capacity * 2U));
-        sbuf_t        *grown    = ptcAcquireReceiveBuffer(pool, growth);
-        if (pending < 64)
-            memoryCopy(sbufGetMutablePtr(grown), sbufGetRawPtr(buf), pending);
-        else
-            memoryCopyLarge(sbufGetMutablePtr(grown), sbufGetRawPtr(buf), pending);
-        bufferpoolReuseBuffer(pool, buf);
-        buf = grown;
-    }
+    buf                        = reuse != NULL ? reuse->sbuf : wwLwipBridgeReserveReceive(pool, buf, length);
     if (reuse == NULL)
     {
         pbufLargeCopyToPtr(p, sbufGetMutablePtr(buf) + pending);

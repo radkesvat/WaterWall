@@ -43,6 +43,7 @@ struct gns_session_s
     gns_session_callbacks_t  callbacks;
     void                    *user;
     size_t                   references;
+    unsigned                 sent;
     gns_port_t              *port;
     gns_external_endpoint_t *endpoint;
     gns_external_addr_t      address; /* the endpoint's registration key */
@@ -52,6 +53,7 @@ struct gns_session_s
     wtimer_t                *timer;
     gns_work_queue_t         work;        /* input not yet given to GNS, oldest first */
     gns_staged_queue_t       inbound;     /* stream bytes taken from GNS and not yet handed to the owner */
+    gns_port_datagram_t     *outbound;    /* remainder of one bounded batch taken from the port */
     buffer_budget_t          budget;      /* bounds what work may retain */
     uint64_t                 outstanding; /* queued plus unacknowledged bytes: last reading plus later writes */
     size_t                   outstanding_messages; /* native queued and retained messages, plus later writes */
@@ -116,6 +118,12 @@ void gnsSessionRelease(gns_session_t *s)
     gns_work_queue_t_drop(&s->work);
     sessionDiscardInbound(s);
     gns_staged_queue_t_drop(&s->inbound);
+    while (s->outbound != NULL)
+    {
+        gns_port_datagram_t *packet = s->outbound;
+        s->outbound                 = packet->next;
+        gnsPortDatagramFree(packet);
+    }
     bufferbudgetAssertEmpty(&s->budget);
     gnsPortRelease(s->port);
     if (s->callbacks.destroy_user != NULL)
@@ -186,26 +194,32 @@ void gnsSessionCarrierFinish(gns_session_t *s)
 
 /* Takes what GNS left in the port: the datagrams go to the carrier, and a server learns its connection here. Every
  * datagram is copied into a buffer of this worker's pool. */
-static void sessionEmit(gns_session_t *s)
+static void sessionEmit(gns_session_t *s, bool terminal)
 {
-    uint32_t             incoming = 0;
-    gns_port_datagram_t *list     = gnsPortTake(s->port, &incoming);
-    if (s->connection == 0 && ! s->close_sent)
+    if (s->outbound == NULL)
     {
-        s->connection = incoming;
+        uint32_t incoming;
+        s->outbound = gnsPortTake(s->port, &incoming);
+        if (s->connection == 0 && ! s->close_sent)
+            s->connection = incoming;
     }
-    while (list != NULL)
+    while (! s->dead && ! s->quiesced && s->outbound != NULL)
     {
-        gns_port_datagram_t *next = list->next;
-        if (! s->dead && ! s->quiesced)
+        if (! terminal && s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, NULL))
+            return;
+        gns_port_datagram_t *datagram = s->outbound;
+        sbuf_t              *packet   = bufferpoolGetBestFit(s->config.pool, datagram->length, 0);
+        sbufSetLength(packet, datagram->length);
+        if (terminal && s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, packet))
         {
-            sbuf_t *packet = bufferpoolGetBestFit(s->config.pool, list->length, 0);
-            sbufSetLength(packet, list->length);
-            memoryCopy(sbufGetMutablePtr(packet), list->bytes, list->length);
-            s->callbacks.emit(s->user, packet);
+            bufferpoolReuseBuffer(s->config.pool, packet);
+            return;
         }
-        gnsPortDatagramFree(list);
-        list = next;
+        memoryCopy(sbufGetMutablePtr(packet), datagram->bytes, datagram->length);
+        s->outbound = datagram->next;
+        gnsPortDatagramFree(datagram);
+        ++s->sent;
+        s->callbacks.emit(s->user, packet);
     }
 }
 
@@ -219,7 +233,7 @@ static void sessionFail(gns_session_t *s, gns_session_result_t result)
     {
         s->close_sent = true;
         gnsEngineClose(s->connection);
-        sessionEmit(s);
+        sessionEmit(s, true);
     }
     if (! s->dead)
     {
@@ -349,6 +363,10 @@ static void sessionFlushInbound(gns_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
     {
+        if (! s->closing && s->callbacks.ready != NULL &&
+            ! s->callbacks.ready(
+                s->user, false, s->sent, s->carrier_finishing ? *gns_staged_queue_t_front(&s->inbound) : NULL))
+            return;
         sbuf_t *payload = gns_staged_queue_t_pull_front(&s->inbound);
         if (s->closing)
         {
@@ -356,6 +374,7 @@ static void sessionFlushInbound(gns_session_t *s)
         }
         else
         {
+            ++s->sent;
             s->callbacks.payload(s->user, payload);
         }
     }
@@ -388,7 +407,7 @@ static void sessionReceive(gns_session_t *s)
 {
     /* A carrier can close during delivery of a previous batch. Hand off that batch before taking more. */
     sessionFlushInbound(s);
-    if (s->connection == 0 || s->close_sent || s->quiesced || s->dead)
+    if (s->connection == 0 || s->close_sent || s->quiesced || s->dead || ! gns_staged_queue_t_is_empty(&s->inbound))
     {
         return;
     }
@@ -407,7 +426,7 @@ static void sessionReceive(gns_session_t *s)
             sessionDiscardInbound(s);
             return;
         }
-        if (count < kGnsEngineReceiveBatch)
+        if (count < kGnsEngineReceiveBatch || ! gns_staged_queue_t_is_empty(&s->inbound))
         {
             return;
         }
@@ -451,7 +470,8 @@ static void sessionUpdatePressure(gns_session_t *s)
     {
         hold = true;
     }
-    else if (gns_work_queue_t_is_empty(&s->work) && s->outstanding <= limit / 2U && waiting <= kGnsMessagesHold / 2U)
+    else if (s->outbound == NULL && gns_work_queue_t_is_empty(&s->work) && s->outstanding <= limit / 2U &&
+             waiting <= kGnsMessagesHold / 2U)
     {
         hold = false;
     }
@@ -475,7 +495,11 @@ static void sessionPoll(gns_session_t *s)
     gnsEngineStatus(s->connection, &status);
     if (status.state == kGnsEngineClosedByPeer)
     {
-        /* Everything the peer sent before its close was taken just before this reading. */
+        /* A peer close ends input. Flush the remaining ready records in
+         * order without asking the closing association for a future turn. */
+        s->carrier_finishing = true;
+        if (! s->closing)
+            sessionReceive(s);
         gnsSessionAbort(s, kGnsSessionPeerClosed);
         return;
     }
@@ -497,6 +521,8 @@ static void sessionPoll(gns_session_t *s)
         if (s->callbacks.connected != NULL)
         {
             s->callbacks.connected(s->user);
+            if (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
+                sessionReceive(s);
             if (s->dead || s->quiesced)
             {
                 return;
@@ -585,6 +611,7 @@ static void sessionDrive(gns_session_t *s)
     }
     gnsSessionRetain(s);
     s->driving = true;
+    s->sent    = 0;
     if (s->started)
     {
         gnsPortEnter(s->port);
@@ -613,7 +640,7 @@ static void sessionDrive(gns_session_t *s)
         {
             gnsEngineRunAccepts(); /* the accept callback leaves the server's connection in the port */
         }
-        sessionEmit(s);
+        sessionEmit(s, false);
         if (s->dead || s->quiesced)
         {
             break;
@@ -637,7 +664,9 @@ static void sessionDrive(gns_session_t *s)
             sessionBeginLinger(s);
             continue;
         }
-        if (gnsPortLeave(s->port))
+        /* Keep the port in its driven state until the outstanding
+         * handoff wakes us. Later native datagrams stay in the port. */
+        if (s->outbound != NULL || gnsPortLeave(s->port))
         {
             break;
         }
@@ -761,7 +790,7 @@ static void sessionTimerCallback(wtimer_t *timer)
 }
 
 /* The port's wake: GNS's own thread left something for the session while no call of the session was running. */
-static void sessionWake(void *user)
+void gnsSessionContinue(void *user)
 {
     sessionDrive(user);
 }
@@ -777,7 +806,8 @@ gns_session_t *gnsSessionCreate(const gns_session_config_t *config, const gns_se
     bufferbudgetInit(&s->budget,
                      (buffer_budget_cost_t) {.bytes = kGnsSessionNestedBytes, .charge = kGnsSessionNestedCharge});
     s->connect_deadline_us = sessionDeadline(getHRTimeUs(), config->settings.timeout_initial_ms);
-    s->port = gnsPortCreate(config->wid, config->settings.carrier_queue_limit, config->port_admission, sessionWake, s);
+    s->port =
+        gnsPortCreate(config->wid, config->settings.carrier_queue_limit, config->port_admission, gnsSessionContinue, s);
 
     /* Synthetic addresses are only registration keys. The port's token is unique among the ports that exist. */
     const uint64_t key = (uint64_t) gnsPortToken(s->port);

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_admission.h"
 
 #include "loggers/network_logger.h"
 
@@ -66,22 +67,27 @@ static bool deliverDecoded(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, 
 
 /* Yield between batches of TCP or UDP records. Leave the suffix in the
  * parser with its original reservation and resume independently of Pause. */
-static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls)
+static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls, line_t **waiting)
 {
-    if (ls->tcp_service_line)
-        return linePendingDispatchCount(ls->tcp_service_line);
-    if (ls->udp_remote_line)
-        return linePendingDispatchCount(ls->udp_remote_line);
-
     /* A new carrier buffer can arrive before any handoff from the
      * previous one ran. All packetaddr destinations share this burst. */
+    const vmessserver_tstate_t *ts      = tunnelGetState(t);
+    const size_t                count   = ls->udp_destinations ? ts->packetaddr_max_destinations : 1;
     size_t pending = 0;
-    if (ls->udp_destinations)
+    for (size_t i = 0; i < count && pending < kVmessServerBurst; ++i)
     {
-        const vmessserver_tstate_t *ts = tunnelGetState(t);
-        for (size_t i = 0; i < ts->packetaddr_max_destinations && pending < kVmessServerBurst; ++i)
-            if (ls->udp_destinations[i])
-                pending += linePendingDispatchCount(ls->udp_destinations[i]);
+        line_t *target = ls->udp_destinations ? ls->udp_destinations[i]
+                                              : (ls->tcp_service_line ? ls->tcp_service_line : ls->udp_remote_line);
+        if (! target)
+            continue;
+        if (waiting && tunnelDeliveryPending(target, true))
+        {
+            *waiting = target;
+            break;
+        }
+        if (tunnelPayloadShouldYield(target, true))
+            return kVmessServerBurst;
+        pending += linePendingDispatchCount(target);
     }
     return pending;
 }
@@ -93,9 +99,11 @@ static void continueInput(void *userdata)
     line_t               *line = ls->line;
     if (! lineCanStartWork(line, t) || ls->next_finished)
         return;
-    if (! tunnelDispatchCanStartBatch(line) || pendingDeliveries(t, ls) != 0)
+    line_t *waiting = NULL;
+    discard pendingDeliveries(t, ls, &waiting);
+    if (waiting || tunnelDispatchHasFeedback(line))
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        if (! tunnelAfterLinkedPayload(line, waiting, true, &ls->input_ready, continueInput, ls))
             vmessserverCloseLineBidirectional(t, line);
         return;
     }
@@ -108,14 +116,16 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
         .pending = &ls->pending_up, .head = &ls->input_head, .reservation = &ls->input_reservation};
     const bool independent = tunnelDispatchCanStartBatch(l);
     line_t    *selected    = NULL;
-    size_t used = pendingDeliveries(t, ls);
+    const size_t initial     = ls->input_bytes;
+    size_t       used        = pendingDeliveries(t, ls, NULL);
     while (ls->input_bytes != 0)
     {
         /* A direct handoff can retire its receiver while reverse Finish
          * still waits. Preserve the unread records for a replacement
          * backend, or let wire/service loss cancel the reader. */
-        if (used >= kVmessServerBurst ||
-            (independent && (tunnelDispatchHasFeedback(l) || (selected && tunnelDispatchHasFeedback(selected)))))
+        if (used >= kVmessServerBurst || initial - ls->input_bytes >= kTunnelPayloadHandoff ||
+            (selected && tunnelPayloadShouldYield(selected, true)) ||
+            (independent && (tunnelDispatchHasFeedback(l) || (selected && tunnelDeliveryPending(selected, true)))))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;
@@ -128,9 +138,20 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             sbuf_t *out = receiveHead(ls);
             if (! out)
                 return true;
-            ls->input_head = NULL;
+            if (sbufGetLength(out) > kTunnelPayloadHandoff)
+            {
+                buffer_pool_t *pool = lineGetBufferPool(l);
+                out = bufferpoolGetBestFit(pool, kTunnelPayloadHandoff, bufferpoolGetLargeBufferPadding(pool));
+                sbufReadRangeToMemory(ls->input_head, sbufGetMutablePtr(out), kTunnelPayloadHandoff);
+                sbufSetLength(out, kTunnelPayloadHandoff);
+                bufferbudgetReservationSetBytes(&ls->input_reservation, sbufGetLength(ls->input_head));
+            }
+            else
+            {
+                ls->input_head = NULL;
+                bufferbudgetReservationRelease(&ls->input_reservation);
+            }
             ls->input_bytes -= sbufGetLength(out);
-            bufferbudgetReservationRelease(&ls->input_reservation);
             if (! deliverDecoded(t, l, ls, out, &selected))
                 return false;
             continue;
@@ -187,7 +208,7 @@ void vmessserverProcessInput(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVmessServerPhaseClosing || ls->next_finished || wloopDeferPending(&ls->input_wake) ||
-        tunnelFeedbackPending(&ls->branch_feedback))
+        tunnelFeedbackPending(&ls->input_ready) || tunnelFeedbackPending(&ls->branch_feedback))
         return;
     if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
         return;

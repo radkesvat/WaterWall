@@ -78,7 +78,7 @@ vmess_record_result_t vmessRecordReaderRead(vmess_record_reader_t *reader, vmess
             result.status = kVmessRecordLengthError;
             return result;
         }
-        bufferbudgetRelease(reader->budget, (buffer_budget_cost_t) {.bytes = reader->prefix_filled});
+        bufferbudgetReleaseBytes(reader->budget, reader->prefix_filled);
         reader->prefix_filled = 0;
         reader->body =
             bufferpoolGetBestFit(reader->pool, reader->body_length, bufferpoolGetLargeBufferPadding(reader->pool));
@@ -129,7 +129,7 @@ void vmessRecordReaderDestroy(vmess_record_reader_t *reader)
 {
     assert(reader != NULL);
     if (reader->prefix_filled != 0)
-        bufferbudgetRelease(reader->budget, (buffer_budget_cost_t) {.bytes = reader->prefix_filled});
+        bufferbudgetReleaseBytes(reader->budget, reader->prefix_filled);
     bufferbudgetReservationRelease(&reader->body_reservation);
     if (reader->body != NULL)
         bufferpoolReuseBuffer(reader->pool, reader->body);

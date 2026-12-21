@@ -109,8 +109,10 @@ bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, boo
 
     ls->shaping_state.maximum_queued_ciphertext_bytes =
         max(ls->shaping_state.maximum_queued_ciphertext_bytes, tlsrecordshapingOutputQueueBytes(&ls->shaping_output));
-    /* Only a terminal handoff may bypass the ordinary release deadlines. */
-    if (! tlsclientDrainShapedOutput(t, l, ls, ls->upstream_finished, independent))
+    /* Takeover forbids delays and must submit protocol records before
+     * returning control to the owner. Its controls use the same TLS slot. */
+    const bool force = ls->upstream_finished || ls->takeover_phase == kTlsClientTakeoverDrain;
+    if (! tlsclientDrainShapedOutput(t, l, ls, force, independent))
         return false;
     return tlsclientScheduleShapedOutput(t, l, ls, independent);
 }

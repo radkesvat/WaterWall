@@ -115,7 +115,7 @@ void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t 
          child->peak.charge,
          child->peak.items,
          bufferqueueGetLength(&output->pending),
-         output->charge,
+         bufferqueueGetCharge(&output->pending),
          bufferqueueGetEntryCount(&output->pending),
          p->pending_controls);
     child->request_us = 0;
@@ -140,7 +140,7 @@ void muxPressurePeer(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t c
          (unsigned long long) child->peer_ordinal,
          (unsigned long long) committed,
          bufferqueueGetLength(&p->output->pending),
-         p->output->charge,
+         bufferqueueGetCharge(&p->output->pending),
          bufferqueueGetEntryCount(&p->output->pending),
          p->pending_controls);
 }

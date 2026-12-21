@@ -259,9 +259,9 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
                 sbufSetLength(extra, 0);
             tunnelUpStreamPayload(f.t, f.line, extra);
         }
-        twfRequire(lineCanStartWork(f.line, f.t) && f.calls_up == 0 &&
-                       linePendingDispatchCount(f.line) >= f.admission_entries + f.queue_extra,
-                   "queued input interrupted branch Init or closed the server");
+        twfRequire(lineCanStartWork(f.line, f.t) == ! f.queue_extra && f.calls_up == 0 &&
+                       linePendingDispatchCount(f.line) >= f.admission_entries,
+                   "unexpected branch Init admission or delivery before return");
         memoryFree(data);
     }
     if (action == 15)
@@ -1874,9 +1874,13 @@ static void testRetentionAndIndependentDelay(void)
             f.queue_extra        = extra;
             tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, false, 320));
             drainWorker();
-            twfRequire(lineIsAlive(f.line) && f.calls_up == f.admission_entries + extra &&
-                           f.up_len == (entries ? 0 : kTrojanServerMaxPendingBytes + extra),
-                       "branch Init lost a queued delivery or changed its size");
+            if (extra)
+                twfRequire(! lineIsAlive(f.line) && f.calls_up == 0 && f.branch_finishes == 1 && f.finishes == 1,
+                           "branch Init overflow lost cancellation or terminal notifications");
+            else
+                twfRequire(lineIsAlive(f.line) && f.calls_up == f.admission_entries &&
+                               f.up_len == (entries ? 0 : kTrojanServerMaxPendingBytes),
+                           "branch Init lost a queued delivery or changed its size");
             end();
         }
     }
@@ -1934,20 +1938,21 @@ static void testRetentionAndIndependentDelay(void)
         end();
     }
 
-    twfSetCase("delayed fallback honors its delay and FIFO without waiting for Resume");
+    twfSetCase("delayed fallback keeps the due batch ahead of later input through Pause");
     begin(true, false, 128);
     ((trojanserver_tstate_t *) tunnelGetState(f.t))->fallback_replay_config.delay_ms = 7;
     tunnelUpStreamPayload(f.t, f.line, bytes("A", 1, true, 320));
     tunnelDownStreamPause(f.t, f.line);
     tunnelUpStreamPayload(f.t, f.line, bytes("B", 1, true, 320));
     fallbackFinishDriveDelayedTask();
-    twfRequire(f.calls_fallback == 1 && f.replay_len == 2 && memcmp(f.replay, "AB", 2) == 0 &&
-                   ! g_fallback_finish_task.pending,
-               "Pause stopped or reordered the due fallback batch");
+    twfRequire(! f.calls_fallback && ! g_fallback_finish_task.pending, "due batch crossed Pause or retried its timer");
     tunnelUpStreamPayload(f.t, f.line, bytes("C", 1, true, 320));
-    twfRequire(f.calls_fallback == 1 && g_fallback_finish_task.pending, "Pause stopped scheduling the next batch");
+    twfRequire(tunnelReceiverPayloadPending(f.t, f.line, true) && ! g_fallback_finish_task.pending,
+               "new input joined a paused batch after its delay elapsed");
     tunnelDownStreamResume(f.t, f.line);
-    twfRequire(g_fallback_finish_task.pending && f.calls_fallback == 1, "Resume skipped intentional delay");
+    twfRequire(f.calls_fallback == 1 && f.replay_len == 2 && memcmp(f.replay, "AB", 2) == 0 &&
+                   g_fallback_finish_task.pending,
+               "Resume lost the due batch or skipped the next delay");
     fallbackFinishDriveDelayedTask();
     twfRequire(f.calls_fallback == 2 && f.replay_len == 3 && memcmp(f.replay, "ABC", 3) == 0,
                "advisory Resume lost replay ordering");

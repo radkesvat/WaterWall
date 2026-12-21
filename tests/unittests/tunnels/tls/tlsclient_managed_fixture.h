@@ -19,6 +19,8 @@ static void tlsFixtureInit(tunnel_t *tls, line_t *line)
                "failed to initialize TLS fixture line");
     ls->tunnel = tls;
     ls->line   = line;
+    if (! ts->handshake_takeover_enabled)
+        tunnelStartupHold(&ls->startup, tls, line);
     tunnelNextUpStreamInit(tls, line);
 }
 

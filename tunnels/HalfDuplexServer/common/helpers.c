@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
 {
@@ -19,7 +20,7 @@ static sbuf_t *takeStartupTail(halfduplexserver_lstate_t *ls)
     if (bufferqueueGetEntryCount(&ls->startup_pending) == 1)
         return bufferqueuePopFront(&ls->startup_pending);
     const size_t length = bufferqueueGetLength(&ls->startup_pending);
-    assert(length <= kHalfDuplexServerStartupBytes);
+    assert(length <= kTunnelPayloadHandoff);
     sbuf_t *tail = bufferpoolGetBestFit(ls->startup_pool, length, bufferpoolGetLargeBufferPadding(ls->startup_pool));
     sbuf_t *entry;
     while ((entry = bufferqueuePopFront(&ls->startup_pending)) != NULL)
@@ -44,7 +45,8 @@ static void replayStartup(void *userdata)
     // Only the service receives feedback from these writes. Its reverse
     // callbacks and any upload handoff wait for this owner wake to return.
     const bool draining  = closeDrainIsActive(&ls->close_drain);
-    unsigned remaining = 64;
+    size_t     bytes     = 0;
+    unsigned   remaining = 64;
     for (;;)
     {
         if (draining && closeDrainTimeRemaining(&ls->close_drain) == 0)
@@ -52,13 +54,19 @@ static void replayStartup(void *userdata)
             halfduplexserverCloseGroup(t, main, NULL, "service close drain deadline ended");
             break;
         }
-        if (remaining-- == 0)
-        {
-            halfduplexserverScheduleStartup(t, main);
-            return;
-        }
         // A service write can queue pressure here, more input on the
         // upload, or a terminal event on either linked transport.
+        if (tunnelPayloadPending(main, true))
+        {
+            if (draining && ! closeDrainArm(&ls->close_drain, getCurrentWorkerLoop()))
+            {
+                halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
+                return;
+            }
+            const bool waiting = tunnelAfterPayload(main, true, &ls->startup_feedback, replayStartup, ls);
+            discard    waiting;
+            return;
+        }
         line_t *companion = NULL;
         if (! draining && ls->upload_line != NULL && tunnelDispatchHasFeedback(ls->upload_line))
             companion = ls->upload_line;
@@ -89,21 +97,25 @@ static void replayStartup(void *userdata)
                 halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
             break;
         }
-
-        sbuf_t *buf         = ls->startup_initial;
-        ls->startup_initial = NULL;
-        if (buf == NULL)
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff)
         {
-            if (draining)
-                buf = bufferqueuePopFront(&ls->startup_pending);
-            else
-            {
-                buf                = takeStartupTail(ls);
-                // Ready input can follow this tail directly. Keep the
-                // source hold until pressure from the tail settles.
-                ls->startup_active = false;
-            }
+            halfduplexserverScheduleStartup(t, main);
+            return;
         }
+
+        sbuf_t *buf;
+        if (ls->startup_initial != NULL)
+            buf = tunnelTakeStreamPiece(main, true, &ls->startup_initial);
+        else if (draining || bufferqueueGetLength(&ls->startup_pending) > kTunnelPayloadHandoff)
+            buf = tunnelPopStreamPiece(main, true, &ls->startup_pending);
+        else
+        {
+            buf = takeStartupTail(ls);
+            // Ready input can follow this tail directly. Keep the
+            // source hold until pressure from the tail settles.
+            ls->startup_active = false;
+        }
+        bytes += sbufGetLength(buf);
         tunnelNextUpStreamPayload(t, main, buf);
     }
 }

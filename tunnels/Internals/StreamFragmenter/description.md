@@ -90,8 +90,8 @@ A job's first delay starts when it becomes the active FIFO head and the startup
 gate is open. Later delays
 start after the previous fragment's actual handoff. Time spent behind older jobs
 does not satisfy a later job's delay. Zero-delay fragments and the final suffix
-are sent immediately once the startup gate is open. Pause/Resume do not delay
-due output. Scheduling can make delivery late, but the node checks monotonic
+are ready once the startup gate is open. A consumer Pause keeps due
+output waiting until Resume. Scheduling can make delivery late, but the node checks monotonic
 deadlines so timer rounding cannot shorten the configured delay.
 
 #### Initial TLS ClientHello records
@@ -154,8 +154,8 @@ forwards it immediately and keeps the startup gate closed during that
 notification. If callbacks are pending, the first slice waits for them.
 A source closing during Est can therefore cancel the queued job before
 any bytes leave the fragmenter. Duplicate Est notifications still forward
-without restarting eligibility or delays. Pause and Resume update source
-pressure without changing fragment scheduling.
+without restarting eligibility or delays. An existing delay can expire
+during a consumer Pause. Resume keeps that deadline.
 
 This can keep configured delays from being consumed while a following TCP
 transport connects. It requires a genuine downstream Est to release input; no
@@ -174,8 +174,10 @@ eligibility ends still follow older work.
 
 Pause/Resume are advisory. Upstream notifications forward transparently, including
 duplicates. Downstream notifications combine with local backlog pressure before
-notifying the source. Due fragments and ready FIFO work do not wait for Resume. The next
-fragment's delay starts only after the previous fragment is forwarded.
+notifying the source. A paused or blocked receiver keeps the remaining
+jobs in this FIFO. A scheduled fragment can span several handoffs of up
+to 1 MiB each. The next selected delay starts only after the previous
+fragment has been handed off in full.
 
 After shaping eligibility ends or initial TLS handling finishes, the node
 switches to transparent forwarding once the startup wait, retained work,
@@ -207,9 +209,11 @@ retires, a received Pause stays in effect through transparent forwarding.
 
 Admission overflow or recoverable job/timer setup refusal closes this connection
 in both directions. It never drops arbitrary TCP bytes while leaving the
-connection open. A received Finish cancels the timer and any pending wake,
-discards all retained payloads, clears local state and forwards only away
-from its sender. The node borrows its normal line. The source owns shutdown
+connection open. When the source finishes, the fragmenter submits any
+already due prefix to a writable receiver. It cancels remaining work
+without waiting for a delay, Resume or Est. Finish from the receiver
+discards pending upstream output. Both paths cancel timers and wakes
+and forward Finish only away from its sender. The node borrows its normal line. The source owns shutdown
 drain and the dispatcher releases the line after all participants retire.
 
 ### Buffers and splice

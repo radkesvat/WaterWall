@@ -261,12 +261,6 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
         // No event io took ownership of the socket, so fail still owns it.
         goto fail;
     }
-    if (UNLIKELY(wioIsClosed(io)))
-    {
-        // WIO owns the rejected descriptor through terminal release
-        sockfd = -1;
-        goto fail;
-    }
     sockfd = -1;
 
 #if defined(OS_LINUX) && ! defined(OS_ANDROID)
@@ -298,7 +292,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
     ls->io = io;
     weventSetUserData(io, ls);
     wioSetCallBackConnect(io, tcpconnectorOnOutBoundConnected);
-    wioSetCallBackTerminal(io, tcpconnectorOnClose);
+    wioSetCallBackClose(io, tcpconnectorOnClose);
     wioSetConnectTimeout(io, kConnectTimeoutMs);
 
     discard wioConnect(io);
@@ -390,7 +384,6 @@ void tcpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
         domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
     address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
 
-    tcpconnectorLinestateInitialize(ls);
     if (UNLIKELY(prepared == NULL))
     {
         LOGF("TcpConnector: prepared connection settings are missing");

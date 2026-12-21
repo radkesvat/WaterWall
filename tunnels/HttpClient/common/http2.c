@@ -43,10 +43,16 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
         return false;
     }
 
+    size_t   written = 0;
+    unsigned frames  = 0;
     while (true)
     {
         if (! httpclientCloseDrainAllowed(ls))
             return false;
+        if (ls->h2_output.waiting)
+            return true;
+        if (ls->next_paused || tunnelDeliveryPending(l, true) || written >= kTunnelPayloadHandoff || frames >= 64)
+            return h2OutputWait(&ls->h2_output, l, true, ls->next_paused, httpclientResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
 
@@ -76,6 +82,8 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
             return false;
         }
 
+        written += (size_t) len;
+        ++frames;
         uint32_t       rem = (uint32_t) len;
         const uint8_t *ptr = data;
         while (rem > 0)
@@ -102,7 +110,7 @@ static void releaseHttp2Source(void *userdata)
 {
     httpclient_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->prev_finished || ! ls->application_line ||
+    if (! lineCanStartWork(ls->line, t) || ls->h2_output.waiting || ls->prev_finished || ! ls->application_line ||
         ! lineCanStartWork(ls->application_line, t) ||
         h2DataPendingBytes(&ls->h2_data) >= kHttpClientHttp2ResumeDataBytes)
         return;
@@ -126,13 +134,27 @@ static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         if (! ls->next_paused)
             tunnelPrevDownStreamPause(t, ls->application_line);
     }
-    else if (ls->h2_source_paused && pending < kHttpClientHttp2ResumeDataBytes)
+    else if (ls->h2_source_paused && ! ls->h2_output.waiting && pending < kHttpClientHttp2ResumeDataBytes)
     {
         /* WINDOW_UPDATE can queue the writes that create transport
          * pressure. Keep the provider's hold until those writes settle. */
         return tunnelAfterLinkedFeedback(l, ls->application_line, &ls->h2_resume, releaseHttp2Source, ls);
     }
     return true;
+}
+
+void httpclientResumeHttp2(void *userdata)
+{
+    httpclient_lstate_t *ls = userdata;
+    tunnel_t            *t  = ls->tunnel;
+    line_t              *l  = ls->line;
+    if (! lineCanStartWork(l, t))
+        return;
+    ls->h2_output.waiting = false;
+    if (! sendNghttp2Outbound(t, l, ls))
+        httpclientTransportCloseBothDirections(t, l, ls);
+    else
+        httpclientProgressClose(t, l, ls);
 }
 
 static sbuf_t *httpclientCollectHttp2Startup(line_t *l, httpclient_lstate_t *ls)

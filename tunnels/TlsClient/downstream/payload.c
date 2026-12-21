@@ -87,9 +87,8 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         break;
     }
 
-    /* Input can retire shaping and cancel its timer. Drain ready plaintext
-     * here too, so that retirement cannot strand the paused source. */
-    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls, false) || ! tlsclientDrainPendingPlaintext(t, l, false)))
+    /* Inbound traffic can retire shaping and reopen a held input. */
+    if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls, false)))
         goto failed;
 
     return;

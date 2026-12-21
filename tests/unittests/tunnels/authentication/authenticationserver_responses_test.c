@@ -587,6 +587,23 @@ static void testResumeWake(bool refuse)
     teardown();
 }
 
+static void testBlockedOutput(void)
+{
+    authenticationserver_lstate_t *ls = setup();
+    tunnelBlockDownstreamPayload(owner, line);
+    request(1);
+    request(2);
+    twfRequire(! callbacks && ls->active_response_cost.budget == &ls->response_budget &&
+                   bufferqueueGetEntryCount(&ls->response_queue) == 1 &&
+                   tunnelFeedbackPending(&ls->response_delivery) && ! wloopDeferPending(&ls->response_wake),
+               "blocked reply lost its reservation or polled");
+    tunnelUnblockDownstreamPayload(owner, line);
+    drainOutput();
+    twfRequire(callbacks == 2 && ! ls->reserved_charge && ! tunnelFeedbackPending(&ls->response_delivery),
+               "delivery did not settle the ordered responses");
+    teardown();
+}
+
 static void testMaximumAndReentry(bool paused, bool finish)
 {
     authenticationserver_lstate_t *ls = setup();
@@ -1357,6 +1374,7 @@ int main(void)
     testMaximumAndReentry(false, true);
     testResumeWake(true);
     testResumeWake(false);
+    testBlockedOutput();
     testEndpointRetiresBeforeOwnerFinish();
     testPreauthBounds();
     testFrameCount();

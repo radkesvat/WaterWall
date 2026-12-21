@@ -14,10 +14,10 @@ void muxserverTunnelDownStreamResume(tunnel_t *t, line_t *child_l)
 
     assert(child_ls->is_child);
 
-    if (child_ls->close_state == kMuxServerChildCloseLocalPending)
+    if (child_ls->close_state == kMuxChildCloseLocalPending)
         return;
-    if (child_ls->close_state == kMuxServerChildCloseParentGonePending ||
-        child_ls->close_state == kMuxServerChildCloseParentGoneDraining)
+    if (child_ls->close_state == kMuxChildCloseParentGonePending ||
+        child_ls->close_state == kMuxChildCloseParentGoneDraining)
         muxserverSetDetachedPaused(t, child_ls, false);
     else
     {
@@ -28,7 +28,7 @@ void muxserverTunnelDownStreamResume(tunnel_t *t, line_t *child_l)
             return;
         }
     }
-    if (child_ls->close_state == kMuxServerChildCloseParentGonePending || muxserverDeferChildDelivery(t, child_ls))
+    if (child_ls->close_state == kMuxChildCloseParentGonePending || muxserverDeferChildDelivery(t, child_ls))
         return;
     muxserverDeliverChildData(t, child_ls);
 }
@@ -37,10 +37,11 @@ void muxserverDeliverChildData(tunnel_t *t, muxserver_lstate_t *child_ls)
 {
     assert(! child_ls->paused && child_ls->deferred_close.line == NULL);
     line_t *child_l = child_ls->l;
-    if (child_ls->close_state == kMuxServerChildCloseParentGoneDraining)
+    if (child_ls->close_state == kMuxChildCloseParentGoneDraining)
     {
-        muxserver_child_drain_result_t result = muxserverDrainDetachedChild(t, child_l, child_ls);
-        if (result == kMuxServerChildDrainReadyToFinish)
+        muxserver_tstate_t      *ts     = tunnelGetState(t);
+        mux_child_drain_result_t result = muxDrainChild(child_ls, &ts->memory_budget);
+        if (result == kMuxChildDrainReadyToFinish)
         {
             muxserverFinalizeDetachedChild(t, child_l, child_ls);
         }
@@ -53,14 +54,15 @@ void muxserverDeliverChildData(tunnel_t *t, muxserver_lstate_t *child_ls)
         return;
     }
 
-    if (child_ls->close_state == kMuxServerChildClosePeerDraining)
+    if (child_ls->close_state == kMuxChildClosePeerDraining)
     {
-        discard muxserverAdvancePeerClose(t, parent_ls->l, parent_ls, child_ls);
+        discard muxserverAdvancePeerClose(t, parent_ls->l, child_ls);
         return;
     }
-    muxserver_child_drain_result_t result = muxserverDrainAttachedChild(t, parent_ls->l, parent_ls, child_l, child_ls);
-    if (result == kMuxServerChildDrainReadyToFinish)
+    mux_child_drain_result_t result = muxDrainChild(child_ls, NULL);
+    if (result == kMuxChildDrainReadyToFinish)
     {
-        muxserverDeliverKeptChildData(t, parent_ls->l, child_ls);
+        muxDeliverKeptChildData(
+            parent_ls, child_ls->connection_id, ((muxserver_tstate_t *) tunnelGetState(t))->keepalive);
     }
 }

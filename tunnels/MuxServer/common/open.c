@@ -32,7 +32,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
              (unsigned int) lineGetWID(parent_l),
              reason,
              parent_ls->children_count,
-             ts->max_children,
+             ts->limits.max_children,
              (unsigned int) atomicLoadRelaxed(&ts->live_children_count),
              aggregate_limit,
              aggregate_evaluated ? "effective" : "configured_not_evaluated");
@@ -41,7 +41,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
     /* A Credit Mux Open already has a counted session. Leaving it unattached queues RESET
      * and lets the decoder retire crossed DATA through the peer's terminal marker. */
     if (parent_ls->parent_state->credit == NULL)
-        discard muxserverReactiveSendClose(t, parent_l, cid);
+        discard muxReactiveSendClose(t, parent_l, cid, true);
 }
 
 void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
@@ -50,7 +50,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     LOGD("MuxServer: UpStreamPayload: Open frame received, cid: %u", cid);
 
     muxserver_tstate_t *ts       = tunnelGetState(t);
-    muxserver_lstate_t *existing = muxserverFindChildByConnectionId(parent_ls, cid);
+    muxserver_lstate_t *existing = muxFindChildByConnectionId(parent_ls, cid);
     if (existing != NULL)
     {
         if (atomicLogRateLimiterShouldLog(&ts->protocol_abuse_log_limiter, kMuxServerAdmissionLogIntervalMs))
@@ -65,7 +65,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[wid])))
         return;
 
-    if (parent_ls->children_count >= ts->max_children)
+    if (parent_ls->children_count >= ts->limits.max_children)
     {
         rejectFreshOpen(
             t, parent_l, parent_ls, cid, "per-parent live-child limit reached", ts->max_live_children, false);
@@ -115,7 +115,7 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     muxserverLinestateInitialize(t, new_child_ls, child_l, true, cid);
     new_child_ls->child_slot_reserved = true;
     muxserverArmChildIdle(t, new_child_ls);
-    muxserverJoinConnection(parent_ls, new_child_ls);
+    muxJoinConnection(parent_ls, new_child_ls);
 
     new_child_ls->child_flow.source_starting = true;
     lineRef(child_l);

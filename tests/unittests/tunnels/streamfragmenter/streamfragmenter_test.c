@@ -36,7 +36,7 @@ static uint32_t        lengths[2048];
 static uint64_t        times[2048];
 static bool            spliced[2048], source_paused;
 static uintptr_t       last_buffer;
-static char            output[1024 * 1024], finishes[8];
+static char            output[2 * kTunnelPayloadHandoff + 32], finishes[8];
 static size_t          output_size, finish_count;
 static void (*on_payload)(void), (*on_pause)(void), (*on_resume)(void), (*on_est)(void);
 static const uint32_t *random_draws;
@@ -366,6 +366,8 @@ static void configuration(void)
     memset(data, 'x', 65);
     data[65] = 0;
     sendText(data);
+    require(writes == 64 && wloopDeferPending(&state()->wake), "cut burst did not schedule its final remainder");
+    advance(0);
     require(writes == 65 && output_size == 65, "64th cut mask bit");
     closeLine();
     memcpy(settings + size, ",[65,0,100]]}", sizeof(",[65,0,100]]}"));
@@ -506,6 +508,73 @@ static void timersAndFifo(void)
     require(writes == 2, "maximum delay failed to expire");
     closeLine();
 }
+static void settleJobs(void)
+{
+    for (unsigned i = 0;
+         i < 48 && lineIsAlive(line) && (linePendingDispatchCount(line) || wloopDeferPending(&state()->wake));
+         ++i)
+        advance(0);
+}
+
+static void blockReceiver(void)
+{
+    tunnelBlockUpstreamPayload(next, line);
+}
+
+static void blockedOutput(void)
+{
+    for (unsigned cancel = 0; cancel < 2; ++cancel)
+    {
+        openLine("{\"mode\":\"counter\",\"count\":1,\"cuts\":[[2,1,100]]}");
+        sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(line), 7U * 1024 * 1024, 96);
+        sbufWrite(buf, "abcd", 4);
+        sbufSetLength(buf, 4);
+        tunnelNextUpStreamPayload(previous, line, buf);
+        on_payload = blockReceiver;
+        advance(1000);
+        advance(0);
+        require(writes == 1 && source_paused && ! resumes && state()->job_count == 1 && ! state()->timer &&
+                    ! wloopDeferPending(&state()->wake) && ! tunnelPayloadPending(line, true),
+                "fragmenter polled, transferred its suffix or released its producer during a receiver block");
+        if (! cancel)
+        {
+            tunnelUnblockUpstreamPayload(next, line);
+            advance(0);
+            settleJobs();
+            require(writes == 2 && ! strcmp(output, "abcd") && ! source_paused && resumes == 1,
+                    "receiver unblock lost a scheduled suffix or its producer release");
+            requireTransparent();
+        }
+        closeLine();
+        require(writes == 2 - cancel && finish_count == 1, "blocked Finish leaked a fragment");
+    }
+}
+
+static void largeScheduledJob(bool finish)
+{
+    openLine("{\"mode\":\"counter\",\"count\":1,\"cuts\":[[1048579,2,100]]}");
+    const size_t length = 2 * kTunnelPayloadHandoff + 7;
+    sbuf_t      *buf    = bufferpoolGetBestFit(lineGetBufferPool(line), length, 96);
+    sbufSetLength(buf, length);
+    for (size_t i = 0; i < length; ++i)
+        sbufGetMutablePtr(buf)[i] = (uint8_t) i;
+    tunnelNextUpStreamPayload(previous, line, buf);
+    advance(2000);
+    require(writes == 1 && lengths[0] == kTunnelPayloadHandoff && state()->job_count == 1 &&
+                wloopDeferPending(&state()->wake),
+            "large retained fragment ignored the handoff or turn bound");
+    if (finish)
+        sourceClose();
+    else
+        settleJobs();
+    require(writes == 4 && lengths[1] == 3 && lengths[2] == kTunnelPayloadHandoff && lengths[3] == 4 &&
+                output_size == length && lineIsAlive(line) != finish,
+            "a large cut changed the selected boundary, repeated its delay or stranded a ready suffix");
+    for (size_t i = 0; i < length; ++i)
+        require((uint8_t) output[i] == (uint8_t) i, "fragmentation reordered stream data");
+    closeLine();
+}
+
 static void pauseAndReentry(void)
 {
     openLine("{\"mode\":\"counter\",\"count\":1,\"cuts\":[[2,5,100]]}");
@@ -533,10 +602,11 @@ static void pauseAndReentry(void)
     sendText("abcdef");
     consumerPause();
     advance(20000);
-    require(writes == 1 && state()->timer && source_paused, "due output waited for advisory Resume");
+    require(! writes && ! state()->timer && source_paused, "due fragment escaped a consumer Pause");
     on_resume = inject;
     tunnelDownStreamResume(fragmenter, line);
-    require(writes == 1 && ! source_paused, "Resume changed the next fragment deadline");
+    settleJobs();
+    require(writes == 1 && ! source_paused, "Resume failed to restart a due fragment");
     advance(4999);
     require(writes == 1, "next delay did not start at actual handoff");
     advance(1);
@@ -557,10 +627,11 @@ static void pauseAndReentry(void)
             require(! lineIsAlive(line) && writes == 1 && finish_count == 1, "reentrant Finish continued or reflected");
         else
         {
-            require(writes == 3 && source_paused, "synchronous advisory Pause stopped ready suffix");
-            requireTransparent();
+            require(writes == 1 && source_paused, "synchronous Pause leaked the ready suffix");
             tunnelDownStreamResume(fragmenter, line);
-            require(resumes == 1 && ! source_paused && writes == 3, "Resume did not cross bypassed node");
+            settleJobs();
+            require(resumes == 1 && ! source_paused && writes == 3, "Resume lost a ready suffix");
+            requireTransparent();
         }
         closeLine();
     }
@@ -712,25 +783,21 @@ static void limitsAndCleanup(void)
         }
         advance(UINT64_C(60000000));
         if (consumer_first)
-        {
-            require(resumes == 1 && wloopDeferPending(&state()->wake) && ! strcmp(output, "abcd"),
-                    "Resume feedback interrupted the timer or bypassed the older jobs");
-            advance(0);
-        }
-        requireTransparent();
-        if (consumer_first)
-            require(! source_paused && resumes == 1 && ! strcmp(output, "abcdNEW"),
-                    "timer failed to release local pressure or Resume reentry reordered FIFO");
+            require(writes && writes <= kTunnelDispatchQuantum && source_paused && ! resumes &&
+                        wloopDeferPending(&state()->wake),
+                    "a long drain did not yield with source pressure intact");
         else
         {
-            require(source_paused && ! resumes && ! strcmp(output, "abcd"),
-                    "local timer release cleared consumer pressure or stopped due output");
+            require(! writes && ! state()->timer && source_paused && ! resumes,
+                    "due output advanced during consumer Pause");
             on_resume = inject;
             tunnelDownStreamResume(fragmenter, line);
             tunnelDownStreamResume(fragmenter, line);
-            require(! source_paused && resumes == 2 && ! strcmp(output, "abcdNEW"),
-                    "retirement lost consumer pressure release or repeated Resume");
         }
+        settleJobs();
+        require(! source_paused && resumes == 1 && ! strcmp(output, "abcdNEW"),
+                "Resume feedback overtook older jobs or lost the local release");
+        requireTransparent();
         closeLine();
     }
 
@@ -901,7 +968,10 @@ static void delayedEst(void)
     require(establishments == 1 && source_paused && state()->timer && ! writes,
             "Pause held Est or lost fragment delay");
     advance(20000);
-    require(writes == 2 && ! strcmp(output, "abcd") && source_paused, "post-Est due work waited for Resume");
+    require(! writes && source_paused && ! state()->timer, "post-Est output ignored a consumer Pause");
+    tunnelDownStreamResume(fragmenter, line);
+    settleJobs();
+    require(writes == 2 && ! strcmp(output, "abcd") && ! source_paused, "post-Est due work stalled on Resume");
     requireTransparent();
     closeLine();
 
@@ -1300,7 +1370,11 @@ static void tlsHelloDeadlineAndLifecycle(void)
     sendBytes(hello_wire, 8);
     consumerPause();
     advance(10000);
-    require(output_size == 8 && source_paused, "assembly fallback waited for advisory Resume");
+    require(! writes && source_paused && ! state()->timer && state()->protocol == kStreamFragmenterOpaque,
+            "Pause stopped assembly expiry or released fallback output");
+    tunnelDownStreamResume(fragmenter, line);
+    settleJobs();
+    require(output_size == 8 && ! source_paused, "Resume stranded assembly fallback");
     requireTransparent();
     closeLine();
 
@@ -1405,8 +1479,11 @@ static void tlsHelloSelectionAndOwnership(void)
     require(writes == 1, "first cut delay did not start at completion");
     consumerPause();
     advance(10000);
-    require(writes == 3 && checkOutputHello(100) == length + 10 && source_paused,
-            "second TLS cut waited for advisory Resume");
+    require(writes == 1 && source_paused && ! state()->timer, "second TLS cut ignored a consumer Pause");
+    tunnelDownStreamResume(fragmenter, line);
+    settleJobs();
+    require(writes == 3 && checkOutputHello(100) == length + 10 && ! source_paused,
+            "second TLS cut stalled after Resume");
     requireTransparent();
     closeLine();
 
@@ -1443,7 +1520,9 @@ static void tlsHelloSelectionAndOwnership(void)
     on_resume  = inject;
     on_payload = resumeThenInject;
     sendBytes(hello_wire, length);
-    advance(0);
+    require(! writes && source_paused, "TLS work escaped Pause");
+    tunnelDownStreamResume(fragmenter, line);
+    settleJobs();
     require(writes == 5 && checkOutputHello(100) == length + 10 && output_size == length + 16 &&
                 memoryCompare(output + length + 10, "NEWNEW", 6) == 0,
             "Resume reentry overtook ready hello");
@@ -1525,6 +1604,9 @@ int main(void)
     configuration();
     boundaries();
     timersAndFifo();
+    blockedOutput();
+    largeScheduledJob(false);
+    largeScheduledJob(true);
     pauseAndReentry();
     limitsAndCleanup();
     activeLimits();

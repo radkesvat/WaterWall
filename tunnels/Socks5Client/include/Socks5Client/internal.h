@@ -28,8 +28,8 @@ bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lsta
 void socks5clientCloseLine(tunnel_t *t, line_t *l, socks5client_close_origin_t origin);
 void socks5clientCloseLineBidirectional(tunnel_t *t, line_t *l);
 
-void socks5clientDrainPending(tunnel_t *t, line_t *l);
-void socks5clientQueuePayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void socks5clientDrainDatagrams(tunnel_t *t, line_t *l);
+void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf);
 void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, socks5client_lstate_t *application_ls,

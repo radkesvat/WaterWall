@@ -470,6 +470,93 @@ static void testLastWireWritePressure(void)
     }
 }
 
+static void testBlockedWire(void)
+{
+    for (unsigned finish = 0; finish < 2; ++finish)
+    {
+        rtmp_peer_fixture_t fixture;
+        node_t              metadata;
+        startClient(&fixture, &metadata);
+        est_fixture_t *f      = &fixture.flow;
+        f->prev->fnPauseD     = estPause;
+        f->prev->fnResumeD    = countResume;
+        const unsigned before = fixture.carrier_writes;
+        tunnelBlockUpstreamPayload(f->next, f->line);
+        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
+        discard wloopProcessEvents(f->env.loop, 0);
+        twfRequire(f->pause_count == 1 && resumes == 0 && fixture.carrier_writes == before &&
+                       tunnelPayloadPending(f->line, true) && ! tunnelDispatchHasFeedback(f->line),
+                   "RTMP released the producer with its last wire chunk parked");
+        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
+        const uint8_t reply = 7;
+        twfRequire(rtmpSessionQueuePlain(fixture.peer, &reply, 1), "could not queue a peer reply");
+        exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+        twfRequire(f->down_len == 1 && f->down[0] == reply && resumes == 0 && list_empty(&f->env.loop->deferred),
+                   "a blocked wire handoff polled or stopped reverse traffic");
+        if (finish)
+        {
+            nextFinish(f, f->line);
+            twfRequire(! lineIsAlive(f->line) && resumes == 0, "carrier loss revived a blocked producer");
+        }
+        else
+        {
+            f->next->fnPayloadU = pauseOnLastWireWrite;
+            tunnelUnblockUpstreamPayload(f->next, f->line);
+            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            twfRequire(resumes == 0 && fixture.carrier_writes == before + 1,
+                       "wire backlog overtook the first chunk's Pause");
+            f->next->fnPayloadU = capturePeerInput;
+            tunnelPrevDownStreamResume(f->next, f->line);
+            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            uint8_t a, b;
+            twfRequire(resumes == 1 && fixture.carrier_writes == before + 2 &&
+                           rtmpSessionTakePlain(fixture.peer, &a, 1) == 1 && a == 'a' &&
+                           rtmpSessionTakePlain(fixture.peer, &b, 1) == 1 && b == 'b',
+                       "unblocking lost, duplicated or reordered RTMP writes");
+            ownerFinish(f, f->line);
+        }
+        rtmpSessionDestroy(fixture.peer);
+        destroyFixture(f, &metadata);
+    }
+}
+
+static void testApplicationFinishBeforePump(void)
+{
+    for (unsigned blocked = 0; blocked < 3; ++blocked)
+    {
+        rtmp_peer_fixture_t fixture;
+        node_t              metadata;
+        startClient(&fixture, &metadata);
+        est_fixture_t *f   = &fixture.flow;
+        f->prev->fnPauseD  = estPause;
+        f->prev->fnResumeD = countResume;
+        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "a", 1));
+        if (blocked == 1)
+            tunnelPrevDownStreamPause(f->next, f->line);
+        if (blocked == 2)
+            tunnelBlockUpstreamPayload(f->next, f->line);
+        tunnelNextUpStreamPayload(f->prev, f->line, estBytes(f->line, "b", 1));
+        twfRequire(! list_empty(&f->env.loop->deferred), "fixture lost the final RTMP replay turn");
+        ownerFinish(f, f->line);
+        bool progress;
+        do
+        {
+            twfRequire(rtmpSessionStep(fixture.peer, 1, &progress), "peer rejected final carrier data");
+        } while (progress);
+        uint8_t byte;
+        twfRequire(rtmpSessionTakePlain(fixture.peer, &byte, 1) == 1 && byte == 'a',
+                   "application Finish lost an earlier carrier write");
+        if (! blocked)
+            twfRequire(rtmpSessionTakePlain(fixture.peer, &byte, 1) == 1 && byte == 'b',
+                       "application Finish overtook a ready RTMP record");
+        twfRequire(rtmpSessionPeekPlain(fixture.peer) == 0 && ! lineIsAlive(f->line) && resumes == 0 &&
+                       f->up_finish_count == 1 && f->down_finish_count == 0 && list_empty(&f->env.loop->deferred),
+                   "application Finish kept blocked work or resumed a retired source");
+        rtmpSessionDestroy(fixture.peer);
+        destroyFixture(f, &metadata);
+    }
+}
+
 static unsigned      replenish_remaining;
 static bool          replenish_requests_stop;
 static size_t        replenish_size;
@@ -733,12 +820,15 @@ static void startServer(rtmp_peer_fixture_t *startup, node_t *metadata)
     exchangeWithPeer(startup, tunnelUpStreamPayload);
     uint8_t received[sizeof(backend_banner)];
     twfRequire(lineIsAlive(f->line) && f->est_count == 2 && rtmpSessionIsActive(startup->peer) &&
-                   rtmpSessionTakePlain(startup->peer, received, sizeof(received)) == sizeof(received) &&
-                   memoryCompare(received, backend_banner, sizeof(received)) == 0,
-               "server did not transfer the exact backend Init banner after publication acceptance");
-    twfRequire(f->pause_count == 1 && resumes == 0, "draining the local tail released the received carrier hold");
+                   rtmpSessionPeekPlain(startup->peer) == 0,
+               "carrier hold blocked publication or released the backend Init banner early");
+    twfRequire(f->pause_count == 1 && resumes == 0, "server did not retain the carrier's hold");
     twfRequire(wloopNTimers(f->env.loop) == 0, "active, drained server left a setup or send timer");
     tunnelNextUpStreamResume(f->prev, f->line);
+    exchangeWithPeer(startup, tunnelUpStreamPayload);
+    twfRequire(rtmpSessionTakePlain(startup->peer, received, sizeof(received)) == sizeof(received) &&
+                   memoryCompare(received, backend_banner, sizeof(received)) == 0,
+               "server did not transfer the exact backend Init banner after Resume");
     twfRequire(resumes == 1, "clearing the received hold did not release the backend producer");
 }
 
@@ -1408,6 +1498,8 @@ int main(void)
     TEST_RUN_CASE(testSetupRefusal);
     TEST_RUN_CASE(testClientBatchesDefaultBlock);
     TEST_RUN_CASE(testLastWireWritePressure);
+    TEST_RUN_CASE(testBlockedWire);
+    TEST_RUN_CASE(testApplicationFinishBeforePump);
     TEST_RUN_CASE(testReplenishingProducerYields);
     TEST_RUN_CASE(testInlineFailureDuringPump);
     TEST_RUN_CASE(testClientApplicationPause);

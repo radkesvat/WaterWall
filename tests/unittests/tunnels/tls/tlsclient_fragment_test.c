@@ -179,15 +179,14 @@ static void previousSignal(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
-    if (close_at_payload)
-        sourceFinish();
+    twfRequire(! close_at_payload, "wire pressure leaked past the TLS startup hold");
 }
 static void previousEst(tunnel_t *t, line_t *l)
 {
     discard t;
     twfRequire(l == line, "Est changed line identity");
     ++prev_est;
-    if (close_at_est)
+    if (close_at_est || (close_at_payload && writes != 0))
         sourceFinish();
 }
 static void nextInit(tunnel_t *t, line_t *l)
@@ -213,7 +212,12 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     wire_size += n;
     lineReuseBuffer(l, buf);
     if (close_at_payload)
+    {
+        /* The TLS startup hold absorbs the duplicate Pause. Transport
+         * Est still reaches the owner and can close during this write. */
         tunnelPrevDownStreamPause(backend, l);
+        tunnelPrevDownStreamEst(backend, l);
+    }
 }
 static void insertTransportHelper(tunnel_t *t, tunnel_chain_t *tc)
 {
@@ -338,12 +342,27 @@ int main(void)
     const uint32_t expected_size = sbufGetLength(fs->head->buf);
     twfRequire(expected_size > 300 && expected_size <= sizeof(expected), "ClientHello capture size");
     memoryCopy(expected, sbufGetRawPtr(fs->head->buf), expected_size);
+    // A held upload at TLS already occupies the direction. The initial
+    // flight must still reach a ready transport to allow that upload.
+    sbuf_t *upload = bufferpoolGetBestFit(env.pool, 2 * kTunnelPayloadHandoff, 64);
+    sbufSetLength(upload, 2 * kTunnelPayloadHandoff);
+    memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
+    tunnelNextUpStreamPayload(previous, line, upload);
+    twfRequire(tunnelReceiverPayloadPending(tls, line, true), "missing held application input");
     tunnelPrevDownStreamPause(backend, line);
     tunnelPrevDownStreamEst(backend, line);
-    twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
+    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && prev_est == 1 && ! writes,
+               "wire Pause stopped Est or leaked fragments");
+    tunnelBlockUpstreamPayload(transport_helper, line);
+    tunnelPrevDownStreamResume(backend, line);
+    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && fs->head && ! wloopDeferPending(&fs->wake),
+               "fragmenter polled or wrote through the blocked transport helper");
+    tunnelUnblockUpstreamPayload(transport_helper, line);
+    for (unsigned i = 0; i < 4 && writes < 3; ++i)
+        twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
     twfRequire(prev_est == 1 && writes == 3 && lengths[0] == 250 && lengths[1] == 50 && wire_size == expected_size &&
-                   memoryCompare(wire, expected, expected_size) == 0,
-               "fragmented ClientHello waited for Resume or bytes changed");
+                   memoryCompare(wire, expected, expected_size) == 0 && tunnelReceiverPayloadPending(tls, line, true),
+               "fragmented ClientHello stalled behind the held upload or changed bytes");
     twfRequire(tunnelIsTransparentForLine(fragment, line), "completed private fragment helper still active");
     tunnelPrevDownStreamResume(backend, line);
     twfRequire(writes == 3, "Resume repeated completed output");
@@ -384,6 +403,9 @@ int main(void)
 
     for (unsigned event = 0; event < 3; ++event)
     {
+        twfSetCase(event == 0   ? "source closes during Est before the first TLS fragment"
+                   : event == 1 ? "source closes during feedback from the first TLS fragment"
+                                : "transport closes before Est");
         openLine(json);
         close_at_est     = event == 0;
         close_at_payload = event == 1;
@@ -400,7 +422,9 @@ int main(void)
                   "%s,\"fragment\":{\"mode\":\"counter\",\"count\":1,\"cuts\":[[250,0,100]],\"wait-for-est\":false}}",
                   prefix);
     openLine(json);
-    twfRequire(writes == 2 && ! prev_est, "explicit false was ignored");
+    /* Init's queued source Pause can yield the second slice. Both must
+     * cross the wire without a transport Est or another input. */
+    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && writes == 2 && ! prev_est, "explicit false was ignored");
     closeLine();
     stringNPrintf(
         json, sizeof(json), "%s,\"fragment\":{\"mode\":\"counter\",\"count\":1,\"cuts\":[[250,60000,100]]}}", prefix);

@@ -102,6 +102,7 @@ typedef struct hps_direction_state_s
     sbuf_t *deferred; /* One bounded already-delivered remainder. */
     sbuf_t *incoming; /* Active Payload remainder, also visible to the session pump. */
 
+    tunnel_feedback_t    writable;
     hps_body_t           body;
     hps_trailer_owner_t *trailer; /* Present only while an actual chunked body needs context. */
     uint64_t             header_at;

@@ -426,12 +426,12 @@ For ordinary HTTP/1.1 responses, `HttpServer` emits the following fields.
 
 So downstream response payload from the next tunnel is always turned into chunked HTTP/1.1 response body data.
 
-When the next tunnel finishes:
-
-- headers are sent if they were not already sent
-- an active response write and queued body bytes are completed in order, even when the backend finishes during a write
-- the final `0\r\n\r\n` chunk is sent
-- downstream `Finish` is propagated toward the previous tunnel
+A direct HTTP/1.1 response waits for the request headers in the dispatcher,
+sharing 2 MiB of payload and 8 MiB of allocation charge with other downstream
+deliveries. On backend Finish, send ready chunks in order before the terminal
+chunk and downstream Finish. Cancel a blocked suffix on that line. In
+`"both"` mode the independent wire can own a greeting until the request
+arrives or its close deadline expires.
 
 ### Direct HTTP/2 behavior
 
@@ -470,8 +470,9 @@ but the buffer remains charged until release. Exceeding either limit closes
 the connection. The separate startup queue allows **2 MiB** of payload and
 **8 MiB** of buffer charge.
 
-`TcpListener` separately limits its retained write payload and capacity charge to 16 MiB each; exceeding either
-closes the connection. Its `large-send-buffer` / `large-recv-buffer` settings affect kernel socket buffers, not these queues.
+Each `TcpListener` socket uses one WIO write queue. It limits pending bytes and storage charge
+to 16 MiB each. Exceeding either limit closes the connection. The `large-send-buffer` and
+`large-recv-buffer` settings control the kernel socket buffers.
 
 If the backend sends a greeting and closes before the request headers arrive,
 `HttpServer` keeps the greeting until it can validate the request and send the

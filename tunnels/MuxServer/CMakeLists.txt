@@ -8,11 +8,6 @@ add_library(MuxServer STATIC
                     common/helpers.c
                     common/line_state.c
                     common/open.c
-                    credit/parent.c
-                    reactive/send.c
-                    reactive/receive.c
-                    reactive/retention.c
-                    reactive/output.c
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c

@@ -10,6 +10,8 @@ void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
         halfduplexclientCleanup(t, child);
         return;
     }
+    if (pair->delivery.line == child)
+        tunnelCancelFeedback(&pair->delivery);
     if (upload)
     {
         pair->upload = NULL;
@@ -20,6 +22,11 @@ void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
         pair->download = NULL;
     halfduplexclientCleanup(t, child);
 
+    if (child->aborting)
+    {
+        halfduplexclientEndPair(pair, NULL);
+        return;
+    }
     if (pair->main == NULL)
     {
         if ((pair->upload == NULL && pair->download == NULL) || pair->intro == kHalfDuplexIntroPending)

@@ -78,16 +78,22 @@ static void fixtureSetupOwnedWire(httpserver_chunked_fixture_t *fixture)
     fixture->retired = true;
 }
 
-static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
+static void fixtureStartWaiting(httpserver_chunked_fixture_t *fixture)
 {
     fixtureSetupOwnedWire(fixture);
     tunnelNextUpStreamInit(fixture->prev, fixture->line);
     memoryZero(&fixture->trace, sizeof(fixture->trace));
     fixture->retired        = false;
+}
+
+static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
+{
+    fixtureStartWaiting(fixture);
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     ls->runtime_proto     = kHttpServerRuntimeHttp1;
     ls->h1_headers_parsed = true;
     ls->h1_body_mode      = kHttpServerH1BodyChunked;
+    tunnelUnblockDownstreamPayload(fixture->http, fixture->line);
 }
 
 static void fixtureFeed(httpserver_chunked_fixture_t *fixture, const char *bytes)
@@ -463,16 +469,18 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
     {
         twfRequire(lineIsAlive(fixture.line) && lineIsAlive(fixture.service), "raw upgrade closed a live association");
         twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "raw upgrade stopped mapping independent lines");
-        twfRequireEqualText(upgrade_up, "ABCD", "raw upgrade reordered nested request data");
-        twfRequireEqualText(upgrade_down,
-                            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-test\r\n\r\nQR",
-                            "raw response overtook 101 or queued data");
+        twfRequireEqualText(upgrade_up, "ABC", "paused wire disturbed request delivery");
+        twfRequire(strstr(upgrade_down, "\r\n\r\nQ") == NULL, "queued upgrade body escaped transport pressure");
         twfRequireEqualText(fixture.trace.seq, "IUuUu", "active HTTP flow signals were not repeatable");
         for (unsigned i = 0; i < 2; ++i)
         {
             tunnelUpStreamResume(fixture.http, fixture.line);
             tunnelDownStreamResume(fixture.http, fixture.service);
         }
+        twfRequireEqualText(upgrade_up, "ABCD", "raw upgrade reordered nested request data");
+        twfRequireEqualText(upgrade_down,
+                            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-test\r\n\r\nQR",
+                            "raw response overtook 101 or queued data");
         fixtureFeed(&fixture, "E");
         tunnelDownStreamPayload(fixture.http, fixture.service, upgradeBuffer(fixture.line, "S"));
         twfRequireEqualText(upgrade_up, "ABCDE", "upgrade lost request bytes on the service line");
@@ -518,7 +526,10 @@ static void caseEmptyResponsePayloadDoesNotTerminate(bool queued)
 {
     twfSetCase("HttpServer empty response payload is not a final chunk");
     httpserver_chunked_fixture_t fixture;
-    fixtureSetup(&fixture);
+    if (queued)
+        fixtureStartWaiting(&fixture);
+    else
+        fixtureSetup(&fixture);
     uint8_t wire[128]              = {0};
     fixture.trace.capture          = wire;
     fixture.trace.capture_capacity = sizeof(wire) - 1;
@@ -533,7 +544,8 @@ static void caseEmptyResponsePayloadDoesNotTerminate(bool queued)
     {
         twfRequire(fixture.trace.capture_len == 0, "waiting HTTP response leaked body bytes");
         ls->h1_headers_parsed = true;
-        tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, 1, 0, 'x'));
+        twfRequire(tunnelReceiverPayloadPending(fixture.http, fixture.line, false), "early bodies entered HttpServer");
+        tunnelUnblockDownstreamPayload(fixture.http, fixture.line);
     }
     twfRequireEqualText((char *) wire, "1\r\nA\r\n1\r\nB\r\n", "empty input ended the response");
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
@@ -638,7 +650,7 @@ static bool submitWaitingPayload(httpserver_chunked_fixture_t *fixture, unsigned
             httpserverTransportCloseBothDirections(fixture->http, fixture->line, ls);
     }
     else
-        tunnelDownStreamPayload(fixture->http, fixture->line, buf);
+        tunnelDownStreamPayload(fixture->http, fixture->service ? fixture->service : fixture->line, buf);
     return ls->line != NULL;
 }
 
@@ -646,32 +658,50 @@ static void caseWaitingResponseLimit(unsigned mode, bool charge_limit)
 {
     twfSetCase("HttpServer readiness queue enforces byte and allocation limits");
     httpserver_chunked_fixture_t fixture;
-    fixtureSetup(&fixture);
-    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    const bool                   direct = mode == 0 || mode == 2;
+    fixtureSetupOwnedWire(&fixture);
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
-    ls->h1_headers_parsed   = false;
-    if (mode == 1)
-        ls->runtime_proto = kHttpServerRuntimeUnknown;
-    else if (mode == 2)
-        ts->websocket_enabled = true;
-    else if (mode >= 3)
-        ls->runtime_proto = kHttpServerRuntimeHttp2;
+    ts->websocket_enabled   = mode == 2;
+    if (! direct)
+    {
+        ts->version_mode = kHttpVersionModeBoth;
+        httpserverSplitInitWorkers(ts);
+    }
+    tunnelNextUpStreamInit(fixture.prev, fixture.line);
+    memoryZero(&fixture.trace, sizeof(fixture.trace));
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    if (! direct)
+    {
+        fixture.service = ls->service_line;
+        lineRef(fixture.service);
+        if (mode >= 3)
+            ls->runtime_proto = kHttpServerRuntimeHttp2;
+    }
     const uint32_t capacity =
         charge_limit ? kHttpServerPendingCharge - sizeof(sbuf_t) - kSbufAllocationAlignment : kHttpServerPendingBytes;
     const uint32_t length = charge_limit ? 1 : capacity;
     twfRequire(submitWaitingPayload(&fixture, mode, pendingBuffer(fixture.line, capacity, length, 'A')),
                "exact waiting limit was refused");
-    const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->pending_down_budget);
-    twfRequire(used.bytes == length, "waiting bytes were not charged");
-    if (charge_limit)
-        twfRequire(used.charge == kHttpServerPendingCharge, "test did not reach the exact allocation limit");
+    if (direct)
+    {
+        twfRequire(tunnelReceiverPayloadPending(fixture.http, fixture.line, false),
+                   "response bypassed the request header gate");
+        bufferbudgetAssertEmpty(&ls->pending_down_budget);
+    }
+    else
+    {
+        const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->pending_down_budget);
+        twfRequire(used.bytes == length, "waiting bytes were not charged");
+        if (charge_limit)
+            twfRequire(used.charge == kHttpServerPendingCharge, "test did not reach the exact allocation limit");
+    }
     twfRequire(fixture.trace.prev_payload == 0, "unready response was emitted");
     twfRequire(! submitWaitingPayload(&fixture, mode, pendingBuffer(fixture.line, 1, 1, 'B')),
                "waiting response overflow was accepted");
     fixture.retired = true;
-    /* From a downward callback the upstream notification queues. An
-     * independent encoder call can deliver both inline. */
-    twfRequireEqualText(fixture.trace.seq, mode == 4 ? "Ff" : "fF", "overflow lost an initialized side");
+    if (! direct)
+        drainUpgradeSiblingClose(&fixture);
+    twfRequireEqualText(fixture.trace.seq, direct ? "Ff" : "fF", "overflow lost an initialized side");
     twfRequire(! lineIsAlive(fixture.line), "overflow retained a live managed line");
     fixtureTeardown(&fixture);
 }
@@ -726,13 +756,21 @@ static void checkResponseOrder(tunnel_t *prev, line_t *line, sbuf_t *buf)
         twfRequire(sbufGetLength(buf) == 6 && sbufGetRawPtr(buf)[3] == body[write - 2],
                    "waiting response overtook a queued body");
     }
-    if (write == 5)
-        twfRequire(sbufGetLength(buf) > response_order.length && sbufGetRawPtr(buf)[sbufGetLength(buf) - 3] == 'D',
-                   "last accepted response did not arrive intact");
+    if (write >= 5)
+    {
+        const size_t   length = min(response_order.length, (uint32_t) kTunnelPayloadHandoff);
+        const uint8_t *bytes  = sbufGetRawPtr(buf);
+        char           prefix[16];
+        const size_t   n = snprintf(prefix, sizeof(prefix), "%x\r\n", (unsigned) length);
+        twfRequire(length && sbufGetLength(buf) == n + length + 2 && memcmp(bytes, prefix, n) == 0 && bytes[n] == 'D' &&
+                       memcmp(bytes + n + length - 1, "D\r\n", 3) == 0,
+                   "large response changed chunk framing or body");
+        response_order.length -= length;
+    }
     lineReuseBuffer(line, buf);
     if (write != response_order.inject_on)
         return;
-    sbuf_t *next = httpTestChargedBuffer(kHttpServerPendingCharge + kSbufAllocationAlignment);
+    sbuf_t *next = httpTestChargedBuffer(kHttpServerPendingCharge - 4096);
     sbufSetLength(next, response_order.length);
     memorySet(sbufGetMutablePtr(next), 'D', response_order.length);
     tunnelDownStreamPayload(prev->next, line, next);
@@ -746,26 +784,118 @@ static void caseQueuedResponse(void)
     {
         twfSetCase("HttpServer finishes older responses before a large queued response");
         httpserver_chunked_fixture_t fixture;
-        fixtureSetup(&fixture);
+        fixtureStartWaiting(&fixture);
         httpserver_lstate_t *ls                                             = lineGetState(fixture.line, fixture.http);
         ((httpserver_tstate_t *) tunnelGetState(fixture.http))->status_code = 200;
         fixture.prev->fnPayloadD                                            = checkResponseOrder;
         ls->h1_headers_parsed                                               = false;
         response_order.inject_on                                            = write;
         response_order.writes                                               = 0;
-        response_order.length                                               = kHttpServerPendingBytes + 1U;
+        response_order.length                                               = kHttpServerPendingBytes - 2;
         for (char body = 'A'; body <= 'C'; ++body)
         {
-            if (body == 'C')
-                ls->h1_headers_parsed = true;
             tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, 1, 1, body));
         }
-        twfRequireEqualU32(response_order.writes, 5, "response drain missed a handoff");
+        fixtureFeed(&fixture, "GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n");
+        twfRequire(response_order.writes == 6 && ! response_order.length, "response drain missed a handoff");
         twfRequire(lineIsAlive(fixture.line) && ! fixture.trace.prev_finish && ! fixture.trace.next_finish,
                    "ready response was charged against the startup queue");
         bufferbudgetAssertEmpty(&ls->pending_down_budget);
         fixtureTeardown(&fixture);
     }
+}
+
+static void checkWireResponse(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+{
+    checkResponseOrder(prev, wire, buf);
+    if (response_order.length == 0)
+        tunnelNextUpStreamPause(prev, wire);
+}
+
+static void fixtureOpenWire(httpserver_chunked_fixture_t *fixture, bool websocket)
+{
+    fixtureSetupOwnedWire(fixture);
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    ts->version_mode        = kHttpVersionModeBoth;
+    ts->websocket_enabled   = websocket;
+    httpserverSplitInitWorkers(ts);
+    tunnelNextUpStreamInit(fixture->prev, fixture->line);
+    httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
+    fixture->service        = ls->service_line;
+    lineRef(fixture->service);
+    fixtureFeed(fixture,
+                websocket ? "GET / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                          : "GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n");
+    twfRequire(ls->h1_headers_parsed && ls->websocket_active == websocket, "wire opening failed");
+    ls->h1_response_headers_sent = true;
+    memoryZero(&fixture->trace, sizeof(fixture->trace));
+}
+
+static void caseBlockedWireResponse(bool finish)
+{
+    twfSetCase("HttpServer paces large HTTP/1 service output and honors the final transport Pause");
+    httpserver_chunked_fixture_t fixture;
+    fixtureOpenWire(&fixture, false);
+    fixture.prev->fnPayloadD = checkWireResponse;
+    response_order.writes    = 4;
+    response_order.inject_on = 0;
+    response_order.length    = 4 * kTunnelPayloadHandoff;
+    sbuf_t *buf              = httpTestChargedBuffer(response_order.length + 4096);
+    sbufSetLength(buf, response_order.length);
+    memorySet(sbufGetMutablePtr(buf), 'D', response_order.length);
+    tunnelBlockDownstreamPayload(fixture.prev, fixture.line);
+    tunnelDownStreamPayload(fixture.http, fixture.service, buf);
+    httpTestSettle(fixture.env.loop);
+    twfRequire(lineCanStartWork(fixture.line, fixture.http) && response_order.writes == 4 &&
+                   tunnelPayloadPending(fixture.line, false),
+               "blocked wire lost a ready response");
+    twfRequireEqualText(fixture.trace.seq, "U", "blocked wire missed source pressure");
+    if (finish)
+    {
+        tunnelCloseFrom(fixture.next, fixture.service, NULL);
+        drainUpgradeSiblingClose(&fixture);
+        twfRequire(! lineIsAlive(fixture.line) && response_order.writes == 4,
+                   "service Finish waited for a blocked HTTP/1 response");
+    }
+    else
+    {
+        tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
+        httpTestSettle(fixture.env.loop);
+        twfRequire(response_order.writes == 8 && response_order.length == 0, "wire lost a chunk");
+        twfRequireEqualText(fixture.trace.seq, "U", "last-write Pause escaped the local output hold");
+        tunnelNextUpStreamResume(fixture.prev, fixture.line);
+        twfRequireEqualText(fixture.trace.seq, "UR", "transport Resume did not release service");
+        fixture.retired = false;
+    }
+    fixtureTeardown(&fixture);
+}
+
+static void caseBlockedWebSocketResponse(void)
+{
+    twfSetCase("a large WebSocket response waits for an idle wire and stays one frame");
+    httpserver_chunked_fixture_t fixture;
+    fixtureOpenWire(&fixture, true);
+    const unsigned size            = 4U << 20;
+    const uint8_t  header[]        = {0x82, 127, 0, 0, 0, 0, 0, 0x40, 0, 0};
+    fixture.trace.capture_capacity = size + sizeof(header);
+    fixture.trace.capture          = memoryAllocateZero(fixture.trace.capture_capacity);
+    tunnelBlockDownstreamPayload(fixture.prev, fixture.line);
+    tunnelDownStreamPayload(fixture.http, fixture.service, pendingBuffer(fixture.service, size, size, 'W'));
+    httpTestSettle(fixture.env.loop);
+    twfRequireEqualText(fixture.trace.seq, "U", "a blocked wire did not hold the service");
+    twfRequire(! tunnelPayloadPending(fixture.line, false), "a large frame was parked in the dispatcher");
+    tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
+    httpTestSettle(fixture.env.loop);
+    twfRequireEqualText(fixture.trace.seq, "UpR", "the wire did not deliver one frame before Resume");
+    twfRequire(fixture.trace.capture_len == size + sizeof(header) &&
+                   memcmp(fixture.trace.capture, header, sizeof(header)) == 0 &&
+                   fixture.trace.capture[sizeof(header)] == 'W' &&
+                   fixture.trace.capture[fixture.trace.capture_len - 1] == 'W',
+               "the wire truncated or changed the WebSocket frame");
+    memoryFree(fixture.trace.capture);
+    fixture.retired = false;
+    fixtureTeardown(&fixture);
 }
 
 static unsigned finish_on_write;
@@ -826,7 +956,11 @@ static void caseFinishDuringResponse(bool queued, bool during_body)
         twfRequire(strncmp(body, "\r\n", 2) == 0, "truncated first response chunk suffix");
         body += 2;
     }
-    twfRequireEqualText(body, "1\r\nA\r\n1\r\nB\r\n0\r\n\r\n", "Finish overtook accepted response bytes");
+    /* A direct B has already entered the writer before Pause. During
+     * replay the Pause reblocks B and the backend then finishes. */
+    twfRequireEqualText(body,
+                        queued ? "1\r\nA\r\n0\r\n\r\n" : "1\r\nA\r\n1\r\nB\r\n0\r\n\r\n",
+                        "Finish lost a ready response or sent blocked data");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "response did not finish exactly once");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "response reflected Finish toward its sender");
     fixtureTeardown(&fixture);
@@ -841,7 +975,7 @@ static void closeDuringUpgrade(tunnel_t *prev, line_t *line, sbuf_t *buf)
 
 static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
 {
-    twfSetCase("HttpServer completes accepted WebSocket data on Finish during the HTTP/1 upgrade reply");
+    twfSetCase("HttpServer cancels reblocked data on Finish during the WebSocket reply");
     httpserver_chunked_fixture_t fixture;
     fixtureSetupOwnedWire(&fixture);
     uint8_t wire[512]              = {0};
@@ -856,7 +990,7 @@ static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
     fixtureFeed(&fixture,
                 "GET / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
-    const uint8_t expected[] = {0x82, 1, 'A', 0x82, 1, 'B', 0x88, 0};
+    const uint8_t expected[] = {0x88, 0};
     const char   *separator  = strstr((const char *) wire, "\r\n\r\n");
     twfRequire(separator != NULL, "missing WebSocket response headers");
     const size_t body_length = fixture.trace.capture_len - (size_t) (separator + 4 - (const char *) wire);
@@ -864,7 +998,7 @@ static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
         twfRequire(body_length == 0, "WebSocket frames escaped after the wire closed");
     else
         twfRequire(body_length == sizeof(expected) && memcmp(separator + 4, expected, sizeof(expected)) == 0,
-                   "WebSocket Close overtook accepted data");
+                   "WebSocket Close lost its place after replay stopped");
     twfRequireEqualU32(fixture.trace.prev_finish, wire_closes ? 0 : 1, "WebSocket did not settle the wire once");
     twfRequireEqualU32(fixture.trace.next_finish, wire_closes ? 1 : 0, "WebSocket did not settle the backend once");
     fixtureTeardown(&fixture);
@@ -882,9 +1016,8 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
     if (! pending_header_seen)
     {
         pending_header_seen = true;
-        twfRequire(ls->pending_down_draining, "drain guard was not published before response headers");
-        twfRequire(bufferbudgetGetUsage(&ls->pending_down_budget).bytes == 2,
-                   "oldest pending response lost its charge across the header callback");
+        twfRequire(tunnelReceiverPayloadPending(http, line, false), "the second body escaped the replay gate");
+        bufferbudgetAssertEmpty(&ls->pending_down_budget);
         if (pending_drain_mode == 1)
         {
             tunnelDownStreamPayload(
@@ -897,13 +1030,11 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
             return;
         }
         tunnelDownStreamPayload(http, line, pendingBuffer(line, 1, 1, 'C'));
-        twfRequire(httpserverTransportFlushPendingDown(http, line, ls), "recursive drain failed");
     }
     else if (body_a && ! pending_body_seen)
     {
         pending_body_seen = true;
-        twfRequire(bufferbudgetGetUsage(&ls->pending_down_budget).bytes == 2,
-                   "handed-off payload retained its queue charge");
+        twfRequire(tunnelReceiverPayloadPending(http, line, false), "a newer body overtook the suffix");
         if (pending_drain_mode == 3)
         {
             tunnelCloseFrom(prev, line, NULL);
@@ -917,7 +1048,7 @@ static void casePendingDrainReentry(unsigned mode)
 {
     twfSetCase("HttpServer response drain preserves FIFO, bounds and callback lifetime");
     httpserver_chunked_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureStartWaiting(&fixture);
     uint8_t wire[1024]             = {0};
     fixture.trace.capture          = wire;
     fixture.trace.capture_capacity = sizeof(wire) - 1;
@@ -928,12 +1059,11 @@ static void casePendingDrainReentry(unsigned mode)
     for (char value = 'A'; value <= 'B'; ++value)
         tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, 1, 1, value));
     twfRequire(fixture.trace.prev_payload == 0, "queued payload bypassed request readiness");
-    ls->h1_headers_parsed    = true;
     fixture.prev->fnPayloadD = pendingDrainSink;
     pending_drain_mode       = mode;
     pending_header_seen = pending_body_seen = false;
-    bool drained                            = httpserverTransportFlushPendingDown(fixture.http, fixture.line, ls);
-    twfRequire(drained == (mode == 0), "response drain reported the wrong callback result");
+    fixtureFeed(&fixture, "GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n");
+    twfRequire(lineIsAlive(fixture.line) == (mode == 0), "unexpected response lifetime");
     if (mode == 0)
     {
         const char *body = strstr((char *) wire, "\r\n\r\n");
@@ -941,7 +1071,7 @@ static void casePendingDrainReentry(unsigned mode)
         twfRequireEqualText(
             body + 4, "1\r\nA\r\n1\r\nB\r\n1\r\nC\r\n1\r\nD\r\n", "nested response overtook the pending FIFO");
         bufferbudgetAssertEmpty(&ls->pending_down_budget);
-        twfRequire(! ls->pending_down_draining, "response drain guard remained set");
+        twfRequire(ls->response_body == NULL, "response cursor survived replay");
     }
     else
     {
@@ -984,6 +1114,9 @@ int main(void)
     caseChunkedSuffixTailroom(0, false, true, true);
     caseDirectResponseReentry();
     caseQueuedResponse();
+    caseBlockedWireResponse(false);
+    caseBlockedWireResponse(true);
+    caseBlockedWebSocketResponse();
     for (unsigned mode = 0; mode < 4; ++mode)
         casePendingDrainReentry(mode);
     for (unsigned mode = 0; mode < 5; ++mode)

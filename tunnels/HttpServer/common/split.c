@@ -303,19 +303,11 @@ static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l
         return kSplitHeaderRejected;
     }
 
-    /* Header detection may finish in the first receive slice of a larger
-     * delivery. Detach every later byte before publishing the assignment.
-     * Keep the outer suffix separate from the bounded nested FIFO so their
-     * combined size need not fit one sbuf or queue counter on 32-bit targets. */
+    /* Move the entire cursor before publishing the assignment. Later
+     * submissions already wait behind it at the wrapper. */
     buffer_pool_t *pool   = lineGetBufferPool(l);
     sbuf_t        *active = ls->receive.active;
     ls->receive.active    = NULL;
-    bufferbudgetReservationRelease(&ls->receive.reservation);
-    buffer_queue_t pending;
-    bufferqueueInitEmpty(&pending);
-    sbuf_t *queued;
-    while ((queued = bufferqueuePopFront(&ls->receive.pending)) != NULL)
-        bufferqueuePushBack(&pending, queued);
 
     splitRemoveFromMaps(t, ls);
     const bool piped = pipeTo(t, l, target_wid);
@@ -325,20 +317,16 @@ static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l
          * attached and dormant until its own wrapper forwards Finish. */
         ls->split_role    = kHttpServerSplitRoleMoved;
         ls->next_finished = true;
-        bool attached = pipeReplayUpStreamPayload(t, l, raw);
-        if (attached && active != NULL)
+        if (pipeReplayUpStreamPieces(t, l, raw) && active != NULL)
         {
-            attached = pipeReplayUpStreamPayload(t, l, active);
-            active   = NULL;
+            discard pipeReplayUpStreamPieces(t, l, active);
+            active = NULL;
         }
-        while (attached && (queued = bufferqueuePopFront(&pending)) != NULL)
-            attached = pipeReplayUpStreamPayload(t, l, queued);
     }
     else
         bufferpoolReuseBuffer(pool, raw);
     if (active != NULL)
         bufferpoolReuseBuffer(pool, active);
-    bufferqueueDestroy(&pending);
     /* Once ownership moved, replay can also retire the wrapper. No
      * parser state is available to the original receive continuation. */
     return piped ? kSplitHeaderTransferred : kSplitHeaderRejected;
@@ -491,7 +479,7 @@ static void splitRunPendingClose(httpserver_split_worker_t *worker, struct list_
         }
 
         lineRef(l);
-        if (ls->h1_response_headers_sent || httpserverTransportSendHttp1ResponseHeaders(t, l))
+        if (httpserverTransportFlushPendingDown(t, l, ls) && lineCanStartWork(l, t))
         {
             ls->h1_response_headers_sent = true;
             ls->fin_sent                 = true;
@@ -535,6 +523,15 @@ void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
     ls->split_upload_line   = NULL;
     ls->split_download_line = NULL;
     ls->split_close         = how;
+    tunnelCancelFeedback(&ls->source_resume);
+    if (ls->line_role == kHttpServerLineWire && how == kHttpServerSplitCloseResponse &&
+        (ls->runtime_proto == kHttpServerRuntimeHttp2 || httpserverWireWaitingForRequest(ls)))
+    {
+        /* Preserve the unread cursor. WINDOW_UPDATE and opening bytes may
+         * enter only once the wire owns the detached response. */
+        tunnelCancelFeedback(&ls->receive.wake);
+        tunnelBlockUpstreamPayload(t, l);
+    }
     if (ls->split_role == kHttpServerSplitRoleMain || ls->line_role == kHttpServerLineService)
     {
         list_move_tail(&ls->split_entry, &worker->pending_close);
@@ -655,7 +652,6 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
      * Its Init, saved Pause and waiting body use the same upstream edge. */
     if (dls->prev_paused)
     {
-        dls->prev_paused = false;
         tunnelNextUpStreamPause(t, main_line);
     }
     return own_receive_guard ? httpserverDrainSplitInput(t, upload_line)

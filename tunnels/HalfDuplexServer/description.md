@@ -330,18 +330,19 @@ bytes. The initial body is outside this new budget: its existing admission and
 waiting-upload limits remain unchanged, including immediately pairable large
 inputs.
 
-All startup retention is ordinary. Splice deliveries joining the FIFO are fully
-materialized with onward padding. Replay sends the initial body first, then hands
-off the queued tail in order. With a live upload, it coalesces multiple entries
-into one checked ordinary buffer without callbacks during preparation. During
-an upload close, it checks service pressure between individual deliveries. Temporary materialization/coalescing
-storage is bounded scratch, not a promise about aggregate physical memory.
+All startup retention is ordinary. Splice deliveries joining the FIFO are
+fully materialized with onward padding. The initial body precedes the FIFO.
+Large bodies travel in ordered pieces of up to 1 MiB, with delivery and
+pressure checked between writes. For a live upload, the server can combine
+the final tail into one piece. During an upload close, it keeps entries
+separate. A blocked service write stays subject to the same close deadline.
 
 Replay begins on the owner loop after service `Init`. A `Resume` during startup
 records permission. Source `Resume` follows earlier startup output and the
 service’s response to it. The barrier ends immediately before the final tail handoff, allowing
-later reentrant data to follow all older bytes. Ready forwarding remains queue-free
-and preserves ordinary/splice wrappers. Orderly upload Finish keeps the
+later arrivals to follow all older bytes. Ready forwarding preserves ordinary
+and splice buffers. Cross-line handoffs share the dispatcher’s directional
+allowance on the receiving line. Orderly upload Finish keeps the
 startup buffers on the owned service line until handoff or cancellation. Budget
 cost is released as each entry is handed off or recycled.
 

@@ -46,6 +46,7 @@ void kcpserverFinishService(tunnel_t *t, line_t *l)
     }
     kcp_session_t *engine = session->engine;
     tunnelCancelFeedback(&session->resume_feedback);
+    sessionOutputCancel(&session->output);
     session->service = NULL;
     /* Carry the service slot's engine reference into the independent drain. */
     lineZeroState(ls, sizeof(*ls));
@@ -68,6 +69,7 @@ static void sessionTerminal(void *user, kcp_result_t result)
 {
     kcpserver_session_t *session = user;
     tunnelCancelFeedback(&session->resume_feedback);
+    sessionOutputCancel(&session->output);
     kcpserver_carrier_t *carrier = session->carrier;
     if (session->prev != NULL)
     {
@@ -100,35 +102,32 @@ static void sessionTerminal(void *user, kcp_result_t result)
     }
     if (service != NULL)
     {
-        if (lineIsAlive(service))
-            tunnelCloseFrom(carrier->tunnel, service, kcpserverServiceCleanup);
+        tunnelCloseFrom(carrier->tunnel, service, kcpserverServiceCleanup);
         lineUnref(service);
     }
     kcpSessionRelease(session->engine); // Carrier session-map ownership.
+}
+
+static bool sessionReady(void *user, bool wire, unsigned sent, bool backlog)
+{
+    kcpserver_session_t *session = user;
+    kcpserver_carrier_t *carrier = session->carrier;
+    line_t              *target  = wire ? carrier->line : session->service;
+    return carrier->active &&
+           sessionOutputReady(&session->output, target, wire, backlog && session->carrier_read_held, sent, NULL);
 }
 
 static void sessionEmit(void *user, sbuf_t *packet)
 {
     kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
-    if (! carrier->active)
-    {
-        bufferpoolReuseBuffer(carrier->pool, packet);
-        return;
-    }
     tunnelPrevDownStreamPayload(carrier->tunnel, carrier->line, packet);
 }
 
 static void sessionPayload(void *user, sbuf_t *payload)
 {
     kcpserver_session_t *session = user;
-    line_t              *service = session->service;
-    if (service == NULL || ! session->carrier->active)
-    {
-        bufferpoolReuseBuffer(session->carrier->pool, payload);
-        return;
-    }
-    tunnelNextUpStreamPayload(session->carrier->tunnel, service, payload);
+    tunnelNextUpStreamPayload(session->carrier->tunnel, session->service, payload);
 }
 
 static void sessionPeerClose(void *user)
@@ -138,6 +137,7 @@ static void sessionPeerClose(void *user)
     if (service != NULL)
     {
         tunnelCancelFeedback(&session->resume_feedback);
+        sessionOutputCancel(&session->output);
         session->service = NULL;
         tunnelCloseFrom(session->carrier->tunnel, service, kcpserverServiceCleanup);
     }
@@ -181,6 +181,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         .loop    = getWorkerLoop(carrier->wid),
     };
     const kcp_callbacks_t callbacks = {
+        .ready        = sessionReady,
         .emit         = sessionEmit,
         .payload      = sessionPayload,
         .peer_close   = sessionPeerClose,
@@ -196,6 +197,8 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         memoryFree(session);
         return;
     }
+    session->output = (session_output_t) {
+        .owner = carrier->tunnel, .client = false, .run = kcpSessionContinue, .session = session->engine};
     line_t *service  = lineCreateForTunnel(carrier->tunnel, carrier->wid);
     session->service = service;
     copyServiceContext(service, carrier->line);

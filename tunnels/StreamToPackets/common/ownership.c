@@ -2,6 +2,10 @@
 
 #include "loggers/network_logger.h"
 
+#ifdef WW_STREAMTOPACKETS_SELECTION_TEST_SEAM
+void streamtopacketsBeforeRetainTestSeam(void);
+#endif
+
 /*
  * Active-source ownership for StreamToPackets.
  *
@@ -294,11 +298,9 @@ static streamtopackets_line_entry_t *streamtopacketsDetachForeignSourceLocked(
         {
             streamtopacketsUnlinkEntryLocked(ts, entry);
 
-            /*
-             * Natural Finish takes this lock before the owner can destroy the
-             * line. Retain the allocation here while its logical life is known.
-             */
-            lineRef(entry->line);
+            // Finish must take this lock to unregister. Other slots on the
+            // same line can already be retiring on its owner worker.
+            lineRetainAllocation(entry->line);
 
             entry->next = evicted;
             evicted     = entry;
@@ -321,8 +323,9 @@ static void streamtopacketsCloseEvictedLineNow(tunnel_t *t, line_t *l)
     tunnelCloseFrom(t, l, streamtopacketsRetireLine);
 }
 
-static void streamtopacketsCloseEvictedLineOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void streamtopacketsCloseEvictedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t *worker = worker_arg;
     tunnel_t *t = arg1;
     line_t   *l = arg2;
     discard   arg3;
@@ -411,12 +414,8 @@ static void streamtopacketsQueueEvictedCloses(tunnel_t *t, streamtopackets_line_
         LOGD("StreamToPackets: closing evicted stream line %p on worker %u", (void *) l, (unsigned int) wid);
 
         if (UNLIKELY(sendWorkerMessageForceQueueRetainOnRefusal(
-                         wid,
-                         (WorkerMessageCallback) streamtopacketsCloseEvictedLineOnWorker,
-                         streamtopacketsCleanupEvictedLine,
-                         t,
-                         l,
-                         NULL) != kWorkerMessageSubmitAccepted))
+                         wid, streamtopacketsCloseEvictedLineOnWorker, streamtopacketsCleanupEvictedLine, t, l, NULL) !=
+                     kWorkerMessageSubmitAccepted))
         {
             streamtopacketsRecoverFailedEvictionClose(t, l, wid);
             lineUnref(l);
@@ -686,9 +685,12 @@ bool streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopa
         return false;
     }
 
-    // Taken before the registry protection is released, so the winner's
-    // allocation cannot be reclaimed between selection and delivery.
-    lineRef(best->line);
+    // The registry lock pins the carrier. Its owner can still change
+    // participation in another slot, including one in the same mask word.
+#ifdef WW_STREAMTOPACKETS_SELECTION_TEST_SEAM
+    streamtopacketsBeforeRetainTestSeam();
+#endif
+    lineRetainAllocation(best->line);
 
     *out = (streamtopackets_selected_line_t) {
         .line = best->line, .line_id = best->line_id, .generation = best->source_generation, .wid = best->wid};
@@ -713,8 +715,9 @@ typedef struct streamtopackets_line_write_msg_s
     uint64_t  generation;
 } streamtopackets_line_write_msg_t;
 
-static void streamtopacketsWriteSelectedLineOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void streamtopacketsWriteSelectedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                         *worker = worker_arg;
     streamtopackets_line_write_msg_t *msg = arg1;
     discard                           arg2;
     discard                           arg3;
@@ -769,12 +772,8 @@ void streamtopacketsQueueSelectedWrite(tunnel_t *t, streamtopackets_selected_lin
                                                .line_id    = selected->line_id,
                                                .generation = selected->generation};
 
-    sendWorkerMessageForceQueueBestEffortWithCleanup(selected->wid,
-                                                     (WorkerMessageCallback) streamtopacketsWriteSelectedLineOnWorker,
-                                                     streamtopacketsCleanupSelectedWrite,
-                                                     msg,
-                                                     NULL,
-                                                     NULL);
+    sendWorkerMessageForceQueueBestEffortWithCleanup(
+        selected->wid, streamtopacketsWriteSelectedLineOnWorker, streamtopacketsCleanupSelectedWrite, msg, NULL, NULL);
 }
 
 /* A selected return is independent work. Its line ID, source generation
@@ -799,8 +798,8 @@ static void drainSelectedWrites(void *userdata)
     // write while the previous handoff still has queued feedback.
     for (unsigned sent = 0; sent < kIpv4StreamTurnPackets && bufferqueueGetEntryCount(&writer->pending) != 0; ++sent)
     {
-        if (! tunnelDispatchCanStartBatch(l))
-            break;
+        if (streamtopacketsWaitForWrite(t, l, &writer->writable, drainSelectedWrites, writer))
+            return;
         sbuf_t *buf = bufferqueuePopFront(&writer->pending);
         if (! canWrite(t, ls))
         {
@@ -830,13 +829,14 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
     }
 
     streamtopackets_writer_t *writer = &ls->writer;
-    if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l))
+    if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l) &&
+        ! streamtopacketsWritePending(t, l))
     {
         lineDeliverRoutedPayload(l, tunnelPrevDownStreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
         return;
     }
 
-    if (! wloopDeferPending(&writer->wake))
+    if (! wloopDeferPending(&writer->wake) && ! tunnelFeedbackPending(&writer->writable))
     {
         writer->owner   = t;
         writer->carrier = l;

@@ -26,10 +26,11 @@ uint32_t __wrap_fastRand32(void)
     return 0; /* Deterministic lower jitter bound in fake-clock fixtures. */
 }
 
-/* 64 KiB messages spanning multiple dispatch turns. */
+/* Span four dispatch turns without exhausting the shared directional allowance. */
 enum
 {
-    kReverseBurst = 257
+    kReverseBurst  = 257,
+    kBurstEnvelope = 4096
 };
 
 static worker_t                   worker;
@@ -218,7 +219,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
             for (unsigned i = 0; i < kReverseBurst; ++i)
             {
                 ++nested_count;
-                tunnelNextUpStreamPayload(t, l, request(100 + i, 64 * 1024));
+                tunnelNextUpStreamPayload(t, l, request(100 + i, kBurstEnvelope - 68));
             }
         }
         if (finish_output)
@@ -278,12 +279,12 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
         for (unsigned i = 0; i < kReverseBurst; ++i)
         {
             ++nested_count;
-            sbuf_t  *extra = bytesBuffer(NULL, 64 * 1024);
+            sbuf_t  *extra = bytesBuffer(NULL, kBurstEnvelope);
             uint8_t *p     = sbufGetMutablePtr(extra);
-            put32(p, 64 * 1024 - 4);
+            put32(p, kBurstEnvelope - 4);
             p[20] = kAuthenticationClientResponseTypePong;
             put32(p + 21, UINT32_MAX);
-            put32(p + 25, 64 * 1024 - 29);
+            put32(p + 25, kBurstEnvelope - 29);
             tunnelPrevDownStreamPayload(t, l, extra);
         }
         lineReuseBuffer(l, b);

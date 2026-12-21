@@ -162,8 +162,8 @@ static void reply(const char *data)
     sendWire(wire, length);
 }
 
-/* The dispatcher may queue more than the protocol can hold at one time.
- * Only a single oversized input should fail, and only on delivery. */
+/* The synchronous input stays charged to the protocol. Waiting inputs
+ * share a separate dispatcher allowance and never enter the busy slot. */
 static void queueAtLimit(bool upload, bool oversized)
 {
     const unsigned count = oversized ? 1 : f.charge_limit ? 1024 : 2;
@@ -185,9 +185,11 @@ static void queueAtLimit(bool upload, bool oversized)
             tunnelNextUpStreamPayload(f.prev, f.application, buf);
         else
             tunnelPrevDownStreamPayload(f.next, f.carrier, buf);
-        twfRequire((upload ? f.up_calls : f.down_calls) == calls && linePendingDispatchCount(f.application) == i + 1 &&
-                       lineCanStartWork(f.application, f.client),
-                   "busy input entered early or was refused by the dispatcher");
+        const bool refused = oversized || step > 0;
+        twfRequire((upload ? f.up_calls : f.down_calls) == calls &&
+                       linePendingDispatchCount(f.application) == i + ! refused &&
+                       lineCanStartWork(f.application, f.client) == ! refused,
+                   "busy input entered early or crossed the dispatcher allowance");
     }
 }
 
@@ -260,7 +262,9 @@ static void act(unsigned boundary)
         buffer_pool_fit_t fit;
         twfRequire(bufferpoolQueryBestFit(lineGetBufferPool(f.carrier), sizeof(body), 64, &fit),
                    "nested receive fixture geometry");
-        const size_t count = kVmessClientMaxOrderCharge / fit.allocation_charge + 1;
+        /* Bound both the allocation and the full encoded reply. */
+        const size_t count =
+            min(kVmessClientMaxOrderCharge / fit.allocation_charge, (size_t) kVmessClientMaxOrderBytes / 1024);
         f.queued_bytes     = count * (sizeof(body) - 1);
         for (size_t i = 0; i < count; ++i)
             reply(body);
@@ -289,7 +293,7 @@ static void act(unsigned boundary)
         f.queued_bytes = 20;
         for (unsigned i = 0; i < f.queued_bytes; ++i)
         {
-            const size_t capacity  = i == 0 ? kVmessClientMaxOrderCharge + 1 : 1024 * 1024;
+            const size_t capacity  = i == 0 ? (2U << 20) : (256U << 10);
             sbuf_t      *oversized = twfTrackAcquired(sbufCreateWithPadding(capacity, 64));
             sbufSetLength(oversized, 1);
             sbufGetMutablePtr(oversized)[0] = 'x';
@@ -1331,8 +1335,16 @@ static void busyInputLimits(void)
                      turn <= 1024 / kTunnelDispatchQuantum && linePendingDispatchCount(f.application);
                      ++turn)
                     discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(! linePendingDispatchCount(f.application) && lineIsAlive(f.application),
+                twfRequire(! linePendingDispatchCount(f.application) && lineIsAlive(f.application) == (step <= 0),
                            "VMess did not settle busy input");
+                if (step > 0)
+                {
+                    twfRequire(f.finishes == 1 && f.transport_finishes == 1 &&
+                                   (upload ? f.up_size : f.down_size) == before + 1,
+                               "dispatcher overflow delivered part of the canceled batch or lost Finish");
+                    end();
+                    continue;
+                }
                 const uint8_t *out      = (upload ? f.up : f.down) + before;
                 const size_t   accepted = charge ? 1024 * 1024 : kVmessClientMaxOrderBytes + step;
                 twfRequire((upload ? f.up_size : f.down_size) == before + 1 + accepted && *out == 'C',
@@ -1351,7 +1363,23 @@ static void busyInputLimits(void)
             sendApplication("C", 1);
         else
             sendWire("C", 1);
-        twfRequire(! lineIsAlive(f.application), "VMess accepted an oversized input on delivery");
+        twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.transport_finishes == 1,
+                   "VMess dispatcher accepted an oversized queued input");
+        end();
+
+        /* Direct input skips dispatcher accounting. The VMess record
+         * limits still apply when the callback actually receives it. */
+        begin(configuration("zero", false), false);
+        sendApplication("A", 1);
+        reply("B");
+        const size_t length = kVmessClientMaxOrderBytes + 1;
+        uint8_t     *input  = memoryAllocateZero(length);
+        if (upload)
+            sendApplication(input, length);
+        else
+            sendWire(input, length);
+        memoryFree(input);
+        twfRequire(! lineIsAlive(f.application), "VMess accepted oversized direct input");
         expectOnlyReason(kVmessClientReasonRetainedInput);
         end();
     }

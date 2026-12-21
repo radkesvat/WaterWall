@@ -2,6 +2,7 @@
 
 #include "DomainResolver/interface.h"
 #include "SocksAddress/address_codec.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef enum socks5client_protocol_e
@@ -58,12 +59,19 @@ typedef struct socks5client_lstate_s
     line_t           *application_line;
     line_t           *control_line;
     line_t           *udp_line;
-    wloop_deferred_t  wake;
     address_context_t target_addr;
     buffer_stream_t   in_stream;
-    // Application FIFO retained only for SOCKS negotiation or an older deferred drain.
-    buffer_budget_t          pending_budget;
-    buffer_queue_t           pending_up;
+    union {
+        tunnel_startup_t startup; // Direct TCP only.
+        struct
+        {
+            // UDP uses configurable burst thresholds and two independent transports.
+            wloop_deferred_t  wake;
+            tunnel_feedback_t relay_ready;
+            buffer_budget_t   pending_budget;
+            buffer_queue_t    pending_up;
+        };
+    };
     socks5client_phase_t     phase;
     socks5client_line_kind_t kind;
     bool                     control_est_forwarded : 1;

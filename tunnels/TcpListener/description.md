@@ -251,28 +251,22 @@ That means the next node should expect to receive traffic from accepted clients 
 
 #### Flow control and buffering
 
-`TcpListener` implements backpressure for slow client sockets:
+A short direct write pauses the next node immediately. When output is
+waiting, pressure starts at 4 KiB pending or 1 MiB of storage charge.
+`TcpListener` resumes the next node after output drains and earlier
+feedback settles.
 
-- if a write cannot complete immediately, outgoing buffers are queued
-- once retained bytes or capacity charge reaches `1 KiB`, the next node is paused
-- when the socket becomes writable again, the node resumes the next node
-- if retained bytes or capacity charge exceeds `16 MiB`, the connection is closed
-
-Queue admission publishes the buffer, accounting and Pause latch before notifying
-the producer, preserving FIFO under reentrant callbacks. Retention has separate
-16 MiB ceilings for logical bytes and buffer-capacity charge (including sbuf,
-padding and alignment); equality is accepted. Pressure starts when either measure
-reaches 1 KiB. Empty queued buffers consume capacity charge.
-The TCP budget includes both adapter backlog and the active WIO buffer. Partial
-writes retain the active allocation charge until completion. Overflow closes this
-connection through its line owner.
-
-This protects the process from unbounded buffering when the client is slow or stalled.
+WIO owns one write queue per socket. It includes the write in progress
+and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
+charge. Partial writes reduce pending bytes. The entire allocation stays
+charged until completion or cancellation. Even an empty buffer must fit
+before WIO releases it. Overflow closes this connection and discards
+writes that have yet to start.
 
 #### TCP close linger
 
-On `Finish`, `TcpListener` hands accepted writes to WIO and retires its line.
-On Linux, an eligible socket flushes those writes, sends FIN and briefly
+On `Finish`, `TcpListener` detaches the socket and retires its line.
+On Linux, an eligible socket flushes accepted writes, sends FIN and briefly
 discards late client input, including when reads were paused before `Finish`.
 This reduces the risk that unread input causes a reset and truncates the
 response. The client can see EOF while the detached socket is still open.

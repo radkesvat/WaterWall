@@ -322,7 +322,8 @@ static void packetAffinityPublish(packet_affinity_t *affinity, line_t *source_li
     {
         queue->line = tunnelchainGetWorkerPacketLine(tunnelGetChain(affinity->tunnel), wid);
         assert(queue->line != NULL);
-        lineRef(queue->line);
+        // The chain pins this destination while its worker may still be dispatching.
+        lineRetainAllocation(queue->line);
         queue->scheduled = true;
     }
     mutexUnlock(&affinity->lock);

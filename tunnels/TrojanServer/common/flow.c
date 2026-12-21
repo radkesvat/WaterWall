@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_admission.h"
 
 bool trojanserverIsUdp(const trojanserver_lstate_t *ls)
 {
@@ -17,9 +18,20 @@ static void continueInput(void *userdata)
     line_t                *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    if (ls->pending_udp != 0 || ! tunnelDispatchCanStartBatch(l))
+    /* The backend slot can finish its own handoff while the datagram
+     * is still parked at the receiver. Recheck the map after each wake. */
+    line_t *pending = NULL;
+    c_foreach(i, trojanserver_remote_map_t, ls->udp_remote_lines)
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        if (tunnelDeliveryPending(i.ref->second, true))
+        {
+            pending = i.ref->second;
+            break;
+        }
+    }
+    if (pending != NULL || tunnelDispatchHasFeedback(l))
+    {
+        if (! tunnelAfterLinkedPayload(l, pending, true, &ls->input_ready, continueInput, ls))
             trojanserverCloseLineBidirectional(t, l);
         return;
     }
@@ -28,10 +40,14 @@ static void continueInput(void *userdata)
 
 static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool independent)
 {
+    /* A legal coalesced read can exceed the other line's entire
+     * allowance. Yield between whole datagrams as well as by count. */
+    const size_t initial   = bufferreaderLength(&ls->reader);
     unsigned remaining = kTrojanUdpBurst;
     while (bufferreaderLength(&ls->reader) != 0)
     {
-        if (ls->pending_udp >= kTrojanUdpBurst || remaining-- == 0)
+        if (ls->pending_udp >= kTrojanUdpBurst || initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff ||
+            remaining-- == 0)
         {
             if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge) &&
                 wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
@@ -47,7 +63,8 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
         /* A failed delivery can request client retirement immediately,
          * or queue backend Finish during Init. Do not select another
          * destination while either outcome is outstanding. */
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(remote)))
+        if (tunnelPayloadShouldYield(remote, true) ||
+            (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(remote, true))))
         {
             if (! lineCanStartWork(l, t))
                 return false;
@@ -60,7 +77,7 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
 bool trojanserverPump(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->pumping || wloopDeferPending(&ls->input_wake))
+    if (ls->pumping || wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
         return true;
     ls->pumping = true;
     if (ls->phase == kTrojanServerPhaseWaitInitial)
@@ -197,6 +214,11 @@ void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)
             }
         }
         trojanserverReconcileSource(t, client);
+        return;
+    }
+    if (ls->branch == kTrojanServerBranchFallback)
+    {
+        fallbackReplayPressure(&ls->fallback, t, l, paused);
         return;
     }
     if (paused)

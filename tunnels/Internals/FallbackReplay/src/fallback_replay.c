@@ -86,15 +86,15 @@ static bool fallbackReplayTryCompact(fallback_replay_t *replay, buffer_pool_t *p
 
 /* Admission already proved complete merge geometry against fixed pool/config
  * bounds. Keep the empty queue bound for subsequent reentrant admission. */
-static sbuf_t *fallbackReplayTakeBatch(fallback_replay_t *replay, buffer_pool_t *pool)
+static sbuf_t *fallbackReplayTakeBatch(fallback_replay_t *replay, buffer_pool_t *pool, size_t limit)
 {
     if (bufferqueueGetEntryCount(&replay->pending) == 0)
         return NULL;
     assert(fallbackReplayBatchFits(replay, pool, 0));
 
-    const uint32_t total   = (uint32_t) bufferqueueGetLength(&replay->pending);
+    const uint32_t total   = (uint32_t) min(bufferqueueGetLength(&replay->pending), limit);
     const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
-    if (bufferqueueGetEntryCount(&replay->pending) == 1 &&
+    if (bufferqueueGetEntryCount(&replay->pending) == 1 && sbufGetLength(bufferqueueFront(&replay->pending)) <= total &&
         sbufGetHeadroom(bufferqueueFront(&replay->pending)) >= padding)
     {
         return bufferqueuePopFront(&replay->pending);
@@ -114,7 +114,13 @@ static sbuf_t *fallbackReplayTakeBatch(fallback_replay_t *replay, buffer_pool_t 
     while (bufferqueueGetEntryCount(&replay->pending) != 0)
     {
         sbuf_t *part = bufferqueuePopFront(&replay->pending);
-        merged       = sbufMoveRangeTo(pool, part, merged, sbufGetLength(part), total, padding);
+        size_t  length = min(sbufGetLength(part), total - sbufGetLength(merged));
+        merged         = sbufMoveRangeTo(pool, part, merged, length, total, padding);
+        if (sbufGetLength(part) != 0)
+        {
+            bufferqueuePushFront(&replay->pending, part);
+            break;
+        }
         bufferpoolReuseBuffer(pool, part);
     }
     return merged;
@@ -133,15 +139,16 @@ static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay
 {
     if (replay->closing)
         return kFallbackReplayGone;
-    if (replay->startup || replay->dispatching || replay->scheduled || bufferqueueGetEntryCount(&replay->pending) == 0)
+    if (replay->startup || replay->dispatching || replay->scheduled || replay->held ||
+        bufferqueueGetEntryCount(&replay->pending) == 0)
         return kFallbackReplayOk;
     if (replay->config->delay_ms == 0 && replay->config->zero_delay_mode == kFallbackReplayCallerDriven)
         return kFallbackReplayOk;
+    replay->deferred_line  = line;
+    replay->deferred_owner = owner;
+    replay->deferred_task  = task;
     if (replay->config->delay_ms == 0 && replay->config->zero_delay_mode == kFallbackReplayDeferred)
     {
-        replay->deferred_line  = line;
-        replay->deferred_owner = owner;
-        replay->deferred_task  = task;
         replay->scheduled =
             wloopDefer(getWorkerLoop(lineGetWID(line)), &replay->deferred, fallbackReplayDeferred, replay);
         return replay->scheduled ? kFallbackReplayOk : kFallbackReplayRefused;
@@ -232,7 +239,7 @@ fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunne
     if (replay->config->delay_ms != 0)
         return fallbackReplaySchedule(replay, owner, line, task);
 
-    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line));
+    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), UINT32_MAX);
     if (batch == NULL)
         return kFallbackReplayOk;
     return fallbackReplayDispatch(replay, owner, line, batch, task);
@@ -265,6 +272,42 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
     return fallbackReplaySchedule(replay, owner, line, task);
 }
 
+/* Freeze the due batch. Later input belongs to a later delay window and
+ * stays with the dispatcher while this writer waits for the selected hop. */
+static fallback_replay_result_e waitForBranch(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
+{
+    if (! replay->held)
+    {
+        replay->held = true;
+        tunnelBlockUpstreamPayload(owner, line);
+        if (! replay->paused)
+        {
+            tunnelPrevDownStreamPause(owner, line);
+            if (! lineCanStartWork(line, owner))
+                return kFallbackReplayGone;
+        }
+    }
+    if (! replay->paused &&
+        ! tunnelAfterNextPayload(owner, line, true, &replay->writable, fallbackReplayDeferred, replay))
+        return kFallbackReplayRefused;
+    return kFallbackReplayOk;
+}
+
+void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *line, bool paused)
+{
+    replay->paused = paused;
+    if (replay->held)
+    {
+        if (! paused)
+            discard waitForBranch(replay, owner, line);
+        return;
+    }
+    if (paused)
+        tunnelPrevDownStreamPause(owner, line);
+    else
+        tunnelPrevDownStreamResume(owner, line);
+}
+
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task)
 {
@@ -276,10 +319,30 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
     if (replay->startup || replay->dispatching)
         return kFallbackReplayOk;
 
-    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line));
-    if (batch == NULL)
-        return kFallbackReplayOk;
-    return fallbackReplayDispatch(replay, owner, line, batch, task);
+    if (replay->paused || tunnelDispatchHasFeedback(line) || tunnelNextPayloadBlocked(owner, line, true))
+        return waitForBranch(replay, owner, line);
+
+    sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), kTunnelPayloadHandoff);
+    if (batch != NULL)
+    {
+        /* A split suffix is already due. Prevent a second delay timer. */
+        const bool more                 = bufferqueueGetEntryCount(&replay->pending) != 0;
+        replay->scheduled               = more;
+        fallback_replay_result_e result = fallbackReplayDispatch(replay, owner, line, batch, task);
+        if (result != kFallbackReplayOk)
+            return result;
+        if (more || replay->held)
+            return waitForBranch(replay, owner, line);
+    }
+    else if (replay->held)
+    {
+        replay->held = false;
+        tunnelUnblockUpstreamPayload(owner, line);
+        tunnelPrevDownStreamResume(owner, line);
+        if (! lineCanStartWork(line, owner))
+            return kFallbackReplayGone;
+    }
+    return kFallbackReplayOk;
 }
 
 fallback_replay_result_e fallbackReplayDrainOne(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
@@ -310,7 +373,7 @@ void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line)
     replay->closing = true;
     if (! replay->initializing)
     {
-        sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line));
+        sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), UINT32_MAX);
         if (batch != NULL)
             tunnelUpStreamPayload(replay->branch, line, batch);
     }
@@ -318,6 +381,7 @@ void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line)
 
 void fallbackReplayDestroy(fallback_replay_t *replay, buffer_pool_t *pool)
 {
+    tunnelCancelFeedback(&replay->writable);
     if (wloopDeferPending(&replay->deferred))
         discard wloopDeferCancel(replay->deferred.loop, &replay->deferred);
     fallbackReplayDiscardPending(replay, pool);

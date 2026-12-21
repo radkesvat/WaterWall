@@ -497,8 +497,9 @@ static void testSessionAdmission(void)
     TEST_REQUIRE(TEST_FAILURE_EXIT,
                  ! rtmpSessionQueuePlain(pair.peers[kClient], upload, 256 * 1024),
                  "transmit accepted more than 1 MiB of retained input");
-    TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionPeekWire(pair.peers[kClient]) == 0, "failed stream still exposed wire data");
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 rtmpSessionPeekWire(pair.peers[kClient], false) == 0,
+                 "failed stream still exposed wire data");
     closePair();
 }
 

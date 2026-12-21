@@ -175,7 +175,7 @@ static void detachListener(wio_t *io)
 {
     wioSetCallBackAccept(io, NULL);
     wioSetCallBackRead(io, NULL);
-    wioSetCallBackTerminal(io, NULL);
+    wioSetCallBackClose(io, NULL);
     weventSetUserData(io, NULL);
 }
 
@@ -1289,8 +1289,6 @@ void socketacceptorUpdateBufferOptions(tunnel_t *tunnel, int send_buffer_size, i
  */
 static void distributeSocket(wio_t *io, socket_filter_t *filter, uint16_t local_port)
 {
-    /* A canceled handoff may free this socket without a worker loop. */
-    assert(wioGetCallBackClose(io) == NULL);
     wioSetCallBackAccept(io, NULL);
     weventSetUserData(io, NULL);
     wioDetach(io);
@@ -1339,7 +1337,7 @@ static void cleanupAcceptedSocketDispatch(void *arg1, void *arg2, void *arg3, wo
         {
             assert((result->io->events & WW_RDWR) == 0);
             assert(! result->io->pending);
-            wioFree(result->io);
+            wioClose(result->io);
         }
         socketacceptresultDestroy(result);
     }
@@ -1747,7 +1745,7 @@ static bool publishEndpoint(endpoint_registry_t *reg, listener_endpoint_t *endpo
         endpoint->udp_socket->listener_fd = wioGetFD(io);
     }
     weventSetUserData(io, endpoint);
-    wioSetCallBackTerminal(io, onListenerSocketClose);
+    wioSetCallBackClose(io, onListenerSocketClose);
     return true;
 }
 

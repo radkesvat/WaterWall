@@ -2,6 +2,7 @@
 
 #include "wwapi.h"
 
+#include "../../../Internals/session_output.h"
 #include "KcpCommon/session.h"
 
 typedef struct kcpclient_session_s kcpclient_session_t;
@@ -43,6 +44,7 @@ struct kcpclient_session_s
     kcpclient_session_t *prev;
     kcpclient_session_t *next;
     tunnel_feedback_t    resume_feedback;
+    session_output_t     output;
     wid_t                wid;
     bool                 carrier_paused;
     bool                 producer_paused;

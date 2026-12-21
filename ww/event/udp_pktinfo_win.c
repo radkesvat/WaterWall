@@ -3,6 +3,7 @@
 
 bool wioEnableDatagramLocalAddress(wio_t *io)
 {
+    wioRequireAttached(io);
     assert(io->io_type == WIO_TYPE_UDP);
     int   fd      = wioGetFD(io);
     DWORD enabled = 1;

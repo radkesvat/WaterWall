@@ -9,6 +9,7 @@
 #include "net/datagram_peer.h"
 #include "tunnel_dispatch.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 
 #include "test_assert.h"
 
@@ -32,10 +33,10 @@ static struct
     tunnel_chain_t *chain;
     line_t         *line;
     bool            reply, finish_on_wire, finish_on_plain, reject_server;
-    sbuf_t         *wire[32];
+    sbuf_t         *wire[48];
     unsigned        emitted, delivered, received[256], inits, owner_finishes, service_finishes;
     size_t          lengths[256];
-    unsigned        timers, resumes, feedback;
+    unsigned        timers, pauses, resumes, feedback;
 } fixture;
 
 static uint64_t clock_us = 100000000;
@@ -702,6 +703,116 @@ static void recordResume(tunnel_t *t, line_t *line)
     ++fixture.resumes;
 }
 
+static void recordPause(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+    ++fixture.pauses;
+}
+
+static void observeProducer(void)
+{
+    if (fixture.reply)
+    {
+        fixture.tunnels[kService]->fnPauseU  = recordPause;
+        fixture.tunnels[kService]->fnResumeU = recordResume;
+    }
+    else
+    {
+        fixture.tunnels[kSource]->fnPauseD  = recordPause;
+        fixture.tunnels[kSource]->fnResumeD = recordResume;
+    }
+}
+
+static void casePausedParity(bool reply)
+{
+    testCaseSet("FEC expires a repair block during Pause and waits for permission to hand it off");
+    setup(reply, two_one, two_one);
+    observeProducer();
+    sendDatagram(fixture.line, 8, 5);
+    tunnel_t *receiver = fixture.tunnels[kWire];
+    if (reply)
+        tunnelNextUpStreamPause(receiver, fixture.line);
+    else
+        tunnelPrevDownStreamPause(receiver, fixture.line);
+    advance(20);
+    require(fixture.emitted == 1 && fixture.pauses == 1 && ! fixture.resumes &&
+                fixture.timers == wloopNTimers(getWorkerLoop(0)),
+            "a timed repair crossed Pause or its deadline moved");
+    if (reply)
+        tunnelNextUpStreamResume(receiver, fixture.line);
+    else
+        tunnelPrevDownStreamResume(receiver, fixture.line);
+    require(fixture.emitted == 2 && fixture.resumes == 1, "repair did not settle before producer release");
+    teardown();
+}
+
+static void caseReadyFinish(void)
+{
+    testCaseSet("FEC hands off a ready original before Finish even when its wake has yet to run");
+    setup(false, two_one, two_one);
+    observeProducer();
+    tunnel_t *receiver = fixture.tunnels[kWire];
+    tunnelBlockUpstreamPayload(receiver, fixture.line);
+    sendDatagram(fixture.line, 8, 5);
+    wloopEnterOperation();
+    tunnelUnblockUpstreamPayload(receiver, fixture.line);
+    tunnelCloseFrom(fixture.tunnels[kSource], fixture.line, NULL);
+    wloopLeaveOperation(getWorkerLoop(0));
+    require(fixture.emitted == 1 && ! fixture.resumes && fixture.service_finishes == 1 && ! lineIsAlive(fixture.line),
+            "ready original was lost or the finished source was resumed");
+    teardown();
+}
+
+static void pauseAfterBurst(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    capture(t, line, buf);
+    if (fixture.emitted == 41)
+    {
+        if (fixture.reply)
+            tunnelNextUpStreamPause(t, line);
+        else
+            tunnelPrevDownStreamPause(t, line);
+    }
+}
+
+static void caseBlockedParity(bool reply, bool cancel)
+{
+    testCaseSet("FEC retains a blocked parity burst and its routes without filling the dispatcher");
+    const char *settings = "{\"data-shards\":1,\"parity-shards\":40,\"send-mtu\":65535}";
+    setup(reply, settings, settings);
+    observeProducer();
+    tunnel_t *receiver   = fixture.tunnels[kWire];
+    receiver->fnPayloadU = receiver->fnPayloadD = pauseAfterBurst;
+    if (reply)
+        tunnelBlockDownstreamPayload(receiver, fixture.line);
+    else
+        tunnelBlockUpstreamPayload(receiver, fixture.line);
+    sendDatagram(fixture.line, 8, 65000);
+    advance(0);
+    require(lineIsAlive(fixture.line) && ! fixture.emitted && fixture.pauses == 1 && ! fixture.resumes &&
+                ! wloopDeferPending(&getWorker(0)->dispatch.wake),
+            "blocked FEC burst overflowed, lost pressure or kept retrying");
+    if (! cancel)
+    {
+        if (reply)
+            tunnelUnblockDownstreamPayload(receiver, fixture.line);
+        else
+            tunnelUnblockUpstreamPayload(receiver, fixture.line);
+        for (unsigned i = 0; i < 6 && fixture.emitted < 41; ++i)
+            advance(0);
+        require(fixture.emitted == 41 && sbufGetLength(fixture.wire[0]) == 65032,
+                "FEC did not emit the original and all repairs once on release");
+        require(fixture.pauses == 1 && ! fixture.resumes, "final repair Pause escaped the local hold");
+        if (reply)
+            tunnelNextUpStreamResume(receiver, fixture.line);
+        else
+            tunnelPrevDownStreamResume(receiver, fixture.line);
+        require(fixture.resumes == 1, "released FEC output did not resume the producer once");
+    }
+    teardown();
+}
+
 static void caseTimerYield(void)
 {
     testCaseSet("FEC timer keeps repairs after queued feedback at worker yield");
@@ -838,7 +949,8 @@ int main(void)
 {
     testCaseSet("FEC worker setup");
     static char            off[]        = "OFF";
-    ww_construction_data_t init         = {.workers_count = 1, .ram_profile = 4, .mtu_size = 1500};
+    /* A large-profile FEC burst can exceed the normal dispatcher allowance. */
+    ww_construction_data_t init         = {.workers_count = 1, .ram_profile = kRamProfileM1Memory, .mtu_size = 1500};
     init.internal_logger_data.log_level = off;
     init.core_logger_data.log_level     = off;
     init.network_logger_data.log_level  = off;
@@ -866,6 +978,12 @@ int main(void)
             for (unsigned full = 0; full < 2; ++full)
                 caseRoutedParity(reply, full, tcp);
     caseTimerYield();
+    casePausedParity(false);
+    casePausedParity(true);
+    caseReadyFinish();
+    caseBlockedParity(false, false);
+    caseBlockedParity(true, false);
+    caseBlockedParity(false, true);
     caseTimerNestedInput(false);
     caseTimerNestedInput(true);
     caseTimerInlineFinish();

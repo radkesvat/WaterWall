@@ -327,6 +327,7 @@ static void serverDriveHandshake(server_delay_fixture_t *fixture, tlsserver_lsta
             requireServer(BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) == 0,
                           "delay lifecycle server write BIO was not empty after handshake");
             ls->handshake_completed = true;
+            tunnelUnblockDownstreamPayload(fixture->tls, fixture->line);
             return;
         }
     }
@@ -833,10 +834,14 @@ static void testServerRetirementSurvivesReentrantFinalPause(void)
     serverQueueRecordWithDelay(&fixture, 32, 0);
     tunnelUpStreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_prev_payload = true;
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false, true), "server ready drain failed");
+    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ! ls->shaping_retired &&
+                      fixture.context.prev_payload == 0,
+                  "paused server released shaping");
+    tunnelUpStreamResume(fixture.tls, fixture.line);
+    runServerOutput(&fixture);
     requireServer(ls->shaping_retired && ! ls->shaping_output.initialized && fixture.context.prev_payload == 1 &&
                       fixture.context.next_pause == 2,
-                  "server did not retire through a reentrant advisory Pause");
+                  "server failed to retire after the final write paused the wire");
     tunnelUpStreamResume(fixture.tls, fixture.line);
     tunnelUpStreamResume(fixture.tls, fixture.line);
     requireServer(fixture.context.next_resume == 2 && fixture.context.prev_payload == 1,
@@ -1054,7 +1059,26 @@ static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
     serverFixtureTeardown(&fixture);
 }
 
-static void testServerReadyDrainContinuesThroughReentrantPause(void)
+static void testBlockedOutput(void)
+{
+    server_delay_fixture_t fixture;
+    serverFixtureSetup(&fixture);
+    tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
+    tunnelBlockDownstreamPayload(fixture.prev, fixture.line);
+    serverQueueRecordWithDelay(&fixture, 32, 0);
+    serverQueueRecordWithDelay(&fixture, 32, 0);
+    requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+                      tunnelFeedbackPending(&ls->shaping_output.wire_ready) && ! wloopDeferPending(&ls->output_wake) &&
+                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ! fixture.context.prev_payload,
+                  "TLS replay consumed records despite an empty receiver block");
+    tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
+    requireServer(tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.prev_payload == 2 &&
+                      fixture.context.next_resume == 1,
+                  "TLS output stalled when the receiver reopened");
+    serverFixtureTeardown(&fixture);
+}
+
+static void testServerReadyDrainStopsAtPause(void)
 {
     server_delay_fixture_t fixture;
     serverFixtureSetup(&fixture);
@@ -1064,9 +1088,19 @@ static void testServerReadyDrainContinuesThroughReentrantPause(void)
     tunnelUpStreamPause(fixture.tls, fixture.line);
     fixture.context.pause_on_prev_payload = true;
     requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
-                      tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.prev_payload == 2 &&
+                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && fixture.context.prev_payload == 0 &&
+                      ! wloopDeferPending(&ls->output_wake),
+                  "server started a delayed send while paused");
+    tunnelUpStreamResume(fixture.tls, fixture.line);
+    runServerOutput(&fixture);
+    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 && fixture.context.prev_payload == 1 &&
                       fixture.context.next_pause == 2 && fixture.context.next_resume == 0,
-                  "server ready ciphertext waited for Resume after reentrant Pause");
+                  "server did not stop after the wire paused the first record");
+    tunnelUpStreamResume(fixture.tls, fixture.line);
+    runServerOutput(&fixture);
+    requireServer(tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.prev_payload == 2 &&
+                      fixture.context.next_resume == 1,
+                  "server lost delayed ciphertext on Resume");
 
     serverQueueRecordWithDelay(&fixture, 32, 0);
     serverQueueRecordWithDelay(&fixture, 32, 1000);
@@ -1125,9 +1159,13 @@ static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay
     }
     if (delay_ms != 0)
     {
-        /* Retained pre-handshake plaintext must not restart writing once peer close begins. */
-        discard bufferqueuePushBack(&ls->pending_down, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
-        discard bufferqueuePushBack(&ls->pending_down, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
+        /* Scope exhaustion holds later plaintext until shaped output is ready.
+         * A peer close must cancel that input without starting another write. */
+        tunnelPrevDownStreamPayload(
+            fixture.next, fixture.line, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
+        tunnelPrevDownStreamPayload(
+            fixture.next, fixture.line, serverMakeBytes(&fixture, plaintext, sizeof(plaintext)));
+        requireServer(tunnelReceiverPayloadPending(fixture.tls, fixture.line, false), "missing held backend input");
     }
 
     tunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
@@ -1290,7 +1328,8 @@ int main(void)
     testServerSynchronousFinishSuppressesIncomingPayload();
     testServerDueTimerFinishRetiresExactLine(false);
     testServerDueTimerFinishRetiresExactLine(true);
-    testServerReadyDrainContinuesThroughReentrantPause();
+    testServerReadyDrainStopsAtPause();
+    testBlockedOutput();
     testServerPeerFinishSuppressesBackpressureCallbacks();
     testServerPeerCloseNotifyFinishes(false, 0, false);
     testServerPeerCloseNotifyFinishes(true, 0, true);

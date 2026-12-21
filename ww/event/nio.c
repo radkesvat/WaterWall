@@ -27,7 +27,7 @@ static void __write_cb(wio_t *io)
 {
     // printd("< %.*s\n", writebytes, buf);
     io->last_write_hrtime = io->loop->cur_hrtime;
-    discard wloopInvokeWriteCallback(io, io->write_cb);
+    wloopInvokeWriteCallback(io);
 }
 
 static void nio_accept(wio_t *io)
@@ -56,14 +56,9 @@ static void nio_accept(wio_t *io)
         addrlen = sizeof(sockaddr_u);
         getsockname(connfd, io->localaddr, &addrlen);
         connio = wioGet(io->loop, connfd);
-        if (UNLIKELY(connio == NULL || wioIsClosed(connio)))
+        if (UNLIKELY(connio == NULL))
         {
-            if (connio == NULL)
-            {
-                // No event io took ownership of the accepted socket.
-                closesocket(connfd);
-            }
-            // A terminal WIO owns descriptor release.
+            closesocket(connfd);
             continue;
         }
         // NOTE: inherit from listenio
@@ -124,6 +119,7 @@ static int nio_connect_async(wio_t *io)
 #ifdef OS_UNIX
 bool wioEnableDatagramLocalAddress(wio_t *io)
 {
+    wioRequireAttached(io);
     assert(io->io_type == WIO_TYPE_UDP);
     int level;
     int option;
@@ -445,10 +441,10 @@ static void nioConsumeWrittenBuffer(sbuf_t *buf, uint32_t bytes)
     }
 }
 
-static sbuf_t *nioGetOrdinaryReadBuffer(wio_t *io, bool control_io)
+static sbuf_t *nioGetOrdinaryReadBuffer(wio_t *io, bool wake_reader)
 {
     buffer_pool_t *pool = io->loop->bufpool;
-    if (control_io)
+    if (wake_reader)
     {
         // eventfd requires an eight-byte read. Pipes and socketpairs carry one wake byte.
         return bufferpoolGetBestFit(pool, sizeof(uint64_t), 0);
@@ -515,8 +511,8 @@ static void nio_read(wio_t *io)
     int err   = 0;
     //  read:;
 
-    const bool control_io = wloopIOIsControl(io);
-    sbuf_t *buf;
+    const bool wake_reader = wloopIOIsWakeReader(io);
+    sbuf_t    *buf;
 
 #if WW_HAVE_SPLICE
     if (io->io_type == WIO_TYPE_TCP && wioIsSpliceEnabled(io))
@@ -559,7 +555,7 @@ static void nio_read(wio_t *io)
 read_ordinary:
 #endif
 
-    buf = nioGetOrdinaryReadBuffer(io, control_io);
+    buf = nioGetOrdinaryReadBuffer(io, wake_reader);
 
     unsigned int available = sbufGetWritableCapacity(buf);
     assert(available > 0);
@@ -600,7 +596,7 @@ read_ordinary:
     if (UNLIKELY(nread == 0 && (io->io_type & WIO_TYPE_SOCK_DGRAM) == 0))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (control_io)
+        if (wake_reader)
             wioClose(io);
         else
             wioHandleReadEOF(io);
@@ -608,99 +604,84 @@ read_ordinary:
     }
     // printf("%d \n",nread);
 
-    if (io->io_type == WIO_TYPE_TCP && ! control_io)
+    if (io->io_type == WIO_TYPE_TCP && ! wake_reader)
         wioUpdateTcpReadCapacity(io, (uint32_t) nread, available);
     sbufSetLength(buf, min(available, (uint32_t) nread));
     __read_cb(io, buf);
     // user consumed buffer
     return;
 read_error:
-    if (control_io || (io->io_type & WIO_TYPE_SOCK_STREAM))
+    if (wake_reader || (io->io_type & WIO_TYPE_SOCK_STREAM))
     {
         wioClose(io);
     }
 }
 
+int wioBackendTryWrite(wio_t *io, sbuf_t *buf, bool more_after)
+{
+    int       error;
+    const int written = nioWriteBuffer(io, buf, more_after, &error);
+    if (written > 0)
+        nioConsumeWrittenBuffer(buf, (uint32_t) written);
+#ifdef OS_WIN
+    if (error == WSAEWOULDBLOCK || error == WSAEINTR)
+#else
+    if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)
+#endif
+        return max(written, 0); // A splice prefix may already have been sent.
+    if (UNLIKELY(error != 0 || written == 0))
+    {
+        io->error = error != 0 ? error : EPIPE;
+        wloge(
+            "socket write failed (fd=%d, remaining_bytes=%zu, error=%d)", wioGetFD(io), sbufGetLength(buf), io->error);
+        return -1;
+    }
+    return written;
+}
+
 static void nio_write(wio_t *io)
 {
-    // printd("nio_write fd=%d\n", wioGetFD(io));
-    int nwrite = 0, err = 0;
-    // A write callback may append more output. Drain only the captured entry
-    // count so replenishment cannot prevent the next event-loop checkpoint.
-    size_t remaining = io->write_queue.size;
-write:
-    if (write_queue_empty(&io->write_queue))
+    // A callback can append output. Capture a bounded prefix. Write readiness
+    // stays armed for both a short write and a voluntary yield.
+    enum
     {
-
-        if (io->close)
+        kWriteTurnEntries = 64,
+        kWriteTurnBytes   = 1U << 20
+    };
+    const size_t count = min((size_t) write_queue_size(&io->write_queue), kWriteTurnEntries);
+    size_t       bytes = 0;
+    for (size_t i = 0; i < count && bytes < kWriteTurnBytes; ++i)
+    {
+        const wio_write_t item     = *write_queue_front(&io->write_queue);
+        const size_t      len      = sbufGetLength(item.buf);
+        const int         written  = wioBackendTryWrite(io, item.buf, io->write_budget.used.bytes > len);
+        const size_t      consumed = len - sbufGetLength(item.buf);
+        const bool        complete = consumed == len;
+        io->write_started          = ! complete;
+        bufferbudgetRelease(&io->write_budget, (buffer_budget_cost_t) {consumed, complete ? item.charge : 0});
+        if (UNLIKELY(written < 0))
         {
+            if (io->io_type & WIO_TYPE_SOCK_STREAM)
+                wioClose(io);
+            return;
+        }
+        if (written == 0)
+            return;
+        if (complete)
+        {
+            write_queue_pop_front(&io->write_queue);
+            bufferpoolReuseBuffer(io->loop->bufpool, item.buf);
+        }
+        bytes += consumed;
+        __write_cb(io);
+        if (io->closed || ! complete)
+            return;
+    }
+    if (write_queue_is_empty(&io->write_queue))
+    {
+        wioDel(io, WW_WRITE);
+        if (wioIsDraining(io))
             wioClose(io);
-        }
-        return;
-    }
-    sbuf_t *buf = *write_queue_front(&io->write_queue);
-    int     len = (int) sbufGetLength(buf);
-    // char* base = pbuf->base;
-    // Recompute after each callback and retry; only bytes beyond this buffer count.
-    const bool more_after = io->write_bufsize > (uint32_t) len;
-    nwrite                = nioWriteBuffer(io, buf, more_after, &err);
-    if (nwrite > 0)
-    {
-        nioConsumeWrittenBuffer(buf, (uint32_t) nwrite);
-        io->write_bufsize -= (uint32_t) nwrite;
-    }
-    // printd("write retval=%d\n", nwrite);
-    if (err != 0)
-    {
-        if (err == EAGAIN || err == EINTR)
-        {
-            if (nwrite <= 0)
-            {
-                return;
-            }
-        }
-        else
-        {
-            // printError("write");
-            wloge("socket write failed (fd=%d, remaining_bytes=%zu, queued_bytes=%u, error=%d)",
-                  wioGetFD(io),
-                  sbufGetLength(buf),
-                  io->write_bufsize,
-                  err);
-            io->error = err;
-            goto write_error;
-        }
-    }
-    if (nwrite == 0)
-    {
-        io->error = EPIPE;
-        goto write_error;
-    }
-    if (nwrite == len)
-    {
-        // NOTE: after write_cb, pbuf maybe invalid.
-        // EVENTLOOP_FREE(pbuf->base);
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        write_queue_pop_front(&io->write_queue);
-        --remaining;
-        __write_cb(io);
-
-        if (! io->closed && (remaining != 0 || write_queue_empty(&io->write_queue)))
-        {
-            goto write;
-        }
-    }
-    else
-    {
-        __write_cb(io);
-    }
-
-    return;
-write_error:
-
-    if (io->io_type & WIO_TYPE_SOCK_STREAM)
-    {
-        wioClose(io);
     }
 }
 
@@ -709,7 +690,7 @@ static void wio_handle_events(wio_t *io)
     assert(io->pending && wloopCurrentThreadInNormalCallback(io->loop));
     if ((io->events & WW_READ) && (io->revents & WW_READ))
     {
-        if (io->accept)
+        if (io->accept_mode)
         {
             nio_accept(io);
         }
@@ -722,19 +703,10 @@ static void wio_handle_events(wio_t *io)
     // A read callback can retire the socket before its write-ready side.
     if (! io->closed && (io->events & WW_WRITE) && (io->revents & WW_WRITE))
     {
-        // NOTE: del WW_WRITE, if write_queue empty
-        //
-        if (write_queue_empty(&io->write_queue))
+        if (io->connecting)
         {
-            wioDel(io, WW_WRITE);
-        }
-
-        if (io->connect)
-        {
-            // NOTE: connect just do once
-            // ONESHOT
-            io->connect = 0;
-
+            if (write_queue_is_empty(&io->write_queue))
+                wioDel(io, WW_WRITE);
             nio_connect(io);
         }
         else
@@ -748,13 +720,14 @@ static void wio_handle_events(wio_t *io)
 
 int wioAccept(wio_t *io)
 {
-    if (io->closed || io->close)
+    wioRequireAttached(io);
+    if (io->closed || wioIsDraining(io))
         return -1;
-    io->accept    = 1;
-    int add_error = wioAdd(io, wio_handle_events, WW_READ);
+    io->accept_mode = 1;
+    int add_error   = wioAdd(io, wio_handle_events, WW_READ);
     if (UNLIKELY(add_error != 0))
     {
-        io->accept = 0;
+        io->accept_mode = 0;
         wioClose(io);
     }
     return add_error;
@@ -762,7 +735,8 @@ int wioAccept(wio_t *io)
 
 int wioConnect(wio_t *io)
 {
-    if (io->closed || io->close)
+    wioRequireAttached(io);
+    if (io->closed || wioIsDraining(io))
         return -1;
     if (! io->loop->normal_admission_open)
     {
@@ -783,7 +757,8 @@ int wioConnect(wio_t *io)
     }
     if (ret == 0)
     {
-        // connect ok
+        // The socket is usable only after its owner receives the completion.
+        io->connecting = io->io_type == WIO_TYPE_TCP;
         if (UNLIKELY(nio_connect_async(io) != 0))
         {
             wioCloseWithError(io, ECANCELED);
@@ -800,11 +775,11 @@ int wioConnect(wio_t *io)
         return -1;
     }
     io->connect_timer->privdata = io;
-    io->connect                 = 1;
+    io->connecting              = 1;
     int add_error               = wioAdd(io, wio_handle_events, WW_WRITE);
     if (UNLIKELY(add_error != 0))
     {
-        io->connect = 0;
+        io->connecting = 0;
         wioClose(io);
     }
     return add_error;
@@ -812,14 +787,15 @@ int wioConnect(wio_t *io)
 
 int wioRead(wio_t *io)
 {
-    if (io->closed || io->close)
+    wioRequireAttached(io);
+    if (io->closed || wioIsDraining(io))
         return -1;
     io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     assert(io->loop->bufpool != NULL);
     int add_error = wioAdd(io, wio_handle_events, WW_READ);
     if (UNLIKELY(add_error != 0))
     {
-        wioClose(io);
+        wioCloseWithError(io, add_error < 0 ? -add_error : add_error);
     }
     return add_error;
 }
@@ -904,118 +880,12 @@ int wioBackendWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr,
     return nwrite;
 }
 
-int wioBackendWriteStream(wio_t *io, sbuf_t *buf, bool more_after)
+int wioBackendStartWrites(wio_t *io, bool on_connect)
 {
-    int nwrite = 0, err = 0, add_error = 0;
-    int len = (int) sbufGetLength(buf);
-    if (len == 0)
-    {
-        const bool splice_buffer = sbufIsSplice(buf);
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        // Preserve the splice completion notification; an empty ordinary stream
-        // write adds no output and must not enter the send or queue paths.
-        if (splice_buffer)
-            __write_cb(io);
-        return 0;
-    }
-    if (write_queue_empty(&io->write_queue))
-    {
-        //    try_write:
-        // The caller's hint applies only to this attempt, never to a queued remainder.
-        nwrite = nioWriteBuffer(io, buf, more_after, &err);
-        if (nwrite > 0)
-        {
-            nioConsumeWrittenBuffer(buf, (uint32_t) nwrite);
-        }
-        // printd("write retval=%d\n", nwrite);
-        if (err != 0)
-        {
-            if (err == EAGAIN || err == EINTR)
-            {
-                nwrite = max(nwrite, 0);
-                wlogd("try_write failed, enqueue!");
-                goto enqueue;
-            }
-            else
-            {
-                // printError("write");
-                wloge("socket write failed (fd=%d, remaining_bytes=%zu, error=%d)",
-                      wioGetFD(io),
-                      sbufGetLength(buf),
-                      err);
-                io->error = err;
-                goto write_error;
-            }
-        }
-        if (nwrite == 0)
-        {
-            io->error = EPIPE;
-            goto write_error;
-        }
-        if (nwrite == len)
-        {
-            goto write_done;
-        }
-    enqueue:
-        // Publish the admitted send's remainder before returning to the loop.
-        add_error = wioAdd(io, wio_handle_events, WW_WRITE);
-        if (UNLIKELY(add_error != 0))
-        {
-            wloge("closing socket: write watcher registration failed (fd=%d, remaining_bytes=%zu, result=%d)",
-                  wioGetFD(io),
-                  sbufGetLength(buf),
-                  add_error);
-            io->error = add_error < 0 ? -add_error : add_error;
-            nwrite    = add_error;
-            goto write_error;
-        }
-    }
-
-    if (nwrite < len)
-    {
-        if (sbufGetLength(buf) > io->max_write_bufsize - min(io->write_bufsize, io->max_write_bufsize))
-        {
-            wloge("closing socket: write queue limit exceeded (fd=%d, queued_bytes=%u, incoming_bytes=%zu, "
-                  "limit_bytes=%u)",
-                  wioGetFD(io),
-                  io->write_bufsize,
-                  sbufGetLength(buf),
-                  io->max_write_bufsize);
-            io->error = WERR_OVER_LIMIT;
-            goto write_error;
-        }
-        if (io->write_queue.maxsize == 0)
-        {
-            write_queue_init(&io->write_queue, 4);
-        }
-        write_queue_push_back(&io->write_queue, &buf);
-        io->write_bufsize += sbufGetLength(buf);
-        if (io->write_bufsize > WRITE_BUFSIZE_HIGH_WATER)
-        {
-            wlogw("write len=%u enqueue %u, bufsize=%u over high water %u",
-                  (unsigned int) len,
-                  (unsigned int) (sbufGetLength(buf)),
-                  (unsigned int) io->write_bufsize,
-                  (unsigned int) WRITE_BUFSIZE_HIGH_WATER);
-        }
-    }
-
-write_done:
-
-    if (nwrite > 0)
-    {
-        if (nwrite == len)
-        {
-            bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        }
-        __write_cb(io);
-    }
-    return nwrite;
-write_error:
-
-    bufferpoolReuseBuffer(io->loop->bufpool, buf);
-    if (io->io_type & WIO_TYPE_SOCK_STREAM)
-        return wioFailWrite(io, nwrite);
-    return nwrite < 0 ? nwrite : -1;
+    io->write_started = ! on_connect;
+    const int error   = wioAdd(io, wio_handle_events, WW_WRITE);
+    if (error == 0 && on_connect)
+        nio_write(io);
+    return error;
 }
 #endif

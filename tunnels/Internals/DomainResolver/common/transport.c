@@ -42,6 +42,7 @@ struct domainresolver_socket_s
     ares_socket_t               handle;
     sockaddr_u                  peer;
     buffer_queue_t              input;
+    tunnel_feedback_t           writable;
     int                         family;
     uint8_t                     refs; /* Owner worker only. One handle and at most one DNS line. */
     bool                        tcp;
@@ -170,14 +171,26 @@ static bool dnsTransportCanWrite(const domainresolver_socket_t *socket)
            ! socket->failed && socket->line != NULL && lineCanStartWork(socket->line, socket->transport->creator);
 }
 
-static void dnsTransportAdmitAfterInit(domainresolver_socket_t *socket)
+static void dnsTransportWritable(void *userdata)
 {
-    /* A queued Init or its reverse Pause can outlive the submitting turn.
-     * Reuse the channel's coalesced readiness wake until feedback settles. */
-    if (tunnelDispatchHasFeedback(socket->line))
+    domainresolver_socket_t *socket = userdata;
+    socket->write_admitted          = lineTunnelIsAttached(socket->line, socket->transport->egress);
+    if (dnsTransportCanWrite(socket))
         asyncdnsWakeTransport(&socket->transport->resolver);
-    else
+}
+
+/* Leave a short write's suffix with c-ares. One wake handles Init,
+ * parked output and the Pause or Finish following the last write. */
+static void dnsTransportSettleWrite(domainresolver_socket_t *socket)
+{
+    if (! tunnelDeliveryPending(socket->line, true))
+    {
         socket->write_admitted = lineTunnelIsAttached(socket->line, socket->transport->egress);
+        return;
+    }
+    socket->write_admitted = false;
+    const bool waiting     = tunnelAfterPayload(socket->line, true, &socket->writable, dnsTransportWritable, socket);
+    discard    waiting; // Line retirement or channel shutdown owns the socket on refusal.
 }
 
 static void dnsTransportUnrefSocket(domainresolver_socket_t *socket)
@@ -247,6 +260,7 @@ static void dnsTransportDetachLine(domainresolver_socket_t *socket, bool receive
     if (line == NULL)
         return;
     domainresolver_transport_t *transport = socket->transport;
+    tunnelCancelFeedback(&socket->writable);
     socket->line                          = NULL;
     if (received_finish)
         dnsTransportReleaseLine(transport->owner, line);
@@ -398,7 +412,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
     if (! lineCanStartWork(line, transport->creator))
         goto failed;
     lineUnref(line);
-    dnsTransportAdmitAfterInit(socket);
+    dnsTransportSettleWrite(socket);
     if (socket->tcp && ! socket->transport_established)
     {
         dnsTransportSetError(EINPROGRESS);
@@ -448,6 +462,8 @@ static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, siz
     /* c-ares owns its write memory. Only this copied, pool-owned buffer crosses
      * the tunnel boundary; a TCP short write leaves its suffix with c-ares. */
     tunnelUpStreamPayload(transport->egress, line, buf);
+    if (socket->line != NULL)
+        dnsTransportSettleWrite(socket);
     return (ares_ssize_t) accepted;
 }
 
@@ -524,8 +540,6 @@ static void dnsTransportProcess(void *userdata)
      * remain harmless. Synchronous callbacks only arrange another timer tick. */
     for (domainresolver_socket_t *socket = transport->sockets; socket != NULL; socket = socket->next)
     {
-        if (! socket->write_admitted && socket->line != NULL && lineCanStartWork(socket->line, transport->creator))
-            dnsTransportAdmitAfterInit(socket);
         unsigned int ready = ARES_FD_EVENT_NONE;
         if (socket->read_interest && (socket->failed || bufferqueueGetEntryCount(&socket->input) != 0))
             ready |= ARES_FD_EVENT_READ;

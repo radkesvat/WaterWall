@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
@@ -96,6 +97,7 @@ static void replay(void *userdata)
     reverseclient_activation_t *activation = &pair->activation;
     // Pair retirement cancels this wake. A downstream Finish cannot
     // detach either member until this callback returns.
+    size_t   bytes     = 0;
     unsigned remaining = 64;
     while (activation->dispatching)
     {
@@ -104,7 +106,7 @@ static void replay(void *userdata)
             reverseclientClosePair(pair, kReverseClientCloseInternal);
             break;
         }
-        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(destination) ||
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(destination) ||
             (transport && ! tunnelDispatchCanStartBatch(transport)))
         {
             reverseclientScheduleWake(pair);
@@ -123,6 +125,12 @@ static void replay(void *userdata)
             tunnelNextUpStreamPause(t, destination);
             continue;
         }
+        if (tunnelPayloadPending(destination, true))
+        {
+            const bool waiting = tunnelAfterPayload(destination, true, &pair->delivery, replay, pair);
+            discard    waiting; // Pair retirement and worker Stop own cancellation.
+            break;
+        }
         if (! activation->initial_payload && bufferqueueGetEntryCount(&activation->pending) == 0)
         {
             activation->dispatching = false;
@@ -138,14 +146,19 @@ static void replay(void *userdata)
         if (activation->destination_paused)
             break;
 
-        sbuf_t *buf = activation->initial_payload;
-        if (buf)
+        sbuf_t *buf;
+        if (activation->initial_payload)
         {
-            activation->initial_payload = NULL;
-            bufferbudgetReservationRelease(&activation->initial_reservation);
+            buf = tunnelTakeStreamPiece(destination, true, &activation->initial_payload);
+            if (activation->initial_payload)
+                bufferbudgetReservationSetBytes(&activation->initial_reservation,
+                                                sbufGetLength(activation->initial_payload));
+            else
+                bufferbudgetReservationRelease(&activation->initial_reservation);
         }
         else
-            buf = bufferqueuePopFront(&activation->pending);
+            buf = tunnelPopStreamPiece(destination, true, &activation->pending);
+        bytes += sbufGetLength(buf);
         tunnelNextUpStreamPayload(t, destination, buf);
     }
 }
@@ -154,7 +167,7 @@ void reverseclientScheduleWake(reverseclient_pair_t *pair)
 {
     // The pair is registered through cancellation or delivery. Stop
     // handles any refusal after the loop has closed normal admission.
-    if (! wloopDeferPending(&pair->wake))
+    if (! wloopDeferPending(&pair->wake) && ! tunnelFeedbackPending(&pair->delivery))
         discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, replay, pair);
 }
 

@@ -85,8 +85,8 @@ static void caseSpliceBatch(unsigned mode)
     if (mode == 5)
     {
         pq_tstate_t *ts                   = tunnelGetState(f.mux);
-        ts->parent_write_pause_threshold  = 512 * 1024;
-        ts->parent_write_resume_threshold = 256 * 1024;
+        ts->limits.parent_write_pause_threshold  = 512 * 1024;
+        ts->limits.parent_write_resume_threshold = 256 * 1024;
         pqSource(&f)->pqResumeSlot        = pqBatchResume;
     }
     lineRef(f.parent_l);
@@ -128,7 +128,7 @@ static void caseSpliceBatch(unsigned mode)
                        "early resumed output overtook admitted batch remainder");
         if (mode == 3)
             twfRequire(frames[count - 1].flags == kMuxFlagClose, "reentrant Close preceded admitted Data");
-        twfRequire(pqOutput(&f)->charge == 0, "batch drain leaked cost");
+        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0, "batch drain leaked cost");
     }
     else
         twfRequire(pqDeliveries == 1, "parent death delivered or retained residual batch");
@@ -166,9 +166,9 @@ static void caseSpliceBatchAdmission(unsigned mode)
     bufferpoolReuseBuffer(f.env.pool, large);
     bufferpoolReuseBuffer(f.env.pool, small);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
-    ts->parent_write_limit           = (uint32_t) ordinary_cost - (mode == 1 ? 1U : 0U);
-    ts->parent_write_pause_threshold = (uint32_t) ordinary_cost - 1U;
-    ts->parent_write_resume_threshold = 0;
+    ts->limits.parent_write_limit            = (uint32_t) ordinary_cost - (mode == 1 ? 1U : 0U);
+    ts->limits.parent_write_pause_threshold  = (uint32_t) ordinary_cost - 1U;
+    ts->limits.parent_write_resume_threshold = 0;
     if (mode == 0)
         pqParentPause(&f);
     sbuf_t *input = pqLargeSplice(&f);
@@ -178,7 +178,8 @@ static void caseSpliceBatchAdmission(unsigned mode)
     twfRequire(pqDeliveries == 0, "refused or paused batch emitted output");
     if (mode == 0)
     {
-        twfRequire(pqOutput(&f)->charge <= ordinary_cost && bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
+        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) <= ordinary_cost &&
+                       bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
                    "greedy pipe selection refused ordinary-fitting batch equality");
     }
     else

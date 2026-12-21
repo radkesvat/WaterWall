@@ -45,6 +45,7 @@ typedef struct ctp_fixture_s
     line_t           *line;
     line_t           *packet_line;
     uint32_t          owner_finish_calls;
+    uint32_t          received;
     ctp_line_kind_t   kind;
     ww_lwip_engine_t *engine;
 } ctp_fixture_t;
@@ -743,6 +744,13 @@ static void caseUdpEstFeedback(void)
     twfRequire(! ls->read_paused && f.trace.prev_payload == 0, "CTP Resume revived paused UDP input");
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(f.trace.prev_payload == 1, "CTP did not admit fresh input after Resume");
+    tunnelBlockDownstreamPayload(f.prev, f.line);
+    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    tunnelNextUpStreamPause(f.prev, f.line);
+    tunnelNextUpStreamResume(f.prev, f.line);
+    tunnelUnblockDownstreamPayload(f.prev, f.line);
+    twfRequire(f.trace.prev_payload == 2, "CTP dropped the admitted datagram or replayed input held during Pause");
     lineUnref(f.line);
     ctpCloseFixtureLine(&f);
     ctpFixtureTeardown(&f);
@@ -801,7 +809,7 @@ static void resumeThenPause(wevent_t *event)
     tunnelNextUpStreamPause(fixture->prev, fixture->line);
 }
 
-static void caseCreditWaitsForFeedback(void)
+static void caseCreditWaitsForFeedback(bool parked)
 {
     twfSetCase("CTP TCP credit waits for feedback beyond the current dispatch turn");
     ctp_fixture_t fixture;
@@ -816,9 +824,21 @@ static void caseCreditWaitsForFeedback(void)
     leaveEngine();
     sbuf_t *buf = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(buf, 31);
+    if (parked)
+        tunnelBlockDownstreamPayload(fixture.prev, fixture.line);
     lineRef(fixture.line);
     ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
     lineUnref(fixture.line);
+    if (parked)
+    {
+        twfRequire(! tunnelDispatchHasFeedback(fixture.line) && tunnelPayloadPending(fixture.line, false) &&
+                       ls->rx_uncredited == 31,
+                   "CTP returned receive credit for a parked payload");
+        ls->write_paused = true;
+        ctpApplyWriteBackpressure(fixture.ctp, fixture.line);
+        twfRequire(! ls->write_paused && ls->rx_uncredited == 31, "CTP coupled the two pressure directions");
+        tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
+    }
     twfRequire(linePendingDispatchCount(fixture.line) != 0 && ls->rx_uncredited == 31,
                "CTP returned credit ahead of queued feedback");
     for (unsigned i = 0; i < 4; ++i)
@@ -833,6 +853,66 @@ static void caseCreditWaitsForFeedback(void)
     tunnelNextUpStreamResume(fixture.prev, fixture.line);
     twfRequire(! ls->read_paused && ls->rx_uncredited == 0 && ls->read_paused_len == 0,
                "CTP Resume did not settle credit");
+    ctpCloseFixtureLine(&fixture);
+    ctpFixtureTeardown(&fixture);
+}
+
+static void checkReceivePiece(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    discard        prev;
+    const uint32_t length = sbufGetLength(buf);
+    twfRequire(length <= kTunnelPayloadHandoff, "CTP exceeded a stream handoff");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    for (uint32_t i = 0; i < length; ++i)
+        twfRequire(bytes[i] == (uint8_t) ((g_fixture->received + i) >> 15), "CTP reordered accepted receive data");
+    g_fixture->received += length;
+    lineReuseBuffer(line, buf);
+}
+
+static void caseParkedWindow(bool close)
+{
+    twfSetCase("CTP keeps a full receive window behind a parked handoff");
+    ctp_fixture_t fixture;
+    ctpFixtureSetup(&fixture);
+    struct tcp_pcb *pcb      = ctpAttachTestPcb(&fixture, ctpTcpPcbUsed());
+    ctp_lstate_t   *ls       = lineGetState(fixture.line, fixture.ctp);
+    fixture.prev->fnPayloadD = checkReceivePiece;
+    enterEngine();
+    tcp_set_flags(pcb, TF_WND_SCALE);
+    pcb->rcv_scale    = 7;
+    pcb->rcv_wnd      = 0;
+    ls->rx_uncredited = TCP_WND;
+    leaveEngine();
+    tunnelBlockDownstreamPayload(fixture.prev, fixture.line);
+    lineRef(fixture.line);
+    for (uint32_t i = 0; i < TCP_WND / 32768u; ++i)
+    {
+        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, 32768, 0);
+        sbufSetLength(buf, 32768);
+        memset(sbufGetMutablePtr(buf), i, 32768);
+        ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
+        twfRequire(lineCanStartWork(fixture.line, fixture.ctp) && ls->rx_uncredited == TCP_WND && fixture.received == 0,
+                   "CTP closed or credited the flow behind a parked handoff");
+    }
+    if (close)
+    {
+        enterEngine();
+        discard ctpDetachFlowLocked(fixture.ctp, ls, false);
+        leaveEngine();
+        ctpCloseLineTask(fixture.ctp, fixture.line);
+        twfRequire(! lineIsAlive(fixture.line) && fixture.owner_finish_calls == 1 && fixture.received == 0,
+                   "CTP waited for the parked receive to finish after TCP reset");
+        lineUnref(fixture.line);
+        fixture.line = NULL;
+        ctpFixtureTeardown(&fixture);
+        return;
+    }
+    tunnelUnblockDownstreamPayload(fixture.prev, fixture.line);
+    for (unsigned i = 0; i < 4 && ls->rx_uncredited != 0; ++i)
+        discard wloopProcessEvents(fixture.env.loop, 0);
+    twfRequire(fixture.received == TCP_WND && ls->rx_uncredited == 0 && pcb->rcv_wnd == TCP_WND,
+               "CTP did not settle the receive window");
+    lineUnref(fixture.line);
     ctpCloseFixtureLine(&fixture);
     ctpFixtureTeardown(&fixture);
 }
@@ -938,7 +1018,10 @@ int main(void)
     caseOwnerClosesDuringDelivery();
     caseEstReplyKeepsWritePressure();
     caseUdpEstFeedback();
-    caseCreditWaitsForFeedback();
+    caseCreditWaitsForFeedback(false);
+    caseCreditWaitsForFeedback(true);
+    caseParkedWindow(false);
+    caseParkedWindow(true);
     for (size_t i = 0; i < ARRAY_SIZE(credit_amounts); ++i)
         caseReceiveCredit(credit_amounts[i].amount, credit_amounts[i].update, false);
     caseReceiveCredit(TCP_WND, true, true);

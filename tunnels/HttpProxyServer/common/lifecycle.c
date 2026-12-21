@@ -19,6 +19,8 @@ void hpsRelease(hps_session_t *s)
 void hpsDetachTimer(hps_session_t *s)
 {
     tunnelCancelFeedback(&s->child_ready);
+    for (unsigned d = 0; d < 2; ++d)
+        tunnelCancelFeedback(&s->directions[d].writable);
     if (wloopDeferPending(&s->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &s->wake);
     if (! s->timer)
@@ -42,6 +44,7 @@ void hpsDetachTimer(hps_session_t *s)
 static void detachChild(hps_session_t *s)
 {
     tunnelCancelFeedback(&s->child_ready);
+    tunnelCancelFeedback(&s->directions[kHpsUpstream].writable);
     s->child_entry                            = NULL;
     s->child                                  = NULL;
     s->child_established                      = false;

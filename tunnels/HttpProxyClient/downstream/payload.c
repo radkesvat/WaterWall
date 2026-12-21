@@ -21,65 +21,51 @@ static void advanceBody(hpc_lstate_t *ls, size_t n)
             ls->body.chunk_phase = 2;
     }
 }
-static bool deliver(tunnel_t *t, line_t *l, sbuf_t *b)
-{
-    tunnelPrevDownStreamPayload(t, l, b);
-    hpc_tstate_t *ts = tunnelGetState(t);
-    hpc_lstate_t *ls = lineGetState(l, t);
-    if (! ts->connect && ls->body.kind == kHpsBodyDone)
-    {
-        hpcClose(t, l);
-        return false;
-    }
-    return true;
-}
-static void consume(hpc_lstate_t *ls, size_t n)
-{
-    sbufShiftRight(ls->active, n);
-    bufferbudgetReservationSetBytes(&ls->active_cost, sbufGetLength(ls->active));
-}
-static sbuf_t *detach(hpc_lstate_t *ls)
-{
-    sbuf_t *b  = ls->active;
-    ls->active = NULL;
-    bufferbudgetReservationRelease(&ls->active_cost);
-    return b;
-}
-static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
+
+void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     size_t        n  = sbufGetLength(b);
-    assert(n <= kHpcDeliveryLimit);
+    if (! hpcAllowed(t, l) || ! n)
+    {
+        lineReuseBuffer(l, b);
+        return;
+    }
+    if (n > kHpcDeliveryLimit)
+    {
+        LOGW("HttpProxyClient: closing connection: response delivery limit exceeded "
+             "(incoming_bytes=%zu, limit_bytes=%u)",
+             n,
+             (unsigned) kHpcDeliveryLimit);
+        goto close;
+    }
+    ls->progress_at = hpcNow(l);
     if (ls->accepted && (ts->connect || bodyRange(ls, n)))
     {
         if (! ts->connect)
             advanceBody(ls, n);
-        return deliver(t, l, b);
+        goto deliver;
     }
     /* Only parsing inputs materialize. One transient complete input is bounded
      * by the delivery cap, independent of ordinary pool tier geometry. */
     b = sbufEnsureOrdinary(lineGetBufferPool(l), b);
-    assert(! ls->active);
-    if (! bufferbudgetTryReserve(&ls->budgets[1], b, &ls->active_cost))
-    {
-        lineReuseBuffer(l, b);
-        hpcClose(t, l);
-        return false;
-    }
-    ls->active = b;
-    while (sbufGetLength(ls->active))
+    /* The current flow frame owns the only parsing input. Keep the
+     * per-input storage limit without reserving it against another queue. */
+    if (sbufGetQueueCharge(b) > kHpcDeliveryLimit)
+        goto close;
+    while (sbufGetLength(b))
     {
         if (! ls->accepted)
         {
             if (! ls->header_started)
             {
                 ls->header_started = true;
-                ls->header_at      = hpcNow(l);
+                ls->header_at      = ls->progress_at;
             }
             assert(ls->carry_length < ts->max_header);
-            ls->carry[ls->carry_length++] = *(const char *) sbufGetRawPtr(ls->active);
-            consume(ls, 1);
+            ls->carry[ls->carry_length++] = *(const char *) sbufGetRawPtr(b);
+            sbufShiftRight(b, 1);
             size_t length = ls->carry_length;
             if (! ls->status_line_done)
             {
@@ -89,8 +75,7 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
                          "(status_line_bytes=%zu, protocol_limit_bytes=%u)",
                          length,
                          (unsigned) (kHpsRequestLineLimit + 2));
-                    hpcClose(t, l);
-                    return false;
+                    goto close;
                 }
                 ls->status_line_done = ls->carry[length - 1] == '\n';
             }
@@ -102,8 +87,7 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
                          "(header_bytes=%zu, max_header_bytes=%u)",
                          length,
                          ts->max_header);
-                    hpcClose(t, l);
-                    return false;
+                    goto close;
                 }
                 continue;
             }
@@ -117,10 +101,7 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
             ls->carry_length              = 0;
             ls->header_started = ls->status_line_done = false;
             if (error)
-            {
-                hpcClose(t, l);
-                return false;
-            }
+                goto close;
             if (ls->response.status < 200)
             {
                 memoryFree(ls->saved_header);
@@ -132,8 +113,7 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
                          "(responses=%u, protocol_limit=%u)",
                          ls->informational,
                          (unsigned) kHpsInformationalLimit);
-                    hpcClose(t, l);
-                    return false;
+                    goto close;
                 }
                 continue;
             }
@@ -141,34 +121,28 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
             {
                 LOGW("HttpProxyClient: closing connection: proxy rejected request (response_status=%u)",
                      ls->response.status);
-                hpcClose(t, l);
-                return false;
+                goto close;
             }
             ls->accepted = true;
             ls->body     = ls->response.body;
             if (ts->connect)
-                hpcReleaseResponseStorage(ls);
-            if (! ts->connect && ls->body.kind == kHpsBodyDone)
             {
-                hpcClose(t, l);
-                return false;
+                hpcReleaseResponseStorage(ls);
+                if (! tunnelStartupOpen(&ls->startup, NULL))
+                    goto close;
             }
-            if (! hpcDrainUpload(t, l))
-                return false;
+            else if (ls->body.kind == kHpsBodyDone)
+                goto close;
             continue;
         }
-        size_t available = sbufGetLength(ls->active);
+        size_t available = sbufGetLength(b);
         if (ts->connect || bodyRange(ls, available))
         {
             if (! ts->connect)
                 advanceBody(ls, available);
-            return deliver(t, l, detach(ls));
+            goto deliver;
         }
-        if (ls->body.kind == kHpsBodyDone)
-        {
-            hpcClose(t, l);
-            return false;
-        }
+        assert(ls->body.kind != kHpsBodyDone);
         bool data = ls->body.kind == kHpsBodyEof || ls->body.kind == kHpsBodyFixed ||
                     (ls->body.kind == kHpsBodyChunked && ls->body.chunk_phase == 1);
         size_t used = 0;
@@ -176,18 +150,16 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
         int    result;
         if (data)
         {
-            result = hpsBodyStep(&ls->body, sbufGetRawPtr(ls->active), available, true, &ls->response, &used, &emit);
+            result = hpsBodyStep(&ls->body, sbufGetRawPtr(b), available, true, &ls->response, &used, &emit);
             if (result <= 0 || ! used)
-            {
-                hpcClose(t, l);
-                return false;
-            }
+                goto close;
             sbuf_t *out = hpcBuffer(l, used);
-            memoryCopy(sbufGetMutablePtr(out), sbufGetRawPtr(ls->active), used);
+            memoryCopy(sbufGetMutablePtr(out), sbufGetRawPtr(b), used);
             sbufSetLength(out, used);
-            consume(ls, used);
-            if (! deliver(t, l, out))
-                return false;
+            sbufShiftRight(b, used);
+            tunnelPrevDownStreamPayload(t, l, out);
+            if (ls->body.kind == kHpsBodyDone)
+                goto close;
         }
         else
         {
@@ -195,54 +167,30 @@ static bool hpcResponse(tunnel_t *t, line_t *l, sbuf_t *b)
                            : ls->body.chunk_phase == 2 ? 2
                                                        : kHpsChunkLineLimit;
             assert(ls->carry_length < limit);
-            ls->carry[ls->carry_length++] = *(const char *) sbufGetRawPtr(ls->active);
-            consume(ls, 1);
+            ls->carry[ls->carry_length++] = *(const char *) sbufGetRawPtr(b);
+            sbufShiftRight(b, 1);
             size_t length = ls->carry_length;
             if (ls->carry[length - 1] != '\n' && length < limit)
                 continue;
             result =
                 hpsBodyStep(&ls->body, (const unsigned char *) ls->carry, length, true, &ls->response, &used, &emit);
             if (result <= 0 || used != length)
-            {
-                hpcClose(t, l);
-                return false;
-            }
+                goto close;
             ls->carry_length = 0;
             if (ls->body.kind == kHpsBodyDone)
-            {
-                hpcClose(t, l);
-                return false;
-            }
+                goto close;
         }
     }
-    lineReuseBuffer(l, detach(ls));
-    return true;
-}
-void httpproxyclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
-{
-    hpc_lstate_t *ls = lineGetState(l, t);
-    size_t        n  = sbufGetLength(b);
-    if (! hpcAllowed(t, l) || ! n)
-    {
-        lineReuseBuffer(l, b);
-        return;
-    }
-    if (n > kHpcDeliveryLimit)
-    {
-        LOGW("HttpProxyClient: closing connection: response delivery limit exceeded "
-             "(incoming_bytes=%zu, limit_bytes=%u)",
-             n,
-             (unsigned) kHpcDeliveryLimit);
-        lineReuseBuffer(l, b);
+    lineReuseBuffer(l, b);
+    return;
+
+deliver:
+    tunnelPrevDownStreamPayload(t, l, b);
+    if (! ts->connect && ls->body.kind == kHpsBodyDone)
         hpcClose(t, l);
-        return;
-    }
-    ls->progress_at = hpcNow(l);
-    if (! ls->accepted && ! ls->header_started)
-    {
-        ls->header_started = true;
-        ls->header_at      = ls->progress_at;
-    }
-    if (hpcResponse(t, l, b))
-        discard hpcDrainUpload(t, l);
+    return;
+
+close:
+    lineReuseBuffer(l, b);
+    hpcClose(t, l);
 }

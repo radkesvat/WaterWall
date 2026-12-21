@@ -108,22 +108,23 @@ static void testInitialOrder(bool passthrough, bool close)
     estFixtureDestroy(&f);
 }
 
-static bool expect_admitted;
+static bool expect_admitted, expect_overflow;
 
 static void queueDuringInit(est_fixture_t *f, line_t *l)
 {
-    sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding(9U * 1024U * 1024U, 64));
+    sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding((expect_overflow ? 9U : 7U) << 20, 64));
     sbufSetLength(retained, 1);
     sbufWrite(retained, "B", 1);
     tunnelUpStreamPayload(f->node, l, retained);
-    twfRequire(linePendingDispatchCount(l) == 1 && f->up_len == 0, "queued input interrupted identity admission");
+    twfRequire(f->up_len == 0 && (expect_overflow ? ! lineCanStartWork(l, f->node) : linePendingDispatchCount(l) == 1),
+               "queued input interrupted identity admission or missed its limit");
     softiplimiter_lstate_t *ls = lineGetState(l, f->node);
     softiplimiter_tstate_t *ts = tunnelGetState(f->node);
     twfRequire(ls->admitted == expect_admitted && softiplimiter_identity_map_t_is_empty(&ts->table) != expect_admitted,
                "queued input changed identity reservation");
 }
 
-static void testQueuedIdentity(bool passthrough)
+static void testQueuedIdentity(bool passthrough, bool overflow)
 {
     est_fixture_t f;
     setup(&f);
@@ -135,6 +136,7 @@ static void testQueuedIdentity(bool passthrough)
     ts->tolerance_ms                  = 60000;
     addresscontextSetIpAddress(lineGetSourceAddressContext(f.line), "192.0.2.1");
     expect_admitted = ! passthrough;
+    expect_overflow = overflow;
     f.on_init       = queueDuringInit;
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportBoth);
     tunnelNextUpStreamInit(f.prev, f.line);
@@ -143,10 +145,15 @@ static void testQueuedIdentity(bool passthrough)
     input[0]  = passthrough ? 1 : 0;
     input[17] = 'A';
     tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
-    twfRequire(f.up_len == sizeof(input) + 1 && memoryCompare(f.up, input, sizeof(input)) == 0 &&
-                   f.up[sizeof(input)] == 'B',
-               "large queued input overtook the identity");
-    tunnelCloseFrom(f.prev, f.line, NULL);
+    if (overflow)
+        twfRequire(! lineIsAlive(f.line) && f.up_len == 0, "identity tail escaped after dispatch overflow");
+    else
+    {
+        twfRequire(f.up_len == sizeof(input) + 1 && memoryCompare(f.up, input, sizeof(input)) == 0 &&
+                       f.up[sizeof(input)] == 'B',
+                   "large queued input overtook the identity");
+        tunnelCloseFrom(f.prev, f.line, NULL);
+    }
     twfRequire(softiplimiter_identity_map_t_is_empty(&ts->table), "identity admission survived cleanup");
     softiplimiterTunnelstateDestroy(ts);
     twfRequireLineStateZeroed(f.line, f.node, "queued identity retained state");
@@ -317,8 +324,9 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
 int main(void)
 {
     twfSetCase("queued input during identity admission");
-    testQueuedIdentity(false);
-    testQueuedIdentity(true);
+    testQueuedIdentity(false, false);
+    testQueuedIdentity(true, false);
+    testQueuedIdentity(false, true);
     twfSetCase("repeated Est and owner loss");
     testInitialOrder(false, false);
     testInitialOrder(true, false);

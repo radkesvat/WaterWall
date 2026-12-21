@@ -202,18 +202,20 @@ or provide independent TLS and TCP cut profiles.
 
 `wait-for-est` defaults to true: output waits until transport Est has been
 forwarded, then fragment delays start. The TLS assembly deadline may run before
-Est or during advisory Pause; a completed rewrite is no longer subject to that
-deadline. Received Pause/Resume combine with the helper's local source pressure;
-ready output does not wait for Resume.
+Est or during a wire Pause. The assembly deadline ends when rewriting
+completes. A paused or blocked receiver keeps due fragments in the helper's
+FIFO until delivery can continue. Startup plaintext waiting at TlsClient
+does not prevent the ClientHello from reaching a ready transport.
 Timed eligibility starts at the first Est by default. Explicit `wait-for-est:
 false` permits output scheduling before Est. Later buffering may combine writes
 or change spacing on the wire; neither mode promises TCP packet boundaries.
 
 The helper borrows the same line. Its own FIFO allows 8 MiB of logical
 bytes, 8 MiB of capacity charge and 1,024 jobs. The first slice waits for
-any close queued during Est. Finish cancels retained fragments. A local
-pressure release waits for feedback from the last write and respects a
-received Pause. Once startup, shaping, pressure and queued work have
+any close queued during Est. On source Finish, the helper hands off a
+ready prefix and cancels work still waiting for a delay or a writable
+receiver. A local pressure release waits for feedback from the last write
+and respects a received Pause. Once startup, shaping, pressure and queued work have
 settled, the helper clears its shaping state and forwards later events
 transparently, including Finish. TlsClient remains active. Its plaintext
 and record-shaping budgets are separate, and it blocks whole-chain splice.
@@ -266,18 +268,18 @@ Reaching a limit never releases delayed records early.
 The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
 24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
 less. A received Pause remains in effect independently. Repeated notifications pass through when no local
-hold blocks them. Pause leaves the release timer active and due records drain in order without waiting
-for Resume. If the event loop refuses a new timer, queued records drain immediately in order.
+hold blocks them. An armed timer can expire during Pause. The sender waits for Resume before
+releasing more records. If the event loop refuses a timer, records already queued become due
+immediately. Delivery still respects wire pressure and ordering.
 
 After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
 even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
 queue. Later traffic continues through TLS without record shaping.
 
-After a completed handshake, cleartext `Finish` cancels the timer and drains older ciphertext first.
-TlsClient then encrypts and forwards the accepted plaintext remainder and FIFO in record-sized steps,
-including during advisory Pause. In ordinary TLS, BoringSSL can complete the handshake while TlsClient
-is handing its final flight to the transport. A cleartext `Finish` during that handoff sends the rest of the
-flight before draining accepted plaintext. An incomplete handshake cancels the retained plaintext.
+TlsClient submits the last handshake flight before releasing plaintext. On cleartext
+`Finish`, ready plaintext is delivered in order. Any input still blocked by negotiation,
+wire pressure or shaping is canceled. The client cancels the timer and sends accepted
+ciphertext in order without waiting for the delay or Resume.
 
 During this drain TlsClient discards new downstream input and notifications.
 It releases TLS state and submits `Finish` behind accepted output. Delivery
@@ -627,27 +629,24 @@ stay outside BoringSSL. The owner can accept or reject the takeover. TlsClient
 checks that result on return. TLS completion and later Reality activation do
 not emit an extra `Est`.
 
-Payload may arrive after adjacent Init, before transport Est or TLS completion. Each line can retain
-up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
-The node applies these limits to plaintext submitted during another write when the worker delivers it.
-Exceeding either limit closes the connection and releases retained buffers. After the handshake,
-`SSL_write()` processes queued plaintext in order without waiting for wire Resume. Local shaping can
-still delay the next write. New input waits behind the active head and older queued bytes.
+Ordinary TlsClient pauses the cleartext producer in `Init`. In-flight plaintext can arrive
+before transport `Est` or TLS completion. The dispatcher holds it within the shared upstream
+limits of 2 MiB of payload and 8 MiB of allocation charge per line. Exceeding either limit
+closes the connection. Inline writes use no queue space.
 
-The first retained plaintext buffer is published before notifying the cleartext source with Pause. Locally originated
-protocol/order and ciphertext-shaping pressure combine with the latest received wire pressure in one source
-notification. The source resumes only when all reasons clear, including after shaping retirement. Received notifications
-still pass through when no local hold blocks them. This source pressure does not pause incoming TLS handshake records.
+After the handshake, the dispatcher delivers waiting inputs in order. Wire and shaping
+pressure can stop replay before the next input. The producer resumes after this backlog and
+feedback from the last write settle and all pressure clears. This source pressure does not pause incoming TLS handshake records.
 
 #### Upstream payload behavior
 
 Before handshake completion:
 
-- upstream plaintext joins the bounded protocol-wait FIFO
+- the dispatcher holds upstream plaintext
 
 After handshake completion:
 
-- queued payload is flushed through `SSL_write()` in FIFO order without waiting for wire Resume; local shaping barriers still apply
+- queued inputs reach `SSL_write()` in order as wire and shaping pressure permit
 - new upstream payload waits behind any active write or previously queued bytes
 - resulting TLS records are taken from the write BIO as owned buffers and forwarded upstream after the SSL call returns
 

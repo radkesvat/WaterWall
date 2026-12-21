@@ -290,8 +290,8 @@ static void makeDataBytes(uint8_t *bytes, uint64_t sequence, bool udp, bool corr
     const uint16_t flags = kSpeedTestServerFlagUpload | (udp ? kSpeedTestServerFlagUdp : kSpeedTestServerFlagTcp);
     speedtestserverWriteHeader(
         bytes, kSpeedTestServerFrameData, flags, 7, kSpeedServerTestPayloadSize, sequence, 0, 0, 0);
-    speedtestserverFillPattern(
-        bytes + kSpeedTestServerFrameHeaderSize, kSpeedServerTestPayloadSize, 7, sequence, flags);
+    speedtestFillPattern(
+        bytes + kSpeedTestServerFrameHeaderSize, kSpeedServerTestPayloadSize, speedtestSeed(7, sequence, false));
     if (corrupt)
     {
         bytes[kSpeedTestServerFrameHeaderSize + 17] ^= 0xFF;
@@ -630,6 +630,53 @@ static void caseUploadReportAfterBacklog(bool cancel)
     fixtureTeardownAfterClose(&fixture);
 }
 
+static void caseLargeDownload(void)
+{
+    twfSetCase("upload END cannot insert a REPORT in the middle of a paused download DATA frame");
+    speedtestserver_fixture_t f;
+    fixtureSetup(&f);
+    master_pool_t *messages = fixtureOpenWorkerMessages(&f);
+    f.speed->fnPauseU       = speedtestserverTunnelUpStreamPause;
+    f.speed->fnResumeU      = speedtestserverTunnelUpStreamResume;
+    sbuf_t        *hello    = makeHello(&f, kSpeedTestServerFlagUpload | kSpeedTestServerFlagDownload);
+    const uint32_t size     = kTunnelPayloadHandoff + 123;
+    PUT_BE32(sbufGetMutablePtr(hello) + kSpeedTestServerFrameHeaderSize + 12, size);
+    tunnelNextUpStreamPayload(f.prev, f.line, hello);
+    speedtestserver_lstate_t *ls = lineGetState(f.line, f.speed);
+    ls->measure_end_ms           = speedtestserverNowMs() + 60000;
+    f.trace.capture_capacity     = size + 2 * kSpeedTestServerFrameHeaderSize + kSpeedTestServerReportSize;
+    f.trace.capture              = memoryAllocate(f.trace.capture_capacity);
+    discard wloopProcessEvents(f.env.loop, 0);
+    tunnelNextUpStreamPause(f.prev, f.line);
+    uint8_t end[kSpeedTestServerFrameHeaderSize];
+    speedtestserverWriteHeader(
+        end, kSpeedTestServerFrameEnd, kSpeedTestServerFlagUpload | kSpeedTestServerFlagTcp, 7, 0, 0, 0, 0, 0);
+    tunnelNextUpStreamPayload(f.prev, f.line, makeInputBytes(&f, end, sizeof(end), false));
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(ls->send_paused && ls->receiver_finished && ! ls->upload_report_sent &&
+                   f.trace.capture_len == kSpeedTestServerFrameHeaderSize + kTunnelPayloadHandoff,
+               "pause failed or REPORT interrupted the DATA body");
+    tunnelNextUpStreamResume(f.prev, f.line);
+    discard                 wloopProcessEvents(f.env.loop, 0);
+    speedtestserver_frame_t frame, report;
+    const uint32_t          data = kSpeedTestServerFrameHeaderSize + size;
+    twfRequire(f.trace.capture_len == f.trace.capture_capacity &&
+                   speedtestserverReadHeader(f.trace.capture, data, &frame) &&
+                   frame.type == kSpeedTestServerFrameData && frame.payload_len == size &&
+                   speedtestserverReadHeader(f.trace.capture + data, f.trace.capture_len - data, &report) &&
+                   report.type == kSpeedTestServerFrameReport && (report.flags & kSpeedTestServerFlagUpload) &&
+                   ls->upload_report_sent && ls->sender.bytes == size && ls->sender.packets == 1,
+               "download suffix or pending REPORT lost its wire position");
+    for (uint32_t i = 0; i < size; ++i)
+        twfRequire(frame.payload[i] == 0, "unverified DATA piece was not zeroed");
+    memoryFree(f.trace.capture);
+    f.trace.capture = NULL;
+    workerMessagesCleanupPending(&f.env.worker);
+    fixtureCloseReceiver(&f);
+    fixtureCloseWorkerMessages(&f, messages);
+    fixtureTeardownAfterClose(&f);
+}
+
 static void caseDataBurst(bool udp)
 {
     twfSetCase("SpeedTestServer yields after one TCP DATA frame and keeps UDP bursts");
@@ -890,6 +937,7 @@ static void caseMalformedFrameLength(bool pipe_body)
 
 int main(void)
 {
+    caseLargeDownload();
     caseDataBurst(false);
     caseDataBurst(true);
     casePacingCounterBeyondMultiplyRange(8000000, false);

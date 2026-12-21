@@ -23,13 +23,13 @@ static void releaseHttp2Source(void *userdata)
 {
     httpserver_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->next_finished ||
+    if (! lineCanStartWork(ls->line, t) || ls->h2_output.waiting || ls->next_finished ||
         h2DataPendingBytes(&ls->h2_data) >= kHttpServerHttp2ResumeDataBytes)
         return;
     line_t *target = httpserverUpstreamTargetLine(ls, ls->line);
     if (target != ls->line && ! lineCanStartWork(target, t))
         return;
-    ls->h2_source_paused = false;
+    ls->source_paused = false;
     if (! ls->prev_paused)
         tunnelNextUpStreamResume(t, target);
 }
@@ -41,14 +41,14 @@ static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpser
     if (ls->next_finished)
         return true;
     const size_t pending = h2DataPendingBytes(&ls->h2_data);
-    if (! ls->h2_source_paused && pending > kHttpServerHttp2PauseDataBytes)
+    if (! ls->source_paused && pending > kHttpServerHttp2PauseDataBytes)
     {
-        ls->h2_source_paused = true;
+        ls->source_paused = true;
         if (! ls->prev_paused)
             tunnelNextUpStreamPause(t, httpserverUpstreamTargetLine(ls, l));
     }
-    else if (ls->h2_source_paused && pending < kHttpServerHttp2ResumeDataBytes)
-        return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->h2_resume, releaseHttp2Source, ls);
+    else if (ls->source_paused && ! ls->h2_output.waiting && pending < kHttpServerHttp2ResumeDataBytes)
+        return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->source_resume, releaseHttp2Source, ls);
     return true;
 }
 
@@ -64,12 +64,18 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
         return false;
     }
 
+    size_t   written = 0;
+    unsigned frames  = 0;
     while (true)
     {
         if (! httpserverCloseDrainAllowed(ls))
         {
             return false;
         }
+        if (ls->h2_output.waiting)
+            return true;
+        if (ls->prev_paused || tunnelDeliveryPending(l, false) || written >= kTunnelPayloadHandoff || frames >= 64)
+            return h2OutputWait(&ls->h2_output, l, false, ls->prev_paused, httpserverResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
 
@@ -99,6 +105,8 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
             return false;
         }
 
+        written += (size_t) len;
+        ++frames;
         if (! httpserverSendBytesDown(t, l, data, (uint32_t) len))
             return false;
     }
@@ -108,15 +116,25 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
 
 bool httpserverSendNghttp2Outbound(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    /* Service Finish defers the independent wire close. A nested mem_send2
-     * would invalidate the span still being handed off by httpserverSendBytesDown. */
-    if (ls->h2_sending || (ls->line_role == kHttpServerLineWire && ls->split_close == kHttpServerSplitCloseResponse))
+    /* The wire traversal serializes nghttp2 spans. A detached service
+     * transfers the final send to the independent close turn. */
+    if (ls->split_close == kHttpServerSplitCloseResponse)
         return true;
-    ls->h2_sending = true;
-    if (! sendNghttp2OutboundFrames(t, l, ls))
-        return false;
-    ls->h2_sending = false;
-    return httpserverRefreshHttp2SourcePressure(t, l, ls);
+    return sendNghttp2OutboundFrames(t, l, ls) && httpserverRefreshHttp2SourcePressure(t, l, ls);
+}
+
+void httpserverResumeHttp2(void *userdata)
+{
+    httpserver_lstate_t *ls = userdata;
+    tunnel_t            *t  = ls->tunnel;
+    line_t              *l  = ls->line;
+    if (! lineCanStartWork(l, t))
+        return;
+    ls->h2_output.waiting = false;
+    if (! httpserverSendNghttp2Outbound(t, l, ls))
+        httpserverTransportCloseBothDirections(t, l, ls);
+    else if (ls->next_finished && ls->h2_end_stream_emitted && ls->split_close == kHttpServerSplitCloseNone)
+        discard httpserverFinishResponse(t, l);
 }
 
 static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls)

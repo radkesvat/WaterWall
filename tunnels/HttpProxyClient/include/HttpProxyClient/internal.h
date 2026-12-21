@@ -13,7 +13,3 @@ bool     hpcStartTimer(tunnel_t *t, line_t *l);
 void     hpcReleaseResponseStorage(hpc_lstate_t *ls);
 void     hpcDestroyState(tunnel_t *t, line_t *l);
 void     hpcClose(tunnel_t *t, line_t *l);
-void     hpcPressure(tunnel_t *t, line_t *l);
-void     hpcSetNextPaused(tunnel_t *t, line_t *l, bool paused);
-bool     hpcDrainUpload(tunnel_t *t, line_t *l);
-bool     hpcQueueUpload(tunnel_t *t, line_t *l, sbuf_t *b);

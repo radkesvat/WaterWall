@@ -1,11 +1,12 @@
 /*
- * Covers: packet tunnel.
+ * Covers: both directions on one chain-owned packet line. Sample holds and
+ * references inside the endpoint so a temporary synchronous retain is visible.
  * Cases: testPacketTunnelLifecycleCallbacksPassThrough, testFragmentPolicySettings
  * CTest: waterwall.packet_tunnel_unit
  */
 #include "wwapi.h"
 
-#include "test_assert.h"
+#include "fixtures/packet_workers.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -24,14 +25,17 @@ typedef void (*lifecycle_callback_t)(tunnel_t *, line_t *);
 static callback_kind_t observed_kind;
 static tunnel_t       *observed_tunnel;
 static line_t         *observed_line;
-static unsigned        observed_depth;
+static unsigned        observed_holds;
+static uint32_t        observed_refs;
 
 static void recordCallback(tunnel_t *t, line_t *l, callback_kind_t kind)
 {
+    require(observed_kind == kCallbackNone, "packet lifecycle event delivered twice");
     observed_kind   = kind;
     observed_tunnel = t;
     observed_line   = l;
-    observed_depth  = l->dispatch_depth;
+    observed_holds  = l->lifetime_holds;
+    observed_refs   = atomicLoadU32Relaxed(&l->refc);
 }
 
 static void recordInit(tunnel_t *t, line_t *l)
@@ -73,34 +77,6 @@ static void installRecorders(tunnel_t *t)
     t->fnResumeD = recordResume;
 }
 
-static void requireForwarded(lifecycle_callback_t callback, tunnel_t *packet_tunnel, tunnel_t *expected_tunnel,
-                             callback_kind_t expected_kind, const char *message)
-{
-    line_t line = {.refc                = 1,
-                   .alive               = true,
-                   .is_packet_line      = true,
-                   .active_tunnels_mask = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}};
-
-    for (unsigned bypass = 0; bypass < 2; ++bypass)
-    {
-        if (bypass)
-            tunnelBypassLine(packet_tunnel, &line);
-        require(! tunnelIsTransparentForLine(packet_tunnel, &line) &&
-                    lineCanStartWork(&line, packet_tunnel) == ! bypass,
-                "packet bypass acquired normal forwarding duties");
-        observed_kind   = kCallbackNone;
-        observed_tunnel = NULL;
-        observed_line   = NULL;
-        callback(packet_tunnel, &line);
-        require(observed_kind == expected_kind, message);
-        require(observed_tunnel == expected_tunnel, message);
-        require(observed_line == &line, message);
-        require(observed_depth == (bypass ? 1u : 2u), "packet bypass did not skip the disabled handler");
-        require(lineIsAlive(&line) && atomicLoadU32Relaxed(&line.refc) == 1 && linePendingDispatchCount(&line) == 0,
-                "packet delivery changed the chain's lifetime");
-    }
-}
-
 static void testPacketTunnelLifecycleCallbacksPassThrough(void)
 {
     tunnel_t *prev          = tunnelCreate(NULL, 0, 0);
@@ -111,59 +87,54 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
 
     tunnelBind(prev, packet_tunnel);
     tunnelBind(packet_tunnel, next);
-    packet_tunnel->chain_index = 1;
-    next->chain_index          = 2;
     installRecorders(prev);
     installRecorders(next);
 
-    requireForwarded(
-        tunnelUpStreamInit, packet_tunnel, next, kCallbackInit, "packet tunnel did not forward upstream Init to next");
-    requireForwarded(
-        tunnelUpStreamEst, packet_tunnel, next, kCallbackEst, "packet tunnel did not forward upstream Est to next");
-    requireForwarded(tunnelUpStreamPause,
-                     packet_tunnel,
-                     next,
-                     kCallbackPause,
-                     "packet tunnel did not forward upstream Pause to next");
-    requireForwarded(tunnelUpStreamResume,
-                     packet_tunnel,
-                     next,
-                     kCallbackResume,
-                     "packet tunnel did not forward upstream Resume to next");
-    requireForwarded(tunnelUpStreamFin,
-                     packet_tunnel,
-                     next,
-                     kCallbackFinish,
-                     "packet tunnel did not forward upstream Finish to next");
-
-    requireForwarded(tunnelDownStreamInit,
-                     packet_tunnel,
-                     prev,
-                     kCallbackInit,
-                     "packet tunnel did not forward downstream Init to prev");
-    requireForwarded(
-        tunnelDownStreamEst, packet_tunnel, prev, kCallbackEst, "packet tunnel did not forward downstream Est to prev");
-    requireForwarded(tunnelDownStreamPause,
-                     packet_tunnel,
-                     prev,
-                     kCallbackPause,
-                     "packet tunnel did not forward downstream Pause to prev");
-    requireForwarded(tunnelDownStreamResume,
-                     packet_tunnel,
-                     prev,
-                     kCallbackResume,
-                     "packet tunnel did not forward downstream Resume to prev");
-    requireForwarded(tunnelDownStreamFin,
-                     packet_tunnel,
-                     prev,
-                     kCallbackFinish,
-                     "packet tunnel did not forward downstream Finish to prev");
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {prev, packet_tunnel, next}, 3, true);
+    line_t         *line  = tunnelchainGetWorkerPacketLine(chain, 0);
+    twfRequirePacketHold(line);
+    require(atomicLoadU32Relaxed(&line->refc) == 1, "new packet line lacks a single chain reference");
+    const struct
+    {
+        callback_kind_t      kind;
+        lifecycle_callback_t upstream, downstream;
+    } events[] = {{kCallbackInit, tunnelUpStreamInit, tunnelDownStreamInit},
+                  {kCallbackEst, tunnelUpStreamEst, tunnelDownStreamEst},
+                  {kCallbackPause, tunnelUpStreamPause, tunnelDownStreamPause},
+                  {kCallbackResume, tunnelUpStreamResume, tunnelDownStreamResume},
+                  {kCallbackFinish, tunnelUpStreamFin, tunnelDownStreamFin}};
+    // Both Init directions and both Finish directions reuse the very same line.
+    for (unsigned bypass = 0; bypass < 2; ++bypass)
+    {
+        if (bypass)
+            tunnelBypassLine(packet_tunnel, line);
+        for (size_t i = 0; i < ARRAY_SIZE(events); ++i)
+        {
+            for (unsigned up = 0; up < 2; ++up)
+            {
+                observed_kind = kCallbackNone;
+                (up ? events[i].upstream : events[i].downstream)(packet_tunnel, line);
+                require(observed_kind == events[i].kind && observed_line == line &&
+                            observed_tunnel == (up ? next : prev),
+                        "packet tunnel changed the event, direction or line");
+                require(observed_holds == (bypass ? 2u : 3u), "packet bypass did not skip the disabled handler");
+                require(observed_refs == 1, "synchronous packet dispatch took a physical reference");
+                require(! tunnelIsTransparentForLine(packet_tunnel, line) &&
+                            lineCanStartWork(line, packet_tunnel) == ! bypass,
+                        "packet lifecycle event changed the bypass");
+                twfRequirePacketHold(line);
+                require(atomicLoadU32Relaxed(&line->refc) == 1 && linePendingDispatchCount(line) == 0,
+                        "packet delivery retained a queue entry or physical reference");
+            }
+        }
+    }
 
     require(packet_tunnel->fnPayloadU != tunnelDefaultUpStreamPayload,
             "packet tunnel unexpectedly inherited the upstream payload pass-through");
     require(packet_tunnel->fnPayloadD != tunnelDefaultDownStreamPayload,
             "packet tunnel unexpectedly inherited the downstream payload pass-through");
 
+    twfChainDestroy(chain);
     tunnelDestroy(next);
     tunnelDestroy(packet_tunnel);
     tunnelDestroy(prev);
@@ -424,15 +395,10 @@ static void testOpaqueFlowModeResolution(void)
 int main(void)
 {
     testCaseSet("packet_tunnel_test");
-    worker_t worker         = {.wid = 0, .loop = wloopCreate(0, NULL, 0)};
-    GSTATE.workers          = &worker;
-    GSTATE.workers_count    = 1;
-    GSTATE.flag_initialized = true;
-    workerBindCurrentThread(&worker);
+    twf_packet_workers_t workers;
+    twfPacketWorkersSetup(&workers);
     testPacketTunnelLifecycleCallbacksPassThrough();
-    wloopDestroy(&worker.loop);
-    workerUnbindCurrentThread();
-    GSTATE = (ww_global_state_t) {0};
+    twfPacketWorkersTeardown(&workers);
     testFragmentPolicySettings();
     testOpaqueFlowModeSettings();
     testOpaqueFlowModeResolution();

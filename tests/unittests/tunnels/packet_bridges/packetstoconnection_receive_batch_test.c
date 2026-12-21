@@ -251,6 +251,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard        t;
     const size_t   length = sbufGetLength(buf);
+    twfRequire(length <= kTunnelPayloadHandoff, "PTC sent a whole receive window as one handoff");
     if (fixture->expected_buffer != NULL)
     {
         twfRequire(buf == fixture->expected_buffer,
@@ -449,6 +450,35 @@ static void caseCreditWaitsForWholeWake(void)
     teardown(&f);
 }
 
+static void caseCreditWaitsForPayload(bool close)
+{
+    twfSetCase("PTC holds receive credit while a service handoff is parked");
+    fixture_t f;
+    setup(&f);
+    ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
+    twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
+    tunnelBlockUpstreamPayload(f.next, f.line);
+    for (unsigned i = 0; i < TCP_WND / 8192; ++i)
+        submit(8192);
+    runTask();
+    twfRequire(! tunnelDispatchHasFeedback(f.line) && tunnelPayloadPending(f.line, true) &&
+                   ls->rx_uncredited == f.submitted && f.delivered == 0,
+               "PTC returned receive credit for a parked service record");
+    if (! close)
+    {
+        f.pause_on_payload = true;
+        tunnelUnblockUpstreamPayload(f.next, f.line);
+        twfRequire(f.payloads == 1 && f.delivered == kTunnelPayloadHandoff && ls->rx_uncredited == f.submitted,
+                   "PTC sent another piece or published credit through queued Pause");
+        f.pause_on_payload = false;
+        tunnelPrevDownStreamResume(f.next, f.line);
+        for (unsigned i = 0; i < 4 && ls->rx_uncredited != 0; ++i)
+            discard wloopProcessEvents(f.env.loop, 0);
+        twfRequire(f.delivered == f.submitted && ls->rx_uncredited == 0, "PTC did not settle the unblocked window");
+    }
+    teardown(&f);
+}
+
 static void caseCreditWaitsForFeedback(unsigned feedback, bool close)
 {
     twfSetCase("PTC TCP credit waits for reverse feedback across the dispatch turn");
@@ -507,6 +537,8 @@ static void caseDeferredReceiveCreditAcks(bool paused, bool closed_window)
         twfRequireEqualU32(f.window_acks, 0, "paused delivery returned receive credit");
         tunnelPrevDownStreamResume(f.next, f.line);
     }
+    for (unsigned i = 0; i < 4 && ls->rx_uncredited != 0; ++i)
+        discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(ls->rx_uncredited == 0 && ls->read_paused_len == 0 && ls->tcp_pcb->rcv_wnd == TCP_WND,
                "deferred credit return lost receive capacity");
     twfRequireEqualU32(f.window_acks, 1, "one deferred receive delivery emitted intermediate window ACKs");
@@ -537,6 +569,43 @@ static void caseReentryAndFin(void)
     runTask();
     twfRequire(! lineIsAlive(line) && f.finishes == 1, "PTC FIN failed to retire owner line");
     lineUnref(line);
+    f.line = NULL;
+    teardown(&f);
+}
+
+static void deliverAndClose(wevent_t *event)
+{
+    discard event;
+    runTask();
+    runTask();
+}
+
+static void caseWindowAndFin(bool blocked)
+{
+    twfSetCase("PTC delivers ready receive pieces before peer FIN and cancels blocked data");
+    fixture_t f;
+    setup(&f);
+    ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
+    twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
+    if (blocked)
+        tunnelBlockUpstreamPayload(f.next, f.line);
+    for (unsigned i = 0; i < TCP_WND / 8192; ++i)
+        submit(8192);
+    ww_lwip_engine_t *previous;
+    twfRequire(wwLwipEngineEnter(f.engine, &previous), "FIN fixture engine entry failed");
+    twfRequire(lwipThreadPtcTcpRecvCallback(ls, ls->tcp_pcb, NULL, ERR_OK) == ERR_OK, "FIN callback failed");
+    wwLwipEngineLeave(f.engine, previous);
+    twfRequireEqualU32(task_count, 2, "FIN did not follow receive data");
+    if (blocked)
+        f.submitted = 0; // No service handoff can finish before the line closes.
+    wevent_t wake = {.cb = deliverAndClose};
+    lineRef(f.line);
+    twfRequire(wloopPostEvent(f.env.loop, &wake), "receive and FIN wake submission failed");
+    for (unsigned i = 0; i < 4 && lineIsAlive(f.line); ++i)
+        discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.delivered == f.submitted,
+               "PTC waited for another input or lost ready bytes before FIN");
+    lineUnref(f.line);
     f.line = NULL;
     teardown(&f);
 }
@@ -899,6 +968,8 @@ int main(void)
     ptcRxWrapperPoolInitializeOnce();
     caseRetainedInputBudget();
     caseCreditWaitsForWholeWake();
+    caseCreditWaitsForPayload(false);
+    caseCreditWaitsForPayload(true);
     for (unsigned feedback = 63; feedback <= 65; ++feedback)
         caseCreditWaitsForFeedback(feedback, false);
     caseCreditWaitsForFeedback(65, true);
@@ -907,6 +978,8 @@ int main(void)
     caseDeferredReceiveCreditAcks(true, false);
     caseDeferredReceiveCreditAcks(false, true);
     caseDeferredReceiveCreditAcks(true, true);
+    caseWindowAndFin(false);
+    caseWindowAndFin(true);
     caseReentryAndFin();
     caseDetachedReceiveCredit(false, false);
     caseDetachedReceiveCredit(true, false);

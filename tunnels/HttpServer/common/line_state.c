@@ -7,17 +7,16 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
     *ls = (httpserver_lstate_t) {.tunnel        = t,
                                  .line          = l,
                                  .in_stream     = bufferstreamCreate(lineGetBufferPool(l), 0),
-                                 .pending_down  = bufferqueueCreate(kHttpServerBufferQueueCap),
                                  .events_up     = contextqueueCreate(),
                                  .runtime_proto = kHttpServerRuntimeUnknown,
                                  .h1_body_mode  = kHttpServerH1BodyNone,
                                  .split_role    = kHttpServerSplitRoleNone};
+    bufferqueueInitEmpty(&ls->pending_down);
     bufferbudgetInit(&ls->pending_down_budget,
                      (buffer_budget_cost_t) {kHttpServerPendingBytes, kHttpServerPendingCharge});
     bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
-    httpReceiveInit(&ls->receive);
     const httpserver_tstate_t *ts = tunnelGetState(t);
-    h2DataInit(&ls->h2_data, lineGetBufferPool(l), UINT32_MAX, ts->h2_limits.data_limit);
+    h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoff, ts->h2_limits.data_limit);
 }
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
@@ -35,7 +34,8 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
         return;
     }
     assert(ls->service_line == NULL);
-    tunnelCancelFeedback(&ls->h2_resume);
+    tunnelCancelFeedback(&ls->source_resume);
+    tunnelCancelFeedback(&ls->h2_output.wake);
     if (ls->split_role == kHttpServerSplitRoleUpload && ls->split_close != kHttpServerSplitCloseNone &&
         ls->split_download_line)
         lineUnref(ls->split_download_line);
@@ -49,6 +49,8 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     h2DataDestroyAfterSession(&ls->h2_data);
     httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
+    if (ls->response_body != NULL)
+        lineReuseBuffer(ls->line, ls->response_body);
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
     contextqueueDestroy(&ls->events_up);

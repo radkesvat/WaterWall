@@ -551,6 +551,54 @@ static void caseEstOnPacketLineBlocksReplacement(void)
     tosRequireNoProcessApiCall();
 }
 
+static void caseReleaseAfterParkedPacket(void)
+{
+    twfSetCase("packet source Resume waits for a parked stream handoff");
+    tosResetProcessApi(true);
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, false);
+    tunnelBlockUpstreamPayload(fixture.next, fixture.stream_line);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
+    tunnelPrevDownStreamPause(fixture.next, fixture.stream_line);
+    tunnelPrevDownStreamResume(fixture.next, fixture.stream_line);
+    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0 && ! strchr(fixture.trace.seq, 'r'),
+               "Resume overtook the stream handoff");
+    tunnelUnblockUpstreamPayload(fixture.next, fixture.stream_line);
+    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strchr(fixture.trace.seq, 'r'),
+               "stream delivery stranded the packet producer");
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
+static void caseCarrierPressure(bool remote_pause)
+{
+    twfSetCase("a blocked carrier throttles a packet burst before dispatcher overflow");
+    tosResetProcessApi(true);
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, false);
+    tunnelBlockUpstreamPayload(fixture.next, fixture.stream_line);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        sbuf_t *packet = flowPacket('A');
+        sbuf_t *large  = bufferpoolGetBestFit(lineGetBufferPool(fixture.packet_line), kTunnelPayloadHandoff, 0);
+        sbufConcatNoCheck(large, packet);
+        lineReuseBuffer(fixture.packet_line, packet);
+        tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, large);
+    }
+    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0,
+               "the packet producer ran through carrier storage pressure");
+    if (remote_pause)
+        tunnelPrevDownStreamPause(fixture.next, fixture.stream_line);
+    tunnelUnblockUpstreamPayload(fixture.next, fixture.stream_line);
+    twfRequire(g_packet_source_paused == remote_pause && fixture.trace.next_payload == 4,
+               "the carrier lost accepted packets or cleared the remote Pause");
+    if (remote_pause)
+        tunnelPrevDownStreamResume(fixture.next, fixture.stream_line);
+    twfRequire(! g_packet_source_paused, "the carrier stranded the packet producer");
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
 static void casePauseAfterQueuedInit(void)
 {
     for (unsigned count = 63; count <= 65; ++count)
@@ -1439,6 +1487,9 @@ int main(void)
     caseLazyReplacementPreservesOutputOrder();
     caseEstOnPacketLineBlocksReplacement();
     casePauseAfterQueuedInit();
+    caseReleaseAfterParkedPacket();
+    caseCarrierPressure(false);
+    caseCarrierPressure(true);
     caseQueuedInitAfterBacklog();
     caseReplacementCallbacksMayClose();
     caseHealthyPingArmsTheTimer();

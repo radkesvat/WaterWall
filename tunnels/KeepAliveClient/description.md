@@ -199,7 +199,8 @@ closing a line for excess charge. Validated frame lengths
 guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
 Pause is forwarded promptly and does not interrupt
 that synchronous batch. Repeated Pause/Resume pass through unchanged; due pings
-and ready replies proceed without Resume. Framing and watchdog duties last for
+and ready replies can proceed during advisory Pause. A blocked upstream
+delivery or next receiver defers a new probe without starting its reply deadline. Framing and watchdog duties last for
 the whole connection, so this node remains active and cannot permanently bypass
 itself. Pause and Resume never postpone an outstanding reply deadline.
 

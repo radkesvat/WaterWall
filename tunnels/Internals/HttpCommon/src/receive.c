@@ -1,58 +1,5 @@
 #include "HttpCommon/receive.h"
-
-void httpReceiveInit(http_receive_t *receive)
-{
-    *receive = (http_receive_t) {0};
-    bufferqueueInitEmpty(&receive->pending);
-    bufferbudgetInit(&receive->budget,
-                     (buffer_budget_cost_t) {.bytes = kHttpReceiveNestedBytes, .charge = kHttpReceiveNestedCharge});
-    bufferqueueAttachBudget(&receive->pending, &receive->budget);
-}
-
-void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool)
-{
-    if (receive->active != NULL)
-        bufferpoolReuseBuffer(pool, receive->active);
-    receive->active = NULL;
-    bufferbudgetReservationRelease(&receive->reservation);
-    bufferqueueDestroy(&receive->pending);
-    bufferbudgetAssertEmpty(&receive->budget);
-    receive->draining = false;
-}
-
-http_receive_result_t httpReceiveAdmit(http_receive_t *receive, buffer_pool_t *pool, sbuf_t *buf)
-{
-    assert(! sbufIsSplice(buf));
-    if (sbufGetLength(buf) == 0)
-    {
-        bufferpoolReuseBuffer(pool, buf);
-        return kHttpReceiveEmpty;
-    }
-    if (receive->draining)
-        return bufferqueueTryPushBack(&receive->pending, &buf) ? kHttpReceiveQueued : kHttpReceiveRejected;
-
-    assert(receive->active == NULL && bufferqueueGetEntryCount(&receive->pending) == 0);
-    receive->active   = buf;
-    receive->draining = true;
-    return kHttpReceiveDrain;
-}
-
-sbuf_t *httpReceiveNext(http_receive_t *receive, buffer_pool_t *pool)
-{
-    assert(receive->draining);
-    if (receive->active == NULL)
-        receive->active = bufferqueuePopFrontReserved(&receive->pending, &receive->reservation);
-    if (receive->active == NULL)
-    {
-        receive->draining = false;
-        return NULL;
-    }
-
-    sbuf_t *slice = httpReceiveTakeSlice(&receive->active, pool);
-    if (receive->active == NULL)
-        bufferbudgetReservationRelease(&receive->reservation);
-    return slice;
-}
+#include "tunnel_admission.h"
 
 sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool)
 {
@@ -64,7 +11,7 @@ sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool)
     }
 
     /* Split and HTTP/2 decoders can transfer every slice to a different
-     * line in one turn. Allocate each 16 KiB slice separately to avoid
+     * line in one receive. Allocate each 16 KiB slice separately to avoid
      * retaining a whole 32 or 64 KiB medium buffer for it. */
     sbuf_t *slice = sbufCreateWithPadding(kHttpReceiveSliceBytes, bufferpoolGetLargeBufferPadding(pool));
     sbufSetRecalculateChecksum(slice, sbufGetRecalculateChecksum(buf));
@@ -79,4 +26,89 @@ bool httpReceiveSettle(buffer_stream_t *stream, size_t max_bytes)
     if (bufferstreamGetLength(stream) > max_bytes)
         return false;
     return bufferstreamSettleRetained(stream, kHttpReceiveStreamCharge);
+}
+
+void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool)
+{
+    tunnelCancelFeedback(&receive->wake);
+    if (receive->active != NULL)
+        bufferpoolReuseBuffer(pool, receive->active);
+}
+
+static void signalProducer(tunnel_t *t, line_t *wire, bool upstream, bool paused)
+{
+    if (upstream)
+    {
+        if (paused)
+            tunnelPrevDownStreamPause(t, wire);
+        else
+            tunnelPrevDownStreamResume(t, wire);
+    }
+    else if (paused)
+        tunnelNextUpStreamPause(t, wire);
+    else
+        tunnelNextUpStreamResume(t, wire);
+}
+
+void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool paused,
+                         void (*resume)(void *))
+{
+    receive->paused = paused;
+    if (! receive->held)
+        signalProducer(t, wire, upstream, paused);
+    else if (! paused && ! tunnelFeedbackPending(&receive->wake))
+    {
+        /* On quiescence the wire destructor owns the cursor. */
+        const bool armed = tunnelAfterFeedback(wire, &receive->wake, resume, lineGetState(wire, t));
+        discard    armed;
+    }
+}
+
+http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target,
+                                       bool upstream, bool more, unsigned slices, void (*resume)(void *))
+{
+    if (target == NULL || target == wire)
+        return kHttpReceiveReady;
+    /* Finish one bounded input batch even under Pause. It can contain the
+     * control frame which lets the opposite direction make progress. */
+    const unsigned quantum = kTunnelPayloadHandoff / kHttpReceiveSliceBytes;
+    if (! receive->held && ! tunnelPayloadShouldYield(target, upstream) &&
+        (! more || (slices < quantum && linePendingDispatchCount(target) < quantum)))
+        return kHttpReceiveReady;
+    if ((! more || (! receive->paused && slices < quantum)) && ! tunnelDeliveryPending(target, upstream))
+        return kHttpReceiveReady;
+
+    if (! receive->held)
+    {
+        /* Retain at most one bounded wire allocation across turns. Split
+         * prefixes already have a separate waiting allowance. */
+        if (! receive->paired_prefix && receive->active != NULL && sbufGetQueueCharge(receive->active) > (8U << 20))
+            return kHttpReceiveRejected;
+        receive->held = true;
+        if (upstream)
+            tunnelBlockUpstreamPayload(t, wire);
+        else
+            tunnelBlockDownstreamPayload(t, wire);
+        if (! receive->paused)
+            signalProducer(t, wire, upstream, true);
+    }
+    if ((! more || ! receive->paused) &&
+        ! tunnelAfterLinkedPayload(wire, target, upstream, &receive->wake, resume, lineGetState(wire, t)))
+        return kHttpReceiveRejected;
+    return kHttpReceiveWaiting;
+}
+
+void httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
+{
+    receive->draining      = false;
+    receive->paired_prefix = false;
+    if (! receive->held)
+        return;
+    receive->held = false;
+    if (upstream)
+        tunnelUnblockUpstreamPayload(t, wire);
+    else
+        tunnelUnblockDownstreamPayload(t, wire);
+    if (! receive->paused)
+        signalProducer(t, wire, upstream, false);
 }

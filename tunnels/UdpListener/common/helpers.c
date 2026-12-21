@@ -132,7 +132,7 @@ void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
 {
     if (ls->read_paused)
         lineReuseBuffer(ls->line, buf);
-    else if (! udpIngressDefer(&ls->ingress, ls->line, buf, deliverAfterInit, ls))
+    else if (! udpIngressDefer(&ls->ingress, ls->line, true, buf, deliverAfterInit, ls))
         tunnelNextUpStreamPayload(ls->tunnel, ls->line, buf);
 }
 

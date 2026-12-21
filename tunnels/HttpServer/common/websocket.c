@@ -141,8 +141,6 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
                  * wire still needs control frames until its reply is sent. */
                 httpserverWireDetachService(t, ls);
                 httpserverStartCloseDrain(ls);
-                if (ls->h2_sending)
-                    httpserverQueueClose(t, l, kHttpServerSplitCloseResponse);
             }
         }
         buffer_pool_t *pool = lineGetBufferPool(l);

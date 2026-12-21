@@ -103,6 +103,7 @@ static wireguardserver_delivery_t *takeOutput(wireguardserver_queue_t *queue)
 
 void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
 {
+    tunnelCancelFeedback(&queue->writable);
     if (wloopDeferPending(&queue->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wake);
     while (queue->head != NULL)
@@ -130,7 +131,22 @@ static void flushOutput(void *userdata)
             wireguardserverDiscardOutput(queue);
             break;
         }
-        if (! tunnelDispatchCanStartBatch(line))
+        /* Keep the binding epoch and reservation in this ingress FIFO
+         * until the receiver opens. Recheck authority at that handoff. */
+        if (ingress != NULL)
+        {
+            const bool blocked = tunnelNextPayloadBlocked(state->tunnel, line, false);
+            if (blocked || tunnelDeliveryPending(line, false))
+            {
+                const bool waiting =
+                    blocked ? tunnelAfterNextPayload(state->tunnel, line, false, &queue->writable, flushOutput, queue)
+                            : tunnelAfterPayload(line, false, &queue->writable, flushOutput, queue);
+                if (! waiting)
+                    wireguardserverDiscardOutput(queue);
+                return;
+            }
+        }
+        else if (! tunnelDispatchCanStartBatch(line))
             break;
         wireguardserver_delivery_t *item = takeOutput(queue);
         publish(state, ingress, item->epoch, line, item->packet, true);
@@ -146,7 +162,9 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
     if (line == NULL)
         goto refuse;
     wireguardserver_queue_t *queue = ingress == NULL ? &state->packet_output : &ingress->output;
-    if (queue->head == NULL && tunnelDispatchCanStartBatch(line))
+    if (queue->head == NULL && tunnelDispatchCanStartBatch(line) &&
+        (ingress == NULL ||
+         (! tunnelPayloadPending(line, false) && ! tunnelNextPayloadBlocked(state->tunnel, line, false))))
     {
         publish(state, ingress, epoch, line, packet, false);
         return;

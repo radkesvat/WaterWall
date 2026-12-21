@@ -30,25 +30,26 @@ typedef enum halfduplexclient_intro_e
 
 typedef struct halfduplexclient_pair_s
 {
-    tunnel_t                *tunnel;
-    line_t                  *main;
-    line_t                  *upload;
-    line_t                  *download;
-    buffer_pool_t           *pool;
-    buffer_queue_t           pending;
-    sbuf_t                  *upload_intro;
-    close_drain_t            deadline;
-    unsigned                 refs;
+    tunnel_t                        *tunnel;
+    line_t                          *main;
+    line_t                          *upload;
+    line_t                          *download;
+    buffer_queue_t                   pending;
+    buffer_budget_t                  budget;
+    uint8_t                          pair_id[kHLFDPairIdSize];
+    close_drain_t                    deadline;
+    unsigned                         refs;
     struct halfduplexclient_pair_s  *next;
     struct halfduplexclient_pair_s **link;
     wloop_deferred_t                 wake;
+    tunnel_feedback_t                delivery;
     halfduplexclient_intro_t         intro;
-    bool                     ending;
-    bool                     upload_paused;
-    bool                     download_paused;
-    bool                     download_read_paused;
-    bool                     source_pause_sent;
-    bool                     est_forwarded;
+    bool                             ending;
+    bool                             upload_paused;
+    bool                             download_paused;
+    bool                             download_read_paused;
+    bool                             source_pause_sent;
+    bool                             est_forwarded;
 } halfduplexclient_pair_t;
 
 typedef struct halfduplexclient_lstate_s

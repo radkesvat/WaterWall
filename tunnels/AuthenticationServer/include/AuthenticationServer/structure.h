@@ -136,6 +136,7 @@ typedef struct authenticationserver_lstate_s
     sbuf_t                     *active_response;
     buffer_pool_t              *pool;
     wloop_deferred_t               response_wake;
+    tunnel_feedback_t              response_delivery;
     tunnel_t                      *response_tunnel;
     line_t                        *response_line;
     bool                           response_paused;

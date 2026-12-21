@@ -73,6 +73,11 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             break;
         }
         tunnel_t                  *owner    = halfduplexserverOwner(t);
+        if (l->aborting)
+        {
+            halfduplexserverCloseGroup(t, main, l, NULL);
+            break;
+        }
         halfduplexserver_lstate_t *service  = lineGetState(main, owner);
         halfduplexserver_lstate_t *download = lineGetState(service->download_line, service->download_tunnel);
         download->upload_line               = NULL;
@@ -87,7 +92,8 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         /* A service on a secondary branch has a different owning tunnel.
          * Its next owner turn also orders any outstanding Init and bytes. */
         if (owner == t && service->startup_initial == NULL &&
-            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDispatchHasFeedback(main))
+            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDispatchHasFeedback(main) &&
+            ! tunnelPayloadPending(main, true))
             halfduplexserverCloseGroup(t, main, NULL, NULL);
         else
             halfduplexserverScheduleStartup(owner, main);

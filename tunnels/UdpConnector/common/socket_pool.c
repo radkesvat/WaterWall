@@ -217,37 +217,26 @@ udpconnector_pool_socket_t *udpconnectorPoolSocketCreate(tunnel_t *t, udpconnect
 
     wloop_t *loop = getCurrentWorkerLoop();
     wio_t   *io   = wioGet(loop, sockfd);
-    if (UNLIKELY(io == NULL || wioIsClosed(io)))
+    if (UNLIKELY(io == NULL))
     {
-        if (io == NULL)
-        {
-            closesocket(sockfd);
-        }
+        closesocket(sockfd);
+        udpconnector_peer_binding_map_drop(&sock->peer_map);
+        memoryFree(sock);
+        return NULL;
+    }
+
+    // A failed registration consumes the freshly adopted WIO.
+    if (UNLIKELY(wioRead(io) != 0))
+    {
         udpconnector_peer_binding_map_drop(&sock->peer_map);
         memoryFree(sock);
         return NULL;
     }
 
     sock->io = io;
-
     weventSetUserData(io, sock);
     wioSetCallBackRead(io, udpconnectorOnSocketRecvFrom);
-
-    const int read_result = wioRead(io);
-
-    if (UNLIKELY(read_result != 0))
-    {
-        weventSetUserData(io, NULL);
-        wioSetCallBackRead(io, NULL);
-        wioClose(io);
-        udpconnector_peer_binding_map_drop(&sock->peer_map);
-        memoryFree(sock);
-        return NULL;
-    }
-
-    /* A failed read registration can close the WIO inline. The terminal
-     * owner requires a published socket, so install it only after success. */
-    wioSetCallBackTerminal(io, udpconnectorOnSocketClose);
+    wioSetCallBackClose(io, udpconnectorOnSocketClose);
     udpconnectorPoolSocketLink(sock);
 
     return sock;
@@ -266,7 +255,7 @@ void udpconnectorPoolSocketRetire(udpconnector_pool_socket_t *sock)
     if (sock->io != NULL)
     {
         weventSetUserData(sock->io, NULL);
-        wioSetCallBackTerminal(sock->io, NULL);
+        wioSetCallBackClose(sock->io, NULL);
         wioSetCallBackRead(sock->io, NULL);
         wioClose(sock->io);
         sock->io = NULL;
@@ -607,12 +596,12 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
         // Own the datagram and sender before Est. A direct Pause or Finish
         // can discard it, and later receives cannot overtake the first one.
         ls->established = true;
-        udpIngressHold(&ls->ingress, l, buf);
+        udpIngressHold(&ls->ingress, l, false, buf);
         if (lineCallWithRef(l, tunnelPrevDownStreamEst, t))
             udpIngressArm(&ls->ingress, l, deliverAfterEst, ls);
         return;
     }
-    if (! udpIngressDefer(&ls->ingress, l, buf, deliverAfterEst, ls))
+    if (! udpIngressDefer(&ls->ingress, l, false, buf, deliverAfterEst, ls))
         tunnelPrevDownStreamPayload(t, l, buf);
 }
 

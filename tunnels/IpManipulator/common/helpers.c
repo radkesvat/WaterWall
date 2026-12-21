@@ -192,7 +192,7 @@ static void ipmanipulatorReplayNormal(tunnel_t *t, line_t *l, sbuf_t *buf)
     ipmanipulatorSendUpstreamFinal(t, l, buf);
 }
 
-static void ipmanipulatorReplayCapturedPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ipmanipulatorReplayCapturedPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     tunnel_t                        *t      = arg1;
@@ -204,7 +204,7 @@ static void ipmanipulatorReplayCapturedPacketOnWorker(worker_t *worker, void *ar
     lineUnref(l);
 }
 
-static void ipmanipulatorRecycleCapturedPacketOnWorker(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void ipmanipulatorRecycleCapturedPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
     discard arg3;
@@ -212,6 +212,7 @@ static void ipmanipulatorRecycleCapturedPacketOnWorker(worker_t *worker, void *a
     line_t *l   = arg1;
     sbuf_t *buf = arg2;
 
+    assert(lineIsOnCurrentWorker(l));
     lineReuseBuffer(l, buf);
     lineUnref(l);
 }
@@ -287,9 +288,10 @@ bool ipmanipulatorReplayPacket(tunnel_t *t, ipmanipulator_captured_packet_t *pac
     ipmanipulator_captured_packet_t *owned = memoryAllocate(sizeof(*owned));
     *owned                                 = *packet;
     *packet                                = (ipmanipulator_captured_packet_t) {0};
-    lineRef(l);
+    // The chain keeps the foreign packet line allocated until worker drain.
+    lineRetainAllocation(l);
     sendWorkerMessageForceQueueBestEffortWithCleanup(lineGetWID(l),
-                                                     (WorkerMessageCallback) ipmanipulatorReplayCapturedPacketOnWorker,
+                                                     ipmanipulatorReplayCapturedPacketOnWorker,
                                                      ipmanipulatorCleanupCapturedPacketNormal,
                                                      t,
                                                      l,
@@ -305,9 +307,9 @@ static void ipmanipulatorScheduleCapturedPacketReuse(line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
+    lineRetainAllocation(l);
     sendWorkerMessageForceQueueBestEffortWithCleanup(lineGetWID(l),
-                                                     (WorkerMessageCallback) ipmanipulatorRecycleCapturedPacketOnWorker,
+                                                     ipmanipulatorRecycleCapturedPacketOnWorker,
                                                      ipmanipulatorCleanupCapturedPacketReuse,
                                                      l,
                                                      buf,

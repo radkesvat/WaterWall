@@ -15,13 +15,13 @@ static tunnel_t *owner;
 
 static void recordEst(tunnel_t *t, line_t *l)
 {
-    twfRequire(t == (l->is_packet_line ? owner : l->dispatch_owner) && lineIsAlive(l), "Est missed the live owner");
+    twfRequire(t == (l->is_packet_line ? owner : l->creator) && lineIsAlive(l), "Est missed the live owner");
     ++established;
 }
 
 static void recordFinish(tunnel_t *t, line_t *l)
 {
-    twfRequire(t == (l->is_packet_line ? owner : l->dispatch_owner) && lineIsAlive(l), "Finish missed the live owner");
+    twfRequire(t == (l->is_packet_line ? owner : l->creator) && lineIsAlive(l), "Finish missed the live owner");
     ++finishes;
 }
 

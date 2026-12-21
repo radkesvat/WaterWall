@@ -193,7 +193,8 @@ static void runUdpChecks(wloop_t *loop, buffer_pool_t *pool, wio_t *io_udp)
     int        peer_c = makeBoundUdpSocket(&addr_c);
 
     // UDP event-loop sockets must be nonblocking.
-    int fl = fcntl(wioGetFD(io_udp), F_GETFL);
+    const int fd = wioGetFD(io_udp);
+    int       fl = fcntl(fd, F_GETFL);
     require(fl >= 0 && (fl & O_NONBLOCK) != 0, "event-loop UDP socket is not nonblocking");
 
     // Successful explicit send reaches only the addressed peer.
@@ -267,12 +268,14 @@ static void runUdpChecks(wloop_t *loop, buffer_pool_t *pool, wio_t *io_udp)
     force_sendto_errno = EMSGSIZE;
     require(wioWriteDatagram(io_udp, makePayload(pool, "too-big"), &addr_a) == -1,
             "permanent send error was not reported");
-    require(wioGetError(io_udp) == EMSGSIZE, "permanent send error did not set io->error");
-    require(wioIsOpened(io_udp), "permanent datagram error closed the UDP socket");
+    require(wioExists(loop, fd) && wioGetError(io_udp) == EMSGSIZE,
+            "permanent datagram error closed the UDP socket or lost the error");
     require(wioWriteDatagram(io_udp, makePayload(pool, "echo"), &addr_a) == 4,
             "UDP socket unusable after a permanent send error");
     expectDatagram(peer_a, "echo", "peer A did not receive the datagram after a permanent error");
 
+    wioClose(io_udp);
+    require(! wioExists(loop, fd), "UDP reader outlived its callback context");
     closesocket(peer_a);
     closesocket(peer_b);
     closesocket(peer_c);
@@ -282,16 +285,22 @@ typedef struct write_failure_s
 {
     wio_t *io;
     int    error;
-    bool   returned;
     int    closes;
 } write_failure_t;
 
 static void observeWriteFailure(wio_t *io)
 {
     write_failure_t *state = wioGetContext(io);
-    require(state->returned && state->closes++ == 0 && ! wloopCurrentThreadInNormalCallback(io->loop) &&
-                wioIsClosed(io) && wioGetFD(io) >= 0 && state->error == wioGetError(io),
-            "write failure interrupted a callback or lost its terminal cause");
+    const int        fd    = wioGetFD(io);
+    require(state->io == io && state->closes++ == 0 && ! wloopCurrentThreadInNormalCallback(io->loop) &&
+                wioIsClosed(io) && fd >= 0 && fcntl(fd, F_GETFD) >= 0 && state->error == wioGetError(io),
+            "write failure lost its descriptor, terminal cause or control authority");
+    require(! io->active && wioGetWriteBufSize(io) == 0 && wioGetWriteCharge(io) == 0,
+            "terminal notification retained a watcher or queued output");
+    require(wioWrite(io, makePayload(io->loop->bufpool, "late")) < 0 && wioGetError(io) == state->error &&
+                event_queue_empty(&io->loop->control_events),
+            "late write overwrote the first error or depended on a close post");
+    state->io = NULL;
 }
 
 static void unexpectedWrite(wio_t *io)
@@ -307,22 +316,22 @@ static void failFromWake(wevent_t *event)
     buffer_pool_t   *pool  = event->loop->bufpool;
     if (state->error == WERR_OVER_LIMIT)
     {
-        wioSetMaxWriteBufSize(io, 8);
+        // A short payload can retain almost the entire socket's storage budget.
+        sbuf_t *first = sbufCreate(MAX_WRITE_BUFSIZE - kCpuLineCacheSize);
+        sbufAppendBytesInPlace(first, "hello", 5);
+        const size_t charge = sbufGetQueueCharge(first);
         force_send_errno = EAGAIN;
-        require(wioWrite(io, makePayload(pool, "hello")) == 0 && wioGetWriteBufSize(io) == 5,
+        require(wioWrite(io, first) == 0 && wioGetWriteBufSize(io) == 5 && wioGetWriteCharge(io) == charge,
                 "write-limit fixture did not retain its first payload");
     }
     else
         force_send_errno = state->error;
     write_log_length = 0;
     write_logs[0]    = '\0';
-    require(wioWrite(io, makePayload(pool, "tail")) < 0 && wioGetError(io) == state->error && wioIsClosed(io) &&
-                ! io->active && wioGetWriteBufSize(io) == 0 && state->closes == 0,
-            "owner write refusal did not retire locally before close notification");
-    require(wioWrite(io, makePayload(pool, "late")) < 0 && wioGetError(io) == state->error &&
-                event_queue_empty(&event->loop->control_events),
-            "second write overwrote the first error or depended on a close post");
-    state->returned = true;
+    const int fd     = wioGetFD(io);
+    require(wioWrite(io, makePayload(pool, "tail")) == kWioWriteTerminal && state->closes == 1 && state->io == NULL &&
+                ! wioExists(event->loop, fd) && wloopCurrentThreadInNormalCallback(event->loop),
+            "owner write failure did not notify and retire the socket before returning");
 }
 
 static void closeOnRead(wio_t *io, sbuf_t *buf)
@@ -330,10 +339,13 @@ static void closeOnRead(wio_t *io, sbuf_t *buf)
     write_failure_t *state = wioGetContext(io);
     require(sbufGetLength(buf) == 1 && (io->revents & WW_WRITE) && wioGetWriteBufSize(io) == 5,
             "read did not share its event with pending output");
-    bufferpoolReuseBuffer(io->loop->bufpool, buf);
+    wloop_t  *loop = io->loop;
+    const int fd   = wioGetFD(io);
+    bufferpoolReuseBuffer(loop->bufpool, buf);
     wioCloseWithError(io, state->error);
-    require(wioIsClosed(io) && state->closes == 0, "close interrupted the read side of one readiness event");
-    state->returned = true;
+    require(state->closes == 1 && state->io == NULL && ! wioExists(loop, fd) &&
+                wloopCurrentThreadInNormalCallback(loop),
+            "read-side close did not retire the socket before write readiness");
 }
 
 static void testTcpFailureBoundaries(wloop_t *loop, buffer_pool_t *pool)
@@ -362,8 +374,8 @@ static void testTcpFailureBoundaries(wloop_t *loop, buffer_pool_t *pool)
             io->revents = WW_RDWR;
             EVENT_PENDING(io);
         }
-        require(wloopProcessEvents(loop, 100) >= 0 && state.closes == 1 && wioGetFD(io) == -1,
-                "failed write did not settle once at outer return");
+        require(wloopProcessEvents(loop, 100) >= 0 && state.closes == 1 && ! wioExists(loop, pair[0]),
+                "failed write did not settle once");
         char byte;
         require(recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0, "terminal socket delivered stale queued output");
         close(pair[1]);
@@ -406,7 +418,7 @@ static void runTcpChecks(wloop_t *loop, buffer_pool_t *pool, const sockaddr_u *u
     require(wioGetWriteBufSize(io_tcp) == 5, "TCP EAGAIN write was not queued");
     require((wioGetEvents(io_tcp) & WW_WRITE) != 0, "TCP EAGAIN write did not register WW_WRITE");
     require(wloopRun(loop) == 0, "event loop failed while flushing the TCP write queue");
-    require(wioGetWriteBufSize(io_tcp) == 0, "TCP write queue did not flush");
+    require(wioExists(loop, server) && wioGetWriteBufSize(io_tcp) == 0, "TCP write queue did not flush");
 
     char received[16];
     for (int attempt = 0;; ++attempt)
@@ -423,19 +435,19 @@ static void runTcpChecks(wloop_t *loop, buffer_pool_t *pool, const sockaddr_u *u
         usleep(2000);
     }
 
-    /* Exercise the real refusal after a retained write, before its socket is
-     * closed and both buffers are recycled. The incoming size is the remainder. */
+    // The second buffer exceeds the shared charge limit before any of its bytes are sent.
     write_failure_t state = {.io = io_tcp, .error = WERR_OVER_LIMIT};
     wioSetContext(io_tcp, &state);
     wioSetCallBackClose(io_tcp, observeWriteFailure);
     wioSetCallBackWrite(io_tcp, unexpectedWrite);
     wevent_t event = {.cb = failFromWake, .userdata = &state};
     require(wloopPostEvent(loop, &event) && wloopProcessEvents(loop, 100) >= 0 && state.closes == 1 &&
-                wioGetFD(io_tcp) == -1,
-            "write-limit refusal did not complete its close at the end of the wake");
+                ! wioExists(loop, server),
+            "write-limit refusal left a live socket");
     require(strstr(write_logs, "closing socket: write queue limit exceeded") && strstr(write_logs, "queued_bytes=5") &&
-                strstr(write_logs, "incoming_bytes=4") && strstr(write_logs, "limit_bytes=8"),
-            "write-limit diagnostic omitted the action, usage, attempted addition or effective byte limit");
+                strstr(write_logs, "incoming_bytes=4") && strstr(write_logs, "limit_bytes=16777216") &&
+                strstr(write_logs, "charge_limit=16777216"),
+            "write-limit diagnostic omitted the action, usage, attempted addition or budget limits");
     closesocket(client);
     closesocket(listener);
 }
@@ -484,15 +496,14 @@ int main(void)
     runTcpChecks(loop, buffer_pool, &udp_addr);
     testTcpFailureBoundaries(loop, buffer_pool);
 
-    // A socket that cannot be switched to nonblocking must be rejected: the
-    // io comes back closed instead of staying blocking on the event loop.
+    // Failed nonblocking setup must not publish a WIO.
     int dead_fd = (int) socket(AF_INET, SOCK_DGRAM, 0);
     require(dead_fd >= 0, "failed to create throwaway socket");
     closesocket(dead_fd);
-    wio_t *rejected = wioGet(loop, dead_fd);
-    require(rejected != NULL && wioIsClosed(rejected), "failed socket init did not reject the io");
+    require(wioGet(loop, dead_fd) == NULL && ! wioExists(loop, dead_fd), "failed socket init published a WIO");
 
     wloopDestroy(&loop);
+    require(masterpoolGetCheckedOut(wio_master) == 0, "datagram test retained a WIO allocation");
     GSTATE.shortcut_wios_pools = NULL;
 
     threadsafegenericpoolDestroy(wio_pool);

@@ -30,6 +30,8 @@ typedef struct rtmp_lstate_s
     wtimer_t           *timer;
     wloop_deferred_t    pump_deferred;
     tunnel_feedback_t   pump_feedback;
+    tunnel_feedback_t   wire_ready;
+    tunnel_feedback_t   plain_ready;
     uint64_t            started_us;
     uint64_t            deadline_us;
     uint8_t             pump_work;
@@ -60,6 +62,8 @@ static void rtmpCancelDeadline(rtmp_lstate_t *ls)
 static void rtmpCancelWakeups(rtmp_lstate_t *ls)
 {
     tunnelCancelFeedback(&ls->pump_feedback);
+    tunnelCancelFeedback(&ls->wire_ready);
+    tunnelCancelFeedback(&ls->plain_ready);
     if (wloopDeferPending(&ls->pump_deferred))
         discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
     rtmpCancelDeadline(ls);
@@ -194,7 +198,8 @@ static bool rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls
         ls->rx_high_water_reached ? pending > RTMP_SESSION_LOW_WATER : pending >= RTMP_SESSION_HIGH_WATER;
 
     const bool reading_for_ack = ls->deadline == kRtmpSendDeadline;
-    const bool paused          = (ls->rx_high_water_reached || ls->application_write_paused) &&
+    const bool delivering      = ls->carrier_read_paused && tunnelFeedbackPending(&ls->plain_ready);
+    const bool paused          = (ls->rx_high_water_reached || ls->application_write_paused || delivering) &&
                         rtmpSessionIsActive(ls->session) && ! reading_for_ack;
     if (ls->carrier_read_paused == paused)
     {
@@ -233,7 +238,16 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
     }
     sbufSetLength(buf, taken);
 
-    if (wire && ! rtmpUpdateSendDeadline(ls, ts, sent_application_data))
+    if (ls->draining_from != kRtmpOpen)
+    {
+        if (! tunnelNextPayloadFits(t, l, wire == (ts->role == kRtmpClientRole), buf))
+        {
+            bufferpoolReuseBuffer(pool, buf);
+            rtmpClose(t, l, ls->draining_from);
+            return false;
+        }
+    }
+    else if (wire && ! rtmpUpdateSendDeadline(ls, ts, sent_application_data))
     {
         bufferpoolReuseBuffer(pool, buf);
         rtmpFail(t, l, "could not update the application output deadline");
@@ -253,19 +267,34 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
 /* Terminal input has a finite bound. A received Finish can still submit
  * complete application bytes before forwarding Finish. At an independent
  * EOF an earlier relay can finish this idle slot in the same direction. */
-static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin, bool independent)
+static void rtmpFinishOutput(tunnel_t *t, line_t *l, rtmp_close_origin_t origin, bool independent, bool wire)
 {
     rtmp_lstate_t       *ls = lineGetState(l, t);
     const rtmp_tstate_t *ts = tunnelGetState(t);
+    if (ls->draining_from != kRtmpOpen)
+    {
+        rtmpClose(t, l, origin);
+        return;
+    }
     ls->draining_from       = origin;
     rtmpCancelWakeups(ls);
-    while (tunnelNeighborIsAttached(t, l, ts->role == kRtmpServerRole))
+    const bool upstream = wire == (ts->role == kRtmpClientRole);
+    const bool ready    = ! wire || (rtmpSessionIsActive(ls->session) && ! ls->carrier_write_paused);
+    while (ready && tunnelNeighborIsAttached(t, l, upstream) && ! tunnelNextPayloadBlocked(t, l, upstream))
     {
-        const size_t length = rtmpSessionPeekPlain(ls->session);
+        const size_t length = wire ? rtmpSessionPeekWire(ls->session, false) : rtmpSessionPeekPlain(ls->session);
         if (length != 0)
         {
-            if (! rtmpSend(t, l, ls, ts, false, length) || (independent && ! lineCanStartWork(l, t)))
+            if (! rtmpSend(t, l, ls, ts, wire, length) || pumpStopped(t, l, independent))
                 return;
+            continue;
+        }
+        if (wire)
+        {
+            /* A ready upload may still be waiting for its pump turn.
+             * Never parse a fresh ACK or negotiate during Finish. */
+            if (! rtmpSessionEncodeNext(ls->session, (uint32_t) ((getHRTimeUs() - ls->started_us) / 1000U)))
+                break;
             continue;
         }
         bool progress;
@@ -293,8 +322,22 @@ static void rtmpPumpAfterFeedback(void *userdata)
     line_t        *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    ls->defer_app_resume = false;
+    if (! tunnelFeedbackPending(&ls->wire_ready))
+        ls->defer_app_resume = false;
     rtmpPump(t, l, ls, true);
+}
+
+/* A parked delivery can outlive runnable feedback. Keep processing
+ * reverse data and control while this direction waits for its turn. */
+static void rtmpTrackHandoff(rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool wire)
+{
+    const bool upstream = wire == (ts->role == kRtmpClientRole);
+    if (tunnelDeliveryPending(ls->line, upstream))
+    {
+        tunnel_feedback_t *ready   = wire ? &ls->wire_ready : &ls->plain_ready;
+        const bool         waiting = tunnelAfterPayload(ls->line, upstream, ready, rtmpPumpAfterFeedback, ls);
+        discard            waiting;
+    }
 }
 
 static void rtmpWaitForFeedback(rtmp_lstate_t *ls)
@@ -411,12 +454,14 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, bool independent
             continue;
         }
 
-        const size_t wire = rtmpSessionPeekWire(ls->session);
+        const size_t wire =
+            tunnelFeedbackPending(&ls->wire_ready) ? 0 : rtmpSessionPeekWire(ls->session, ls->carrier_write_paused);
         if (wire != 0)
         {
             if (! rtmpSend(t, l, ls, ts, true, wire) || pumpStopped(t, l, independent))
                 return;
-            if (ls->defer_app_resume && tunnelDispatchCanStartBatch(l))
+            rtmpTrackHandoff(ls, ts, true);
+            if (ls->defer_app_resume && ! tunnelFeedbackPending(&ls->wire_ready) && tunnelDispatchCanStartBatch(l))
                 ls->defer_app_resume = false;
             if (ls->defer_app_resume && ! wloopIsQuiescing(ls->loop))
             {
@@ -431,11 +476,14 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, bool independent
 
         /* Continue parsing control traffic while retaining the consumer's
          * decoded bytes in the bounded receive queue until it resumes. */
-        const size_t plain = ls->application_write_paused ? 0 : rtmpSessionPeekPlain(ls->session);
+        const size_t plain = ls->application_write_paused || tunnelFeedbackPending(&ls->plain_ready)
+                                 ? 0
+                                 : rtmpSessionPeekPlain(ls->session);
         if (plain != 0)
         {
             if (! rtmpSend(t, l, ls, ts, false, plain) || pumpStopped(t, l, independent))
                 return;
+            rtmpTrackHandoff(ls, ts, false);
             /* The consumer can Pause on this exact record. At a flow
              * boundary its signal is queued, even if delivery ran inline. */
             if ((rtmpSessionPendingRx(ls->session) != 0 || ls->rx_high_water_reached) &&
@@ -459,7 +507,7 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, bool independent
         /* Settle terminal input and credit stalls even on the last step of this turn. */
         if (rtmpSessionPeerClosed(ls->session))
         {
-            rtmpFinishReceive(t, l, kRtmpCloseLocal, independent);
+            rtmpFinishOutput(t, l, kRtmpCloseLocal, independent, false);
             return;
         }
         if (! rtmpUpdateSendDeadline(ls, ts, false))
@@ -597,16 +645,12 @@ void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
 
 void rtmpApplicationFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
-    rtmpClose(t, l, origin);
+    rtmpFinishOutput(t, l, origin, false, true);
 }
 
 void rtmpCarrierFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
-    rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->draining_from == kRtmpOpen)
-        rtmpFinishReceive(t, l, origin, false);
-    else
-        rtmpClose(t, l, origin);
+    rtmpFinishOutput(t, l, origin, false, false);
 }
 
 tunnel_t *rtmpTunnelCreate(node_t *node, const rtmp_settings_t *settings, rtmp_role_t role, const rtmp_output_t *output)

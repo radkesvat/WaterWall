@@ -190,7 +190,10 @@ each queued datagram. Each direction with queued work needs one ticket.
 
 These are resource ceilings, not configurable bandwidth rates. Stream admission refusal closes the affected line and
 discards retained bytes. Datagram overflow drops only the newly refused datagram; accepted FIFO entries survive.
-Required timer or continuation refusal closes the affected line in either mode. Dropped or discarded data is never charged.
+Required timer or continuation refusal closes the affected line in either mode.
+The controller charges only delivered bytes. When the receiving hop blocks
+delivery, the shaper keeps its queued data and yields its turn to other lines
+using the same account. Reverse traffic remains independently eligible.
 Consumer Pause stops that direction's drain and fair-turn eligibility. Resume arranges progress before notifying the
 producer. For streams, local shaping pressure and external consumer pressure are independent holds. Datagram backlog
 alone never sends producer Pause/Resume: UDP producers may drop arrivals while paused, before this node's queue is full.
@@ -275,7 +278,7 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
   Each queued stream slice is at most 16 KiB. The controller checks the user's
   eligibility and charges each permitted slice at handoff. A slice that reaches
   or crosses quota is the last one sent. Receiver closure stops delivery
-  immediately. The connection and IP reservation are released during `Finish`.
+  immediately. Finish cancels any suffix still waiting for the receiver. The connection and IP reservation are released during `Finish`.
   Datagram close and worker shutdown release any remaining queue.
 
 ### Programmatic Promotion API

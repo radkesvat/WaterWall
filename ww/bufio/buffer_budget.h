@@ -28,10 +28,25 @@ typedef struct buffer_budget_reservation_s
 void                 bufferbudgetInit(buffer_budget_t *budget, buffer_budget_cost_t limits);
 buffer_budget_cost_t bufferbudgetGetUsage(const buffer_budget_t *budget);
 buffer_budget_cost_t bufferbudgetGetLimits(const buffer_budget_t *budget);
+/* Valid ordinary and splice buffers have a representable individual queue charge.
+ * Adding other costs or acquiring a budget can still fail. */
+buffer_budget_cost_t bufferbudgetGetCost(const sbuf_t *buf);
+/* Checked form leaves cost unchanged if the charge would overflow. */
 bool                 bufferbudgetTryGetCost(const sbuf_t *buf, buffer_budget_cost_t *cost);
 bool                 bufferbudgetTryAcquire(buffer_budget_t *budget, buffer_budget_cost_t cost);
 /* Accounting underflow is fatal in every build. */
 void bufferbudgetRelease(buffer_budget_t *budget, buffer_budget_cost_t cost);
+
+static inline void bufferbudgetReleaseBytes(buffer_budget_t *budget, size_t bytes)
+{
+    bufferbudgetRelease(budget, (buffer_budget_cost_t) {.bytes = bytes});
+}
+
+static inline void bufferbudgetReleaseCharge(buffer_budget_t *budget, size_t charge)
+{
+    bufferbudgetRelease(budget, (buffer_budget_cost_t) {.charge = charge});
+}
+
 /* Assert all owners have settled before their storage is reset. */
 void bufferbudgetAssertEmpty(const buffer_budget_t *budget);
 /* Requires an empty reservation; failure changes nothing. */

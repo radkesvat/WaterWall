@@ -66,6 +66,59 @@ void muxMakeMuxOpenDataFrames(sbuf_t *buf, mux_cid_t cid)
     memoryCopy(sbufGetMutablePtr(buf) + kMuxFrameLength, &data_frame, kMuxFrameLength);
 }
 
+void muxMakeMuxOpenCloseFrames(sbuf_t *buf, mux_cid_t cid)
+{
+    mux_wire_header_t open_frame;
+    mux_wire_header_t close_frame;
+    muxSetMuxFrameHeader(&open_frame, 0, cid, kMuxFlagOpen);
+    muxSetMuxFrameHeader(&close_frame, 0, cid, kMuxFlagClose);
+
+    sbufShiftLeft(buf, kMuxFrameLength * 2);
+    sbufWrite(buf, &open_frame, kMuxFrameLength);
+    memoryCopy(sbufGetMutablePtr(buf) + kMuxFrameLength, &close_frame, kMuxFrameLength);
+}
+
+sbuf_t *muxEncodeDataFrame(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open)
+{
+    assert(sbufGetLength(input) <= kMuxMaxDataFrameLength);
+    const uint16_t header = prepend_open ? 2 * kMuxFrameLength : kMuxFrameLength;
+    if (UNLIKELY(sbufGetHeadroom(input) < header))
+        input = sbufEnsureHeadroom(pool, input, header);
+    if (prepend_open)
+        muxMakeMuxOpenDataFrames(input, cid);
+    else
+        muxMakeMuxFrame(input, cid, kMuxFlagData);
+    return input;
+}
+
+void muxRequirePadding(tunnel_t *t, bool prepend_open)
+{
+    const node_t  *node   = tunnelGetNode(t);
+    const uint16_t header = prepend_open ? 2 * kMuxFrameLength : kMuxFrameLength;
+    if (UNLIKELY(node && node->required_padding_left < header))
+    {
+        LOGF("Mux: missing %u-byte frame header allowance", (unsigned) header);
+        abortProgramNow(1);
+    }
+}
+
+sbuf_t *muxControlFrame(tunnel_t *t, line_t *carrier, mux_cid_t cid, uint8_t flag, bool prepend_open)
+{
+    muxRequirePadding(t, prepend_open);
+    buffer_pool_t *pool    = lineGetBufferPool(carrier);
+    const uint16_t header  = prepend_open ? 2 * kMuxFrameLength : kMuxFrameLength;
+    const uint16_t padding = max(bufferpoolGetLargeBufferPadding(pool), header);
+    sbuf_t        *buf     = bufferpoolGetBestFit(pool, 0, padding);
+    if (prepend_open)
+    {
+        assert(flag == kMuxFlagClose);
+        muxMakeMuxOpenCloseFrames(buf, cid);
+    }
+    else
+        muxMakeMuxFrame(buf, cid, flag);
+    return buf;
+}
+
 mux_peek_result_t muxPeekFrameHeader(const splice_stream_t *stream, mux_frame_t *frame)
 {
     const uint8_t *header = splicestreamPeekHeader(stream);

@@ -36,6 +36,7 @@ void        authTestControllerWatchPolicy(tunnel_t *controller);
 void        authTestControllerDestroy(tunnel_t *controller);
 
 void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned));
+void authTestControllerContinuationRefused(tunnel_t *auth);
 void authTestControllerMultiplierCases(tunnel_t *auth, void (*advance)(unsigned), uint32_t scale);
 
 void authTestControllerUpdateUser(tunnel_t *auth, const user_update_t *update);

@@ -11,7 +11,7 @@ typedef struct mux_receive_batch_s
     unsigned submitted;
 } mux_receive_batch_t;
 
-static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, const sbuf_t *buf)
+static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, line_t *child, bool upstream, const sbuf_t *buf)
 {
     enum
     {
@@ -19,7 +19,9 @@ static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, const sbuf_t
         kMaxCharge     = 4 * kMuxMaxDataFrameLength
     };
     const size_t cost = sbufGetQueueCharge(buf);
-    if (batch->submitted >= kMaxDeliveries || cost > kMaxCharge - batch->charge)
+    if (batch->submitted >= kMaxDeliveries || cost > kMaxCharge - batch->charge ||
+        ! tunnelPayloadFits(child, upstream, buf) ||
+        (tunnelPayloadPending(child, upstream) && ! tunnelDispatchHasFeedback(child)))
         return false;
     ++batch->submitted;
     batch->charge += cost;
@@ -46,13 +48,6 @@ static inline sbuf_t *muxPrepareQueuedPayload(buffer_pool_t *pool, sbuf_t *buf)
     sbufSetLength(retained, length);
     bufferpoolReuseBuffer(pool, buf);
     return retained;
-}
-
-/* Ordinary paused-child candidates may compact to a cheaper pooled tier.
- * Valid splice sources retain their representation independently of other queues. */
-static inline sbuf_t *muxPrepareRetainedCandidate(buffer_pool_t *pool, sbuf_t *buf, bool compact_ordinary)
-{
-    return compact_ordinary ? muxPrepareQueuedPayload(pool, buf) : buf;
 }
 
 /* Child accounting stays separate from incoming ownership. Overflow is pressure,

@@ -151,8 +151,7 @@ static void runMessages(void)
             continue;
         message->settled = true;
         testWorkerBindWID(message->wid);
-        require(wloopInvokeNormalCallback(fixture.loops[message->wid], invokeMessage, message),
-                "worker refused admitted handoff callback");
+        wloopInvokeNormalCallback(fixture.loops[message->wid], invokeMessage, message);
     }
     testWorkerBindWID(0);
 }
@@ -320,8 +319,7 @@ static void submit(sbuf_t *buf, wid_t source, bool upstream)
 {
     testWorkerBindWID(source);
     submission_t submission = {.buf = buf, .source = source, .upstream = upstream};
-    require(wloopInvokeNormalCallback(fixture.loops[source], invokeSubmission, &submission),
-            "worker refused packet input callback");
+    wloopInvokeNormalCallback(fixture.loops[source], invokeSubmission, &submission);
 }
 
 static void testPlainDecodedTuplesStayLocal(void)

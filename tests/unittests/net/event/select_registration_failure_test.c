@@ -74,6 +74,9 @@ static void onClose(wio_t *io)
 {
     require(wioIsClosed(io) && wioGetFD(io) >= 0 && ! wloopCurrentThreadInNormalCallback(io->loop),
             "registration failure lost its descriptor or notified under normal authority");
+    require(wioGetError(io) == ERANGE && ! io->accept_mode && ! io->connecting && io->connect_timer == NULL &&
+                ! io->active && io->events == 0,
+            "registration error left watcher or timer state behind");
     close_callback_count++;
 }
 
@@ -88,12 +91,9 @@ static void failRegistrationsInWake(wevent_t *event)
         require(io != NULL, "could not adopt the high descriptor in the wake");
         wioSetCallBackClose(io, onClose);
         int result = index == 0 ? wioRead(io) : index == 1 ? wioAccept(io) : wioConnect(io);
-        require(result == -ERANGE && wioGetError(io) == ERANGE && wioIsClosed(io) && ! io->accept && ! io->connect &&
-                    io->connect_timer == NULL,
-                "rejected registration left a usable socket, active watcher or timer");
-        wioFree(io);
-        require(close_callback_count == before && fcntl(fds[index], F_GETFD) >= 0,
-                "registration failure interrupted the captured callback");
+        require(result == -ERANGE && close_callback_count == before + (int) index + 1 &&
+                    ! wioExists(event->loop, fds[index]) && fcntl(fds[index], F_GETFD) == -1 && errno == EBADF,
+                "registration failure did not retire the descriptor and notify inline");
     }
 }
 
@@ -133,7 +133,6 @@ int main(void)
     wioSetCallBackClose(owned_io, onClose);
 
     require(wioRead(owned_io) == -ERANGE, "owned high descriptor registration did not fail");
-    require(wioGetError(owned_io) == ERANGE, "registration error was not recorded on owned io");
     require(close_callback_count == 1, "rejected owned io did not invoke its close callback");
     require(fcntl(owned_fd, F_GETFD) == -1 && errno == EBADF, "rejected owned descriptor remained open");
 
@@ -142,7 +141,6 @@ int main(void)
     wioSetCallBackClose(accept_io, onClose);
 
     require(wioAccept(accept_io) == -ERANGE, "high listener registration did not fail");
-    require(accept_io->accept == 0, "failed listener registration retained accept state");
     require(close_callback_count == 2, "rejected listener did not invoke its close callback");
     require(fcntl(accept_fd, F_GETFD) == -1 && errno == EBADF, "rejected listener descriptor remained open");
 
@@ -155,8 +153,6 @@ int main(void)
     wioSetCallBackClose(connect_io, onClose);
 
     require(wioConnect(connect_io) == -ERANGE, "high connection registration did not fail");
-    require(connect_io->connect == 0, "failed connection registration retained connect state");
-    require(connect_io->connect_timer == NULL, "failed connection registration retained its timeout");
     require(close_callback_count == 3, "rejected connection did not invoke its close callback");
     require(fcntl(connect_fd, F_GETFD) == -1 && errno == EBADF, "rejected connection descriptor remained open");
 
@@ -182,7 +178,7 @@ int main(void)
         const int before = close_callback_count;
         require(wloopPostEvent(loop, &event) && wloopProcessEvents(loop, 100) >= 0 &&
                     close_callback_count == before + 3,
-                "registration failures did not settle once at callback return");
+                "registration failures did not settle once per descriptor");
         for (size_t i = 0; i < ARRAY_SIZE(fds); ++i)
             require(! wioExists(loop, fds[i]) && fcntl(fds[i], F_GETFD) == -1 && errno == EBADF,
                     "registration failure retained a WIO or descriptor");

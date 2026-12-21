@@ -209,7 +209,7 @@ hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d)
         return kHpsStepBlocked;
     if (! dir->input)
         return kHpsStepNeedInput;
-    if (s->child_initializing || ! hpsCanDrain(s))
+    if (s->child_initializing || ! hpsCanWrite(s, d))
         return kHpsStepBlocked;
     size_t used;
     bool   emit;
@@ -244,7 +244,7 @@ hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d)
     return kHpsStepProgress;
 }
 
-static bool canRelaySplice(hps_session_t *s, hps_direction_t d)
+static bool canRelaySplice(hps_session_t *s, hps_direction_t d, const sbuf_t *buf)
 {
     const hps_direction_state_t *dir = &s->directions[d];
     if ((s->phase != kHpsRelay && s->phase != kHpsFallback) || dir->paused || dir->input || dir->output ||
@@ -254,7 +254,11 @@ static bool canRelaySplice(hps_session_t *s, hps_direction_t d)
         return false; /* CONNECT success must already have been handed off. */
     if (! s->child)
         return false;
-    return d != kHpsUpstream || ! s->upload_stopped;
+    const bool up     = d == kHpsUpstream;
+    line_t    *target = up ? s->child : s->client;
+    return (! up || ! s->upload_stopped) && ! tunnelPayloadPending(target, up) &&
+           sbufGetLength(buf) - sbufGetResidentPrefixLength(buf) <= kTunnelPayloadHandoff &&
+           tunnelPayloadFits(target, up, buf);
 }
 
 /* Only the client or its attached child can enter admission. They use
@@ -290,7 +294,7 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
             hpsFail(s, 503);
             return;
         }
-        if (canRelaySplice(s, d))
+        if (canRelaySplice(s, d, buf))
         {
             /* The other line owns the queued stream write. */
             hpsDeliverPayload(s, d, buf);

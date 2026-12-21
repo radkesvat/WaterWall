@@ -4,7 +4,7 @@
 #include "routed_payload.h"
 
 /* A shared UDP socket cannot pause the kernel receive path for just one
- * peer. Keep only the datagrams waiting for that line's feedback. */
+ * peer. Keep later datagrams while that line's handoff or feedback waits. */
 typedef struct udp_ingress_packet_s
 {
     struct udp_ingress_packet_s *next;
@@ -18,6 +18,7 @@ typedef struct udp_ingress_s
     tunnel_feedback_t     feedback;
     udp_ingress_packet_t *head, *tail;
     buffer_budget_t       budget;
+    bool                  upstream;
 } udp_ingress_t;
 
 static inline udp_ingress_packet_t *udpIngressPop(udp_ingress_t **slot)
@@ -53,12 +54,12 @@ static inline void udpIngressDrop(udp_ingress_t **slot, line_t *line)
 
 /* Retain a whole datagram with its own route or drop the new input.
  * This allowance covers the local wait only. Receiver limits apply on entry. */
-static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, sbuf_t *buf)
+static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf)
 {
-    buffer_budget_cost_t     cost;
+    buffer_budget_cost_t     cost     = bufferbudgetGetCost(buf);
     const routing_context_t *route = &line->routing_context;
     const size_t metadata = sizeof(udp_ingress_packet_t) - sizeof(*route) + routingcontextSnapshotCharge(route);
-    if (! bufferbudgetTryGetCost(buf, &cost) || cost.charge > SIZE_MAX - metadata)
+    if (cost.charge > SIZE_MAX - metadata)
     {
         lineReuseBuffer(line, buf);
         return;
@@ -68,6 +69,7 @@ static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, sbuf_t *bu
     if (queue == NULL)
     {
         queue = memoryAllocateZero(sizeof(*queue));
+        queue->upstream = upstream;
         bufferbudgetInit(&queue->budget, (buffer_budget_cost_t) {2U << 20, 8U << 20});
     }
     if (! bufferbudgetTryAcquire(&queue->budget, cost))
@@ -89,23 +91,20 @@ static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, sbuf_t *bu
 
 static inline void udpIngressArm(udp_ingress_t **slot, line_t *line, void (*run)(void *), void *owner)
 {
-    if (*slot != NULL && ! tunnelAfterFeedback(line, &(*slot)->feedback, run, owner))
+    if (*slot != NULL && ! tunnelAfterPayload(line, (*slot)->upstream, &(*slot)->feedback, run, owner))
         udpIngressDrop(slot, line);
 }
 
 /* False leaves the caller owning a datagram ready to deliver immediately. */
-WW_MUST_USE static inline bool udpIngressDefer(udp_ingress_t **slot, line_t *line, sbuf_t *buf, void (*run)(void *),
-                                               void *owner)
+WW_MUST_USE static inline bool udpIngressDefer(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf,
+                                               void (*run)(void *), void *owner)
 {
-    if (*slot != NULL)
-        udpIngressHold(slot, line, buf);
-    else if (tunnelDispatchHasFeedback(line))
-    {
-        udpIngressHold(slot, line, buf);
-        udpIngressArm(slot, line, run, owner);
-    }
-    else
+    const bool first = *slot == NULL;
+    if (first && ! tunnelDeliveryPending(line, upstream))
         return false;
+    udpIngressHold(slot, line, upstream, buf);
+    if (first)
+        udpIngressArm(slot, line, run, owner);
     return true;
 }
 

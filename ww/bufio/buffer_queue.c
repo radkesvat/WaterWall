@@ -147,9 +147,8 @@ bool bufferqueueTryRebindBudget(buffer_queue_t *self, buffer_budget_t *destinati
 
 static bool bufferqueueTryInsert(buffer_queue_t *self, sbuf_t **b, bool front, buffer_budget_reservation_t *reservation)
 {
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(*b, &cost) || self->total_charge > SIZE_MAX - cost.charge ||
-        self->total_len > SIZE_MAX - cost.bytes)
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(*b);
+    if (self->total_charge > SIZE_MAX - cost.charge || self->total_len > SIZE_MAX - cost.bytes)
         return false;
     if (reservation != NULL)
     {
@@ -225,14 +224,13 @@ static sbuf_t *bufferqueuePop(buffer_queue_t *self, buffer_budget_reservation_t 
     {
         return NULL;
     }
-    sbuf_t      *b      = ww_sbuffer_queue_t_pull_front(&self->q);
-    const size_t charge = sbufGetQueueCharge(b);
-    assert(self->total_len >= sbufGetLength(b) && self->total_charge >= charge);
-    self->total_len -= sbufGetLength(b);
-    self->total_charge -= charge;
+    sbuf_t                    *b    = ww_sbuffer_queue_t_pull_front(&self->q);
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(b);
+    assert(self->total_len >= cost.bytes && self->total_charge >= cost.charge);
+    self->total_len -= cost.bytes;
+    self->total_charge -= cost.charge;
     if (self->budget != NULL)
     {
-        buffer_budget_cost_t cost = {sbufGetLength(b), charge};
         if (reservation != NULL)
             *reservation = (buffer_budget_reservation_t) {self->budget, cost};
         else

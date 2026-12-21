@@ -12,7 +12,7 @@ void bridgeTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     // ReverseClient starts a distinct destination line at this Bridge.
     // User traffic reaches the other Bridge from the listener instead.
-    if (peer->next == l->dispatch_owner)
+    if (peer->next == l->creator)
     {
         if (t->next != NULL)
             tunnelNextUpStreamInit(t, l);

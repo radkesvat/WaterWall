@@ -11,6 +11,7 @@ if(TARGET StreamToPackets)
   waterwall_add_native_executable(streamtopackets_ownership_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/streamtopackets_ownership_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(streamtopackets_ownership_test StreamToPackets)
+  target_compile_definitions(streamtopackets_ownership_test PRIVATE WW_STREAMTOPACKETS_SELECTION_TEST_SEAM=1)
   # Eviction has to keep its "every old-source line is closed" promise even when a
   # worker message cannot be posted, which only an injected rejection can reach.
   target_link_options(streamtopackets_ownership_test PRIVATE
@@ -22,7 +23,7 @@ if(TARGET StreamToPackets)
   add_waterwall_unit_test(
     waterwall.streamtopackets_ownership_unit
     streamtopackets_ownership_test
-    "unit;tunnels;streamtopackets;ownership;affinity;lifetime"
+    "unit;tunnels;streamtopackets;ownership;affinity;lifetime;tsan"
   )
 endif()
 

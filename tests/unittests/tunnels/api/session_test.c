@@ -1044,6 +1044,21 @@ static void pauseFromFirstQueuedReply(void)
     closeLine();
 }
 
+static void blockedReply(void)
+{
+    openLine();
+    tunnelBlockDownstreamPayload(source, line);
+    for (unsigned i = 0; i < 10; ++i)
+        sendNumberedOperation(i, "unlisted");
+    pump();
+    require(writes == 0 && state()->request_count == 9 && state()->input_paused &&
+                tunnelFeedbackPending(&state()->delivery) && ! wloopDeferPending(&state()->continuation),
+            "blocked handoff polled or let the next operation overtake the first reply");
+    tunnelUnblockDownstreamPayload(source, line);
+    expectQueuedResponsesDrained(10, false);
+    closeLine();
+}
+
 static void queuedErrorsContinueAfterResume(void)
 {
     for (unsigned extra_resume = 0; extra_resume < 2; ++extra_resume)
@@ -1611,6 +1626,7 @@ int main(void)
     TEST_RUN_CASE(quietRuntimeRequests);
     TEST_RUN_CASE(pressureAndReentry);
     TEST_RUN_CASE(pauseFromFirstQueuedReply);
+    TEST_RUN_CASE(blockedReply);
     TEST_RUN_CASE(queuedErrorsContinueAfterResume);
     TEST_RUN_CASE(rawBacklogContinuation);
     TEST_RUN_CASE(queuedErrorsContinueAfterAsyncReply);

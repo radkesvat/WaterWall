@@ -40,6 +40,9 @@ typedef struct enet_session_config_s
 
 typedef struct enet_session_callbacks_s
 {
+    /* The endpoint checks its destination before taking a staged buffer.
+     * Terminal output borrows that buffer only to check capacity. */
+    bool (*ready)(void *user, bool wire, unsigned sent, const sbuf_t *terminal);
     /* emit and payload transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -59,6 +62,8 @@ void            enetSessionRetain(enet_session_t *session);
 void            enetSessionRelease(enet_session_t *session);
 /* Start protocol output after the neighbouring Init has safely returned. */
 void enetSessionStart(enet_session_t *session);
+/* Continue a staged batch after a deferred or blocked output. */
+void enetSessionContinue(void *session);
 /* Send takes ownership of application bytes. They are dropped after AppFinish. */
 void enetSessionSend(enet_session_t *session, sbuf_t *payload);
 /* Input takes ownership of one carrier datagram. */

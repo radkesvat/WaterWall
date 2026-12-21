@@ -1,7 +1,7 @@
 /*
  * Covers: line task scheduling.
  * Cases: testShutdownContext, testSuccessfulSubmissions, testSynchronousRefusals,
- * testLineDeathNullAndBufferedSettlement, testParticipantRetirement, testRetirementInTaskBatch,
+ * testLineDeathNullAndBufferedSettlement, testParticipantRetirement, testCancellationInTaskBatch,
  * testTransparentParticipant, testQuiescenceSettlement, testTeardownSettlement, testTaskDuringBacklog,
  * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testRoutedTask CTest:
  * waterwall.line_task_scheduling_unit
@@ -277,7 +277,8 @@ static void probeCancellation(tunnel_t *t, line_t *line, line_task_cancel_reason
         &probe->buffer_was_live_during_cancel, atomicLoadRelaxed(&probe->buffer_releases) == 0, memory_order_relaxed);
     atomicAddExplicit(&probe->cancellations, 1, memory_order_release);
 
-    if (probe->destroy_line_during_cancel && lineIsAlive(line))
+    // Only the two exclusive, synchronous rejection cases request raw disposal.
+    if (probe->destroy_line_during_cancel)
     {
         lineDestroy(line);
     }
@@ -359,10 +360,10 @@ static WTHREAD_ROUTINE(foreignSubmitRoutine)
     require(getWID() == kInvalidWID, "foreign line-task submitter inherited a worker identity");
 
     mutexLock(&submission->gate->mutex);
-    require(submission->gate->open && submission->gate->line != NULL && lineIsAlive(submission->gate->line),
+    require(submission->gate->open && submission->gate->line != NULL,
             "foreign submitter did not hold a synchronized live-line gate");
     line_t *line = submission->gate->line;
-    lineRef(line);
+    lineRetainAllocation(line);
 
     if (submission->kind == kForeignSubmitBufferedDelayed)
     {
@@ -900,29 +901,44 @@ static void triggerTaskRetirement(tunnel_t *owner, line_t *line)
             "first task did not leave the peer retired and owner Finish pending");
 }
 
-static void testRetirementInTaskBatch(line_task_test_env_t *env)
+static void triggerTaskAbort(tunnel_t *owner, line_t *line)
+{
+    // The blocked peer must queue even one byte. Its allocation plus metadata
+    // exceeds the 8 MiB directional charge limit, requesting forced cleanup.
+    sbuf_t *buf = sbufCreate(8U << 20);
+    sbufSetLength(buf, 1);
+    sbufGetMutablePtr(buf)[0] = 0;
+    tunnelNextUpStreamPayload(owner, line, buf);
+    require(line->aborting && lineIsAlive(line) && lineTunnelIsAttached(line, owner->next) &&
+                ! lineCanStartWork(line, owner->next),
+            "overflow did not close admission before retiring the attached peer");
+}
+
+static void testCancellationInTaskBatch(line_task_test_env_t *env, line_task_cancel_reason_e reason)
 {
     line_task_probe_t probe;
     probeReset(&probe);
+    const bool aborting             = reason == kLineTaskCancelLineAborting;
     tunnel_t *owner                = probeTunnelCreate(&probe);
     tunnel_t *peer                 = probeTunnelCreate(&probe);
     peer->fnPauseU                 = retireTaskPeer;
-    line_t                   *line = createManagedLine(owner, NULL, peer, acceptWhileActive);
+    line_t *line = createManagedLine(owner, NULL, peer, aborting ? tunnelBlockUpstreamPayload : acceptWhileActive);
     tracked_buffer_lifetime_t lifetime;
     sbuf_t                   *buf = createTrackedPooledBuffer(line, &probe, &lifetime);
 
-    // Observer, creator, queued Finish and the second task. The first
+    // Observer, creator, queued Finish or abort and the second task. The first
     // scheduler hold is gone before cancellation in this same wake.
     probe.expected_cancel_refcount = 4;
-    require(lineScheduleTask(line, triggerTaskRetirement, owner, NULL) == kLineTaskSubmitAcceptedAsync &&
+    const LineTaskFnNoBuf trigger  = aborting ? triggerTaskAbort : triggerTaskRetirement;
+    require(lineScheduleTask(line, trigger, owner, NULL) == kLineTaskSubmitAcceptedAsync &&
                 lineScheduleTaskWithBuf(line, probeTaskWithBuf, peer, buf, probeCancellation) ==
                     kLineTaskSubmitAcceptedAsync,
             "same-wake task pair refused");
     require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "could not service task pair");
-    requireCancelDisposition(&probe, kLineTaskCancelTunnelRetired, "task missed retirement on the live line");
+    requireCancelDisposition(&probe, reason, "task missed cancellation on the live line");
     require(atomicLoadRelaxed(&probe.buffer_was_live_during_cancel) && atomicLoadRelaxed(&probe.buffer_releases) == 1 &&
                 ! lineIsAlive(line),
-            "same-wake cancellation lost its buffer or delayed Finish");
+            "same-wake cancellation lost its buffer or delayed cleanup");
     twfReleaseObservedLine(line);
     twfChainDestroy(owner->chain);
     tunnelDestroy(peer);
@@ -1246,7 +1262,8 @@ int main(void)
     testLineDeathNullAndBufferedSettlement(&env);
     testParticipantRetirement(&env, false);
     testParticipantRetirement(&env, true);
-    testRetirementInTaskBatch(&env);
+    testCancellationInTaskBatch(&env, kLineTaskCancelTunnelRetired);
+    testCancellationInTaskBatch(&env, kLineTaskCancelLineAborting);
     testTransparentParticipant(&env, false);
     testTransparentParticipant(&env, true);
     testTaskDuringBacklog(&env);

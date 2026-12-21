@@ -116,7 +116,7 @@ typedef struct realityserver_lstate_s
     /* Only the owned visitor participates in this worker's inventory. */
     struct realityserver_lstate_s              *visitor_next;
     struct realityserver_lstate_s             **visitor_link;
-    wloop_deferred_t                            cover_resume;
+    tunnel_feedback_t                           cover_resume;
     buffer_stream_t                             read_stream;
     realityserver_tls_parser_t                  client_hello_parser;
     realityserver_tls_parser_t                  server_hello_parser;

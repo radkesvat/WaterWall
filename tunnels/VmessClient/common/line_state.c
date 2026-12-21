@@ -20,6 +20,7 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
         atomicDecU64Relaxed(ls->kind == kVmessClientLineKindUdpCarrier ? &ts->stats.active_carriers
                                                                        : &ts->stats.active_applications);
     }
+    tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     if (wloopDeferPending(&ls->due_wake))
@@ -32,7 +33,7 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
         lineReuseBuffer(ls->line, ls->receive_head);
     bufferbudgetReservationRelease(&ls->input_reservation);
     vmessRecordReaderDestroy(&ls->record_reader);
-    bufferbudgetRelease(&ls->downstream_budget, (buffer_budget_cost_t) {.bytes = ls->header_filled});
+    bufferbudgetReleaseBytes(&ls->downstream_budget, ls->header_filled);
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->upstream_budget);
     bufferbudgetAssertEmpty(&ls->downstream_budget);

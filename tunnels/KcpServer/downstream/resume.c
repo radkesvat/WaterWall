@@ -1,14 +1,19 @@
 #include "structure.h"
 
+static void resumeCarrier(void *user)
+{
+    kcpserver_session_t *session = user;
+    kcpserverSetCarrierReadHold(session, false);
+    sessionOutputResume(&session->output, session->service);
+    if (session->carrier->carrier_read_holds == 0)
+        kcpserverRelayToCarrier(session->carrier, tunnelPrevDownStreamResume);
+}
+
 void kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     if (ls->session->service != l)
         return;
-    kcpserverSetCarrierReadHold(ls->session, false);
-    if (ls->carrier->carrier_read_holds == 0)
-    {
-        kcpserverRelayToCarrier(ls->carrier, tunnelPrevDownStreamResume);
-    }
+    sessionOutputAllowReads(&ls->session->output, ls->carrier->line, l, resumeCarrier, ls->session);
 }

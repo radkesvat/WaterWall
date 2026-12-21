@@ -70,6 +70,8 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnInitU    = &tlsserverTunnelUpStreamInit;
     t->fnFinU     = &tlsserverTunnelUpStreamFinish;
     t->fnPayloadU = &tlsserverTunnelUpStreamPayload;
+    t->fnPauseD   = tlsserverTunnelDownStreamPause;
+    t->fnResumeD  = tlsserverTunnelDownStreamResume;
     t->fnPauseU   = &tlsserverTunnelUpStreamPause;
     t->fnResumeU  = &tlsserverTunnelUpStreamResume;
     t->fnEstD     = &tlsserverTunnelDownStreamEst;

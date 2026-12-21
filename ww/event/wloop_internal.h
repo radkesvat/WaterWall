@@ -14,7 +14,7 @@ enum
     kNioReadDropped = -2
 };
 
-/* Internal non-owning posts require a live destination loop through submission. */
+/* Both posts copy a non-null event and require a live destination loop through submission. */
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev);
 /* Cleanup roots accepted here are drained before the worker publishes Quiesced. */
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev);
@@ -28,19 +28,20 @@ void wloopDispatchWakeup(wloop_t *loop);
 wevent_t wioMakeDeferredEvent(const wio_t *io, wevent_cb cb);
 wio_t   *wioResolveDeferredEvent(const wevent_t *ev);
 
-/* Requires a valid WIO. The wake transport remains admissible while normal work closes. */
-bool wloopIOIsControl(const wio_t *io);
-void wloopRetireWakeReader(wio_t *io);
+/* Recognize the loop's wake reader, including during initial read registration. */
+bool wloopIOIsWakeReader(const wio_t *io);
 
 typedef void (*wloop_callback_root_cb)(void *context);
 
 /* Keep the target loop alive through exit. Nested callbacks restore the
- * caller's exact authority. Only the outer return can settle closes and
- * a control-only exit cannot start normal service. Context may be NULL. */
-bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
+ * caller's exact authority. Only the outer return can run the dispatcher and
+ * a control-only exit cannot start normal service. Context may be NULL.
+ * The caller must establish open admission on the target loop before
+ * invoking a normal callback, including a synchronous write callback. */
+void wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context);
 /* Require a valid WIO. A NULL write callback is an ordinary no-op. */
-bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
+void wloopInvokeWriteCallback(wio_t *io);
 
 /* A synchronous write, direct traversal or cleanup can outlive a nested
  * callback. Save its loop independently of anything the callback can free. */

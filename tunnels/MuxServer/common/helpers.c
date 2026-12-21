@@ -1,9 +1,8 @@
-#include "MuxServer/parent.h"
+#include "structure.h"
 
 #include "loggers/network_logger.h"
 
 static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stopping);
-static void muxserverDeferChild(tunnel_t *t, muxserver_worker_state_t *worker_state, muxserver_lstate_t *child);
 
 static uint64_t muxserverMemoryAdmissionPack(uint64_t generation, bool closed)
 {
@@ -181,7 +180,7 @@ static void muxserverFinishOwnedChild(tunnel_t *t, line_t *child_l, bool notify_
     muxserver_lstate_t *child = lineGetState(child_l, t);
     /* A received Finish can win while a local request waits behind Init.
      * Its detached child must no longer consult the parent's CID index. */
-    child->close_state = kMuxServerChildCloseLocalPending;
+    child->close_state = kMuxChildCloseLocalPending;
     if (! notify_child_next)
     {
         muxserverReleaseChild(t, child_l);
@@ -193,14 +192,10 @@ static void muxserverFinishOwnedChild(tunnel_t *t, line_t *child_l, bool notify_
     --worker_state->close_depth;
 }
 
-static void muxserverCloseShutdownChild(tunnel_t *t, muxserver_lstate_t *parent_ls, muxserver_lstate_t *child_ls,
-                                        bool notify_child_next)
+static void muxserverCloseShutdownChild(tunnel_t *t, muxserver_lstate_t *child_ls, bool notify_child_next)
 {
     line_t *child_l = child_ls->l;
-    if (parent_ls->parent_state->credit != NULL)
-        muxCreditDetach(parent_ls->parent_state->credit, child_ls->connection_id, false);
-    muxserverLeaveConnection(child_ls);
-    muxserverReleaseParentInputForChildClose(parent_ls, child_ls);
+    muxDetachChild(child_ls, false);
     muxserverFinishOwnedChild(t, child_l, notify_child_next);
 }
 
@@ -243,9 +238,9 @@ static void muxserverOnChildIdleExpire(local_idle_item_t *item)
              (unsigned int) wid);
     }
 
-    if (child_ls->close_state == kMuxServerChildCloseLocalPending ||
-        child_ls->close_state == kMuxServerChildCloseParentGonePending ||
-        child_ls->close_state == kMuxServerChildCloseParentGoneDraining)
+    if (child_ls->close_state == kMuxChildCloseLocalPending ||
+        child_ls->close_state == kMuxChildCloseParentGonePending ||
+        child_ls->close_state == kMuxChildCloseParentGoneDraining)
     {
         muxserverAbortDetachedChild(t, child_l, child_ls, true);
         return;
@@ -255,7 +250,7 @@ static void muxserverOnChildIdleExpire(local_idle_item_t *item)
     assert(parent_ls != NULL);
     if (drain_expiry)
     {
-        muxserverCloseShutdownChild(t, parent_ls, child_ls, true);
+        muxserverCloseShutdownChild(t, child_ls, true);
         return;
     }
     muxserverCloseChildKeepParent(t, parent_ls->l, parent_ls, child_ls, true);
@@ -304,116 +299,6 @@ void muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls)
         worker_state->child_idle_table, child_ls->child_idle_item, ts->active_child_idle_timeout_ms);
 }
 
-/* Owner-worker registry. The local reason is membership, not an emitted Pause. */
-static void muxserverAddLocalHold(muxserver_lstate_t *child)
-{
-    if (child->child_flow.parent_write_paused)
-        return;
-    assert(child->parent != NULL && child->close_state == kMuxServerChildCloseOpen);
-    muxHoldAdd(&child->parent->parent_state->local_holds, &child->child_flow);
-}
-
-static void muxserverRemoveLocalHold(muxserver_lstate_t *child)
-{
-    if (! child->child_flow.parent_write_paused)
-        return;
-    assert(child->parent != NULL);
-    muxHoldRemove(&child->parent->parent_state->local_holds, &child->child_flow);
-}
-
-void muxserverJoinConnection(muxserver_lstate_t *parent, muxserver_lstate_t *child)
-{
-    assert(child != NULL && parent != NULL && child->is_child && (parent->is_child == false));
-    if (UNLIKELY(parent->parent_state == NULL || parent->children_count == UINT32_MAX ||
-                 muxserverFindChildByConnectionId(parent, child->connection_id) != NULL))
-    {
-        LOGF("MuxServer: duplicate CID insertion or parent child-count overflow");
-        abortProgramNow(1);
-    }
-    if (UNLIKELY(
-            ! muxserver_child_map_t_insert(&parent->parent_state->child_map, child->connection_id, child).inserted))
-    {
-        LOGF("MuxServer: failed to publish child CID index entry");
-        abortProgramNow(1);
-    }
-    assert(bufferqueueGetEntryCount(&child->pending_child_data) == 0);
-    bufferqueueAttachBudget(&child->pending_child_data, &parent->parent_state->child_queue_budget);
-    child->parent = parent;
-
-    child->child_next = parent->child_next;
-    child->child_prev = NULL;
-
-    if (parent->child_next != NULL)
-    {
-        parent->child_next->child_prev = child;
-    }
-
-    parent->child_next = child;
-
-    parent->children_count++;
-    if (parent->parent_state->credit != NULL)
-        muxCreditAttach(parent->parent_state->credit,
-                        child->connection_id,
-                        child->l,
-                        &child->child_flow,
-                        &child->pending_child_data);
-}
-
-void muxserverLeaveConnection(muxserver_lstate_t *child)
-{
-    if (UNLIKELY(child == NULL || ! child->is_child || child->parent == NULL))
-    {
-        LOGF("MuxServer: attempted to unlink a child without a live parent link");
-        abortProgramNow(1);
-    }
-
-    muxserver_lstate_t        *parent = child->parent;
-    muxserver_child_map_t_iter indexed =
-        muxserver_child_map_t_find(&parent->parent_state->child_map, child->connection_id);
-    if (UNLIKELY(indexed.ref == muxserver_child_map_t_end(&parent->parent_state->child_map).ref ||
-                 indexed.ref->second != child))
-    {
-        LOGF("MuxServer: child CID index disagrees with ownership list");
-        abortProgramNow(1);
-    }
-    muxserver_child_map_t_erase_at(&parent->parent_state->child_map, indexed);
-    if (parent->parent_state->output.writer == child->l)
-        parent->parent_state->output.writer = NULL;
-    muxserverRemoveLocalHold(child);
-
-    if (child->child_prev != NULL)
-    {
-        child->child_prev->child_next = child->child_next;
-    }
-    else
-    {
-        child->parent->child_next = child->child_next;
-    }
-
-    if (child->child_next != NULL)
-    {
-        child->child_next->child_prev = child->child_prev;
-    }
-
-    if (UNLIKELY(child->parent->children_count == 0))
-    {
-        LOGF("MuxServer: parent child-count underflow");
-        abortProgramNow(1);
-    }
-    child->parent->children_count--;
-
-    child->parent     = NULL;
-    child->child_prev = NULL;
-    child->child_next = NULL;
-}
-
-muxserver_lstate_t *muxserverFindChildByConnectionId(muxserver_lstate_t *parent, mux_cid_t cid)
-{
-    assert(parent != NULL && ! parent->is_child && parent->parent_state != NULL);
-    muxserver_child_map_t_iter found = muxserver_child_map_t_find(&parent->parent_state->child_map, cid);
-    return found.ref == muxserver_child_map_t_end(&parent->parent_state->child_map).ref ? NULL : found.ref->second;
-}
-
 typedef struct muxserver_parent_stats_s
 {
     uint32_t parent_write_paused;
@@ -443,7 +328,7 @@ static void muxserverCollectParentStats(muxserver_lstate_t *parent_ls, muxserver
         {
             stats->child_write_paused++;
         }
-        if (child_ls->close_state == kMuxServerChildClosePeerDraining)
+        if (child_ls->close_state == kMuxChildClosePeerDraining)
         {
             stats->children_close_pending++;
         }
@@ -488,7 +373,7 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
          bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
          splicestreamCharge(parent_ls->parent_state->read_stream),
          (size_t) bufferqueueGetLength(&output->pending),
-         output->charge,
+         bufferqueueGetCharge(&output->pending),
          (size_t) bufferqueueGetEntryCount(&output->pending),
          boolToYesNo(output->transport_paused),
          boolToYesNo(output->sources_throttled),
@@ -496,9 +381,9 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
          stats.peer_flow_paused,
          (unsigned long long) muxParentOutputThrottleMS(output, now_us),
          (unsigned long long) (output->last_throttle_us / 1000),
-         ts->parent_write_pause_threshold,
-         ts->parent_write_resume_threshold,
-         ts->parent_write_limit,
+         ts->limits.parent_write_pause_threshold,
+         ts->limits.parent_write_resume_threshold,
+         ts->limits.parent_write_limit,
          muxFlowControlName(ts->flow_control),
          (unsigned) ts->flow_control,
          muxSelectorSourceName(ts->selector_source),
@@ -540,34 +425,31 @@ static void muxserverCloseChildKeepParentImpl(tunnel_t *t, line_t *parent_l, mux
 {
     if (muxserverAdmissionClosedOnWorker(worker_state))
     {
-        muxserverCloseShutdownChild(t, parent_ls, child_ls, notify_child_next);
+        muxserverCloseShutdownChild(t, child_ls, notify_child_next);
         return;
     }
 
     line_t         *child_l     = child_ls->l;
     const mux_cid_t cid         = child_ls->connection_id;
-    const bool      notify_peer = child_ls->close_state == kMuxServerChildCloseOpen;
+    const bool      notify_peer = child_ls->close_state == kMuxChildCloseOpen;
 
     /* A Credit Mux session owns accepted outgoing bytes beyond the exact child lifetime.
      * The engine has already marked any peer terminal before calling us. */
-    if (parent_ls->parent_state->credit != NULL)
-        muxCreditDetach(parent_ls->parent_state->credit, cid, notify_child_next);
-    muxserverLeaveConnection(child_ls);
-    muxserverReleaseParentInputForChildClose(parent_ls, child_ls);
+    muxDetachChild(child_ls, notify_child_next);
 
     if (notify_child_next && worker_state->close_depth > 1)
     {
         /* Retire routing now. The nested local close starts after the active
          * close returns, unless this child's next side closes it first. */
-        child_ls->close_state = kMuxServerChildCloseLocalPending;
-        muxserverDeferChild(t, worker_state, child_ls);
+        child_ls->close_state = kMuxChildCloseLocalPending;
+        muxserverDeferChild(t, child_ls);
     }
     else
     {
         muxserverFinishOwnedChild(t, child_l, notify_child_next);
     }
 
-    if (! notify_peer || muxserverOutputParent(t, parent_l) == NULL)
+    if (! notify_peer || muxOutputParent(t, parent_l) == NULL)
         return;
 
     if (parent_ls->parent_state->credit != NULL)
@@ -576,7 +458,7 @@ static void muxserverCloseChildKeepParentImpl(tunnel_t *t, line_t *parent_l, mux
         return;
     }
 
-    discard muxserverReactiveSendClose(t, parent_l, cid);
+    discard muxReactiveSendClose(t, parent_l, cid, true);
 }
 
 void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
@@ -590,29 +472,11 @@ void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lsta
     lineUnref(parent_l);
 }
 
-void muxserverReleaseParentInputForChildClose(muxserver_lstate_t *parent_ls, muxserver_lstate_t *child_ls)
+void muxserverDeferChild(tunnel_t *t, muxserver_lstate_t *child)
 {
-    assert(child_ls->pending_child_data.budget == &parent_ls->parent_state->child_queue_budget);
-    discard parent_ls;
-    bufferqueueDestroy(&child_ls->pending_child_data);
-}
-
-static void muxserverDeferChild(tunnel_t *t, muxserver_worker_state_t *worker_state, muxserver_lstate_t *child)
-{
+    muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, child->l);
     muxDeferredCloseAdd(&worker_state->deferred_closes, &child->deferred_close, child->l);
     muxDeferredClosesSchedule(&worker_state->deferred_closes, t, lineGetWID(child->l), muxserverRunDeferredClose);
-}
-
-/* The next queued write and an ordered peer Close must both wait for
- * feedback from the last handoff. One worker wake covers all siblings. */
-bool muxserverWaitForChildFeedback(tunnel_t *t, muxserver_lstate_t *child)
-{
-    if (child->paused ||
-        (bufferqueueGetEntryCount(&child->pending_child_data) == 0 && ! tunnelDispatchHasFeedback(child->l)) ||
-        tunnelDispatchCanStartBatch(child->l))
-        return false;
-    muxserverDeferChild(t, muxserverGetWorkerState(t, child->l), child);
-    return true;
 }
 
 bool muxserverDeferChildDelivery(tunnel_t *t, muxserver_lstate_t *child)
@@ -622,23 +486,23 @@ bool muxserverDeferChildDelivery(tunnel_t *t, muxserver_lstate_t *child)
     muxserver_worker_state_t *worker = muxserverGetWorkerState(t, child->l);
     if (worker->close_depth == 0)
         return false;
-    muxserverDeferChild(t, worker, child);
+    muxserverDeferChild(t, child);
     return true;
 }
 
-static void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child)
+void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child)
 {
     muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, child->l);
-    const bool                child_open   = child->close_state == kMuxServerChildCloseOpen;
+    const bool                child_open   = child->close_state == kMuxChildCloseOpen;
     if (muxserverAdmissionClosedOnWorker(worker_state) || child->deferred_close.line != NULL ||
-        child->close_state == kMuxServerChildCloseParentGonePending)
+        child->close_state == kMuxChildCloseParentGonePending)
         return;
     if (worker_state->close_depth != 0 && ! child->child_flow.source_starting &&
         muxChildSourcePaused(&child->child_flow, child_open) != child->child_flow.source_pause_notified)
     {
         /* A Close frame can cross the output gate and pause a sibling whose
          * receiver calls back through the same parent. Keep the holds in place. */
-        muxserverDeferChild(t, worker_state, child);
+        muxserverDeferChild(t, child);
         return;
     }
     muxChildFlowSync(t,
@@ -649,34 +513,6 @@ static void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child)
                      kMuxChildrenTowardNext);
 }
 
-/* The decoder, writer or output pump already pins the parent through
- * pressure fanout. Recheck the association before continuing. */
-bool muxserverPauseChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child, bool peer_flow,
-                               bool parent_write)
-{
-    if (peer_flow)
-        child->child_flow.peer_flow_paused = true;
-    if (parent_write && child->parent != NULL && child->close_state == kMuxServerChildCloseOpen)
-        muxserverAddLocalHold(child);
-    muxserverSyncChildSource(t, child);
-    return muxserverOutputParent(t, parent_l) != NULL;
-}
-
-bool muxserverResumeChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child, bool peer_flow,
-                                bool parent_write)
-{
-    if (peer_flow)
-        child->child_flow.peer_flow_paused = false;
-    if (parent_write)
-        muxserverRemoveLocalHold(child);
-    /* Peer Resume may arrive before aggregate fanout reaches this child. */
-    if (child->parent != NULL && child->close_state == kMuxServerChildCloseOpen &&
-        child->parent->parent_state->output.sources_throttled)
-        muxserverAddLocalHold(child);
-    muxserverSyncChildSource(t, child);
-    return muxserverOutputParent(t, parent_l) != NULL;
-}
-
 void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
 {
     muxserver_lstate_t *child    = lineGetState(child_l, t);
@@ -684,7 +520,7 @@ void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
      * has to run, including any output, pressure or rejection it produces. */
     if (linePendingDispatchCount(child_l) != 0)
     {
-        muxserverDeferChild(t, muxserverGetWorkerState(t, child_l), child);
+        muxserverDeferChild(t, child);
         return;
     }
     if (child->parent != NULL && child->parent->parent_state->credit != NULL)
@@ -699,26 +535,25 @@ void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
         lineRef(parent_l);
         /* Still defer this child's notification while the pump settles an
          * already-low aggregate latch and other ready children. */
-        muxserverReactiveDrain(t, parent_l);
+        muxReactiveDrain(t, parent_l);
     }
     if (lineCanStartWork(child_l, t))
     {
         child->child_flow.source_starting = false;
-        const bool attached =
-            parent_l && muxserverParentActive(t, parent_l) && child->parent == lineGetState(parent_l, t);
-        if (child->close_state == kMuxServerChildCloseOpen && attached)
+        const bool attached = parent_l && muxParentActive(t, parent_l) && child->parent == lineGetState(parent_l, t);
+        if (child->close_state == kMuxChildCloseOpen && attached)
         {
             if (child->parent->parent_state->output.sources_throttled)
-                muxserverAddLocalHold(child);
-            else if (muxserverLocalReleaseReady(t, parent_l))
-                muxserverRemoveLocalHold(child);
+                muxAddLocalHold(child);
+            else if (muxLocalReleaseReady(t, parent_l))
+                muxRemoveLocalHold(child);
         }
-        if (attached || child->close_state != kMuxServerChildCloseOpen)
+        if (attached || child->close_state != kMuxChildCloseOpen)
             muxserverSyncChildSource(t, child);
     }
     if (parent_l)
     {
-        muxserverReactiveDrain(t, parent_l);
+        muxReactiveDrain(t, parent_l);
         lineUnref(parent_l);
     }
 }
@@ -742,8 +577,8 @@ static void muxserverRegisterDetachedChild(tunnel_t *t, line_t *child_l, muxserv
     muxserver_detached_registry_t *registry = muxserverGetDetachedRegistry(t, child_l);
 
     assert(child_ls->parent == NULL);
-    assert(child_ls->close_state == kMuxServerChildCloseParentGonePending ||
-           child_ls->close_state == kMuxServerChildCloseParentGoneDraining);
+    assert(child_ls->close_state == kMuxChildCloseParentGonePending ||
+           child_ls->close_state == kMuxChildCloseParentGoneDraining);
     if (UNLIKELY(! bufferqueueTryRebindBudget(&child_ls->pending_child_data, &registry->queue_budget)))
     {
         LOGF("MuxServer: detached retained queue accounting overflow");
@@ -830,28 +665,6 @@ static void muxserverReleaseBlockedQuota(muxserver_detached_registry_t *registry
     registry->blocked_charge -= charge;
 }
 
-muxserver_child_drain_result_t muxserverDrainDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls)
-{
-    muxserver_tstate_t *ts = tunnelGetState(t);
-    assert(child_ls->close_state == kMuxServerChildCloseParentGoneDraining);
-    assert(child_ls->parent == NULL);
-    assert(child_ls->detached_registered);
-    if (child_ls->paused || muxserverWaitForChildFeedback(t, child_ls))
-        return kMuxServerChildDrainBlocked;
-    while (bufferqueueGetEntryCount(&child_ls->pending_child_data) > 0)
-    {
-        sbuf_t *buf = muxDetachedQueuePop(&ts->memory_budget, &child_ls->pending_child_data);
-
-        // A nonempty drain runs only in the deferred child callback.
-        // Reverse Finish and pressure wait for the captured batch to return.
-        tunnelNextUpStreamPayload(t, child_l, buf);
-        if (muxserverWaitForChildFeedback(t, child_ls))
-            return kMuxServerChildDrainBlocked;
-    }
-
-    return kMuxServerChildDrainReadyToFinish;
-}
-
 void muxserverFinalizeDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls)
 {
     assert(! child_ls->paused);
@@ -879,19 +692,17 @@ static void muxserverFinalizeAttachedPeerClose(tunnel_t *t, muxserver_lstate_t *
 {
     line_t *child_l = child_ls->l;
 
-    assert(child_ls->close_state == kMuxServerChildClosePeerDraining);
+    assert(child_ls->close_state == kMuxChildClosePeerDraining);
     assert(! child_ls->paused);
     assert(bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0);
 
-    muxserverReleaseParentInputForChildClose(child_ls->parent, child_ls);
-    muxserverLeaveConnection(child_ls);
+    muxDetachChild(child_ls, false);
     muxserverFinishOwnedChild(t, child_l, true);
 }
 
-bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
-                               muxserver_lstate_t *child_ls)
+bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child_ls)
 {
-    assert(child_ls->close_state == kMuxServerChildClosePeerDraining);
+    assert(child_ls->close_state == kMuxChildClosePeerDraining);
     if (child_ls->deferred_close.line != NULL)
         return true;
 
@@ -899,17 +710,16 @@ bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t
     muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, child_l);
     if (worker_state->close_depth != 0)
     {
-        muxserverDeferChild(t, worker_state, child_ls);
+        muxserverDeferChild(t, child_ls);
         return true;
     }
 
     lineRef(parent_l);
     ++worker_state->close_depth;
-    const muxserver_child_drain_result_t result =
-        muxserverDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
-    if (result == kMuxServerChildDrainReadyToFinish)
+    const mux_child_drain_result_t result = muxDrainChild(child_ls, NULL);
+    if (result == kMuxChildDrainReadyToFinish)
         muxserverFinalizeAttachedPeerClose(t, child_ls);
-    else if (result == kMuxServerChildDrainBlocked)
+    else if (result == kMuxChildDrainBlocked)
         muxChildFlowSync(t,
                          child_l,
                          &child_ls->child_flow,
@@ -918,26 +728,16 @@ bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t
                          kMuxChildrenTowardNext);
 
     --worker_state->close_depth;
-    const bool parent_alive = muxserverOutputParent(t, parent_l) != NULL;
+    const bool parent_alive = muxOutputParent(t, parent_l) != NULL;
     lineUnref(parent_l);
     return parent_alive;
-}
-
-bool muxserverBeginPeerCloseDrain(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
-                                  muxserver_lstate_t *child_ls)
-{
-    discard ts;
-    assert(child_ls->close_state == kMuxServerChildCloseOpen);
-    muxserverRemoveLocalHold(child_ls);
-    child_ls->close_state = kMuxServerChildClosePeerDraining;
-    return muxserverAdvancePeerClose(t, parent_l, parent_ls, child_ls);
 }
 
 void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused)
 {
     assert(child->parent == NULL);
-    assert(child->close_state == kMuxServerChildCloseParentGonePending ||
-           child->close_state == kMuxServerChildCloseParentGoneDraining);
+    assert(child->close_state == kMuxChildCloseParentGonePending ||
+           child->close_state == kMuxChildCloseParentGoneDraining);
     const bool already_blocked = child->detached_registered && child->paused;
     child->paused              = paused;
     if (paused == already_blocked)
@@ -948,7 +748,7 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
     if (! paused)
     {
         muxserverReleaseBlockedQuota(registry, child);
-        if (child->close_state == kMuxServerChildCloseParentGonePending)
+        if (child->close_state == kMuxChildCloseParentGonePending)
             muxserverRemoveDetachedChild(t, child->l, child, &worker->pending_close_budget);
         return;
     }
@@ -957,10 +757,10 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
      * blocked siblings count against admission, including before their deferred turn. */
     muxserver_tstate_t *ts     = tunnelGetState(t);
     const size_t        charge = bufferqueueGetCharge(&child->pending_child_data);
-    if ((ts->detached_child_limit != kMuxDetachedLimitUnlimited &&
-         registry->blocked_count >= ts->detached_child_limit - 1U) ||
-        (ts->detached_buffer_limit != kMuxDetachedLimitUnlimited &&
-         muxQueueChargeWouldReachLimit(registry->blocked_charge, charge, ts->detached_buffer_limit)))
+    if ((ts->limits.detached_child_limit != kMuxDetachedLimitUnlimited &&
+         registry->blocked_count >= ts->limits.detached_child_limit - 1U) ||
+        (ts->limits.detached_buffer_limit != kMuxDetachedLimitUnlimited &&
+         muxQueueChargeWouldReachLimit(registry->blocked_charge, charge, ts->limits.detached_buffer_limit)))
     {
         LOGW("MuxServer: aborting detached child cid %u at worker backlog limit "
              "(child-retained-charge=%zu existing-blocked-children=%u existing-blocked-charge=%zu "
@@ -969,16 +769,16 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
              charge,
              registry->blocked_count,
              registry->blocked_charge,
-             ts->detached_child_limit,
-             ts->detached_buffer_limit);
-        const bool draining = child->close_state == kMuxServerChildCloseParentGoneDraining;
+             ts->limits.detached_child_limit,
+             ts->limits.detached_buffer_limit);
+        const bool draining = child->close_state == kMuxChildCloseParentGoneDraining;
         if (child->detached_registered)
             muxserverRemoveDetachedChild(t, child->l, child, NULL);
         else
             muxDetachedQueueDestroy(&ts->memory_budget, &child->pending_child_data);
-        child->close_state = kMuxServerChildCloseLocalPending;
+        child->close_state = kMuxChildCloseLocalPending;
         if (draining)
-            muxserverDeferChild(t, worker, child);
+            muxserverDeferChild(t, child);
         return;
     }
     if (! child->detached_registered)
@@ -993,7 +793,7 @@ static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stoppin
     muxserver_lstate_t *child = lineGetState(child_l, t);
     assert(lineIsAlive(child_l) && child->is_child && child->l == child_l);
 
-    if (child->close_state == kMuxServerChildCloseLocalPending || (stopping && child->parent == NULL))
+    if (child->close_state == kMuxChildCloseLocalPending || (stopping && child->parent == NULL))
     {
         muxserverAbortDetachedChild(t, child_l, child, true);
         return;
@@ -1002,7 +802,7 @@ static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stoppin
         return; // The idle inventory owns shutdown of still-attached children.
     if (child->child_flow.source_starting)
     {
-        if (child->close_state == kMuxServerChildCloseOpen)
+        if (child->close_state == kMuxChildCloseOpen)
         {
             muxserverChildSourceStarted(t, child_l);
             if (! lineCanStartWork(child_l, t) || child->deferred_close.line != NULL)
@@ -1011,20 +811,20 @@ static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stoppin
         else
             child->child_flow.source_starting = false;
     }
-    if (child->close_state == kMuxServerChildClosePeerDraining)
+    if (child->close_state == kMuxChildClosePeerDraining)
     {
         muxserver_lstate_t *parent = child->parent;
-        discard             muxserverAdvancePeerClose(t, parent->l, parent, child);
+        discard             muxserverAdvancePeerClose(t, parent->l, child);
         return;
     }
-    if (child->close_state == kMuxServerChildCloseParentGonePending)
+    if (child->close_state == kMuxChildCloseParentGonePending)
     {
         if (! child->detached_registered)
             muxserverRegisterDetachedChild(t, child_l, child);
-        child->close_state = kMuxServerChildCloseParentGoneDraining;
+        child->close_state = kMuxChildCloseParentGoneDraining;
     }
 
-    if (child->close_state == kMuxServerChildCloseParentGoneDraining)
+    if (child->close_state == kMuxChildCloseParentGoneDraining)
     {
         /* A reverse Pause waits for this callback to return. The
          * delivery helper can finish the child locally, so return there. */
@@ -1037,7 +837,7 @@ static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stoppin
 
     /* A reverse response waits for the enclosing deferred batch. Source
      * synchronization may itself publish a later owner turn. */
-    assert(child->close_state == kMuxServerChildCloseOpen);
+    assert(child->close_state == kMuxChildCloseOpen);
     muxserverSyncChildSource(t, child);
     if (! child->paused && child->deferred_close.line == NULL)
     {
@@ -1067,11 +867,10 @@ static void muxserverReleaseParent(tunnel_t *t, line_t *parent_l)
     while (parent->child_next != NULL)
     {
         muxserver_lstate_t *child = parent->child_next;
-        assert(child->close_state == kMuxServerChildCloseOpen ||
-               child->close_state == kMuxServerChildClosePeerDraining);
+        assert(child->close_state == kMuxChildCloseOpen || child->close_state == kMuxChildClosePeerDraining);
         muxDeferredCloseRemove(&worker_state->deferred_closes, &child->deferred_close);
-        muxserverLeaveConnection(child);
-        child->close_state = kMuxServerChildCloseParentGonePending;
+        muxLeaveConnection(child);
+        child->close_state = kMuxChildCloseParentGonePending;
         if (child->paused)
             muxserverSetDetachedPaused(t, child, true);
         else if (UNLIKELY(

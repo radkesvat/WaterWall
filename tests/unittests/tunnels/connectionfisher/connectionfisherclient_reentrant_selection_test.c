@@ -564,6 +564,55 @@ static void testPressureReentry(void)
     }
 }
 
+static void testBlockedWinner(void)
+{
+    twfSetCase("Fisher parks replay while the winner holds a delivery without sending Pause");
+    for (unsigned count = 1; count <= 2; ++count)
+    {
+        setup();
+        start();
+        sendInput("A");
+        if (count == 2)
+            sendInput("B");
+        line_t *winner = f.child[kWinner];
+        reply(winner, "FISH!");
+        tunnelBlockUpstreamPayload(f.next, winner);
+        turn();
+        turn();
+        twfRequire(tunnelPayloadPending(winner, true) && ! tunnelDispatchHasFeedback(winner) &&
+                       ! wloopDeferPending(&state(winner)->wake) && f.resume == 0 && f.sent_count == 0 &&
+                       bufferqueueGetEntryCount(&state(f.main)->pending_up) == count - 1,
+                   "blocked handoff resumed the source, popped a suffix or polled");
+        tunnelUnblockUpstreamPayload(f.next, winner);
+        turn();
+        twfRequire(f.resume == 1 && stringCompare(f.sent, count == 1 ? "A" : "AB") == 0,
+                   "winner failed to restart when the parked delivery settled");
+        teardown();
+    }
+}
+
+static void testDetachedParkedWinner(void)
+{
+    twfSetCase("Fisher retains its parked final upload across an orderly source Finish");
+    setup();
+    start();
+    sendInput("A");
+    line_t *winner = f.child[kWinner];
+    reply(winner, "FISH!");
+    tunnelBlockUpstreamPayload(f.next, winner);
+    turn();
+    tunnelCloseFrom(f.owner, f.main, NULL);
+    turn();
+    twfRequire(! lineIsAlive(f.main) && lineIsAlive(winner) && inventory()->drains && ! f.sent_count &&
+                   tunnelPayloadPending(winner, true),
+               "detachment dropped the parked handoff or retained the source");
+    tunnelUnblockUpstreamPayload(f.next, winner);
+    turn();
+    twfRequire(! lineIsAlive(winner) && f.child_finish[kWinner] == 1 && stringCompare(f.sent, "A") == 0,
+               "detached winner closed before its final handoff");
+    teardown();
+}
+
 static void testFinalWriteFeedback(void)
 {
     twfSetCase("Fisher final write waits for queued pressure before Resume");
@@ -697,6 +746,8 @@ int main(void)
     testOwnerLossAgainstReply();
     testPressureAndOrdering();
     testPressureReentry();
+    testBlockedWinner();
+    testDetachedParkedWinner();
     testFinalWriteFeedback();
     testPendingBudget();
     testSourceFinishDrainsWinner();

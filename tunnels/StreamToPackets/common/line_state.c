@@ -24,6 +24,8 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_poo
 
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->writer.writable);
+    tunnelCancelFeedback(&ls->writer.pong);
     if (wloopDeferPending(&ls->writer.wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
     bufferqueueDestroy(&ls->writer.pending);

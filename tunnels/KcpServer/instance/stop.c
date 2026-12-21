@@ -22,6 +22,7 @@ void kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         for (kcpserver_session_t *session = carrier->sessions; session != NULL; session = session->next)
         {
             tunnelCancelFeedback(&session->resume_feedback);
+            sessionOutputCancel(&session->output);
             kcpSessionQuiesce(session->engine);
         }
     }

@@ -67,17 +67,17 @@ typedef struct env_s
 } env_t;
 
 static wio_t *request_before_write_callback;
-bool          __real_wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
-bool          __wrap_wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb);
+void          __real_wloopInvokeWriteCallback(wio_t *io);
+void          __wrap_wloopInvokeWriteCallback(wio_t *io);
 
-bool __wrap_wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb)
+void __wrap_wloopInvokeWriteCallback(wio_t *io)
 {
     if (request_before_write_callback != NULL && io == request_before_write_callback)
     {
         request_before_write_callback = NULL;
-        require(wloopCloseNormalAdmission(io->loop), "failed to close admission after a completed send");
+        require(wloopCloseNormalAdmission(io->loop), "failed to request shutdown after a completed send");
     }
-    return __real_wloopInvokeWriteCallback(io, cb);
+    __real_wloopInvokeWriteCallback(io);
 }
 
 static void envSetup(env_t *env)
@@ -550,7 +550,7 @@ static void testDirectWriteCallbackAdmission(env_t *env)
                     ! wloopIsQuiescing(loop),
                 "a stop request closed admission before an owner checkpoint");
         require(probe.write_callbacks == 1, "a stop request suppressed the admitted turn's synchronous write callback");
-        require(! wioIsClosed(target) && write_queue_empty(&target->write_queue) &&
+        require(! wioIsClosed(target) && write_queue_is_empty(&target->write_queue) &&
                     largeBufferCacheCount(env->buffer_pool) == cached_before,
                 "callback admission changed completed-send ownership or closed the socket");
         struct pollfd readable = {.fd = peer_fd, .events = POLLIN};
@@ -597,7 +597,7 @@ static void testCrossLoopCallbackCannotBorrowAdmission(env_t *env)
     require(probe.result == -1, "a callback on loop A bypassed loop B's closed admission gate");
     require(probe.write_callbacks == 0 && probe.close_callbacks == 0,
             "a rejected cross-loop write invoked a user callback");
-    require(write_queue_empty(&target->write_queue), "a rejected cross-loop write published queued data");
+    require(write_queue_is_empty(&target->write_queue), "a rejected cross-loop write published queued data");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "a rejected cross-loop write did not recycle its buffer exactly once");
 
@@ -733,9 +733,11 @@ typedef struct control_authority_probe_s
     unsigned int   write_callbacks;
 } control_authority_probe_t;
 
-static void unexpectedControlWriteCallback(wio_t *io)
+static void controlWriteCallback(wio_t *io)
 {
     control_authority_probe_t *probe = weventGetUserdata(io);
+    require(wloopCurrentThreadInNormalCallback(probe->loop),
+            "control-initiated write lacked normal callback authority");
     probe->write_callbacks++;
 }
 
@@ -744,8 +746,9 @@ static void controlAuthorityCallback(wevent_t *event)
     control_authority_probe_t *probe = weventGetUserdata(event);
     probe->saw_normal_authority      = wloopCurrentThreadInNormalCallback(probe->loop);
     probe->metadata_matches          = event->loop == probe->loop;
-    require(wloopCloseNormalAdmission(probe->loop), "failed to close normal admission from control cleanup");
+    require(wloopCloseNormalAdmission(probe->loop), "failed to request shutdown from control cleanup");
     probe->write_result = wioWrite(probe->target, makeWriteBuffer(probe->pool, 1));
+    require(! wloopCurrentThreadInNormalCallback(probe->loop), "write leaked normal authority into control cleanup");
 }
 
 static void testWakeControlCallbackClearsNormalAuthority(env_t *env)
@@ -757,7 +760,7 @@ static void testWakeControlCallbackClearsNormalAuthority(env_t *env)
 
     control_authority_probe_t probe = {.loop = loop, .target = target, .pool = env->buffer_pool};
     weventSetUserData(target, &probe);
-    wioSetCallBackWrite(target, unexpectedControlWriteCallback);
+    wioSetCallBackWrite(target, controlWriteCallback);
 
     wevent_t event;
     memoryZero(&event, sizeof(event));
@@ -816,6 +819,8 @@ static void testHighLevelWriteRefusalReturnsBufferAndKeepsCallerFD(env_t *env)
             "caller could not retire its unregistered high-level write descriptors");
 }
 
+static int force_queue_fd = -1;
+
 static void testClosedAdmissionRejectsExistingQueueWrite(env_t *env)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
@@ -826,30 +831,29 @@ static void testClosedAdmissionRejectsExistingQueueWrite(env_t *env)
     warmLargeBufferCache(env->buffer_pool, 2);
     const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
     sbuf_t        *queued        = makeWriteBuffer(env->buffer_pool, 1);
-    write_queue_init(&io->write_queue, 4);
-    write_queue_push_back(&io->write_queue, &queued);
-    io->write_bufsize = 1;
+    force_queue_fd               = wioGetFD(io);
+    require(wioWrite(io, queued) == 0, "could not queue initial write");
+    force_queue_fd = -1;
 
     require(wloopRequestQuiesce(loop), "failed to request queued-write quiescence");
     wloopBeginQuiesce(loop);
     require(wioWrite(io, makeWriteBuffer(env->buffer_pool, 1)) == -1,
             "a write joined an existing queue after admission closed");
-    require(*write_queue_front(&io->write_queue) == queued && io->write_bufsize == 1,
+    require(write_queue_front(&io->write_queue)->buf == queued && wioGetWriteBufSize(io) == 1,
             "a rejected write mutated the existing stream queue");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before - 1U,
             "a rejected queued write leaked or duplicated its transferred buffer");
 
-    wioDone(io);
+    wioClose(io);
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "queued-write cleanup did not settle the pre-existing buffer once");
-    wioClose(io);
+
     close(peer_fd);
     wloopDestroy(&loop);
 }
 
 static thread_local request_race_t   *partial_write_race;
 static thread_local int               partial_write_fd = -1;
-static int                            force_queue_fd   = -1;
 
 ssize_t __real_send(int socket, const void *buffer, size_t length, int flags);
 ssize_t __wrap_send(int socket, const void *buffer, size_t length, int flags);
@@ -896,10 +900,10 @@ static void testAdmittedPartialWritePublishesAfterRequest(env_t *env)
 
     require(result == 1 && probe.write_callbacks == 1 && ! wioIsClosed(io),
             "the requested stop interrupted an admitted partial send or its callback");
-    require(io->write_queue.size == 1 && io->write_bufsize == 3 && io->active && io->events == WW_WRITE &&
-                loop->nios == initial_ios + 1,
+    require(write_queue_size(&io->write_queue) == 1 && wioGetWriteBufSize(io) == 3 && io->active &&
+                io->events == WW_WRITE && loop->nios == initial_ios + 1,
             "the partial send failed to publish its exact queue or watcher accounting");
-    const sbuf_t *remainder = *write_queue_front(&io->write_queue);
+    const sbuf_t *remainder = write_queue_front(&io->write_queue)->buf;
     require(sbufGetLength(remainder) == 3 && memcmp(sbufGetRawPtr(remainder), "www", 3) == 0 &&
                 largeBufferCacheCount(env->buffer_pool) == cached_before - 1U,
             "the admitted partial write changed or prematurely recycled the queued remainder");
@@ -908,10 +912,10 @@ static void testAdmittedPartialWritePublishesAfterRequest(env_t *env)
                 errno == EAGAIN,
             "the native write sent a different byte count than it reported");
 
-    wioDone(io);
+    wioClose(io);
     require(largeBufferCacheCount(env->buffer_pool) == cached_before && loop->nios == initial_ios,
             "partial-write cleanup did not reclaim the queued remainder and watcher exactly once");
-    wioClose(io);
+
     close(peer_fd);
     wloopDestroy(&loop);
 }
@@ -951,10 +955,11 @@ static void testReplenishingWriteReturnsToCheckpoint(env_t *env)
                 wioWrite(io, makeWriteBuffer(env->buffer_pool, 1)) == 0,
             "failed to queue the two initial write records");
     force_queue_fd = -1;
-    require(io->write_queue.size == 2 && probe.callbacks == 0, "initial writes bypassed the queue fixture");
+    require(write_queue_size(&io->write_queue) == 2 && probe.callbacks == 0,
+            "initial writes bypassed the queue fixture");
 
-    require(wloopProcessEvents(loop, 0) >= 0 && probe.callbacks == 2 && io->write_queue.size == 2 &&
-                io->write_bufsize == 2 && wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop),
+    require(wloopProcessEvents(loop, 0) >= 0 && probe.callbacks == 2 && write_queue_size(&io->write_queue) == 2 &&
+                wioGetWriteBufSize(io) == 2 && wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop),
             "the final write turn did not finish its snapshot and retain replenished output");
     char received[4] = {0};
     require(recv(peer_fd, received, sizeof(received), MSG_DONTWAIT) == 2 && memoryEqual(received, "ww", 2),
@@ -962,10 +967,10 @@ static void testReplenishingWriteReturnsToCheckpoint(env_t *env)
     require(wloopProcessEvents(loop, 0) == 0 && wloopIsQuiescing(loop) && probe.callbacks == 2,
             "replenished output prevented the next checkpoint from quiescing");
     wloopQuiesceNormalWork(loop);
-    wioDone(io);
+    wioClose(io);
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "quiescence leaked or duplicated a replenished write buffer");
-    wioClose(io);
+
     close(peer_fd);
     wloopDestroy(&loop);
 }
@@ -1090,6 +1095,7 @@ typedef struct connect_race_s
     request_race_t   admission;
     int              fd;
     int              native_result;
+    int              close_error;
     unsigned int     close_callbacks;
 } connect_race_t;
 
@@ -1132,6 +1138,10 @@ static void unexpectedConnectCallback(wio_t *io)
 static void connectRaceCloseCallback(wio_t *io)
 {
     connect_race_t *race = weventGetUserdata(io);
+    require(wioIsClosed(io) && wioGetFD(io) == race->fd && ! io->active && io->events == 0 && ! io->pending &&
+                io->connect_timer == NULL && ! wloopCurrentThreadInNormalCallback(io->loop),
+            "connect close did not retire the watcher and timer under control authority");
+    race->close_error = wioGetError(io);
     ++race->close_callbacks;
 }
 
@@ -1170,8 +1180,7 @@ static void testAdmittedNativeConnectSettlesAfterRequest(env_t *env)
     require(wloopIsQuiescing(loop), "the next checkpoint did not enter connect quiescence");
     wloopQuiesceNormalWork(loop);
     require(wioClose(io) == 0, "owner cleanup failed to close the admitted native connect");
-    require(wioIsClosed(io) && ! io->ready && ! io->active && io->events == 0 && ! io->pending &&
-                io->connect_timer == NULL && race.close_callbacks == 1 && loop->custom_events.size == 0 &&
+    require(! wioExists(loop, race.fd) && race.close_callbacks == 1 && loop->custom_events.size == 0 &&
                 loop->nios == initial_ios && loop->nactives == initial_actives,
             "owner cleanup failed to settle the admitted native connect exactly once");
     require(fcntl(race.fd, F_GETFD) == -1 && errno == EBADF, "connect cleanup retained its native descriptor");
@@ -1760,7 +1769,7 @@ static void customEventNextWake(wevent_t *event)
     probe->stage = 2;
 }
 
-static void testRecursiveCustomEventUsesNextCapturedWake(env_t *env)
+static void testRecursiveCustomEventUsesNextCapturedWake(env_t *env, bool from_control)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
     require(loop != NULL, "failed to create recursive custom-event fixture");
@@ -1770,7 +1779,9 @@ static void testRecursiveCustomEventUsesNextCapturedWake(env_t *env)
     memoryZero(&event, sizeof(event));
     event.cb       = customEventNextWake;
     event.userdata = &probe;
-    require(wloopPostEvent(loop, &event), "failed to post recursive custom-event root");
+    // Both queues must be captured before the first control callback runs.
+    const bool posted = from_control ? wloopPostControlEvent(loop, &event) : wloopPostEvent(loop, &event);
+    require(posted, "failed to post recursive custom-event root");
 
     discard wloopProcessEvents(loop, 0);
     require(probe.stage == 1, "recursive custom event joined its current captured wake");
@@ -1795,6 +1806,9 @@ static void testControlCleanupDrainsAfterNormalAdmissionCloses(env_t *env)
     require(wloopPostEvent(runner.loop, &event), "a request prematurely closed normal custom posting");
     discard wloopProcessEvents(runner.loop, 0);
     require(wloopIsQuiescing(runner.loop) && runs == 0, "a pre-turn request did not suppress the pending normal event");
+    wio_t *reader = wioGet(runner.loop, runner.loop->eventfds[0]);
+    require(reader != NULL && wioAdd(reader, NULL, WW_READ) < 0 && wioGetEvents(reader) == WW_READ,
+            "closed admission must reject re-registration and preserve the existing wake reader");
     require(! wloopPostEvent(runner.loop, &event), "normal custom work was accepted after effective closure");
     require(wloopPostControlEvent(runner.loop, &event), "control cleanup was rejected after normal closure");
     wloopQuiesceNormalWork(runner.loop);
@@ -1941,8 +1955,8 @@ static void connectFromWake(wevent_t *event)
     require(wioCloseAsync(io) == -1 && refused_wake_write_fd == -1 && wioIsOpened(io) &&
                 event_queue_empty(&event->loop->control_events),
             "a refused asynchronous close mutated owner state or hid its failure");
-    require(wioConnect(io) == -1 && wioIsClosed(io) && wioGetFD(io) == race->fd && race->close_callbacks == 0,
-            "a failed connect was left usable or interrupted the wake");
+    require(wioConnect(io) == -1 && ! wioExists(event->loop, race->fd) && race->close_callbacks == 1,
+            "a failed connect did not notify and retire inline");
 }
 
 static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
@@ -1969,13 +1983,13 @@ static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
     }
     else
         require(wioConnect(io) == -1, "immediate connect error reported success");
-    require(refused_native_connect_fd == -1 && wioGetError(io) == ECONNREFUSED && wioIsClosed(io) &&
+    require(refused_native_connect_fd == -1 && race.close_error == ECONNREFUSED && ! wioExists(loop, race.fd) &&
                 race.close_callbacks == 1 && event_queue_empty(&loop->control_events),
-            "owner connect failure did not settle once at its safe boundary");
+            "owner connect failure did not settle once inline");
     require(wloopCloseNormalAdmission(loop), "failed to close the immediate connect error loop");
     wloopQuiesceNormalWork(loop);
-    require(wioIsClosed(io) && race.close_callbacks == 1 && wloopNIOS(loop) == initial_ios && wloopNTimers(loop) == 0 &&
-                fcntl(race.fd, F_GETFD) == -1 && errno == EBADF,
+    require(! wioExists(loop, race.fd) && race.close_callbacks == 1 && wloopNIOS(loop) == initial_ios &&
+                wloopNTimers(loop) == 0 && fcntl(race.fd, F_GETFD) == -1 && errno == EBADF,
             "immediate connect error retained a descriptor or repeated close");
     wloopDestroy(&loop);
 }
@@ -2119,7 +2133,7 @@ static void testIdleFlagPreservesAcceptedCleanup(env_t *env)
             require(wloopProcessEvents(loop, 0) >= 0 && wloopProcessEvents(loop, 0) >= 0,
                     "explicit idle cleanup steps failed");
         }
-        require(wioIsClosed(io) && event_queue_empty(&loop->control_events),
+        require(! wioExists(loop, fd) && event_queue_empty(&loop->control_events),
                 "the idle flag stranded an accepted asynchronous close");
         require(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "accepted idle cleanup retained its descriptor");
         close(peer);
@@ -2127,7 +2141,38 @@ static void testIdleFlagPreservesAcceptedCleanup(env_t *env)
     }
 }
 
-static void testQuiescedCloseAdoptsDescriptors(env_t *env)
+static WTHREAD_ROUTINE(postForeignClose) // NOLINT
+{
+    require(wioCloseAsync(userdata) == 0, "foreign close request was refused");
+    return 0;
+}
+
+static void testForeignCloseDuringReadiness(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "could not prepare foreign close wake");
+    const size_t baseline = masterpoolGetCheckedOut(env->wio_master);
+    int          peer     = -1;
+    wio_t       *io       = createSocketPairIO(loop, &peer);
+    const int    fd       = wioGetFD(io);
+    require(wioRead(io) == 0, "could not register foreign close target");
+
+    // Keep ownership and identity stable until join. The owner can still
+    // publish readiness while the foreign thread snapshots the identity.
+    wthread_t poster;
+    require(threadCreate(&poster, postForeignClose, io) == kWThreadErrorNone, "could not start close poster");
+    EVENT_PENDING(io);
+    EVENT_PENDING(io);
+    threadJoin(poster);
+    require(io->refc == 2 && loop->npendings == 1, "coalescing or posting acquired an extra reference");
+    require(wloopProcessEvents(loop, 100) >= 0 && ! wioExists(loop, fd) && ! loop->npendings &&
+                masterpoolGetCheckedOut(env->wio_master) == baseline && fcntl(fd, F_GETFD) == -1 && errno == EBADF,
+            "async close did not retire pending readiness exactly once");
+    close(peer);
+    wloopDestroy(&loop);
+}
+
+static void testQuiescedCloseReleasesDescriptors(env_t *env)
 {
     for (unsigned int mode = 0; mode < 4; ++mode)
     {
@@ -2214,14 +2259,14 @@ static void testEmptyStreamWriteConsumesBuffer(env_t *env)
         }
         require(wioWrite(io, makeWriteBuffer(env->buffer_pool, 0)) == 0 && ! wioIsClosed(io),
                 "an empty stream write failed or closed its descriptor");
-        require(io->write_queue.size == queued && io->write_bufsize == 4U * queued &&
+        require((size_t) write_queue_size(&io->write_queue) == queued && wioGetWriteBufSize(io) == 4U * queued &&
                     largeBufferCacheCount(env->buffer_pool) == cached_before - queued,
                 "an empty stream write leaked its buffer or changed queued output");
         require(probe.write_callbacks == 0 && probe.close_callbacks == 0 && event_queue_empty(&loop->control_events),
                 "an empty ordinary stream write emitted a completion or queued a close");
         if (queued)
         {
-            require(wloopProcessEvents(loop, 0) >= 0 && write_queue_empty(&io->write_queue) &&
+            require(wloopProcessEvents(loop, 0) >= 0 && write_queue_is_empty(&io->write_queue) &&
                         probe.write_callbacks == 1,
                     "empty-write handling disturbed the existing queued completion");
             char received[4];
@@ -2256,7 +2301,8 @@ int main(void)
     testClosedAdmissionRejectsExistingQueueWrite(&env);
     testIdleExitReachesCheckpoint(&env);
     testIdleFlagPreservesAcceptedCleanup(&env);
-    testQuiescedCloseAdoptsDescriptors(&env);
+    testForeignCloseDuringReadiness(&env);
+    testQuiescedCloseReleasesDescriptors(&env);
     testHighLevelClosePreservesActiveClose(&env);
     testEmptyStreamWriteConsumesBuffer(&env);
     testAdmittedPartialWritePublishesAfterRequest(&env);
@@ -2278,7 +2324,8 @@ int main(void)
     testFinalCustomEventTurnAndNextTurnCancellation(&env);
     testChunkedCustomEventsKeepControlFirstAndFIFO(&env);
     testChunkedCustomEventsCompleteAfterSeveralRequestPositions(&env);
-    testRecursiveCustomEventUsesNextCapturedWake(&env);
+    testRecursiveCustomEventUsesNextCapturedWake(&env, false);
+    testRecursiveCustomEventUsesNextCapturedWake(&env, true);
     testControlCleanupDrainsAfterNormalAdmissionCloses(&env);
     testStopWakesBlockedLoop(&env);
     testStopBeforeRunIsHonored(&env);

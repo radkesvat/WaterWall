@@ -1,0 +1,202 @@
+#pragma once
+
+#include "MuxCommon/credit/parent.h"
+#include "MuxCommon/mux_deferred_close.h"
+#include "MuxCommon/mux_settings.h"
+#include "MuxCommon/reactive/pressure.h"
+
+typedef struct mux_line_s mux_line_t;
+
+#define i_type mux_child_map_t
+#define i_key  mux_cid_t
+#define i_val  mux_line_t *
+#include "stc/hmap.h"
+#undef i_val
+#undef i_key
+#undef i_type
+
+typedef enum
+{
+    kMuxChildCloseOpen,
+    kMuxChildClosePeerDraining,
+    kMuxChildCloseParentGonePending,
+    kMuxChildCloseParentGoneDraining,
+    kMuxChildCloseLocalPending,
+} mux_child_close_state_t;
+
+typedef enum
+{
+    kMuxChildDrainBlocked,
+    kMuxChildDrainReadyToFinish,
+    kMuxChildDrainParentGone,
+} mux_child_drain_result_t;
+
+/* The two endpoints use the same queues and pumps. Only the endpoint
+ * knows how to retire its own lines and schedule sibling notifications. */
+typedef struct mux_role_s
+{
+    mux_orientation_t orientation;
+    void (*defer)(tunnel_t *, mux_line_t *child);
+    void (*sync)(tunnel_t *, mux_line_t *child);
+    void (*close)(tunnel_t *, line_t *child);
+    void (*loss)(tunnel_t *, line_t *parent, bool notify);
+    bool (*defer_input)(tunnel_t *, mux_line_t *child);
+    bool (*peer_close)(tunnel_t *, line_t *parent, mux_line_t *child);
+    void (*open)(tunnel_t *, line_t *parent, mux_cid_t); // Server only.
+    void (*activity)(tunnel_t *, line_t *child);
+    void (*pong)(tunnel_t *, line_t *parent, mux_cid_t token); // Client only.
+    void (*idle)(tunnel_t *, line_t *parent);
+} mux_role_t;
+
+typedef struct muxserver_rejection_bucket_s
+{
+    uint64_t last_refill_ms;
+    uint32_t tokens;
+} muxserver_rejection_bucket_t;
+
+typedef struct mux_parent_state_s
+{
+    const mux_limits_t    *limits;
+    mux_deferred_closes_t *deferred;
+    mux_credit_parent_t   *credit;
+    mux_hold_list_t        local_holds;
+    mux_parent_output_t    output;
+    mux_pressure_t         pressure;
+    buffer_budget_t        child_queue_budget;
+    uint64_t               memory_charge;
+    splice_stream_t       *read_stream;
+    mux_child_map_t        child_map;
+    mux_frame_t            read_frame; // Header stays cached across incremental body deliveries.
+    mux_length_t           read_remaining;
+    unsigned               receive_depth;
+    bool                   receive_enforcing : 1;
+    bool                   defer_children : 1;
+    bool                   reading_frame : 1;
+    bool                   discard_frame : 1;
+
+    // Server admission.
+    muxserver_rejection_bucket_t rejection_bucket;
+
+    // Client selection, inventory and health.
+    unsigned           child_close_depth;
+    line_t           **selection_slot;
+    local_idle_item_t *ping_item, *pong_deadline_item;
+    mux_line_t        *owner_prev, *owner_next;
+    uint64_t           selection_id, ping_sent_at_ms, next_ping_at_ms;
+    uint32_t           ping_token;
+    bool               transport_established : 1;
+    bool               awaiting_pong : 1;
+    bool               peer_keepalive : 1;
+    bool               stall_retired : 1;
+    bool               owned : 1;
+} mux_parent_state_t;
+
+struct mux_line_s
+{
+    tunnel_t                *t;
+    line_t                  *l;
+    const mux_role_t        *role;
+    mux_line_t              *parent;
+    mux_line_t              *child_prev, *child_next;
+    mux_parent_state_t      *parent_state;
+    mux_child_flow_t         child_flow;
+    mux_pressure_reactive_t *pressure;
+    mux_deferred_close_t     deferred_close;
+    buffer_queue_t           pending_child_data; // First insertion allocates storage.
+    tunnel_feedback_t       *handoff;            // Allocated only for blocked child delivery.
+    union {
+        tunnel_feedback_t *startup; // Client child Init/Est.
+        struct
+        {
+            mux_line_t        *detached_prev, *detached_next;
+            local_idle_item_t *child_idle_item;
+        };
+    };
+    uint64_t                creation_epoch;
+    mux_cid_t               connection_id;
+    mux_child_close_state_t close_state;
+    uint32_t                children_count;
+    bool                    is_child : 1;
+    bool                    paused : 1;
+    bool                    flow_paused_sent : 1;
+    bool                    parent_finishing : 1;
+    bool                    open_frame_submitted : 1;
+    bool                    opening_pause_pending : 1;
+    bool                    selection_retired : 1;
+    bool                    first_data_delivered : 1;
+    bool                    detached_registered : 1;
+    bool                    child_slot_reserved : 1;
+    bool                    child_has_payload_activity : 1;
+};
+
+static inline bool muxToCarrierUpstream(const mux_line_t *parent)
+{
+    return parent->role->orientation == kMuxChildrenTowardPrev;
+}
+
+/* The caller retains the carrier across any callback. */
+static inline mux_line_t *muxOutputParent(tunnel_t *t, line_t *carrier)
+{
+    if (! lineCanStartWork(carrier, t))
+        return NULL;
+    mux_line_t *parent = lineGetState(carrier, t);
+    return parent->parent_finishing ? NULL : parent;
+}
+
+static inline bool muxParentActive(tunnel_t *t, line_t *carrier)
+{
+    mux_line_t *parent = muxOutputParent(t, carrier);
+    return parent && ! parent->parent_state->deferred->quiesced;
+}
+
+static inline bool muxLocalReleaseReady(tunnel_t *t, line_t *carrier)
+{
+    if (! muxParentActive(t, carrier))
+        return false;
+    mux_line_t               *parent = lineGetState(carrier, t);
+    const mux_parent_state_t *state  = parent->parent_state;
+    return tunnelDispatchCanStartBatch(carrier) && ! tunnelPayloadPending(carrier, muxToCarrierUpstream(parent)) &&
+           ! state->output.transport_paused &&
+           bufferqueueGetCharge(&state->output.pending) <= state->limits->parent_write_resume_threshold;
+}
+
+/* The endpoint fills identity and role first. A NULL generation counter
+ * leaves optional per-line statistics unallocated. */
+void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t *budget,
+                 mux_deferred_closes_t *deferred, bool credit, uint64_t *generation);
+void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_budget_t *budget, unsigned *depth,
+                   bool keepalive, bool adaptive);
+void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
+void muxCancelWait(tunnel_feedback_t **wait);
+
+void muxJoinConnection(mux_line_t *parent, mux_line_t *child);
+// Parent loss preserves decoded input for the detached drain. Child
+// retirement also settles its Credit session and releases the input FIFO.
+void        muxLeaveConnection(mux_line_t *child);
+void        muxDetachChild(mux_line_t *child, bool reset);
+mux_line_t *muxFindChildByConnectionId(mux_line_t *parent, mux_cid_t cid);
+
+void muxAddLocalHold(mux_line_t *child);
+void muxRemoveLocalHold(mux_line_t *child);
+bool muxPauseChildSource(tunnel_t *t, line_t *carrier, mux_line_t *child, bool peer, bool local);
+bool muxResumeChildSource(tunnel_t *t, line_t *carrier, mux_line_t *child, bool peer, bool local);
+
+/* Reactive Mux owns encoded output on the carrier before notifying a writer.
+ * A local handoff takes ownership on every outcome. */
+bool muxReactiveSend(mux_line_t *child, sbuf_t *buf);
+bool muxReactiveSendClose(tunnel_t *t, line_t *carrier, mux_cid_t cid, bool open_submitted);
+bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *child, uint8_t flag);
+bool muxSendControlFrame(tunnel_t *t, line_t *carrier, mux_line_t *parent, line_t *child, mux_cid_t cid, uint8_t flag);
+bool muxReactiveSendPause(tunnel_t *t, line_t *carrier, mux_line_t *parent, line_t *child_l, mux_line_t *child);
+void muxReactiveDrain(tunnel_t *t, line_t *carrier);
+
+/* The public Payload adapter checks admission. NULL input reexamines
+ * bytes already in the carrier after a child's retained FIFO drains. */
+void muxReactiveReceive(mux_line_t *parent, sbuf_t *buf, bool keepalive);
+void muxDeliverKeptChildData(mux_line_t *parent, mux_cid_t cid, bool keepalive);
+
+/* Queue admission consumes the candidate even on failure. A detached
+ * queue also releases its node-level reservation on each handoff. */
+bool                     muxQueueChildPayload(mux_line_t *child, sbuf_t *buf);
+bool                     muxEnforceParentReceiveLimit(tunnel_t *t, line_t *carrier);
+mux_child_drain_result_t muxDrainChild(mux_line_t *child, mux_memory_budget_t *detached);

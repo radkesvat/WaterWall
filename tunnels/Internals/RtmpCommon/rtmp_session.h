@@ -31,6 +31,8 @@ bool rtmpSessionQueuePlain(rtmp_session_t *session, const uint8_t *bytes, size_t
 bool rtmpSessionQueueCarrier(rtmp_session_t *session, const uint8_t *bytes, size_t size);
 /* Performs bounded protocol work without handing off any output. */
 bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress);
+/* Encode one already accepted block without parsing new carrier input. */
+bool rtmpSessionEncodeNext(rtmp_session_t *session, uint32_t elapsed_ms);
 /* Terminal receive-only step over already queued carrier bytes. Discards
  * protocol replies and never encodes application output. The caller must
  * reject new input, drain decoded output, then destroy the session. */
@@ -43,7 +45,7 @@ bool   rtmpSessionHasTxTail(const rtmp_session_t *session);
 bool   rtmpSessionNeedsSendCredit(const rtmp_session_t *session);
 size_t rtmpSessionPendingRx(const rtmp_session_t *session);
 
-size_t rtmpSessionPeekWire(const rtmp_session_t *session);
+size_t rtmpSessionPeekWire(const rtmp_session_t *session, bool paused);
 size_t rtmpSessionPeekPlain(const rtmp_session_t *session);
 /* TakeWire requires room for the complete eligible chunk. It commits protocol
  * credit as it removes the chunk, before the caller hands off the bytes.

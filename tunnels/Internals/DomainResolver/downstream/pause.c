@@ -8,6 +8,11 @@ void domainresolverTunnelDownStreamPause(tunnel_t *t, line_t *l)
         domainresolverTransportPause(t, l);
         return;
     }
+    if (ls->stream)
+    {
+        tunnelStartupPressure(&ls->startup, t, l, true);
+        return;
+    }
     ls->next_paused = true;
     domainresolverUpdateSourcePressure(t, l);
 }

@@ -9,12 +9,6 @@
  * enforcement and subsequent parsing use the real helpers. */
 #pragma once
 
-#ifdef MUX_OUTPUT_CLIENT
-#define pqEnforce muxclientEnforceParentReceiveLimit
-#else
-#define pqEnforce muxserverEnforceParentReceiveLimit
-#endif
-
 static void pqReleaseClosedFixtureRefs(pq_fixture_t *f)
 {
     bool parent_dead = ! lineIsAlive(f->parent_l);
@@ -35,7 +29,7 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
     pq_tstate_t *ts         = tunnelGetState(f.mux);
     sbuf_t      *input      = bufferpoolGetSmallBuffer(f.env.pool);
     const size_t charge     = sbufGetQueueCharge(input);
-    ts->parent_buffer_limit = unlimited ? 0 : (uint32_t) charge;
+    ts->limits.parent_buffer_limit = unlimited ? 0 : (uint32_t) charge;
     if (partial_header)
     {
         /* A short header is cached, so it owns no sbuf charge after consumption. */
@@ -53,7 +47,7 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
     pq_state_t *parent = lineGetState(f.parent_l, f.mux);
     twfRequire(splicestreamPush(parent->parent_state->read_stream, input), "cannot seed retained incoming data");
     discard splicestreamPeekHeader(parent->parent_state->read_stream);
-    discard pqEnforce(f.mux, f.parent_l);
+    discard muxEnforceParentReceiveLimit(f.mux, f.parent_l);
     if (unlimited || partial_header)
     {
         twfRequire(parent->parent_state != NULL &&
@@ -87,7 +81,7 @@ static void caseReceiveCompaction(bool beneficial)
     buffer_pool_fit_t fit;
     twfRequire(bufferpoolQueryBestFit(f.env.pool, 100, bufferpoolGetLargeBufferPadding(f.env.pool), &fit),
                "bad compaction geometry");
-    ts->parent_buffer_limit = beneficial ? (uint32_t) fit.allocation_charge + 1U : (uint32_t) one;
+    ts->limits.parent_buffer_limit = beneficial ? (uint32_t) fit.allocation_charge + 1U : (uint32_t) one;
     lineRef(f.parent_l);
     lineRef(f.child_l);
     pqMaterializedBodyBytes = 0;
@@ -95,13 +89,13 @@ static void caseReceiveCompaction(bool beneficial)
     {
         twfRequire(splicestreamPush(parent->parent_state->read_stream, pqTinyCarrierByte(&f, i, true)),
                    "cannot seed reentrant carrier bytes");
-        discard pqEnforce(f.mux, f.parent_l);
+        discard muxEnforceParentReceiveLimit(f.mux, f.parent_l);
     }
     if (beneficial)
     {
         twfRequire(parent->parent_state != NULL && pqMaterializedBodyBytes > 0 &&
                        splicestreamLength(parent->parent_state->read_stream) == 107 &&
-                       splicestreamCharge(parent->parent_state->read_stream) < ts->parent_buffer_limit &&
+                       splicestreamCharge(parent->parent_state->read_stream) < ts->limits.parent_buffer_limit &&
                        memcmp(splicestreamPeekHeader(parent->parent_state->read_stream), header, 8) == 0,
                    "beneficial pressure compaction lost bytes, header, or charge bound");
         const uint8_t last = patternByte(99);
@@ -136,7 +130,7 @@ static void caseReceiveMultipleVictims(bool kill_parent)
     pq_tstate_t *ts          = tunnelGetState(f.mux);
     pq_state_t  *parent      = lineGetState(f.parent_l, f.mux);
     line_t      *children[3] = {f.child_l, pqSibling(&f, parent, 20), pqSibling(&f, parent, 21)};
-    ts->parent_buffer_limit  = 0;
+    ts->limits.parent_buffer_limit = 0;
     size_t charge            = 0;
     for (unsigned i = 0; i < 3; ++i)
     {
@@ -146,7 +140,7 @@ static void caseReceiveMultipleVictims(bool kill_parent)
 #ifdef MUX_OUTPUT_CLIENT
         child->open_frame_submitted = true;
 #endif
-        twfRequire(pqQueue(f.mux, f.parent_l, ts, parent, child, makePatternPayload(&f, 1)), "cannot seed child queue");
+        twfRequire(muxQueueChildPayload(child, makePatternPayload(&f, 1)), "cannot seed child queue");
         charge = bufferqueueGetCharge(&child->pending_child_data);
     }
     uint8_t header[9];
@@ -158,7 +152,7 @@ static void caseReceiveMultipleVictims(bool kill_parent)
     twfRequire(splicestreamPush(parent->parent_state->read_stream, incoming_buffer), "cannot seed incoming charge");
     discard      splicestreamPeekHeader(parent->parent_state->read_stream);
     const size_t incoming   = splicestreamCharge(parent->parent_state->read_stream);
-    ts->parent_buffer_limit = (uint32_t) (incoming + charge + 1);
+    ts->limits.parent_buffer_limit = (uint32_t) (incoming + charge + 1);
     if (kill_parent)
     {
         receivePressureFixture = &f;
@@ -169,7 +163,7 @@ static void caseReceiveMultipleVictims(bool kill_parent)
 #endif
     }
     lineRef(f.parent_l);
-    const bool alive = pqEnforce(f.mux, f.parent_l);
+    const bool alive = muxEnforceParentReceiveLimit(f.mux, f.parent_l);
     if (! kill_parent)
     {
         twfRequire(alive && parent->children_count == 1 &&
@@ -241,7 +235,6 @@ static void caseThousandsOfChildren(void)
     twfSetCase("10000 children across four parents reserve no pipes and retain independently");
     pq_fixture_t f;
     pqSetup(&f);
-    pq_tstate_t *ts          = tunnelGetState(f.mux);
     line_t      *parents[4]  = {f.parent_l};
     line_t     **children    = memoryAllocate(10000 * sizeof(*children));
     const size_t descriptors = pqOpenDescriptorCount();
@@ -266,7 +259,7 @@ static void caseThousandsOfChildren(void)
         }
         twfRequire(parent->children_count == 2500 &&
                        bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == 0 &&
-                       parent->parent_state->output.charge == 0 &&
+                       bufferqueueGetCharge(&parent->parent_state->output.pending) == 0 &&
                        splicestreamCharge(parent->parent_state->read_stream) == 0,
                    "idle children acquired queue charges");
     }
@@ -284,7 +277,7 @@ static void caseThousandsOfChildren(void)
             if (p % 2 == 0)
             {
                 queue = &child->pending_child_data;
-                twfRequire(pqQueue(f.mux, parents[p], ts, parent, child, input), "high-child queue refused valid pipe");
+                twfRequire(muxQueueChildPayload(child, input), "high-child queue refused valid pipe");
             }
             else
             {

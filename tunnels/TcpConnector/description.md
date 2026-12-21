@@ -344,7 +344,7 @@ This makes `TcpConnector` useful in chains where earlier nodes decode or rewrite
 
 #### Domain resolution
 
-If local DNS is enabled and the selected destination is an unresolved hostname, `TcpConnector` maps its `dns-behaviour.strategy` setting onto the line destination context and its internal `DomainResolver` resolves it asynchronously before socket creation. Payloads that arrive while DNS is pending are held by the resolver; payloads that arrive while the TCP connect is pending are kept in the normal pre-connect write queue. If resolution fails, the line is finished and no outbound connection is created.
+If local DNS is enabled and the selected destination is an unresolved hostname, `TcpConnector` maps its `dns-behaviour.strategy` setting onto the line destination context and its internal `DomainResolver` resolves it asynchronously before socket creation. During DNS lookup the resolver pauses the source and the dispatcher holds incoming payloads. WIO queues writes while the socket connects. If resolution fails, the line is finished and no outbound connection is created.
 
 #### Subnet randomization on constant IP addresses
 
@@ -388,32 +388,26 @@ Once the outbound socket connects, the node calls downstream `est` toward the pr
 
 #### Flow control and buffering
 
-While the connection is still being established, or while the socket is temporarily backpressured, `TcpConnector` queues outgoing payloads.
+A short direct write pauses the previous node immediately. When output is
+waiting, pressure starts at 4 KiB pending or 1 MiB of storage charge.
+`TcpConnector` resumes the previous node after output drains and earlier
+feedback settles.
 
-Current thresholds:
-
-- at `1 KiB` of retained bytes or capacity charge, the previous node is paused
-- when pending writes finish, the previous node is resumed
-- above `16 MiB` retained bytes or capacity charge, the connection is closed and the line is finished
-
-Queue admission publishes the buffer, accounting and Pause latch before notifying
-the producer, preserving FIFO under reentrant callbacks. Retention has separate
-16 MiB ceilings for logical bytes and buffer-capacity charge (including sbuf,
-padding and alignment); equality is accepted. Pressure starts when either measure
-reaches 1 KiB. Empty queued buffers consume capacity charge.
-The TCP budget includes both adapter backlog and the active WIO buffer. Partial
-writes retain the active allocation charge until completion. Overflow closes this
-connection through its line owner.
-
-This prevents unlimited buffering when the remote side is slow or the connection is not ready yet.
+WIO owns one write queue per socket. It includes the write in progress
+and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
+charge. Partial writes reduce pending bytes. The entire allocation stays
+charged until completion or cancellation. Even an empty buffer must fit
+before WIO releases it. Overflow closes this connection and discards
+writes that have yet to start.
 
 #### TCP close linger
 
-On `Finish`, `TcpConnector` hands accepted writes to WIO and retires its state
-on the borrowed line. On Linux, an eligible established socket flushes those
+On `Finish`, `TcpConnector` detaches the socket and retires its state on
+the borrowed line. On Linux, an eligible established socket flushes accepted
 writes, sends FIN and briefly discards late peer input to reduce the risk of
 reset and truncation. The policy applies even when reads were paused before
-`Finish`. A pending connect follows its existing close path.
+`Finish`. If the connection is still pending, WIO cancels it and discards
+queued output, even if a late success arrives.
 
 Set `linger-on-normal-close` to `false` for ordinary WIO close on ordinary
 connections. This avoids the extra socket retention and increases the risk that

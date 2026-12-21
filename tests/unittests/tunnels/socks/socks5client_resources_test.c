@@ -38,7 +38,7 @@ static sbuf_t *queued_reply;
 static bool    reply_delivered;
 static void    receiveReply(tunnel_t *prev, line_t *l, sbuf_t *b)
 {
-    twfRequire(tunnelIsTransparentForLine(prev->next, l) && b == queued_reply, "queued reply changed during handoff");
+    twfRequire(lineTunnelIsAttached(l, prev->next) && b == queued_reply, "queued reply changed during handoff");
     queued_reply    = NULL;
     reply_delivered = true;
     lineReuseBuffer(l, b);
@@ -47,7 +47,7 @@ static void queueDuringTail(tunnel_t *prev, line_t *l, sbuf_t *tail)
 {
     lineReuseBuffer(l, tail);
     prev->fnPayloadD      = receiveReply;
-    const uint32_t length = 2U * 1024U * 1024U + 1;
+    const uint32_t length = 2U * 1024U * 1024U;
     queued_reply          = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
     sbufSetLength(queued_reply, length);
     tunnelDownStreamPayload(prev->next, l, queued_reply);
@@ -58,6 +58,7 @@ static void waitingForCommand(tunnel_t *t, line_t *l)
     socks5client_lstate_t *ls = lineGetState(l, t);
     socks5clientLinestateInitialize(ls, t, l, kSocks5ClientLineKindDirect);
     ls->phase = kSocks5ClientPhaseWaitCommand;
+    tunnelStartupHold(&ls->startup, t, l);
     tunnelNextUpStreamInit(t, l);
 }
 
@@ -171,7 +172,7 @@ int main(int argc, char **argv)
         tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
         tunnelBind(prev, client);
         tunnelBind(client, next);
-        prev->fnFinD = next->fnInitU = next->fnFinU = noop;
+        prev->fnPauseD = prev->fnResumeD = prev->fnFinD = next->fnInitU = next->fnFinU = noop;
         client->fnInitU                             = waitingForCommand;
         tunnel_t       *path[]                      = {prev, client, next};
         tunnel_chain_t *chain                       = twfChainCreate(path, ARRAY_SIZE(path), false);
@@ -188,10 +189,7 @@ int main(int argc, char **argv)
                    kind,
                    allocations);
             if (! measure_only)
-                twfRequire(
-                    allocations ==
-                        ((kind == kSocks5ClientLineKindDirect || kind == kSocks5ClientLineKindUdpControl) ? 1U : 0U),
-                    "unused client role reserved storage");
+                twfRequire(allocations == 0, "unused client role reserved storage");
             socks5clientLinestateDestroy(ls);
             twfLineDestroy(l);
         }

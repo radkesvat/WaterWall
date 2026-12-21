@@ -370,12 +370,12 @@ static void observeUpload(tunnel_t *next, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return;
     }
-    const size_t outer     = kHttpClientHttp1ChunkBodyBytes + 1;
+    const size_t outer     = kHttp1ChunkBody + 1;
     const size_t second    = (1024U * 1024U) + 1U;
     const size_t remaining = upload_body < outer            ? outer - upload_body
                              : upload_body < outer + second ? outer + second - upload_body
                                                             : 1;
-    const size_t take      = min(remaining, (size_t) kHttpClientHttp1ChunkBodyBytes);
+    const size_t take      = min(remaining, (size_t) kHttp1ChunkBody);
     char         prefix[20];
     size_t       digits = (size_t) snprintf(prefix, sizeof(prefix), "%zx\r\n", take);
     twfRequire(length == digits + take + 2 && ! memcmp(data, prefix, digits) && ! memcmp(data + length - 2, "\r\n", 2),
@@ -406,7 +406,7 @@ static void caseQueuedUpload(void)
     f.next->fnPayloadU = observeUpload;
     upload_body = chunks = terminal_bytes = 0;
     completing                            = false;
-    const size_t outer                    = kHttpClientHttp1ChunkBodyBytes + 1;
+    const size_t outer                    = kHttp1ChunkBody + 1;
     tunnelNextUpStreamPayload(f.prev, f.line, bodyInput(outer, 0, 'a'));
     twfRequire(upload_body == outer + (1024U * 1024U) + 2U && lineIsAlive(f.line), "HTTP truncated a queued body");
     completing = true;
@@ -875,7 +875,8 @@ typedef enum split_startup_pressure_e
     kResumeDuringDownloadInit,
     kCloseDuringReplay,
     kYieldDuringOpening,
-    kPauseDuringBody
+    kPauseDuringBody,
+    kBlockDuringBody
 } split_startup_pressure_t;
 
 typedef struct httpclient_startup_fixture_s
@@ -886,7 +887,7 @@ typedef struct httpclient_startup_fixture_s
     char                       download[512];
     size_t                     download_length;
     split_startup_pressure_t   pressure;
-    unsigned                   finish_at;
+    unsigned                   finish_at, body_frames;
     bool                       in_init, injected, transport_finished;
 } httpclient_startup_fixture_t;
 
@@ -1027,8 +1028,13 @@ static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
                 tunnelPrevDownStreamEst(next, line);
         tunnelNextUpStreamPayload(f->base.prev, f->base.main_line, startupPayload(f->base.main_line, "later"));
     }
-    if (body && f->pressure == kPauseDuringBody)
-        tunnelPrevDownStreamPause(next, line);
+    if (body && ++f->body_frames == 1)
+    {
+        if (f->pressure == kPauseDuringBody)
+            tunnelPrevDownStreamPause(next, line);
+        if (f->pressure == kBlockDuringBody)
+            tunnelBlockUpstreamPayload(next, line);
+    }
     if ((f->finish_at == 1 && ! body) || (f->finish_at == 2 && body))
     {
         f->transport_finished = true;
@@ -1040,6 +1046,23 @@ static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
         f->transport_finished = true;
         tunnelDownStreamResume(f->base.prev, f->base.main_line);
     }
+}
+
+static size_t large_upload;
+
+static void captureLargeUpload(tunnel_t *next, line_t *upload, sbuf_t *buf)
+{
+    const unsigned size = (unsigned) min(large_upload, (size_t) kHttp1ChunkBody);
+    char           prefix[16];
+    const int      n     = snprintf(prefix, sizeof(prefix), "%x\r\n", size);
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    twfRequire(n > 0 && size && sbufGetLength(buf) == (size_t) n + size + 2 && memcmp(bytes, prefix, n) == 0 &&
+                   bytes[n] == 'X' && memcmp(bytes + n + size - 1, "X\r\n", 3) == 0,
+               "split upload broke a chunk boundary");
+    large_upload -= size;
+    lineReuseBuffer(upload, buf);
+    if (! large_upload)
+        tunnelPrevDownStreamPause(next, upload);
 }
 
 static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pressure_t pressure)
@@ -1123,10 +1146,12 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
             }
             if (finish_at != 1 && finish_at != 3)
             {
-                twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0 && strstr(f.wire, "\r\n\r\n") != NULL &&
-                               f.download_length == kForcedSendChunkSize,
+                for (unsigned i = 0; ! f.download_length; ++i)
+                    twfRequire(i < 8 && wloopProcessEvents(base->env.loop, 0) >= 0, "upload header stalled");
+                twfRequire(strstr(f.wire, "\r\n\r\n") != NULL && f.download_length == kForcedSendChunkSize,
                            "second fragment replay lost the upload cursor or overran download feedback");
-                twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0, "split download continuation failed");
+                for (unsigned i = 0; ! strstr(f.download, "\r\n\r\n"); ++i)
+                    twfRequire(i < 8 && wloopProcessEvents(base->env.loop, 0) >= 0, "download header stalled");
             }
         }
     }
@@ -1136,12 +1161,17 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
     twfRequireEqualU32(base->trace.prev_est, ! split && finish_at == 3 ? 0 : 1, "startup misdelivered Est");
     if (pressure != kCloseDuringReplay)
         twfRequire(f.injected, "startup did not exercise header-output reentry");
-    if (pressure == kPauseDuringBody)
+    if (pressure == kPauseDuringBody || pressure == kBlockDuringBody)
     {
         twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0, "final pressure wake failed");
         twfRequireEqualText(
             base->trace.seq, "IIeu", "split startup released the source before final upload pressure settled");
-        tunnelPrevDownStreamResume(base->next, base->upload_line);
+        twfRequire(f.body_frames == 1, "upload drain passed a blocked or paused body");
+        if (pressure == kPauseDuringBody)
+            tunnelPrevDownStreamResume(base->next, base->upload_line);
+        else
+            tunnelUnblockUpstreamPayload(base->next, base->upload_line);
+        twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0 && f.body_frames == 3, "upload suffix stalled");
         twfRequireEqualText(base->trace.seq, "IIeur", "upload Resume failed to release the held application once");
     }
     else if (pressure != kNoPressure && pressure <= kCloseDuringReplay)
@@ -1173,6 +1203,24 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
         const char *expected = split ? "5\r\nfirst\r\n5\r\nlater\r\n4\r\nlast\r\n" : "5\r\nlater\r\n5\r\nfirst\r\n";
         twfRequire(body != NULL && strcmp(body + 4, expected) == 0,
                    "startup payload interleaved with the header, remained queued, or lost FIFO order");
+        if (pressure == kBlockDuringBody)
+        {
+            twfSetCase("a ready split upload can exceed its startup queue without bypassing final pressure");
+            memoryZero(&base->trace, sizeof(base->trace));
+            base->next->fnPayloadU = captureLargeUpload;
+            large_upload           = 4U * kTunnelPayloadHandoff;
+            sbuf_t *payload        = bufferpoolGetBestFit(lineGetBufferPool(base->main_line), large_upload, 16);
+            sbufSetLength(payload, large_upload);
+            memorySet(sbufGetMutablePtr(payload), 'X', large_upload);
+            tunnelNextUpStreamPayload(base->prev, base->main_line, payload);
+            for (unsigned i = 0; i < 10 && lineIsAlive(base->main_line) && large_upload; ++i)
+                discard wloopProcessEvents(base->env.loop, 0);
+            twfRequire(! large_upload && lineIsAlive(base->main_line), "split lost the active upload");
+            twfRequireEqualText(base->trace.seq, "u", "the final wire Pause escaped the upload hold");
+            tunnelPrevDownStreamResume(base->next, base->upload_line);
+            discard wloopProcessEvents(base->env.loop, 0);
+            twfRequireEqualText(base->trace.seq, "ur", "split application retained a stale hold");
+        }
     }
     else if (split && finish_at == 2)
     {
@@ -1296,6 +1344,7 @@ int main(void)
     caseStartupOrdering(true, 0, kCloseDuringReplay);
     caseStartupOrdering(true, 1, kYieldDuringOpening);
     caseStartupOrdering(true, 0, kPauseDuringBody);
+    caseStartupOrdering(true, 0, kBlockDuringBody);
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

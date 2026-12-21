@@ -68,14 +68,11 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     /* An unsent probe retains its due time without entering the FIFO or
      * starting a reply deadline. */
     if ((state->credit != NULL && ! muxCreditReady(state->credit)) || state->output.transport_paused ||
-        muxParentOutputBusy(&state->output) || ! tunnelDispatchCanStartBatch(l) ||
+        muxParentOutputBusy(&state->output) || ! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) ||
         bufferqueueGetEntryCount(&state->output.pending) != 0)
         return true;
 
-    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
-    sbufSetLength(buf, 0);
-    ++state->ping_token;
-    muxMakeMuxFrame(buf, state->ping_token, kMuxFlagPing);
+    sbuf_t *buf = muxControlFrame(t, l, ++state->ping_token, kMuxFlagPing, false);
     // Publish the token and deadline before a synchronous Pong or Finish.
     state->awaiting_pong      = true;
     state->ping_sent_at_ms    = now;
@@ -86,7 +83,7 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     // The handoff can queue child output in the selected protocol's pump.
     muxclientWriteDirect(t, l, &state->output, buf);
     muxclientDrainParentOutput(t, l);
-    return muxclientOutputParent(t, l) != NULL;
+    return muxOutputParent(t, l) != NULL;
 }
 
 static void muxclientRearmPing(muxclient_lstate_t *parent)
@@ -122,7 +119,7 @@ static void muxclientPongDeadlineExpired(local_idle_item_t *item)
     line_t                   *l      = parent->l;
     assert(lineIsOnCurrentWorker(l));
     assert(state->awaiting_pong && state->pong_deadline_item == item);
-    if (! muxclientParentActive(t, l))
+    if (! muxParentActive(t, l))
     {
         /* Admission can close while the parent is still in the inventory.
          * The table reclaims this item as soon as the callback returns. */
@@ -144,7 +141,7 @@ static void muxclientPongDeadlineExpired(local_idle_item_t *item)
         /* Retirement can disarm the parent or even destroy its state. */
         state->pong_deadline_item = NULL;
         muxclientRetireUnresponsiveParent(t, ts, lineGetWID(l), state->selection_slot);
-        if (muxclientParentActive(t, l) && ! parent->selection_retired && state->awaiting_pong)
+        if (muxParentActive(t, l) && ! parent->selection_retired && state->awaiting_pong)
         {
             /* Retirement capacity can be occupied. Retry without moving the
              * original send time, including while output is paused. */

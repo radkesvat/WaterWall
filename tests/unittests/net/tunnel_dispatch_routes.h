@@ -156,7 +156,7 @@ static void checkSelectedRevisit(tunnel_t *sender, tunnel_t *sink, line_t *l)
 
 /* Every reverse hop needs the per-line edge. Storage order descends from
  * the creator at index 255 to the endpoint at zero. */
-static void caseMaximumRoute(twf_worker_env_t *env)
+static void caseMaximumRoute(void)
 {
     twfSetCase("a full chain of one-way edges returns to its creator");
     twf_trace_t source = {0}, sink = {0};
@@ -178,7 +178,7 @@ static void caseMaximumRoute(twf_worker_env_t *env)
     tunnelCloseFrom(nodes[0], line, NULL);
     twfRequireEqualText(sink.seq, "I", "maximum path lost Init or reflected Finish");
     twfRequireEqualText(source.seq, "ef", "maximum path did not reach the exact creator");
-    twfRequire(env->worker.dispatch.routes == NULL, "retired route retained worker storage");
+    twfRequire(line->selected_route == NULL, "retired line retained its selected route");
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
@@ -222,10 +222,15 @@ static void caseUnchosenBackEdge(bool merged)
                        "a large backlog aborted the selected line before shutdown");
             tunnelDispatchQuiesce(&env.worker);
             tunnelDispatchDrain(&env.worker);
-            twfRequire(l->aborting && env.worker.dispatch.routes == NULL, "forced cleanup retained a selected route");
+            twfRequire(l->aborting && l->selected_route == NULL, "forced cleanup retained a selected route");
         }
         else
             tunnelCloseFrom(a, l, NULL);
+        checkRetired(owner, l);
+        if (merged)
+            checkRetired(b, l);
+        checkRetired(a, l);
+        checkFresh(c, l);
         twfReleaseObservedLine(l);
     }
     twfRequireEqualText(source.seq, "ff", "creator received the wrong direction or repeated Finish");
@@ -256,7 +261,7 @@ static void caseTransparentMerge(void)
 
 static void caseBranchRoutes(twf_worker_env_t *env)
 {
-    caseMaximumRoute(env);
+    caseMaximumRoute();
     caseTransparentMerge();
     twfSetCase("a merge selects a private first hop and waits for its transparent frame");
     branchSetup(true, true);
@@ -284,6 +289,9 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         branchSetup(true, merge != 0);
         line_t *a = branchOpen(branch.a, false);
         line_t *x = branchOpen(branch.x, true);
+        twfRequire((a->selected_route != NULL) == (merge != 0) && x->selected_route != NULL &&
+                       a->selected_route != x->selected_route,
+                   "only lines with a branch or merge should own separate route storage");
         tunnelMakeTransparent(branch.prefix, x, NULL);
         tunnelNextUpStreamPayload(branch.a, a, payload(a, 'c'));
         tunnelNextUpStreamPayload(branch.x, x, payload(x, 'e'));
@@ -320,7 +328,13 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         tunnelNextUpStreamPause(branch.b, root);
         twfRequire(linePendingDispatchCount(other_line) == 1, "selected Init did not survive the yield");
         tunnelCloseFrom(branch.b, other_line, branchCleanup);
+        checkRetired(branch.b, other_line);
+        checkFresh(branch.prefix, other_line);
+        twfRequire(! lineIsAlive(other_line) && other_line->selected_route == NULL && other_line->init_queued &&
+                       twfLineRefCount(other_line) == 2,
+                   "pending Init retained the selected route or creator reference");
         discard wloopProcessEvents(env->loop, 0);
+        checkFresh(branch.prefix, other_line);
         twfRequireEqualText(branch.e_events.seq, "IPIF", "canceled branch received work");
         twfReleaseObservedLine(other_line);
         other_line = NULL;
@@ -336,6 +350,7 @@ static line_t *branchBeforeDrain(line_t **active)
     branch.e->fnPauseU = tunnelPrevDownStreamPause;
     *active            = branchOpen(branch.x, true);
     tunnelMakeTransparent(branch.prefix, *active, NULL);
+    checkTransparent(branch.prefix, *active);
     tunnelUpStreamPause(branch.e, *active);
     twfRequire(linePendingDispatchCount(*active) == 1, "active selector had no outstanding work at quiescence");
     line_t *l = branchOpen(branch.x, true);
@@ -343,6 +358,8 @@ static line_t *branchBeforeDrain(line_t **active)
     twfRequire(linePendingDispatchCount(l) == 1, "selected line had no outstanding work at quiescence");
     // Retire B now, leaving a gap between the creator and the remaining branch.
     tunnelCloseFrom(branch.b, l, branchCleanup);
+    checkRetired(branch.b, l);
+    twfRequire(l->selected_route != NULL && lineCanStartWork(l, branch.e), "retired gap lost the selected branch");
     return l;
 }
 
@@ -352,6 +369,17 @@ static void branchAfterDrain(line_t *l, line_t *active)
     twfRequireEqualText(branch.c_events.seq, "", "drain traversed the default");
     twfRequireEqualText(branch.x_events.seq, "ff", "drain lost the actual owner");
     twfRequire(branch.cleanups == 2, "drain lost or repeated local cleanup");
+    line_t *lines[] = {active, l};
+    for (size_t i = 0; i < ARRAY_SIZE(lines); ++i)
+    {
+        checkRetired(branch.x, lines[i]);
+        checkRetired(branch.b, lines[i]);
+        checkRetired(branch.prefix, lines[i]);
+        checkRetired(branch.d, lines[i]);
+        checkRetired(branch.e, lines[i]);
+        checkFresh(branch.a, lines[i]);
+        checkFresh(branch.c, lines[i]);
+    }
     twfReleaseObservedLine(active);
     twfReleaseObservedLine(l);
     branchDestroy();
@@ -384,7 +412,7 @@ static line_t *prepareSelectedGate(void)
     return l;
 }
 
-static void closeSelectedGate(twf_worker_env_t *env, line_t *l)
+static void closeSelectedGate(line_t *l)
 {
     twfSetCase("a selected terminal batch cannot open the next hop after quiescence");
     events               = (twf_trace_t) {0};
@@ -392,6 +420,6 @@ static void closeSelectedGate(twf_worker_env_t *env, line_t *l)
     path[kD]->fnPayloadU = handOffFinalInput;
     closeHere(path[kA], l);
     twfRequireEqualText(events.seq, "kC", "terminal handoff repeated cleanup or entered the unused branch");
-    twfRequire(env->worker.dispatch.routes == NULL, "terminal handoff retained a selected route");
+    twfRequire(l->selected_route == NULL, "terminal handoff retained a selected route");
     checkDeath(l);
 }

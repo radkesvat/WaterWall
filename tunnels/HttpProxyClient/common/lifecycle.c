@@ -12,8 +12,7 @@ bool hpcAllowed(tunnel_t *t, line_t *l)
 }
 void hpcDetachTimer(hpc_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->replay))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->replay);
+    tunnelCancelFeedback(&ls->startup.release);
     if (! ls->timer)
         return;
     hpc_tstate_t *ts = tunnelGetState(ls->t);
@@ -24,11 +23,8 @@ void hpcDetachTimer(hpc_lstate_t *ls)
         w->timers = ls->timer_next;
     if (ls->timer_next)
         ls->timer_next->timer_prev = ls->timer_prev;
-    wtimer_t *timer = ls->timer;
-    ls->timer       = NULL;
     ls->timer_prev = ls->timer_next = NULL;
-    weventSetUserData(timer, NULL);
-    wtimerDelete(timer);
+    wtimerDeleteAndClear(&ls->timer);
 }
 void hpcReleaseResponseStorage(hpc_lstate_t *ls)
 {
@@ -52,12 +48,6 @@ void hpcDestroyState(tunnel_t *t, line_t *l)
         memoryZero(sbufGetMutablePtr(ls->request), sbufGetLength(ls->request));
         lineReuseBuffer(l, ls->request);
     }
-    if (ls->active)
-        lineReuseBuffer(l, ls->active);
-    bufferbudgetReservationRelease(&ls->active_cost);
-    bufferqueueDestroy(&ls->uploads);
-    bufferbudgetAssertEmpty(&ls->budgets[0]);
-    bufferbudgetAssertEmpty(&ls->budgets[1]);
     hpcReleaseResponseStorage(ls);
     lineZeroState(ls, sizeof(*ls));
 }
@@ -93,9 +83,6 @@ static void timeout(wtimer_t *timer)
         hpcClose(t, l);
         return;
     }
-    lineRef(l);
-    discard hpcDrainUpload(t, l);
-    lineUnref(l);
 }
 bool hpcStartTimer(tunnel_t *t, line_t *l)
 {

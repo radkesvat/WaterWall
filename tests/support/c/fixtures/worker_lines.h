@@ -2,6 +2,7 @@
 
 /* Explicit worker-zero pools/loop and normal-line fixtures. The scenario owns line shutdown and visible teardown. */
 #include "fixtures/buffer_ledger.h"
+#include "fixtures/raw_line.h"
 #include "fixtures/splice_inventory.h"
 #include "wevent.h"
 #include "wwapi.h"
@@ -151,10 +152,7 @@ static line_t *twfLineCreate(uint32_t lstate_size)
 {
     line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + lstate_size);
     twfRequire(l != NULL, "failed to allocate a test line");
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive = true;
-    l->wid   = 0;
+    testRawLineInit(l, 0);
     return l;
 }
 

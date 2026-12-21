@@ -64,6 +64,7 @@ typedef struct vlessserver_lstate_s
     /* Parser input remains unbound; selected TCP/fallback output transfers
      * into pending_up before its separate budget is attached. */
     buffer_reader_t   reader;
+    tunnel_feedback_t       input_ready;
     wloop_deferred_t  input_wake; // Resume the wire suffix after the queued datagrams.
     buffer_queue_t    pending_up;
     uint8_t           header[kVlessMaxRequestLen];

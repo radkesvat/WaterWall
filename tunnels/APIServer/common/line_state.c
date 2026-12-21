@@ -30,7 +30,7 @@ bool apiserverReserve(apiserver_lstate_t *ls, size_t charge)
 void apiserverRelease(apiserver_lstate_t *ls, size_t charge)
 {
     apiserver_tstate_t *ts = tunnelGetState(ls->tunnel);
-    bufferbudgetRelease(&ls->budget, (buffer_budget_cost_t) {.charge = charge});
+    bufferbudgetReleaseCharge(&ls->budget, charge);
     nodeApiDomainRelease(ts->domain, charge);
     if (! ls->authenticated)
         nodeApiDomainRelease(ts->unauthenticated_domain, charge);
@@ -58,6 +58,7 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
 
 void apiserverCancelWakeups(apiserver_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->delivery);
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
     wtimerDeleteAndClear(&ls->timer);

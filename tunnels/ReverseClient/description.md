@@ -190,8 +190,10 @@ After pairing:
 
 Before destination Init, the client remembers a transport Pause until Resume.
 It relays any outstanding Pause to the destination before the initial body.
-A destination Pause suspends replay until Resume. Additional queued input
-holds the transport until the backlog empties and destination pressure clears.
+Replay sends a large body in ordered pieces, targeting 1 MiB plus framing.
+A blocked destination holds the next piece until delivery. A destination
+Pause suspends replay until Resume. Additional queued input holds the
+transport until the backlog empties and destination pressure clears.
 The client continues to map both directions for the life of the pair.
 
 #### Connection lifecycle and replenishment

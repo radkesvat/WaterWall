@@ -7,11 +7,11 @@ void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t 
     *ls = (httpclient_lstate_t) {.tunnel        = t,
                                  .line          = l,
                                  .in_stream     = bufferstreamCreate(lineGetBufferPool(l), 0),
-                                 .pending_up    = bufferqueueCreate(kHttpClientBufferQueueCap),
                                  .events_down   = contextqueueCreate(),
                                  .runtime_proto = kHttpClientRuntimeUnknown,
                                  .h1_body_mode  = kHttpClientH1BodyNone,
                                  .split_role    = kHttpClientSplitRoleNone};
+    bufferqueueInitEmpty(&ls->pending_up);
     bufferbudgetInit(&ls->pending_up_budget,
                      (buffer_budget_cost_t) {kHttpClientPendingMaxBytes, kHttpClientPendingMaxCharge});
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
@@ -27,7 +27,8 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
         lineZeroState(ls, sizeof(*ls));
         return;
     }
-    tunnelCancelFeedback(&ls->h2_resume);
+    tunnelCancelFeedback(ls->line_role == kHttpClientLineCarrier ? &ls->h2_resume : &ls->startup.release);
+    tunnelCancelFeedback(&ls->h2_output.wake);
     httpclientSplitCancelStartup(ls);
     httpclientCancelCloseDrain(ls);
     httpclientOwnedLineUnlink(ls);
@@ -41,7 +42,10 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
+    httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
+    if (ls->upload_body != NULL)
+        lineReuseBuffer(ls->line, ls->upload_body);
     bufferqueueDestroy(&ls->pending_up);
     bufferbudgetAssertEmpty(&ls->pending_up_budget);
     contextqueueDestroy(&ls->events_down);

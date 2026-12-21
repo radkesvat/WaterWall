@@ -86,7 +86,7 @@ static void observeInit(tunnel_t *next, line_t *line)
 {
     tunnel_chain_t *chain = tunnelGetChain(resolver);
     twfRequire(chain->finalized && tunnelGetChain(next) == chain && tunnelGetChain(next->prev) == chain &&
-                   line->pools == tunnelchainGetLinePools(chain) && line->dispatch_owner == next->prev,
+                   line->pools == tunnelchainGetLinePools(chain) && line->creator == next->prev,
                "DNS creator, pool and egress must share the finalized chain");
     twfRequire(lineTunnelIsAttached(line, next->prev) && lineTunnelIsAttached(line, next),
                "DNS owner and egress must participate before the egress Init callback");
@@ -296,9 +296,14 @@ static void testTransportFinishWithWaiters(tunnel_t *next, const asyncdns_option
                                                           resolver,
                                                           survivor) == ARES_SUCCESS,
                "failed to submit application waiters on one channel");
-    /* Est from the first Init settles after c-ares returns. A write-ready
-     * pass submits both queries before the later read-ready pass. */
-    dnsTransportProcess(transport);
+    /* Finish must race two accepted answers. Init feedback can already
+     * have released the first query. Service only the writable edge here,
+     * leaving both replies for the subsequent read-ready pass. */
+    domainresolver_socket_t *socket = transport->sockets;
+    twfRequire(socket && dnsTransportCanWrite(socket), "shared DNS channel did not request another write");
+    const ares_fd_events_t writable = {.fd = socket->handle, .events = ARES_FD_EVENT_WRITE};
+    socket->write_blocked           = false;
+    discard ares_process_fds(transport->resolver.channel, &writable, 1, ARES_PROCESS_FLAG_NONE);
     twfRequire(observed_line != NULL && transport->socket_count == 1 &&
                    ares_queue_active_queries(transport->resolver.channel) == 2 &&
                    bufferqueueGetEntryCount(&transport->sockets->input) == 2 && results == before_results,
@@ -953,7 +958,6 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
 static void testNestedLookup(tunnel_t *source, tunnel_t *application)
 {
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
-    source->fnPauseD            = ignoreNotification;
     application->fnInitU = application->fnFinU = ignoreNotification;
     application->fnPayloadU                    = nestedLookup;
     for (unsigned mode = 0; mode < 4; ++mode)
@@ -1086,6 +1090,7 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
                              .can_have_next         = true};
     tunnel_t *source      = tunnelCreate(&source_node, 0, 0);
     twfRequire(source != NULL, "failed to create lookup source");
+    source->fnPauseD = source->fnResumeD = ignoreNotification;
     tunnelBind(source, resolver);
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelchainInsert(chain, source);
@@ -1185,6 +1190,16 @@ int main(int argc, char **argv)
                "pre-Est TCP write did not preserve bounded chunking");
     data[0] = 'B';
     twfRequire(sbufGetRawPtr(retained_write)[0] == 'A', "adapter retained borrowed c-ares write memory");
+    lineReuseBuffer(observed_line, retained_write);
+    retained_write = NULL;
+    tunnelBlockUpstreamPayload(next, observed_line);
+    twfRequire(dnsTransportSend(handle, data, 1, 0, NULL, 0, transport) == 1 && ! retained_write &&
+                   dnsTransportSend(handle, data + 1, 1, 0, NULL, 0, transport) == -1 && errno == EWOULDBLOCK &&
+                   ! dnsTransportCanWrite(transport->sockets),
+               "queued virtual socket write did not retain the later suffix with c-ares");
+    tunnelUnblockUpstreamPayload(next, observed_line);
+    twfRequire(dnsTransportCanWrite(transport->sockets) && retained_write && sbufGetRawPtr(retained_write)[0] == 'B',
+               "settled virtual socket write did not restore readiness");
     lineReuseBuffer(observed_line, retained_write);
     retained_write = NULL;
     tunnelPrevDownStreamPause(next, observed_line);

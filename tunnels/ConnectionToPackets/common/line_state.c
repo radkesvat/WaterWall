@@ -46,7 +46,7 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
         ls->active_next->active_prev = ls->active_prev;
     ctpTerminalCancel(ls);
     udpIngressDrop(&ls->udp_ingress, l);
-    wwLwipBridgeCancelCredit(&ls->feedback_credit);
+    wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
 
     /*
      * Every state release cancels the deadline before clearing the state, so

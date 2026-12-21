@@ -10,6 +10,7 @@
 #include "TcpUdpListener/interface.h"
 #include "UdpListener/interface.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/raw_line.h"
 #include "socks5server_lines.h"
 
 #if defined(OS_UNIX)
@@ -630,12 +631,9 @@ static line_t *makeWrongWorkerProtectedLine(void)
     twfRequire(mapping != MAP_FAILED, "failed to allocate SOCKS wrong-worker guard pages");
 
     line_t *line = (line_t *) (mapping + page_size - line_state_at);
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
     twfRequire(mprotect(mapping + page_size, page_size, PROT_NONE) == 0,
                "failed to protect SOCKS wrong-worker line state page");
+    testRawLineInit(line, 0);
     return line;
 }
 #endif

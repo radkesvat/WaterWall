@@ -10,8 +10,8 @@ Sync note: Any change to this file must also be applied to WaterWall-Docs/docs/0
 `PreConnectClient` keeps a pool of spare connections toward `next` on each
 worker. A new application line can take the oldest ready spare and skip the
 TCP handshake in `TcpConnector` or `ConnectionToPackets`. A higher-level
-handshake can still be in progress. For example, `TlsClient` queues application
-bytes until TLS is ready.
+handshake can still be in progress. The dispatcher holds application bytes
+at `TlsClient` until TLS is ready.
 
 When no established spare is ready on that worker, the line opens through
 `next` exactly as if `PreConnectClient` were not in the chain. A line never
@@ -101,9 +101,12 @@ owned by `PreConnectClient`, created and registered on its worker before `next`
 receives `Init`. Taking a spare links these two existing lifetimes; it does not
 transfer ownership of the application line or replace the spare's empty context.
 
-During application `Init`, the client queues `Est`, any held `Pause` and
-server-first data in order. A later owner close can prevent delivery of
-remaining data. It cannot undo a completed take.
+During application `Init` the client reports `Est` and any held `Pause`.
+If the spare has server-first data, the client pauses carrier reads while
+delivering that data to the application. New input waits behind the held
+bytes. Application pressure can stop delivery between pieces. Carrier reads
+resume only after delivery and pressure feedback settle. An owner close
+can cancel the remaining data without undoing a completed take.
 
 On `Finish`, the client unlinks both lines and removes the spare from its
 worker’s inventory before notifying the other side. Earlier deliveries may

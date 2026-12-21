@@ -79,9 +79,9 @@ The selected child’s transport Pause adds a separate hold. Probes and replies
 can still complete. Reply pressure from the application side takes effect on
 the selected carrier after its handshake.
 
-The winner drains the FIFO from the worker loop. It waits for feedback from
-each preceding write, including the last one before releasing the application
-source. New input joins the tail. Empty staged TCP buffers consume no entry.
+The winner drains the FIFO in ordered pieces of up to 1 MiB plus framing.
+It waits for delivery and feedback from each write, including the last one
+before releasing the application source. New input joins the tail. Empty staged TCP buffers consume no entry.
 
 On orderly main Finish, the winner takes the remaining FIFO and releases its
 main-line reference. It drains in order as transport permission allows, then

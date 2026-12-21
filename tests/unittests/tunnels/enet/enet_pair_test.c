@@ -1044,6 +1044,11 @@ static void caseConstructorErrors(void)
     memoryFree(node.type);
 }
 
+static bool pumpUntilWithin(bool (*done)(void), unsigned timeout_ms)
+{
+    return pumpUntil(timeout_ms, done);
+}
+
 #include "fixtures/protocols/reliable_pair_cases.h"
 
 int main(void)
@@ -1056,6 +1061,8 @@ int main(void)
         TEST_RUN_CASE(caseIncompatibleOffers);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
+        TEST_RUN_CASE(caseParkedCarrier);
+        TEST_RUN_CASE(caseParkedService);
         TEST_RUN_CASE(caseTransferAndOwnership);
         TEST_RUN_CASE(caseRepeatedEst);
         TEST_RUN_CASE(caseServiceInitRefusal);

@@ -34,6 +34,7 @@ void tlsrecordshapingOutputQueueDestroy(tlsrecordshaping_output_queue_t *queue)
         return;
     }
 
+    tunnelCancelFeedback(&queue->wire_ready);
     while (queue->metadata_head != NULL)
     {
         tlsrecordshaping_metadata_node_t *next = queue->metadata_head->next;
@@ -175,8 +176,8 @@ static tlsrecordshaping_metadata_node_t *popMetadata(tlsrecordshaping_output_que
 
 static bool pushOutput(tlsrecordshaping_output_queue_t *queue, sbuf_t *record, uint64_t release_at_ms)
 {
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(record, &cost) || ! bufferbudgetTryAcquire(&queue->budget, cost))
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(record);
+    if (! bufferbudgetTryAcquire(&queue->budget, cost))
         return false;
 
     tlsrecordshaping_output_node_t *node = memoryAllocateZero(sizeof(*node));
@@ -281,6 +282,22 @@ bool tlsrecordshapingOutputQueueFinishFeed(const tlsrecordshaping_output_queue_t
         return tlsrecordshapingSetError(error, "padding callback decision has no matching outgoing TLS record header");
     }
     return true;
+}
+
+const sbuf_t *tlsrecordshapingOutputQueuePeekReady(const tlsrecordshaping_output_queue_t *queue, uint64_t now_ms)
+{
+    assert(queue->initialized);
+    const tlsrecordshaping_output_node_t *head = queue->output_head;
+    return head != NULL && head->release_at_ms <= now_ms ? head->record : NULL;
+}
+
+void tlsrecordshapingOutputQueueClearDelays(tlsrecordshaping_output_queue_t *queue)
+{
+    /* A rejected deadline releases only the records already accepted.
+     * Preserve pressure and ordinary turn bounds while handing them off. */
+    for (tlsrecordshaping_output_node_t *node = queue->output_head; node != NULL; node = node->next)
+        node->release_at_ms = 0;
+    queue->previous_release_at_ms = 0;
 }
 
 sbuf_t *tlsrecordshapingOutputQueuePopReady(tlsrecordshaping_output_queue_t *queue, uint64_t now_ms, bool force)

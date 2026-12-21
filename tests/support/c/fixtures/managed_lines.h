@@ -41,6 +41,15 @@ static inline tunnel_chain_t *twfChainCreate(tunnel_t *const *path, uint16_t cou
     return twfChainCreateForWorkers(path, count, packet, 1);
 }
 
+/* Sample between traversals on the owner or during exclusive setup/teardown.
+ * Queues, timers and observers can still hold separate physical references. */
+static inline void twfRequirePacketHold(const line_t *line)
+{
+    twfRequire(line->is_packet_line && line->creator == NULL && line->lifetime_holds == 1 &&
+                   ! lineHasParticipants(line) && lineIsAlive(line) && lineCanStartWork(line, NULL),
+               "expected one chain hold and no normal participants on the worker packet line");
+}
+
 static inline void twfChainDestroy(tunnel_chain_t *chain)
 {
     twfRequire(masterpoolGetCheckedOut(chain->masterpool_line_pool) ==
@@ -56,7 +65,9 @@ static inline void twfChainDestroy(tunnel_chain_t *chain)
 static inline line_t *twfObservedLine(tunnel_t *owner)
 {
     line_t *line = lineCreateForTunnel(owner, getCurrentWorkerWID());
-    twfRequire(lineCanStartWork(line, owner), "creator missing before Init");
+    twfRequire(line->creator == owner && line->lifetime_holds == 0 && lineCanStartWork(line, owner),
+               "creator failed to take over the allocation hold before Init");
+    twfRequireEqualU32(atomicLoadU32Relaxed(&line->refc), 1, "creator registration changed the reference count");
     lineRef(line);
     return line;
 }
@@ -66,11 +77,12 @@ static inline line_t *twfObservedLine(tunnel_t *owner)
  * concurrent checkouts or returns on this chain may race the balance check. */
 static inline void twfReleaseObservedLine(line_t *line)
 {
-    twfRequire(! lineIsAlive(line) && linePendingDispatchCount(line) == 0, "line or queued work survived close");
-    twfRequire(! line->has_selected_edges && ! line->init_queued, "line retained route or Init metadata");
+    twfRequire(! lineIsAlive(line) && line->lifetime_holds == 0 && linePendingDispatchCount(line) == 0,
+               "line, lifetime hold or queued work survived close");
+    twfRequire(line->selected_route == NULL && ! line->init_queued, "line retained route or Init metadata");
     twfRequireEqualU32(atomicLoadU32Relaxed(&line->refc), 1, "expected only the observer reference");
     for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
-        twfRequire(line->live_tunnels_mask[i] == 0, "participant survived close");
+        twfRequire(line->attached_tunnels_mask[i] == 0, "participant survived close");
     generic_pool_t *pool = line->pools[lineGetWID(line)];
     const size_t    size = genericpoolGetItemSize(pool) - sizeof(line_t);
     for (size_t i = 0; i < size; ++i)

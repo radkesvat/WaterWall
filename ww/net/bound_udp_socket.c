@@ -171,12 +171,9 @@ wio_t *boundUdpSocketCreate(wloop_t *loop, const bound_udp_config_t *config)
     }
 
     wio_t *io = wioGet(loop, sockfd);
-    if (io == NULL || wioIsClosed(io))
+    if (io == NULL)
     {
-        if (io == NULL)
-        {
-            closesocket(sockfd);
-        }
+        closesocket(sockfd);
         return NULL;
     }
 

@@ -440,6 +440,12 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
 
 void ctpCloseLineTask(tunnel_t *t, line_t *l)
 {
+    ctp_lstate_t *ls = lineGetState(l, t);
+    if (wwLwipBridgeBeginFinish(&ls->feedback_credit))
+    {
+        ctpAwaitFeedback(ls);
+        return;
+    }
     ctpCloseLineTowardPrev(t, l);
 }
 
@@ -540,10 +546,16 @@ static void ctpSettleFeedback(void *userdata)
 {
     ctp_lstate_t  *ls                 = userdata;
     tunnel_t      *t                  = ls->tunnel;
+    if (wwLwipBridgeContinueReceive(&ls->feedback_credit,
+                                    ls->tunnel,
+                                    ls->line,
+                                    false,
+                                    ls->read_paused,
+                                    ctpDeliverPayloadTask,
+                                    ctpCloseLineTask))
+        return;
     const uint32_t received           = ls->feedback_credit.pending;
-    const bool     resume             = ls->feedback_credit.resume_writer;
     ls->feedback_credit.pending       = 0;
-    ls->feedback_credit.resume_writer = false;
     if (ls->tcp_pcb == NULL || ctpTunnelIsStopping(t))
         return;
 
@@ -567,14 +579,16 @@ static void ctpSettleFeedback(void *userdata)
         }
         wwLwipEngineLeave(ls->engine, previous);
         if (update_window)
-        {
-            const bool terminal = ls->terminal_pending;
             ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(ls->line));
-            if (terminal)
-                return;
-        }
     }
-    if (resume && ! ls->write_blocked && ls->write_paused && ctpPrevGateEnter(t))
+}
+
+static void ctpResumeWriter(void *userdata)
+{
+    ctp_lstate_t *ls = userdata;
+    tunnel_t     *t  = ls->tunnel;
+    if (ls->tcp_pcb != NULL && ! ctpTunnelIsStopping(t) && ! ls->write_blocked && ls->write_paused &&
+        ctpPrevGateEnter(t))
     {
         ls->write_paused = false;
         tunnelPrevDownStreamResume(t, ls->line);
@@ -584,7 +598,7 @@ static void ctpSettleFeedback(void *userdata)
 
 void ctpAwaitFeedback(ctp_lstate_t *ls)
 {
-    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, ls->read_paused_len, ctpSettleFeedback, ls);
+    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, false, ls->read_paused_len, ctpSettleFeedback, ls);
 }
 
 static void ctpDeliverHeldDatagram(void *userdata)
@@ -628,11 +642,14 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (is_tcp)
     {
-        wwLwipBridgeRecordCredit(&ls->feedback_credit, sbufGetLength(buf));
-        tunnelPrevDownStreamPayload(t, l, buf);
-        ctpAwaitFeedback(ls);
+        sbuf_t *piece =
+            wwLwipBridgeReceive(&ls->feedback_credit, l, false, buf, ls->read_paused && ls->read_paused_len != 0);
+        if (piece != NULL)
+            tunnelPrevDownStreamPayload(t, l, piece);
+        if (lineCanStartWork(l, t))
+            ctpAwaitFeedback(ls);
     }
-    else if (! udpIngressDefer(&ls->udp_ingress, l, buf, ctpDeliverHeldDatagram, ls))
+    else if (! udpIngressDefer(&ls->udp_ingress, l, false, buf, ctpDeliverHeldDatagram, ls))
         tunnelPrevDownStreamPayload(t, l, buf);
     ctpPrevGateLeave(t);
 }
@@ -761,8 +778,8 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
     if (! ls->write_blocked && ls->write_paused)
     {
         // An Est reply can fill the window again before a pending Resume.
-        ls->feedback_credit.resume_writer = true;
-        ctpAwaitFeedback(ls);
+        const bool waiting = tunnelAfterFeedback(l, &ls->feedback_credit.writer, ctpResumeWriter, ls);
+        discard    waiting;
     }
 }
 
@@ -777,7 +794,7 @@ void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
     {
         ctpCancelConnectDeadline(ls);
         udpIngressDrop(&ls->udp_ingress, ls->line);
-        wwLwipBridgeCancelCredit(&ls->feedback_credit);
+        wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
         if (ls->engine != NULL)
         {
             ww_lwip_engine_t *previous;

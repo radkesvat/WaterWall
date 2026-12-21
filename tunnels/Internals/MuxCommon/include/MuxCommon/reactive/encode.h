@@ -6,10 +6,9 @@
 typedef enum mux_encode_result_e
 {
     kMuxEncodeSuccess,
-    kMuxEncodeLengthOverflow
+    kMuxEncodeLengthOverflow,
+    kMuxEncodeLimit
 } mux_encode_result_t;
-
-WW_EXPORT void muxMakeMuxOpenCloseFrames(sbuf_t *buf, mux_cid_t cid);
 
 /**
  * Compute the size of a DATA-framed payload, optionally preceded by OPEN.
@@ -20,26 +19,9 @@ WW_EXPORT void muxMakeMuxOpenCloseFrames(sbuf_t *buf, mux_cid_t cid);
  */
 WW_EXPORT bool muxTryComputeEncodedLength(uint32_t payload_length, bool prepend_open, uint32_t *encoded_length);
 
-/**
- * Consume one child payload and encode it as one or more MUX DATA frames.
- * An empty payload produces one zero-length DATA frame. Payloads larger than
- * kMuxMaxDataFrameLength are split; decoding does not restore their original
- * callback boundary. Child delivery is an ordered byte stream: receivers may
- * split or combine DATA bodies and ignore empty DATA. Datagram boundaries
- * require explicit framing such as UdpOverTcp on the child sides.
- *
- * Large splice inputs must use muxEncodeSpliceBatch instead.
- * The input buffer is consumed on every result. On in-place success,
- * @p encoded_out receives @p input. On expanded success it receives a new
- * buffer and @p input has been returned to @p pool exactly once. On failure,
- * every owned buffer is returned to @p pool and @p encoded_out is NULL.
- */
-WW_EXPORT mux_encode_result_t muxEncodeChildPayload(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid,
-                                                    bool prepend_open, sbuf_t **encoded_out);
-
-/** Consume large splice input on every result. Stage the complete ordered batch
- * and transactionally append to output under limit, including writable parents.
- * No callback or wire-state publication occurs here. False leaves output unchanged; caller closes the affected parent.
- */
-WW_EXPORT bool muxEncodeSpliceBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
-                                    mux_parent_output_t *output, size_t limit);
+/* Consume a larger stream input on every result. Reserve the complete
+ * batch, then append one independently owned buffer per Data frame.
+ * Refusal leaves the parent FIFO unchanged. No callbacks or other wire
+ * publication until the caller can account for the entire batch. */
+WW_EXPORT mux_encode_result_t muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
+                                             mux_parent_output_t *output, size_t limit);

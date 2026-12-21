@@ -176,9 +176,11 @@ static void halfFillDuringSetup(tunnel_t *t, line_t *line)
 
 static void halfTeardown(void)
 {
+    // The Finish counter is published inside the handler. Acquire the owner's
+    // release of its initial reference before reading the retired remote slot.
     for (unsigned i = 0; i < 2; ++i)
     {
-        require(! lineIsAlive(hw.halves[i]) && atomicLoadU32Relaxed(&hw.halves[i]->refc) == 1,
+        require(atomicLoadU32Explicit(&hw.halves[i]->refc, memory_order_acquire) == 1 && ! lineIsAlive(hw.halves[i]),
                 "HalfDuplex worker still owns a finished transport");
         lineUnref(hw.halves[i]);
     }

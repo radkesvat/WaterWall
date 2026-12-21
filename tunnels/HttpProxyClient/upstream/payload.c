@@ -5,7 +5,8 @@ void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     size_t        n  = sbufGetLength(b);
-    if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l) || ! n)
+    assert(! ts->connect || ls->accepted);
+    if (! hpcAllowed(t, l) || ! n)
     {
         lineReuseBuffer(l, b);
         return;
@@ -17,14 +18,6 @@ void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         return;
     }
     ls->progress_at = hpcNow(l);
-    if (ts->connect && (! ls->accepted || ls->up_busy || ls->replay_hold || bufferqueueGetEntryCount(&ls->uploads)))
-    {
-        if (! hpcQueueUpload(t, l, b))
-            return;
-        hpcPressure(t, l);
-        discard hpcDrainUpload(t, l);
-        return;
-    }
     sbuf_t *suffix = NULL;
     if (! ts->connect)
     {

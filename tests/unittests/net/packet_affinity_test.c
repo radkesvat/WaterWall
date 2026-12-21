@@ -71,7 +71,7 @@ static void forwardRoot(void *arg)
 static void forwardPacket(packet_affinity_t *affinity, line_t *line, sbuf_t *buf)
 {
     forward_call_t call = {.affinity = affinity, .line = line, .buf = buf};
-    twfRequire(wloopInvokeNormalCallback(getCurrentWorkerLoop(), forwardRoot, &call), "test callback admission closed");
+    wloopInvokeNormalCallback(getCurrentWorkerLoop(), forwardRoot, &call);
 }
 
 static unsigned                posts;

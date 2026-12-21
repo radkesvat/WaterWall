@@ -48,17 +48,17 @@ void mxbMuxServerCreate(mxb_fixture_t *fixture)
     tunnelBind(fixture->parent_peer, fixture->mux);
 
     muxserver_tstate_t *ts            = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit            = kMxbRetainedChargeLimit;
-    ts->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit           = kMxbRetainedChargeLimit;
-    ts->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit            = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit         = kMxbRetainedChargeLimit;
-    ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.child_buffer_limit            = kMxbRetainedChargeLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMxbRetainedChargeLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMxbRetainedChargeLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
     ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
-    ts->max_children                      = 16;
+    ts->limits.max_children                  = 16;
     fixture->mux->fnInitU                 = muxserverTunnelUpStreamInit;
     ts->max_live_children                 = 16;
     ts->memory_fallback_max_live_children = 16;
@@ -92,13 +92,13 @@ bool mxbMuxServerChildIsPeerDraining(const mxb_fixture_t *fixture)
     muxserver_lstate_t *child = lineGetState(fixture->child, fixture->mux);
     if (fixture->credit)
         return child->parent && child->paused && child->child_flow.source_pause_notified;
-    return child->close_state == kMuxServerChildClosePeerDraining;
+    return child->close_state == kMuxChildClosePeerDraining;
 }
 
 bool mxbMuxServerChildIsParentGoneDraining(const mxb_fixture_t *fixture)
 {
     return ((muxserver_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
-           kMuxServerChildCloseParentGoneDraining;
+           kMuxChildCloseParentGoneDraining;
 }
 
 bool mxbMuxServerChildHasNoParent(const mxb_fixture_t *fixture)

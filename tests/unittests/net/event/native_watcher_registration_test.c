@@ -69,7 +69,7 @@ int main(void)
     int pair[2];
     require(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "could not create local socket pair");
     int   fd = pair[0];
-    wio_t io = {.loop = &loop, .fd = fd};
+    wio_t io = {.loop = &loop, .event_type = WEVENT_TYPE_IO, .fd = fd, .refc = 1};
     io_array_init(&loop.ios, fd + 1);
     loop.ios.ptr[fd] = &io;
     next_error       = ENOSPC;
@@ -92,6 +92,15 @@ int main(void)
 
     require(fixtureWatcherDelEvent(&loop, fd, WW_READ) == 0, "could not remove the read registration");
     require(fixtureWatcherCleanUp(&loop) == 0, "watcher cleanup failed");
+    // This backend-only fixture owns the synthetic pending list and the stack WIO.
+    require(io.refc == 2 && loop.npendings == 1 &&
+                loop.pendings[WEVENT_PRIORITY_INDEX(io.priority)] == (wevent_t *) &io,
+            "readiness did not hold exactly one pending reference");
+    loop.pendings[WEVENT_PRIORITY_INDEX(io.priority)] = NULL;
+    loop.npendings                                    = 0;
+    io.pending                                        = 0;
+    wioUnref(&io);
+    require(io.refc == 1, "pending release lost the original reference");
     io_array_cleanup(&loop.ios);
     close(pair[0]);
     close(pair[1]);

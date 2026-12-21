@@ -150,35 +150,35 @@ void tunnelDefaultDownStreamInit(tunnel_t *self, line_t *line)
 // Default downstream establishment function
 void tunnelDefaultDownStreamEst(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->has_selected_edges);
+    assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownStreamEst(self, line);
 }
 
 // Default downstream finalization function
 void tunnelDefaultDownStreamFinish(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->has_selected_edges);
+    assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownStreamFinish(self, line);
 }
 
 // Default downstream payload function
 void tunnelDefaultDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    assert(self->prev != NULL || line->has_selected_edges);
+    assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownStreamPayload(self, line, payload);
 }
 
 // Default downstream pause function
 void tunnelDefaultDownStreamPause(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->has_selected_edges);
+    assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownStreamPause(self, line);
 }
 
 // Default downstream resume function
 void tunnelDefaultDownStreamResume(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->has_selected_edges);
+    assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownStreamResume(self, line);
 }
 

@@ -6,6 +6,7 @@
  */
 #include "VlessServer/internal.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
+#include "tunnel_admission.h"
 
 static line_t *backendLine(est_fixture_t *f)
 {
@@ -339,14 +340,22 @@ static void testBackendFinishDuringEst(void)
     closeFixture(&f);
 }
 
+static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
+{
+    const tunnel_payload_result_t result = tunnelSubmitPayload(f->next, l, false, buf, NULL, NULL);
+    if (f->on_est)
+        twfRequire(result == kTunnelPayloadRefused && ! lineCanStartWork(l, f->node) && f->down_len == 0,
+                   "queued reply exceeded the dispatch allowance without retiring the line");
+    else
+        twfRequire(result == kTunnelPayloadInline, "direct reply missed the protocol limit check");
+}
+
 static void overflowResponseBytes(est_fixture_t *f, line_t *l)
 {
     tunnelUpStreamPause(f->node, l);
     sbuf_t *large = bufferpoolGetBestFit(lineGetBufferPool(l), kVlessServerMaxPendingBytes + 1, 16);
     sbufSetLength(large, kVlessServerMaxPendingBytes + 1);
-    tunnelDownStreamPayload(f->node, l, large);
-    twfRequire(lineCanStartWork(l, f->node) && linePendingDispatchCount(l) != 0 && f->down_len == 0,
-               "dispatcher rejected an oversized reply before VlessServer received it");
+    submitOversizedResponse(f, l, large);
 }
 
 static void overflowResponseCharge(est_fixture_t *f, line_t *l)
@@ -354,19 +363,21 @@ static void overflowResponseCharge(est_fixture_t *f, line_t *l)
     sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding(kVlessServerMaxPendingCharge, 64));
     sbufSetLength(retained, 0);
     twfRequire(sbufGetQueueCharge(retained) > kVlessServerMaxPendingCharge, "charge fixture geometry changed");
-    tunnelDownStreamPayload(f->node, l, retained);
-    twfRequire(lineCanStartWork(l, f->node) && linePendingDispatchCount(l) != 0 && f->down_len == 0,
-               "dispatcher rejected an oversized allocation before VlessServer received it");
+    submitOversizedResponse(f, l, retained);
 }
 
-static void testResponseLimit(est_inject_fn inject)
+static void testResponseLimit(est_inject_fn inject, bool queued)
 {
+    twfSetCase(queued ? "oversized reply during Est exceeds the dispatcher limit"
+                      : "oversized direct reply exceeds the first response limit");
     est_fixture_t      f;
     vlessserver_user_t user;
     setupVless(&f, &user);
     f.on_init = initEst;
-    f.on_est  = inject;
+    f.on_est  = queued ? inject : NULL;
     sendRequest(&f, &user, false);
+    if (! queued)
+        inject(&f, f.line);
     twfRequire(! lineIsAlive(f.line) && f.est_count == 1 && f.up_finish_count == 1 && f.down_finish_count == 1 &&
                    f.up_len == 1 && f.up[0] == 'A' && f.down_len == 0,
                "VlessServer response overflow lost earlier input or failed to close");
@@ -511,8 +522,10 @@ int main(void)
     testPauseBeforeBranchInit(true, false);
     testPauseBeforeBranchInit(false, true);
     testPauseBeforeBranchInit(true, true);
-    testResponseLimit(overflowResponseBytes);
-    testResponseLimit(overflowResponseCharge);
+    testResponseLimit(overflowResponseBytes, true);
+    testResponseLimit(overflowResponseBytes, false);
+    testResponseLimit(overflowResponseCharge, true);
+    testResponseLimit(overflowResponseCharge, false);
     testEarlyReplyAndEstOrdering(false, false);
     testEarlyReplyAndEstOrdering(false, true);
     testEarlyReplyAndEstOrdering(true, false);

@@ -4,8 +4,8 @@
  * Setup: The suite-local fixture owns nine real workers and deterministic enqueue/wakeup/timed-dispatch
  * seams; individual forked cases retain their process boundaries.
  * Cases: Accessor module, message module, pipe cases, conditional HalfDuplex/Stripe/HTTP cases and teardown races
- * are called explicitly below. --line-refcount-publication-only selects the publication case without
- * shared runtime initialization.
+ * are called explicitly below. --line-refcount-publication-only selects raw disposal without
+ * shared runtime initialization. Managed close needs worker 0's live dispatcher.
  * Checks: Owner authority, FIFO/fairness, task-or-cancel accounting, line/buffer references and shutdown
  * outcomes remain in their case modules.
  * Limits: Fork cases are conditional on platform support; link-wrap failure cases retain their build
@@ -74,6 +74,7 @@ int main(int argc, char **argv)
 #endif
     initTestGlobalState();
 
+    testManagedLineRefcountPublishesTeardown();
     testAccessorsOnOwningWorker();
     testWorkerTimerPools();
     testWorkerMessagePoolLocalReuse();
@@ -92,7 +93,6 @@ int main(int argc, char **argv)
     testTunnelApiHelpersRejectUnregisteredThreads();
     testResolverRejectsForeignCallers();
     testLineResolverRejectsForeignCallers();
-    testPipeToRejectsBadWorkers();
 
     testTeardownCleanupCannotReadmitMessages();
 

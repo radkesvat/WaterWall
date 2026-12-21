@@ -30,7 +30,7 @@ static void pqCheckQueueCharges(void)
     twfRequire(bufferqueueGetCharge(&child->pending_child_data) == charges[0] &&
                    bufferqueueGetCharge(&sibling->pending_child_data) == charges[1] &&
                    bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == charges[0] + charges[1] &&
-                   pqOutput(f)->charge == charges[2],
+                   bufferqueueGetCharge(&pqOutput(f)->pending) == charges[2],
                "local queue capacity charges disagree with ownership");
 }
 
@@ -58,7 +58,6 @@ static void caseIndependentSpliceRetention(void)
     pq_fixture_t f;
     pqSetup(&f);
     pqSetSpliceSinks(&f);
-    pq_tstate_t *ts                 = tunnelGetState(f.mux);
     pq_state_t  *parent             = lineGetState(f.parent_l, f.mux);
     pq_state_t  *child              = lineGetState(f.child_l, f.mux);
     child->paused                   = true;
@@ -89,7 +88,7 @@ static void caseIndependentSpliceRetention(void)
         {
             pq_state_t *target = i % 3 == 1 ? child : sibling;
             queue              = &target->pending_child_data;
-            twfRequire(pqQueue(f.mux, f.parent_l, ts, parent, target, input), "local admission refused");
+            twfRequire(muxQueueChildPayload(target, input), "local admission refused");
             ++children;
         }
         twfRequire(*ww_sbuffer_queue_t_back(&queue->q) == input && sbufIsSplice(input) && pqMaterializedBodyBytes == 0,
@@ -109,7 +108,7 @@ static void caseIndependentSpliceRetention(void)
     tunnelPrevDownStreamResume(f.next, pqRetentionSibling);
 #endif
     muxTestSettle();
-    twfRequire(pqRetentionChildDeliveries == children && pqOutput(&f)->charge == 0,
+    twfRequire(pqRetentionChildDeliveries == children && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
                "independent retention drain lost data");
     pqCheckQueueCharges();
     pqRetentionSibling = NULL;
@@ -120,7 +119,8 @@ static void pqSettledParentSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     size_t charge = 0;
     c_foreach(entry, ww_sbuffer_queue_t, pqOutput(pqFixture)->pending.q) charge += sbufGetQueueCharge(*entry.ref);
-    twfRequire(charge == pqOutput(pqFixture)->charge, "pop did not settle output charge before callback");
+    twfRequire(charge == bufferqueueGetCharge(&pqOutput(pqFixture)->pending),
+               "pop did not settle output charge before callback");
     pqSpliceParentSink(t, l, buf);
 }
 
@@ -140,7 +140,8 @@ static void caseQueuedSpliceOutlivesChild(void)
     lineRef(f.child_l);
     pqFinish(f.mux, f.child_l);
     twfRequireLineStateZeroed(f.child_l, f.mux, "producer Finish retained its child state");
-    twfRequire(pqOutput(&f)->charge >= cost && pqMaterializedBodyBytes == 0 && pqDeliveries == 0,
+    twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) >= cost && pqMaterializedBodyBytes == 0 &&
+                   pqDeliveries == 0,
                "child close released parent-owned queue charge or consumed queued output");
 #ifndef MUX_OUTPUT_CLIENT
     twfRequire(! lineIsAlive(f.child_l), "server Finish left an owned child alive");
@@ -151,7 +152,7 @@ static void caseQueuedSpliceOutlivesChild(void)
 #endif
     pqParentResume(&f);
     muxTestSettle();
-    twfRequire(pqSpliceParentDeliveries == 1 && pqOutput(&f)->charge == 0,
+    twfRequire(pqSpliceParentDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
                "parent backlog failed to settle after its originating child closed");
     frame_view_t   frames[3];
     const unsigned n = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
@@ -175,7 +176,7 @@ static void caseQueuedSpliceNestedOutput(void)
     pqNestedAt = pqToggleAt = 1;
     pqParentResume(&f);
     muxTestSettle();
-    twfRequire(pqDeliveries == 2 && pqSpliceParentDeliveries == 1 && pqOutput(&f)->charge == 0,
+    twfRequire(pqDeliveries == 2 && pqSpliceParentDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
                "reentrant queued output stranded a buffer or leaked queue charge");
     frame_view_t   frames[3];
     const unsigned n = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
@@ -196,7 +197,6 @@ static void caseQueuedSpliceChildDiesOnDelivery(void)
     pq_fixture_t f;
     pqSetup(&f);
     pqSetSpliceSinks(&f);
-    pq_tstate_t *ts      = tunnelGetState(f.mux);
     pq_state_t  *parent  = lineGetState(f.parent_l, f.mux);
     pq_state_t  *child   = lineGetState(f.child_l, f.mux);
     line_t      *sibling = pqSibling(&f, parent, 100);
@@ -206,7 +206,7 @@ static void caseQueuedSpliceChildDiesOnDelivery(void)
     pqExpectedPipe        = sbufSpliceMetadata(input).pipefd[0];
     pqExpectedChildLength = 32;
     pqExpectSpliceChild   = true;
-    twfRequire(pqQueue(f.mux, f.parent_l, ts, parent, child, input), "failed to queue child-death fixture");
+    twfRequire(muxQueueChildPayload(child, input), "failed to queue child-death fixture");
 #ifdef MUX_OUTPUT_CLIENT
     f.prev->fnPayloadD = pqFinishOnPipeDelivery;
 #else
@@ -239,22 +239,22 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
     pqExpectSpliceChild       = true;
     if (parent_output)
     {
-        ts->parent_write_limit           = (uint32_t) (entry_charge - (refuse_entry ? 1U : 0U));
-        ts->parent_write_pause_threshold = 1;
-        ts->parent_write_resume_threshold = 0;
+        ts->limits.parent_write_limit            = (uint32_t) (entry_charge - (refuse_entry ? 1U : 0U));
+        ts->limits.parent_write_pause_threshold  = 1;
+        ts->limits.parent_write_resume_threshold = 0;
         pqParentPause(&f);
     }
     else
     {
         child->paused          = true;
-        ts->child_buffer_limit = (uint32_t) (entry_charge + (refuse_entry ? 0U : 1U));
+        ts->limits.child_buffer_limit = (uint32_t) (entry_charge + (refuse_entry ? 0U : 1U));
     }
     lineRef(f.parent_l);
     lineRef(f.child_l);
     if (parent_output)
         pqSend(f.mux, f.child_l, input);
     else
-        discard pqQueue(f.mux, f.parent_l, ts, parent, child, input);
+        discard muxQueueChildPayload(child, input);
     twfRequire(pqMaterializedBodyBytes == 0, "local queue limit materialized a valid splice body");
     if (refuse_entry)
     {
@@ -274,7 +274,7 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
                    "splice storage was not charged at its actual logical capacity");
         if (parent_output)
         {
-            twfRequire(pqOutput(&f)->charge == ts->parent_write_limit,
+            twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == ts->limits.parent_write_limit,
                        "parent output did not admit equality for retained splice output");
             pqParentResume(&f);
             muxTestSettle();
@@ -287,7 +287,7 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
         }
         else
         {
-            twfRequire(bufferqueueGetCharge(&child->pending_child_data) + 1 == ts->child_buffer_limit,
+            twfRequire(bufferqueueGetCharge(&child->pending_child_data) + 1 == ts->limits.child_buffer_limit,
                        "splice child did not preserve its strict below-limit comparison");
             pqResumeDecodedChild(&f);
             twfRequire(pqSpliceChildDeliveries == 1, "splice child did not Resume exactly once");

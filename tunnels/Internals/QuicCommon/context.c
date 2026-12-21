@@ -67,6 +67,8 @@ static void quicDetachSide(quic_context_t *context, quic_side_t side, quic_finis
     if (line == NULL)
         return;
     tunnelCancelFeedback(&context->release_pressure);
+    tunnelCancelFeedback(&context->resume_carrier);
+    tunnelCancelFeedback(&context->output_ready);
     *slot = NULL;
     if (action == kQuicSendFinish)
         tunnelCloseFrom(context->tunnel, line, quicSlotDestroy);
@@ -312,14 +314,30 @@ void quicRelayEst(tunnel_t *t, line_t *l)
         tunnelPrevDownStreamEst(t, target);
 }
 
+static void resumeCarrier(void *userdata)
+{
+    quic_context_t *context             = userdata;
+    context->application_paused_carrier = false;
+    quicForwardCarrierFlow(context, false);
+}
+
 void quicSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
 {
     quic_context_t *context = quicGetContext(t, l);
     assert(context != NULL);
     if (! context->attached || context->application_line != l)
         return;
-    context->application_paused_carrier = paused;
-    quicForwardCarrierFlow(context, paused);
+    if (paused)
+    {
+        tunnelCancelFeedback(&context->resume_carrier);
+        context->application_paused_carrier = true;
+        quicForwardCarrierFlow(context, true);
+        return;
+    }
+    const quic_tstate_t *state   = tunnelGetState(t);
+    const bool           waiting = tunnelAfterLinkedPayload(
+        context->carrier_line, l, ! state->client, &context->resume_carrier, resumeCarrier, context);
+    discard waiting;
 }
 
 /* The carrier's flow signals reach the application only while QUIC's own backlog does not hold it. A
@@ -334,7 +352,12 @@ void quicSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
     }
     context->carrier_paused = paused;
     if (! context->pressure)
-        quicForwardApplicationFlow(context, paused);
+    {
+        if (paused)
+            quicForwardApplicationFlow(context, true);
+        else
+            quicResumeApplication(context);
+    }
 }
 
 void quicCloseAdmission(tunnel_t *t)

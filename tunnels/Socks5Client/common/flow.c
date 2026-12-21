@@ -2,20 +2,11 @@
 
 #include "loggers/network_logger.h"
 
-static void tryMakeTransparent(tunnel_t *t, line_t *l)
-{
-    socks5client_lstate_t *ls = lineGetState(l, t);
-    if (ls->kind != kSocks5ClientLineKindDirect || ls->phase != kSocks5ClientPhaseEstablished ||
-        ls->source_pause_sent || bufferqueueGetEntryCount(&ls->pending_up) != 0)
-        return;
-    assert(bufferstreamIsEmpty(&ls->in_stream));
-    tunnelMakeTransparent(t, l, socks5clientCleanup);
-}
-
 static bool backlogNeedsPause(const socks5client_tstate_t *ts, const socks5client_lstate_t *ls)
 {
     const size_t count = bufferqueueGetEntryCount(&ls->pending_up);
-    if (ls->kind != kSocks5ClientLineKindUdpApplication || ls->phase == kSocks5ClientPhaseEstablished)
+    assert(ls->kind == kSocks5ClientLineKindUdpApplication);
+    if (ls->phase == kSocks5ClientPhaseEstablished)
         return count != 0;
 
     /* A paused UDP listener drops subsequent datagrams. Admit a small startup
@@ -25,12 +16,13 @@ static bool backlogNeedsPause(const socks5client_tstate_t *ts, const socks5clien
             bufferqueueGetCharge(&ls->pending_up) >= kSocks5ClientUdpStartupCharge);
 }
 
-static void updateSourcePressure(tunnel_t *t, line_t *l, bool repeat)
+static void updateSourcePressure(tunnel_t *t, line_t *l)
 {
     socks5client_lstate_t *ls     = lineGetState(l, t);
-    const bool             local  = backlogNeedsPause(tunnelGetState(t), ls) || wloopDeferPending(&ls->wake);
+    const bool             local  = backlogNeedsPause(tunnelGetState(t), ls) || wloopDeferPending(&ls->wake) ||
+                       tunnelFeedbackPending(&ls->relay_ready);
     const bool             paused = ls->next_paused || local;
-    if (ls->source_pause_sent == paused && (! repeat || local))
+    if (ls->source_pause_sent == paused)
         return;
     ls->source_pause_sent = paused;
     if (paused)
@@ -39,7 +31,7 @@ static void updateSourcePressure(tunnel_t *t, line_t *l, bool repeat)
         tunnelPrevDownStreamResume(t, l);
 }
 
-void socks5clientQueuePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
     if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_up, &buf)))
@@ -64,8 +56,8 @@ void socks5clientQueuePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         socks5clientCloseLineBidirectional(t, l);
         return;
     }
-    updateSourcePressure(t, l, false);
-    socks5clientDrainPending(t, l);
+    updateSourcePressure(t, l);
+    socks5clientDrainDatagrams(t, l);
 }
 
 static void replay(void *userdata);
@@ -74,12 +66,13 @@ static void scheduleReplay(socks5client_lstate_t *ls)
 {
     /* The borrowed application stays attached through the wake. Its
      * owner settles the group if worker quiescence cancels delivery. */
-    discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replay, ls);
+    if (! tunnelFeedbackPending(&ls->relay_ready))
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replay, ls);
 }
 
 /* Application datagrams are independently paced by both transports.
  * Recheck their queued feedback before each handoff and again before
- * releasing the last hold. Direct TCP only waits for pressure settlement. */
+ * releasing the last hold. */
 static void replay(void *userdata)
 {
     socks5client_lstate_t *ls = userdata;
@@ -88,64 +81,46 @@ static void replay(void *userdata)
     if (! lineCanStartWork(l, t))
         return;
 
-    const bool udp = ls->kind == kSocks5ClientLineKindUdpApplication;
-    if (udp && (! lineCanStartWork(ls->control_line, t) || ! lineCanStartWork(ls->udp_line, t)))
+    if (! lineCanStartWork(ls->control_line, t) || ! lineCanStartWork(ls->udp_line, t))
         return;
     unsigned remaining = 64;
+    size_t   bytes     = 0;
     for (;;)
     {
-        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(l) ||
-            (udp && (! tunnelDispatchCanStartBatch(ls->control_line) || ! tunnelDispatchCanStartBatch(ls->udp_line))))
+        if (tunnelDeliveryPending(ls->udp_line, true))
+        {
+            if (! tunnelAfterLinkedPayload(l, ls->udp_line, true, &ls->relay_ready, replay, ls))
+                socks5clientCloseLineBidirectional(t, l);
+            return;
+        }
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(l) ||
+            ! tunnelDispatchCanStartBatch(ls->control_line))
         {
             scheduleReplay(ls);
             return;
         }
-        if (! udp || ls->next_paused || bufferqueueGetEntryCount(&ls->pending_up) == 0)
+        if (ls->next_paused || bufferqueueGetEntryCount(&ls->pending_up) == 0)
         {
-            if (udp)
-            {
-                updateSourcePressure(t, l, false);
-                return;
-            }
-            /* A same-direction signal can still enter the idle direct
-             * slot during Resume and complete its transparent handoff. */
-            lineRef(l);
-            updateSourcePressure(t, l, false);
-            if (lineCanStartWork(l, t))
-                tryMakeTransparent(t, l);
-            lineUnref(l);
+            updateSourcePressure(t, l);
             return;
         }
         /* Any call back to the application or control waits for the
          * relay traversal and this wake. A local framing error closes. */
-        if (! socks5clientForwardUdpPayloadToRelay(t, l, ls, bufferqueuePopFront(&ls->pending_up)))
+        sbuf_t *buf = bufferqueuePopFront(&ls->pending_up);
+        bytes += sbufGetLength(buf);
+        if (! socks5clientForwardUdpPayloadToRelay(t, l, ls, buf))
             return;
     }
 }
 
 /* Only flow handlers call this. Cross-line UDP replay waits for its own wake. */
-void socks5clientDrainPending(tunnel_t *t, line_t *l)
+void socks5clientDrainDatagrams(tunnel_t *t, line_t *l)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase != kSocks5ClientPhaseEstablished)
-        return;
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
-    {
-        if (! ls->next_paused && (ls->source_pause_sent || bufferqueueGetEntryCount(&ls->pending_up) != 0))
-            scheduleReplay(ls);
-        return;
-    }
-    assert(ls->kind == kSocks5ClientLineKindDirect);
-    sbuf_t *buf;
-    while ((buf = bufferqueuePopFront(&ls->pending_up)) != NULL)
-        tunnelNextUpStreamPayload(t, l, buf);
-    if (ls->source_pause_sent && tunnelDispatchHasFeedback(l))
-    {
+    assert(ls->kind == kSocks5ClientLineKindUdpApplication);
+    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->next_paused &&
+        (ls->source_pause_sent || bufferqueueGetEntryCount(&ls->pending_up) != 0))
         scheduleReplay(ls);
-        return;
-    }
-    updateSourcePressure(t, l, false);
-    tryMakeTransparent(t, l);
 }
 
 void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
@@ -155,9 +130,7 @@ void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     if (ls->kind == kSocks5ClientLineKindDirect)
     {
-        ls->next_paused = paused;
-        updateSourcePressure(t, l, true);
-        tryMakeTransparent(t, l);
+        tunnelStartupPressure(&ls->startup, t, l, paused);
         return;
     }
     assert(ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay);
@@ -171,7 +144,7 @@ void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     socks5client_lstate_t *relay = application_ls->udp_line ? lineGetState(application_ls->udp_line, t) : NULL;
     application_ls->next_paused  = (control && control->next_paused) || (relay && relay->next_paused);
     if (application_ls->next_paused || application_ls->phase != kSocks5ClientPhaseEstablished)
-        updateSourcePressure(t, application, false);
+        updateSourcePressure(t, application);
     else
-        socks5clientDrainPending(t, application);
+        socks5clientDrainDatagrams(t, application);
 }

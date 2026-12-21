@@ -3,12 +3,14 @@
 void quicCancelWakeups(quic_context_t *context)
 {
     tunnelCancelFeedback(&context->release_pressure);
+    tunnelCancelFeedback(&context->resume_carrier);
+    tunnelCancelFeedback(&context->output_ready);
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
     wtimerDeleteAndClear(&context->timer);
 }
 
-static void quicWake(void *userdata)
+void quicWake(void *userdata)
 {
     quic_context_t *context = userdata;
     if (! quicEnter(context))

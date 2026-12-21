@@ -10,6 +10,7 @@ void trojanserverLinestateInitialize(trojanserver_lstate_t *ls, tunnel_t *t, lin
 
 void trojanserverLinestateDestroy(trojanserver_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     bufferreaderDestroy(&ls->reader);

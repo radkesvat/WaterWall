@@ -2539,7 +2539,7 @@ static void testServerTls12ProtectedStartup(bool close_during_pause)
     /* The queued wire payload keeps its original allocation until its
      * turn, independently of the size of the first protected input. */
     sbuf_t *third                        = serverTls12ApplicationByte(&fixture, 'C', 2);
-    fixture.context.frontend_application = sbufReserveSpace(third, 8U * 1024U * 1024U);
+    fixture.context.frontend_application = sbufReserveSpace(third, 7U * 1024U * 1024U);
     tunnelNextUpStreamPayload(fixture.prev, fixture.line, first);
     TEST_EQUAL_TEXT(TEST_FAILURE_EXIT,
                     fixture.context.events,
@@ -3228,7 +3228,14 @@ static void runServerSizingCase(uint16_t tls_version, const reality_v2_record_pr
         context->nested_payload = serverBufferFromBytes(&fixture, expected_bytes + input_len, nested_len);
 
     bool sent = lineCallWithRefWithBuf(fixture.line, tunnelPrevDownStreamPayload, fixture.next, input);
-    if (kill_after_first_record)
+    if (nested_len > (2U << 20))
+    {
+        requireServer(! sent && ! lineIsAlive(fixture.line) && context->record_count == 1 &&
+                          context->recovered_payload_len == kRealityV2MaxPlaintextFragment &&
+                          strcmp(fixture.context.events, "UD") == 0,
+                      "nested plaintext overflow did not stop the next record and finish both sides");
+    }
+    else if (kill_after_first_record)
     {
         requireServer(! sent && ! lineIsAlive(fixture.line) && context->record_count == 1 &&
                           context->recovered_payload_len == kRealityV2MaxPlaintextFragment &&
@@ -3272,5 +3279,6 @@ void realityTestServerRecordSizing(void)
     }
     /* The receiver can stream a large write queued during an earlier record.
      * Its second record must finish before the queued payload starts. */
-    runServerSizingCase(profiles[0].tls_version, &profiles[0].profile, 32768, 2U * 1024U * 1024U + 1U, false);
+    runServerSizingCase(profiles[0].tls_version, &profiles[0].profile, 32768, 2U << 20, false);
+    runServerSizingCase(profiles[0].tls_version, &profiles[0].profile, 32768, (2U << 20) + 1U, false);
 }

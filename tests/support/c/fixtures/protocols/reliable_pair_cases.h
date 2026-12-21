@@ -104,3 +104,64 @@ static void caseCarrierResumeRevoked(void)
         teardown();
     }
 }
+
+static bool wireParked(void)
+{
+    return tunnelPayloadPending(active->transport, true) && ! tunnelDispatchHasFeedback(active->transport);
+}
+
+static bool serviceParked(void)
+{
+    return tunnelPayloadPending(active->service_line, true) && ! tunnelDispatchHasFeedback(active->service_line);
+}
+
+static void caseParkedService(void)
+{
+    static fixture_t fixture;
+    openPair(&fixture, "{}");
+    tunnelBlockUpstreamPayload(fixture.service, fixture.service_line);
+    sendBytes(0, kChunk);
+    twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a stream handoff");
+    sendBytes(0, kChunk);
+    tunnelPrevDownStreamPause(fixture.service, fixture.service_line);
+    tunnelPrevDownStreamResume(fixture.service, fixture.service_line);
+    twfRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 0 && fixture.received[0] == 0,
+               "service Resume reopened carrier reads before delivery");
+    tunnelUnblockUpstreamPayload(fixture.service, fixture.service_line);
+    twfRequire(pumpUntilWithin(transferDone, 3000) && fixture.wire_resumes[1] == 1,
+               "the blocked stream lost data or stranded carrier reads");
+    teardown();
+}
+
+static bool transferResumed(void)
+{
+    return transferDone() && active->app_resumes == 1;
+}
+
+static void caseParkedCarrier(void)
+{
+    static fixture_t fixture;
+    for (unsigned finish = 0; finish < 2; ++finish)
+    {
+        openPair(&fixture, "{}");
+        tunnelBlockUpstreamPayload(fixture.wire, fixture.transport);
+        sendBytes(0, kChunk);
+        twfRequire(pumpUntilWithin(wireParked, 3000), "the carrier did not park a datagram");
+        tunnelPrevDownStreamPause(fixture.wire, fixture.transport);
+        tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+        twfRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0 && fixture.received[0] == 0,
+                   "carrier Resume overtook a parked datagram");
+        if (finish)
+        {
+            tunnelCloseFrom(fixture.wire, fixture.transport, NULL);
+            twfRequire(! lineIsAlive(fixture.app) && fixture.app_resumes == 0,
+                       "carrier loss revived a blocked producer");
+        }
+        else
+        {
+            tunnelUnblockUpstreamPayload(fixture.wire, fixture.transport);
+            twfRequire(pumpUntilWithin(transferResumed, 3000), "unblocked native output stalled");
+        }
+        teardown();
+    }
+}

@@ -285,8 +285,9 @@ Reaching a limit never releases delayed records early.
 The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
 24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
 less. A received Pause remains in effect independently. Repeated notifications pass through when no local
-hold blocks them. Pause leaves the release timer active and due records drain in order without waiting
-for Resume. If the event loop refuses a new timer, queued records drain immediately in order.
+hold blocks them. An armed timer can expire during Pause. The sender waits for Resume before
+releasing more records. If the event loop refuses a timer, records already queued become due
+immediately. Delivery still respects wire pressure and ordering.
 
 After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
 even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
@@ -375,7 +376,8 @@ If OpenSSL produces a ServerHello, `TlsServer` treats the connection as real TLS
 protected `next` branch, and continues the normal TLS handshake.
 
 If the first bytes are clearly not TLS, `TlsServer` releases its TLS state and initializes the fallback node. With a
-nonzero configured delay, it sends the saved bytes and later live upstream batches after that delay and jitter. At delay
+nonzero configured delay, it sends the saved bytes and later live upstream batches after that delay and jitter.
+If the branch is paused, a due batch waits for Resume. At delay
 zero, the server submits the saved bytes in one batch after branch Init, even during Pause. The worker delivers
 input submitted during Init or Pause separately afterward, in order and without waiting for Resume. From that point onward,
 payloads in both directions are passed through the fallback branch without TLS encryption or decryption.
@@ -397,7 +399,7 @@ the selected branch.
 Before selecting a branch,
 the latest receiver Pause is retained only for replay after that branch's Init; Resume cancels it. Once initialized,
 the fallback branch receives every Pause and Resume. The protected branch combines received pressure with local
-record-shaping pressure; these notifications do not gate ready output.
+record-shaping pressure. The server delivers waiting backend plaintext in order as both permit.
 Delay and jitter are only mitigations; they do not prove
 timing indistinguishability. Measure the deployment path and choose values that match the service being impersonated.
 
@@ -513,11 +515,10 @@ TLS branch or the fallback branch.
 On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
 including when a wire callback supplies another TLS record during delivery.
 
-Backend plaintext waits in order during the handshake or behind an active write. Each line can retain
-up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
-The node applies these limits to plaintext submitted during another write when the worker delivers it.
-Exceeding either limit closes the connection. When TLS is ready and the queue is empty, the server can
-process a larger direct payload synchronously. It encrypts in bounded chunks and drains the write BIO
+The dispatcher holds backend plaintext during the handshake and through wire or shaping
+pressure. Waiting inputs share a downstream allowance of 2 MiB of payload and 8 MiB of
+allocation charge per line. Exceeding either limit closes the connection. Inline writes
+use no queue space. The server encrypts in bounded chunks and drains the write BIO
 between chunks, so the complete encrypted payload need not fit in the BIO.
 
 #### `Est` behavior
@@ -532,10 +533,10 @@ A repeated `Est` neither restarts the handshake nor resets its deadline.
 On the TLS branch, a backend `Finish` and a peer `close_notify` both cancel the shaping timer and send
 accepted ciphertext in order without waiting for any remaining delay or Resume.
 
-- **Backend `Finish`.** Once OpenSSL has negotiated TLS, the server sends any remaining handshake bytes,
-  finishes encrypting accepted backend plaintext in order and sends an unpadded `close_notify`. This also
-  applies if the backend finishes during delivery of the final handshake flight. An incomplete handshake
-  discards pending plaintext.
+- **Backend `Finish`.** The final handshake flight precedes plaintext delivery.
+  Dispatch delivers ready plaintext in order and cancels input still waiting for
+  negotiation or Resume. Once TLS is established the server sends an unpadded
+  `close_notify` after the ciphertext.
 - **Peer `close_notify`.** The server discards unsent plaintext, submits the accepted
   ciphertext and its reciprocal `close_notify`, then requests close for both open sides.
 

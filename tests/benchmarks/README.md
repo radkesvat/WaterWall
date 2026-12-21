@@ -60,6 +60,70 @@ lock changed.
 All samples passed. The full 128 affected cases passed together at three
 jobs. Host mode retains these locks. The shared pipe-page limit still applies.
 
+## Line field order
+
+**Keep** the grouped layout for readability. Dispatch fields and both
+masks occupy the first 128 bytes of `line_t` on Linux x64. Both headers
+were 448 bytes. With 65,536 lines, the reorder won six of seven pairs
+and reduced median thread CPU time by 3.8%. This fell short of the 5%
+performance target, which was waived for this cleanup. The comparison
+also required five pair wins and allowed each smaller workload to slow
+by at most 3% or 2 ns, whichever was greater.
+
+| Median CPU time per inline Payload | Previous order | Grouped order |
+| --- | ---: | ---: |
+| 65,536 lines | 194.71 ns | 187.32 ns |
+| 4,096 lines | 97.80 ns | 97.75 ns |
+| 1 line | 80.55 ns | 79.72 ns |
+
+The comparison used the `tunnel_dispatch_test` fixture on one pinned CPU
+(Ryzen 9 7900X, GCC 11.4, native Release). After one warmup per layout,
+seven pairs alternated run order. Each sample sent 1,048,576 one-byte
+pooled payloads per size through five tunnels, alternating directions
+over a fixed shuffle of initialized lines. Destination, payload sequence and
+pool balance checks passed. Timings exclude setup, teardown and socket I/O.
+
+## Posted event queues
+
+**Revert/defer** the STC queue for `custom_events` and `control_events`.
+Keep `QUEUE_DECL` for these queues. A local comparison used the same
+`wevent_t` records, one uncontended lock per post and one per drain of
+up to 32 events. Each variant ran a warmup and seven alternating paired
+samples on one pinned Linux x64 CPU (Ryzen 9 7900X, GCC 11.4, Release).
+Each sample checked event IDs and data pointers in FIFO order for at
+least 524,288 events per depth.
+
+| Median thread CPU time per event posted and drained | QUEUE_DECL | STC |
+| --- | ---: | ---: |
+| Drain 32 and replace 32 at depths 64, 80, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072 | 18.39 ns | 19.11 ns |
+| Fill and drain 1, 2, 4, 8, 16 events | 13.53 ns | 19.31 ns |
+| Fill and drain 32, 80, 256, 1000, 2000, 8000 events | 13.51 ns | 19.40 ns |
+
+STC missed the 10% reduction target for sustained backlog. Both controls
+exceeded the allowed increase of 1 ns or 10%, whichever was greater.
+The comparison used warmed storage and excluded wake system calls,
+callback execution and thread contention.
+
+## TCP socket write queue
+
+**Keep** the STC deque of `wio_write_t` entries. On a pinned Linux x64
+CPU (Ryzen 9 7900X, GCC 11.4, Release), seven alternating pairs after
+one warmup compared it with `QUEUE_DECL`. Each sample checked buffer
+identity, original charge and FIFO order over at least 524,288 entries
+per depth. Times are median thread CPU nanoseconds per push and pop
+with storage already allocated. Socket I/O and callbacks were excluded.
+
+| Workload | QUEUE_DECL | STC |
+| --- | ---: | ---: |
+| Replace each completed write at depths 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96 | 4.17 | 0.99 |
+| Replace each completed write at depths 1, 2, 3 | 2.05 | 1.11 |
+| Fill and drain at all those depths | 1.18 | 1.15 |
+
+The 76% reduction in the first workload cleared the 15% target. Both
+controls stayed within the 1 ns regression allowance. The ring keeps one
+slot empty, so at power-of-two depths starting at four it can reserve
+twice as many slots. Direct writes still require no queue allocation.
+
 ## WireGuardClient queue budget measurements
 
 Three alternating pairs (`A/B`, `B/A`, `A/B`, fresh process per sample)

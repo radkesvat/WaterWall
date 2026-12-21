@@ -20,5 +20,10 @@ void vlessserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
+    if (ls->phase == kVlessServerPhaseFallback)
+    {
+        fallbackReplayPressure(&ls->fallback, t, l, false);
+        return;
+    }
     tunnelPrevDownStreamResume(t, l);
 }

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_admission.h"
 
 static sbuf_t *receiveHead(vmessclient_lstate_t *ls)
 {
@@ -45,7 +46,7 @@ static bool gatherHeader(vmessclient_lstate_t *ls, uint16_t needed)
 
 static void consumeHeader(vmessclient_lstate_t *ls)
 {
-    bufferbudgetRelease(&ls->downstream_budget, (buffer_budget_cost_t) {.bytes = ls->header_filled});
+    bufferbudgetReleaseBytes(&ls->downstream_budget, ls->header_filled);
     ls->header_filled = 0;
 }
 
@@ -82,9 +83,9 @@ static void continueInput(void *owner)
     tunnel_t             *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ls->phase == kVmessClientPhaseClosed || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(ls->application_line))
+    if (! tunnelDispatchHasFeedback(l) && ! tunnelDeliveryPending(ls->application_line, false))
         vmessclientReceive(t, l);
-    else if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+    else if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
         vmessclientCloseLine(t, l, kVmessClientCloseInternal);
 }
 
@@ -95,11 +96,13 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         .pending = &ls->pending_down, .head = &ls->receive_head, .reservation = &ls->input_reservation};
     const bool independent = application != l && tunnelDispatchCanStartBatch(l);
     unsigned remaining = kVmessClientUdpBurst;
+    size_t     submitted   = 0;
     for (;;)
     {
         if (application != l && (ls->receive_head != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0))
         {
-            if (remaining == 0 || linePendingDispatchCount(application) >= kVmessClientUdpBurst)
+            if (remaining == 0 || submitted >= kTunnelPayloadHandoff || tunnelPayloadShouldYield(application, false) ||
+                linePendingDispatchCount(application) >= kVmessClientUdpBurst)
             {
                 if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                     goto close;
@@ -167,9 +170,10 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         }
         if (deliver)
         {
+            submitted += sbufGetLength(out);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
             tunnelPrevDownStreamPayload(t, application, out);
-            if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+            if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
                 remaining = 0;
         }
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ts->counter_policy == kVmessCounterStrict &&
@@ -186,7 +190,8 @@ close:
 void vmessclientReceive(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || wloopDeferPending(&ls->input_wake))
+    if (ls->phase == kVmessClientPhaseClosed || wloopDeferPending(&ls->input_wake) ||
+        tunnelFeedbackPending(&ls->input_ready))
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
     int     result      = ls->response_complete ? 1 : readResponse(ls);

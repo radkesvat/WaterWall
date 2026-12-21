@@ -8,6 +8,7 @@ void trojanclientLinestateInitialize(trojanclient_lstate_t *ls, line_t *l)
 
 void trojanclientLinestateDestroy(trojanclient_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     if (wloopDeferPending(&ls->due_wake))

@@ -65,6 +65,7 @@ struct reverseclient_pair_s
     reverseclient_pair_t *prev;
     local_idle_item_t    *idle_handle;
     wloop_deferred_t      wake;
+    tunnel_feedback_t     delivery;
     close_drain_t         drain;
     unsigned              refs;
     bool                  closing;

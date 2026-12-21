@@ -395,18 +395,16 @@ static void caseListenerBindCollision(twf_worker_env_t *env, bool tcp)
 static void closeDuringDispatch(wevent_t *event)
 {
     listener_endpoint_t *endpoint = weventGetUserdata(event);
-    wio_t               *io       = endpoint->listen_io;
     /* A backend failure must unpublish the endpoint before rollback or
      * another message in this wake can try to use it. */
-    wioClose(io);
-    require(wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0 &&
-                udpsockIsRetired(endpoint->udp_socket) && endpoint->listen_io == NULL &&
-                endpoint->udp_socket->io == NULL,
-            "terminal listener kept its endpoint published or released its descriptor early");
+    wioClose(endpoint->listen_io);
+    require(! wioExists(event->loop, g_watched_fd) && g_watched_closes == 1 && udpsockIsRetired(endpoint->udp_socket) &&
+                endpoint->listen_io == NULL && endpoint->udp_socket->io == NULL,
+            "terminal listener kept its endpoint published or retained its descriptor");
     socketmanagerCloseListenersForLoop(event->loop);
     require(udpsockIsRetired(endpoint->udp_socket) && endpoint->listen_io == NULL && endpoint->udp_socket->io == NULL &&
-                weventGetUserdata(io) == NULL && wioGetCallBackClose(io) == NULL && g_watched_closes == 0,
-            "rollback left a queued callback or a published listener");
+                g_watched_closes == 1,
+            "rollback repeated a close or left a published listener");
 }
 
 #if WW_HAVE_SPLICE
@@ -420,11 +418,11 @@ static void poisonDuringDispatch(wevent_t *event)
     udp_test_retire_send          = true;
     postUdpWrite(socket, 0, udpTestSplicePayload(pool), peer);
     require(! udp_test_retire_send && udpsockIsRetired(socket) && socket->io == NULL && endpoint->listen_io == NULL &&
-                wioIsClosed(io) && wioGetFD(io) == g_watched_fd && g_watched_closes == 0,
+                ! wioExists(event->loop, g_watched_fd) && g_watched_closes == 1,
             "terminal UDP send failed to publish retirement before the next write");
     udp_test_retire_send = true;
     postUdpWrite(socket, 0, udpTestSplicePayload(pool), peer);
-    require(udp_test_retire_send && g_watched_closes == 0, "second send used a retiring UDP socket");
+    require(udp_test_retire_send && g_watched_closes == 1, "second send used a retired UDP socket");
     udp_test_retire_send = false;
 }
 #endif
@@ -534,7 +532,8 @@ static void caseDeliverySettlement(twf_worker_env_t *env)
         if (queued)
         {
             require(g_watched_closes == 0, "queued WIO was settled before cancellation");
-            require(io->io_slot == -1 && ! wioExists(env->loop, g_watched_fd) && wioGetFD(io) == g_watched_fd,
+            require(io->detached && io->refc == 1 && ! wioExists(env->loop, g_watched_fd) &&
+                        wioGetFD(io) == g_watched_fd,
                     "handoff must drop source table membership while keeping the accepted descriptor open");
             workerMessagesCloseAdmission(&env->worker);
             wthread_t cleanup;

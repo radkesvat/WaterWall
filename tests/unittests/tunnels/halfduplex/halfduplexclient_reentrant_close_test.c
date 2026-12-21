@@ -212,7 +212,7 @@ static void runtimeReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (r.inject_large_ready_upload && l == r.upload)
     {
         r.inject_large_ready_upload = false;
-        const uint32_t size         = kHalfDuplexClientMaxPendingBytes + 1;
+        const uint32_t size         = kTunnelPayloadHandoff;
         sbuf_t        *large        = bufferpoolGetBestFit(r.env.pool, size, 0);
         memset(sbufGetMutablePtr(large), 'C', size);
         sbufSetLength(large, size);
@@ -329,6 +329,18 @@ static void runtimeTeardown(void)
     twfWorkerEnvTeardown(&r.env);
 }
 
+static sbuf_t *pendingLimitPayload(bool charge)
+{
+    const uint32_t length = charge ? 0 : kHalfDuplexClientMaxPendingBytes;
+    sbuf_t        *buf =
+        twfTrackAcquired(sbufCreateWithPadding(charge ? kHalfDuplexClientMaxPendingCharge - 128 : length, 64));
+    memset(sbufGetMutablePtr(buf), 'x', length);
+    sbufSetLength(buf, length);
+    twfRequire(! charge || sbufGetQueueCharge(buf) == kHalfDuplexClientMaxPendingCharge,
+               "fixture did not reach the exact pending charge limit");
+    return buf;
+}
+
 static void runRuntimeCase(unsigned mode)
 {
     twfSetCase("HalfDuplex exact pair Init/Est publication, FIFO and terminal ownership");
@@ -337,13 +349,7 @@ static void runRuntimeCase(unsigned mode)
     runtimeSetup();
     if (mode >= 10 && mode <= 13)
     {
-        const bool     entries = mode >= 12;
-        const uint32_t length  = entries ? 0 : kHalfDuplexClientMaxPendingBytes;
-        sbuf_t        *pending =
-            twfTrackAcquired(sbufCreateWithPadding(entries ? kHalfDuplexClientMaxPendingCharge - 128 : length, 64));
-        memset(sbufGetMutablePtr(pending), 'x', length);
-        sbufSetLength(pending, length);
-        tunnelNextUpStreamPayload(r.prev, r.main, pending);
+        tunnelNextUpStreamPayload(r.prev, r.main, pendingLimitPayload(mode >= 12));
         twfRequire(lineIsAlive(r.main) &&
                        bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 1,
                    "exact temporary input bound refused");
@@ -353,12 +359,19 @@ static void runRuntimeCase(unsigned mode)
         {
             tunnelPrevDownStreamResume(r.next, r.upload);
             runtimeTurn();
+            if (mode == 10)
+            {
+                twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoff && ! r.resume_count,
+                           "large retained intro did not yield with the unsent suffix held");
+                runtimeTurn();
+                runtimeTurn();
+            }
         }
     }
     if (mode == 15)
     {
-        // No headroom forces the checked framing path. Its synthetic length
-        // must be rejected before allocating or accessing any body bytes.
+        // The synthetic length must be refused before allocating a frame
+        // or accessing any body bytes.
         sbuf_t *input = twfTrackAcquired(sbufCreateWithPadding(0, 0));
         input->len    = UINT32_MAX;
         tunnelNextUpStreamPayload(r.prev, r.main, input);
@@ -632,13 +645,16 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
 
 static void caseLargeReadyReentry(void)
 {
-    twfSetCase("HalfDuplexClient streams a ready nested upload larger than the startup FIFO cap");
+    twfSetCase("HalfDuplexClient streams a large ready upload with a nested first piece");
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
     tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
     r.inject_large_ready_upload = true;
     tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("B", 1));
+    // Continue the producer after the first queued handoff has settled.
+    r.inject_large_ready_upload = true;
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("C", 1));
     twfRequire(r.upload_length == kHLFDIntroSize + 3 + kHalfDuplexClientMaxPendingBytes &&
                    memoryEqual(r.upload_bytes + kHLFDIntroSize, "ABC", 3) && r.upload_bytes[r.upload_length - 1] == 'C',
                "ready upload reentry encountered the startup queue limit");
@@ -691,6 +707,75 @@ static void caseDelayedPressure(bool stop)
     runtimeTeardown();
 }
 
+static void caseParkedDelivery(void)
+{
+    twfSetCase("HalfDuplexClient waits for a parked upload before releasing its source");
+    memoryZero(&r, sizeof(r));
+    r.mode = 16;
+    runtimeSetup();
+    tunnelPrevDownStreamPause(r.next, r.upload);
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("A", 1));
+    tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("B", 1));
+    tunnelBlockUpstreamPayload(r.next, r.upload);
+    tunnelPrevDownStreamResume(r.next, r.upload);
+    runtimeTurn();
+    runtimeTurn();
+    halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
+    twfRequire(! r.upload_callbacks && ! r.resume_count && ! wloopDeferPending(&pair->wake) &&
+                   tunnelPayloadPending(r.upload, true) && bufferqueueGetEntryCount(&pair->pending) == 1,
+               "parked upload advanced the queue, polled or released pressure");
+    tunnelUnblockUpstreamPayload(r.next, r.upload);
+    twfRequire(r.upload_length == kHLFDIntroSize + 2 && r.resume_count == 1 &&
+                   memoryEqual(r.upload_bytes + kHLFDIntroSize, "AB", 2),
+               "unblock failed to deliver the upload in order");
+    tunnelCloseFrom(r.download_next, r.download, NULL);
+    runtimeTeardown();
+}
+
+static void caseParkedDownloadIntro(bool charge, bool overflow)
+{
+    twfSetCase(charge ? "HalfDuplexClient keeps upload storage charged during a blocked download intro"
+                      : "HalfDuplexClient keeps upload bytes charged during a blocked download intro");
+    memoryZero(&r, sizeof(r));
+    r.mode = 16;
+    runtimeSetup();
+    tunnelPrevDownStreamPause(r.next, r.upload);
+    tunnelBlockUpstreamPayload(r.download_next, r.download);
+    tunnelNextUpStreamPayload(r.prev, r.main, pendingLimitPayload(charge));
+    tunnelPrevDownStreamResume(r.next, r.upload);
+    runtimeTurn();
+    halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
+    twfRequire(tunnelPayloadPending(r.download, true) && ! wloopDeferPending(&pair->wake) && ! r.download_callbacks &&
+                   ! r.upload_callbacks && ! r.resume_count,
+               "blocked download intro advanced upload, polled or released the source");
+    if (overflow)
+    {
+        tunnelNextUpStreamPayload(r.prev, r.main, runtimePayload("x", 1));
+        twfRequire(! lineIsAlive(r.main) && ! lineIsAlive(r.upload) && ! lineIsAlive(r.download) &&
+                       ! r.download_callbacks && ! r.upload_callbacks && ! r.resume_count,
+                   "blocked download intro allowed the pending upload limit to be exceeded");
+    }
+    else
+    {
+        tunnelUnblockUpstreamPayload(r.download_next, r.download);
+        twfRequire(r.download_callbacks == 1 && r.upload_callbacks == 1 && r.upload_bytes[0] == kHLFDCmdUpload &&
+                       memoryEqual(r.upload_bytes + kHLFDPairIdOffset, r.pair_id, kHLFDPairIdSize),
+                   "download settlement did not release a matching upload intro");
+        if (! charge)
+        {
+            twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoff && ! r.resume_count,
+                       "large upload failed to yield after the first piece");
+            runtimeTurn();
+            runtimeTurn();
+        }
+        twfRequire(r.upload_length == kHLFDIntroSize + (charge ? 0 : kHalfDuplexClientMaxPendingBytes) &&
+                       r.resume_count == 1,
+                   "an exact-limit upload failed to drain");
+        tunnelCloseFrom(r.download_next, r.download, NULL);
+    }
+    runtimeTeardown();
+}
+
 static void runUploadFinishCases(void)
 {
     caseUploadFinishKeepsResponse(kUploadFinishAfterStartup, false, false, false);
@@ -712,6 +797,11 @@ int main(void)
     {
         split_paths   = paths != 0;
         splice_inputs = false;
+        caseParkedDownloadIntro(false, true);
+        caseParkedDownloadIntro(true, true);
+        caseParkedDownloadIntro(false, false);
+        caseParkedDownloadIntro(true, false);
+        caseParkedDelivery();
         for (unsigned mode = 0; mode < 16; ++mode)
             runRuntimeCase(mode);
         runUploadFinishCases();

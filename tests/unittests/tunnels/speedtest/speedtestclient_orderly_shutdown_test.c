@@ -632,6 +632,54 @@ static void caseReportRejectionClosesOwnedLine(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseLargeUpload(void)
+{
+    twfSetCase("a blocked maximum TCP DATA frame keeps one header and one sequence across worker turns");
+    tosResetProcessApi(true);
+    speedtestclient_fixture_t f;
+    fixtureSetup(&f);
+    speedtestclient_tstate_t *state = tunnelGetState(f.speed);
+    state->mode                     = kSpeedTestClientModeTcp;
+    state->upload                   = true;
+    state->verify_payload           = true;
+    state->payload_size             = kSpeedTestClientMaxPayloadSize;
+    line_t                   *line  = publishLine(&f, 0, true);
+    speedtestclient_lstate_t *ls    = lineGetState(line, f.speed);
+    ls->hello_sent = ls->ack_received = true;
+    ls->measure_end_ms                = speedtestclientNowMs() + 60000;
+    f.trace.capture_capacity          = kSpeedTestClientFrameHeaderSize + state->payload_size;
+    f.trace.capture                   = memoryAllocate(f.trace.capture_capacity);
+    tunnelBlockUpstreamPayload(f.next, line);
+    twfRequire(speedtestclientScheduleSend(f.speed, line, ls), "upload scheduling failed");
+    for (unsigned i = 0; i < 3; ++i)
+        discard wloopProcessEvents(f.env.loops[0], 0);
+    twfRequire(! f.trace.next_payload && ls->data.offset == kTunnelPayloadHandoff && tunnelPayloadPending(line, true) &&
+                   ! ls->sender.packets,
+               "blocked DATA lost the cursor or continued through the hold");
+    tunnelUnblockUpstreamPayload(f.next, line);
+    ls->measure_end_ms = speedtestclientNowMs(); // END must wait for the remaining DATA bytes.
+    for (unsigned i = 1; i < state->payload_size / kTunnelPayloadHandoff; ++i)
+    {
+        discard wloopProcessEvents(f.env.loops[0], 0);
+        twfRequireEqualU32(f.trace.capture_len,
+                           kSpeedTestClientFrameHeaderSize + (i + 1U) * kTunnelPayloadHandoff,
+                           "upload duplicated its header, stalled or skipped a piece");
+    }
+    speedtestclient_frame_t frame;
+    twfRequire(speedtestclientReadHeader(f.trace.capture, f.trace.capture_len, &frame) &&
+                   frame.type == kSpeedTestClientFrameData && frame.sequence == 0 &&
+                   frame.payload_len == state->payload_size && ls->sender.bytes == state->payload_size &&
+                   ls->sender.packets == 1 && ls->next_send_sequence == 1 &&
+                   speedtestVerifyPattern(frame.payload, frame.payload_len, speedtestSeed(0, 0, false)),
+               "maximum TCP DATA frame changed wire bytes or logical accounting");
+    memoryFree(f.trace.capture);
+    f.trace.capture = NULL;
+    workerMessagesCleanupPending(&f.env.workers[0]);
+    drainWorker(&f, 0);
+    tosRequireNoProcessApiCall();
+    fixtureTeardown(&f);
+}
+
 static void caseDataBurst(bool udp)
 {
     twfSetCase("SpeedTestClient yields after one TCP DATA frame and keeps UDP bursts");
@@ -778,7 +826,7 @@ static uint32_t receiverDataFrame(uint8_t *bytes, uint32_t length, uint64_t sequ
     const uint16_t flags = kSpeedTestClientFlagDownload |
                            (mode == kSpeedTestClientModeUdp ? kSpeedTestClientFlagUdp : kSpeedTestClientFlagTcp);
     speedtestclientWriteHeader(bytes, kSpeedTestClientFrameData, flags, 0, length, sequence, 0, 0, 0);
-    speedtestclientFillPattern(bytes + kSpeedTestClientFrameHeaderSize, length, 0, sequence, flags);
+    speedtestFillPattern(bytes + kSpeedTestClientFrameHeaderSize, length, speedtestSeed(0, sequence, true));
     if (! correct_pattern)
     {
         bytes[kSpeedTestClientFrameHeaderSize] ^= 0x80U;
@@ -1086,6 +1134,7 @@ int main(void)
     testSpliceInventoryInitialize(0);
     caseConstructorBandwidthBounds();
     caseConstructorTimeoutBounds();
+    caseLargeUpload();
     caseDataBurst(false);
     caseDataBurst(true);
     casePacingCounterBeyondMultiplyRange(8000000, false);

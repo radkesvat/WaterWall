@@ -17,6 +17,7 @@ enum
     kTlsRecordShapingChargeHighWatermark   = 24 * 1024 * 1024,
     kTlsRecordShapingChargeLowWatermark    = 12 * 1024 * 1024,
     kTlsRecordShapingErrorSize             = 256,
+    kTlsRecordShapingTurnRecords           = 64, // at most 1 MiB of ordinary TLS plaintext
 };
 
 typedef enum tlsrecordshaping_sender_role_e
@@ -85,6 +86,7 @@ typedef struct tlsrecordshaping_output_queue_s
     size_t                            pending_metadata_count;
     size_t                            output_count;
     buffer_budget_t                   budget;
+    tunnel_feedback_t                 wire_ready;
     uint64_t                          previous_release_at_ms;
     bool                              initialized;
 } tlsrecordshaping_output_queue_t;
@@ -115,6 +117,9 @@ bool    tlsrecordshapingOutputQueueFeed(tlsrecordshaping_output_queue_t *queue, 
                                         char error[kTlsRecordShapingErrorSize]);
 bool    tlsrecordshapingOutputQueueFinishFeed(const tlsrecordshaping_output_queue_t *queue,
                                               char                                   error[kTlsRecordShapingErrorSize]);
+/* Borrow the head to check handoff space without releasing its charge. */
+const sbuf_t *tlsrecordshapingOutputQueuePeekReady(const tlsrecordshaping_output_queue_t *queue, uint64_t now_ms);
+void          tlsrecordshapingOutputQueueClearDelays(tlsrecordshaping_output_queue_t *queue);
 sbuf_t *tlsrecordshapingOutputQueuePopReady(tlsrecordshaping_output_queue_t *queue, uint64_t now_ms, bool force);
 bool    tlsrecordshapingOutputQueueNextDelay(const tlsrecordshaping_output_queue_t *queue, uint64_t now_ms,
                                              uint32_t *delay_ms);

@@ -10,7 +10,7 @@ void halfduplexclientTunnelUpStreamFinish(tunnel_t *t, line_t *main)
     }
     pair->main = NULL;
     halfduplexclientCleanup(t, main);
-    if (pair->upload == NULL || pair->download == NULL ||
+    if (main->aborting || pair->upload == NULL || pair->download == NULL ||
         (pair->intro == kHalfDuplexIntroPending && bufferqueueGetEntryCount(&pair->pending) == 0))
     {
         halfduplexclientEndPair(pair, NULL);

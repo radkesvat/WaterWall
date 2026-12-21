@@ -25,7 +25,7 @@ void hpsCloseChild(hps_session_t *s);
 void hpsClose(hps_session_t *s);
 void hpsCleanupChild(tunnel_t *t, line_t *l);
 void hpsCleanupClient(tunnel_t *t, line_t *l);
-bool hpsCanDrain(hps_session_t *s);
+bool hpsCanWrite(hps_session_t *s, hps_direction_t d);
 void hpsSchedulePump(hps_session_t *s);
 void hpsCreateChild(hps_session_t *s, const char *username, const char *password);
 void hpsDiscardBuffer(hps_session_t *s, sbuf_t **slot);

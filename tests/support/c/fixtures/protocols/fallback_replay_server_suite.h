@@ -229,9 +229,9 @@ static void caseReentrantBranchFinishIsAbsorbed(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseOrdinaryDelayedBatchIgnoresPause(void)
+static void caseOrdinaryDelayedBatchWaitsForResume(void)
 {
-    twfSetCase("fallback server delayed fallback batch coalesces through advisory Pause");
+    twfSetCase("fallback server delayed fallback waits for permission and last-write feedback");
 
     fallback_server_fixture_t fixture;
     fixtureSetup(&fixture);
@@ -248,12 +248,10 @@ static void caseOrdinaryDelayedBatchIgnoresPause(void)
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "-three")),
                "third delayed fallback payload was rejected");
     twfRequire(g_fallback_finish_task.pending, "delayed fallback batch did not schedule one task");
-
     fallbackFinishDriveDelayedTask();
-    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "delayed batch emitted more than one Payload callback");
-    twfRequireEqualText(
-        (const char *) fixture.fallback.received, "one-two-three", "delayed fallback batch lost FIFO ordering");
-    twfRequireEqualText(fixture.trace.seq, "u", "live fallback Pause was not forwarded exactly once");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "first batch did not coalesce");
+    twfRequireEqualText((const char *) fixture.fallback.received, "one-two-three", "delayed batch lost FIFO order");
+    twfRequireEqualText(fixture.trace.seq, "u", "first Pause was not relayed");
     twfRequire(! g_fallback_finish_task.pending, "empty fallback batch scheduled another payload");
 
     twfRequire(fallbackServerSendFallbackPayload(
@@ -261,11 +259,13 @@ static void caseOrdinaryDelayedBatchIgnoresPause(void)
                "paused fallback payload was rejected instead of retained");
     twfRequire(g_fallback_finish_task.pending, "advisory Pause blocked fallback scheduling");
     fallbackFinishDriveDelayedTask();
-    twfRequireEqualU32(fixture.fallback.payload_calls, 2, "due fallback bytes waited for Resume");
-    twfRequireEqualText(fixture.trace.seq, "uu", "repeated fallback Pause was suppressed");
+    twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
+               "a due batch ran through Pause or retried its timer");
     tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
+    twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
     tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "uurr", "repeated fallback Resume was suppressed");
+    twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
 
@@ -526,13 +526,45 @@ static void caseBranchFinishDuringInlinePayload(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
+static void caseBlockedLargeReplay(bool finish)
+{
+    twfSetCase("a blocked fallback keeps a large due batch charged without polling");
+    fallback_server_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fallback_server_lstate_t *ls = lineGetState(fixture.line, fixture.node);
+    tunnelBlockUpstreamPayload(fixture.fallback.fallback, fixture.line);
+    const size_t size = kTunnelPayloadHandoff + 13;
+    sbuf_t      *body = bufferpoolGetBestFit(fixture.env.pool, size, 0);
+    sbufSetLength(body, size);
+    memorySet(sbufGetMutablePtr(body), 'L', size);
+    twfRequire(fallbackServerSendFallbackPayload(fixture.node, fixture.line, ls, body), "large due input refused");
+    fallbackFinishDriveDelayedTask();
+    twfRequire(bufferqueueGetLength(&ls->fallback.pending) == size && ! fixture.fallback.payload_calls &&
+                   ! wloopDeferPending(&fixture.env.worker.dispatch.wake),
+               "blocked branch consumed a delayed batch");
+    if (! finish)
+    {
+        tunnelUnblockUpstreamPayload(fixture.fallback.fallback, fixture.line);
+        twfRequire(fixture.fallback.received_total_len == size && fixture.fallback.payload_calls == 2,
+                   "large fallback did not resume in bounded pieces");
+        twfRequireEqualText(fixture.trace.seq, "ur", "blocked branch retained its source hold");
+    }
+    closeFromPreviousOwner(&fixture);
+    twfRequire(fixture.fallback.finish_calls == 1 && fixture.fallback.payload_calls == (finish ? 0u : 2u),
+               "source close waited for a blocked branch or lost Finish");
+    releaseOwnerReference(&fixture);
+    fixtureDestroyClosedLine(&fixture);
+}
+
 static void fallbackReplayRunServerSuite(void)
 {
     caseNoPendingPayload();
     casePendingFifoFlushAndDeadTask();
     caseReentrantNonterminalCallbacksAreAbsorbed();
     caseReentrantBranchFinishIsAbsorbed();
-    caseOrdinaryDelayedBatchIgnoresPause();
+    caseOrdinaryDelayedBatchWaitsForResume();
+    caseBlockedLargeReplay(false);
+    caseBlockedLargeReplay(true);
     caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(false);
     caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(true);
     caseZeroDelayWithoutBacklogDoesNotSchedule();

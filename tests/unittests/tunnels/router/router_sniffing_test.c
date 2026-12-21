@@ -15,6 +15,7 @@
  */
 #include "Router/structure.h"
 
+#include "fixtures/raw_line.h"
 #include "fixtures/single_worker.h"
 #include "test_assert.h"
 
@@ -47,10 +48,7 @@ static line_t *testLineCreate(void)
     line_t *line =
         memoryAllocateCacheAlignedZero(sizeof(*line) + tunnelGetCorrectAlignedLineStateSize(sizeof(router_lstate_t)));
     require(line != NULL, "failed to allocate test line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
+    testRawLineInit(line, 0);
     return line;
 }
 

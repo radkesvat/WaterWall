@@ -129,6 +129,8 @@ static bool scheduleRunnableWork(apiserver_lstate_t *ls)
     const bool request_ready = ls->requests && ! ls->job && ! ls->output;
     if (! parse_more && ! request_ready && ! (ls->output && ! ls->output_paused))
         return true;
+    if (! parse_more && tunnelPayloadPending(ls->line, false) && ! tunnelDispatchHasFeedback(ls->line))
+        return tunnelAfterPayload(ls->line, false, &ls->delivery, continueSession, ls);
     return wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation, continueSession, ls);
 }
 
@@ -225,6 +227,7 @@ void apiserverProgress(tunnel_t *t, line_t *line)
         return;
     /* This call services the pending turn. Any remaining work must yield to
      * a new snapshot, even if the old continuation was already captured. */
+    tunnelCancelFeedback(&ls->delivery);
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(line)), &ls->continuation);
     bool     good         = checkDeadlines(ls) && apiserverParseInput(ls);
@@ -233,7 +236,7 @@ void apiserverProgress(tunnel_t *t, line_t *line)
     /* A reversal transfers one chunk before Pause can be observed. An
      * independent turn can spend its remaining quantum only while each
      * handoff and all reverse feedback have settled on this line. */
-    while (good && responses < kApiTurnFrames && ! tunnelDispatchHasFeedback(line))
+    while (good && responses < kApiTurnFrames && ! tunnelDeliveryPending(line, false))
     {
         if (! ls->job && ! ls->output && ls->requests)
             good = startRequest(ls);

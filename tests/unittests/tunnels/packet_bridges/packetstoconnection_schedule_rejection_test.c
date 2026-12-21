@@ -517,6 +517,13 @@ static void caseUdpInitFeedback(void)
                "PTC Resume revived paused UDP input");
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(f.trace.next_payload == 1, "PTC did not admit fresh input after Resume");
+    tunnelBlockUpstreamPayload(f.next, f.line);
+    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    tunnelPrevDownStreamPause(f.next, f.line);
+    tunnelPrevDownStreamResume(f.next, f.line);
+    tunnelUnblockUpstreamPayload(f.next, f.line);
+    twfRequire(f.trace.next_payload == 2, "PTC dropped the admitted datagram or replayed input held during Pause");
     ptcCloseLineForStop(f.ptc, f.line);
     twfReleaseObservedLine(f.line);
     f.line = NULL;

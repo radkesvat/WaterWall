@@ -2,6 +2,7 @@
 
 #include "DomainResolver/interface.h"
 #include "DomainResolver/transport.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef enum domainresolver_phase_e
@@ -9,7 +10,6 @@ typedef enum domainresolver_phase_e
     kDomainResolverPhaseIdle = 0,
     kDomainResolverPhaseResolving,
     kDomainResolverPhaseOpen,
-    kDomainResolverPhaseClosing,
 } domainresolver_phase_t;
 
 typedef enum domainresolver_mode_e
@@ -73,14 +73,18 @@ typedef enum
 {
     kDomainResolverSubmitLookup,
     kDomainResolverOpenResolved,
-    kDomainResolverReplayWrites
+    kDomainResolverReplayWrites,
+    kDomainResolverAwaitReceiver
 } domainresolver_replay_action_t;
 
 /* One wakeup for custom DNS submission, resolved Init, writes or feedback.
  * The owning slot cancels this record before closing or becoming transparent. */
 typedef struct domainresolver_replay_s
 {
-    wloop_deferred_t               wake;
+    union {
+        wloop_deferred_t  wake;
+        tunnel_feedback_t receiver;
+    };
     tunnel_t                      *resolver;
     line_t                        *line;
     domainresolver_replay_action_t action;
@@ -90,17 +94,23 @@ typedef struct domainresolver_lstate_s
 {
     // Only resolver-created DNS normal lines carry a transport association.
     void *dns_transport;
-    // DNS completion/Init reentry owns this FIFO until independent release finishes.
-    buffer_budget_t        pending_budget;
-    buffer_queue_t         pending;
-    domainresolver_route_queue_t           routes;
-    const domainresolver_datagram_route_t *current_route;
+    union {
+        tunnel_startup_t startup; // Normal stream, selected before the next Init changes the offer.
+        struct
+        {
+            // UDP must accept the initiating datagram before applying pressure.
+            buffer_budget_t                        pending_budget;
+            buffer_queue_t                         pending;
+            domainresolver_route_queue_t           routes;
+            const domainresolver_datagram_route_t *current_route;
+        };
+    };
     address_context_t                     *initial_datagram_destination;
     domainresolver_replay_t               *replay;
     bool                                   capture_datagram_routes;
     bool                                   init_dispatching;
     bool                                   draining;
-    bool                   drain_on_finish; // Framing on the application side, captured after destination preparation.
+    bool                                   stream;
     bool                   pending_source_hold; // Local hold through last-write feedback, independent of next_paused.
     bool                   next_paused;
     bool                   prev_paused;
@@ -111,7 +121,6 @@ typedef struct domainresolver_lstate_s
 
 enum
 {
-    kDomainResolverPendingQueueInitialCapacity = 4,
     kDomainResolverMaxPendingBytes             = 2U * 1024U * 1024U,
     kTunnelStateSize                           = sizeof(domainresolver_tstate_t),
     kLineStateSize                             = sizeof(domainresolver_lstate_t)

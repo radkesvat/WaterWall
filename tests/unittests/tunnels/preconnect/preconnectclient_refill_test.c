@@ -51,6 +51,8 @@ typedef struct refill_fixture_s
     unsigned         handoff_close_event;
     unsigned         handoff_est, handoff_pause, handoff_payload, prev_finishes;
     bool             handoff_close_from_carrier;
+    bool             block_handoff, pause_on_first;
+    unsigned         read_pauses, read_resumes;
     unsigned         queued_pressure, direct_payload, direct_pressure;
     bool             reenter_direct;
 } refill_fixture_t;
@@ -178,6 +180,20 @@ static void loseCarrier(tunnel_t *t, line_t *carrier)
     tunnelCloseFrom(t, carrier, NULL);
 }
 
+static void nextPause(tunnel_t *t, line_t *carrier)
+{
+    discard t;
+    require(carrier == fixture->upstream, "read Pause reached the wrong spare");
+    ++fixture->read_pauses;
+}
+
+static void nextResume(tunnel_t *t, line_t *carrier)
+{
+    discard t;
+    require(carrier == fixture->upstream, "read Resume reached the wrong spare");
+    ++fixture->read_resumes;
+}
+
 static bool closeDuringHandoff(line_t *application, unsigned event)
 {
     if (fixture->handoff_close_event != event)
@@ -187,7 +203,10 @@ static bool closeDuringHandoff(line_t *application, unsigned event)
     require(carrier != NULL && carrier != application, "handoff did not use independent lines");
     fixture->handoff_close_event = 0;
     if (fixture->handoff_close_from_carrier)
+    {
+        fixture->next->fnPauseU = loseCarrier;
         tunnelUpStreamPause(fixture->next, carrier);
+    }
     else
         tunnelCloseFrom(fixture->prev, application, NULL);
     require(lineIsAlive(application) && lineIsAlive(carrier), "close interrupted the application callback");
@@ -207,6 +226,8 @@ static void prevEst(tunnel_t *t, line_t *l)
     require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp,
             "handoff did not publish TCP before reporting Est");
     ++fixture->handoff_est;
+    if (fixture->block_handoff)
+        tunnelBlockDownstreamPayload(t, l);
     if (closeDuringHandoff(l, 1))
         return;
     if (fixture->close_during_take)
@@ -228,6 +249,8 @@ static void prevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++fixture->handoff_payload;
     fixture->delivered += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
+    if (fixture->pause_on_first && fixture->handoff_payload == 1)
+        tunnelNextUpStreamPause(t, l);
     discard closeDuringHandoff(l, 3);
 }
 
@@ -253,7 +276,8 @@ static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
     f->client->fnPauseD   = preconnectclientTunnelDownStreamPause;
     f->client->fnResumeD  = preconnectclientTunnelDownStreamResume;
     f->client->fnFinD     = preconnectclientTunnelDownStreamFinish;
-    f->next->fnPauseU     = loseCarrier;
+    f->next->fnPauseU     = nextPause;
+    f->next->fnResumeU    = nextResume;
     f->prev->fnEstD     = prevEst;
     f->prev->fnPauseD   = prevPause;
     f->prev->fnFinD     = prevFinish;
@@ -294,7 +318,7 @@ static void runOpenMessage(void *userdata)
 
 static void dispatchOpen(void)
 {
-    require(wloopInvokeNormalCallback(fixture->env.loop, runOpenMessage, NULL), "owner rejected a captured open");
+    wloopInvokeNormalCallback(fixture->env.loop, runOpenMessage, NULL);
 }
 
 static void dispatchRetry(void)
@@ -490,7 +514,7 @@ static void testOpeningBatch(bool refuse, bool establish)
     fixtureSetupWithMinimum(&f, kPreConnectClientMaxOpening);
     f.close_during_init = refuse;
     f.establish         = establish;
-    require(wloopInvokeNormalCallback(f.env.loop, runOpeningBatch, &f), "worker rejected its opening batch");
+    wloopInvokeNormalCallback(f.env.loop, runOpeningBatch, &f);
     if (refuse)
     {
         requireRetired();
@@ -840,6 +864,52 @@ static void testHandoffOrdering(void)
     fixtureTeardown();
 }
 
+static void testBlockedHandoff(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    sendHeld(1);
+    sendHeld(2);
+    f.block_handoff = f.pause_on_first = true;
+    line_t *application                = applicationLine();
+    tunnelNextUpStreamInit(f.prev, application);
+    preconnectclient_spare_t *spare = box()->owned_spares;
+    require(! f.delivered && f.read_pauses == 1 && ! f.read_resumes && tunnelPayloadPending(application, false) &&
+                ! tunnelDispatchHasFeedback(application) && bufferqueueGetEntryCount(&spare->pending_payloads) == 1,
+            "blocked owner did not keep the carrier held with the second piece unsent");
+    sendHeld(3);
+    require(tunnelReceiverPayloadPending(f.client, f.upstream, false), "in-flight input overtook held server data");
+    tunnelUnblockDownstreamPayload(f.prev, application);
+    require(f.delivered == 1 && f.read_pauses == 1 && ! f.read_resumes,
+            "first handoff's Pause did not hold later data");
+    tunnelNextUpStreamResume(f.prev, application);
+    require(f.delivered == 6 && f.handoff_payload == 3 && f.read_pauses == 1 && f.read_resumes == 1,
+            "final handoff did not release carrier reads exactly once");
+    fixtureTeardown();
+}
+
+static void testPausedHandoffFinish(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    sendHeld(1);
+    sendHeld(2);
+    f.pause_on_first    = true;
+    line_t *application = applicationLine();
+    lineRef(application);
+    tunnelNextUpStreamInit(f.prev, application);
+    require(f.delivered == 1 && f.read_pauses == 1 && ! f.read_resumes, "application failed to hold the suffix");
+    f.next->fnPauseU = loseCarrier;
+    tunnelUpStreamPause(f.next, f.upstream);
+    require(! lineIsAlive(application) && f.prev_finishes == 1 && ! f.finishes && f.delivered == 1 && ! f.read_resumes,
+            "carrier Finish flushed a paused suffix or reflected closure");
+    twfReleaseObservedLine(application);
+    requireRetired();
+    fixtureTeardown();
+}
+
 static void testHandoffClose(unsigned event, bool from_carrier)
 {
     refill_fixture_t f;
@@ -965,6 +1035,7 @@ static void testDetachedCarrier(void)
     fixtureSetup(&f);
     runOpen();
     f.prev->fnEstD = closeWithPendingCarrierInput;
+    f.next->fnPauseU = loseCarrier;
     line_t *app    = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(app), IP_PROTO_TCP);
     tunnelNextUpStreamInit(f.prev, app);
@@ -1006,6 +1077,8 @@ int main(void)
     testLateInitAndQueuedOpen(false);
     testLateInitAndQueuedOpen(true);
     testHandoffOrdering();
+    testBlockedHandoff();
+    testPausedHandoffFinish();
     for (unsigned event = 1; event <= 3; ++event)
     {
         testHandoffClose(event, false);

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_admission.h"
 
 void vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
 {
@@ -64,10 +65,10 @@ static void continueInput(void *userdata)
     line_t               *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    if (! tunnelDispatchCanStartBatch(l) ||
-        (ls->udp_remote_line != NULL && ! tunnelDispatchCanStartBatch(ls->udp_remote_line)))
+    if (tunnelDispatchHasFeedback(l) ||
+        (ls->udp_remote_line != NULL && tunnelDeliveryPending(ls->udp_remote_line, true)))
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        if (! tunnelAfterLinkedPayload(l, ls->udp_remote_line, true, &ls->input_ready, continueInput, ls))
             vlessserverCloseLineBidirectional(t, l);
         return;
     }
@@ -77,11 +78,15 @@ static void continueInput(void *userdata)
 bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
     const bool independent = tunnelDispatchCanStartBatch(l);
+    /* A legal coalesced read can exceed the other line's entire
+     * allowance. Yield between whole datagrams as well as by count. */
+    const size_t initial   = bufferreaderLength(&ls->reader);
     unsigned remaining = kVlessUdpBurst;
     while (bufferreaderLength(&ls->reader) != 0)
     {
-        if (remaining-- == 0 ||
-            (ls->udp_remote_line != NULL && linePendingDispatchCount(ls->udp_remote_line) >= kVlessUdpBurst))
+        if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
+            (ls->udp_remote_line != NULL && (tunnelPayloadShouldYield(ls->udp_remote_line, true) ||
+                                             linePendingDispatchCount(ls->udp_remote_line) >= kVlessUdpBurst)))
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge) ||
                 ! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
@@ -112,7 +117,7 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         /* An independent wake can reach a backend immediately. Let a
          * resulting source close or backend replacement win before
          * selecting a destination for another datagram. */
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(remote_l)))
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(remote_l, true)))
             remaining = 0;
     }
     return true;

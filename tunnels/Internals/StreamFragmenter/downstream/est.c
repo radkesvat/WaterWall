@@ -20,6 +20,7 @@ void streamfragmenterTunnelDownStreamEst(tunnel_t *t, line_t *l)
      * its queued Finish has not reached our slot yet. */
     if (ls->head != NULL && tunnelDispatchHasFeedback(l))
     {
+        ls->settling_est = true;
         streamfragmenterYieldDrain(ls);
         return;
     }

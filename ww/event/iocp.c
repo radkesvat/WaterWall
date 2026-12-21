@@ -153,9 +153,8 @@ int iowatcherPollEvents(wloop_t *loop, int timeout)
     }
     else
     {
-        // Closed/inactive io (also covers deferred-finalize objects and loop
-        // shutdown): retire completions with lifecycle cleanup but no user
-        // callbacks. This may finalize a deferred wio_t, so do not touch io after.
+        // A canceled completion can hold the last reference to the old WIO
+        // even after a new socket has taken its descriptor number.
         wioIocpRetireCompletedWithoutCallbacks(io);
     }
     return 1;

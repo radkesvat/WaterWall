@@ -69,3 +69,15 @@ size_t h2DataRetainedCharge(const h2_data_queue_t *queue);
  * this queue. Releases active and pending payloads on the pool's owner worker.
  * Also accepts an empty zeroed queue during line-state cleanup. */
 void h2DataDestroyAfterSession(h2_data_queue_t *queue);
+
+/* Keep unsent DATA with nghttp2. Stop only between complete library spans.
+ * A wire can outlive its application. Only its own destructor cancels this
+ * continuation. A transport Pause leaves it dormant until Resume. */
+typedef struct h2_output_s
+{
+    tunnel_feedback_t wake;
+    bool              waiting;
+} h2_output_t;
+
+bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, void (*resume)(void *),
+                  void *userdata);

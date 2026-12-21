@@ -103,7 +103,8 @@ static void resumed(tunnel_t *t, line_t *l)
         check_resume_progress           = false;
         usercontroller_lstate_t *ls     = usercontrollerGetLineState(controller, l);
         traffic_shaper_t        *shaper = &ls->directions[t == controller->prev ? 0 : 1].shaper;
-        require(trafficshaperPending(shaper) != 0 && (shaper->continuation != NULL || shaper->timer != NULL),
+        require(trafficshaperPending(shaper) != 0 &&
+                    (wloopDeferPending(&shaper->continuation) || shaper->timer != NULL),
                 "external Resume must schedule retained datagrams before notifying producer");
     }
     if (close_in_resume)
@@ -349,7 +350,8 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         require(frames == 1 && frame_marks[0] == 'b' && delivered[direction] == 10 && pauses == 1 && resumes == 0,
                 "consumer Pause failed to gate datagrams, yield its fair turn, or forward producer pressure");
         ls = usercontrollerGetLineState(a, first);
-        require(ls->directions[direction].shaper.timer == NULL && ls->directions[direction].shaper.continuation == NULL,
+        require(ls->directions[direction].shaper.timer == NULL &&
+                    ! wloopDeferPending(&ls->directions[direction].shaper.continuation),
                 "externally paused datagrams must not poll for credit");
         check_resume_progress = true;
         controllerConsumerPressure(a, first, upstream, false);
@@ -642,6 +644,45 @@ static void controllerQueuedStartup(tunnel_t *auth)
     authTestControllerDestroy(t);
 }
 
+static void controllerBlockedOutput(tunnel_t *auth, void (*advance)(unsigned), bool upstream)
+{
+    controllerTraceReset();
+    controllerPolicy(auth, 0, 0, 0);
+    controllerPolicy(auth, 100, 100, 0);
+    tunnel_t *a = authTestControllerCreate(auth), *b = authTestControllerCreate(auth);
+    line_t   *first = authTestControllerOpen(a), *second = authTestControllerOpen(b);
+    if (upstream)
+        tunnelBlockUpstreamPayload(a->next, first);
+    else
+        tunnelBlockDownstreamPayload(a->prev, first);
+    controllerSend(a, first, 11, 'a', upstream);
+    advance(0);
+    usercontroller_lstate_t *ls     = usercontrollerGetLineState(a, first);
+    traffic_shaper_t        *shaper = &ls->directions[! upstream].shaper;
+    require(! frames && pauses == 1 && ! resumes && ! shaper->timer && shaper->retained_cost.bytes == 11 &&
+                ! tunnelPayloadPending(first, upstream),
+            "a blocked delivery consumed a grant or left the shaper polling");
+    controllerSend(b, second, 10, 'b', upstream);
+    controllerSend(a, first, 10, 'r', ! upstream);
+    advance(0);
+    require(frames == 2 && delivered[0] == 10 && delivered[1] == 10 && ! resumes,
+            "a blocked shaper retained the user's fair turn or stopped the reverse direction");
+    if (upstream)
+        tunnelUnblockUpstreamPayload(a->next, first);
+    else
+        tunnelUnblockDownstreamPayload(a->prev, first);
+    advance(1000);
+    advance(1000);
+    user_stat_t stats = controllerStats(auth);
+    require(delivered[! upstream] == 21 && delivered[upstream] == 10 && pauses == 1 && resumes == 1 &&
+                stats.traffic.u == delivered[0] && stats.traffic.d == delivered[1] && ! ls->budget.used.charge,
+            "a resumed grant lost delivery, accounting or producer release");
+    controllerClose(a, first);
+    controllerClose(b, second);
+    authTestControllerDestroy(a);
+    authTestControllerDestroy(b);
+}
+
 static void controllerPacedQuota(tunnel_t *auth, void (*advance)(unsigned), bool upstream)
 {
     controllerTraceReset();
@@ -690,6 +731,8 @@ static void controllerDeferredStop(tunnel_t *auth)
 
 void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
 {
+    controllerBlockedOutput(auth, advance, true);
+    controllerBlockedOutput(auth, advance, false);
     controllerQueuedStartup(auth);
     controllerRetiredReceiver(auth, true, true, 0);
     controllerRetiredReceiver(auth, true, false, 0);
@@ -817,7 +860,7 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     require(controllerStats(auth).traffic.u == 4, "overflow datagram charged quota");
     usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
     usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());
-    require(ls->directions[0].shaper.timer == NULL && ls->directions[0].shaper.continuation == NULL,
+    require(ls->directions[0].shaper.timer == NULL && ! wloopDeferPending(&ls->directions[0].shaper.continuation),
             "quiescence retained asynchronous roots");
     controllerClose(a, first);
     authTestControllerDestroy(a);
@@ -900,13 +943,14 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerSend(a, first, 11, 'u', true);
     controllerSend(a, first, 11, 'd', false);
     ls = usercontrollerGetLineState(a, first);
-    require(ls->directions[0].shaper.continuation != NULL && ls->directions[1].shaper.continuation != NULL,
+    require(wloopDeferPending(&ls->directions[0].shaper.continuation) &&
+                wloopDeferPending(&ls->directions[1].shaper.continuation),
             "both directions must track their admitted continuations");
     usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
     usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());
     controllerClose(a, first);
     authTestControllerDestroy(a);
-    advance(0); // Canceled tasks settle independent tokens after local state is gone.
+    advance(0); // Destruction must have removed both deferred callbacks.
     require(delivered[0] == 0 && delivered[1] == 0 && controllerStats(auth).traffic.u == 0,
             "quiescence delivered or charged discarded continuation work");
 
@@ -916,16 +960,21 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerInterruptedFinish(auth, advance, false);
     controllerInterruptedFinish(auth, advance, true);
 
+    controllerDeferredStop(auth);
+}
+
+void authTestControllerContinuationRefused(tunnel_t *auth)
+{
+    controllerTraceReset();
     controllerPolicy(auth, 100, 0, 0);
-    a     = authTestControllerCreate(auth);
-    first = authTestControllerOpen(a);
-    workerMessagesCloseAdmission(getCurrentWorker());
+    tunnel_t *a     = authTestControllerCreate(auth);
+    line_t   *first = authTestControllerOpen(a);
+    wloopBeginQuiesce(getCurrentWorkerLoop());
     controllerSend(a, first, 11, 'e', true);
-    require(! lineIsAlive(first) && controllerStats(auth).traffic.u == 0,
+    require(! lineIsAlive(first) && ! frames && controllerStats(auth).traffic.u == 0,
             "required continuation refusal must close without charging");
     twfReleaseObservedLine(first);
     authTestControllerDestroy(a);
-    controllerDeferredStop(auth);
 }
 
 void authTestControllerMultiplierCases(tunnel_t *auth, void (*advance)(unsigned), uint32_t scale)

@@ -281,6 +281,7 @@ void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l)
         trafficshaperInit(&direction->shaper,
                           l,
                           t,
+                          direction->upstream,
                           &ls->budget,
                           &usercontrollerBandwidthOps,
                           direction,
@@ -330,7 +331,8 @@ void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool ups
     // Unlimited, empty directions keep the transparent path, including payload
     // arriving through advisory Pause. A configuration race is revalidated by
     // the same commit used by queued delivery; Wait enters bounded retention.
-    if (trafficshaperPending(&direction->shaper) == 0)
+    if (trafficshaperPending(&direction->shaper) == 0 && ! direction->shaper.locally_paused &&
+        ! direction->shaper.handoff)
     {
         usercontroller_tstate_t *ts = tunnelGetState(t);
         user_bandwidth_result_t  preview =

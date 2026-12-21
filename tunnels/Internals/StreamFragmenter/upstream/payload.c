@@ -233,7 +233,9 @@ void streamfragmenterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 cuts |= UINT64_C(1) << i;
     }
 
-    if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est && ! wloopDeferPending(&ls->wake))
+    if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est &&
+        ! tunnelFeedbackPending(&ls->handoff) && ! wloopDeferPending(&ls->wake) &&
+        tunnelNextPayloadFits(t, l, true, buf))
     {
         tunnelNextUpStreamPayload(t, l, buf);
         streamfragmenterTryTransparent(t, l);

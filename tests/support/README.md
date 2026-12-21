@@ -63,6 +63,13 @@ the `twf*` composition entry point. Its assertions use the shared case and
   pool-backed normal-line fixtures, and owner Finish postconditions. It uses the
   buffer ledger. Scenarios own line closure, held references and visible teardown.
 
+For isolated state or worker-identity probes, [`testRawLineInit()`](c/fixtures/raw_line.h)
+initializes only a fresh header. The caller supplies any slot storage. The
+UDP and SOCKS wrong-worker probes protect the first slot with a guard page.
+For flow callbacks, use [`managed_lines.h`](c/fixtures/managed_lines.h) to
+build an indexed chain and retain an observer across close. Check slot
+retirement and pool balance before destroying the fixture.
+
 Include only the needed pieces. Simple codec/atomic tests must not inherit
 runtime guards. [HeaderServer](../unittests/tunnels/header/headerserver_est_ordering_test.c) uses
 [protocol_est_ordering_fixture.h](c/fixtures/protocols/protocol_est_ordering_fixture.h):
@@ -99,10 +106,30 @@ ends of an association when a second Pause revokes a Resume in one wake.
 
 The [worker suite driver](../unittests/net/worker/worker_context_helpers_test.c)
 uses a suite-local runtime fixture and separate accessor, message, pipe,
-HalfDuplex and teardown case modules. Its explicit order preserves the forked
-initial cases before shared initialization and live cases before workers 1–8
-close admission. Final accessor death checks run after shared shutdown. This
-fixture is not a replacement for the smaller shared helpers.
+HalfDuplex, ConnectionStripe, HTTP and teardown case modules. Its explicit
+order preserves the forked initial cases before shared initialization and
+live cases before workers 1–8 close admission. Final accessor death checks
+run after shared shutdown. This fixture is not a replacement for the
+smaller shared helpers.
+
+The [PipeTunnel cases](../unittests/net/worker/pipe_tunnel_cases.c) check
+worker identity on a fully attached source. An unregistered line would
+also fail the creator check. After rejecting invalid destinations and a
+foreign caller, the same source must migrate and register its companion
+on the destination worker. In `pipeRunCanceledInit()`, worker 0 cancels the
+accepted Init before its first delivery. Its Stop hook must register and
+close the companion once without calling the child.
+
+For remote retirement checks in HalfDuplex and
+ConnectionStripe, wait for the worker barrier and acquire the final release
+that leaves only the observer. The Finish counter advances inside the
+handler, before the dispatcher clears the slot.
+
+The [line task fixture](../unittests/net/line_task_scheduling_test.c)
+submits two tasks in one worker wake. The first retires a peer or exceeds
+the blocked receiver's queue budget. The second must report the matching
+cancellation reason while the line is still alive and release its buffer
+once before the dispatcher settles the line.
 
 ## Python helpers
 

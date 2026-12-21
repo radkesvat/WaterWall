@@ -14,7 +14,10 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "HttpProxyClient/internal.h"
+#include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 #if WW_HAVE_SPLICE
 #include <unistd.h>
 #endif
@@ -213,12 +216,12 @@ static void action(tunnel_t *owner, unsigned which)
 {
     if (which == 14)
     {
-        /* Unlike a reverse Finish, same-direction input into an idle
-         * proxy slot may interrupt an independent replay write. */
+        /* The busy proxy cannot receive this input inline. The queue
+         * refusal must close admission before the next replayed write. */
         sbuf_t *overflow = bufferpoolGetBestFit(lineGetBufferPool(line), kHpcDeliveryLimit + 1U, 0);
         sbufSetLength(overflow, kHpcDeliveryLimit + 1U);
         tunnelNextUpStreamPayload(prev, line, overflow);
-        require(! lineCanStartWork(line, proxy), "same-direction refusal did not retire the replay owner");
+        require(! lineCanStartWork(line, proxy), "same-direction refusal left input admission open");
     }
     if (which == 13)
     {
@@ -614,7 +617,7 @@ static void combinedPressure(void)
         openLine(connect_settings);
         hpc_lstate_t *ls = lineGetState(line, proxy);
         sendText(false, "old");
-        require(source_paused && ls->source_paused && ! ls->accepted && writes == 1,
+        require(source_paused && tunnelReceiverPayloadPending(proxy, line, true) && ! ls->accepted && writes == 1,
                 "CONNECT did not hold the source while waiting for acceptance");
         for (unsigned repeat = 0; repeat < 2; ++repeat)
             tunnelDownStreamPause(proxy, line);
@@ -625,35 +628,128 @@ static void combinedPressure(void)
         require(pauses[0] == 1 && resumes[0] == 0 && source_paused && writes == 1,
                 "external notifications released CONNECT's local hold or repeated its Pause");
         sendText(true, "HTTP/1.1 200 OK\r\n\r\nreply");
-        require(ls->accepted && ! bufferqueueGetEntryCount(&ls->uploads) && strstr(sent, "\r\n\r\noldnew") &&
-                    ! stringCompare(received, "reply"),
-                "combined pressure gated admitted CONNECT backlog or changed FIFO");
+        require(ls->accepted && ! stringCompare(received, "reply"), "upload pressure blocked the reply");
         if (! external_first)
         {
-            require(source_paused && ls->source_paused && pauses[0] == 1 && resumes[0] == 0,
-                    "protocol completion released the external hold");
+            require(source_paused && writes == 1 && pauses[0] == 1 && resumes[0] == 0 &&
+                        tunnelReceiverPayloadPending(proxy, line, true),
+                    "protocol completion released the external hold or its blocked uploads");
             tunnelDownStreamResume(proxy, line);
         }
-        require(! source_paused && ! ls->source_paused && ! ls->next_paused && resumes[0] == 1,
-                "last hold did not release the source without new application input");
+        require(! source_paused && ! tunnelPayloadPending(line, true) && resumes[0] == 1 &&
+                    strstr(sent, "\r\n\r\noldnew"),
+                "last hold did not release the source after the ordered uploads");
         closeLine();
     }
 
     resume_from_pause = true;
     openLine(connect_settings);
-    hpc_lstate_t *ls = lineGetState(line, proxy);
     require(! resume_from_pause && source_paused && pauses[0] == 1 && resumes[0] == 0,
             "Resume reentry from local Pause released the startup hold");
     sendText(false, "old");
     pause_from_resume = inject_resume_input = true;
     sendText(true, "HTTP/1.1 200 OK\r\n\r\nreply");
-    require(! pause_from_resume && ! inject_resume_input && source_paused && ls->source_paused && ls->next_paused &&
-                pauses[0] == 2 && resumes[0] == 1 && strstr(sent, "\r\n\r\noldresume"),
+    require(! pause_from_resume && ! inject_resume_input && source_paused && pauses[0] == 2 && resumes[0] == 1 &&
+                strstr(sent, "\r\n\r\noldresume"),
             "Resume reentry lost the new external hold or reordered admitted input");
     tunnelDownStreamResume(proxy, line);
-    require(! source_paused && ! ls->source_paused && resumes[0] == 2, "new reentrant external hold did not release");
+    require(! source_paused && resumes[0] == 2, "new reentrant external hold did not release");
     closeLine();
 }
+typedef struct
+{
+    unsigned entered, delivered, canceled;
+} upload_count_t;
+
+static bool commitUpload(void *userdata)
+{
+    upload_count_t *count = userdata;
+    ++count->entered;
+    return true;
+}
+
+static void settleUpload(void *userdata, bool delivered)
+{
+    upload_count_t *count = userdata;
+    if (delivered)
+        ++count->delivered;
+    else
+        ++count->canceled;
+}
+
+static void blockedUpload(void)
+{
+    for (unsigned outcome = 0; outcome < 4; ++outcome)
+    {
+        openLine(connect_settings);
+        hpc_lstate_t  *ls     = lineGetState(line, proxy);
+        const uint64_t before = ls->progress_at;
+        getWorkerLoop(0)->cur_hrtime += 1000000;
+        upload_count_t                  count = {0};
+        const tunnel_payload_delivery_t trace = {.context = &count, .commit = commitUpload, .settle = settleUpload};
+        require(tunnelSubmitPayload(prev, line, true, input("one", 3), NULL, &trace) == kTunnelPayloadQueued &&
+                    tunnelSubmitPayload(prev, line, true, input("", 0), NULL, &trace) == kTunnelPayloadQueued &&
+                    tunnelSubmitPayload(prev, line, true, input("two", 3), NULL, &trace) == kTunnelPayloadQueued,
+                "blocked inputs did not transfer to the dispatcher");
+        require(! count.entered && ! count.delivered && ! count.canceled && writes == 1 && ls->progress_at == before &&
+                    ! tunnelDispatchHasFeedback(line) && tunnelReceiverPayloadPending(proxy, line, true),
+                "blocked input entered the upload handler, moved idle time or caused a retry");
+        if (! outcome)
+        {
+            sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+            require(count.entered == 3 && count.delivered == 3 && count.canceled == 0 && writes == 3 &&
+                        strstr(sent, "\r\n\r\nonetwo") && ls->progress_at > before,
+                    "accepted uploads lost order or did not settle on delivery");
+        }
+        else
+        {
+            if (outcome == 1)
+                sendText(true, "HTTP/1.1 407 Denied\r\n\r\n");
+            else if (outcome == 2)
+            {
+                ls->connect_at = hpcNow(line) - 30000;
+                ls->timer->cb((wevent_t *) ls->timer);
+            }
+            else
+                sourceClose();
+            require(! lineIsAlive(line) && writes == 1 && count.canceled == 3 && ! count.entered && ! count.delivered &&
+                        ! tunnelPayloadPending(line, true),
+                    "failed CONNECT leaked or delivered a held upload");
+        }
+        closeLine();
+    }
+}
+
+static void acceptAndFinish(void *userdata)
+{
+    discard     userdata;
+    const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
+    tunnelPrevDownStreamPayload(next, line, input(reply, stringLength(reply)));
+    require(writes == 1 && ((hpc_lstate_t *) lineGetState(line, proxy))->accepted &&
+                tunnelReceiverPayloadPending(proxy, line, true),
+            "acceptance replayed uploads inside the owner callback");
+    tunnelCloseFrom(prev, line, NULL);
+}
+
+static void finishReadyUploads(bool block_again)
+{
+    openLine(connect_settings);
+    sendText(false, "old");
+    sendText(false, "new");
+    if (block_again)
+    {
+        on_write     = 2;
+        write_action = 2;
+    }
+    wloopInvokeNormalCallback(getWorkerLoop(0), acceptAndFinish, NULL);
+    settleClient();
+    const char *body = strstr(sent, "\r\n\r\n");
+    require(! lineIsAlive(line) && finishes == 1 && ! previous_finishes && ! resumes[0] && body &&
+                ! stringCompare(body + 4, block_again ? "old" : "oldnew"),
+            "source Finish bypassed ready data or delivered the blocked suffix");
+    closeLine();
+}
+
 static void delayedUploadFeedback(bool cancel)
 {
     openLine(connect_settings);
@@ -663,44 +759,56 @@ static void delayedUploadFeedback(bool cancel)
     write_action      = 13;
     const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
     tunnelPrevDownStreamPayload(next, line, input(reply, stringLength(reply)));
-    hpc_lstate_t *ls = lineGetState(line, proxy);
-    require(wloopDeferPending(&ls->replay) && ls->replay_hold && source_paused && ! resumes[0] && writes == 1,
-            "acceptance released the source before delivering its backlog");
+    require(linePendingDispatchCount(line) && writes == 2 && source_paused && ! resumes[0],
+            "a second upload crossed the feedback boundary");
+    settleClient();
+    require(writes == 2 && established == 130 && source_paused && ! resumes[0] &&
+                tunnelReceiverPayloadPending(proxy, line, true) && ! tunnelDispatchHasFeedback(line),
+            "a late Pause failed to block replay without polling");
+    sendText(false, "arrival");
+    require(writes == 2 && ! tunnelDispatchHasFeedback(line), "new input bypassed the blocked suffix");
     if (cancel)
     {
         sourceClose();
-        require(writes == 1 && finishes == 1 && previous_finishes == 0 && ! wloopDeferPending(&ls->replay),
-                "source close retained or sent a queued upload");
+        require(! lineIsAlive(line) && writes == 2 && finishes == 1 && previous_finishes == 0 &&
+                    ! tunnelPayloadPending(line, true),
+                "source close retained or sent a blocked upload");
     }
     else
     {
-        require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && linePendingDispatchCount(line) && writes == 2 &&
-                    source_paused && ! resumes[0],
-                "a queued second upload crossed the feedback boundary");
-        settleClient();
-        require(writes == 3 && established == 130 && source_paused && ! resumes[0] && ls->next_paused &&
-                    ! ls->replay_hold && strstr(sent, "\r\n\r\noldnew"),
-                "backlog lost data or cleared an independent hold");
         tunnelPrevDownStreamResume(next, line);
-        require(! source_paused && resumes[0] == 1, "last feedback hold did not release the source");
+        require(! source_paused && resumes[0] == 1 && writes == 4 && strstr(sent, "\r\n\r\noldnewarrival"),
+                "last feedback hold did not release the ordered uploads and source");
     }
     closeLine();
 }
 
 static void closedAdmission(void)
 {
+    testCaseSet("CONNECT admission refusal and coordinated cancellation");
     openLine(connect_settings);
     sendText(false, "older");
     wloop_t *loop = getWorkerLoop(0);
     require(wloopCloseNormalAdmission(loop), "could not request owner quiescence");
     wloopBeginQuiesce(loop);
-    sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-    require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 1 && ! wloopNTimers(loop),
-            "refused upload wake retained a line, timer or input");
-    closeLine();
-    openLine(connect_settings);
-    require(! lineIsAlive(line) && ! next_inits && ! finishes && previous_finishes == 1 && ! wloopNTimers(loop),
+    /* A late Init cannot start the timer or the next transport. */
+    line_t *held = line;
+    line         = twfObservedLine(prev);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(prev, line);
+    require(! lineIsAlive(line) && next_inits == 1 && ! finishes && previous_finishes == 1 && wloopNTimers(loop) == 1,
             "timer refusal initialized the proxy transport");
+    twfReleaseObservedLine(line);
+    line = held;
+    sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+    require(! lineCanStartWork(line, proxy) && ! wloopNTimers(loop), "refused release retained protocol work");
+    /* Existing dispatcher inputs settle during the worker's drain. */
+    tunnelDispatchQuiesce(getCurrentWorker());
+    wloopQuiesceNormalWork(loop);
+    tunnelDispatchDrain(getCurrentWorker());
+    require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 2 &&
+                ! tunnelPayloadPending(line, true),
+            "refused release retained a line or input through drain");
     closeLine();
 }
 
@@ -736,8 +844,8 @@ static void connectParserRetirement(void)
         check_connect_retirement = true;
         if (close == 0 || close == 3)
         {
-            /* The first replay write queues a reverse close. Keep the
-             * unsent entry in the local queue until that feedback settles. */
+            /* Source Finish preserves a ready suffix. A hard queue
+             * refusal aborts the stream before the second write. */
             sendText(false, "unsent");
             on_write     = 2;
             write_action = close == 0 ? 4 : 14;
@@ -752,8 +860,8 @@ static void connectParserRetirement(void)
         sendText(true, reply);
         require(! lineIsAlive(line), "CONNECT transition callback close did not settle");
         if (close == 0)
-            require(writes == 2 && ! strstr(sent, "unsent") && finishes == 1 && ! previous_finishes,
-                    "CONNECT replay continued after source Finish");
+            require(writes == 3 && strstr(sent, "uploadunsent") && finishes == 1 && ! previous_finishes,
+                    "source Finish lost the ready CONNECT suffix");
         if (close == 3)
             require(writes == 2 && ! strstr(sent, "unsent") && finishes == 1 && previous_finishes == 1,
                     "CONNECT replay continued after inline upload refusal");
@@ -999,7 +1107,8 @@ static void additionalBoundaries(void)
     openLine(connect_settings);
     close_signal = 3;
     sendText(true, "HTTP/1.1 200 OK\r\n\r\ntail");
-    require(! lineIsAlive(line) && finishes == 1 && ! received_length, "Resume closure continued response");
+    require(! lineIsAlive(line) && finishes == 1 && ! stringCompare(received, "tail"),
+            "Resume closure overtook the already accepted response");
     closeLine();
     openLine(chunk_settings);
     on_write     = 3;
@@ -1044,29 +1153,28 @@ static void additionalBoundaries(void)
     require(! lineIsAlive(line) && ! received_length, "HEAD delivered body");
     closeLine();
     openLine(connect_settings);
-    sbuf_t *b = hpcBuffer(line, kHpcDeliveryLimit - 128);
-    memorySet(sbufGetMutablePtr(b), 0, kHpcDeliveryLimit - 128);
-    sbufSetLength(b, kHpcDeliveryLimit - 128);
-    buffer_budget_cost_t cost;
-    require(bufferbudgetTryGetCost(b, &cost) && cost.charge == kHpcDeliveryLimit, "exact charge fixture");
+    sbuf_t *b = hpcBuffer(line, kHpcDeliveryLimit);
+    memorySet(sbufGetMutablePtr(b), 0, kHpcDeliveryLimit);
+    sbufSetLength(b, kHpcDeliveryLimit);
     tunnelUpStreamPayload(entry, line, b);
     hpc_lstate_t *ls = lineGetState(line, proxy);
-    require(lineIsAlive(line) && bufferbudgetGetUsage(&ls->budgets[0]).charge == kHpcDeliveryLimit,
-            "exact budget admission");
+    require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
+            "exact upload payload budget admission");
     /* A full upload budget cannot block a response in the other direction. */
     tunnelDownStreamPause(proxy, line);
     sendText(true, "HTTP/1.1 200 OK\r\n\r\nreply");
-    require(! stringCompare(received, "reply"), "full upload budget blocked response");
-    sendText(false, "x");
-    require(lineIsAlive(line) && ! bufferbudgetGetUsage(&ls->budgets[0]).charge,
-            "advisory Pause retained an established CONNECT upload");
+    require(! stringCompare(received, "reply") && writes == 1, "full upload blocked response or bypassed Pause");
+    tunnelDownStreamResume(proxy, line);
+    settleClient();
+    require(lineIsAlive(line) && writes == 2 && ! tunnelPayloadPending(line, true) && ! source_paused,
+            "full upload did not drain on Resume");
     closeLine();
     openLine(connect_settings);
-    b = hpcBuffer(line, kHpcDeliveryLimit - 128);
-    sbufSetLength(b, kHpcDeliveryLimit - 128);
+    b = hpcBuffer(line, kHpcDeliveryLimit);
+    sbufSetLength(b, kHpcDeliveryLimit);
     tunnelUpStreamPayload(entry, line, b);
     sendText(false, "x");
-    require(! lineIsAlive(line), "protocol-held charge overflow accepted");
+    require(! lineIsAlive(line), "one-byte upload excess accepted");
     closeLine();
     openLine(get_settings);
     char oversized[9000];
@@ -1147,35 +1255,48 @@ static void additionalBoundaries(void)
 
 static void limitsAndTimers(void)
 {
+    testCaseSet("proxy upload limits and deadlines");
     openLine(connect_settings);
-    hpc_lstate_t              *ls     = lineGetState(line, proxy);
-    const buffer_budget_cost_t limits = bufferbudgetGetLimits(&ls->budgets[0]);
-    sbuf_t                    *sample = input("x", 1);
-    const size_t               charge = sbufGetQueueCharge(sample);
-    lineReuseBuffer(line, sample);
-    const size_t admitted = limits.charge / charge;
-    require(admitted > 1024 && admitted < limits.bytes, "small-buffer charge boundary fixture");
+    const size_t charge   = 2048;
+    const size_t admitted = (8U << 20) / charge;
     for (size_t i = 0; i < admitted; ++i)
-        sendText(false, "x");
-    require(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->uploads) == admitted &&
-                bufferbudgetGetUsage(&ls->budgets[0]).charge == admitted * charge,
+    {
+        sbuf_t *small = hpcBuffer(line, charge - 128);
+        require(sbufGetQueueCharge(small) == charge, "small-buffer charge fixture");
+        sbufAppendBytesInPlace(small, "x", 1);
+        tunnelUpStreamPayload(entry, line, small);
+    }
+    require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
             "small-buffer retention was capped before its charge budget");
     sendText(false, "x");
     require(! lineIsAlive(line) && finishes == 1 && previous_finishes == 1,
             "small-buffer charge overflow did not close both sides");
     closeLine();
-    openLine(connect_settings);
-    buffer_pool_t *pool = lineGetBufferPool(line);
-    sbuf_t        *b    = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
-    sbufSetLength(b, kHpcDeliveryLimit + 1);
-    tunnelUpStreamPayload(entry, line, b);
-    require(! lineIsAlive(line), "delivery cap");
-    closeLine();
+    /* A blocked upload tests dispatcher admission. After CONNECT the
+     * same input reaches the proxy's independent per-delivery limit. */
+    for (unsigned accepted = 0; accepted < 2; ++accepted)
+    {
+        openLine(connect_settings);
+        if (accepted)
+            sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+        require(entry == proxy && lineIsAlive(line) && source_paused == ! accepted &&
+                    ! tunnelDeliveryPending(line, true),
+                "CONNECT did not settle before testing the upload limit");
+        buffer_pool_t *pool = lineGetBufferPool(line);
+        sbuf_t        *b    = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
+        sbufSetLength(b, kHpcDeliveryLimit + 1);
+        const tunnel_payload_result_t result = tunnelSubmitPayload(prev, line, true, b, NULL, NULL);
+        require(result == (accepted ? kTunnelPayloadInline : kTunnelPayloadRefused),
+                "oversized upload reached the wrong admission boundary");
+        require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 1,
+                "oversized upload reached the transport or failed to close both sides once");
+        closeLine();
+    }
     openLine(get_settings);
     sendText(true, "HTTP/1.1 200 OK\r\n");
-    ls              = lineGetState(line, proxy);
-    ls->header_at   = hpcNow(line) - 15000;
-    wtimer_t *timer = ls->timer;
+    hpc_lstate_t *ls = lineGetState(line, proxy);
+    ls->header_at    = hpcNow(line) - 15000;
+    wtimer_t *timer  = ls->timer;
     timer->cb((wevent_t *) timer);
     require(! lineIsAlive(line), "header deadline");
     closeLine();
@@ -1236,6 +1357,9 @@ int main(void)
     startup();
     pinnedDestinations();
     combinedPressure();
+    blockedUpload();
+    finishReadyUploads(false);
+    finishReadyUploads(true);
     delayedUploadFeedback(false);
     delayedUploadFeedback(true);
     connectParserRetirement();

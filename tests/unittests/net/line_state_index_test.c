@@ -1,6 +1,6 @@
 /*
  * Covers: line state index through 255, distinct dense slots, large offsets and complete line geometry.
- * Cases: large offsets, dense slot clearing, size limits, and final release of owned source and destination domains.
+ * Cases: large offsets, dense slot clearing, size limits, physical references and domain release.
  * CTest: waterwall.line_state_index_unit
  */
 #include "wwapi.h"
@@ -100,6 +100,52 @@ static void testLineDomainRelease(generic_pool_t **pools, bool owns_source, bool
 }
 #endif
 
+#ifdef OS_LINUX
+static void requireReferenceFailure(line_t *line, uint32_t refc, void (*operation)(line_t *), const char *message)
+{
+    const pid_t child = fork();
+    require(child >= 0, "failed to fork invalid-reference test");
+    if (child == 0)
+    {
+        if (refc != 1)
+            atomicStoreU32Relaxed(&line->refc, refc);
+        operation(line);
+        _Exit(0);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, message);
+}
+#endif
+
+static void testRawLifetime(generic_pool_t **pools)
+{
+    line_t *line = lineCreateForWorker(0, pools, 0);
+    require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->refc) == 1, "invalid initial line lifetime");
+#ifdef OS_LINUX
+    // Corrupt only the physical count. The line still passes the logical check.
+    requireReferenceFailure(line, 0, lineRef, "lineRef accepted a zero reference count");
+    requireReferenceFailure(line, LINE_REFC_MAX, lineRef, "lineRef accepted reference overflow");
+    requireReferenceFailure(line, 0, lineUnref, "lineUnref accepted reference underflow");
+    requireReferenceFailure(line, 1, lineUnref, "lineUnref reclaimed a live allocation");
+#endif
+
+    // The observer protects the allocation after disposal. Retaining it cannot reopen the line.
+    lineRef(line);
+    lineDestroy(line);
+    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->refc) == 1,
+            "raw disposal left a live line or consumed the observer");
+    lineRetainAllocation(line);
+    require(! lineIsAlive(line) && ! lineCanStartWork(line, NULL) && atomicLoadU32Relaxed(&line->refc) == 2,
+            "physical retention revived the line or lost a reference");
+    lineUnref(line);
+#ifdef OS_LINUX
+    requireReferenceFailure(line, 1, lineRef, "lineRef accepted a dead line");
+    requireReferenceFailure(line, 1, lineDestroy, "lineDestroy allowed duplicate disposal");
+#endif
+    lineUnref(line);
+    require(genericpoolGetInUse(pools[0]) == 0, "observer release left a raw line checked out");
+}
+
 static void testDenseSlots(void)
 {
     static const uint32_t size_pattern[] = {0, 1, 31, 32, 33, 63, 64, 65, 96, 97};
@@ -145,6 +191,7 @@ static void testDenseSlots(void)
     generic_pool_t *pools[] = {genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(master, item_size, 2)};
     require(pools[0] != NULL, "failed to create dense line pool");
 
+    testRawLifetime(pools);
 #ifdef WW_TEST_LINE_DOMAIN_RELEASE
     testLineDomainRelease(pools, true, true);
     testLineDomainRelease(pools, true, false);
@@ -155,10 +202,20 @@ static void testDenseSlots(void)
     for (unsigned int iteration = 0; iteration < 3; ++iteration)
     {
         line_t *line = lineCreateForWorker(0, pools, 0);
+        require(lineIsAlive(line) && lineCanStartWork(line, NULL) && line->lifetime_holds == 1 &&
+                    line->creator == NULL && ! lineHasParticipants(line),
+                "fresh allocation did not have one raw hold and no participants");
+        for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
+            require(line->attached_tunnels_mask[word] == 0 && line->active_tunnels_mask[word] == UINT64_MAX,
+                    "new or recycled line inherited a slot");
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
+        require(! lineIsEstablished(line) && ! line->watch_paused_eof && ! line->wants_datagram_peer,
+                "new or recycled line inherited transport state or an adapter request");
+        require(line->selected_route == NULL && ! line->init_queued && ! line->aborting,
+                "new or recycled line inherited a route or pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
         require(sizeof(line->refc) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->refc) == 1,
                 "new line did not start with one 32-bit reference");
@@ -210,6 +267,9 @@ static void testDenseSlots(void)
         line->fallback_mode          = true;
         line->peer_write_shutdown    = true;
         line->has_mark               = true;
+        line->established            = true;
+        line->watch_paused_eof       = true;
+        line->wants_datagram_peer    = true;
         lineDestroy(line);
         require(masterpoolGetCheckedOut(master) == 0, "dense line was not returned to its pool");
     }
@@ -255,24 +315,6 @@ static void testSizeLimits(void)
 int main(void)
 {
     testCaseSet("line_state_index_test");
-#ifdef OS_LINUX
-    // Invalid physical counts must be rejected in Release as well as Debug.
-    const uint32_t invalid_counts[] = {0, UINT32_MAX};
-    for (size_t i = 0; i < ARRAY_SIZE(invalid_counts); ++i)
-    {
-        pid_t child = fork();
-        require(child >= 0, "failed to fork invalid-reference test");
-        if (child == 0)
-        {
-            line_t line = {.alive = true, .refc = invalid_counts[i]};
-            lineRef(&line);
-            _Exit(0);
-        }
-        int status;
-        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
-                "lineRef accepted an invalid reference count");
-    }
-#endif
     testLargeOffsets();
     testDenseSlots();
     testSizeLimits();

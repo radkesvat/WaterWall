@@ -9,6 +9,7 @@
  */
 #include "Router/structure.h"
 
+#include "fixtures/raw_line.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -22,8 +23,7 @@ static line_t *testLineCreate(void)
 {
     line_t *line = memoryAllocateCacheAlignedZero(sizeof(*line));
     require(line != NULL, "failed to allocate test line");
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
+    testRawLineInit(line, 0);
     return line;
 }
 

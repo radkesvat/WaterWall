@@ -49,7 +49,6 @@ typedef struct traffic_shaper_ops_s
     void (*state_changed)(void *context, bool has_work, bool externally_paused);
 } traffic_shaper_ops_t;
 
-typedef struct traffic_shaper_continuation_s traffic_shaper_continuation_t;
 typedef struct traffic_shaper_route_s        traffic_shaper_route_t;
 
 typedef struct traffic_shaper_refusal_sample_s
@@ -69,7 +68,8 @@ typedef struct traffic_shaper_s
     buffer_budget_cost_t            retained_cost;
     sbuf_t                         *candidate;
     wtimer_t                       *timer;
-    traffic_shaper_continuation_t  *continuation;
+    wloop_deferred_t                continuation;
+    tunnel_feedback_t              *handoff; // Only while the receiving hop is blocked.
     tunnel_t                       *owner;
     traffic_shaper_route_t         *first_route;
     traffic_shaper_route_t         *last_route;
@@ -78,6 +78,7 @@ typedef struct traffic_shaper_s
     line_t                         *line;
     uint32_t                        yield_ms;
     traffic_shaper_mode_t           mode;
+    bool                            upstream;
     bool                            allocation_charge;
     bool                            externally_paused;
     bool                            locally_paused; /* Stream backlog producer hold; never set for datagrams. */
@@ -93,15 +94,15 @@ typedef enum traffic_shaper_submit_e
     kTrafficShaperRefused   /* Caller still owns its unchanged input. */
 } traffic_shaper_submit_t;
 
-/* owner is the actual participant in this line's dispatch. The stable budget
+/* owner and upstream identify the sending slot and physical direction. The stable budget
  * may be shared by both directions. Queues allocate lazily. Packet and
  * datagram costs include the route retained for each queued delivery.
- * yield_ms==0 uses one force-queued continuation per turn; a positive value
+ * yield_ms==0 defers one owner-local continuation per turn; a positive value
  * retains a consumer's historical timer cadence. allocation_charge chooses
  * resident allocation cost rather than splice logical queue geometry. Datagram
  * backlog never originates producer Pause/Resume; explicit consumer pressure
  * still gates output and is propagated to its producer. */
-void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, buffer_budget_t *budget,
+void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, bool upstream, buffer_budget_t *budget,
                        const traffic_shaper_ops_t *ops, void *context, traffic_shaper_mode_t mode, uint32_t yield_ms,
                        bool allocation_charge);
 traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *buffer);
@@ -109,7 +110,7 @@ void                    trafficshaperDrain(traffic_shaper_t *shaper);
 void                    trafficshaperTimerCallback(wtimer_t *timer);
 void                    trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused);
 /* Reuses or resets an existing timer; scheduling refusal is reported without
- * emitting callbacks. delay_ms==0 selects a force-queued continuation. */
+ * emitting callbacks. delay_ms==0 selects owner-local deferral. */
 bool trafficshaperSchedule(traffic_shaper_t *shaper, uint32_t delay_ms);
 /* Owner-worker quiescence detaches every asynchronous root, retaining buffers
  * for the normal owner's subsequent Finish. No callback is emitted. */

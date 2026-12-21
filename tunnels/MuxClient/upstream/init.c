@@ -30,7 +30,7 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
     mux_cid_t new_cid = parent_ls->connection_id + 1;
 
     child_ls->connection_id = new_cid;
-    muxclientJoinConnection(parent_ls, child_ls);
+    muxJoinConnection(parent_ls, child_ls);
     parent_ls->connection_id = new_cid;
 
     child_ls->child_flow.source_starting = true;
@@ -44,7 +44,7 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
     }
     /* Register before the source chooses its first read. Est can publish
      * Data on this child and Resume on the carrier in the same turn. */
-    const bool waiting =
-        tunnelAfterLinkedFeedback(child_l, parent_l, &child_ls->startup, muxclientChildSourceStarted, child_ls);
-    discard waiting; // Quiescence leaves production held until owner drain.
+    child_ls->startup = memoryAllocateZero(sizeof(*child_ls->startup));
+    if (! tunnelAfterLinkedFeedback(child_l, parent_l, child_ls->startup, muxclientChildSourceStarted, child_ls))
+        muxCancelWait(&child_ls->startup); // Quiescence leaves production held until owner drain.
 }

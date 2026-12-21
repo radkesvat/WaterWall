@@ -86,7 +86,7 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
     buffer_pool_t *pool = getWorkerBufferPool(wid);
 
     udpIngressDrop(&ls->udp_ingress, l);
-    wwLwipBridgeCancelCredit(&ls->feedback_credit);
+    wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
     ptcCancelUdpIdleTimer(ls);
     ptcOwnedLineUnregister(ls);
 

@@ -26,9 +26,9 @@ typedef struct tunnel_dispatch_s
     struct tunnel_dispatch_entry_s *head, *tail;
     struct tunnel_dispatch_entry_s *delivering;
     struct list_head                feedback_ready;
+    struct list_head                gates; // Includes receivers whose only backlog is blocked.
     struct tunnel_hop_map_t        *hops;
     struct tunnel_transition_map_t *transitions;
-    struct tunnel_route_map_t      *routes; // Exceptional normal edges, retained through slot cleanup.
     struct line_s                  *aborts;
     wloop_deferred_t                wake;
     size_t                          count;

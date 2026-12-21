@@ -52,7 +52,7 @@ static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tl
     ls->handshake_completed = true;
     if (! ts->handshake_takeover_enabled)
     {
-        return tlsclientDrainPendingPlaintext(t, l, false) ? kTlsClientHandshakeComplete : kTlsClientHandshakeFailed;
+        return tunnelStartupOpen(&ls->startup, NULL) ? kTlsClientHandshakeComplete : kTlsClientHandshakeFailed;
     }
 
     /* The owner can release TLS or take the unread tail. It cannot

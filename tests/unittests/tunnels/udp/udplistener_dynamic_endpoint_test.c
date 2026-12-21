@@ -15,6 +15,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
+#include "fixtures/raw_line.h"
 #include "wloop_internal.h"
 
 #if defined(OS_LINUX)
@@ -359,6 +360,9 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
 
     lineRef(ep->line);
     wio_t                       *endpoint_wio = ep->wio;
+    const int                    fd           = wioGetFD(endpoint_wio);
+    // Keep only the allocation so we can inspect callback detachment after quiescence.
+    wioRef(endpoint_wio);
     const ww_lifecycle_context_t context      = {0};
     udplistenerTunnelOnQuiesceRequest(fixture.listener, &context);
     udplistenerTunnelOnWorkerQuiesce(fixture.listener, 1, &context);
@@ -367,9 +371,10 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
                "worker quiesce did not retain a detached closing endpoint for drain");
     twfRequire(ep->line == fixture.line && lineIsAlive(fixture.line),
                "worker quiesce destroyed the provider-owned line before worker stop");
-    twfRequire(endpoint_wio != NULL && wioIsClosed(endpoint_wio) && wioGetEvents(endpoint_wio) == 0 &&
+    twfRequire(! wioExists(env.loops[1], fd) && wioGetFD(endpoint_wio) == -1 && wioGetEvents(endpoint_wio) == 0 &&
                    weventGetUserdata(endpoint_wio) == NULL && wioGetCallBackRead(endpoint_wio) == NULL,
                "worker quiesce left the dynamic endpoint WIO able to dispatch callbacks");
+    wioUnref(endpoint_wio);
     twfRequireEqualU32(fixture.payload_calls, 1, "worker quiesce allowed a new endpoint payload callback");
 
     udplistenerTunnelOnWorkerStop(fixture.listener, 1, &context);
@@ -743,6 +748,8 @@ static void testDynamicEndpointWorkerShutdownDrainsLiveLine(void)
 
     lineRef(ep->line);
     wio_t                       *endpoint_wio = ep->wio;
+    const int                    fd           = wioGetFD(endpoint_wio);
+    wioRef(endpoint_wio);
     const ww_lifecycle_context_t context      = {0};
     udplistenerTunnelOnQuiesceRequest(fixture.listener, &context);
     udplistenerTunnelOnWorkerQuiesce(fixture.listener, 0, &context);
@@ -752,9 +759,10 @@ static void testDynamicEndpointWorkerShutdownDrainsLiveLine(void)
                "worker quiesce did not detach the endpoint WIO while retaining drain inventory");
     twfRequire(ep->line != NULL && lineIsAlive(ep->line),
                "worker quiesce destroyed a provider-owned line before worker stop");
-    twfRequire(endpoint_wio != NULL && wioIsClosed(endpoint_wio) && wioGetEvents(endpoint_wio) == 0 &&
+    twfRequire(! wioExists(fixture.env.loop, fd) && wioGetFD(endpoint_wio) == -1 && wioGetEvents(endpoint_wio) == 0 &&
                    weventGetUserdata(endpoint_wio) == NULL && wioGetCallBackRead(endpoint_wio) == NULL,
                "worker quiesce left the dynamic endpoint WIO able to dispatch callbacks");
+    wioUnref(endpoint_wio);
     twfRequireEqualU32(
         fixture.accepted_payload_calls, 1, "worker quiesce allowed another dynamic endpoint payload callback");
     twfRequireEqualU32(fixture.accepted_finish_calls, 0, "worker quiesce prematurely finished the provider-owned line");
@@ -853,12 +861,9 @@ static line_t *makeWrongWorkerProtectedLine(void)
     twfRequire(mapping != MAP_FAILED, "failed to allocate wrong-worker guard pages");
 
     line_t *line = (line_t *) (mapping + page_size - line_state_at);
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
     twfRequire(mprotect(mapping + page_size, page_size, PROT_NONE) == 0,
                "failed to protect wrong-worker line state page");
+    testRawLineInit(line, 0);
     return line;
 }
 #endif
@@ -910,7 +915,6 @@ static void retireStaticFixtureSocket(wio_t *io)
 {
     udpsock_t *socket = weventGetUserdata(io);
     weventSetUserData(io, NULL);
-    wioSetCallBackTerminal(io, NULL);
     udpsockRetire(socket);
 }
 
@@ -942,7 +946,7 @@ static void testStaticSpliceRetirement(void)
         local_idle_table_t *tables[2] = {0};
         udpsock_t           socket = {.io = io, .idle_tables = tables, .listener_fd = wioGetFD(io), .owner_slot = &io};
         weventSetUserData(io, &socket);
-        wioSetCallBackTerminal(io, retireStaticFixtureSocket);
+        wioSetCallBackClose(io, retireStaticFixtureSocket);
         sockaddr_u peer;
         sockaddrSetIpAddressPort(&peer, "127.0.0.1", 32001);
         sockaddr_u local;
@@ -1010,9 +1014,10 @@ static void dynamicCloseBeforeQueuedFinish(wevent_t *event)
     udplistener_dynamic_endpoint_t *ep =
         udplistenerFindDynamicEndpoint(fixture->listener, fixture->reentrant_close_handle);
     twfRequire(ep != NULL && ep->line == line, "missing active dynamic association");
-    wio_t *io = ep->wio;
+    const int    fd          = wioGetFD(ep->wio);
+    const size_t checked_out = masterpoolGetCheckedOut(fixture->env.wios_master);
     tunnelPrevDownStreamPayload(fixture->next, line, udpTestSplicePayload(fixture->env.pool));
-    twfRequire(wioIsClosed(io) && wioGetFD(io) >= 0 && weventGetUserdata(io) == NULL &&
+    twfRequire(! wioExists(event->loop, fd) && masterpoolGetCheckedOut(fixture->env.wios_master) + 1 == checked_out &&
                    ! lineTunnelIsAttached(line, fixture->listener) && tunnelDispatchHasFeedback(line) &&
                    udplistenerFindDynamicEndpoint(fixture->listener, fixture->reentrant_close_handle) == NULL &&
                    ! fixture->provider.get_line_info(fixture->listener, line, &(udplistener_dynamic_line_info_t) {0}),
@@ -1133,6 +1138,16 @@ static void testStaticInitPause(bool yield_first)
     sendFiltered(&fixture, &socket);
     twfRequire(fixture.accepted_payload_calls == 1 && fixture.accepted_init_calls == 1,
                "static UDP peer did not accept fresh data after Resume");
+    tunnelBlockUpstreamPayload(fixture.next, line);
+    sendFiltered(&fixture, &socket);
+    sendFiltered(&fixture, &socket);
+    twfRequire(tunnelPayloadPending(line, true) && ! tunnelDispatchHasFeedback(line) && ls->ingress != NULL,
+               "the second datagram crossed a still-parked handoff");
+    tunnelPrevDownStreamPause(fixture.next, line);
+    tunnelPrevDownStreamResume(fixture.next, line);
+    tunnelUnblockUpstreamPayload(fixture.next, line);
+    twfRequire(fixture.accepted_payload_calls == 2 && ls->ingress == NULL,
+               "peer Pause discarded an admitted datagram or released held input");
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(fixture.accepted_finish_calls == 1 && tables[0] == NULL, "peer drain failed");
     twfReleaseObservedLine(line);

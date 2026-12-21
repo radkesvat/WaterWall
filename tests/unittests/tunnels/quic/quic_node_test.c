@@ -1289,6 +1289,45 @@ static void acknowledgeAndSignal(void *userdata)
     }
 }
 
+static void testParkedCarrier(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        est_fixture_t f;
+        setupPeer(&f, client != 0);
+        handshakePeer(&f);
+        line_t   *carrier  = carrierLine(&f);
+        tunnel_t *receiver = client ? f.next : f.prev;
+        (client ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(receiver, carrier);
+        const uint8_t bytes[8192] = {23, 7};
+        sendApplicationBytes(&f, bytes, sizeof(bytes));
+        const uint64_t deadline = ww_quic_now_us() + 1000000;
+        while (! tunnelPayloadPending(carrier, client != 0) && ww_quic_now_us() < deadline)
+        {
+            stepPeer(&f);
+            wwSleepMS(1);
+        }
+        twfRequire(tunnelPayloadPending(carrier, client != 0) && ! tunnelDispatchHasFeedback(carrier),
+                   "QUIC did not park a datagram");
+        carrierSignal(&f, client != 0, true);
+        carrierSignal(&f, client != 0, false);
+        twfRequire(f.pause_count == 1 && resume_count == 0, "QUIC released a producer before its carrier handoff");
+        (client ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(receiver, carrier);
+        while (peer.length < sizeof(bytes) && ww_quic_now_us() < deadline)
+        {
+            stepPeer(&f);
+            wwSleepMS(1);
+        }
+        twfRequire(peer.length == sizeof(bytes) && memoryCompare(peer.bytes, bytes, sizeof(bytes)) == 0 &&
+                       resume_count == 1,
+                   "unblocked QUIC output stalled or changed stream order");
+        abortCarrier(&f);
+        destroyPeer(&f);
+    }
+}
+
 static void testCarrierPauseWithAck(void)
 {
     for (unsigned client = 0; client < 2; ++client)
@@ -1839,6 +1878,7 @@ int main(void)
     TEST_RUN_CASE(testCooperativeResourcePressure);
     TEST_RUN_CASE(testCarrierFlowUnderPressure);
     TEST_RUN_CASE(testCarrierPauseWithAck);
+    TEST_RUN_CASE(testParkedCarrier);
     TEST_RUN_CASE(testReliableFinalReply);
     TEST_RUN_CASE(testPeerFinish);
     TEST_RUN_CASE(testPausedCarrierDrain);

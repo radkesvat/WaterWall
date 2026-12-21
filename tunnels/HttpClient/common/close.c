@@ -75,11 +75,8 @@ static void detachApplication(httpclient_lstate_t *ls)
  * the upload. This runs from the application or carrier callback. */
 static void releaseApplicationRead(httpclient_lstate_t *ls)
 {
-    if (ls->application_read_paused)
-    {
-        ls->application_read_paused = false;
-        tunnelNextUpStreamResume(ls->tunnel, ls->line);
-    }
+    if (ls->receive.paused)
+        httpclientReadPressure(ls->tunnel, ls->line, false);
 }
 
 void httpclientApplicationFinish(tunnel_t *t, line_t *application)

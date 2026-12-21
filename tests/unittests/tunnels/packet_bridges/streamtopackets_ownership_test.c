@@ -9,7 +9,9 @@
  * CTest: waterwall.streamtopackets_ownership_unit
  * Organization: Source admission, generation replacement and rendezvous selection use one registry
  * fixture with controlled worker-message settlement. Selection and eviction cases check the same
- * borrowed-line inventory.
+ * borrowed-line inventory. caseConcurrentSelectionAndClose binds a second thread to worker 1.
+ * The target-only barrier puts selection under the registry read lock alongside worker 0's
+ * creator close. ThreadSanitizer can then detect an owner-state read by the foreign retain.
  */
 /*
  * StreamToPackets active-source ownership and per-flow return-line selection.
@@ -660,16 +662,27 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
 
     streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
     ts->sensitive_mode           = true;
+    tunnelBlockDownstreamPayload(g_fixture.prev, carrier);
     feedHeartbeat(carrier, kSensitivePingByte);
     carrier->routing_context.peer_source_port = 6000;
+    pumpAllWorkers();
+    twfRequire(! tunnelPayloadPending(carrier, false) && ! wloopDeferPending(&ls->read_input.wake) &&
+                   ls->read_input.ready != NULL,
+               "Pong left the parser or polled a blocked carrier");
+    tunnelUnblockDownstreamPayload(g_fixture.prev, carrier);
     pumpAllWorkers();
     twfRequire(g_last_prev_was_pong && g_last_prev_port == 5002 && carrier->routing_context.peer_source_port == 6000,
                "a delayed heartbeat did not reply on its input route");
 
     resetObservations();
     lineRef(carrier);
+    tunnelBlockDownstreamPayload(g_fixture.prev, carrier);
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, local);
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, foreign);
+    feedHeartbeat(carrier, kSensitivePingByte);
+    pumpAllWorkers();
+    twfRequire(tunnelFeedbackPending(&ls->writer.writable) && tunnelFeedbackPending(&ls->writer.pong),
+               "blocked carrier did not hold both the selected returns and Pong");
     closeStreamLine(carrier);
     pumpAllWorkers();
     twfRequire(g_prev_payload_count == 0 && g_prev_finish_count == 0, "a late write revived a retired carrier");
@@ -721,7 +734,7 @@ static void pauseFirstSelectedWrite(tunnel_t *t, line_t *line, sbuf_t *buf)
                "queued carrier Pause interrupted the first selected write");
 }
 
-static void casePauseDuringSelectedDrain(void)
+static void casePauseDuringSelectedDrain(bool blocked)
 {
     twfSetCase("selected return drain stops before a queued carrier Pause");
     tosResetProcessApi(true);
@@ -731,10 +744,19 @@ static void casePauseDuringSelectedDrain(void)
     validateLine(carrier, port);
     resetObservations();
     g_fixture.prev->fnPayloadD = pauseFirstSelectedWrite;
+    if (blocked)
+        tunnelBlockDownstreamPayload(g_fixture.prev, carrier);
     for (unsigned i = 0; i < 3; i++)
         feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
     pumpAllWorkers();
     const streamtopackets_lstate_t *ls = lineGetState(carrier, g_fixture.s2p);
+    if (blocked)
+    {
+        twfRequire(bufferqueueGetEntryCount(&ls->writer.pending) == 3 && ! wloopDeferPending(&ls->writer.wake),
+                   "a blocked carrier lost selected writes or caused polling");
+        tunnelUnblockDownstreamPayload(g_fixture.prev, carrier);
+        pumpAllWorkers();
+    }
     twfRequire(g_prev_payload_count == 1 && ls->write_paused && ! bufferqueueGetEntryCount(&ls->writer.pending),
                "selected returns escaped through queued pressure");
     g_fixture.prev->fnPayloadD = recordPrevPayload;
@@ -1237,6 +1259,30 @@ static void caseNaturalFinishBetweenEvictionPosts(void)
     fixtureTeardown();
 }
 
+static void requireStaleWriteDropped(streamtopackets_selected_line_t *selected, wid_t sender)
+{
+    resetObservations();
+    const wid_t previous = tosSetCurrentWorker(sender);
+    sbuf_t     *stale    = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
+    sbufSetLength(stale, kTestPacketLength);
+    buildIpv4(sbufGetMutablePtr(stale), 0xC0000201U, 443, 0x0A000001U, 40000);
+
+    streamtopacketsQueueSelectedWrite(g_fixture.s2p, selected, stale);
+    discard tosSetCurrentWorker(previous);
+    pumpAllWorkers();
+
+    twfRequireEqualU32(g_prev_payload_count, 0, "a write from a cleared generation must not be delivered");
+
+    /*
+     * Membership rather than a recycle delta: queueing a worker message also wakes
+     * the target loop, and that wakeup read borrows a pooled buffer of its own in
+     * debug builds. The ledger still fails hard on a second recycle of this exact
+     * buffer, and the leak check below covers the opposite mistake.
+     */
+    twfRequire(twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, stale),
+               "the stale write did not release its buffer");
+}
+
 static void caseFinalLineFinishClearsSelection(void)
 {
     twfSetCase("the last active line's finish clears selection and stales queued work");
@@ -1273,24 +1319,7 @@ static void caseFinalLineFinishClearsSelection(void)
     closeStreamLine(a2);
     twfRequire(! lineIsAlive(a2), "natural Finish left the selected stream alive");
 
-    resetObservations();
-    sbuf_t *stale = bufferpoolGetSmallBuffer(getWorkerBufferPool(0));
-    sbufSetLength(stale, kTestPacketLength);
-    buildIpv4(sbufGetMutablePtr(stale), 0xC0000201U, 443, 0x0A000001U, 40000);
-
-    streamtopacketsQueueSelectedWrite(g_fixture.s2p, &selected, stale);
-    pumpAllWorkers();
-
-    twfRequireEqualU32(g_prev_payload_count, 0, "a write from a cleared generation must not be delivered");
-
-    /*
-     * Membership rather than a recycle delta: queueing a worker message also wakes
-     * the target loop, and that wakeup read borrows a pooled buffer of its own in
-     * debug builds. The ledger still fails hard on a second recycle of this exact
-     * buffer, and the leak check below covers the opposite mistake.
-     */
-    twfRequire(twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, stale),
-               "the stale write did not release its buffer");
+    requireStaleWriteDropped(&selected, 0);
 
     // Selection now finds nothing at all.
     twfRequire(! streamtopacketsSelectReturnLine(g_fixture.s2p, flow, &selected),
@@ -1303,6 +1332,85 @@ static void caseFinalLineFinishClearsSelection(void)
     twfRequireNoLeakedBuffers();
 
     twfReleaseObservedLine(a2);
+    fixtureTeardown();
+}
+
+// Set before thread creation and cleared after join. Both workers leave
+// the barrier before either operation has to wait for the other to finish.
+static atomic_uint *g_selection_barrier;
+
+static void awaitSelectionAndClose(void)
+{
+    const uint64_t deadline = getHRTimeUs() + UINT64_C(5000000);
+    atomicIncExplicit(g_selection_barrier, memory_order_acq_rel);
+    while (atomicLoadExplicit(g_selection_barrier, memory_order_acquire) != 2)
+    {
+        twfRequire(getHRTimeUs() < deadline, "timed out waiting for selection and creator close");
+        YIELD_THREAD();
+    }
+}
+
+void streamtopacketsBeforeRetainTestSeam(void);
+void streamtopacketsBeforeRetainTestSeam(void)
+{
+    if (g_selection_barrier != NULL)
+    {
+        twfRequire(currentThreadOwnsWorker(1), "selection ran on the wrong worker");
+        awaitSelectionAndClose();
+    }
+}
+
+static WTHREAD_ROUTINE(selectReturnLineOnWorker)
+{
+    workerBindCurrentThread(getWorker(1));
+    const uint64_t flow = flowHashOf(0xC0000201U, 443, 0x0A000001U, 40000);
+    twfRequire(streamtopacketsSelectReturnLine(g_fixture.s2p, flow, userdata), "lost the carrier during selection");
+    workerUnbindCurrentThread();
+    return 0;
+}
+
+static void caseConcurrentSelectionAndClose(void)
+{
+    twfSetCase("a foreign selection retains the allocation while its creator retires");
+    tosResetProcessApi(true);
+    fixtureSetup();
+    line_t *carrier = openStreamLine("10.0.0.1", 0);
+    validateLine(carrier, 40000);
+    const uint64_t generation = lineGeneration(carrier);
+    twfRequire(generation != 0 && lineTunnelIsAttached(carrier, g_fixture.prev) &&
+                   lineTunnelIsAttached(carrier, g_fixture.s2p) &&
+                   g_fixture.prev->chain_index / kTunnelMaskWordBits ==
+                       g_fixture.s2p->chain_index / kTunnelMaskWordBits,
+               "creator and active carrier must share a participation word");
+    lineRef(carrier);
+
+    streamtopackets_selected_line_t selected = {0};
+    atomic_uint                     arrivals;
+    atomic_init(&arrivals, 0);
+    g_selection_barrier = &arrivals;
+    wthread_t selector;
+    twfRequire(threadCreate(&selector, selectReturnLineOnWorker, &selected) == kWThreadErrorNone,
+               "could not start the return-line selector");
+    // The creator clears its bit before the bridge takes the write lock
+    // in Finish. Neither that clear nor the retain orders the other.
+    awaitSelectionAndClose();
+    tunnelCloseFrom(g_fixture.prev, carrier, NULL);
+    twfRequire(threadJoin(selector) == 0, "could not join the return-line selector");
+    g_selection_barrier = NULL;
+
+    twfRequire(selected.line == carrier && selected.wid == 0 && selected.generation == generation &&
+                   ! lineIsAlive(carrier),
+               "selection lost the retired carrier or prolonged its logical life");
+    twfRequireEqualU32(twfLineRefCount(carrier), 2, "expected only selection and observation references");
+    line_t *replacement = openStreamLine("10.0.0.1", 0);
+    validateLine(replacement, 40000);
+    twfRequire(lineGeneration(replacement) > generation, "the replacement reused the retired generation");
+    requireStaleWriteDropped(&selected, 1);
+    twfReleaseObservedLine(carrier);
+    twfRequire(lineIsActive(replacement), "the stale write retired the replacement");
+    closeStreamLine(replacement);
+    twfRequireNoLeakedBuffers();
+    tosRequireNoProcessApiCall();
     fixtureTeardown();
 }
 
@@ -1737,7 +1845,8 @@ int main(void)
     caseDelayedReturnPressureRoutesAndClose();
     caseTakeoverCancelsUnpublishedTraffic();
     caseSelectedWriteChargeLimit();
-    casePauseDuringSelectedDrain();
+    casePauseDuringSelectedDrain(false);
+    casePauseDuringSelectedDrain(true);
     caseCandidateIsNotSelectable();
     caseFirstValidLineEstablishesTheSource();
     caseSameSourceLinesJoinOneGeneration();
@@ -1755,6 +1864,7 @@ int main(void)
     caseHeartbeatsEstablishAndTakeOverOwnership();
     caseHeartbeatOwnerCloseDuringPongClearsParser();
     caseFinalLineFinishClearsSelection();
+    caseConcurrentSelectionAndClose();
     caseAnonymousLinesShareOneIdentity();
 
     printf("streamtopackets_ownership_test: all cases passed\n");

@@ -1,5 +1,6 @@
 /* Owner/foreign identity predicates, worker-local pools, resolver/API refusal and exact-exit accessor death cases.
  * CTest: waterwall.worker_context_helpers_unit; see the driver for ordering and CLI. */
+#include "fixtures/raw_line.h"
 #include "worker_fixture.h"
 
 void testAccessorsOnOwningWorker(void)
@@ -217,16 +218,16 @@ void testLineResolverRejectsForeignCallers(void)
 {
     // A line owned by worker 1, queried from worker 0: rejected before the
     // line is even referenced, so a failed call cannot leak a line reference.
-    line_t foreign_line = {.wid = 1, .alive = true};
-    atomicStoreU32Relaxed(&foreign_line.refc, 1);
+    line_t foreign_line;
+    testRawLineInit(&foreign_line, 1);
 
     require(lineResolveDomainAsync(&foreign_line, "example.invalid", probeLineDnsResult, NULL, NULL) ==
                 ARES_ENOTINITIALIZED,
             "line resolver accepted a foreign worker");
     require(atomicLoadU32Relaxed(&foreign_line.refc) == 1, "rejected line resolve leaked a line reference");
 
-    line_t unregistered_line = {.wid = (wid_t) (getWorkersCount()), .alive = true};
-    atomicStoreU32Relaxed(&unregistered_line.refc, 1);
+    line_t unregistered_line;
+    testRawLineInit(&unregistered_line, getWorkersCount());
     require(lineResolveDomainAsync(&unregistered_line, "example.invalid", probeLineDnsResult, NULL, NULL) ==
                 ARES_ENOTINITIALIZED,
             "line resolver accepted a line owned by the out-of-range identity");

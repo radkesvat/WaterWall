@@ -146,6 +146,16 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
         preconnectclientRecordFailure(pool);
     }
 
+    tunnelCancelFeedback(&spare->delivery);
+    if (origin == kPreConnectClientCloseFromNext && spare->handing_off && ! carrier->aborting && ! spare->read_paused &&
+        lineCanStartWork(application, t))
+    {
+        // Ready server-first data precedes Finish. A blocked receiver
+        // cancels its own remainder. No future callback owns this queue.
+        while (bufferqueueGetEntryCount(&spare->pending_payloads) &&
+               tunnelPayloadFits(application, false, bufferqueueFront(&spare->pending_payloads)))
+            tunnelPrevDownStreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
+    }
     bufferqueueDestroy(&spare->pending_payloads);
     bufferbudgetAssertEmpty(&spare->pending_budget);
     /* Unlink the pair before any notification. A queued Finish can win

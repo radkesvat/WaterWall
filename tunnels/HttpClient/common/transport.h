@@ -23,3 +23,4 @@ bool httpclientShouldSkipExtraHeader(const char *name, bool upgrade, bool websoc
 bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t len);
 bool httpclientSendRawUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 bool httpclientForwardDownstreamPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
+line_t *httpclientDownstreamTargetLine(httpclient_lstate_t *ls, line_t *fallback);

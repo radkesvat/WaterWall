@@ -446,6 +446,21 @@ static void caseInitialCongestionWindow(unsigned direction)
     teardown();
 }
 
+enum
+{
+    kDirectFlightBytes = 3U * 1024 * 1024
+};
+
+static void sendBothFlights(void *user)
+{
+    endpoint_t *ep = user;
+    /* Each test input deliberately exceeds ordinary queue capacity.
+     * Admit both inline before either peer's feedback can occupy the
+     * opposite service line and force the second input into dispatch. */
+    sendBytes(ep, 0, kDirectFlightBytes);
+    sendBytes(ep, 1, kDirectFlightBytes);
+}
+
 static void caseDefaultBidirectionalFlight(bool fec, unsigned mtu)
 {
     testCaseSet("simultaneous direct transfers fit the nested input budget with default windows");
@@ -458,14 +473,12 @@ static void caseDefaultBidirectionalFlight(bool fec, unsigned mtu)
     sendBytes(ep, 0, 1);
     sendBytes(ep, 1, 1);
     pump(50);
-    const size_t size = 3U * 1024 * 1024;
-    sendBytes(ep, 0, size);
-    sendBytes(ep, 1, size);
+    wloopInvokeNormalCallback(getWorkerLoop(0), sendBothFlights, ep);
     require(wloopDeferPending(&getWorker(0)->dispatch.wake) && lineIsAlive(ep->app) && lineIsAlive(ep->service),
             "large simultaneous submissions did not leave an admitted worker backlog");
     pump(1000);
-    require(lineIsAlive(ep->app) && lineIsAlive(ep->service) && ep->received[0] == size + 1 &&
-                ep->received[1] == size + 1,
+    require(lineIsAlive(ep->app) && lineIsAlive(ep->service) && ep->received[0] == kDirectFlightBytes + 1 &&
+                ep->received[1] == kDirectFlightBytes + 1,
             "bidirectional traffic exhausted nested input or stalled");
     teardown();
 }

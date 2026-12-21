@@ -1,4 +1,5 @@
 #include "tunnel_dispatch.h"
+#include "buffer_budget.h"
 #include "line.h"
 #include "loggers/internal_logger.h"
 #include "tunnel_admission.h"
@@ -45,6 +46,7 @@ typedef struct tunnel_dispatch_entry_s
     tunnel_t                       *sender;
     sbuf_t                         *payload;
     tunnel_payload_delivery_t       delivery;
+    buffer_budget_cost_t            cost;
     uint64_t                        payload_time_ms;
     tunnel_flow_kind_t              kind;
     bool                            upstream;
@@ -53,9 +55,65 @@ typedef struct tunnel_dispatch_entry_s
     bool                            packet_reply;
     bool                            has_route;
     bool                            replay;
+    bool                            resuming;
     TunnelRouteReconcile            reconcile;
     routing_context_t               route[]; // Only queued datagrams and packets need a copy.
 } tunnel_dispatch_entry_t;
+
+/* A gate parks the original FIFO records, including routes and reversible
+ * grants. A ready gate releases one record after each feedback boundary. */
+typedef struct tunnel_payload_gate_s
+{
+    struct tunnel_payload_gate_s *next;
+    struct list_node              inventory;
+    line_t                       *line;
+    tunnel_t                     *target;
+    tunnel_dispatch_entry_t      *head, *tail, *finish;
+    tunnel_feedback_t             wake;
+    bool                          upstream, blocked;
+} tunnel_payload_gate_t;
+
+typedef struct tunnel_payload_state_s
+{
+    buffer_budget_t        budget[2];
+    tunnel_payload_gate_t *gates;
+    size_t                 parked;
+} tunnel_payload_state_t;
+
+static const buffer_budget_cost_t payloadLimits = {2U << 20, 8U << 20};
+
+static tunnel_payload_state_t *payloadState(line_t *line)
+{
+    if (line->payloads == NULL)
+    {
+        line->payloads = memoryAllocateZero(sizeof(*line->payloads));
+        bufferbudgetInit(&line->payloads->budget[0], payloadLimits);
+        bufferbudgetInit(&line->payloads->budget[1], payloadLimits);
+    }
+    return line->payloads;
+}
+
+static void releasePayloadState(line_t *line)
+{
+    tunnel_payload_state_t *state = line->payloads;
+    if (state->gates == NULL && ! state->budget[0].used.charge && ! state->budget[1].used.charge)
+    {
+        assert(state->parked == 0);
+        memoryFree(state);
+        line->payloads = NULL;
+    }
+}
+
+static tunnel_payload_gate_t *payloadGate(const line_t *line, const tunnel_t *target, bool upstream)
+{
+    if (line->payloads != NULL)
+        for (tunnel_payload_gate_t *gate = line->payloads->gates; gate != NULL; gate = gate->next)
+            if (gate->target == target && gate->upstream == upstream)
+                return gate;
+    return NULL;
+}
+
+static void retireGates(line_t *line, const tunnel_t *target, bool transparent);
 
 typedef struct tunnel_hop_key_s
 {
@@ -97,9 +155,8 @@ static size_t hashHop(const tunnel_hop_key_t *key)
 #define i_hash hashHop
 #include "stc/hmap.h"
 
-/* Most lines need no route storage. A branch or merge has at most one
- * exceptional edge per adjacent pair in the path. Do not retain a pointer
- * into this map across callbacks: another line can grow the table. */
+/* Only a branch or merge needs extra route storage. Keep its first
+ * exceptional edge with the tail so a single choice needs one allocation. */
 typedef struct tunnel_edge_s
 {
     tunnel_t             *from, *to;
@@ -109,13 +166,8 @@ typedef struct tunnel_edge_s
 typedef struct tunnel_route_s
 {
     tunnel_t      *tail;
-    tunnel_edge_t *edges;
+    tunnel_edge_t  first;
 } tunnel_route_t;
-
-#define i_type tunnel_route_map_t
-#define i_key  line_t *
-#define i_val  tunnel_route_t
-#include "stc/hmap.h"
 
 static tunnel_hop_key_t hopKey(const line_t *line, const tunnel_t *target, bool upstream)
 {
@@ -140,34 +192,35 @@ static worker_t *dispatchWorker(const line_t *line)
     return worker;
 }
 
-static tunnel_t *lineNeighbor(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *self, bool upstream)
+static tunnel_t *lineNeighbor(const line_t *line, tunnel_t *self, bool upstream)
 {
-    if (! upstream && self == line->dispatch_owner)
+    if (! upstream && self == line->creator)
         return NULL;
-    if (line->has_selected_edges)
+    const tunnel_route_t *route = line->selected_route;
+    if (route != NULL)
     {
         /* The configured next at the end of a chosen path may lead
          * back into it. Only a successful Init extends that path. */
-        const tunnel_route_t *route = &tunnel_route_map_t_get(dispatch->routes, line)->second;
         if (upstream && self == route->tail)
             return NULL;
-        for (const tunnel_edge_t *edge = route->edges; edge != NULL; edge = edge->next)
+        for (const tunnel_edge_t *edge = &route->first; edge != NULL; edge = edge->next)
         {
             if (upstream ? edge->from == self : edge->to == self)
                 return upstream ? edge->to : edge->from;
         }
     }
     /* A nonreciprocal hop exists only after selection. */
-    if (upstream && (self->next == line->dispatch_owner || (self->next != NULL && self->next->prev != self)))
+    if (upstream && (self->next == line->creator || (self->next != NULL && self->next->prev != self)))
         return NULL;
     return upstream ? self->next : self->prev;
 }
 
 static bool neighborAttached(tunnel_t *self, line_t *line, bool upstream)
 {
-    if (! lineIsAlive(line) || line->aborting || (! upstream && self == line->dispatch_owner))
+    discard dispatchWorker(line);
+    if (line->aborting)
         return false;
-    tunnel_t *neighbor = lineNeighbor(&dispatchWorker(line)->dispatch, line, self, upstream);
+    tunnel_t *neighbor = lineNeighbor(line, self, upstream);
     return neighbor != NULL && lineTunnelIsAttached(line, neighbor);
 }
 
@@ -179,14 +232,14 @@ static bool freshSlot(const line_t *line, const tunnel_t *t)
 /* Selection fixes the route before the call can queue or enter a callback.
  * Only actual delivery attaches the destination. A pending Init already
  * reserves the single open end, even if it is the default branch. */
-static bool selectEdge(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *from, tunnel_t *to)
+static bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
 {
     if (from == NULL || to == NULL || line->init_queued)
         return false;
 
     /* Slot numbers are only meaningful inside one finalized chain. This
      * includes resolved Init on an otherwise ordinary reciprocal pair. */
-    tunnel_chain_t *chain = line->dispatch_owner->chain;
+    tunnel_chain_t *chain = line->creator->chain;
     if (UNLIKELY(chain == NULL || ! chain->finalized || from->chain != chain || to->chain != chain ||
                  line->pools != chain->line_pools))
     {
@@ -197,69 +250,56 @@ static bool selectEdge(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *from
         return false;
 
     const bool      ordinary = from->next == to && to->prev == from;
-    tunnel_route_t *route;
-    if (line->has_selected_edges)
+    tunnel_route_t *route    = line->selected_route;
+    if (route == NULL)
     {
-        route = &tunnel_route_map_t_get_mut(dispatch->routes, line)->second;
-        if (route->tail != from)
-            return false;
-    }
-    else
-    {
-        tunnel_t *next = lineNeighbor(dispatch, line, from, true);
+        if (ordinary)
+            return true; // The default successor is the fresh target checked above.
+        tunnel_t *next = lineNeighbor(line, from, true);
         if (next != NULL && ! freshSlot(line, next))
             return false;
-        if (ordinary)
-            return true;
-        if (dispatch->routes == NULL)
-            dispatch->routes = memoryAllocateZero(sizeof(*dispatch->routes));
-        route                    = &tunnel_route_map_t_insert(dispatch->routes, line, (tunnel_route_t) {0}).ref->second;
-        line->has_selected_edges = true;
+
+        route                = memoryAllocate(sizeof(*route));
+        *route               = (tunnel_route_t) {.tail = to, .first = {.from = from, .to = to}};
+        line->selected_route = route;
+        return true;
     }
+
+    if (route->tail != from)
+        return false;
     route->tail = to;
     if (! ordinary)
     {
         tunnel_edge_t *edge = memoryAllocate(sizeof(*edge));
-        *edge               = (tunnel_edge_t) {.from = from, .to = to, .next = route->edges};
-        route->edges        = edge;
+        *edge               = (tunnel_edge_t) {.from = from, .to = to, .next = route->first.next};
+        route->first.next   = edge;
     }
     return true;
 }
 
 static void releaseRoute(line_t *line)
 {
-    tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
-    tunnel_edge_t     *edge     = tunnel_route_map_t_get(dispatch->routes, line)->second.edges;
-    tunnel_route_map_t_erase(dispatch->routes, line);
+    tunnel_edge_t *edge = line->selected_route->first.next;
     while (edge != NULL)
     {
         tunnel_edge_t *next = edge->next;
         memoryFree(edge);
         edge = next;
     }
-    if (tunnel_route_map_t_is_empty(dispatch->routes))
-    {
-        tunnel_route_map_t_drop(dispatch->routes);
-        memoryFree(dispatch->routes);
-        dispatch->routes = NULL;
-    }
-    line->has_selected_edges = false;
+    memoryFree(line->selected_route);
+    line->selected_route = NULL;
 }
 
-static bool hasParticipants(const line_t *line)
+/* Only creator registration and delivered Init may attach a fresh slot.
+ * Retirement leaves the protocol disabled for the rest of this lifetime. */
+static bool lineRegisterParticipant(line_t *line, const tunnel_t *t)
 {
-    for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
-        if (line->live_tunnels_mask[i] != 0)
-            return true;
-    return false;
-}
-
-void lineRegisterParticipant(line_t *line, const tunnel_t *t)
-{
-    assert(lineIsAlive(line) && ! line->aborting && lineIsOnCurrentWorker(line) && line->dispatch_owner != NULL);
-    assert(t->chain_index < kMaxChainLen && ! lineTunnelIsAttached(line, t) && tunnelIsActiveForLine(t, line));
+    assert(lineIsOnCurrentWorker(line) && line->creator != NULL && ! line->aborting);
+    if (! freshSlot(line, t))
+        return false;
     uint16_t index = t->chain_index;
-    line->live_tunnels_mask[index / kTunnelMaskWordBits] |= UINT64_C(1) << (index % kTunnelMaskWordBits);
+    line->attached_tunnels_mask[index / kTunnelMaskWordBits] |= UINT64_C(1) << (index % kTunnelMaskWordBits);
+    return true;
 }
 
 static void disableProtocol(line_t *line, const tunnel_t *t)
@@ -275,47 +315,59 @@ static void retireParticipant(line_t *line, const tunnel_t *t)
     /* A retired slot must remain distinct from one still waiting for Init. */
     disableProtocol(line, t);
     uint16_t index = t->chain_index;
-    line->live_tunnels_mask[index / kTunnelMaskWordBits] &= ~(UINT64_C(1) << (index % kTunnelMaskWordBits));
+    line->attached_tunnels_mask[index / kTunnelMaskWordBits] &= ~(UINT64_C(1) << (index % kTunnelMaskWordBits));
+    if (line->payloads != NULL)
+        retireGates(line, t, false);
 }
 
 void lineRegisterCreator(line_t *line, tunnel_t *owner)
 {
     discard dispatchWorker(line);
-    assert(lineIsAlive(line) && ! line->is_packet_line);
-    assert(owner != NULL && line->dispatch_owner == NULL && ! hasParticipants(line));
-    line->dispatch_owner = owner;
-    lineRegisterParticipant(line, owner);
-}
-
-void lineValidateDispatchRelease(const line_t *line)
-{
-    if (UNLIKELY(line->dispatch_depth != 0 || hasParticipants(line)))
+    if (UNLIKELY(owner == NULL || line->is_packet_line || line->creator != NULL || line->lifetime_holds != 1 ||
+                 lineHasParticipants(line)))
     {
-        LOGF("Directional line released with live participants or active callbacks");
+        LOGF("Normal creator registration requires an unused allocation with its initial hold");
         abortProgramNow(1);
     }
+
+    /* Transfer the allocation hold to the creator without a gap in
+     * logical life or any change to the physical reference count. */
+    line->creator = owner;
+    if (UNLIKELY(! lineRegisterParticipant(line, owner)))
+    {
+        LOGF("Normal creator registration requires a fresh slot");
+        abortProgramNow(1);
+    }
+    --line->lifetime_holds;
 }
 
-/* While the creator is attached there is no need to inspect the rest
- * of the live mask. Queued references can outlive logical death. */
-static void releaseIfRetired(line_t *line)
+static void enterLine(line_t *line)
 {
-    if (line->dispatch_depth == 0 && line->dispatch_owner != NULL &&
-        ! lineTunnelIsAttached(line, line->dispatch_owner) && ! hasParticipants(line))
+    if (UNLIKELY(line->lifetime_holds == UINT16_MAX))
     {
-        if (line->has_selected_edges)
-            releaseRoute(line);
-        lineDestroy(line);
+        LOGF("Line lifetime hold count overflow");
+        abortProgramNow(1);
     }
+    ++line->lifetime_holds;
 }
 
 static void leaveLine(line_t *line)
 {
-    assert(line->dispatch_depth != 0);
-    --line->dispatch_depth;
-    if (line->dispatch_depth == 0 && linePendingDispatchCount(line) == 0)
-        line->has_retiring_slots = false;
-    releaseIfRetired(line);
+    if (UNLIKELY(line->lifetime_holds == 0 || (line->is_packet_line && line->lifetime_holds == 1)))
+    {
+        LOGF("Missing temporary line lifetime hold on dispatch exit");
+        abortProgramNow(1);
+    }
+    if (--line->lifetime_holds != 0)
+        return;
+    if (lineHasParticipants(line))
+        return;
+
+    /* Only the last operation on a fully retired normal line releases
+     * its initial reference. Stale FIFO entries keep their own reference. */
+    if (line->selected_route != NULL)
+        releaseRoute(line);
+    lineUnref(line);
 }
 
 static tunnel_dispatch_frame_t *activeFrame(const tunnel_dispatch_t *dispatch, const line_t *line,
@@ -409,10 +461,8 @@ static void bypassPacket(tunnel_t *t, line_t *line)
         abortProgramNow(1);
     }
     assert(t != NULL && lineIsAlive(line) && t->prev != NULL && t->next != NULL);
-    if (linePendingDispatchCount(line) != 0 && tunnelIsActiveForLine(t, line) &&
-        activeFrame(&worker->dispatch, line, t) == NULL)
-        mergePacketBypass(&worker->dispatch, line, t);
     disableProtocol(line, t);
+    mergePacketBypass(&worker->dispatch, line, t);
 }
 
 /* A normal receiver never moves. Even after protocol cleanup it remains
@@ -429,6 +479,62 @@ bool tunnelDispatchHasFeedback(const line_t *line)
 {
     discard dispatchWorker(line);
     return linePendingDispatchCount(line) != 0;
+}
+
+static bool isDatagram(const line_t *line)
+{
+    return (addresscontextGetTransportOffer(&line->routing_context.dest_ctx) & kAddressContextTransportUdp) != 0;
+}
+
+static bool payloadCost(const line_t *line, const sbuf_t *buf, bool snapshot, buffer_budget_cost_t *cost)
+{
+    *cost = bufferbudgetGetCost(buf);
+    if (snapshot)
+    {
+        const size_t metadata = sizeof(tunnel_dispatch_entry_t) + routingcontextSnapshotCharge(&line->routing_context);
+        if (cost->charge > SIZE_MAX - metadata)
+            return false;
+        cost->charge += metadata;
+    }
+    return true;
+}
+
+static bool fitsQueue(const line_t *line, bool upstream, const sbuf_t *buf, bool snapshot)
+{
+    buffer_budget_t probe =
+        line->payloads == NULL ? (buffer_budget_t) {.limits = payloadLimits} : line->payloads->budget[upstream];
+    buffer_budget_cost_t cost;
+    return payloadCost(line, buf, snapshot, &cost) && bufferbudgetTryAcquire(&probe, cost);
+}
+
+bool tunnelPayloadFits(const line_t *line, bool upstream, const sbuf_t *buf)
+{
+    discard dispatchWorker(line);
+    assert(! line->is_packet_line);
+    return fitsQueue(line, upstream, buf, isDatagram(line));
+}
+
+bool tunnelPayloadPending(const line_t *line, bool upstream)
+{
+    discard dispatchWorker(line);
+    return line->payloads != NULL && line->payloads->budget[upstream].used.charge != 0;
+}
+
+bool tunnelPayloadShouldYield(const line_t *line, bool upstream)
+{
+    discard dispatchWorker(line);
+    assert(! line->is_packet_line);
+    if (line->payloads == NULL)
+        return false;
+    const buffer_budget_cost_t used = line->payloads->budget[upstream].used;
+    return used.bytes >= kTunnelPayloadHandoff || used.charge >= payloadLimits.charge / 2;
+}
+
+bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
+{
+    discard                      dispatchWorker(line);
+    const tunnel_payload_gate_t *gate = payloadGate(line, self, upstream);
+    return gate != NULL && (gate->head != NULL || gate->finish != NULL);
 }
 
 bool tunnelDispatchCanStartBatch(const line_t *line)
@@ -502,10 +608,9 @@ static bool deliver(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line, 
         {
             /* An earlier Finish may have retired the predecessor or this
              * receiver. A transparent predecessor still forwards here. */
-            tunnel_t *prev = lineNeighbor(dispatch, line, target, false);
-            if (prev == NULL || ! lineTunnelIsAttached(line, prev) || ! freshSlot(line, target))
+            tunnel_t *prev = lineNeighbor(line, target, false);
+            if (prev == NULL || ! lineTunnelIsAttached(line, prev) || ! lineRegisterParticipant(line, target))
                 return false;
-            lineRegisterParticipant(line, target);
         }
         else if (! lineTunnelIsAttached(line, target))
         {
@@ -528,13 +633,12 @@ static bool deliver(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line, 
            (frame.parent->line == line && frame.parent->upstream == upstream && ! frame.parent->cleaning));
     frame.replay     = replay;
     dispatch->active = &frame;
-    ++line->dispatch_depth;
+    enterLine(line);
     if (finish)
     {
         /* An earlier received Finish already owns this cleanup. Its later
          * notification will only retire its FIFO position. */
         discard takeTransition(dispatch, line, target);
-        line->has_retiring_slots = true;
     }
     if (delivery != NULL && ! delivery->commit(delivery->context))
     {
@@ -546,22 +650,17 @@ static bool deliver(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line, 
     if (admitted != NULL)
         *admitted = true;
     invokeFlow(&frame, payload);
-    if (line->is_packet_line && linePendingDispatchCount(line) != 0 && ! tunnelIsActiveForLine(target, line))
-        mergePacketBypass(dispatch, line, target);
     dispatch->active = frame.parent;
+    if (line->is_packet_line && ! tunnelIsActiveForLine(target, line))
+        mergePacketBypass(dispatch, line, target);
     if (finish)
         retireParticipant(line, target);
-    if (UNLIKELY(! lineIsAlive(line)))
-    {
-        LOGF("A tunnel destroyed a line during directional dispatch");
-        abortProgramNow(1);
-    }
     leaveLine(line);
     return true;
 }
 
-/* Worker drain settles all remaining participants once, independently of
- * any stale queued notifications for the same line. */
+/* Overflow and worker drain close admission immediately. Settle the
+ * participants once after the current traversal returns. */
 static void requestAbort(tunnel_dispatch_t *dispatch, line_t *line)
 {
     if (line->aborting)
@@ -609,10 +708,10 @@ static void settleAbort(tunnel_dispatch_t *dispatch)
         /* No callback may start another send on this line. Walk upstream
          * from the creator, even across a retired gap, then finish the
          * creator downstream. Its configured prev may belong to another line. */
-        ++line->dispatch_depth;
-        tunnel_t *owner = line->dispatch_owner;
-        for (tunnel_t *t = lineNeighbor(dispatch, line, owner, true); t != NULL && ! freshSlot(line, t);
-             t           = lineNeighbor(dispatch, line, t, true))
+        enterLine(line);
+        tunnel_t *owner = line->creator;
+        for (tunnel_t *t = lineNeighbor(line, owner, true); t != NULL && ! freshSlot(line, t);
+             t           = lineNeighbor(line, t, true))
             abortParticipant(dispatch, t, line, true);
         abortParticipant(dispatch, owner, line, false);
         leaveLine(line);
@@ -674,11 +773,16 @@ static void unlinkWorkerEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry
         dispatch->tail = entry->prev;
 }
 
+static bool hasBacklog(const line_t *line)
+{
+    return linePendingDispatchCount(line) != 0 || (line->payloads != NULL && line->payloads->parked != 0);
+}
+
 static void appendEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *entry)
 {
     /* A line's entire backlog shares one reference. Its length must not
      * consume the line's fixed-width reference count. */
-    if (linePendingDispatchCount(entry->line) == 0)
+    if (! hasBacklog(entry->line))
         lineRef(entry->line);
     if (dispatch->hops == NULL && dispatch->head != NULL)
     {
@@ -694,21 +798,8 @@ static void appendEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
         ++entry->line->dispatch_upstream;
 }
 
-/* A physical bypass on a worker packet line invalidated its hop index. */
-static void reindexHops(tunnel_dispatch_t *dispatch)
-{
-    tunnel_hop_map_t_clear(dispatch->hops);
-    for (tunnel_dispatch_entry_t *it = dispatch->head; it != NULL; it = it->next)
-    {
-        indexEntry(dispatch, it);
-        it->line->dispatch_bypass_changed = false;
-    }
-}
-
 static tunnel_hop_queue_t *findHop(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *target, bool upstream)
 {
-    if (line->dispatch_bypass_changed)
-        reindexHops(dispatch);
     tunnel_hop_map_t_value *value = tunnel_hop_map_t_get_mut(dispatch->hops, hopKey(line, target, upstream));
     return value == NULL ? NULL : &value->second;
 }
@@ -731,7 +822,7 @@ static bool awaitsInit(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *targ
 {
     if (! line->init_queued || ! freshSlot(line, target))
         return false;
-    tunnel_t *prev = lineNeighbor(dispatch, line, target, false);
+    tunnel_t *prev = lineNeighbor(line, target, false);
     if (prev == NULL || ! lineTunnelIsAttached(line, prev))
         return false;
     if (dispatch->hops == NULL)
@@ -757,35 +848,46 @@ static bool isPacketRelayOutput(const tunnel_dispatch_entry_t *entry, const tunn
     return false;
 }
 
-/* A packet transform's remaining input follows its output even when
- * bypass physically joins two destinations across a worker yield. */
+/* Keep a bypassed transform's input behind its output. Wait for its last
+ * frame to finish forwarding before moving the queued input to the new hop.
+ * A lone unindexed entry resolves its destination directly at delivery. */
 static void mergePacketBypass(tunnel_dispatch_t *dispatch, line_t *line, tunnel_t *relay)
 {
-    assert(line->is_packet_line);
+    assert(line->is_packet_line && ! tunnelIsActiveForLine(relay, line));
+    if (dispatch->hops == NULL || linePendingDispatchCount(line) == 0 || activeFrame(dispatch, line, relay) != NULL)
+        return;
     for (unsigned up = 0; up < 2; ++up)
     {
-        size_t remaining = pendingForHop(dispatch, line, relay, up);
-        if (remaining == 0)
+        tunnel_hop_map_t_value *old = tunnel_hop_map_t_get_mut(dispatch->hops, hopKey(line, relay, up));
+        if (old == NULL)
             continue;
 
+        // Reindex only this relay's entries. Inserting a new hop can move the table.
+        size_t remaining = old->second.count;
+        tunnel_hop_map_t_erase_entry(dispatch->hops, old);
         tunnel_dispatch_entry_t *output = NULL;
         for (tunnel_dispatch_entry_t *it = dispatch->tail, *prev; it != NULL; it = prev)
         {
             prev = it->prev;
             if (it->line != line || it->upstream != up)
                 continue;
-            if (output == NULL && it->start != relay && isPacketRelayOutput(it, relay))
-                output = it;
-            else if (output != NULL && it->start == relay)
+            if (it->start != relay)
+            {
+                if (output == NULL && isPacketRelayOutput(it, relay))
+                    output = it;
+                continue;
+            }
+            if (output != NULL)
             {
                 unlinkWorkerEntry(dispatch, it);
                 linkWorkerEntryAfter(dispatch, output, it);
             }
-            if (it->start == relay && --remaining == 0)
+            indexEntry(dispatch, it);
+            if (--remaining == 0)
                 break;
         }
+        assert(remaining == 0);
     }
-    line->dispatch_bypass_changed = true;
 }
 
 /* Only the worker loop consumes queued events. Remove the head before
@@ -813,26 +915,58 @@ static void unlinkHead(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *ent
         --line->dispatch_upstream;
     if (! line->is_packet_line && ! entry->transition && entry->kind == kTunnelFlowInit)
         line->init_queued = false;
-    if (linePendingDispatchCount(line) == 0)
-    {
-        line->dispatch_bypass_changed = false;
-        line->has_retiring_slots      = false;
-    }
 }
 
 /* Queue the original payload without running any receive-side logic. Each
  * entry owns its buffer and optional route until delivery or cancellation.
  * Heap allocation fails fatally on exhaustion. */
-static void deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line, tunnel_flow_kind_t kind,
+static void parkEntry(tunnel_payload_gate_t *gate, tunnel_dispatch_entry_t *entry)
+{
+    ++gate->line->payloads->parked;
+    if (entry->kind == kTunnelFlowFin)
+    {
+        assert(gate->finish == NULL);
+        gate->finish = entry;
+        return;
+    }
+    if (entry->resuming)
+    {
+        /* Reblocked after promotion but before the next worker quantum. */
+        entry->resuming = false;
+        entry->next     = gate->head;
+        gate->head      = entry;
+    }
+    else
+    {
+        entry->next = NULL;
+        if (gate->tail == NULL)
+            gate->head = entry;
+        else
+            gate->tail->next = entry;
+    }
+    if (entry->next == NULL)
+        gate->tail = entry;
+}
+
+static bool deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line, tunnel_flow_kind_t kind,
                       bool upstream, sbuf_t *payload, const tunnel_payload_delivery_t *delivery,
-                      tunnel_dispatch_frame_t *busy, bool final_output)
+                      tunnel_dispatch_frame_t *busy, bool final_output, tunnel_payload_gate_t *gate)
 {
     const bool replay = payload != NULL && busy != NULL;
     const bool snapshot =
-        line->is_packet_line ||
-        (payload != NULL &&
-         ((busy != NULL && busy->snapshot) ||
-          (addresscontextGetTransportOffer(&line->routing_context.dest_ctx) & kAddressContextTransportUdp) != 0));
+        line->is_packet_line || (payload != NULL && ((busy != NULL && busy->snapshot) || isDatagram(line)));
+    buffer_budget_cost_t cost = {0};
+    if (payload != NULL && ! line->is_packet_line)
+    {
+        buffer_budget_t *budget = &payloadState(line)->budget[upstream];
+        if (! payloadCost(line, payload, snapshot, &cost) || ! bufferbudgetTryAcquire(budget, cost))
+        {
+            releasePayloadState(line);
+            requestAbort(dispatch, line);
+            discardPayload(line, payload);
+            return false;
+        }
+    }
     tunnel_dispatch_entry_t *entry = memoryAllocateZero(sizeof(*entry) + (snapshot ? sizeof(routing_context_t) : 0));
     if (replay)
     {
@@ -845,6 +979,7 @@ static void deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line
     entry->kind     = kind;
     entry->upstream = upstream;
     entry->payload  = payload;
+    entry->cost         = cost;
     entry->final_output = final_output;
     if (payload != NULL)
     {
@@ -870,7 +1005,17 @@ static void deferFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line
         entry->packet_reply =
             payload != NULL && same_line && frame->upstream != upstream && tunnelIsActiveForLine(entry->sender, line);
     }
-    appendEntry(dispatch, entry);
+    /* A delivery submitted before the block may still be runnable. Preserve
+     * that order by moving this one at dequeue too if it has a predecessor. */
+    if (gate != NULL && kind == kTunnelFlowPayload && ! pendingForHop(dispatch, line, start, upstream))
+    {
+        if (! hasBacklog(line))
+            lineRef(line);
+        parkEntry(gate, entry);
+    }
+    else
+        appendEntry(dispatch, entry);
+    return true;
 }
 
 static void dispatchBoundary(wloop_t *loop);
@@ -889,12 +1034,30 @@ static struct list_head *feedbackQueue(struct list_head *queue)
     return queue;
 }
 
+static void wakeFeedback(tunnel_dispatch_t *dispatch, line_t *line)
+{
+    if (linePendingDispatchCount(line) == 0 && hasFeedbackWaiters(&line->feedback))
+    {
+        list_splice_tail_init(&line->feedback, feedbackQueue(&dispatch->feedback_ready));
+        getCurrentWorkerLoop()->on_boundary = dispatchBoundary;
+    }
+}
+
 static line_t *waitingFor(const tunnel_feedback_t *item)
 {
     if (linePendingDispatchCount(item->line) != 0)
         return item->line;
     if (item->companion != NULL && linePendingDispatchCount(item->companion) != 0)
         return item->companion;
+    if (item->wait_open)
+        return payloadGate(item->line, item->receiver, item->upstream) == NULL ? NULL : item->line;
+    if (item->wait_payload)
+    {
+        line_t *target = item->companion != NULL ? item->companion : item->line;
+        if (item->receiver == NULL ? tunnelPayloadPending(target, item->upstream)
+                                   : tunnelReceiverPayloadPending(item->receiver, target, item->upstream))
+            return target;
+    }
     return NULL;
 }
 
@@ -917,12 +1080,14 @@ static line_t *unlinkFeedback(tunnel_feedback_t *item)
 {
     line_t    *line   = item->line;
     worker_t  *worker = dispatchWorker(line);
-    const bool first  = line->decisions.next == &item->order;
-    list_del(&item->order);
+    const bool ordered = item->order.next != NULL;
+    const bool first   = ! ordered || line->decisions.next == &item->order;
+    if (ordered)
+        list_del(&item->order);
     if (first)
     {
         list_del(&item->node);
-        if (! list_empty(&line->decisions))
+        if (ordered && ! list_empty(&line->decisions))
             scheduleFeedback(worker, list_first_entry(&line->decisions, tunnel_feedback_t, order));
     }
     *item = (tunnel_feedback_t) {0};
@@ -947,17 +1112,21 @@ static void cancelFeedbackQueue(struct list_head *queue)
         /* Cancel successors first. No new position may be published after
          * the worker has started walking the parked and ready inventories. */
         tunnel_feedback_t *first = list_first_entry(queue, tunnel_feedback_t, node);
-        struct list_head  *order = &first->line->decisions;
-        while (order->prev != &first->order)
-            tunnelCancelFeedback(list_entry(order->prev, tunnel_feedback_t, order));
+        if (first->order.next != NULL)
+        {
+            struct list_head *order = &first->line->decisions;
+            while (order->prev != &first->order)
+                tunnelCancelFeedback(list_entry(order->prev, tunnel_feedback_t, order));
+        }
         tunnelCancelFeedback(first);
     }
 }
 
-bool tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_t *item, void (*run)(void *),
-                               void *userdata)
+static bool afterFeedback(tunnel_feedback_t *item, tunnel_feedback_t request)
 {
-    assert(item != NULL && run != NULL);
+    assert(item != NULL && request.run != NULL);
+    line_t            *line      = request.line;
+    line_t            *companion = request.companion;
     worker_t          *worker   = dispatchWorker(line);
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     wloop_t           *loop     = worker->loop;
@@ -966,20 +1135,96 @@ bool tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_
     if (companion != NULL && (dispatchWorker(companion) != worker || ! lineIsAlive(companion) || companion->aborting))
         return false;
     if (tunnelFeedbackPending(item))
-        return item->line == line && item->companion == companion && item->run == run && item->userdata == userdata;
+        return item->line == line && item->companion == companion && item->run == request.run &&
+               item->userdata == request.userdata && item->wait_payload == request.wait_payload &&
+               item->upstream == request.upstream && item->receiver == request.receiver &&
+               item->wait_open == request.wait_open;
 
     lineRef(line);
     if (companion != NULL)
         lineRef(companion);
-    *item = (tunnel_feedback_t) {.line = line, .companion = companion, .run = run, .userdata = userdata};
-    list_add_tail(&item->order, feedbackQueue(&line->decisions));
-    if (line->decisions.next == &item->order)
+    *item = request;
+    if (! item->wait_payload)
+        list_add_tail(&item->order, feedbackQueue(&line->decisions));
+    if (item->wait_payload || line->decisions.next == &item->order)
     {
         scheduleFeedback(worker, item);
         if (dispatch->active == NULL && ! dispatch->driving)
             wloopRequestBoundary(loop);
     }
     return true;
+}
+
+bool tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_t *item, void (*run)(void *),
+                               void *userdata)
+{
+    return afterFeedback(item,
+                         (tunnel_feedback_t) {.line = line, .companion = companion, .run = run, .userdata = userdata});
+}
+
+bool tunnelAfterReceiverPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item,
+                                void (*run)(void *), void *userdata)
+{
+    return afterFeedback(item,
+                         (tunnel_feedback_t) {.line         = line,
+                                              .receiver     = self,
+                                              .wait_payload = true,
+                                              .upstream     = upstream,
+                                              .run          = run,
+                                              .userdata     = userdata});
+}
+
+bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_t *item, void (*run)(void *), void *userdata)
+{
+    return tunnelAfterReceiverPayload(NULL, line, upstream, item, run, userdata);
+}
+
+bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream, tunnel_feedback_t *item,
+                              void (*run)(void *), void *userdata)
+{
+    /* A reader selecting a replacement backend may have only source
+     * feedback left. Its own parked input can depend on this callback. */
+    if (destination == NULL)
+        return tunnelAfterFeedback(source, item, run, userdata);
+    return afterFeedback(item,
+                         (tunnel_feedback_t) {.line         = source,
+                                              .companion    = destination,
+                                              .wait_payload = true,
+                                              .upstream     = upstream,
+                                              .run          = run,
+                                              .userdata     = userdata});
+}
+
+bool tunnelNextPayloadBlocked(tunnel_t *self, line_t *line, bool upstream)
+{
+    if (line->payloads == NULL || ! lineIsAlive(line) || line->aborting)
+        return false;
+    discard                      dispatchWorker(line);
+    tunnel_t                    *target = lineNeighbor(line, self, upstream);
+    const tunnel_payload_gate_t *gate   = payloadGate(line, target, upstream);
+    if (gate == NULL || gate->blocked)
+        return gate != NULL;
+    /* A live writer waits for the earlier replay to drain. A received
+     * Finish has one final opportunity to append to the ready FIFO. */
+    const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
+    return frame == NULL || frame->kind != kTunnelFlowFin;
+}
+
+bool tunnelAfterNextPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item, void (*run)(void *),
+                            void *userdata)
+{
+    if (! lineCanStartWork(line, self))
+        return false;
+    discard   dispatchWorker(line);
+    tunnel_t *target = lineNeighbor(line, self, upstream);
+    return target != NULL && afterFeedback(item,
+                                           (tunnel_feedback_t) {.line         = line,
+                                                                .receiver     = target,
+                                                                .wait_payload = true,
+                                                                .wait_open    = true,
+                                                                .upstream     = upstream,
+                                                                .run          = run,
+                                                                .userdata     = userdata});
 }
 
 static void runFeedback(tunnel_dispatch_t *dispatch)
@@ -1002,20 +1247,172 @@ static void runFeedback(tunnel_dispatch_t *dispatch)
     lineUnref(line);
 }
 
+static void releaseGate(tunnel_payload_gate_t *gate)
+{
+    line_t *line = gate->line;
+    assert(gate->head == NULL && gate->finish == NULL);
+    tunnelCancelFeedback(&gate->wake);
+    list_del(&gate->inventory);
+    tunnel_payload_gate_t **link = &line->payloads->gates;
+    while (*link != gate)
+        link = &(*link)->next;
+    *link = gate->next;
+    memoryFree(gate);
+    releasePayloadState(line);
+    wakeFeedback(&dispatchWorker(line)->dispatch, line);
+}
+
+/* Preserve the shared backlog reference and original charge in transit.
+ * A detached gate returns stale entries to ordinary cancellation, where
+ * settlement is safe even if it initiates a close of its own. */
+static void makeRunnable(tunnel_dispatch_t *dispatch, tunnel_payload_gate_t *gate, bool finish)
+{
+    tunnel_dispatch_entry_t *entry = finish ? gate->finish : gate->head;
+    if (finish)
+        gate->finish = NULL;
+    else
+    {
+        gate->head = entry->next;
+        if (gate->head == NULL)
+            gate->tail = NULL;
+    }
+    entry->resuming = true;
+    appendEntry(dispatch, entry);
+    --gate->line->payloads->parked;
+}
+
+static void armGate(worker_t *worker, tunnel_payload_gate_t *gate);
+
+static void resumePayload(void *userdata)
+{
+    tunnel_payload_gate_t *gate   = userdata;
+    worker_t              *worker = dispatchWorker(gate->line);
+    assert(! tunnelDispatchHasFeedback(gate->line));
+    if (gate->head != NULL && ! gate->blocked)
+    {
+        makeRunnable(&worker->dispatch, gate, false);
+        /* Even the last callback can receive more input before its Pause. */
+        armGate(worker, gate);
+        return;
+    }
+    if (gate->finish != NULL)
+        makeRunnable(&worker->dispatch, gate, true);
+    if (! gate->blocked)
+        releaseGate(gate);
+}
+
+static void armGate(worker_t *worker, tunnel_payload_gate_t *gate)
+{
+    if (worker->dispatch.stopping || gate->line->aborting || tunnelFeedbackPending(&gate->wake))
+        return;
+    /* A blocked producer's earlier linked decision must never delay the
+     * very replay it is waiting for. Park independently of decision order. */
+    lineRef(gate->line);
+    gate->wake = (tunnel_feedback_t) {.line = gate->line, .run = resumePayload, .userdata = gate};
+    scheduleFeedback(worker, &gate->wake);
+}
+
+static void openGate(worker_t *worker, tunnel_payload_gate_t *gate)
+{
+    gate->blocked = false;
+    if (gate->head == NULL && gate->finish == NULL &&
+        ! pendingForHop(&worker->dispatch, gate->line, gate->target, gate->upstream))
+        releaseGate(gate);
+    else
+        armGate(worker, gate);
+}
+
+static void retireGates(line_t *line, const tunnel_t *target, bool transparent)
+{
+    worker_t *worker = dispatchWorker(line);
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        tunnel_payload_gate_t *gate = payloadGate(line, target, up);
+        if (gate == NULL)
+            continue;
+        if (transparent)
+        {
+            openGate(worker, gate);
+            continue;
+        }
+        while (gate->head != NULL)
+            makeRunnable(&worker->dispatch, gate, false);
+        if (gate->finish != NULL)
+            makeRunnable(&worker->dispatch, gate, true);
+        releaseGate(gate);
+    }
+}
+
+static void blockPayload(tunnel_t *self, line_t *line, bool upstream, bool block)
+{
+    worker_t          *worker   = dispatchWorker(line);
+    tunnel_dispatch_t *dispatch = &worker->dispatch;
+    if (UNLIKELY(line->is_packet_line))
+    {
+        LOGF("A shared worker packet line cannot block Payload delivery");
+        abortProgramNow(1);
+    }
+    assert(lineTunnelIsAttached(line, self) && tunnelIsActiveForLine(self, line));
+    /* A private helper can notify its owner of readiness in its own
+     * frame. The owner can unblock there without entering another slot. */
+    assert(dispatch->active == NULL || dispatch->active->target == self ||
+           (! block && dispatch->active->line == line && lineCanStartWork(line, self)));
+    tunnel_payload_gate_t *gate = payloadGate(line, self, upstream);
+    if (block)
+    {
+        if (gate == NULL)
+        {
+            tunnel_payload_state_t *state = payloadState(line);
+            gate                          = memoryAllocateZero(sizeof(*gate));
+            gate->line                    = line;
+            gate->target                  = self;
+            gate->upstream                = upstream;
+            gate->next                    = state->gates;
+            state->gates                  = gate;
+            list_add_tail(&gate->inventory, feedbackQueue(&dispatch->gates));
+        }
+        gate->blocked = true;
+        if (gate->finish == NULL)
+            tunnelCancelFeedback(&gate->wake);
+    }
+    else if (gate != NULL)
+    {
+        openGate(worker, gate);
+        if (dispatch->active == NULL && ! dispatch->driving)
+            wloopRequestBoundary(worker->loop);
+    }
+}
+
 static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *entry)
 {
     line_t *line = entry->line;
     unlinkHead(dispatch, entry);
-    dispatch->delivering = entry;
-    /* Keep the FIFO reference through the final delivery and settlement.
-     * A callback starting a new backlog takes a separate hold in appendEntry. */
-    const bool release_line = linePendingDispatchCount(line) == 0;
 
     if (dispatch->stopping && lineIsAlive(line) && ! line->is_packet_line)
         requestAbort(dispatch, line);
 
     const bool deliverable = ! dispatch->stopping && lineIsAlive(line) && ! line->aborting &&
                              (! entry->packet_reply || tunnelIsActiveForLine(entry->sender, line));
+    if (deliverable && line->payloads != NULL && ! entry->transition)
+    {
+        tunnel_payload_gate_t *gate = payloadGate(line, entry->start, entry->upstream);
+        if (gate != NULL && ((entry->kind == kTunnelFlowPayload && (! entry->resuming || gate->blocked)) ||
+                             (entry->kind == kTunnelFlowFin && ! gate->blocked && gate->head != NULL)))
+        {
+            parkEntry(gate, entry);
+            wakeFeedback(dispatch, line);
+            return;
+        }
+    }
+    if (entry->payload != NULL && ! line->is_packet_line)
+    {
+        bufferbudgetRelease(&line->payloads->budget[entry->upstream], entry->cost);
+        releasePayloadState(line);
+    }
+    dispatch->delivering = entry;
+    /* Keep the FIFO reference through the final delivery and settlement.
+     * A callback starting a new backlog takes a separate hold in appendEntry. */
+    const bool                       release_line = ! hasBacklog(line);
     const tunnel_payload_delivery_t *delivery  = entry->delivery.commit == NULL ? NULL : &entry->delivery;
     bool                             delivered = false;
     if (entry->transition)
@@ -1057,8 +1454,7 @@ static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
         routingcontextReset(entry->route);
     dispatch->delivering = NULL;
     memoryFree(entry);
-    if (linePendingDispatchCount(line) == 0 && hasFeedbackWaiters(&line->feedback))
-        list_splice_tail_init(&line->feedback, feedbackQueue(&dispatch->feedback_ready));
+    wakeFeedback(dispatch, line);
     if (release_line)
         lineUnref(line);
 }
@@ -1082,6 +1478,7 @@ static void drive(void *userdata)
     /* A fresh root may decide for a quiet line while the FIFO awaits its wake. */
     unsigned remaining = wloopDeferPending(&dispatch->wake) ? 0 : kTunnelDispatchQuantum;
     unsigned decisions = kTunnelDispatchQuantum;
+    size_t   bytes     = 0;
     for (;;)
     {
         dispatch->driving = true;
@@ -1090,7 +1487,7 @@ static void drive(void *userdata)
             /* Exclusive teardown can settle a late rejection or forward
              * final bytes. Never consume a previously queued ordinary event. */
             const tunnel_dispatch_entry_t *next = dispatch->head;
-            if (cleanup && next != NULL && ! next->transition && ! next->final_output &&
+            if (cleanup && dispatch->aborts == NULL && next != NULL && ! next->transition && ! next->final_output &&
                 (next->line->is_packet_line || next->kind != kTunnelFlowFin))
                 break;
             if (! dispatch->stopping)
@@ -1098,7 +1495,12 @@ static void drive(void *userdata)
             if (dispatch->aborts != NULL)
                 settleAbort(dispatch);
             else
+            {
+                bytes += next->cost.bytes;
                 settleEntry(dispatch, dispatch->head);
+                if (bytes >= 2U * kTunnelPayloadHandoff)
+                    remaining = 0;
+            }
         }
         dispatch->driving = false;
         /* A decision is an independent producer, so CanStartBatch must be
@@ -1154,9 +1556,25 @@ static bool canEnter(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line,
         return true;
     /* A queued handoff at this receiver orders both directions. An older
      * input at its neighbor can produce a new forward after the request. */
-    if (line->has_retiring_slots && queuedTransition(dispatch, line, start) != NULL)
+    if (queuedTransition(dispatch, line, start) != NULL)
         return false;
     return pendingForHop(dispatch, line, resolveTarget(start, line, upstream), upstream) == 0;
+}
+
+bool tunnelNextPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf)
+{
+    assert(! line->is_packet_line);
+    tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
+    if (! lineIsAlive(line) || line->aborting)
+        return false;
+    tunnel_t *target = lineNeighbor(line, self, upstream);
+    if (target == NULL)
+        return false;
+    tunnel_dispatch_frame_t *busy = NULL;
+    if (lineTunnelIsAttached(line, target) && canEnter(dispatch, target, line, upstream, false, &busy) &&
+        payloadGate(line, target, upstream) == NULL)
+        return true;
+    return fitsQueue(line, upstream, buf, isDatagram(line) || (busy != NULL && busy->snapshot));
 }
 
 static tunnel_payload_result_t submitFlow(tunnel_dispatch_t *dispatch, tunnel_t *start, line_t *line,
@@ -1174,7 +1592,9 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_t *dispatch, tunnel_t 
     }
 
     tunnel_dispatch_frame_t *busy = NULL;
-    if (wait_init || ! canEnter(dispatch, start, line, upstream, finish, &busy))
+    tunnel_payload_gate_t   *gate = payloadGate(line, start, upstream);
+    if (wait_init || ! canEnter(dispatch, start, line, upstream, finish, &busy) ||
+        (gate != NULL && (payload != NULL || (finish && ! gate->blocked && gate->head != NULL))))
     {
         /* A direct owner can flush final bytes through an attached
          * companion (e.g. PacketsToStream) during exclusive cleanup. The
@@ -1191,18 +1611,14 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_t *dispatch, tunnel_t 
             discardPayload(line, payload);
             return kTunnelPayloadRefused;
         }
-        deferFlow(dispatch, start, line, kind, upstream, payload, delivery, busy, final_output);
+        if (! deferFlow(dispatch, start, line, kind, upstream, payload, delivery, busy, final_output, gate))
+            return kTunnelPayloadRefused;
         if (admitted != NULL)
             *admitted = true;
         return kTunnelPayloadQueued;
     }
 
-    const bool pin_packet = line->is_packet_line && line->dispatch_depth == 0;
-    if (pin_packet)
-        lineRef(line);
     const bool delivered = deliver(dispatch, start, line, kind, upstream, payload, admitted, delivery, false);
-    if (pin_packet)
-        lineUnref(line);
     return delivered ? kTunnelPayloadInline : kTunnelPayloadRefused;
 }
 
@@ -1225,7 +1641,7 @@ static void dispatchBoundary(wloop_t *loop)
     if (wloopIsQuiescing(loop))
         drive(worker); // Only ordered cleanup, without granting normal authority.
     else
-        discard wloopInvokeNormalCallback(loop, drive, worker);
+        wloopInvokeNormalCallback(loop, drive, worker);
 }
 
 static void leaveDispatch(worker_t *worker)
@@ -1244,9 +1660,7 @@ static void leaveDispatch(worker_t *worker)
 
 static void finishSide(tunnel_dispatch_t *dispatch, tunnel_t *self, line_t *line, bool upstream)
 {
-    if (! upstream && self == line->dispatch_owner)
-        return;
-    tunnel_t *target = lineNeighbor(dispatch, line, self, upstream);
+    tunnel_t *target = lineNeighbor(line, self, upstream);
     if (target != NULL)
         discard submitFlow(dispatch, target, line, kTunnelFlowFin, upstream, NULL, NULL, NULL);
 }
@@ -1261,8 +1675,7 @@ static void settleTransition(tunnel_dispatch_t *dispatch, tunnel_dispatch_frame_
     tunnel_t                *self  = frame->target;
     assert(saved == NULL || saved == frame);
     assert(lineTunnelIsAttached(line, self) && tunnelIsActiveForLine(self, line));
-    ++line->dispatch_depth;
-    line->has_retiring_slots = true;
+    enterLine(line);
     dispatch->active         = frame;
     frame->cleaning          = true;
     if (frame->pending.cleanup != NULL)
@@ -1283,7 +1696,11 @@ static void settleTransition(tunnel_dispatch_t *dispatch, tunnel_dispatch_frame_
             finishSide(dispatch, self, line, false);
     }
     else
+    {
         disableProtocol(line, self);
+        if (line->payloads != NULL)
+            retireGates(line, self, true);
+    }
     leaveLine(line);
 }
 
@@ -1296,7 +1713,6 @@ static void deferTransition(tunnel_dispatch_t *dispatch, tunnel_t *self, line_t 
     bool                   inserted = tunnel_transition_map_t_insert(dispatch->transitions, key, request).inserted;
     assert(inserted);
     discard inserted;
-    line->has_retiring_slots = true;
     if (line->aborting || dispatch->stopping)
     {
         requestAbort(dispatch, line);
@@ -1312,9 +1728,9 @@ static void deferTransition(tunnel_dispatch_t *dispatch, tunnel_t *self, line_t 
 
 static bool canMakeTransparent(tunnel_dispatch_t *dispatch, tunnel_t *self, line_t *line)
 {
-    if (self == line->dispatch_owner || self->next == NULL || lineNeighbor(dispatch, line, self, false) == NULL)
+    if (self == line->creator || self->next == NULL || lineNeighbor(line, self, false) == NULL)
         return false;
-    tunnel_t *next = lineNeighbor(dispatch, line, self, true);
+    tunnel_t *next = lineNeighbor(line, self, true);
     if (next != NULL)
         return next == self->next;
 
@@ -1331,7 +1747,7 @@ static void requestTransition(tunnel_t *self, line_t *line, TunnelLineCleanup cl
     worker_t                *worker   = dispatchWorker(line);
     tunnel_dispatch_t       *dispatch = &worker->dispatch;
     tunnel_dispatch_frame_t *active   = dispatch->active;
-    if (UNLIKELY(line->is_packet_line || line->dispatch_owner == NULL || (active != NULL && active->target != self)))
+    if (UNLIKELY(line->is_packet_line || line->creator == NULL || (active != NULL && active->target != self)))
     {
         LOGF("A tunnel can retire only its own slot on a managed normal line");
         abortProgramNow(1);
@@ -1368,7 +1784,6 @@ static void requestTransition(tunnel_t *self, line_t *line, TunnelLineCleanup cl
 
     if (request > frame->pending.kind)
         frame->pending = action;
-    line->has_retiring_slots = true;
     if (frame->cleaning)
         return;
 
@@ -1395,6 +1810,7 @@ const tunnel_line_ops_t tunnelLineOps = {
     .bypass_packet     = bypassPacket,
     .retiring          = slotRetiring,
     .neighbor_attached = neighborAttached,
+    .block_payload     = blockPayload,
 };
 
 static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *start, line_t *line,
@@ -1404,7 +1820,7 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
 {
     if (! line->is_packet_line)
     {
-        if (UNLIKELY(line->dispatch_owner == NULL))
+        if (UNLIKELY(line->creator == NULL))
         {
             LOGF("Flow event on a normal line with no registered creator");
             abortProgramNow(1);
@@ -1429,19 +1845,23 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
         frame->may_forward_finish = false;
     }
 
-    const bool local = ! line->is_packet_line && frame != NULL && frame->line == line;
+    const bool in_frame = frame != NULL && frame->line == line;
+    const bool local    = ! line->is_packet_line && in_frame;
     /* A running callback may complete its batch despite a companion's
      * request. Only the forwarding defaults may emit from a transparent
      * slot. Independent producers need their own protocol permission. */
     const bool stale_local =
         local && (frame->cleaning || (! frame->transparent && ! tunnelIsActiveForLine(frame->target, line)));
-    const bool stale_sender = ! line->is_packet_line && sender != NULL && (! local || sender != frame->target) &&
-                              ! lineCanStartWork(line, sender);
+    /* A local frame or an independently admitted normal sender already
+     * proves life. A target-only call can hold a stale allocation. */
+    const bool check_sender = ! line->is_packet_line && sender != NULL && (! local || sender != frame->target);
+    const bool can_send =
+        check_sender ? lineCanStartWork(line, sender) : ! line->aborting && (in_frame || lineIsAlive(line));
     /* A received Finish can flush bounded final bytes in its own direction
      * before it forwards Finish. During shutdown preserve that write path. */
     const bool terminal_write = local && kind == kTunnelFlowPayload && frame->upstream == upstream &&
                                 (frame->may_forward_finish || frame->kind == kTunnelFlowPayload);
-    if (! lineIsAlive(line) || line->aborting || stale_local || stale_sender ||
+    if (! can_send || stale_local ||
         ((dispatch->stopping || (local && frame->kind == kTunnelFlowFin)) && kind != kTunnelFlowFin &&
          ! terminal_write))
     {
@@ -1452,12 +1872,12 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
     {
         if (kind == kTunnelFlowInit)
         {
-            if (! selectEdge(dispatch, line, sender == NULL ? start->prev : sender, start))
+            if (! selectEdge(line, sender == NULL ? start->prev : sender, start))
                 return kTunnelPayloadRefused;
         }
         else if (sender != NULL)
         {
-            start = lineNeighbor(dispatch, line, sender, upstream);
+            start = lineNeighbor(line, sender, upstream);
             if (start == NULL)
             {
                 discardPayload(line, payload);
@@ -1515,6 +1935,9 @@ void tunnelDispatchQuiesce(worker_t *worker)
     cancelFeedbackQueue(&dispatch->feedback_ready);
     for (tunnel_dispatch_entry_t *it = dispatch->head; it != NULL; it = it->next)
         cancelFeedbackQueue(&it->line->feedback);
+    struct list_node *node;
+    list_for_each(node, feedbackQueue(&dispatch->gates))
+        cancelFeedbackQueue(&list_entry(node, tunnel_payload_gate_t, inventory)->line->feedback);
     if (wloopDeferPending(&dispatch->wake))
         discard wloopDeferCancel(worker->loop, &dispatch->wake);
 }
@@ -1525,10 +1948,13 @@ void tunnelDispatchDrain(worker_t *worker)
     assert(worker->loop != NULL && dispatch->stopping && ! wloopDeferPending(&dispatch->wake));
     dispatch->draining = true;
     wloopEnterOperation();
+    struct list_node *node;
+    list_for_each(node, feedbackQueue(&dispatch->gates))
+        requestAbort(dispatch, list_entry(node, tunnel_payload_gate_t, inventory)->line);
     drive(worker);
     wloopLeaveOperation(worker->loop);
     assert(dispatch->head == NULL && dispatch->tail == NULL && dispatch->hops == NULL &&
            dispatch->transitions == NULL && dispatch->aborts == NULL && dispatch->count == 0 &&
-           ! hasFeedbackWaiters(&dispatch->feedback_ready));
+           list_empty(&dispatch->gates) && ! hasFeedbackWaiters(&dispatch->feedback_ready));
     discard dispatch;
 }

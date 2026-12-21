@@ -14,7 +14,8 @@ Finish or socket loss. Pause followed by Resume must still discard earlier
 input. A DNS completion must preserve its own pressure if a queued datagram
 opens another lookup. A terminal write detaches every binding on the shared
 socket before returning. The failed line queues Finish and its siblings
-have pending cleanup even while the descriptor remains reserved.
+have pending cleanup. Both UDP fixtures check that the descriptor slot
+is empty and the unreferenced WIO has returned to the pool at that point.
 
 Use the real [managed line fixture](../../../support/c/fixtures/managed_lines.h)
 for flow. The source publishes a normal line and observes it through close.

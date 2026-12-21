@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../Internals/SpeedTestCommon/data.h"
 
 enum
 {
@@ -111,6 +111,7 @@ typedef struct speedtestclient_lstate_s
     tunnel_t               *tunnel;
     line_t                 *line;
     splice_stream_t        *recv_stream;
+    speedtest_data_t        data;
     uint32_t                stream_id;
     uint32_t                expected_reports;
     uint32_t                received_reports;
@@ -175,9 +176,6 @@ void     speedtestclientFormatBitrate(double bits_per_sec, char *out, size_t out
 void    speedtestclientWriteHeader(uint8_t *ptr, uint8_t type, uint16_t flags, uint32_t stream_id, uint32_t payload_len,
                                    uint64_t sequence, uint64_t timestamp_us, uint64_t aux1, uint64_t aux2);
 bool     speedtestclientReadHeader(const uint8_t *ptr, size_t len, speedtestclient_frame_t *frame);
-void    speedtestclientFillPattern(uint8_t *ptr, uint32_t len, uint32_t stream_id, uint64_t sequence, uint16_t flags);
-bool    speedtestclientVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t stream_id, uint64_t sequence,
-                                     uint16_t flags);
 void    speedtestclientSendTask(tunnel_t *t, line_t *l);
 void     speedtestclientRetryHelloTask(tunnel_t *t, line_t *l);
 void    speedtestclientReportTask(tunnel_t *t, line_t *l);

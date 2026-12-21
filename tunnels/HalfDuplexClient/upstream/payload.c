@@ -1,53 +1,46 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
+#include "tunnel_stream.h"
 
-static bool frameIntro(line_t *child, sbuf_t *input, sbuf_t **upload, sbuf_t **download)
+static sbuf_t *makeDownloadIntro(halfduplexclient_pair_t *pair)
 {
-    buffer_pool_t *pool    = lineGetBufferPool(child);
-    const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
-    uint32_t       length  = sbufGetLength(input);
-    const uint64_t total   = (uint64_t) length + kHLFDIntroSize;
-    const bool     reuse   = ! sbufIsSplice(input) && sbufGetHeadroom(input) >= kHLFDIntroSize;
-    sbuf_t        *framed  = reuse ? input : bufferpoolTryGetBestFit(pool, total, padding);
-    if (framed == NULL)
-    {
-        LOGW("HalfDuplexClient: closing pair: upload intro allocation geometry refused "
-             "(payload_bytes=%u, intro_bytes=%u, requested_bytes=%" PRIu64 ")",
-             length,
-             (unsigned) kHLFDIntroSize,
-             total);
-        bufferpoolReuseBuffer(pool, input);
-        return false;
-    }
-
-    sbuf_t *intro = bufferpoolGetBestFit(pool, kHLFDIntroSize, padding);
-    uint8_t pair_id[kHLFDPairIdSize];
-    PUT_BE64(pair_id, fastRand64());
-    PUT_BE64(pair_id + kHLFDPairIdSize / 2, fastRand64());
+    assert(pair->intro == kHalfDuplexIntroPending);
+    buffer_pool_t *pool  = lineGetBufferPool(pair->download);
+    sbuf_t        *intro = bufferpoolGetBestFit(pool, kHLFDIntroSize, bufferpoolGetLargeBufferPadding(pool));
+    PUT_BE64(pair->pair_id, fastRand64());
+    PUT_BE64(pair->pair_id + kHLFDPairIdSize / 2, fastRand64());
     uint8_t *wire = sbufGetMutablePtr(intro);
     wire[0]       = kHLFDCmdDownload;
-    memoryCopy(wire + kHLFDPairIdOffset, pair_id, kHLFDPairIdSize);
+    memoryCopy(wire + kHLFDPairIdOffset, pair->pair_id, kHLFDPairIdSize);
     sbufSetLength(intro, kHLFDIntroSize);
-    if (reuse)
+    pair->intro = kHalfDuplexDownloadIntroSent;
+    return intro;
+}
+
+static sbuf_t *frameUploadIntro(halfduplexclient_pair_t *pair, sbuf_t *input)
+{
+    assert(pair->intro == kHalfDuplexDownloadIntroSent);
+    sbuf_t *framed = input;
+    if (! sbufIsSplice(input) && sbufGetHeadroom(input) >= kHLFDIntroSize)
         sbufShiftLeft(framed, kHLFDIntroSize);
-    wire    = sbufGetMutablePtr(framed);
-    wire[0] = kHLFDCmdUpload;
-    memoryCopy(wire + kHLFDPairIdOffset, pair_id, kHLFDPairIdSize);
-    if (! reuse)
+    else
     {
+        buffer_pool_t *pool    = lineGetBufferPool(pair->upload);
+        const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
+        const size_t   length  = sbufGetLength(input);
+        // Both paths supply at most one handoff plus a resident splice prefix.
+        assert(length <= kTunnelPayloadHandoff + UINT16_MAX);
+        const size_t total = length + kHLFDIntroSize;
+        framed             = bufferpoolGetBestFit(pool, total, padding);
         sbufSetLength(framed, kHLFDIntroSize);
-        if (sbufIsSplice(input))
-            sbufSpliceReadToBuffer(input, framed, length);
-        else
-        {
-            memoryCopyLarge(wire + kHLFDIntroSize, sbufGetRawPtr(input), length);
-            sbufSetLength(framed, total);
-        }
+        framed = sbufMoveRangeTo(pool, input, framed, length, total, padding);
         bufferpoolReuseBuffer(pool, input);
     }
-    *upload   = framed;
-    *download = intro;
-    return true;
+    uint8_t *wire = sbufGetMutablePtr(framed);
+    wire[0]       = kHLFDCmdUpload;
+    memoryCopy(wire + kHLFDPairIdOffset, pair->pair_id, kHLFDPairIdSize);
+    pair->intro = kHalfDuplexUploadIntroSent;
+    return framed;
 }
 
 // A retained upload must observe feedback from each earlier handoff,
@@ -59,7 +52,8 @@ static void pump(void *userdata)
     // The pair is registered until EndPair, which cancels this wake.
     // Replies on each member and all sibling events wait for our return.
     const bool closing   = pair->main == NULL;
-    unsigned remaining = 64;
+    size_t     bytes     = 0;
+    unsigned   remaining = 64;
     for (;;)
     {
         if (closing && closeDrainTimeRemaining(&pair->deadline) == 0)
@@ -69,7 +63,8 @@ static void pump(void *userdata)
         }
         // Finish and local close unlink each member before retiring it.
         // Wait for feedback on all members still attached to this pair.
-        if (remaining-- == 0 || (pair->main != NULL && ! tunnelDispatchCanStartBatch(pair->main)) ||
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff ||
+            (pair->main != NULL && ! tunnelDispatchCanStartBatch(pair->main)) ||
             (pair->upload != NULL && ! tunnelDispatchCanStartBatch(pair->upload)) ||
             (pair->download != NULL && ! tunnelDispatchCanStartBatch(pair->download)))
         {
@@ -82,7 +77,16 @@ static void pump(void *userdata)
             tunnelNextUpStreamResume(t, pair->download);
             continue;
         }
-        if (pair->upload_intro == NULL && bufferqueueGetEntryCount(&pair->pending) == 0)
+        line_t *pending = pair->download != NULL && tunnelPayloadPending(pair->download, true) ? pair->download
+                          : pair->upload != NULL && tunnelPayloadPending(pair->upload, true)   ? pair->upload
+                                                                                               : NULL;
+        if (pending != NULL)
+        {
+            const bool waiting = tunnelAfterPayload(pending, true, &pair->delivery, pump, pair);
+            discard    waiting; // The pair is inventoried through worker Stop.
+            break;
+        }
+        if (bufferqueueGetEntryCount(&pair->pending) == 0)
         {
             if (closing && pair->upload != NULL)
             {
@@ -104,24 +108,18 @@ static void pump(void *userdata)
                     : (pair->upload_paused || pair->download_paused))
             break;
 
-        sbuf_t *buf        = pair->upload_intro;
-        pair->upload_intro = NULL;
-        if (buf == NULL)
-            buf = bufferqueuePopFront(&pair->pending);
         if (download)
         {
-            sbuf_t *intro;
-            if (! frameIntro(pair->upload, buf, &pair->upload_intro, &intro))
-            {
-                halfduplexclientEndPair(pair, closing ? "could not frame the upload intro" : NULL);
-                break;
-            }
-            pair->intro = kHalfDuplexDownloadIntroSent;
-            tunnelNextUpStreamPayload(t, pair->download, intro);
+            // Keep the entire first upload charged while the download waits.
+            bytes += kHLFDIntroSize;
+            tunnelNextUpStreamPayload(t, pair->download, makeDownloadIntro(pair));
         }
         else
         {
-            pair->intro = kHalfDuplexUploadIntroSent;
+            sbuf_t *buf = tunnelPopStreamPiece(pair->upload, true, &pair->pending);
+            if (pair->intro == kHalfDuplexDownloadIntroSent)
+                buf = frameUploadIntro(pair, buf);
+            bytes += sbufGetLength(buf);
             tunnelNextUpStreamPayload(t, pair->upload, buf);
         }
     }
@@ -130,7 +128,7 @@ static void pump(void *userdata)
 void halfduplexclientSchedulePump(halfduplexclient_pair_t *pair)
 {
     // Quiescence can cancel/refuse a wake. Stop still owns every pair.
-    if (! wloopDeferPending(&pair->wake))
+    if (! wloopDeferPending(&pair->wake) && ! tunnelFeedbackPending(&pair->delivery))
         discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, pump, pair);
 }
 
@@ -142,38 +140,29 @@ void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *bu
         lineReuseBuffer(main, buf);
         return;
     }
-    if (pair->source_pause_sent || pair->upload_paused || pair->download_paused ||
-        bufferqueueGetEntryCount(&pair->pending) != 0)
+    if (pair->source_pause_sent ||
+        (pair->intro == kHalfDuplexIntroPending && sbufGetLength(buf) > kTunnelPayloadHandoff))
     {
-        size_t length = sbufGetLength(buf);
-        if (UNLIKELY(length > kHalfDuplexClientMaxPendingBytes ||
-                     bufferqueueGetLength(&pair->pending) > kHalfDuplexClientMaxPendingBytes - length ||
-                     bufferqueueGetCharge(&pair->pending) > kHalfDuplexClientMaxPendingCharge ||
-                     sbufGetQueueCharge(buf) >
-                         kHalfDuplexClientMaxPendingCharge - bufferqueueGetCharge(&pair->pending) ||
-                     ! bufferqueueTryPushBack(&pair->pending, &buf)))
+        if (UNLIKELY(! bufferqueueTryPushBack(&pair->pending, &buf)))
         {
-            const size_t pending_bytes   = bufferqueueGetLength(&pair->pending);
-            const size_t pending_charge  = bufferqueueGetCharge(&pair->pending);
-            const size_t incoming_charge = sbufGetQueueCharge(buf);
-            LOGW("HalfDuplexClient: closing pair: pending upstream %s "
+            LOGW("HalfDuplexClient: closing pair: pending upstream refused "
                  "(pending_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, pending_charge_bytes=%zu, "
                  "incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
-                 length > kHalfDuplexClientMaxPendingBytes || pending_bytes > kHalfDuplexClientMaxPendingBytes - length
-                     ? "byte limit exceeded"
-                 : pending_charge > kHalfDuplexClientMaxPendingCharge ||
-                         incoming_charge > kHalfDuplexClientMaxPendingCharge - pending_charge
-                     ? "storage charge limit exceeded"
-                     : "queue admission failed",
-                 pending_bytes,
-                 length,
+                 bufferqueueGetLength(&pair->pending),
+                 sbufGetLength(buf),
                  (unsigned) kHalfDuplexClientMaxPendingBytes,
-                 pending_charge,
-                 incoming_charge,
+                 bufferqueueGetCharge(&pair->pending),
+                 sbufGetQueueCharge(buf),
                  (unsigned) kHalfDuplexClientMaxPendingCharge);
             lineReuseBuffer(main, buf);
             halfduplexclientEndPair(pair, NULL);
             return;
+        }
+        if (! pair->source_pause_sent)
+        {
+            pair->source_pause_sent = true;
+            tunnelPrevDownStreamPause(t, main);
+            halfduplexclientSchedulePump(pair);
         }
         return;
     }
@@ -181,16 +170,9 @@ void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *bu
     {
         // This admitted batch crosses lines. Both submissions queue before
         // either transport can call back. No future Est is required.
-        sbuf_t *download;
-        sbuf_t *upload;
-        if (! frameIntro(pair->upload, buf, &upload, &download))
-        {
-            halfduplexclientEndPair(pair, NULL);
-            return;
-        }
-        pair->intro = kHalfDuplexUploadIntroSent;
+        sbuf_t *download = makeDownloadIntro(pair);
+        buf              = frameUploadIntro(pair, buf);
         tunnelNextUpStreamPayload(t, pair->download, download);
-        buf = upload;
     }
     tunnelNextUpStreamPayload(t, pair->upload, buf);
 }

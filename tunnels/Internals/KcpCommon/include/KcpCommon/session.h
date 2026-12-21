@@ -84,6 +84,9 @@ typedef struct kcp_config_s
 
 typedef struct kcp_callbacks_s
 {
+    /* A tunnel endpoint checks its own destination before taking a staged
+     * datagram or a recovered stream record. False leaves it in the engine. */
+    bool (*ready)(void *user, bool wire, unsigned sent, bool backlog);
     /* Payload and emit transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -102,6 +105,8 @@ void           kcpSessionRetain(kcp_session_t *session);
 void           kcpSessionRelease(kcp_session_t *session);
 /* Start after the neighboring transport Init has safely returned. */
 void kcpSessionStart(kcp_session_t *session);
+/* Continue a staged batch after a deferred or blocked output. */
+void kcpSessionContinue(void *session);
 /* Server startup gate: no KCP output/delivery until the service Init is safe. */
 void kcpSessionSetReady(kcp_session_t *session);
 void kcpSessionSend(kcp_session_t *session, sbuf_t *payload);

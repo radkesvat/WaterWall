@@ -2,6 +2,12 @@
 
 #include "loggers/network_logger.h"
 
+bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, void (*resume)(void *), void *userdata)
+{
+    output->waiting = true;
+    return paused || tunnelAfterPayload(wire, upstream, &output->wake, resume, userdata);
+}
+
 struct h2_data_item_s
 {
     sbuf_t         *payload;
@@ -40,9 +46,11 @@ bool h2DataTryAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream)
     assert(payload == NULL || ! sbufIsSplice(payload));
 
     buffer_budget_cost_t cost = {0};
-    if (payload != NULL && (! bufferbudgetTryGetCost(payload, &cost) || ! bufferbudgetTryAcquire(&queue->budget, cost)))
+    if (payload != NULL)
     {
-        return false;
+        cost = bufferbudgetGetCost(payload);
+        if (! bufferbudgetTryAcquire(&queue->budget, cost))
+            return false;
     }
     h2_data_item_t *item = memoryAllocate(sizeof(*item));
     *item                = (h2_data_item_t) {.payload = payload, .end_stream = end_stream, .charge = cost.charge};
@@ -89,7 +97,7 @@ static ssize_t h2DataReadCallback(nghttp2_session *session, int32_t stream_id, u
         memoryCopy(buf, sbufGetRawPtr(item->payload) + item->offset, to_copy);
         item->offset += to_copy;
         /* The buffer stays charged until its last DATA frame is sent or the session closes. */
-        bufferbudgetRelease(&queue->budget, (buffer_budget_cost_t) {.bytes = to_copy});
+        bufferbudgetReleaseBytes(&queue->budget, to_copy);
     }
     if (item->offset == payload_len)
     {

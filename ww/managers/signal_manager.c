@@ -933,12 +933,13 @@ bool signalmanagerStart(void)
     // After adoption the loop owns the read end even when registration
     // fails. Closing its numeric descriptor again could hit a replacement.
     wio_t *io = wioGet(loop, signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
-    if (io != NULL)
+    const bool adopted = io != NULL;
+    if (adopted)
         wioSetCallBackRead(io, worker0ShutdownPipeReadCB);
-    if (io == NULL || wioRead(io) != 0)
+    if (! adopted || wioRead(io) != 0)
     {
         printError("Failed to register shutdown self-pipe with worker 0 event loop\n");
-        if (io == NULL)
+        if (! adopted)
             discard close(signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
         discard close(signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_WRITE]);
         signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]  = -1;

@@ -17,6 +17,7 @@
 #include "settings_geometry_cases.h"
 #include "test_assert.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 
 #ifdef WATERWALL_KCP_TEST_UDP_CONNECTOR
 #include "UdpConnector/structure.h"
@@ -859,9 +860,11 @@ static void dispatchTurns(void)
     /* In direct mode each datagram crosses the wire and enters its peer,
      * which may return both an application record and a wire ACK. */
     const unsigned max_turns = 6 * kMaxPackets / kTunnelDispatchQuantum;
-    for (unsigned i = 0; i < max_turns && wloopDeferPending(&getWorker(0)->dispatch.wake); ++i)
+    /* The endpoint also yields after its handoff quota. Run that
+     * continuation before deciding which datagrams this flight contains. */
+    for (unsigned i = 0; i < max_turns && ! list_empty(&getWorkerLoop(0)->deferred); ++i)
         discard wloopProcessEvents(getWorkerLoop(0), 0);
-    require(! wloopDeferPending(&getWorker(0)->dispatch.wake), "admitted KCP flight did not settle");
+    require(list_empty(&getWorkerLoop(0)->deferred), "admitted KCP flight did not settle");
 }
 
 static void flushWire(void)
@@ -2299,6 +2302,48 @@ static void caseCarrierInputLimits(void)
         teardown();
     }
 }
+static void caseParkedCarrier(void)
+{
+    testCaseSet("KCP pressure waits for an actual carrier handoff");
+    for (unsigned server = 0; server < 2; ++server)
+    {
+        fixture_t fixture;
+        setup(&fixture, true, 1000, 1000, 1500);
+        endpoint_t *ep = openApp();
+        established(ep);
+        line_t *carrier = server ? fixture.carrier : ep->transport;
+        (server ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(fixture.wire, carrier);
+        sendBytes(ep, server, 1);
+        pump(50);
+        require(tunnelPayloadPending(carrier, ! server) && ! tunnelDispatchHasFeedback(carrier),
+                "KCP did not park a datagram");
+        carrierPressure(ep, server, true);
+        carrierPressure(ep, server, false);
+        require(ep->pauses[server] == 1 && ep->resumes[server] == 0, "carrier Resume overtook a parked KCP datagram");
+        sendBytes(ep, server, 65535);
+        pump(50);
+        require(ep->received[server] == 0 && ep->resumes[server] == 0, "parked KCP flight escaped");
+        (server ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(fixture.wire, carrier);
+        pump(500);
+        require(ep->received[server] == 65536 && ep->resumes[server] == 1, "KCP flight stalled after unblock");
+        line_t   *application = server ? ep->app : ep->service;
+        tunnel_t *consumer    = server ? fixture.source : fixture.service;
+        (server ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(consumer, application);
+        sendBytes(ep, server, 1);
+        pump(50);
+        require(tunnelPayloadPending(application, ! server), "KCP did not park a stream record");
+        (server ? tunnelNextUpStreamPause : tunnelPrevDownStreamPause)(consumer, application);
+        (server ? tunnelNextUpStreamResume : tunnelPrevDownStreamResume)(consumer, application);
+        require(fixture.wire_pauses[! server] == 1 && fixture.wire_resumes[! server] == 0,
+                "application Resume overtook a parked KCP record");
+        (server ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(consumer, application);
+        pump(50);
+        require(ep->received[server] == 65537 && fixture.wire_resumes[! server] == 1,
+                "the parked record lost data or stranded carrier reads");
+        teardown();
+    }
+}
+
 static void caseAdvisorySignals(void)
 {
     testCaseSet("repeat advisory signals map split lines without gating due KCP output");
@@ -2729,6 +2774,7 @@ int kcpSessionCases(const char *selection)
         }
         caseCarrierStopReentry();
         caseAdvisorySignals();
+        caseParkedCarrier();
         casePressureDuringCarrierBatch();
         caseSharedCarrierPressure();
         caseSharedCarrierPressureReentry();

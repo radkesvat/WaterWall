@@ -10,5 +10,5 @@ void muxserverTunnelUpStreamResume(tunnel_t *t, line_t *parent_l)
     if (parent->parent_state->credit != NULL)
         muxCreditPump(parent->parent_state->credit);
     else
-        muxserverReactiveDrain(t, parent_l);
+        muxReactiveDrain(t, parent_l);
 }

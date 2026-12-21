@@ -25,6 +25,7 @@
 
 #include "StreamToPackets/structure.h"
 
+#include "../support/c/fixtures/raw_line.h"
 #include "wthread.h"
 
 enum
@@ -74,9 +75,7 @@ static line_t *benchmarkLineCreate(uint32_t lstate_size, const char *source_ip)
     line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + lstate_size);
 
     requireOrExit(l != NULL, "failed to allocate a benchmark line");
-    atomic_init(&l->refc, 1);
-    l->alive = true;
-    l->wid   = 0;
+    testRawLineInit(l, 0);
     requireOrExit(addresscontextSetIpAddress(lineGetSourceAddressContext(l), source_ip),
                   "failed to set a benchmark source IP");
     return l;

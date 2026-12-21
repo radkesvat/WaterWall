@@ -726,26 +726,21 @@ then forwards that Init and releases retained application payload in FIFO order.
 The next node can submit replies and `Est` during its Init. The dispatcher
 delivers these downstream after the upstream traversal returns.
 
-The resolver can retain up to 2 MiB of application data and 2 MiB of buffer
-allocation charge per line. Input submitted during the next Init counts against
-these limits when the resolver receives it. The first queued input pauses its source.
-This local hold is separate from a received Pause. The DNS exchange can
-proceed independently. The resolver respects consumer pressure and keeps
-new input behind older bytes. Overflow or resolution failure closes only
-the already-initialized directions. Once the next Init has run on a normal
-TCP stream, source Finish hands off the accepted startup FIFO in order,
-including during advisory Pause. If the destination finishes during a
-handoff, the resolver discards the rest. The resolver releases local state
-before propagating Finish and sends no callbacks toward the finished source.
+On a normal TCP stream the resolver pauses the source during a lookup.
+The dispatcher holds in-flight input in order, sharing a limit of 2 MiB of
+payload and 8 MiB of storage charge across the line in each direction.
+Delivery starts after the next Init when the path is writable. If the source
+closes, the dispatcher sends ready bytes first and cancels any suffix still
+waiting on DNS or Resume. Lookup failure and overflow close the affected line.
 
-The resolver records the application transport after its prepare hook, before the next node
-can change the address metadata. Only a normal line with an exact TCP
-destination drains queued bytes at close. Flexible offers pass through for a
-later selector. Other pending input is released when the line closes.
+For datagrams and paths that can still select UDP, the resolver accepts
+the first datagram before asking its source to pause. Pausing earlier can
+cause the listener to drop that packet. The private queue allows 2 MiB
+of payload and 2 MiB of charge, including required per-datagram routes.
+It discards pending input on close.
 
-Failed hard-limit admission is reported through the DNS logger: `ERROR` when
-application retention or incoming DNS transport limits close a connection, and
-`WARN` when a socket-open or outgoing DNS send limit refuses an operation.
+The DNS logger reports private queue and incoming DNS transport limit
+failures at `ERROR`. Socket-open or outgoing DNS send refusals use `WARN`.
 Messages identify the node, worker, application destination or known DNS peer,
 specific limit, current and incoming usage, allowed value, and resulting action.
 The first failure logs immediately. Repeated failures are limited separately

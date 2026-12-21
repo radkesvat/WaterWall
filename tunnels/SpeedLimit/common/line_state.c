@@ -6,6 +6,7 @@ void speedlimitInitShaper(speedlimit_direction_t *direction)
     trafficshaperInit(direction->upstream ? &state->up : &state->down,
                       state->line,
                       state->tunnel,
+                      direction->upstream,
                       direction->upstream ? &state->up_budget : &state->down_budget,
                       &speedlimitShaperOps,
                       direction,
@@ -63,7 +64,7 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
         trafficshaperQuiesce(&state->down);
         trafficshaperDiscardPending(upstream ? &state->down : &state->up);
         sbuf_t *buffer;
-        while ((buffer = trafficshaperPopForFinish(output, SIZE_MAX)) != NULL)
+        while ((buffer = trafficshaperPopForFinish(output, kTunnelPayloadHandoff)) != NULL)
         {
             /* The Finish frame owns this drain. Dispatch preserves the
              * final payload order and discards writes to a retired receiver. */

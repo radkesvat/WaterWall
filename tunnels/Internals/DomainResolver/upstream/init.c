@@ -13,11 +13,17 @@ void domainresolverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    /* Only an exact stream can drain like a stream. A flexible offer belongs
-     * to the next selector, so preserve its deliveries and the offer. */
-    ls->drain_on_finish =
-        addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp &&
-        ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l);
+    /* A UDP source drops fresh arrivals after Pause. Keep the first
+     * datagram and its route before pausing even on a flexible offer. */
+    ls->stream = addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp &&
+                 ! l->is_packet_line;
+    if (! ls->stream)
+    {
+        bufferqueueInitEmpty(&ls->pending);
+        bufferbudgetInit(&ls->pending_budget,
+                         (buffer_budget_cost_t) {kDomainResolverMaxPendingBytes, kDomainResolverMaxPendingBytes});
+        bufferqueueAttachBudget(&ls->pending, &ls->pending_budget);
+    }
 
     bool resolving = false;
     if (UNLIKELY(! domainresolverStartResolveIfNeeded(t, l, ls, &resolving)))

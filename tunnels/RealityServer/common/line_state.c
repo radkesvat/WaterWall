@@ -14,8 +14,7 @@ void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t 
 void realityserverLinestateDestroy(realityserver_lstate_t *ls)
 {
     assert(ls->peer == NULL && ls->visitor_link == NULL);
-    if (wloopDeferPending(&ls->cover_resume))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->cover_resume);
+    tunnelCancelFeedback(&ls->cover_resume);
     bufferstreamDestroy(&ls->read_stream);
     realityserverTlsParserDestroy(&ls->client_hello_parser);
     realityserverTlsParserDestroy(&ls->server_hello_parser);

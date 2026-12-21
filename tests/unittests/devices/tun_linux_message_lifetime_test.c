@@ -5003,7 +5003,7 @@ static void testSameWorkerTunBurstCoalescesTcpAcks(test_env_t *env)
     reads[6] = (injected_io_result_t) {.result = -1, .error = EAGAIN};
     armDeviceReads(reads, ARRAY_SIZE(reads));
     active_ack_probe = &probe;
-    require(wloopInvokeNormalCallback(loop, readTcpBurst, NULL), "TCP native receive callback admission failed");
+    wloopInvokeNormalCallback(loop, readTcpBurst, NULL);
     require(captured_message_count == 0, "same-worker receive burst queued an avoidable FIFO notification");
     require(probe.received == 6000 && probe.outputs == 1 && probe.last_flags == TCP_ACK &&
                 probe.last_ack == probe.peer_next + 6000 && probe.batches == 1,
@@ -5031,7 +5031,7 @@ static void testSameWorkerTunBurstCoalescesTcpAcks(test_env_t *env)
     boundary_reads[kBoundaryPackets] = (injected_io_result_t) {.result = -1, .error = EAGAIN};
     armDeviceReads(boundary_reads, ARRAY_SIZE(boundary_reads));
     active_ack_probe = &probe;
-    require(wloopInvokeNormalCallback(loop, readTcpBurst, NULL), "TCP byte-boundary callback admission failed");
+    wloopInvokeNormalCallback(loop, readTcpBurst, NULL);
     require(observed_read_calls == kBoundaryPackets - 1 && captured_message_count == 0,
             "raw receive collection exceeded its byte quantum or queued a tail");
     require(probe.received == (kBoundaryPackets - 1) * kBoundaryPayload && probe.outputs > 0 && probe.batches == 1 &&
@@ -5043,7 +5043,7 @@ static void testSameWorkerTunBurstCoalescesTcpAcks(test_env_t *env)
             "raw byte-boundary yield retained packet credit or disabled readiness");
     active_ack_probe             = NULL;
     const unsigned first_outputs = probe.outputs;
-    require(wloopInvokeNormalCallback(loop, readTcpBurst, NULL), "TCP byte-boundary continuation admission failed");
+    wloopInvokeNormalCallback(loop, readTcpBurst, NULL);
     require(observed_read_calls == ARRAY_SIZE(boundary_reads) && captured_message_count == 0 &&
                 probe.received == kBoundaryPackets * kBoundaryPayload && probe.outputs > first_outputs &&
                 probe.batches == 2 && probe.last_ack == probe.peer_next + kBoundaryPackets * kBoundaryPayload,

@@ -13,7 +13,7 @@ void muxserverTunnelDownStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
 
     assert(child_ls->is_child);
 
-    if (UNLIKELY(child_ls->close_state != kMuxServerChildCloseOpen))
+    if (UNLIKELY(child_ls->close_state != kMuxChildCloseOpen))
     {
         lineReuseBuffer(child_l, buf);
         return;
@@ -33,5 +33,5 @@ void muxserverTunnelDownStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     if (child_ls->parent->parent_state->credit != NULL)
         muxCreditSend(child_ls->parent->parent_state->credit, child_ls->connection_id, buf);
     else
-        muxserverReactiveSend(t, child_l, child_ls, buf);
+        discard muxReactiveSend(child_ls, buf);
 }

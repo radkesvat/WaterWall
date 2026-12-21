@@ -64,7 +64,7 @@ static int rememberSession(SSL *ssl, SSL_SESSION *session)
     return f->cache_callback(ssl, session);
 }
 
-static void nextInit(tunnel_t *t, line_t *line)
+static void ignoreControl(tunnel_t *t, line_t *line)
 {
     discard t;
     discard line;
@@ -93,18 +93,6 @@ static void prevPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
     require(sbufGetLength(buffer) == 4 && memoryCompare(sbufGetRawPtr(buffer), "pong", 4) == 0,
             "ordinary TLS connection delivered incorrect application data");
     lineReuseBuffer(line, buffer);
-}
-
-static void nextFinish(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-}
-
-static void prevFinish(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
 }
 
 static void handshakeReady(tunnel_t *owner, line_t *line)
@@ -189,11 +177,13 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
     f->server_context = newServerContext(version);
     tunnelBind(f->prev, f->tls);
     tunnelBind(f->tls, f->next);
-    f->next->fnInitU    = nextInit;
+    f->next->fnInitU    = ignoreControl;
     f->next->fnPayloadU = nextPayload;
-    f->next->fnFinU     = nextFinish;
+    f->next->fnFinU     = ignoreControl;
     f->prev->fnPayloadD = prevPayload;
-    f->prev->fnFinD     = prevFinish;
+    f->prev->fnFinD     = ignoreControl;
+    f->prev->fnPauseD   = ignoreControl;
+    f->prev->fnResumeD  = ignoreControl;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
     f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
     f->takeover         = takeover;

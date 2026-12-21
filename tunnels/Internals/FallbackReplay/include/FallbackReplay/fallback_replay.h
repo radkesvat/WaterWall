@@ -38,6 +38,7 @@ typedef struct fallback_replay_s
     const fallback_replay_config_t *config;
     tunnel_t                       *branch;
     wloop_deferred_t                deferred;
+    tunnel_feedback_t               writable;
     line_t                         *deferred_line;
     tunnel_t                       *deferred_owner;
     LineTaskFnNoBuf                 deferred_task;
@@ -46,6 +47,8 @@ typedef struct fallback_replay_s
     bool                            dispatching : 1;
     bool                            scheduled : 1;
     bool                            closing : 1;
+    bool                            paused : 1;
+    bool                            held : 1;
 } fallback_replay_t;
 
 /* Consumes transcript on every result, leaving it empty and unbound. Preserves
@@ -76,6 +79,10 @@ fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunne
  * the state even when the borrowed line remains alive. */
 fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_t *owner, line_t *line, sbuf_t *payload,
                                               LineTaskFnNoBuf task);
+
+/* Relay branch pressure. A due batch retains the producer hold until
+ * its last write and any resulting feedback settle. */
+void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *line, bool paused);
 
 /* The node's scheduled callback resolves its embedded replay and calls OnTask.
  * A late callback after Destroy is a harmless Gone result. */

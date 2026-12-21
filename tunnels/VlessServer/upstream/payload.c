@@ -28,7 +28,7 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         vlessserverCloseLineBidirectional(t, l);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake))
+    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
     {
         if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
             vlessserverCloseLineBidirectional(t, l);

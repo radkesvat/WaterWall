@@ -25,7 +25,6 @@ static void onLingerClose(wio_t *io)
     weventSetUserData(io, NULL);
     wioSetCallBackRead(io, NULL);
     wioSetCallBackWrite(io, NULL);
-    wioSetCallBackClose(io, NULL);
     local_idle_item_t *idle = linger->idle;
     linger->idle            = NULL;
     if (idle != NULL)
@@ -47,7 +46,7 @@ static void onLingerExpire(local_idle_item_t *item)
     linger->idle                 = NULL;
     linger->table                = NULL;
     // Stop and expiry discard any pending output without extending the deadline.
-    wioFree(linger->io);
+    wioClose(linger->io);
 }
 
 static void onLingerRead(wio_t *io, sbuf_t *buf)
@@ -64,7 +63,7 @@ static void onLingerRead(wio_t *io, sbuf_t *buf)
             // Keep accepted output and its original flush deadline, without
             // reopening the receive window or starting a new linger phase.
             if (wioCheckWriteComplete(io))
-                wioFree(io);
+                wioClose(io);
             return;
         }
     }
@@ -74,7 +73,7 @@ static void onLingerRead(wio_t *io, sbuf_t *buf)
     const uint64_t now = wloopNowMonotonicMS(weventGetLoop(io));
     if (now >= linger->deadline_ms)
     {
-        wioFree(io);
+        wioClose(io);
         return;
     }
     localidletableKeepIdleItemForAtleast(
@@ -89,7 +88,7 @@ static void onLingerWriteComplete(wio_t *io)
     tcp_adapter_linger_t *linger = weventGetUserdata(io);
     if (linger->max_discard_bytes != 0 && linger->discard_bytes_remaining == 0)
     {
-        wioFree(io);
+        wioClose(io);
         return;
     }
 

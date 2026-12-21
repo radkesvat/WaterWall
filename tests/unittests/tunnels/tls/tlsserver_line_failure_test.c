@@ -248,23 +248,22 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
     const uint32_t      length = dimension == 0 ? 2 * 1024 * 1024 : dimension == 1 ? 0 : 1;
     twfRequire(fixture.trace.next_init == 1 && ! ls->handshake_completed,
                "backend must open before the client TLS handshake");
+    size_t charge = 0;
     for (unsigned i = 0; i < count; ++i)
     {
         sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, length, 0);
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
+        charge += sbufGetQueueCharge(buf);
         tunnelPrevDownStreamPayload(fixture.next, l, buf);
     }
     twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
-                   bufferqueueGetLength(&ls->pending_down) == (size_t) count * length &&
-                   bufferqueueGetEntryCount(&ls->pending_down) == count,
-               "pending plaintext was refused before its byte or charge limit");
-    const buffer_budget_cost_t limits = bufferbudgetGetLimits(&ls->pending_down_budget);
+                   tunnelReceiverPayloadPending(fixture.tls, l, false) && ! tunnelDispatchHasFeedback(l),
+               "early backend replies must remain parked without a runnable callback");
     if (dimension != 0)
     {
-        /* Empty and one-byte buffers may exceed the former entry cap. Fill the
-         * remaining charge with a large allocation carrying the same tiny payload. */
-        const size_t remaining = limits.charge - bufferqueueGetCharge(&ls->pending_down);
+        /* Fill the remaining storage allowance with one tiny payload. */
+        const size_t remaining = (8U << 20) - charge;
         const size_t overhead  = sizeof(sbuf_t) + kSbufAllocationAlignment;
         twfRequire(remaining > overhead && remaining <= UINT32_MAX, "exact charge fixture geometry");
         sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, (uint32_t) (remaining - overhead), 0);
@@ -272,16 +271,8 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         memorySet(sbufGetMutablePtr(buf), 0x71, length);
         twfRequire(sbufGetQueueCharge(buf) == remaining, "filler did not reach exact pending charge limit");
         tunnelPrevDownStreamPayload(fixture.next, l, buf);
-        twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
-                       bufferqueueGetLength(&ls->pending_down) == (size_t) (count + 1) * length &&
-                       bufferqueueGetEntryCount(&ls->pending_down) == count + 1 &&
-                       bufferbudgetGetUsage(&ls->pending_down_budget).charge == limits.charge,
-                   "exact pending plaintext charge limit was refused or altered");
-    }
-    else
-    {
-        twfRequire(bufferbudgetGetUsage(&ls->pending_down_budget).bytes == limits.bytes,
-                   "pending plaintext did not reach its exact byte limit");
+        twfRequire(lineCanStartWork(l, fixture.tls) && tunnelReceiverPayloadPending(fixture.tls, l, false),
+                   "exact pending plaintext charge limit was refused");
     }
     if (overflow)
     {
@@ -291,13 +282,15 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
         memorySet(sbufGetMutablePtr(buf), 0x72, extra_length);
         tunnelPrevDownStreamPayload(fixture.next, l, buf);
         twfRequireEqualText(
-            fixture.trace.seq, "IfF", "pending plaintext overflow did not return downstream before queued Finish");
+            fixture.trace.seq, "IFf", "pending plaintext overflow did not settle the backend then the owner");
     }
     else
     {
         tunnelCloseFrom(fixture.prev, l, NULL);
         twfRequireEqualText(fixture.trace.seq, "IF", "ordinary close reflected toward the finished source");
     }
+    for (unsigned turn = 0; turn < count && linePendingDispatchCount(l) != 0; ++turn)
+        twfRequire(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "settle canceled backend deliveries");
     twfRequireLineStateZeroed(l, fixture.tls, "pending plaintext survived close");
     twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "pending plaintext retained a line reference");
     twfRequireNoLeakedBuffers();

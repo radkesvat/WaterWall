@@ -429,8 +429,7 @@ per line. Before refusing ordinary input on charge pressure, it coalesces the ba
 best-fit storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from
 fallback are not intentionally delayed.
 
-Pause/Resume are forwarded transparently on the selected fallback path, including repeats. A due delayed batch does not
-wait for Resume. On upstream `Finish`, the server submits at most one final FIFO batch before fallback `Finish`,
+Scheduled fallback output waits for branch permission and sends at most 1 MiB per handoff. On upstream `Finish`, the server submits at most one final FIFO batch before fallback `Finish`,
 including when the branch has requested Pause. A branch still inside Init discards the local batch. Delay and jitter are
 only mitigations; they do not prove timing indistinguishability. Measure the deployment path and choose values that match
 the service being impersonated.

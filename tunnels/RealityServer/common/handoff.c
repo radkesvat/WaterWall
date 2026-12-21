@@ -75,31 +75,20 @@ static void releaseCoverPause(void *userdata)
     realityserver_lstate_t *ls = userdata;
     tunnel_t               *t  = ls->owner;
     line_t                 *l  = ls->line;
-    if (! lineCanStartWork(l, t))
-        return;
-    if (! tunnelDispatchCanStartBatch(l))
-    {
-        discard wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->cover_resume, releaseCoverPause, ls);
-        return;
-    }
-    if (ls->frontend_read_paused && ! ls->protected_read_paused)
+    if (lineCanStartWork(l, t) && ls->frontend_read_paused && ! ls->protected_read_paused)
     {
         ls->frontend_read_paused = false;
         tunnelPrevDownStreamResume(t, l);
     }
 }
 
-static void realityserverReleaseCoverPause(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
+static void realityserverReleaseCoverPause(line_t *l, realityserver_lstate_t *ls)
 {
-    if (! ls->frontend_read_paused || ls->protected_read_paused)
-        return;
-    if (tunnelDispatchHasFeedback(l))
+    if (ls->frontend_read_paused && ! ls->protected_read_paused)
     {
-        discard wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->cover_resume, releaseCoverPause, ls);
-        return;
+        const bool admitted = tunnelAfterFeedback(l, &ls->cover_resume, releaseCoverPause, ls);
+        discard    admitted; // Quiescence keeps the hold until line cleanup.
     }
-    ls->frontend_read_paused = false;
-    tunnelPrevDownStreamResume(t, l);
 }
 
 static bool startupStillConnected(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
@@ -137,7 +126,7 @@ bool realityserverStartProtected(tunnel_t *t, line_t *l)
         if (! startupStillConnected(t, l, ls))
             return false;
     }
-    realityserverReleaseCoverPause(t, l, ls);
+    realityserverReleaseCoverPause(l, ls);
 
     return true;
 }
@@ -172,7 +161,7 @@ bool realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l)
     ls->handoff_ack_sent        = true;
     ls->mode                    = kRealityServerModeHandoffAwaitConfirm;
     tunnelPrevDownStreamPayload(t, l, frame);
-    realityserverReleaseCoverPause(t, l, ls);
+    realityserverReleaseCoverPause(l, ls);
     return true;
 }
 

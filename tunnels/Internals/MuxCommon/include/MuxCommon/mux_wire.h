@@ -42,12 +42,48 @@ enum
     kMuxMaxBufferedFrameLength = kMuxMaxDataFrameLength + kMuxFrameLength,
 };
 
+static inline bool muxTurnFull(size_t bytes, unsigned entries)
+{
+    return bytes >= kTunnelPayloadHandoff || entries >= 64;
+}
+
+/* An independent drain waits for its last handoff before taking another
+ * frame. With the direction empty, only an oversized backing allocation
+ * can prevent a bounded frame from fitting. Compact that allocation once. */
+static inline void muxHandoff(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buf)
+{
+    assert(! tunnelPayloadPending(line, upstream));
+    assert(sbufGetLength(buf) <= kMuxMaxDataFrameLength + 2 * kMuxFrameLength);
+    if (UNLIKELY(! tunnelPayloadFits(line, upstream, buf)))
+    {
+        assert(! sbufIsSplice(buf));
+        sbuf_t *copy =
+            sbufCreateWithPadding(sbufGetLength(buf), bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)));
+        sbufMoveTo(copy, buf, sbufGetLength(buf));
+        lineReuseBuffer(line, buf);
+        buf = copy;
+    }
+    if (upstream)
+        tunnelNextUpStreamPayload(t, line, buf);
+    else
+        tunnelPrevDownStreamPayload(t, line, buf);
+}
+
 /** Serialize a valid payload length (0 through kMuxMaxDataFrameLength inclusive). */
 WW_EXPORT void muxSetMuxFrameHeader(mux_wire_header_t *frame, mux_length_t length, mux_cid_t cid, uint8_t flag);
 
 WW_EXPORT void muxMakeMuxFrame(sbuf_t *buf, mux_cid_t cid, uint8_t flag);
 
 WW_EXPORT void muxMakeMuxOpenDataFrames(sbuf_t *buf, mux_cid_t cid);
+
+WW_EXPORT void muxMakeMuxOpenCloseFrames(sbuf_t *buf, mux_cid_t cid);
+
+/* Consume a single fitting frame (including an empty Data frame). The
+ * caller owns the returned buffer, which can replace a short-headroom input. */
+WW_EXPORT WW_MUST_USE sbuf_t *muxEncodeDataFrame(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open);
+
+void    muxRequirePadding(tunnel_t *t, bool prepend_open);
+sbuf_t *muxControlFrame(tunnel_t *t, line_t *carrier, mux_cid_t cid, uint8_t flag, bool prepend_open);
 
 /** Decode eight bytes, including unaligned storage, without validating the length. */
 WW_EXPORT void muxDecodeFrameHeader(const void *wire, mux_frame_t *frame);

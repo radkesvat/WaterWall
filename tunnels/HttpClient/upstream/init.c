@@ -25,7 +25,10 @@ void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         httpclientCarrierStart(t, l);
         return;
     }
-    httpclientLinestateInitialize(lineGetState(l, t), t, l);
+    httpclient_lstate_t *ls = lineGetState(l, t);
+    httpclientLinestateInitialize(ls, t, l);
+    if (ts->websocket_enabled || ts->start_mode == kHttpClientStartRawUpgrade)
+        tunnelStartupHold(&ls->startup, t, l);
     httpclientStartTransport(t, l);
 }
 

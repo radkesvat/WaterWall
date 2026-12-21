@@ -140,9 +140,11 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
             reverseclientRefill(t, wid);
     }
 
+    tunnelCancelFeedback(&pair->delivery);
     if (origin == kReverseClientCloseTransport && ! transport->aborting && ! worker->stopping &&
         pair->destination_init_sent && lineCanStartWork(destination, t) &&
-        (activation->initial_payload != NULL || bufferqueueGetEntryCount(&activation->pending) != 0))
+        (activation->initial_payload != NULL || bufferqueueGetEntryCount(&activation->pending) != 0 ||
+         (activation->dispatching && tunnelPayloadPending(destination, true))))
     {
         // The destination may still be waiting for Init. Its original
         // reservation and FIFO survive an orderly EOF on the transport.

@@ -3,7 +3,7 @@
  * define this suite.
  * Cases: caseNoPendingPayload, casePendingFifoFlushAndDeadTask,
  * caseReentrantNonterminalCallbacksAreAbsorbed, caseReentrantBranchFinishIsAbsorbed,
- * caseOrdinaryDelayedBatchIgnoresAdvisoryPause, caseZeroDelayIsInlineThroughPause,
+ * caseOrdinaryDelayedBatchWaitsForResume, caseZeroDelayIsInlineThroughPause,
  * caseAlreadyPausedCloseFlushesLocalBatch, caseExactFallbackPendingCeilingFlushesCleanly; the driver
  * lists the remaining cases
  * CTest: waterwall.tlsserver_fallback_finish_lifetime_unit
@@ -257,9 +257,9 @@ static void caseReentrantBranchFinishIsAbsorbed(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseOrdinaryDelayedBatchIgnoresAdvisoryPause(void)
+static void caseOrdinaryDelayedBatchWaitsForResume(void)
 {
-    twfSetCase("TlsServer delayed fallback batch coalesces through advisory Pause");
+    twfSetCase("TlsServer delayed fallback waits for permission and last-write feedback");
 
     tlsserver_fallback_fixture_t fixture;
     fixtureSetup(&fixture);
@@ -276,12 +276,10 @@ static void caseOrdinaryDelayedBatchIgnoresAdvisoryPause(void)
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "-three")),
                "third delayed fallback payload was rejected");
     twfRequire(g_fallback_finish_task.pending, "delayed fallback batch did not schedule one task");
-
     fallbackFinishDriveDelayedTask();
-    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "delayed batch emitted more than one Payload callback");
-    twfRequireEqualText(
-        (const char *) fixture.fallback.received, "one-two-three", "delayed fallback batch lost FIFO ordering");
-    twfRequireEqualText(fixture.trace.seq, "u", "live fallback Pause was not forwarded exactly once");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "first batch did not coalesce");
+    twfRequireEqualText((const char *) fixture.fallback.received, "one-two-three", "delayed batch lost FIFO order");
+    twfRequireEqualText(fixture.trace.seq, "u", "first Pause was not relayed");
     twfRequire(! g_fallback_finish_task.pending, "paused fallback scheduled another payload from the original batch");
 
     twfRequire(tlsserverSendFallbackPayload(
@@ -291,10 +289,13 @@ static void caseOrdinaryDelayedBatchIgnoresAdvisoryPause(void)
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "paused fallback delivered retained bytes early");
 
     fallbackFinishDriveDelayedTask();
-    tunnelDownStreamResume(fixture.node, fixture.line);
-    tunnelDownStreamResume(fixture.node, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "uurr", "repeated fallback Pause/Resume was not relayed");
-    twfRequireEqualU32(fixture.fallback.payload_calls, 2, "due fallback bytes waited for Resume");
+    twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
+               "a due batch ran through Pause or retried its timer");
+    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
+    twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
+    tunnelPrevDownStreamResume(fixture.fallback.fallback, fixture.line);
+    twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
 
@@ -577,7 +578,7 @@ int main(void)
     casePendingFifoFlushAndDeadTask();
     caseReentrantNonterminalCallbacksAreAbsorbed();
     caseReentrantBranchFinishIsAbsorbed();
-    caseOrdinaryDelayedBatchIgnoresAdvisoryPause();
+    caseOrdinaryDelayedBatchWaitsForResume();
     caseZeroDelayIsInlineThroughPause();
     caseZeroDelayStartupPreservesFifo(false);
     caseZeroDelayStartupPreservesFifo(true);

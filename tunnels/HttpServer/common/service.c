@@ -49,7 +49,7 @@ static line_t *detachService(tunnel_t *t, line_t *service, httpserver_lstate_t *
     {
         httpserver_lstate_t *wire_ls = lineGetState(wire, t);
         assert(wire_ls->line_role == kHttpServerLineWire && wire_ls->service_line == service);
-        tunnelCancelFeedback(&wire_ls->h2_resume);
+        tunnelCancelFeedback(&wire_ls->source_resume);
         wire_ls->service_line  = NULL;
         wire_ls->next_finished = true;
     }

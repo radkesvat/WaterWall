@@ -38,6 +38,7 @@ struct kcp_session_s
     kcp_callbacks_t    callbacks;
     void              *user;
     size_t             references;
+    unsigned           sent;
     ikcpcb            *kcp;
     kcp_fec_encoder_t *encoder;
     kcp_fec_decoder_t *decoder;
@@ -65,6 +66,7 @@ struct kcp_session_s
     bool               ready : 1;
     bool               challenge_received : 1;
     bool               driving : 1;
+    bool               receive_pending : 1;
     bool               dirty : 1;
     bool               flush : 1;
     bool               dead : 1;
@@ -346,13 +348,15 @@ static sbuf_t *deliveryBuffer(buffer_pool_t *pool, size_t size)
     return bufferpoolGetBestFit(pool, size, padding);
 }
 
-static void emitOutput(kcp_session_t *s)
+static bool emitOutput(kcp_session_t *s)
 {
     if (s->dead || s->quiesced || kcp_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
         kcp_packet_queue_t_is_empty(&s->output))
     {
-        return;
+        return true;
     }
+    if (s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, false))
+        return false;
     kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
     s->output_bytes -= packet.size;
     sbuf_t *buffer = deliveryBuffer(s->config.pool, packet.size);
@@ -363,12 +367,14 @@ static void emitOutput(kcp_session_t *s)
              packet.size);
         memoryFree(packet.bytes);
         kcpSessionAbort(s, kKcpCapacityFailure);
-        return;
+        return false;
     }
     sbufSetLength(buffer, packet.size);
     memoryCopyLarge(sbufGetMutablePtr(buffer), packet.bytes, packet.size);
     memoryFree(packet.bytes);
+    ++s->sent;
     s->callbacks.emit(s->user, buffer);
+    return true;
 }
 
 static bool expire(kcp_session_t *s, uint64_t now)
@@ -585,6 +591,8 @@ static void processApplication(kcp_session_t *s, sbuf_t *buffer)
 
 static void receiveRecords(kcp_session_t *s)
 {
+    bool backlog       = s->receive_pending;
+    s->receive_pending = false;
     while (! s->dead && ! s->quiesced)
     {
         const uint64_t now = sessionNow(s);
@@ -605,6 +613,15 @@ static void receiveRecords(kcp_session_t *s)
                  peek,
                  (unsigned) bufferpoolGetLargeBufferSize(s->config.pool));
             kcpSessionAbort(s, kKcpProtocolFailure);
+            return;
+        }
+        /* One input can fill a gap and release a whole receive window.
+         * Keep its suffix in KCP, including any ordered CLOSE. Single-byte
+         * control records never need ordinary Payload admission. */
+        if (peek > 1 && ! s->closing && s->callbacks.ready != NULL &&
+            ! s->callbacks.ready(s->user, false, s->sent, backlog))
+        {
+            s->receive_pending = true;
             return;
         }
         sbuf_t *buffer = deliveryBuffer(s->config.pool, (size_t) peek);
@@ -632,6 +649,8 @@ static void receiveRecords(kcp_session_t *s)
         {
             if (! s->closing && sbufGetLength(buffer) != 0 && s->callbacks.payload != NULL)
             {
+                ++s->sent;
+                backlog = true;
                 s->callbacks.payload(s->user, buffer);
                 continue;
             }
@@ -737,23 +756,24 @@ static void armTimer(kcp_session_t *s, uint64_t now)
         return;
     }
     uint64_t next;
+    const bool waiting = s->receive_pending || ! kcp_packet_queue_t_is_empty(&s->output);
     if (sendSettled(s))
     {
         next = s->retention_deadline;
     }
     else if (! s->ready)
     {
-        next = min(s->retry_at, s->handshake_deadline);
+        next = waiting ? s->handshake_deadline : min(s->retry_at, s->handshake_deadline);
         if (s->closing)
             next = min(next, s->send_deadline);
     }
     else
     {
         next = s->closing ? s->send_deadline : kcpDeadline(s->last_recv, s->config.options.no_recv_timeout_ms);
-        if (! s->closing && ! s->ping_sent)
+        if (! waiting && ! s->closing && ! s->ping_sent)
             next = min(next, kcpDeadline(s->last_recv, s->config.options.ping_interval_ms));
         /* Idle sessions need only ping/expiry. New input runs the driver immediately. */
-        if (hasKcpWork(s->kcp))
+        if (! waiting && hasKcpWork(s->kcp))
             next = min(next, s->next_update);
     }
     uint64_t delay = next > now ? next - now : 1U;
@@ -780,7 +800,7 @@ static void consumeWork(kcp_session_t *s)
         bufferbudgetReservationRelease(&event.reservation);
         if (s->ready && event.wire)
             receiveRecords(s);
-        if (! kcp_packet_queue_t_is_empty(&s->output))
+        if (s->receive_pending || ! kcp_packet_queue_t_is_empty(&s->output))
             return;
     }
 }
@@ -829,9 +849,13 @@ static void drive(kcp_session_t *s)
 
     kcpSessionRetain(s);
     s->driving = true;
+    s->sent    = 0;
     for (;;)
     {
-        consumeWork(s);
+        if (s->receive_pending)
+            receiveRecords(s);
+        if (! s->receive_pending && (s->ready || kcp_packet_queue_t_is_empty(&s->output)))
+            consumeWork(s);
         const uint64_t now = sessionNow(s);
         if (s->dead || s->quiesced || expire(s, now))
             break;
@@ -843,11 +867,14 @@ static void drive(kcp_session_t *s)
          * no new update/flush may append another library batch before it drains. */
         if (! kcp_packet_queue_t_is_empty(&s->output))
         {
-            if (! s->started)
+            if (! s->started || ! emitOutput(s))
                 break;
-            emitOutput(s);
             continue;
         }
+        /* A pending receive can hide a CLOSE. Do not publish its ACK
+         * before delivery of the preceding records and application close. */
+        if (s->receive_pending)
+            break;
         if (s->started && s->client && ! s->ready && now >= s->retry_at)
         {
             stageHandshake(s);
@@ -862,8 +889,8 @@ static void drive(kcp_session_t *s)
             kcpSessionAbort(s, kKcpCapacityFailure);
             break;
         }
-        if (s->started)
-            emitOutput(s);
+        if (s->started && ! emitOutput(s))
+            break;
         if (s->dead || s->quiesced)
             break;
         if (kcp_work_queue_t_is_empty(&s->work) && kcp_packet_queue_t_is_empty(&s->output))
@@ -873,10 +900,17 @@ static void drive(kcp_session_t *s)
         if (kcp_work_queue_t_is_empty(&s->work) && ! (s->ready && s->dirty) && kcp_packet_queue_t_is_empty(&s->output))
             break;
     }
+    if (! s->dead && ! s->quiesced && ! s->pressure)
+        reconcilePressure(s);
     s->driving = false;
     if (! s->dead)
         armTimer(s, sessionNow(s));
     kcpSessionRelease(s);
+}
+
+void kcpSessionContinue(void *session)
+{
+    drive(session);
 }
 
 static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
@@ -894,23 +928,17 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
         {
             const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
             const buffer_budget_cost_t limits = bufferbudgetGetLimits(&s->budget);
-            size_t                     charge;
-            if (sbufTryGetQueueCharge(buffer, &charge))
-                LOGW("Kcp%s: closing session: %s input retention admission refused "
-                     "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, retained_charge_bytes=%zu, "
-                     "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
-                     s->client ? "Client" : "Server",
-                     wire ? "carrier" : "nested application",
-                     used.bytes,
-                     sbufGetLength(buffer),
-                     limits.bytes,
-                     used.charge,
-                     charge,
-                     limits.charge);
-            else
-                LOGW("Kcp%s: closing session: input allocation charge is unrepresentable (input_bytes=%zu)",
-                     s->client ? "Client" : "Server",
-                     sbufGetLength(buffer));
+            LOGW("Kcp%s: closing session: %s input retention admission refused "
+                 "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, retained_charge_bytes=%zu, "
+                 "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
+                 s->client ? "Client" : "Server",
+                 wire ? "carrier" : "nested application",
+                 used.bytes,
+                 sbufGetLength(buffer),
+                 limits.bytes,
+                 used.charge,
+                 sbufGetQueueCharge(buffer),
+                 limits.charge);
             bufferpoolReuseBuffer(s->config.pool, buffer);
             kcpSessionAbort(s, kKcpCapacityFailure);
         }

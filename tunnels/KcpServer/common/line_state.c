@@ -176,8 +176,7 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     for (size_t i = 0; i < count; ++i)
     {
         line_t *service = services[i];
-        if (lineIsAlive(service))
-            tunnelCloseFrom(t, service, kcpserverServiceCleanup);
+        tunnelCloseFrom(t, service, kcpserverServiceCleanup);
         lineUnref(service);
     }
 }

@@ -269,9 +269,9 @@ received direction and preserves the worker packet line.
 
 In stream `pause` mode, orderly `Finish` cancels pacing and hands queued bytes to
 the surviving neighbor in FIFO order before forwarding Finish. The final handoff can burst
-through the configured rate and an outstanding consumer Pause. Delivery can wait
-behind earlier output on the same line. If the receiver closes, dispatch releases
-the remaining buffers.
+through the configured rate and an outstanding consumer Pause. Finish cancels
+any suffix that still cannot reach the receiver. A closed receiver gets no
+further payload.
 After `UdpOverTcpClient` this rule applies to the framed TCP stream. After
 `UdpOverTcpServer` the UDP output uses `drop` mode.
 
@@ -286,8 +286,11 @@ by this node, without repeated timer polling while paused. Resume rearms the dra
 but the source remains paused until both the local queue hold and external pressure
 have cleared. On a normal line, if creating or rearming the drain timer is refused, both queues are
 released by managed close on that connection. A pending notification can
-delay the final Resume across a worker turn. Rate credit uses elapsed
-monotonic time, so wall-clock corrections do not change the allowance.
+delay the final Resume across a worker turn. If the next receiver
+blocks delivery, the shaper keeps its unsent bytes and waits without
+polling. Queued stream output uses up to 1 MiB per handoff. Rate credit
+uses elapsed monotonic time, so wall-clock corrections do not change
+the allowance.
 
 The node advertises `kNodeFlagSupportsSplice`. Whole-buffer forwarding and queued
 payloads preserve private pipes. In `pause` mode, partial grants use `sbufMoveRangeTo()`

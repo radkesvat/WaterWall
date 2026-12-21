@@ -81,8 +81,8 @@ void                          runTeardownWinsRace(wid_t wid, race_post_kind_e ki
 void                          runEnqueueWinsRace(wid_t wid, race_post_kind_e kind);
 void                          testWakeupFailurePreservesBothOwnershipContracts(void);
 void                          testLineRefcountPublishesTeardownToFinalReleaser(void);
+void                          testManagedLineRefcountPublishesTeardown(void);
 void                          testTeardownCleanupCannotReadmitMessages(void);
-void                          testPipeToRejectsBadWorkers(void);
 void                          testPipePublicationIsLinearizedWithPreStop(void);
 void                          testPipePayloadFinishLateAndRefused(void);
 void                          testPipePausedReceiverReplay(void);

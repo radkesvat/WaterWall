@@ -3,25 +3,6 @@
 
 #include "wwapi.h"
 
-/* Discard locally owned queue entries. The caller settles its scalar aggregate using the returned charge. */
-static inline size_t muxDiscardRetainedQueue(buffer_queue_t *queue, buffer_pool_t *pool)
-{
-    size_t  charge = 0;
-    sbuf_t *buf;
-    while ((buf = bufferqueuePopFront(queue)) != NULL)
-    {
-        const size_t cost = sbufGetQueueCharge(buf);
-        if (UNLIKELY(charge > SIZE_MAX - cost))
-        {
-            printError("Mux: discarded resource charge overflow");
-            abortProgramNow(1);
-        }
-        charge += cost;
-        bufferpoolReuseBuffer(pool, buf);
-    }
-    return charge;
-}
-
 typedef struct mux_limits_s
 {
     uint32_t max_children;

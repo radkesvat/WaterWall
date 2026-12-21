@@ -16,6 +16,40 @@
 
 #define check(condition) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, "buffer budget contract failed")
 
+static void testBufferCost(void)
+{
+    const size_t overhead = sizeof(sbuf_t) + kSbufAllocationAlignment;
+    size_t       charge   = 0;
+    check(sbufTryComputeQueueCharge(SIZE_MAX - overhead, &charge) && charge == SIZE_MAX);
+    check(! sbufTryComputeQueueCharge(SIZE_MAX - overhead + 1, &charge) && charge == SIZE_MAX);
+
+    sbuf_t *buf = sbufCreateWithPadding(64, 32);
+    sbufAppendBytesInPlace(buf, "abc", 3);
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
+    check(cost.bytes == 3 && cost.charge == sbufGetTotalCapacity(buf) + overhead);
+    buffer_budget_cost_t checked;
+    check(bufferbudgetTryGetCost(buf, &checked) && checked.bytes == cost.bytes && checked.charge == cost.charge);
+    sbufDestroy(buf);
+}
+
+static void testIndependentReleases(void)
+{
+    buffer_budget_t budget;
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {10, 64});
+    check(bufferbudgetTryAcquire(&budget, (buffer_budget_cost_t) {10, 64}));
+
+    bufferbudgetReleaseBytes(&budget, 0);
+    bufferbudgetReleaseCharge(&budget, 0);
+    check(budget.used.bytes == 10 && budget.used.charge == 64);
+
+    bufferbudgetReleaseBytes(&budget, 3);
+    check(budget.used.bytes == 7 && budget.used.charge == 64);
+    bufferbudgetReleaseCharge(&budget, 16);
+    check(budget.used.bytes == 7 && budget.used.charge == 48);
+    bufferbudgetRelease(&budget, budget.used);
+    bufferbudgetAssertEmpty(&budget);
+}
+
 static void testEmptyBufferReservations(void)
 {
     enum
@@ -53,6 +87,8 @@ static void testEmptyBufferReservations(void)
 int main(void)
 {
     testCaseSet("buffer_budget_test");
+    testBufferCost();
+    testIndependentReleases();
     buffer_budget_t budget;
     for (unsigned dimension = 0; dimension < 2; ++dimension)
     {

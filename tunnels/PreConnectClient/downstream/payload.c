@@ -14,6 +14,11 @@ void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
 
     if (spare->phase == kPreConnectClientSpareActive)
     {
+        if (spare->handing_off)
+        {
+            tunnelBlockDownstreamPayload(t, l);
+            preconnectclientAwaitDelivery(spare);
+        }
         tunnelPrevDownStreamPayload(t, spare->application, buf);
         return;
     }

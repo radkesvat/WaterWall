@@ -1649,7 +1649,7 @@ static void testSameWorkerPostsKeepExistingFifo(test_env_t *env)
     require(loop != NULL, "failed to create normal callback loop");
     getCurrentWorker()->loop      = loop;
     normal_post_probe_t post      = {.session = session, .buf = sbufCreate(64)};
-    require(wloopInvokeNormalCallback(loop, postFromNormalCallback, &post), "normal callback was refused");
+    wloopInvokeNormalCallback(loop, postFromNormalCallback, &post);
     require(probe.delivered == 0 && captured_message_count == 1, "same-worker packet bypassed its deferred owner FIFO");
     deliverWorkerQueueMessage(0);
     require(probe.delivered == 1, "same-worker packet was not delivered by its owner FIFO");
@@ -1659,7 +1659,7 @@ static void testSameWorkerPostsKeepExistingFifo(test_env_t *env)
     probe.required_work_steps = &work.steps;
     probe.expected_work_steps = 2;
     post.buf                  = sbufCreate(64);
-    require(wloopInvokeNormalCallback(loop, postFromNormalCallback, &post), "ordered normal callback was refused");
+    wloopInvokeNormalCallback(loop, postFromNormalCallback, &post);
     require(probe.delivered == 1 && captured_message_count == 2,
             "same-worker packet overtook already-scheduled work or scheduled another FIFO token");
     deliverWorkerQueueMessage(1);
@@ -1755,7 +1755,7 @@ static void testReceiveBurstBoundsAndSettlement(test_env_t *env)
                                          .packets             = counts[test],
                                          .packet_length       = lengths[test],
                                          .refuse_continuation = test == 4};
-        require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "receive-burst callback was refused");
+        wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
         const bool continuation = first[test] != counts[test] && ! burst.refuse_continuation;
         require(delivered.delivered == first[test] && captured_message_count == (continuation ? 1U : 0U),
                 "receive burst exceeded its quantum or sent an unnecessary self-notification");
@@ -1785,7 +1785,7 @@ static void testReceiveBurstPreservesQueuedAndForeignWork(test_env_t *env)
     delivered.required_work_steps = &work.steps;
     delivered.expected_work_steps = 2;
     burst_post_probe_t burst      = {.session = session, .delivered = &delivered, .packets = 1, .packet_length = 100};
-    require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "ordered receive burst was refused");
+    wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
     require(work.steps == 0 && delivered.delivered == 0 && captured_message_count == 1,
             "receive burst stole an existing queued token or overtook older aggregate work");
     deliverWorkerQueueMessage(0);
@@ -1798,7 +1798,7 @@ static void testReceiveBurstPreservesQueuedAndForeignWork(test_env_t *env)
     worker_work_probe_t local_work = {.target_steps = 2};
     delivered.required_work_steps  = &local_work.steps;
     burst.head_work                = &local_work;
-    require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "local aggregate burst was refused");
+    wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
     require(local_work.steps == 1 && delivered.delivered == 1 && captured_message_count == 3,
             "inline receive burst failed to retain and reschedule its unfinished aggregate head");
     deliverWorkerQueueMessage(2);
@@ -1808,7 +1808,7 @@ static void testReceiveBurstPreservesQueuedAndForeignWork(test_env_t *env)
     delivered.required_work_steps = NULL;
     burst.head_work               = NULL;
     burst.target_wid              = 1;
-    require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "foreign-target burst was refused");
+    wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
     require(delivered.delivered == 2 && captured_message_count == 4 && captured_messages[3].wid == 1,
             "receive burst ran a foreign worker inline or lost its queued notification");
     deliverWorkerQueueMessage(3);
@@ -1840,7 +1840,7 @@ static void testReceiveBurstCapacityAndClosedGeneration(test_env_t *env)
                                 .packet_length    = 100,
                                 .close_before_end = true,
                                 .check_capacity   = true};
-    require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "closing receive burst was refused");
+    wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
     require(delivered.delivered == 0 && captured_message_count == 0,
             "closed receive burst delivered stale input or queued an unnecessary token");
     requireOutputBudgetEmpty(session);
@@ -1849,7 +1849,7 @@ static void testReceiveBurstCapacityAndClosedGeneration(test_env_t *env)
     require(deviceReaderSessionBegin(session) != 0, "settled receive burst prevented the session from reopening");
     burst.close_before_end = false;
     burst.check_capacity   = false;
-    require(wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst), "reopened receive burst was refused");
+    wloopInvokeNormalCallback(loop, postFromReceiveBurst, &burst);
     require(delivered.delivered == 1 && captured_message_count == 0,
             "reopened receive burst retained stale queue ownership");
     requireOutputBudgetEmpty(session);

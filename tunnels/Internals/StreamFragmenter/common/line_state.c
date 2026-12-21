@@ -22,6 +22,7 @@ void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t
 void streamfragmenterLinestateDestroy(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
+    tunnelCancelFeedback(&ls->handoff);
     if (wloopDeferPending(&ls->wake))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->wake);
     if (ls->timer != NULL)
@@ -56,8 +57,8 @@ void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
     streamfragmenter_lstate_t       *ls = lineGetState(l, t);
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     assert(ls->tunnel == t);
-    if (ls->waiting_for_est || ls->draining || wloopDeferPending(&ls->wake) || ls->head != NULL || ls->timer != NULL ||
-        ls->source_paused || ls->protocol == kStreamFragmenterCollecting)
+    if (ls->waiting_for_est || ls->draining || tunnelFeedbackPending(&ls->handoff) || wloopDeferPending(&ls->wake) ||
+        ls->head != NULL || ls->timer != NULL || ls->source_paused || ls->protocol == kStreamFragmenterCollecting)
         return;
     if (ts->timed && getHRTimeUs() >= ls->deadline_us)
         ls->exhausted = true;

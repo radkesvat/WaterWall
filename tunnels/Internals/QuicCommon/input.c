@@ -43,14 +43,10 @@ static bool quicAdmitApplication(quic_context_t *context, sbuf_t *buffer)
     quic_tstate_t    *state = tunnelGetState(context->tunnel);
     ww_quic_storage_t storage;
     ww_quic_engine_storage(context->engine, &storage);
-    buffer_budget_cost_t used = bufferbudgetGetUsage(&context->application_budget);
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(buffer, &cost))
-    {
-        return false;
-    }
-    size_t marker  = quicPendingMarker(context, &storage);
-    size_t entries = quicApplicationEntries(context);
+    const buffer_budget_cost_t used    = bufferbudgetGetUsage(&context->application_budget);
+    const buffer_budget_cost_t cost    = bufferbudgetGetCost(buffer);
+    const size_t               marker  = quicPendingMarker(context, &storage);
+    const size_t               entries = quicApplicationEntries(context);
     if (cost.bytes + used.bytes + storage.send_bytes + marker > state->max_bytes ||
         1 + entries + storage.send_entries + marker > state->max_buffers ||
         cost.charge + used.charge + storage.send_allocation + marker > (size_t) state->max_bytes * 2)
@@ -67,9 +63,9 @@ static bool quicTryCompactCarrier(quic_context_t *context, sbuf_t *buffer)
     const buffer_budget_cost_t limits    = bufferbudgetGetLimits(&context->input_budget);
     const buffer_budget_cost_t used      = bufferbudgetGetUsage(&context->input_budget);
     const size_t               available = limits.charge - used.charge;
-    buffer_budget_cost_t       cost;
-    if (! bufferbudgetTryGetCost(buffer, &cost) || cost.bytes == 0 || cost.bytes > WW_QUIC_MAX_DATAGRAM ||
-        cost.bytes > limits.bytes - used.bytes || cost.charge <= available)
+    const buffer_budget_cost_t cost      = bufferbudgetGetCost(buffer);
+    if (cost.bytes == 0 || cost.bytes > WW_QUIC_MAX_DATAGRAM || cost.bytes > limits.bytes - used.bytes ||
+        cost.charge <= available)
         return false;
 
     const uint16_t    padding = bufferpoolGetLargeBufferPadding(context->pool);
@@ -113,28 +109,19 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
     if (! admitted)
     {
         char              reason[256];
-        size_t            charge;
         ww_quic_storage_t storage;
         ww_quic_engine_storage(context->engine, &storage);
         const unsigned marker = application ? quicPendingMarker(context, &storage) : 0;
-        if (sbufTryGetQueueCharge(buffer, &charge))
-            snprintf(reason,
-                     sizeof(reason),
-                     "%s backlog admission refused "
-                     "(incoming_bytes=%zu, incoming_charge_bytes=%zu, incoming_entries=1, "
-                     "opening_marker_bytes=%u, opening_marker_entries=%u)",
-                     application ? "application" : "carrier",
-                     sbufGetLength(buffer),
-                     charge,
-                     marker,
-                     marker);
-        else
-            snprintf(reason,
-                     sizeof(reason),
-                     "%s input allocation charge is unrepresentable "
-                     "(incoming_bytes=%zu)",
-                     application ? "application" : "carrier",
-                     sbufGetLength(buffer));
+        snprintf(reason,
+                 sizeof(reason),
+                 "%s backlog admission refused "
+                 "(incoming_bytes=%zu, incoming_charge_bytes=%zu, incoming_entries=1, "
+                 "opening_marker_bytes=%u, opening_marker_entries=%u)",
+                 application ? "application" : "carrier",
+                 sbufGetLength(buffer),
+                 sbufGetQueueCharge(buffer),
+                 marker,
+                 marker);
         bufferpoolReuseBuffer(context->pool, buffer);
         quicFail(context, reason);
     }

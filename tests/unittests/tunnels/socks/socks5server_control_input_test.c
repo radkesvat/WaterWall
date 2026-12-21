@@ -263,7 +263,8 @@ static void initNext(tunnel_t *t, line_t *l)
     {
         if (queued_input == kLargeBacking)
         {
-            sbuf_t *nested = twfTrackAcquired(sbufCreateWithPadding(8U * 1024U * 1024U, 64));
+            // Leave room for the marker following this large allocation.
+            sbuf_t *nested = twfTrackAcquired(sbufCreateWithPadding(7U * 1024U * 1024U, 64));
             sbufSetLength(nested, 1);
             sbufWrite(nested, "B", 1);
             tunnelUpStreamPayload(server, control, nested);

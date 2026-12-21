@@ -16,6 +16,11 @@ buffer_budget_cost_t bufferbudgetGetLimits(const buffer_budget_t *budget)
     return budget->limits;
 }
 
+buffer_budget_cost_t bufferbudgetGetCost(const sbuf_t *buf)
+{
+    return (buffer_budget_cost_t) {sbufGetLength(buf), sbufGetQueueCharge(buf)};
+}
+
 bool bufferbudgetTryGetCost(const sbuf_t *buf, buffer_budget_cost_t *cost)
 {
     size_t charge;
@@ -56,8 +61,8 @@ void bufferbudgetAssertEmpty(const buffer_budget_t *budget)
 bool bufferbudgetTryReserve(buffer_budget_t *budget, const sbuf_t *buf, buffer_budget_reservation_t *reservation)
 {
     assert(reservation->budget == NULL);
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(buf, &cost) || ! bufferbudgetTryAcquire(budget, cost))
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
+    if (! bufferbudgetTryAcquire(budget, cost))
         return false;
     *reservation = (buffer_budget_reservation_t) {budget, cost};
     return true;

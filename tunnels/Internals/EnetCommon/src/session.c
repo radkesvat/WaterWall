@@ -31,6 +31,7 @@ struct enet_session_s
     enet_session_callbacks_t callbacks;
     void                    *user;
     size_t                   references;
+    unsigned                 sent;
     enet_driver_t           *driver;
     wtimer_t                *timer;
     uint64_t                 timer_deadline;
@@ -89,6 +90,10 @@ static void sessionFlushInbound(enet_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
     {
+        const bool terminal = s->carrier_finishing || s->closed_pending;
+        if (! s->closing && s->callbacks.ready != NULL &&
+            ! s->callbacks.ready(s->user, false, s->sent, terminal ? *enet_staged_queue_t_front(&s->inbound) : NULL))
+            return;
         sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound);
         if (s->closing || s->callbacks.payload == NULL)
         {
@@ -96,6 +101,7 @@ static void sessionFlushInbound(enet_session_t *s)
         }
         else
         {
+            ++s->sent;
             s->callbacks.payload(s->user, payload);
         }
     }
@@ -228,10 +234,14 @@ void enetSessionCarrierFinish(enet_session_t *s)
     enetSessionRelease(s);
 }
 
-static void sessionFlushOutput(enet_session_t *s)
+static void sessionFlushOutput(enet_session_t *s, bool terminal)
 {
     while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->output))
     {
+        if (s->callbacks.ready != NULL &&
+            ! s->callbacks.ready(s->user, true, s->sent, terminal ? *enet_staged_queue_t_front(&s->output) : NULL))
+            return;
+        ++s->sent;
         s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output));
     }
 }
@@ -243,7 +253,7 @@ static void sessionFail(enet_session_t *s, enet_session_result_t result)
     s->closing    = true;
     s->close_sent = true;
     enetDriverAbort(s->driver, sessionNow(s));
-    sessionFlushOutput(s);
+    sessionFlushOutput(s, true);
     if (! s->dead)
     {
         enetSessionAbort(s, result);
@@ -328,7 +338,7 @@ static void sessionFlush(enet_session_t *s)
             s->callbacks.connected(s->user);
         }
     }
-    sessionFlushOutput(s);
+    sessionFlushOutput(s, s->closed_pending);
     sessionFlushInbound(s);
     if (s->dead || s->quiesced)
     {
@@ -343,7 +353,7 @@ static void sessionFlush(enet_session_t *s)
                                                                      : kEnetSessionProtocolFailure);
         return;
     }
-    if (s->pressure)
+    if (s->pressure && enet_staged_queue_t_is_empty(&s->output))
     {
         sessionUpdatePressure(s);
     }
@@ -378,14 +388,19 @@ static void sessionArmTimer(enet_session_t *s, uint64_t now)
 
 /* The serialized driver. One call at a time takes one piece of work, lets ENet run, and hands the results out.
  * Work that callbacks add meanwhile is taken by the same loop, in order. */
-static void sessionDrive(enet_session_t *s)
+void enetSessionContinue(void *session)
 {
+    enet_session_t *s = session;
     if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
     {
         return;
     }
     enetSessionRetain(s);
     s->driving = true;
+    s->sent    = 0;
+    if ((! enet_staged_queue_t_is_empty(&s->output) || ! enet_staged_queue_t_is_empty(&s->inbound)) &&
+        ! sessionExpire(s, sessionNow(s)))
+        sessionFlush(s);
     while (! s->dead && ! s->quiesced)
     {
         const uint64_t now = sessionNow(s);
@@ -393,7 +408,11 @@ static void sessionDrive(enet_session_t *s)
         {
             break;
         }
-        if (! enet_work_queue_t_is_empty(&s->work))
+        /* One recovered native flight can occupy the entire receive
+         * allowance. Finish handing off that batch before another input
+         * can decode more. Timer service and outgoing writes can proceed. */
+        if (! enet_work_queue_t_is_empty(&s->work) &&
+            (! enet_work_queue_t_front(&s->work)->wire || enet_staged_queue_t_is_empty(&s->inbound)))
         {
             enet_work_t event = enet_work_queue_t_pull_front(&s->work);
             bool        taken = true;
@@ -419,7 +438,7 @@ static void sessionDrive(enet_session_t *s)
             s->service_due = false;
             enetDriverService(s->driver, now);
         }
-        else if (s->closing && ! s->close_sent)
+        else if (s->closing && ! s->close_sent && enet_work_queue_t_is_empty(&s->work))
         {
             /* Every accepted payload has reached ENet, so the close follows them. */
             s->close_sent = true;
@@ -450,8 +469,8 @@ static void sessionSubmit(enet_session_t *s, sbuf_t *buffer, bool wire)
         return;
     }
 
-    /* Only pre-start or reentrant submissions retain a buffer while another operation completes. */
-    const bool  must_wait = ! s->started || s->driving;
+    const bool must_wait = ! s->started || s->driving || ! enet_work_queue_t_is_empty(&s->work) ||
+                           (wire && ! enet_staged_queue_t_is_empty(&s->inbound));
     enet_work_t event     = {.buffer = buffer, .wire = wire};
     if (must_wait && ! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
     {
@@ -476,7 +495,7 @@ static void sessionSubmit(enet_session_t *s, sbuf_t *buffer, bool wire)
     }
     if (! must_wait)
     {
-        sessionDrive(s);
+        enetSessionContinue(s);
     }
     else if (! wire && ! s->pressure)
     {
@@ -508,7 +527,7 @@ void enetSessionAppFinish(enet_session_t *s)
         /* The first closing event fixes the deadline; later progress never moves it. */
         s->closing        = true;
         s->close_deadline = sessionDeadline(sessionNow(s), s->config.settings.close_drain_timeout_ms);
-        sessionDrive(s);
+        enetSessionContinue(s);
     }
 }
 
@@ -518,7 +537,7 @@ void enetSessionStart(enet_session_t *s)
     {
         s->started     = true;
         s->service_due = true; /* a client sends its connect request now */
-        sessionDrive(s);
+        enetSessionContinue(s);
     }
 }
 
@@ -528,7 +547,7 @@ void enetSessionTick(enet_session_t *s, uint64_t now)
     if (! s->dead && ! s->quiesced && s->started)
     {
         s->service_due = true;
-        sessionDrive(s);
+        enetSessionContinue(s);
     }
 }
 

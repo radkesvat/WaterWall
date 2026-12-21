@@ -51,7 +51,10 @@ struct preconnectclient_spare_s
     /* Downstream payload from next before the spare is taken, and during the handoff. */
     buffer_queue_t  pending_payloads;
     buffer_budget_t pending_budget;
+    tunnel_feedback_t delivery;
     bool            pending_pause : 1;
+    bool              handing_off : 1;
+    bool              read_paused : 1;
 };
 
 typedef struct preconnectclient_lstate_s
@@ -117,3 +120,4 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
 
 /* Replies queue until application Init returns. */
 void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);
+void preconnectclientAwaitDelivery(preconnectclient_spare_t *spare);

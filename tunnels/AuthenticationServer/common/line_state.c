@@ -16,6 +16,7 @@ void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, 
 
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls)
 {
+    tunnelCancelFeedback(&ls->response_delivery);
     if (wloopDeferPending(&ls->response_wake))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->response_line)), &ls->response_wake);
     authenticationserverSessionDetach(ls);

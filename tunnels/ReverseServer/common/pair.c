@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 /* A paired line can survive an independent Finish as a drain. Both exact
  * slots must still identify this pair before any further paired delivery. */
@@ -19,6 +20,26 @@ static void beginReplay(reverseserver_lstate_t *half)
     half->replay_admitted_buffers = 0;
 }
 
+static void deliverySettled(void *userdata)
+{
+    reverseserver_lstate_t *target = userdata;
+    if (target->phase == kReverseHalfPaired)
+        reverseserverDrainPair(target->tunnel, target->user_line);
+    else if (target->phase == kReverseHalfDraining)
+        reverseserverPumpClose(target->tunnel, target->line);
+}
+
+bool reverseserverOutputPending(reverseserver_lstate_t *target)
+{
+    if (! tunnelPayloadPending(target->line, false))
+        return false;
+    // The target survives a source Finish. Its wake then resumes the
+    // detached drain. Target cleanup cancels either form of the wait.
+    const bool waiting = tunnelAfterPayload(target->line, false, &target->delivery, deliverySettled, target);
+    discard    waiting;
+    return true;
+}
+
 static void replayPair(void *userdata)
 {
     reverseserver_lstate_t *user         = userdata;
@@ -30,14 +51,19 @@ static void replayPair(void *userdata)
     reverseserver_lstate_t *spare = lineGetState(reverse_line, t);
     // Each half receives only upstream callbacks. Replies to these
     // downstream handoffs and work on the other line wait for our return.
+    size_t   bytes     = 0;
     unsigned remaining = 64;
     for (;;)
     {
-        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(user_line) || ! tunnelDispatchCanStartBatch(reverse_line))
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(user_line) ||
+            ! tunnelDispatchCanStartBatch(reverse_line))
         {
             reverseserverDrainPair(t, user_line);
             return;
         }
+        const bool reverse_busy = reverseserverOutputPending(spare);
+        if (reverse_busy && (spare->activation != NULL || user->prefix_sent))
+            return;
         if (spare->activation != NULL)
         {
             // Only activation may cross consumer Pause. No admitted user
@@ -45,6 +71,7 @@ static void replayPair(void *userdata)
             sbuf_t *activation = spare->activation;
             spare->activation  = NULL;
             user->prefix_sent  = true;
+            bytes += sbufGetLength(activation);
             tunnelPrevDownStreamPayload(t, reverse_line, activation);
             continue;
         }
@@ -56,23 +83,27 @@ static void replayPair(void *userdata)
             beginReplay(user);
             beginReplay(spare);
         }
-        bool upload   = bufferqueueGetEntryCount(&user->pending) != 0 && ! spare->output_paused;
-        bool download = bufferqueueGetEntryCount(&spare->pending) != 0 && ! user->output_paused;
+        const bool user_busy = reverseserverOutputPending(user);
+        const bool upload    = ! reverse_busy && ! spare->output_paused && bufferqueueGetEntryCount(&user->pending);
+        const bool download  = ! user_busy && ! user->output_paused && bufferqueueGetEntryCount(&spare->pending);
         if (upload || download)
         {
             if (! user->replaying)
-            {
                 beginReplay(user);
+            if (! spare->replaying)
                 beginReplay(spare);
-            }
             const bool send_upload         = upload && (! download || ! user->prefer_download);
             user->prefer_download          = send_upload;
             reverseserver_lstate_t *source = send_upload ? user : spare;
-            tunnelPrevDownStreamPayload(
-                t, send_upload ? reverse_line : user_line, bufferqueuePopFront(&source->pending));
+            line_t                 *target = send_upload ? reverse_line : user_line;
+            sbuf_t                 *buf    = tunnelPopStreamPiece(target, false, &source->pending);
+            bytes += sbufGetLength(buf);
+            tunnelPrevDownStreamPayload(t, target, buf);
             continue;
         }
-        user->replaying = spare->replaying = false;
+        // After activation each leg can make progress independently.
+        user->replaying  = reverse_busy;
+        spare->replaying = user_busy;
         reverseserverReconcileSource(t, user_line);
         if (! tunnelDispatchCanStartBatch(user_line) || ! tunnelDispatchCanStartBatch(reverse_line))
         {
@@ -114,7 +145,8 @@ void reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     reverseserver_lstate_t *other  = lineGetState(target, t);
     if (ls->replaying || other->output_paused || bufferqueueGetEntryCount(&ls->pending) != 0)
     {
-        if (reverseserverRetainPayload(t, line, buf) && ! other->output_paused)
+        if (reverseserverRetainPayload(t, line, buf) && ! other->output_paused &&
+            ! tunnelFeedbackPending(&other->delivery))
             reverseserverDrainPair(t, ls->user_line);
         return;
     }

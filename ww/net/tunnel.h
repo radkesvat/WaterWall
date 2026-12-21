@@ -49,7 +49,9 @@ typedef struct tunnel_array_s tunnel_array_t;
 enum
 {
     // Worker-owned line states share cache lines; aligned zeroing requires 32 bytes.
-    kTunnelLineStateAlignment = 32
+    kTunnelLineStateAlignment = 32,
+    // Stream producers leave space for framing. Datagram boundaries are indivisible.
+    kTunnelPayloadHandoff = 1U << 20
 };
 
 typedef void (*TunnelStatusCb)(tunnel_t *);
@@ -113,9 +115,9 @@ typedef void (*TunnelLineCleanup)(tunnel_t *, line_t *line);
  * core Payload gate. Tunnels that never originate Pause use forwarding defaults.
  * Every Pause originator combines its local hold with the latest received pressure
  * for the same line and producer direction; neither reason's Resume may release
- * the other. No whole-connection state or issuer counting is required. Ordinary
- * middle output may progress without waiting for Resume. Adapters, exact-line
- * heads/tails and limiters retain their producer/drain gates and hard limits.
+ * the other. No whole-connection state or issuer counting is required. A bounded
+ * admitted batch can still arrive. Independent drains wait for permission and
+ * the previous handoff's delivery and feedback before starting new work.
  *
  * A middle tunnel originating Pause must arrange its own Resume or close even
  * if no further input arrives. Publish received and local pressure before callbacks;
@@ -212,6 +214,7 @@ typedef struct tunnel_line_ops_s
     void (*bypass_packet)(tunnel_t *, line_t *);
     bool (*retiring)(const line_t *, const tunnel_t *);
     bool (*neighbor_attached)(tunnel_t *, line_t *, bool upstream);
+    void (*block_payload)(tunnel_t *, line_t *, bool upstream, bool block);
 } tunnel_line_ops_t;
 
 /**
@@ -621,7 +624,7 @@ static inline bool tunnelIsActiveForLine(const tunnel_t *t, const line_t *line)
 static inline bool lineTunnelIsAttached(const line_t *line, const tunnel_t *t)
 {
     assert(line != NULL && t != NULL && t->chain_index < kMaxChainLen);
-    return (line->live_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
+    return (line->attached_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
             (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
 }
 
@@ -639,11 +642,54 @@ static inline bool tunnelNeighborIsAttached(tunnel_t *self, line_t *line, bool u
     return self->line_ops->neighbor_attached(self, line, upstream);
 }
 
-/* HasFeedback tests this line's queued deliveries. CanStartBatch also
+/* Only the receiver can block its own normal slot. This gates Payload,
+ * never control or the other direction. Unblock schedules ordered delivery
+ * after the outer callback. Pause/Resume remain separate producer signals. */
+static inline void tunnelBlockUpstreamPayload(tunnel_t *self, line_t *line)
+{
+    self->line_ops->block_payload(self, line, true, true);
+}
+
+static inline void tunnelUnblockUpstreamPayload(tunnel_t *self, line_t *line)
+{
+    self->line_ops->block_payload(self, line, true, false);
+}
+
+static inline void tunnelBlockDownstreamPayload(tunnel_t *self, line_t *line)
+{
+    self->line_ops->block_payload(self, line, false, true);
+}
+
+static inline void tunnelUnblockDownstreamPayload(tunnel_t *self, line_t *line)
+{
+    self->line_ops->block_payload(self, line, false, false);
+}
+
+/* HasFeedback tests runnable work only. CanStartBatch also
  * requires a live line, open dispatch and no active traversal or FIFO drive.
  * The producer still checks its own slot, resources and pressure. */
 bool tunnelDispatchHasFeedback(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
+
+/* In-tree owner-worker queries. Fits checks queue space without reserving
+ * it or taking the buffer. Inline delivery needs no space. Pending includes
+ * empty buffers. The receiver query covers only its parked input. */
+bool tunnelPayloadFits(const line_t *line, bool upstream, const sbuf_t *buf);
+/* Include an inline handoff to the selected neighbor. Useful when a middle
+ * writer's parked input already occupies the directional allowance. */
+bool tunnelNextPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
+/* A released FIFO still holds independent writers. A received Finish can
+ * append fitting final bytes behind ready work until the receiver reblocks. */
+bool tunnelNextPayloadBlocked(tunnel_t *self, line_t *line, bool upstream);
+bool tunnelPayloadPending(const line_t *line, bool upstream);
+bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream);
+
+/* Everything that can delay the next independent handoff, including a
+ * queued control event and a payload parked outside the worker FIFO. */
+static inline bool tunnelDeliveryPending(const line_t *line, bool upstream)
+{
+    return tunnelDispatchHasFeedback(line) || tunnelPayloadPending(line, upstream);
+}
 
 /* Owner-only decision after the current root and the line's queued feedback.
  * Requests run in registration order on the primary line. The linked form
@@ -658,9 +704,26 @@ typedef struct tunnel_feedback_s
 {
     struct list_node node, order;
     line_t          *line, *companion;
+    tunnel_t        *receiver;
     void (*run)(void *);
     void *userdata;
+    bool  wait_payload, wait_open, upstream;
 } tunnel_feedback_t;
+
+/* Wait for runnable feedback and either all outstanding handoffs in
+ * this direction or only this receiver's input. These waits are independent
+ * of the ordered feedback list so a blocked sender cannot delay its release. */
+WW_MUST_USE bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_t *item, void (*run)(void *),
+                                    void *userdata);
+/* Resume after the destination handoff and both lines' feedback.
+ * A NULL destination waits only for source feedback. */
+WW_MUST_USE bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream, tunnel_feedback_t *item,
+                                          void (*run)(void *), void *userdata);
+WW_MUST_USE bool tunnelAfterReceiverPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item,
+                                            void (*run)(void *), void *userdata);
+/* Also wait for an empty block at the selected neighbor to open. */
+WW_MUST_USE bool tunnelAfterNextPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_t *item,
+                                        void (*run)(void *), void *userdata);
 
 WW_MUST_USE bool               tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_t *item,
                                                          void (*run)(void *), void *userdata);

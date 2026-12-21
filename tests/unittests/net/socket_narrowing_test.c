@@ -100,7 +100,7 @@ static void test_wio_get_bounds(void)
     require(! wioExists(loop, WIO_MAX_FD + 1), "wioExists(loop, WIO_MAX_FD + 1) must return false");
 
     // A rejected attach must leave the detached io untouched and avoid indexing.
-    wio_t detached_io = {.fd = -1, .io_slot = -1};
+    wio_t detached_io = {.fd = -1, .detached = 1, .refc = 1};
     wioAttach(loop, &detached_io);
     require(detached_io.loop == NULL, "wioAttach must reject negative fds");
 
@@ -116,8 +116,15 @@ static void test_wio_get_bounds(void)
 
     // WIO_MAX_FD - 1 exercises the upper allocation boundary without making
     // the exact-power-of-two path double the allocation.
-    wio_t *io_max = wioGet(loop, WIO_MAX_FD - 1);
-    require(io_max != NULL, "wioGet(loop, WIO_MAX_FD - 1) must succeed");
+    const int high = WIO_MAX_FD - 1;
+    // A numeric slot alone need not identify a usable native descriptor.
+    // Borrow it so the fixture never takes ownership of an unrelated handle.
+    wio_t *watch = wioGetBorrowed(loop, high);
+    require(loop->ios.maxsize > (size_t) high && loop->ios.ptr[low_fd] == io_low && loop->ios.ptr[high] == watch,
+            "high descriptor corrupted table growth or ownership");
+    if (watch != NULL)
+        wioReleaseNoClose(watch);
+    require(! wioExists(loop, high), "high descriptor retained a watcher");
 
     wloopDestroy(&loop);
     GSTATE.shortcut_wios_pools = NULL;

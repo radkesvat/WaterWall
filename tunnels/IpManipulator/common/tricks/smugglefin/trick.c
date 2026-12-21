@@ -503,7 +503,7 @@ static void smugglefintrickReleaseQueuedPacketsNow(tunnel_t *t, line_t *l,
     }
 }
 
-static void smugglefintrickRunDelayedRelease(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void smugglefintrickRunDelayedRelease(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard worker;
 
@@ -511,6 +511,7 @@ static void smugglefintrickRunDelayedRelease(worker_t *worker, void *arg1, void 
     line_t                            *l       = arg2;
     smugglefintrick_release_context_t *context = arg3;
 
+    assert(lineIsOnCurrentWorker(l));
     if (lineIsAlive(l))
     {
         smugglefintrickReleaseQueuedPacketsNow(t, l, context);
@@ -547,25 +548,15 @@ static void smugglefintrickScheduleQueuedRelease(tunnel_t *t, line_t *l, uint32_
         return;
     }
 
-    // Refusal invokes the same cleanup synchronously, including any owner release.
-    lineRef(l);
+    // A reply can arrive on another worker. The chain pins the destination
+    // through submission, including synchronous refusal and cleanup.
+    lineRetainAllocation(l);
 #ifdef IPMANIPULATOR_SMUGGLEFIN_TEST_HOOKS
-    discard ipmanipulatorSmuggleFinTestScheduleTimed(lineGetWID(l),
-                                                     (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
-                                                     smugglefintrickCleanupDelayedRelease,
-                                                     delay_ms,
-                                                     t,
-                                                     l,
-                                                     context);
+    discard ipmanipulatorSmuggleFinTestScheduleTimed(
+        lineGetWID(l), smugglefintrickRunDelayedRelease, smugglefintrickCleanupDelayedRelease, delay_ms, t, l, context);
 #else
-    const worker_message_submit_result_e result =
-        sendWorkerMessageTimedWithCleanup(lineGetWID(l),
-                                          (WorkerMessageCallback) smugglefintrickRunDelayedRelease,
-                                          smugglefintrickCleanupDelayedRelease,
-                                          delay_ms,
-                                          t,
-                                          l,
-                                          context);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        lineGetWID(l), smugglefintrickRunDelayedRelease, smugglefintrickCleanupDelayedRelease, delay_ms, t, l, context);
     discard result;
 #endif
 }
@@ -622,8 +613,9 @@ static void smugglefintrickCleanupHandoffMessage(void *arg1, void *arg2, void *a
     lineUnref((line_t *) arg2);
 }
 
-static void smugglefintrickRunHandoffMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void smugglefintrickRunHandoffMessage(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
+    worker_t                                  *worker               = worker_arg;
     tunnel_t                                  *t                    = arg1;
     line_t                                    *owner_line           = arg2;
     smugglefintrick_handoff_message_t         *message              = arg3;
@@ -999,7 +991,7 @@ bool smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 uint32_t packet_length = sbufGetLength(buf);
                 wid_t    owner_wid     = lineGetWID(owner_line);
 
-                lineRef(owner_line);
+                lineRetainAllocation(owner_line);
 
                 uint32_t src_addr         = flow->src_addr;
                 uint32_t dst_addr         = flow->dst_addr;
@@ -1031,21 +1023,19 @@ bool smugglefintrickDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 memoryCopyLarge(message->packet, sbufGetRawPtr(buf), packet_length);
 
 #ifdef IPMANIPULATOR_SMUGGLEFIN_TEST_HOOKS
-                bool submitted = ipmanipulatorSmuggleFinTestScheduleImmediate(
-                    owner_wid,
-                    (WorkerMessageCallback) smugglefintrickRunHandoffMessage,
-                    smugglefintrickCleanupHandoffMessage,
-                    t,
-                    owner_line,
-                    message);
+                bool submitted = ipmanipulatorSmuggleFinTestScheduleImmediate(owner_wid,
+                                                                              smugglefintrickRunHandoffMessage,
+                                                                              smugglefintrickCleanupHandoffMessage,
+                                                                              t,
+                                                                              owner_line,
+                                                                              message);
 #else
-                bool submitted =
-                    sendWorkerMessageForceQueueWithCleanup(owner_wid,
-                                                           (WorkerMessageCallback) smugglefintrickRunHandoffMessage,
-                                                           smugglefintrickCleanupHandoffMessage,
-                                                           t,
-                                                           owner_line,
-                                                           message) == kWorkerMessageSubmitAccepted;
+                bool submitted = sendWorkerMessageForceQueueWithCleanup(owner_wid,
+                                                                        smugglefintrickRunHandoffMessage,
+                                                                        smugglefintrickCleanupHandoffMessage,
+                                                                        t,
+                                                                        owner_line,
+                                                                        message) == kWorkerMessageSubmitAccepted;
 #endif
                 if (! submitted)
                 {

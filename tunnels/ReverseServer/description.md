@@ -223,7 +223,9 @@ Empty input consumes no entries. Handshake state and the separate activation
 prefix are outside the application budget.
 
 A refused admission closes the waiting half, or both halves if already paired.
-Ready direct payloads do not acquire a backlog or inherit its size limit.
+A pending activation holds both sources. After activation each leg can
+replay independently in pieces of up to 1 MiB. Ready payloads cross lines
+directly and still follow the dispatcher's per-direction queue limits.
 
 #### Establishment semantics
 

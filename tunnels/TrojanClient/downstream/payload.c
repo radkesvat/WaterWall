@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_admission.h"
 
 /* A yielded suffix and a partial datagram share the same charge limit. */
 static void settleUdpInput(trojanclient_lstate_t *ls)
@@ -28,9 +29,9 @@ static void continueInput(void *userdata)
     tunnel_t              *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(ls->application_line))
+    if (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(ls->application_line, false))
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
         return;
     }
@@ -42,11 +43,15 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
     assert(ls->kind == kTrojanClientLineKindUdpCarrier);
     line_t *application = ls->application_line;
     const bool independent = tunnelDispatchCanStartBatch(l);
+    /* A legal coalesced read can exceed the other line's entire
+     * allowance. Yield between whole datagrams as well as by count. */
+    const size_t initial   = bufferreaderLength(&ls->reader);
     unsigned remaining = kTrojanUdpBurst;
     for (;;)
     {
         if (bufferreaderLength(&ls->reader) != 0 &&
-            (remaining-- == 0 || linePendingDispatchCount(application) >= kTrojanUdpBurst))
+            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
+             tunnelPayloadShouldYield(application, false) || linePendingDispatchCount(application) >= kTrojanUdpBurst))
         {
             if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             {
@@ -66,7 +71,7 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
         sbuf_t *body = trojanclientExtractUdpBody(ls);
         /* Parser cursor and accounting are committed before any reentrant callback. */
         tunnelPrevDownStreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
             remaining = 0;
     }
     settleUdpInput(ls);
@@ -105,7 +110,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake))
+    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
     {
         settleUdpInput(ls);
         return;

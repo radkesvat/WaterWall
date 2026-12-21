@@ -1,7 +1,7 @@
 /*
- * Covers: HttpCommon receive serialization, nested budgets and stream retention.
- * Setup: Real standalone pools and a registered worker for pending-queue cleanup.
- * Checks: 16 KiB FIFO slices, byte/charge boundaries, popped reservations,
+ * Covers: HttpCommon receive cursor and stream retention.
+ * Setup: Real standalone pools and a registered worker for cursor cleanup.
+ * Checks: bounded slices, byte/charge boundaries,
  *         empty recycling, destruction, charge-driven compaction and many-fragment retention.
  * Limits: HTTP parser and callback-lifetime behavior belong to the node fixtures.
  * CTest: waterwall.http_receive_unit.
@@ -37,12 +37,6 @@ static sbuf_t *makeBuffer(uint32_t capacity, uint32_t length, size_t offset)
     return buffer;
 }
 
-static void checkUsage(http_receive_t *receive, size_t bytes, size_t charge)
-{
-    buffer_budget_cost_t used = bufferbudgetGetUsage(&receive->budget);
-    require(used.bytes == bytes && used.charge == charge, "receive budget usage changed unexpectedly");
-}
-
 static void checkBody(sbuf_t *buffer, size_t offset)
 {
     require(buffer != NULL && sbufGetLength(buffer) > 0 && sbufGetLength(buffer) <= kHttpReceiveSliceBytes,
@@ -52,153 +46,38 @@ static void checkBody(sbuf_t *buffer, size_t offset)
         require(bytes[i] == pattern(offset + i), "receive helper changed bytes or FIFO ordering");
 }
 
-static void caseFifoAndEmpty(buffer_pool_t *pool)
+static void caseReceiveCursor(buffer_pool_t *pool)
 {
-    testCaseSet("HTTP receive slices preserve outer-before-nested FIFO");
-    http_receive_t receive;
-    httpReceiveInit(&receive);
-    size_t previous_recycled = recycled;
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(4U << 20, 0, 0)) == kHttpReceiveEmpty,
-            "empty outer input entered the drain");
-    require(recycled == previous_recycled + 1 && ! receive.draining && receive.active == NULL,
-            "empty outer input was not recycled immediately");
-
-    const uint32_t outer  = 3 * kHttpReceiveSliceBytes + 3;
-    const uint32_t nested = kHttpReceiveSliceBytes + 5;
-    sbuf_t        *source = makeBuffer(outer, outer, 0);
-    sbufSetRecalculateChecksum(source, true);
-    require(httpReceiveAdmit(&receive, pool, source) == kHttpReceiveDrain, "first delivery did not start the drain");
-    checkUsage(&receive, 0, 0);
-    sbuf_t *slice = httpReceiveNext(&receive, pool);
-    checkBody(slice, 0);
-    require(sbufGetLength(slice) == kHttpReceiveSliceBytes, "outer delivery was not sliced at 16 KiB");
-    require(sbufGetRecalculateChecksum(slice) && sbufGetHeadroom(slice) >= bufferpoolGetLargeBufferPadding(pool) &&
-                sbufGetQueueCharge(slice) < 2 * kHttpReceiveSliceBytes,
-            "receive slice lost metadata, padding or bounded storage");
-    size_t received = sbufGetLength(slice);
-    bufferpoolReuseBuffer(pool, slice);
-    require(receive.active != NULL && sbufGetLength(receive.active) == outer - received,
-            "outer consumption was not published before output");
-
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(nested, nested, outer)) == kHttpReceiveQueued,
-            "nested input did not queue");
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(7, 7, outer + nested)) == kHttpReceiveQueued,
-            "second nested input did not queue");
-    previous_recycled = recycled;
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(4U << 20, 0, 0)) == kHttpReceiveEmpty,
-            "empty nested input used a queue slot");
-    require(recycled == previous_recycled + 1 && bufferqueueGetEntryCount(&receive.pending) == 2,
-            "empty nested input was retained");
-
-    while ((slice = httpReceiveNext(&receive, pool)) != NULL)
+    testCaseSet("HTTP publishes the unread suffix before handing off each slice");
+    const uint32_t length  = 3 * kHttpReceiveSliceBytes + 3;
+    http_receive_t receive = {.active = makeBuffer(length, length, 0)};
+    sbufSetRecalculateChecksum(receive.active, true);
+    uint32_t received = 0;
+    while (receive.active != NULL)
     {
+        sbuf_t *slice = httpReceiveTakeSlice(&receive.active, pool);
         checkBody(slice, received);
         received += sbufGetLength(slice);
-        bufferpoolReuseBuffer(pool, slice);
-    }
-    require(received == outer + nested + 7 && ! receive.draining && receive.active == NULL,
-            "receive drain did not end after all bytes");
-    checkUsage(&receive, 0, 0);
-    httpReceiveDestroy(&receive, pool);
-}
-
-static void caseByteLimitAndPoppedReservation(buffer_pool_t *pool)
-{
-    testCaseSet("HTTP nested active buffers retain their complete reservation");
-    http_receive_t receive;
-    httpReceiveInit(&receive);
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(1, 1, 0)) == kHttpReceiveDrain, "outer input did not start");
-    sbuf_t      *nested = makeBuffer(kHttpReceiveNestedBytes, kHttpReceiveNestedBytes, 1);
-    const size_t charge = sbufGetQueueCharge(nested);
-    require(httpReceiveAdmit(&receive, pool, nested) == kHttpReceiveQueued, "exact nested byte allowance was rejected");
-    checkUsage(&receive, kHttpReceiveNestedBytes, charge);
-    sbuf_t *rejected = makeBuffer(1, 1, 0);
-    require(httpReceiveAdmit(&receive, pool, rejected) == kHttpReceiveRejected,
-            "nested byte allowance plus one was accepted");
-    require(sbufGetLength(rejected) == 1 && ((const uint8_t *) sbufGetRawPtr(rejected))[0] == pattern(0),
-            "rejection consumed caller-owned input");
-
-    sbuf_t *slice = httpReceiveNext(&receive, pool);
-    bufferpoolReuseBuffer(pool, slice);
-    slice = httpReceiveNext(&receive, pool);
-    checkBody(slice, 1);
-    size_t received = sbufGetLength(slice);
-    bufferpoolReuseBuffer(pool, slice);
-    require(bufferqueueGetEntryCount(&receive.pending) == 0 && receive.active != NULL,
-            "nested input was not moved into the active position");
-    checkUsage(&receive, kHttpReceiveNestedBytes, charge);
-    require(httpReceiveAdmit(&receive, pool, rejected) == kHttpReceiveRejected,
-            "popping a nested buffer bypassed its budget");
-    bufferpoolReuseBuffer(pool, rejected);
-    while ((slice = httpReceiveNext(&receive, pool)) != NULL)
-    {
-        checkBody(slice, 1 + received);
-        received += sbufGetLength(slice);
+        require(sbufGetRecalculateChecksum(slice), "slice lost checksum marker");
         if (receive.active != NULL)
-            checkUsage(&receive, kHttpReceiveNestedBytes, charge);
-        else
-            checkUsage(&receive, 0, 0);
+        {
+            require(sbufGetLength(receive.active) == length - received &&
+                        sbufGetLength(slice) == kHttpReceiveSliceBytes,
+                    "cursor or slice size changed");
+            require(sbufGetHeadroom(slice) >= bufferpoolGetLargeBufferPadding(pool) &&
+                        sbufGetQueueCharge(slice) < 2 * kHttpReceiveSliceBytes,
+                    "slice lost padding or bounded storage");
+        }
         bufferpoolReuseBuffer(pool, slice);
     }
-    require(received == kHttpReceiveNestedBytes, "nested active drain lost bytes");
+    require(received == length, "final slice truncated");
+    receive.active      = makeBuffer(length, length, 0);
+    sbuf_t      *slice  = httpReceiveTakeSlice(&receive.active, pool);
+    const size_t before = recycled;
     httpReceiveDestroy(&receive, pool);
-}
-
-static void caseChargeLimit(buffer_pool_t *pool)
-{
-    testCaseSet("HTTP nested allocation charge is independent of payload length");
-    http_receive_t receive;
-    httpReceiveInit(&receive);
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(1, 1, 0)) == kHttpReceiveDrain, "outer input did not start");
-    const uint32_t overhead        = sizeof(sbuf_t) + kSbufAllocationAlignment;
-    const uint32_t second_capacity = kCpuLineCacheSize;
-    const uint32_t first_capacity  = kHttpReceiveNestedCharge - 2 * overhead - second_capacity;
-    sbuf_t        *first           = makeBuffer(first_capacity, 1, 1);
-    sbuf_t        *second          = makeBuffer(second_capacity, 1, 2);
-    require(sbufGetQueueCharge(first) + sbufGetQueueCharge(second) == kHttpReceiveNestedCharge,
-            "charge-boundary fixture geometry changed");
-    require(httpReceiveAdmit(&receive, pool, first) == kHttpReceiveQueued &&
-                httpReceiveAdmit(&receive, pool, second) == kHttpReceiveQueued,
-            "exact nested charge allowance was rejected");
-    checkUsage(&receive, 2, kHttpReceiveNestedCharge);
-    sbuf_t *extra = makeBuffer(1, 1, 3);
-    require(httpReceiveAdmit(&receive, pool, extra) == kHttpReceiveRejected, "nested charge overflow was accepted");
-    bufferpoolReuseBuffer(pool, extra);
-    httpReceiveDestroy(&receive, pool);
-    checkUsage(&receive, 0, 0);
-    require(receive.active == NULL && ! receive.draining && bufferqueueGetEntryCount(&receive.pending) == 0,
-            "destroy retained active or queued input");
-}
-
-static void caseManyFragments(buffer_pool_t *pool)
-{
-    testCaseSet("HTTP nested queue accepts more than 1024 fragments within its charge allowance");
-    http_receive_t receive;
-    httpReceiveInit(&receive);
-    require(httpReceiveAdmit(&receive, pool, makeBuffer(1, 1, 0)) == kHttpReceiveDrain, "outer input did not start");
-    const size_t fragments = 1025;
-    size_t       charge    = 0;
-    for (size_t i = 0; i < fragments; ++i)
-    {
-        sbuf_t *input = makeBuffer(1, 1, i + 1);
-        charge += sbufGetQueueCharge(input);
-        require(httpReceiveAdmit(&receive, pool, input) == kHttpReceiveQueued,
-                "fitting fragment was rejected by count");
-    }
-    require(charge < kHttpReceiveNestedCharge && bufferqueueGetEntryCount(&receive.pending) == fragments,
-            "nested fragment queue did not preserve admitted entries");
-    checkUsage(&receive, fragments, charge);
-    size_t  received = 0;
-    sbuf_t *slice;
-    while ((slice = httpReceiveNext(&receive, pool)) != NULL)
-    {
-        checkBody(slice, received);
-        received += sbufGetLength(slice);
-        bufferpoolReuseBuffer(pool, slice);
-    }
-    require(received == fragments + 1, "many-fragment drain lost input bytes");
-    httpReceiveDestroy(&receive, pool);
-    checkUsage(&receive, 0, 0);
+    require(recycled == before + 1, "abandoned cursor was not recycled exactly once");
+    checkBody(slice, 0);
+    bufferpoolReuseBuffer(pool, slice);
 }
 
 static void caseSettle(buffer_pool_t *pool)
@@ -303,10 +182,7 @@ int main(void)
     testWorkerBindWID(0);
     caseFrameBuffer(kRamProfileS1Memory);
     caseFrameBuffer(kRamProfileM1Memory);
-    caseFifoAndEmpty(pool);
-    caseByteLimitAndPoppedReservation(pool);
-    caseChargeLimit(pool);
-    caseManyFragments(pool);
+    caseReceiveCursor(pool);
     caseSettle(pool);
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);

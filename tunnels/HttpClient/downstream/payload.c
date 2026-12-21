@@ -64,39 +64,65 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         httpclientTransportCloseBothDirections(t, l, ls);
 }
 
+static void drainReceive(httpclient_lstate_t *ls);
+
+static void resumeReceive(void *userdata)
+{
+    httpclient_lstate_t *ls = userdata;
+    if (lineCanStartWork(ls->line, ls->tunnel) && ! ls->split_retiring && ! ls->next_finished)
+        drainReceive(ls);
+}
+
+void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused)
+{
+    httpclient_lstate_t *ls = lineGetState(l, t);
+    httpReceivePressure(&ls->receive, t, l, false, paused, resumeReceive);
+}
+
 void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->split_retiring || ls->next_finished)
+    if (ls->split_retiring || ls->next_finished || sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);
         return;
     }
-    if (sbufGetLength(buf) == 0)
+    if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
     {
-        lineReuseBuffer(l, buf);
+        tunnelPrevDownStreamPayload(t, l, buf);
         return;
     }
-    buffer_pool_t          *pool   = lineGetBufferPool(l);
+    /* A peer Close can follow the handshake in the same delivery. */
+    assert(ls->receive.active == NULL && ! ls->pending_up_draining);
+    ls->receive.active            = buf;
+    const httpclient_tstate_t *ts = tunnelGetState(t);
+    ls->pending_up_draining =
+        ls->line_role == kHttpClientLineCarrier && ts->websocket_enabled && ! ls->websocket_active;
+    drainReceive(ls);
+}
 
-    /* A WebSocket handshake and peer Close may share one delivery across
-     * several receive slices. Keep uploads behind the startup queue
-     * until all of that input has been decoded. */
-    const httpclient_tstate_t *ts                = tunnelGetState(t);
-    const bool                 opening_websocket = ts->websocket_enabled && ! ls->websocket_active;
-    if (opening_websocket)
+static void drainReceive(httpclient_lstate_t *ls)
+{
+    tunnel_t       *t       = ls->tunnel;
+    line_t         *l       = ls->line;
+    http_receive_t *receive = &ls->receive;
+    for (unsigned slices = 0;; ++slices)
     {
-        assert(! ls->pending_up_draining);
-        ls->pending_up_draining = true;
-    }
-
-    while (buf != NULL)
-    {
-        sbuf_t *slice = httpReceiveTakeSlice(&buf, pool);
+        line_t                     *target = httpclientDownstreamTargetLine(ls, l);
+        const http_receive_result_t ready =
+            httpReceiveCheck(receive, t, l, target, false, receive->active != NULL, slices, resumeReceive);
+        if (ready == kHttpReceiveWaiting)
+            return;
+        if (ready == kHttpReceiveRejected)
+        {
+            rejectInput(t, l, ls);
+            return;
+        }
+        if (receive->active == NULL)
+            break;
+        sbuf_t *slice = httpReceiveTakeSlice(&receive->active, lineGetBufferPool(l));
         if (! processPayload(t, l, ls, slice))
         {
-            if (buf != NULL)
-                bufferpoolReuseBuffer(pool, buf);
             rejectInput(t, l, ls);
             return;
         }
@@ -110,13 +136,12 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  limit,
                  bufferstreamGetCharge(&ls->in_stream),
                  (unsigned) kHttpReceiveStreamCharge);
-            if (buf != NULL)
-                bufferpoolReuseBuffer(pool, buf);
             rejectInput(t, l, ls);
             return;
         }
     }
-    if (opening_websocket)
+    httpReceiveDone(receive, t, l, false);
+    if (ls->pending_up_draining)
     {
         ls->pending_up_draining = false;
         if (ls->websocket_active && ! httpclientTransportFlushPendingUp(t, l, ls))
@@ -125,12 +150,11 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
     }
-    else if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
+    else if (ls->line_role == kHttpClientLineDirect && ls->startup.owner != NULL && ! ls->startup.ready &&
+             (ls->websocket_active || ls->runtime_proto == kHttpClientRuntimeUpgradedRaw))
     {
-        assert(ls->session == NULL && contextqueueLen(&ls->events_down) == 0);
-        assert(bufferstreamIsEmpty(&ls->in_stream) && bufferqueueGetEntryCount(&ls->pending_up) == 0);
-        assert(! ls->prev_finished && ! ls->next_finished);
-        tunnelMakeTransparent(t, l, httpclientCleanupLine);
+        if (! tunnelStartupOpen(&ls->startup, ls->websocket_active ? NULL : httpclientCleanupLine))
+            httpclientTransportCloseBothDirections(t, l, ls);
         return;
     }
     httpclientProgressClose(t, l, ls);

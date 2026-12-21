@@ -20,28 +20,9 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
+#include "http_receive_ledger.h"
 #include "httpserver_request_framing_cases.h"
 #include "tunnel_dispatch.h"
-
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* Merging recycles the second buffer inside buffer_pool.c, bypassing
-     * GNU's external reuse wrapper. Record that ownership settlement here. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    if (! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, second))
-        twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers");
-    if (merged != first)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        if (! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, merged))
-            twfTrackAcquired(merged);
-    }
-    return merged;
-}
 
 enum
 {
@@ -512,7 +493,7 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
             twfRequire(! lineIsAlive(main_line), "request completion retained the owned service line");
             twfReleaseObservedLine(main_line);
             twfRequire(upload_ls->h1_request_finished, "pairing did not complete the short waiting body");
-            twfRequire(bufferstreamGetLength(&upload_ls->in_stream) == 0 &&
+            twfRequire(upload_ls->receive.active == NULL && bufferstreamGetLength(&upload_ls->in_stream) == 0 &&
                            bufferstreamGetCharge(&upload_ls->in_stream) == 0,
                        "pairing retained a large suffix beyond the completed request");
             finishOwnedTransport(fixture.prev, upload);
@@ -1382,7 +1363,7 @@ bool __wrap_pipeTo(tunnel_t *t, line_t *l, wid_t target_wid)
                "unexpected split migration boundary");
     httpserver_lstate_t *ls = lineGetState(l, t);
     twfRequire(lineTunnelIsAttached(l, t) && ls->line == l && ls->receive.active == NULL &&
-                   bufferqueueGetEntryCount(&ls->receive.pending) == 0 && bufferstreamIsEmpty(&ls->in_stream),
+                   ! tunnelFeedbackPending(&ls->receive.wake) && bufferstreamIsEmpty(&ls->in_stream),
                "migration failed to detach parser input while retaining the participating child");
     migration_capture->piped    = true;
     migration_capture->attached = migration_capture->result != kMigrationRefused;
@@ -1418,9 +1399,9 @@ bool __wrap_pipeReplayUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     return capture->attached;
 }
 
-static void caseMigrationReplay(bool nested_input, bool paused, migration_result_t result, unsigned expected_deliveries)
+static void caseMigrationReplay(bool large, bool paused, migration_result_t result, unsigned expected_deliveries)
 {
-    twfSetCase("HttpServer split migration preserves active and queued receive bytes");
+    twfSetCase("HttpServer split migration preserves the full cursor in bounded pieces");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetup(&fixture);
     httpserver_tstate_t *ts   = tunnelGetState(fixture.http);
@@ -1450,13 +1431,11 @@ static void caseMigrationReplay(bool nested_input, bool paused, migration_result
 
     static const char request[] =
         "POST /upload?id=remote HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1073741824\r\n\r\n";
-    const uint32_t body_length   = 65537;
+    const uint32_t body_length   = large ? 2 * kTunnelPayloadHandoff + 65537 : 65537;
     const uint32_t input_length  = sizeof(request) - 1 + body_length;
-    const uint32_t nested_length = nested_input ? 19 : 0;
-    uint8_t       *expected      = memoryAllocate(input_length + nested_length);
+    uint8_t       *expected      = memoryAllocate(input_length);
     memoryCopy(expected, request, sizeof(request) - 1);
     memorySet(expected + sizeof(request) - 1, 'q', body_length);
-    memorySet(expected + input_length, 'r', nested_length);
     sbuf_t *input = bufferpoolGetBestFit(fixture.env.pool, input_length, 0);
     sbufWriteLarge(input, expected, input_length);
     sbufSetLength(input, input_length);
@@ -1465,35 +1444,17 @@ static void caseMigrationReplay(bool nested_input, bool paused, migration_result
         .http                = fixture.http,
         .upload              = upload,
         .expected            = expected,
-        .expected_length     = input_length + nested_length,
+        .expected_length     = input_length,
         .result              = result,
         .expected_deliveries = expected_deliveries,
-        .piece_lengths       = {kHttpReceiveSliceBytes, input_length - kHttpReceiveSliceBytes, 7, 12}};
+        .piece_lengths       = {kHttpReceiveSliceBytes,
+                          large ? kTunnelPayloadHandoff : input_length - kHttpReceiveSliceBytes,
+                                kTunnelPayloadHandoff,
+                                input_length - kHttpReceiveSliceBytes - (large ? 2 * kTunnelPayloadHandoff : 0)}};
     migration_capture = &capture;
     if (paused)
         tunnelUpStreamPause(fixture.http, upload);
-    if (! nested_input)
-        tunnelUpStreamPayload(fixture.http, upload, input);
-    else
-    {
-        /* Exercise migration while the current delivery holds a nested budget
-         * reservation and two later inputs are still queued behind its suffix. */
-        httpserver_lstate_t *ls = lineGetState(upload, fixture.http);
-        ls->receive.draining    = true;
-        twfRequire(httpReceiveAdmit(&ls->receive, fixture.env.pool, input) == kHttpReceiveQueued,
-                   "fixture nested active input was rejected");
-        sbuf_t *first = httpReceiveNext(&ls->receive, fixture.env.pool);
-        for (unsigned part = 0; part < 2; ++part)
-        {
-            const uint32_t count  = part == 0 ? 7 : 12;
-            sbuf_t        *nested = bufferpoolGetSmallBuffer(fixture.env.pool);
-            sbufSetLength(nested, count);
-            memorySet(sbufGetMutablePtr(nested), 'r', count);
-            tunnelUpStreamPayload(fixture.http, upload, nested);
-        }
-        twfRequire(! httpserverSplitProcessUpStreamPayload(fixture.http, upload, first),
-                   "migration continued processing a transferred or rejected receive");
-    }
+    tunnelUpStreamPayload(fixture.http, upload, input);
     twfRequire(capture.piped, "coalesced split input did not request remote pairing");
     bool dormant = result == kMigrationComplete || result == kMigrationDetached;
     twfRequire(capture.deliveries == expected_deliveries && lineIsAlive(upload) == dormant,

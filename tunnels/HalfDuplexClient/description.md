@@ -157,7 +157,9 @@ When a new line arrives from the previous node, `HalfDuplexClient` creates:
 
 Both are initialized through their selected branch entries on the same worker.
 
-The original local line remains the main line. All three lines point to one client-owned pair. The pair holds the pending upload and its pairing intro while the application is active and during close.
+The original local line remains the main line. All three lines point to
+one client-owned pair. The pair keeps the upload queue and the shared
+pair ID through application close.
 
 #### Pairing handshake
 
@@ -197,8 +199,10 @@ before `Est`. Both introductions for a ready first input are submitted before
 either transport can respond. Later input follows the upload introduction.
 
 The temporary upload FIFO holds input during child pressure or replay. It
-allows up to 2 MiB of logical bytes and 8 MiB of queue charge. An admitted
-batch may complete during `Pause`. Replay checks pressure between writes.
+allows up to 2 MiB of logical bytes and 8 MiB of queue charge. While the
+download intro is blocked, the entire first queued upload still counts
+toward both limits. An admitted batch may complete during `Pause`.
+Replay waits for delivery and pressure feedback between writes.
 The application resumes only after both children release pressure and older
 input has drained. Every application read `Pause` or `Resume` reaches download
 in order behind its `Init`, including repeats. Ready payload otherwise
@@ -223,12 +227,12 @@ buffers. Received Finish is never reflected toward its sender.
 ### Splice and setup storage
 
 The first upstream delivery, including an empty delivery, triggers both 17-byte
-intros with the same 128-bit pair ID. The upload intro and the entire first body
-are combined into one ordinary buffer. Ordinary input with enough advertised
-headroom is reused in place; insufficient headroom uses a new buffer. Splice
-input is fully materialized, preserving its resident prefix and private-pipe
-body in order. The download intro is ordinary too. Later upstream and
-downstream deliveries preserve their original ordinary or splice representation.
+intros with the same 128-bit pair ID. The upload intro and the first body piece
+share an ordinary buffer. A large first input enters the bounded FIFO and
+travels in order, targeting 1 MiB per piece plus framing. The client
+reuses ordinary input with sufficient headroom. It copies a splice prefix
+and private-pipe body in order when framing an introduction. The download
+intro is ordinary. Later ready payloads retain their original representation.
 The temporary upload FIFO can retain splice wrappers without materializing
 them; its inclusive 2 MiB logical-byte and 8 MiB queue-charge limits do not cap
 every ready delivery. Allocated outputs retain onward padding.

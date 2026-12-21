@@ -395,8 +395,8 @@ settles initialization and earlier input, then releases its protocol state.
 The node stays in the line to forward events transparently until Finish.
 UDP and fallback remain active for framing, backend cleanup and branch routing.
 
-TCP and fallback relay every Pause/Resume, including duplicates. TCP replies and due fallback
-replay drain without waiting for Resume. UDP replies cross from the backend
+TCP relays every Pause and Resume. Scheduled fallback batches wait for
+branch permission. Large batches keep their place between 1 MiB handoffs. UDP replies cross from the backend
 to the client line in order. Replies submitted before Pause can still arrive.
 Resume does not repeat those replies.
 A Pause received before backend Init reaches the selected branch once unless a newer signal supersedes it.
@@ -435,8 +435,7 @@ doing this.
 
 The server submits `Init` to the fallback branch before replay. During normal live operation, nonzero delay uses the configured delay
 and jitter. At delay zero, the server submits the saved bytes in one batch after branch Init. The worker delivers
-input submitted during Init or Pause separately afterward. The server can batch these later bytes for the next turn
-without waiting for Resume. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
+input submitted during Init or Pause separately afterward. The server can batch these later bytes for the next turn when the branch is ready. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
 Before refusing ordinary input on charge pressure, it coalesces the batch into best-fit
 storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from fallback
 are not intentionally delayed.

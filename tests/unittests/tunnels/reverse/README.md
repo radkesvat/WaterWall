@@ -36,7 +36,9 @@ targets and platform guards.
   its handshake reaches the server. Worker 0 stays idle while the owning
   workers compete for demand. The last case closes the first spare
   while its request is in the queue. The waiting user must still activate
-  the spare on the other worker.
+  the spare on the other worker. `awaitCleanup()` waits until only the
+  observed lines are checked out. An acquire load of each reference count
+  must show only the observer before worker 0 checks logical death.
 - [`waterwall.reverseserver_splice_unit`](reverseserver_splice_test.c)
   covers handshake fragmentation and rejection, selection of the oldest user
   and newest spare, silent users, strict validation of activation sizes and

@@ -11,7 +11,14 @@
 static void testRetainedCandidatePreparation(buffer_pool_t *pool)
 {
     sbuf_t *ordinary = makePayload(pool, 1);
-    require(muxPrepareRetainedCandidate(pool, ordinary, false) == ordinary, "output preparation copied ordinary input");
+    const size_t        original_charge = sbufGetQueueCharge(ordinary);
+    mux_parent_output_t output          = {0};
+    bufferqueueInitEmpty(&output.pending);
+    require(muxParentOutputEnqueue(&output, &ordinary, original_charge) &&
+                bufferqueueGetCharge(&output.pending) == original_charge &&
+                bufferqueuePopFront(&output.pending) == ordinary && *sbufGetRawPtr(ordinary) == patternByte(0),
+            "output queue changed ordinary geometry or payload");
+    muxParentOutputDestroy(&output, pool);
     bufferpoolReuseBuffer(pool, ordinary);
 #if WW_HAVE_SPLICE
     for (unsigned unknown = 0; unknown < 2; ++unknown)
@@ -24,13 +31,13 @@ static void testRetainedCandidatePreparation(buffer_pool_t *pool)
             sbufSpliceSetMetadata(source, metadata);
         }
         const size_t charge = sbufGetQueueCharge(source);
-        sbuf_t      *result = muxPrepareRetainedCandidate(pool, source, true);
+        sbuf_t      *result = muxPrepareQueuedPayload(pool, source);
         require(result == source && sbufGetQueueCharge(result) == charge,
                 "preparation materialized a valid splice source");
         requireSpliceBody(pool, result, 32, "retained candidate changed bytes");
     }
     sbuf_t *empty = makeSplicePattern(pool, 0);
-    require(muxPrepareRetainedCandidate(pool, empty, true) == empty, "empty splice geometry forced conversion");
+    require(muxPrepareQueuedPayload(pool, empty) == empty, "empty splice geometry forced conversion");
     bufferpoolReuseBuffer(pool, empty);
 #endif
 }

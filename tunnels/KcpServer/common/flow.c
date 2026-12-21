@@ -43,7 +43,7 @@ static void deliverServicePressure(kcpserver_session_t *session, bool paused)
     if (! paused)
     {
         const bool waiting =
-            tunnelAfterLinkedFeedback(service, carrier->line, &session->resume_feedback, resumeService, session);
+            tunnelAfterLinkedPayload(service, carrier->line, false, &session->resume_feedback, resumeService, session);
         discard waiting;
         return;
     }

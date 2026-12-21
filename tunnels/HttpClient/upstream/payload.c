@@ -11,22 +11,25 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    /* A handshake can retain earlier input. An independent encoder call
-     * can also append to its own backlog on a same-direction handoff. */
-    assert(ls->runtime_proto != kHttpClientRuntimeUpgradedRaw);
     bool ok;
-    if (ls->pending_up_draining || bufferqueueGetEntryCount(&ls->pending_up) != 0)
+    if (ls->line_role == kHttpClientLineDirect)
+    {
+        if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
+        {
+            tunnelNextUpStreamPayload(t, l, buf);
+            return;
+        }
+        assert(ls->runtime_proto == kHttpClientRuntimeHttp1 && (! ts->websocket_enabled || ls->websocket_active));
+        ok = ts->websocket_enabled ? httpclientTransportSendWebSocketData(t, l, ls, buf)
+                                   : httpclientTransportSendHttp1ChunkedPayload(t, l, buf);
+    }
+    else if (ls->pending_up_draining || bufferqueueGetEntryCount(&ls->pending_up) != 0 ||
+             (ts->websocket_enabled ? ! ls->websocket_active : ls->h2_stream_id <= 0))
         ok = httpclientQueuePendingUp(l, ls, buf) && httpclientTransportFlushPendingUp(t, l, ls);
     else if (ts->websocket_enabled)
-        ok = ls->websocket_active ? httpclientTransportSendWebSocketData(t, l, ls, buf)
-                                  : httpclientQueuePendingUp(l, ls, buf);
-    else if (ls->runtime_proto == kHttpClientRuntimeHttp1)
-        ok = httpclientTransportSendHttp1ChunkedPayload(t, l, buf);
-    else if (ls->runtime_proto == kHttpClientRuntimeHttp2)
-        ok = httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false);
+        ok = httpclientTransportSendWebSocketData(t, l, ls, buf);
     else
-        ok = httpclientQueuePendingUp(l, ls, buf);
-
+        ok = httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false);
     if (! ok)
         httpclientTransportCloseBothDirections(t, l, ls);
 }

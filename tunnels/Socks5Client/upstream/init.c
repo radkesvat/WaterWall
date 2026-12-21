@@ -35,6 +35,7 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
+    tunnelStartupHold(&ls->startup, t, l);
     tunnelNextUpStreamInit(t, l);
     socks5clientSendGreeting(t, l, ls);
 }

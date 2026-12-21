@@ -9,16 +9,34 @@ bool tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
         return true;
     }
 
+    /* Keep both wire readers running for stacked handshakes. Block
+     * only application data, leaving feedback and TLS input available. */
     ls->protected_init_sent = true;
+    tunnelBlockDownstreamPayload(t, l);
     tunnelNextUpStreamInit(t, l);
     if (! tunnelNeighborIsAttached(t, l, true))
         return false;
-    if (ls->pending_branch_pause && ! ls->upstream_finished)
-    {
-        ls->pending_branch_pause = false;
+    if (ls->prev_paused)
         tunnelNextUpStreamPause(t, l);
-    }
     return true;
+}
+
+void tlsserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
+{
+    tlsserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->fallback_mode)
+        fallbackReplayPressure(&ls->fallback, t, l, true);
+    else
+        tunnelPrevDownStreamPause(t, l);
+}
+
+void tlsserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
+{
+    tlsserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->fallback_mode)
+        fallbackReplayPressure(&ls->fallback, t, l, false);
+    else
+        tunnelPrevDownStreamResume(t, l);
 }
 
 static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
@@ -81,11 +99,8 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     if (! tunnelNeighborIsAttached(t, l, true))
         return false;
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->pending_branch_pause)
-    {
-        ls->pending_branch_pause = false;
-        tunnelUpStreamPause(ts->fallback_tunnel, l);
-    }
+    if (ls->prev_paused)
+        tunnelNextUpStreamPause(t, l);
     return tlsserverFallbackResult(
         t, l, fallbackReplayInitDone(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
 }

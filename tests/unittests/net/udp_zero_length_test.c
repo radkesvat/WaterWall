@@ -61,7 +61,11 @@ static void onFirstDatagram(wio_t *io, sbuf_t *buf)
     require(sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == 'A', "unexpected first datagram payload");
     bool *received = weventGetUserdata(io);
     *received      = true;
-    bufferpoolReuseBuffer(wloopGetBufferPool(weventGetLoop(io)), buf);
+    wloop_t  *loop = weventGetLoop(io);
+    const int fd   = wioGetFD(io);
+    bufferpoolReuseBuffer(wloopGetBufferPool(loop), buf);
+    wioClose(io);
+    require(! wioExists(loop, fd), "close from a UDP read callback retained the descriptor slot");
 }
 
 static void checkFirstDatagram(wloop_t *loop, int sender)
@@ -73,7 +77,6 @@ static void checkFirstDatagram(wloop_t *loop, int sender)
     weventSetUserData(listener, &received);
     wioSetCallBackRead(listener, onFirstDatagram);
     require(wioRead(listener) == 0 && wloopRun(loop) == 0 && received, "first queued datagram was not delivered");
-    wioClose(listener);
 }
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
@@ -187,6 +190,7 @@ int main(void)
 
     wio_t *server = wloopCreateUdpServer(loop, "127.0.0.1", 0);
     require(server != NULL, "failed to create UDP test server");
+    const int server_fd = wioGetFD(server);
 
     udp_test_state_t state = {.pool = buffer_pool};
     weventSetUserData(server, &state);
@@ -196,19 +200,19 @@ int main(void)
     sockaddr_u target;
     memoryZero(&target, sizeof(target));
     socklen_t target_len = sizeof(target);
-    require(getsockname(wioGetFD(server), &target.sa, &target_len) == 0, "failed to obtain UDP test server address");
+    require(getsockname(server_fd, &target.sa, &target_len) == 0, "failed to obtain UDP test server address");
     require(sockaddrPort(&target) != 0, "UDP test server did not receive an ephemeral port");
 
     int sender = (int) socket(AF_INET, SOCK_DGRAM, 0);
     require(sender >= 0, "failed to create UDP test sender");
 
 #ifdef WW_UDP_READ_IOCTL_TEST
-    query_fd = wioGetFD(server);
+    query_fd = server_fd;
 #endif
     queueDatagram(&state, sender, &target, 0, 8192);
     receiveQueued(loop, &state);
     require(state.callback_count == 1, "empty UDP datagram was not delivered");
-    require(wioIsOpened(server), "empty UDP datagram closed the receiving socket");
+    require(wioExists(loop, server_fd), "empty UDP datagram closed the receiving socket");
 
 #if defined(OS_LINUX)
     queueDatagram(&state, sender, &target, 1, 512);
@@ -240,7 +244,7 @@ int main(void)
     query_override = 0;
     queueDatagram(&state, sender, &target, 1, 8192);
     receiveQueued(loop, &state);
-    require(wioIsOpened(server) && wioGetError(server) == 0, "availability hints changed socket error state");
+    require(wioExists(loop, server_fd) && wioGetError(server) == 0, "availability hints changed socket error state");
 
     // Retain the truncation guard even if a size hint is stale or incorrect.
     query_override = 1;
@@ -257,6 +261,7 @@ int main(void)
 
     closesocket(sender);
     wloopDestroy(&loop);
+    require(masterpoolGetCheckedOut(wio_master) == 0, "UDP receive teardown retained a WIO allocation");
     GSTATE.shortcut_wios_pools = NULL;
 
     threadsafegenericpoolDestroy(wio_pool);

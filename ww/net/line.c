@@ -195,18 +195,28 @@ void lineClearUsers(line_t *const line)
     line->user_count = 0;
 }
 
+void lineDestroy(line_t *line)
+{
+    if (UNLIKELY(line->creator != NULL || line->lifetime_holds != 1 || lineHasParticipants(line)))
+    {
+        LOGF("lineDestroy: expected a raw allocation or idle worker packet line with its sole lifetime hold");
+        abortProgramNow(1);
+    }
+    line->lifetime_holds = 0;
+    lineUnref(line);
+}
+
 void lineUnref(line_t *l)
 {
     /*
      * Reference-count publication is the lifetime edge for a line.  In
-     * particular, the owner may zero tunnel state and mark the line dead on
+     * particular, the owner may zero tunnel state and end logical life on
      * one thread, release 2 -> 1, and leave a foreign refusal-cleanup thread
      * to release 1 -> 0 and reclaim the allocation.  Every decrement therefore
      * publishes preceding line writes; the final releaser acquires the release
      * sequence before inspecting any non-atomic line state.
      */
     const uint32_t previous = atomicDecU32Explicit(&l->refc, memory_order_acq_rel);
-    assert(previous != 0);
     if (UNLIKELY(previous == 0))
     {
         LOGF("lineUnref: line reference count underflow");
@@ -216,13 +226,13 @@ void lineUnref(line_t *l)
     {
         return;
     }
-    assert(! l->alive);
-    if (UNLIKELY(l->alive))
+    if (UNLIKELY(lineIsAlive(l)))
     {
         LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
-    assert(l->dispatch_depth == 0 && linePendingDispatchCount(l) == 0 && l->dispatch_abort_next == NULL);
+    assert(linePendingDispatchCount(l) == 0 && l->dispatch_abort_next == NULL && l->payloads == NULL &&
+           l->selected_route == NULL);
 
     assert((l->feedback.next == NULL || list_empty(&l->feedback)) &&
            (l->decisions.next == NULL || list_empty(&l->decisions)));
@@ -616,7 +626,7 @@ line_task_submit_result_e lineScheduleTask(line_t *const line, LineTaskFnNoBuf t
                                            LineTaskCancelFn on_cancel)
 {
     const wid_t target_wid = lineGetWID(line);
-    lineRef(line);
+    lineRetainAllocation(line);
 
     line_task_msg_t *msg = lineTaskMessageCreate(line, t, on_cancel);
     msg->callback.no_buf = task;
@@ -633,7 +643,7 @@ line_task_submit_result_e lineScheduleDelayedTask(line_t *const line, LineTaskFn
 {
     const wid_t target_wid      = lineGetWID(line);
     const bool  timer_is_direct = delay_ms > 0 && currentThreadOwnsWorker(target_wid);
-    lineRef(line);
+    lineRetainAllocation(line);
 
     line_task_msg_t *msg = lineTaskMessageCreate(line, t, on_cancel);
     msg->callback.no_buf = task;
@@ -654,7 +664,7 @@ static line_task_submit_result_e lineScheduleBufferedTask(line_t *line, LineTask
 {
     const wid_t target_wid      = lineGetWID(line);
     const bool  timer_is_direct = delay_ms > 0 && currentThreadOwnsWorker(target_wid);
-    lineRef(line);
+    lineRetainAllocation(line);
 
     line_task_msg_t *msg   = lineTaskMessageCreate(line, t, on_cancel);
     msg->callback.with_buf = task;

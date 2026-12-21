@@ -3,6 +3,8 @@
  * driver for ordering and CLI. */
 #include "worker_fixture.h"
 
+#include "fixtures/managed_lines.h"
+
 typedef struct worker_message_race_s
 {
     atomic_int       delivered;
@@ -287,17 +289,20 @@ static WTHREAD_ROUTINE(lineFinalReleaseRoutine)
     return 0;
 }
 
-void testLineRefcountPublishesTeardownToFinalReleaser(void)
+static void clearPublicationSlot(tunnel_t *owner, line_t *line)
 {
-    master_pool_t *master = masterpoolCreateWithCapacity(4);
-    require(master != NULL, "failed to create refcount-publication master pool");
+    lineZeroState(lineGetState(line, owner), kCpuLineCacheSize);
+}
 
-    generic_pool_t *pool = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-        master, (uint32_t) (sizeof(line_t) + kCpuLineCacheSize), 2);
-    require(pool != NULL, "failed to create refcount-publication line pool");
-    generic_pool_t *pools[] = {pool};
-    line_t         *line    = lineCreateForWorker(0, pools, 0);
+static void exerciseRefcountPublication(line_t *line, tunnel_t *owner)
+{
+    generic_pool_t *pool = line->pools[0];
+#if BYPASS_GENERIC_POOL != 1
+    const size_t shared_returns_before = atomicLoadExplicit(&pool->mp->len, memory_order_acquire);
+#endif
     lineRef(line);
+    require(atomicLoadU32Relaxed(&line->refc) == 2 && linePendingDispatchCount(line) == 0,
+            "expected one initial reference and one foreign reference");
 
     line_refcount_publication_t publication = {.line = line};
     wthread_t                   final_releaser;
@@ -309,19 +314,51 @@ void testLineRefcountPublishesTeardownToFinalReleaser(void)
     lineAddUser(line, NULL, "published-user", "published-password");
     line->routing_context.dest_ctx.domain = stringDuplicate("published.example");
     memorySet(line->tunnels_line_state, 0xA5, kCpuLineCacheSize);
-    memoryZero(line->tunnels_line_state, kCpuLineCacheSize);
-
-    const size_t shared_returns_before = atomicLoadExplicit(&master->len, memory_order_acquire);
-    lineDestroy(line);
+    if (owner == NULL)
+    {
+        memoryZero(line->tunnels_line_state, kCpuLineCacheSize);
+        lineDestroy(line);
+    }
+    else
+    {
+        // The last dispatcher hold publishes cleanup to the foreign final releaser.
+        tunnelCloseFrom(owner, line, clearPublicationSlot);
+    }
     require(threadJoin(final_releaser) == 0, "failed to join the refcount-only final releaser");
 
     require(genericpoolGetInUse(pool) == 0, "refcount-only final release left a checked-out line");
-    require(atomicLoadExplicit(&master->len, memory_order_acquire) == shared_returns_before + 1U,
+#if BYPASS_GENERIC_POOL != 1
+    require(atomicLoadExplicit(&pool->mp->len, memory_order_acquire) == shared_returns_before + 1U,
             "refcount-only final release did not return exactly one line through the shared master");
+#endif
+}
+
+void testLineRefcountPublishesTeardownToFinalReleaser(void)
+{
+    master_pool_t *master = masterpoolCreateWithCapacity(4);
+    require(master != NULL, "failed to create refcount-publication master pool");
+
+    generic_pool_t *pool = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
+        master, (uint32_t) (sizeof(line_t) + kCpuLineCacheSize), 2);
+    require(pool != NULL, "failed to create refcount-publication line pool");
+    generic_pool_t *pools[] = {pool};
+    exerciseRefcountPublication(lineCreateForWorker(0, pools, 0), NULL);
 
     genericpoolDestroy(pool);
     masterpoolMakeEmpty(master);
     masterpoolDestroy(master);
+}
+
+void testManagedLineRefcountPublishesTeardown(void)
+{
+    tunnel_t *owner = tunnelCreate(NULL, 0, kCpuLineCacheSize);
+    require(owner != NULL, "failed to create publication owner");
+    tunnel_chain_t *chain = twfChainCreate(&owner, 1, false);
+    line_t         *line  = lineCreateForTunnel(owner, 0);
+    require(lineCanStartWork(line, owner), "publication owner did not register its slot");
+    exerciseRefcountPublication(line, owner);
+    twfChainDestroy(chain);
+    tunnelDestroy(owner);
 }
 
 static void refusedLineTask(tunnel_t *t, line_t *line)

@@ -20,7 +20,7 @@ from wwtest.source_policy import line_of, mask_source
 CALLBACK_FIELD = re.compile(r"(?:->|\.)\s*(fn(?:Init|Est|Payload|Fin|Pause|Resume)[UD])\b")
 CORE_DISPATCH = re.compile(
     r"\b(tunnelDispatchDirectional|tunnelDispatchFlow|lineRegisterParticipant|"
-    r"tunnelLineOps|dispatch_flow|line_ops|active_tunnels_mask|live_tunnels_mask)\b"
+    r"tunnelLineOps|dispatch_flow|line_ops|active_tunnels_mask|attached_tunnels_mask)\b"
 )
 HANDLER_ASSIGNMENT = re.compile(r"\s*=(?!=)")
 
@@ -41,13 +41,13 @@ def check_examples():
         ("self->fnInitU = receive;\nself->fnFinD = finish;", []),
         ("tunnelBypassLine(t, packet); lineDestroy(unpublished);", []),
         ("lineRegisterCreator(l, t); lineTunnelIsAttached(l, t);", []),
-        ('log("line_ops"); /* l->live_tunnels_mask */ // t->fnEstU', []),
+        ('log("line_ops"); /* l->attached_tunnels_mask */ // t->fnEstU', []),
         ("send(t->fnPayloadD);", [(1, "fnPayloadD")]),
         ("if (t.fnFinU == NULL) return;", [(1, "fnFinU")]),
         ("t->line_ops->dispatch_flow();", [(1, "line_ops"), (1, "dispatch_flow")]),
         ("memoryCopy(dst->active_tunnels_mask,\n src->active_tunnels_mask, n);",
          [(1, "active_tunnels_mask"), (2, "active_tunnels_mask")]),
-        ("l->live_tunnels_mask[0] |= 1;", [(1, "live_tunnels_mask")]),
+        ("l->attached_tunnels_mask[0] |= 1;", [(1, "attached_tunnels_mask")]),
     ]
     for source, expected in examples:
         found = list(violations(source))

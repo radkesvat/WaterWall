@@ -12,14 +12,8 @@
 #include "shiftbuffer.h"
 #include "wlibc.h"
 
-/*
-    Context carries information, it belongs to the line it refrenses and prevent line destruction
-    untill it gets destroyed
-
-    and it can contain a payload buffer, or be just a flag context
-
-*/
-
+/* A context holds one physical reference to its line for a payload or
+ * signal. The line can retire before the context releases that reference. */
 typedef struct context_s
 {
     sbuf_t *payload;

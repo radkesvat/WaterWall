@@ -42,15 +42,15 @@ static void requireVlessStateZero(fallback_finish_fixture_t *fallback, line_t *l
 static void configureMux(muxserver_vless_fixture_t *fixture)
 {
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit                = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold     = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit               = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold      = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold     = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit                = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit             = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit              = kMuxMinimumDetachedChildLimit;
-    ts->max_children = ts->max_live_children = 1024;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.max_children = ts->max_live_children = 1024;
     ts->memory_high_watermark_percent        = 85;
     ts->memory_low_watermark_percent         = 75;
     ts->memory_fallback_max_live_children = 1024;
@@ -97,12 +97,10 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     fixture->parent = twfObservedLine(fixture->prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent), IP_PROTO_TCP);
     tunnelNextUpStreamInit(fixture->prev, fixture->parent);
-    sbuf_t *open = muxParentOutputControlBuffer(fixture->env.pool);
-    muxMakeMuxFrame(open, kTestChildCid, kMuxFlagOpen);
+    sbuf_t *open = muxControlFrame(fixture->mux, fixture->parent, kTestChildCid, kMuxFlagOpen, false);
     tunnelNextUpStreamPayload(fixture->prev, fixture->parent, open);
     muxTestSettle();
-    muxserver_lstate_t *child =
-        muxserverFindChildByConnectionId(lineGetState(fixture->parent, fixture->mux), kTestChildCid);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(lineGetState(fixture->parent, fixture->mux), kTestChildCid);
     twfRequire(child && lineCanStartWork(child->l, fixture->vless), "service Init failed");
     fixture->child = child->l;
     lineRef(fixture->child);

@@ -30,14 +30,25 @@ static bool needsApplicationPressure(quic_context_t *context)
 static void releaseApplicationPressure(void *userdata)
 {
     quic_context_t *context = userdata;
-    assert(context->attached && context->pressure && context->application_line != NULL &&
-           context->carrier_line != NULL);
+    assert(context->attached && context->application_line != NULL && context->carrier_line != NULL);
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (atomicLoadRelaxed(&state->stopping) || needsApplicationPressure(context))
         return;
     context->pressure = false;
     if (! context->carrier_paused)
         quicForwardApplicationFlow(context, false);
+}
+
+void quicResumeApplication(quic_context_t *context)
+{
+    const quic_tstate_t *state   = tunnelGetState(context->tunnel);
+    const bool           waiting = tunnelAfterLinkedPayload(context->application_line,
+                                                  context->carrier_line,
+                                                  state->client,
+                                                  &context->release_pressure,
+                                                  releaseApplicationPressure,
+                                                  context);
+    discard              waiting;
 }
 
 void quicUpdateApplicationPressure(quic_context_t *context)
@@ -49,12 +60,7 @@ void quicUpdateApplicationPressure(quic_context_t *context)
         /* An ACK can lower the ledger while a carrier Pause or additional
          * application data still awaits delivery. Keep the hold until both
          * lines settle. Shutdown and detachment cancel without resuming. */
-        const bool waiting = tunnelAfterLinkedFeedback(context->application_line,
-                                                       context->carrier_line,
-                                                       &context->release_pressure,
-                                                       releaseApplicationPressure,
-                                                       context);
-        discard    waiting;
+        quicResumeApplication(context);
         return;
     }
     context->pressure = true;
@@ -99,6 +105,16 @@ static bool quicDeliverEvent(quic_context_t *context)
         /* Output toward a side that already finished has no reader. */
         ww_quic_engine_consume(context->engine);
         return true;
+    }
+    /* The event ring already owns this record. Keep it at the head until
+     * the previous handoff and any resulting signals have settled. The
+     * carrier timer continues to service QUICHE's own alarms. */
+    const bool upstream = wire == state->client;
+    if (tunnelDeliveryPending(line, upstream))
+    {
+        const bool waiting = tunnelAfterPayload(line, upstream, &context->output_ready, quicWake, context);
+        discard    waiting;
+        return false;
     }
     assert(event.length <= WW_QUIC_WRITE_CHUNK);
     /* Retire staging before allocating the onward buffer, so their heap
@@ -288,15 +304,19 @@ void quicPump(quic_context_t *context)
     {
         if (quicDrainExpired(context))
             break;
-        if (quicDeliverEvent(context))
+        if (! tunnelFeedbackPending(&context->output_ready) && quicDeliverEvent(context))
         {
             continue;
         }
+        /* A blocked event can precede CLOSED in the same FIFO. An expired
+         * engine has no next alarm and cannot wait for the consumer. */
         if (ww_quic_engine_closed(context->engine))
         {
             quicFail(context, ww_quic_engine_error(context->engine));
             break;
         }
+        if (tunnelFeedbackPending(&context->output_ready))
+            break;
         if (quicFeedCarrierDatagram(context))
         {
             continue;

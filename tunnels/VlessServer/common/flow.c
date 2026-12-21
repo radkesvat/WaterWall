@@ -40,9 +40,8 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     /* The first reply (including UDP length, excluding the response
      * header) must fit even if it is empty. */
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(buf, &cost) || cost.bytes > kVlessServerMaxPendingBytes ||
-        cost.charge > kVlessServerMaxPendingCharge)
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
+    if (cost.bytes > kVlessServerMaxPendingBytes || cost.charge > kVlessServerMaxPendingCharge)
     {
         lineReuseBuffer(l, buf);
         vlessserverCloseLineBidirectional(t, l);

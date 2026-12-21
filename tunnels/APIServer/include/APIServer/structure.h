@@ -64,6 +64,7 @@ typedef struct apiserver_lstate_s
     line_t                     *line;
     wtimer_t                   *timer;
     wloop_deferred_t            continuation;
+    tunnel_feedback_t           delivery;
     buffer_budget_t             budget;
     uint64_t                    session_token;
     uint64_t                    request_token;

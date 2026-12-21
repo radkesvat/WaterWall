@@ -2,6 +2,7 @@
 
 #include "TlsRecordShapingCommon/record_shaping.h"
 #include "interface.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 #include <openssl/bio.h>
@@ -48,9 +49,7 @@ typedef struct tlsclient_lstate_s
     SSL                            *ssl;
     BIO                            *rbio;
     BIO                            *wbio;
-    buffer_budget_t                 pending_budget;
-    buffer_budget_reservation_t     pending_reservation;
-    buffer_queue_t                  pending_plaintext_queue;
+    tunnel_startup_t                startup;
     buffer_stream_t                 takeover_stream;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
@@ -71,22 +70,13 @@ typedef struct tlsclient_lstate_s
     bool shaping_timer_failure_logged;
     bool shaping_metadata_error;
     bool verbose;
-    /* Protocol/order, shaping and received wire pressure share one source notification. */
-    bool plaintext_producer_paused;
     bool next_paused;
-    bool source_paused;
-    bool plaintext_write_in_progress;
-    /* Plaintext awaiting TLS readiness or older reentrant output. The active
-     * head remains charged and owned here across wire callbacks. */
-    sbuf_t         *pending_plaintext;
-    buffer_budget_t direct_budget; // accounting for the one synchronous input outside the FIFO limit
 } tlsclient_lstate_t;
 
 enum
 {
     kTlsClientTunnelStateSize         = sizeof(tlsclient_tstate_t),
     kTlsClientLineStateSize           = sizeof(tlsclient_lstate_t),
-    kTlsClientPendingPlaintextBytes   = 2U * 1024U * 1024U,
 };
 
 enum sslstatus
@@ -142,9 +132,6 @@ WW_EXPORT bool                              tlsclientTunnelCompleteTakeover(tunn
 void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l, bool independent);
-bool tlsclientDrainFinalPlaintext(tunnel_t *t, line_t *l);
-bool tlsclientUpdateSourcePressure(tunnel_t *t, line_t *l, bool independent);
 void tlsclientYieldOutput(tlsclient_lstate_t *ls);
 
 void tlsclientTunnelDownStreamEst(tunnel_t *t, line_t *l);

@@ -540,8 +540,13 @@ static void testPausedDrain(wireguardclient_tstate_t *state)
     expectPending(state, 3, first + second + third, "fresh packet bypassed the paused queue");
     twfRequire(delivered_count == 0, "paused carrier transmitted a queued packet");
 
+    tunnelBlockUpstreamPayload(client->next, carrier);
     pause_on_send = true;
     tunnelPrevDownStreamResume(client->next, carrier);
+    expectPending(state, 3, first + second + third, "carrier block consumed waiting plaintext");
+    twfRequire(tunnelFeedbackPending(&state->feedback) && ! tunnelDispatchHasFeedback(carrier),
+               "a blocked carrier did not keep a readiness wake");
+    tunnelUnblockUpstreamPayload(client->next, carrier);
     settleFeedback();
     expectPending(state, 2, second + third, "queued Pause did not stop the queue drain after the first packet");
     const size_t fourth = packetBetweenCarrierSignals(state, 'p');

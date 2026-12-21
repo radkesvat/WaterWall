@@ -102,15 +102,15 @@ static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, ui
     ts->concurrency_duration          = 1000;
     ts->concurrency_capacity          = 2;
     ts->fixed_connections_count       = fixed_count;
-    ts->child_buffer_limit            = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit            = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
-    ts->max_children                  = 16;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.max_children                  = 16;
     ts->workers_count                 = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
@@ -190,7 +190,7 @@ static void caseCounterParentRetiresOnlyOnNextSelection(void)
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, kConcurrencyModeCounter, 0);
     muxclient_tstate_t *ts   = tunnelGetState(fixture.mux);
-    ts->max_children         = 16;
+    ts->limits.max_children  = 16;
     ts->concurrency_capacity = 2;
 
     line_t             *first_child  = fixtureOpenChild(&fixture);
@@ -319,7 +319,7 @@ static void caseHardCapIndependentOfMode(uint8_t mode, const char *case_name)
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, mode, 0);
     muxclient_tstate_t *ts   = tunnelGetState(fixture.mux);
-    ts->max_children         = 2;
+    ts->limits.max_children  = 2;
     ts->concurrency_capacity = UINT32_MAX;
     ts->concurrency_duration = UINT32_MAX;
 
@@ -364,7 +364,7 @@ static void caseFixedParentsBalanceRejectAndReuse(void)
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, kConcurrencyModeFixedConnectionsCount, 3);
     muxclient_tstate_t *ts = tunnelGetState(fixture.mux);
-    ts->max_children       = 2;
+    ts->limits.max_children = 2;
 
     line_t *admitted[6];
     for (uint32_t i = 0; i < ARRAY_SIZE(admitted); ++i)
@@ -407,7 +407,7 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, kConcurrencyModeFixedConnectionsCount, 1);
     muxclient_tstate_t *ts = tunnelGetState(fixture.mux);
-    ts->max_children       = 8;
+    ts->limits.max_children = 8;
 
     line_t             *first      = fixtureOpenChild(&fixture);
     line_t             *second     = fixtureOpenChild(&fixture);
@@ -427,21 +427,19 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
     twfRequireLineStateZeroed(second, fixture.mux, "server Close retained the indexed borrowed child");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "server Close did not Finish exactly one borrowed child");
     twfRequireEqualU32(parent_ls->children_count, 2, "server Close changed sibling membership");
-    twfRequire(muxclientFindChildByConnectionId(parent_ls, first_ls->connection_id) == first_ls,
+    twfRequire(muxFindChildByConnectionId(parent_ls, first_ls->connection_id) == first_ls,
                "server Close removed the first sibling");
-    twfRequire(muxclientFindChildByConnectionId(parent_ls, third_cid) == third_ls,
-               "server Close removed the third sibling");
+    twfRequire(muxFindChildByConnectionId(parent_ls, third_cid) == third_ls, "server Close removed the third sibling");
 
     third_ls->paused = true;
     sendParentFrame(&fixture, parent_l, third_cid, kMuxFlagClose, 0);
-    twfRequire(third_ls->close_state == kMuxClientChildClosePeerDraining,
+    twfRequire(third_ls->close_state == kMuxChildClosePeerDraining,
                "paused server Close did not enter peer-draining state");
-    twfRequire(muxclientFindChildByConnectionId(parent_ls, third_cid) == third_ls,
+    twfRequire(muxFindChildByConnectionId(parent_ls, third_cid) == third_ls,
                "peer-draining client CID left the index before true leave");
     tunnelNextUpStreamResume(fixture.prev, third);
     twfRequireLineStateZeroed(third, fixture.mux, "peer-draining Resume did not finish the borrowed child");
-    twfRequire(muxclientFindChildByConnectionId(parent_ls, third_cid) == NULL,
-               "finished peer-draining CID remained indexed");
+    twfRequire(muxFindChildByConnectionId(parent_ls, third_cid) == NULL, "finished peer-draining CID remained indexed");
     twfRequireEqualU32(fixture.trace.prev_finish, 2, "peer-draining child did not Finish exactly once");
 
     sendParentFrame(&fixture, parent_l, first_ls->connection_id, kMuxFlagData, 0xA7);
@@ -513,7 +511,7 @@ static void caseProductionHashDispatchAtScale(void)
     muxclient_capacity_fixture_t fixture;
     fixtureSetup(&fixture, kConcurrencyModeFixedConnectionsCount, 1);
     muxclient_tstate_t *ts = tunnelGetState(fixture.mux);
-    ts->max_children       = kClientDispatchChildren + 1U;
+    ts->limits.max_children = kClientDispatchChildren + 1U;
 
     fixture.prev->fnPayloadD = quietChildPayload;
     fixture.prev->fnPauseD   = quietChildPause;
@@ -541,7 +539,7 @@ static void caseProductionHashDispatchAtScale(void)
         child_ls->open_frame_submitted = true;
     }
     twfRequireEqualU32(parent_ls->children_count, kClientDispatchChildren, "scalable setup did not publish every CID");
-    twfRequireEqualU32((uint32_t) muxclient_child_map_t_size(&parent_ls->parent_state->child_map),
+    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
                        kClientDispatchChildren,
                        "scalable setup list/map counts disagree");
 
@@ -573,7 +571,7 @@ static void caseProductionHashDispatchAtScale(void)
     twfRequireEqualU32(parent_ls->children_count,
                        kClientDispatchChildren - closed,
                        "production Close hash dispatch changed the wrong membership count");
-    twfRequireEqualU32((uint32_t) muxclient_child_map_t_size(&parent_ls->parent_state->child_map),
+    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
                        kClientDispatchChildren - closed,
                        "production Close hash dispatch broke list/map agreement");
 
@@ -623,7 +621,7 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
     muxclient_tstate_t *ts       = tunnelGetState(fixture.mux);
     ts->concurrency_capacity     = 1;
     if (mode == kConcurrencyModeFixedConnectionsCount)
-        ts->max_children = 1; // This ownership case requires two distinct parents.
+        ts->limits.max_children = 1; // This ownership case requires two distinct parents.
     line_t             *first    = fixtureOpenChild(&fixture);
     muxclient_lstate_t *first_ls = lineGetState(first, fixture.mux);
     line_t             *parent_a = first_ls->parent->l;
@@ -758,16 +756,16 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
         states[instance]->keepalive                     = true;
         states[instance]->ping_interval_ms              = 1000;
         states[instance]->pong_timeout_ms               = 90000;
-        states[instance]->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
-        states[instance]->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-        states[instance]->parent_write_limit            = kMuxDefaultParentWriteLimit;
+        states[instance]->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+        states[instance]->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+        states[instance]->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
         states[instance]->flow_control                  = flow_control;
         if (flow_control == kMuxCredit)
         {
-            states[instance]->max_children                  = 16;
-            states[instance]->child_buffer_limit            = kMuxDefaultChildBufferLimit;
-            states[instance]->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-            states[instance]->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+            states[instance]->limits.max_children                  = 16;
+            states[instance]->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+            states[instance]->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+            states[instance]->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
         }
     }
     line_t         *parents[2][2];
@@ -917,8 +915,8 @@ static void caseNewChildInheritsOutputGate(bool close_in_est, bool release_in_es
     fixtureSetup(&f, kConcurrencyModeCounter, 0);
     muxclient_tstate_t *ts           = tunnelGetState(f.mux);
     ts->concurrency_capacity         = 32;
-    ts->parent_write_pause_threshold  = aggregate ? 1 : kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = 0;
+    ts->limits.parent_write_pause_threshold  = aggregate ? 1 : kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = 0;
     f.prev->fnPauseD                 = outputInitSafePause;
     f.prev->fnResumeD                 = quietChildResume;
     line_t             *first        = fixtureOpenChild(&f);

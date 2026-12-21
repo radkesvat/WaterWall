@@ -82,10 +82,31 @@ typedef struct streamtopackets_writer_s
     buffer_queue_t     pending;
     buffer_budget_t    budget;
     wloop_deferred_t   wake;
+    tunnel_feedback_t  writable;
+    tunnel_feedback_t  pong;
     tunnel_t          *owner;
     line_t            *carrier;
     routing_context_t *route;
 } streamtopackets_writer_t;
+
+/* Delayed returns and Pongs need a fresh generation check at handoff.
+ * Keep the original packet and route in their respective owners. */
+static inline bool streamtopacketsWritePending(tunnel_t *t, line_t *l)
+{
+    return tunnelPayloadPending(l, false) || tunnelNextPayloadBlocked(t, l, false);
+}
+
+static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l, tunnel_feedback_t *wait, WLoopDeferredFn run,
+                                               void *owner)
+{
+    const bool blocked = tunnelNextPayloadBlocked(t, l, false);
+    if (! blocked && ! tunnelDeliveryPending(l, false))
+        return false;
+    const bool waiting = blocked ? tunnelAfterNextPayload(t, l, false, wait, run, owner)
+                                 : tunnelAfterPayload(l, false, wait, run, owner);
+    discard    waiting;
+    return true;
+}
 
 typedef struct streamtopackets_lstate_s
 {

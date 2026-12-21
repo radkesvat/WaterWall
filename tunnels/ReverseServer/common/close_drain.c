@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
@@ -58,6 +59,7 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     for (reverseserver_lstate_t *ls = ts->workers[wid].active; ls; ls = ls->next_active)
     {
         discard wloopDeferCancel(getWorkerLoop(wid), &ls->wake);
+        tunnelCancelFeedback(&ls->delivery);
         closeDrainCancelTimer(&ls->close_drain);
     }
 }
@@ -83,6 +85,7 @@ static void replayClose(void *userdata)
     tunnel_t               *t    = ls->tunnel;
     if (! lineCanStartWork(line, t) || ls->phase != kReverseHalfDraining)
         return;
+    size_t   bytes     = 0;
     unsigned remaining = 64;
     for (;;)
     {
@@ -91,15 +94,25 @@ static void replayClose(void *userdata)
             cancelCloseDrain(&ls->close_drain, "close drain deadline ended");
             break;
         }
-        if (remaining-- == 0 || ! tunnelDispatchCanStartBatch(line))
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff || ! tunnelDispatchCanStartBatch(line))
         {
             reverseserverPumpClose(t, line);
             break;
         }
+        if (ls->source_paused)
+        {
+            // A departed peer no longer holds the survivor's read side.
+            ls->source_paused = false;
+            tunnelPrevDownStreamResume(t, line);
+            continue;
+        }
+        if (reverseserverOutputPending(ls))
+            break;
         if (ls->activation != NULL)
         {
             sbuf_t *activation = ls->activation;
             ls->activation     = NULL;
+            bytes += sbufGetLength(activation);
             tunnelPrevDownStreamPayload(t, line, activation);
             continue;
         }
@@ -108,22 +121,18 @@ static void replayClose(void *userdata)
             reverseserverCloseLine(t, line);
             break;
         }
-        if (ls->source_paused)
-        {
-            ls->source_paused = false;
-            tunnelPrevDownStreamResume(t, line);
-            continue;
-        }
         if (ls->output_paused)
             break;
-        tunnelPrevDownStreamPayload(t, line, bufferqueuePopFront(&ls->pending));
+        sbuf_t *buf = tunnelPopStreamPiece(line, false, &ls->pending);
+        bytes += sbufGetLength(buf);
+        tunnelPrevDownStreamPayload(t, line, buf);
     }
 }
 
 void reverseserverPumpClose(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (! wloopDeferPending(&ls->wake))
+    if (! wloopDeferPending(&ls->wake) && ! tunnelFeedbackPending(&ls->delivery))
         discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replayClose, ls);
 }
 
@@ -138,6 +147,13 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     const bool              from_user = source->user_line == line;
     line_t                 *survivor  = from_user ? source->reverse_line : source->user_line;
     reverseserver_lstate_t *receiver  = lineGetState(survivor, t);
+    if (line->aborting)
+    {
+        receiver->phase = kReverseHalfClosed;
+        cleanupHalf(t, line);
+        tunnelCloseFrom(t, survivor, cleanupHalf);
+        return;
+    }
 
     // Keep only the departing source's output. No future delivery can
     // target that source. The surviving budget has the same empty limits.
@@ -154,8 +170,10 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     receiver->reverse_line = from_user ? survivor : NULL;
     if (wloopDeferPending(&receiver->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &receiver->wake);
+    tunnelCancelFeedback(&receiver->delivery);
     cleanupHalf(t, line);
-    if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0)
+    if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0 &&
+        ! tunnelPayloadPending(survivor, false))
     {
         reverseserverCloseLine(t, survivor);
         return;

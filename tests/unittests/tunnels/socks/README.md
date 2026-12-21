@@ -18,11 +18,11 @@ including an empty datagram before the proxy answers.
 The native fixtures are [socks5client_reply_input_test.c](socks5client_reply_input_test.c),
 [socks5server_control_input_test.c](socks5server_control_input_test.c), and
 [socks_est_flow_test.c](socks_est_flow_test.c). They also cover Init/Est reentry,
-repeatable TCP notifications, protocol-ready TCP backlog release through advisory
-Pause, reply-before-body ordering, UDP startup thresholds, overlapping control
-and relay pressure, and byte and charge limits in the client's application FIFO.
-TCP payloads queued during server CONNECT Init or the client reply tail cross
-the transparent slot in order, even for large bursts and pipe-backed buffers.
+repeatable TCP notifications, blocked direct TCP uploads, replay interrupted by
+a new Pause, reply-before-body ordering, UDP startup thresholds, overlapping
+control and relay pressure, and the separate dispatcher and UDP queue limits.
+TCP payloads queued during server CONNECT Init or the client reply tail stay
+ordered across handoff, even for large bursts and pipe-backed buffers.
 The shared [client](socks5client_lines.h) and [server](socks5server_lines.h)
 helpers install real flow handlers before indexing the mock endpoints. After
 negotiation, the direct TCP slot stays attached for transparent forwarding.

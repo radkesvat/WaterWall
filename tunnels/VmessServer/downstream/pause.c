@@ -26,5 +26,10 @@ void vmessserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
         tunnelPrevDownStreamPause(t, ls->client_line);
         return;
     }
+    if (ls->phase == kVmessServerPhaseFallback)
+    {
+        fallbackReplayPressure(&ls->fallback, t, l, true);
+        return;
+    }
     tunnelPrevDownStreamPause(t, l);
 }

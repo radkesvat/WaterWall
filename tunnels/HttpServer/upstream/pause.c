@@ -6,7 +6,8 @@ void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->next_finished)
+    ls->prev_paused = ls->split_role != kHttpServerSplitRoleUpload;
+    if (ls->next_finished || ls->source_paused)
     {
         return;
     }
@@ -15,7 +16,6 @@ void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
      * Pause. Once paired, an immediate relay supersedes any pending replay. */
     if (ls->split_role == kHttpServerSplitRoleDownload)
     {
-        ls->prev_paused = ls->split_main_line == NULL;
         if (ls->split_main_line != NULL)
         {
             tunnelNextUpStreamPause(t, ls->split_main_line);
@@ -24,9 +24,9 @@ void httpserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
     }
     if (ls->split_role == kHttpServerSplitRoleUpload || ls->split_role == kHttpServerSplitRoleUnknown)
     {
-        ls->prev_paused = ls->split_role == kHttpServerSplitRoleUnknown;
         return;
     }
-    ls->prev_paused = true;
+    if (ls->line_role == kHttpServerLineDirect && tunnelReceiverPayloadPending(t, l, false))
+        tunnelBlockDownstreamPayload(t, l);
     tunnelNextUpStreamPause(t, httpserverUpstreamTargetLine(ls, l));
 }

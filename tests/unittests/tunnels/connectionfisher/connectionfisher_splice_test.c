@@ -235,11 +235,11 @@ static void init(tunnel_t *t, line_t *l)
 #ifdef TEST_FISHER_SERVER
     if (queue_during_init)
     {
-        sbuf_t *buf = bufferpoolGetBestFit(env.pool, MAX_PENDING + 1, 128);
-        sbufSetLength(buf, MAX_PENDING + 1);
-        memorySet(sbufGetMutablePtr(buf), 'B', MAX_PENDING + 1);
+        sbuf_t *buf = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoff, 128);
+        sbufSetLength(buf, kTunnelPayloadHandoff);
+        memorySet(sbufGetMutablePtr(buf), 'B', kTunnelPayloadHandoff);
         upstream(buf);
-        upstream(chargedInput(2U * MAX_CHARGE + 64));
+        upstream(chargedInput(MAX_CHARGE - MAX_PENDING));
         upstream(input("X", 1, WW_HAVE_SPLICE));
         twfRequire(lineCanStartWork(l, node) && ! calls[0], "queued input interrupted startup");
     }
@@ -373,10 +373,19 @@ static void testStartupAndRelay(bool pipe)
     }
     uint8_t *large = memoryAllocate(MAX_PENDING + 32);
     memset(large, 'L', MAX_PENDING + 32);
-    sbuf_t *buf         = input(large, MAX_PENDING + 32, false);
-    expected_identity   = buf;
     const size_t before = lengths[0];
-    upstream(buf);
+    for (size_t offset = 0; offset < MAX_PENDING + 32;)
+    {
+        size_t length = MAX_PENDING + 32 - offset;
+#ifndef TEST_FISHER_SERVER
+        // The client crosses lines, so its upstream producer supplies
+        // bounded pieces. The transparent server can deliver inline.
+        length = min(length, (size_t) kTunnelPayloadHandoff);
+#endif
+        expected_identity = input(large + offset, (uint32_t) length, false);
+        upstream(expected_identity);
+        offset += length;
+    }
     twfRequire(lineIsAlive(main_line) && lengths[0] == before + MAX_PENDING + 32 &&
                    memcmp(output[0] + before, large, MAX_PENDING + 32) == 0,
                "ready payload was buffered under startup limit");
@@ -413,9 +422,9 @@ static void testLimitsAndClose(void)
     setup();
     queue_during_init = true;
     handshake(input("FISH?A", 6, WW_HAVE_SPLICE));
-    twfRequire(calls[0] == 4 && lengths[0] == MAX_PENDING + 4 && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE &&
-                   output[0][0] == 'A' && output[0][1] == 'B' && output[0][MAX_PENDING + 1] == 'B' &&
-                   output[0][MAX_PENDING + 2] == 'N' && output[0][MAX_PENDING + 3] == 'X',
+    twfRequire(calls[0] == 4 && lengths[0] == kTunnelPayloadHandoff + 3 && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE &&
+                   output[0][0] == 'A' && output[0][1] == 'B' && output[0][kTunnelPayloadHandoff] == 'B' &&
+                   output[0][kTunnelPayloadHandoff + 1] == 'N' && output[0][kTunnelPayloadHandoff + 2] == 'X',
                "queued replay lost the original body, order or private pipe");
     checkRetired();
     teardown();
@@ -425,6 +434,15 @@ static void testLimitsAndClose(void)
     twfRequire(! lineIsAlive(main_line) && ! inits && finishes[1] == 1, "oversized probe storage was retained");
     teardown();
 #else
+    twfSetCase("oversize cross-line delivery retires the winner and its main line");
+    setup();
+    handshake(input(MARKER, 5, false));
+    sbuf_t *large = bufferpoolGetBestFit(env.pool, MAX_PENDING + 1, 128);
+    sbufSetLength(large, MAX_PENDING + 1);
+    upstream(large);
+    twfRequire(! lineIsAlive(main_line) && ! lineIsAlive(children[0]) && ! calls[0],
+               "overflow reached a receiver or left part of the pair alive");
+    teardown();
     twfSetCase("queue refusal settles submitted private buffer");
     setup();
     fail_queue = true;

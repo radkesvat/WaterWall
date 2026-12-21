@@ -187,7 +187,7 @@ void keepaliveclientUntrackLine(tunnel_t *t, line_t *l)
 
 static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
 {
-    if (! tunnelDispatchCanStartBatch(l))
+    if (! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) || tunnelNextPayloadBlocked(t, l, true))
         return true;
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);

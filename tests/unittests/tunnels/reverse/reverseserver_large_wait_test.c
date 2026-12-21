@@ -4,8 +4,8 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runCase
- * Checks: Inclusive 2 MiB retention across pool profiles, overflow settlement, and uncapped ready
- * paired forwarding with exact application bytes.
+ * Checks: Inclusive 2 MiB retention across pool profiles, overflow settlement, and ready
+ * paired forwarding of larger streams in bounded handoffs with exact application bytes.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.reverseserver_large_wait_unit
@@ -16,6 +16,7 @@ static bool                     activation_received;
 
 static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
+    twfRequire(sbufGetLength(buf) <= kTunnelPayloadHandoff, "reverse replay sent an oversized handoff");
     if (! activation_received)
     {
         twfRequire(sbufGetLength(buf) >= 4 && reverseActivationReadSize(sbufGetRawPtr(buf)) == 4,
@@ -49,16 +50,16 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     ts->handshake_length                = sizeof(handshake);
     ts->activation_min_size = ts->activation_max_size = 4;
     line_t *u = createTcpLine(next), *d = createTcpLine(prev);
-    tunnelNextUpStreamInit(d->dispatch_owner, d);
+    tunnelNextUpStreamInit(d->creator, d);
     if (local_first)
-        tunnelNextUpStreamInit(u->dispatch_owner, u);
+        tunnelNextUpStreamInit(u->creator, u);
     const uint64_t limit = kReverseServerPendingBytes;
     if (available)
     {
         sbuf_t *hello = bufferpoolGetSmallBuffer(env.pool);
         sbufWrite(hello, handshake, sizeof(handshake));
         sbufSetLength(hello, sizeof(handshake));
-        tunnelNextUpStreamPayload(d->dispatch_owner, d, hello);
+        tunnelNextUpStreamPayload(d->creator, d, hello);
         settleReplay();
     }
     sbuf_t *buf     = bufferpoolGetLargeBuffer(env.pool);
@@ -70,10 +71,18 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     for (uint32_t i = 0; i < length; ++i)
         bytes[prefix + i] = (uint8_t) i;
     sbufSetLength(buf, length + prefix);
+    if (available)
+    {
+        while (sbufGetLength(buf) > kTunnelPayloadHandoff)
+        {
+            sbuf_t *part = sbufMoveRangeTo(env.pool, buf, NULL, kTunnelPayloadHandoff, kTunnelPayloadHandoff, 64);
+            tunnelNextUpStreamPayload(u->creator, u, part);
+        }
+    }
     if (local_first)
-        tunnelNextUpStreamPayload(u->dispatch_owner, u, buf);
+        tunnelNextUpStreamPayload(u->creator, u, buf);
     else
-        tunnelNextUpStreamPayload(d->dispatch_owner, d, buf);
+        tunnelNextUpStreamPayload(d->creator, d, buf);
     if (! available && length > limit)
     {
         twfRequire(trace.next_finish + trace.prev_finish == 1, "waiting overflow did not close");
@@ -88,12 +97,12 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
             {
                 sbufWrite(peer, handshake, sizeof(handshake));
                 sbufSetLength(peer, sizeof(handshake));
-                tunnelNextUpStreamPayload(d->dispatch_owner, d, peer);
+                tunnelNextUpStreamPayload(d->creator, d, peer);
             }
             else
             {
                 lineReuseBuffer(u, peer);
-                tunnelNextUpStreamInit(u->dispatch_owner, u);
+                tunnelNextUpStreamInit(u->creator, u);
             }
         }
         settleReplay();
@@ -101,10 +110,8 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
         for (uint32_t i = 0; i < length; ++i)
             twfRequire(capture[i] == (uint8_t) i, "paired forwarding reordered bytes");
     }
-    if (lineIsAlive(d))
-        tunnelCloseFrom(prev, d, NULL);
-    if (lineIsAlive(u))
-        tunnelCloseFrom(next, u, NULL);
+    tunnelCloseFrom(prev, d, NULL);
+    tunnelCloseFrom(next, u, NULL);
     twfReleaseObservedLine(u);
     twfReleaseObservedLine(d);
     twfChainDestroy(chain);

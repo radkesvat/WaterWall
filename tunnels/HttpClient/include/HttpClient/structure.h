@@ -10,6 +10,7 @@
 #include "HttpCommon/receive.h"
 #include "HttpCommon/settings.h"
 #include "HttpCommon/websocket_decoder.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 #include "internal_types/list.h"
@@ -140,12 +141,17 @@ typedef struct httpclient_lstate_s
 
     nghttp2_session *session;
 
+    http_receive_t  receive;
     buffer_stream_t in_stream;
     buffer_queue_t  pending_up;
     buffer_budget_t pending_up_budget;
     context_queue_t events_down;
     h2_data_queue_t h2_data;
-    tunnel_feedback_t h2_resume;
+    h2_output_t     h2_output;
+    union {
+        tunnel_feedback_t h2_resume; // independent carrier
+        tunnel_startup_t  startup;   // direct WebSocket or raw Upgrade
+    };
 
     httpclient_runtime_proto_t runtime_proto;
 
@@ -167,6 +173,7 @@ typedef struct httpclient_lstate_s
     line_t                 *split_download_line;
     struct list_node        split_close_node;
     struct httpclient_split_start_s *split_start;
+    sbuf_t                          *upload_body;
     char                    split_id[48];
 
     bool split_retiring : 1;
@@ -179,7 +186,6 @@ typedef struct httpclient_lstate_s
     bool h2_error_goaway : 1;
     bool h2_source_paused : 1;
     bool next_paused : 1;
-    bool application_read_paused : 1;
     bool h1_headers_parsed : 1;
     bool h1_trailing_bytes_logged : 1;
     bool h2_headers_received : 1;
@@ -204,12 +210,10 @@ enum
 
     kHttpClientRequiredPaddingLeft = 16,
 
-    kHttpClientBufferQueueCap       = 8,
     kHttpClientPendingMaxBytes      = 2 * 1024 * 1024,
     kHttpClientPendingMaxCharge     = 8 * 1024 * 1024,
     kHttpClientHttp2PauseDataBytes  = 1024 * 1024,
     kHttpClientHttp2ResumeDataBytes = 256 * 1024,
-    kHttpClientHttp1ChunkBodyBytes  = 16 * 1024 - 12,
 
     kHttpClientHttp1NestedMaxCharge  = 2 * 1024 * 1024,
     kHttpClientHttp2DataBytes        = 16 * 1024 - 9,
@@ -237,6 +241,8 @@ void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
 
 void httpclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void httpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused);
+void httpclientResumeHttp2(void *userdata);
 void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void httpclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
@@ -267,7 +273,7 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l);
 http1_header_t httpclientBuildHttp1RequestHeaders(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
-bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
+void           httpclientSplitPressure(tunnel_t *t, httpclient_lstate_t *ls, bool paused);
 bool httpclientTransportSendWebSocketData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload);
 bool httpclientTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);

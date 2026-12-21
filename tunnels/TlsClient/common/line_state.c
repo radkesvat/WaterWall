@@ -80,9 +80,6 @@ static void tlsclientLinestateReleasePartial(tlsclient_lstate_t *ls)
     SSL_free(ls->ssl);
     BIO_free(ls->rbio);
     BIO_free(ls->wbio);
-    bufferqueueDestroy(&ls->pending_plaintext_queue);
-    bufferbudgetReservationRelease(&ls->pending_reservation);
-    bufferbudgetAssertEmpty(&ls->pending_budget);
     bufferstreamDestroy(&(ls->takeover_stream));
     lineZeroState(ls, sizeof(*ls));
 }
@@ -96,16 +93,11 @@ bool tlsclientLinestateInitializeWithShaping(tlsclient_lstate_t *ls, SSL_CTX *sc
     assert(ls != NULL && sctx != NULL && pool != NULL);
 
     *ls = (tlsclient_lstate_t) {
-        .pending_plaintext_queue = bufferqueueCreate(2),
-        .takeover_stream         = bufferstreamCreate(pool, 0),
-        .takeover_phase          = kTlsClientTakeoverHandshake,
-        .shaping_retired         = false,
-        .verbose                 = verbose,
+        .takeover_stream = bufferstreamCreate(pool, 0),
+        .takeover_phase  = kTlsClientTakeoverHandshake,
+        .shaping_retired = false,
+        .verbose         = verbose,
     };
-    bufferbudgetInit(&ls->pending_budget, (buffer_budget_cost_t) {kTlsClientPendingPlaintextBytes, 8U * 1024U * 1024U});
-    bufferbudgetInit(&ls->direct_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    bufferqueueAttachBudget(&ls->pending_plaintext_queue, &ls->pending_budget);
-
     if (record_shaping->enabled)
     {
         tlsrecordshapingOutputQueueInitialize(&ls->shaping_output, pool);
@@ -161,6 +153,7 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
     }
 
     ls->resources_released = true;
+    tunnelCancelFeedback(&ls->startup.release);
     if (wloopDeferPending(&ls->output_wake))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake);
 
@@ -185,15 +178,6 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
     ls->ssl  = NULL;
     ls->rbio = NULL;
     ls->wbio = NULL;
-    if (ls->pending_plaintext != NULL)
-    {
-        lineReuseBuffer(ls->line, ls->pending_plaintext);
-        ls->pending_plaintext = NULL;
-    }
-    bufferqueueDestroy(&ls->pending_plaintext_queue);
-    bufferbudgetReservationRelease(&ls->pending_reservation);
-    bufferbudgetAssertEmpty(&ls->pending_budget);
-    bufferbudgetAssertEmpty(&ls->direct_budget);
     bufferstreamDestroy(&(ls->takeover_stream));
 }
 

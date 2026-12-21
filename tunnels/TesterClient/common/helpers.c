@@ -742,11 +742,15 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
 
     const uint8_t chunk_count = testerclientGetChunkCount(t);
 
-    while (! ls->request_paused && ls->request_tx_index < chunk_count && tunnelDispatchCanStartBatch(l))
+    size_t bytes = 0;
+    for (unsigned count = 0;
+         count < 64 && bytes < kTunnelPayloadHandoff && ! ls->request_paused && ls->request_tx_index < chunk_count &&
+         tunnelDispatchCanStartBatch(l) && ! tunnelPayloadPending(l, true);
+         ++count)
     {
         uint32_t chunk_size = testerclientGetChunkSize(t, ls->request_tx_index);
         uint32_t remaining  = chunk_size - ls->request_tx_offset;
-        uint32_t max_len    = bufferpoolGetLargeBufferSize(pool);
+        uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoff);
 
         if (ts->max_payload_size > 0 && ts->max_payload_size < max_len)
         {
@@ -766,6 +770,7 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
             t, l, ls->request_tx_index, ls->request_tx_offset, payload_len, kTesterClientDirectionRequest);
 
         ls->request_tx_offset += payload_len;
+        bytes += payload_len;
         if (ls->request_tx_offset == chunk_size)
         {
             ls->request_tx_index += 1;
@@ -785,7 +790,7 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
 
     if (ts->packet_mode && (ls->request_complete || ls->terminal_failure))
         ls->request_send_scheduled = false;
-    else if (! tunnelAfterFeedback(l, &ls->feedback, testerclientBurstSettled, t))
+    else if (! tunnelAfterPayload(l, true, &ls->feedback, testerclientBurstSettled, t))
         ls->request_send_scheduled = false;
 }
 

@@ -73,7 +73,7 @@ bool httpclientSendRawUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t
     return httpclientCanSendUpstream(ls);
 }
 
-static line_t *httpclientDownstreamTargetLine(httpclient_lstate_t *ls, line_t *fallback)
+line_t *httpclientDownstreamTargetLine(httpclient_lstate_t *ls, line_t *fallback)
 {
     if (ls->line_role == kHttpClientLineCarrier)
         return ls->application_line;
@@ -115,54 +115,22 @@ void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_l
 
 bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    httpclient_tstate_t *ts = tunnelGetState(t);
-
-    if ((ts->websocket_enabled && (! ls->websocket_active || ls->websocket_close_received)) || ls->pending_up_draining)
-    {
-        return true;
-    }
-
-    /* Leave the entire backlog charged until this transport can accept it. */
-    if (! ts->websocket_enabled &&
-        ((ls->runtime_proto == kHttpClientRuntimeHttp2 && ls->h2_stream_id <= 0) ||
-         (ls->runtime_proto != kHttpClientRuntimeHttp1 && ls->runtime_proto != kHttpClientRuntimeHttp2 &&
-          ls->runtime_proto != kHttpClientRuntimeUpgradedRaw)))
+    const httpclient_tstate_t *ts = tunnelGetState(t);
+    assert(ls->line_role == kHttpClientLineCarrier);
+    if (ls->pending_up_draining || ls->h2_stream_id <= 0 ||
+        (ts->websocket_enabled && (! ls->websocket_active || ls->websocket_close_received)))
         return true;
 
+    /* Only the independent carrier can owe startup bytes after its
+     * source has closed. Its HTTP/2 provider owns subsequent pacing. */
     ls->pending_up_draining = true;
-    while (! ls->websocket_close_sent && bufferqueueGetEntryCount(&ls->pending_up) > 0)
+    sbuf_t *buf;
+    while ((buf = bufferqueuePopFront(&ls->pending_up)) != NULL)
     {
-        sbuf_t *buf = bufferqueuePopFront(&ls->pending_up);
-
-        if (ts->websocket_enabled)
-        {
-            if (! httpclientTransportSendWebSocketData(t, l, ls, buf))
-            {
-                return false;
-            }
-        }
-        else if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
-        {
-            if (! httpclientSendRawUp(t, l, ls, buf))
-            {
-                return false;
-            }
-        }
-        else if (ls->runtime_proto == kHttpClientRuntimeHttp2)
-        {
-            if (! httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false))
-            {
-                return false;
-            }
-        }
-        else
-        {
-            assert(ls->runtime_proto == kHttpClientRuntimeHttp1);
-            if (! httpclientTransportSendHttp1ChunkedPayload(t, l, buf))
-                return false;
-        }
+        if (ts->websocket_enabled ? ! httpclientTransportSendWebSocketData(t, l, ls, buf)
+                                  : ! httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false))
+            return false;
     }
-
     ls->pending_up_draining = false;
     return true;
 }

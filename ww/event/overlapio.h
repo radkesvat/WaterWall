@@ -38,7 +38,6 @@ typedef struct woverlapped_s
     OVERLAPPED ovlp; // Must remain first: GetQueuedCompletionStatus returns &ovlp.
 
     wio_t                      *io;
-    uint32_t                    io_id; // io->id captured at attach; stale-generation guard
     woverlapped_kind_e          kind;
     woverlapped_cancel_reason_e cancel_reason;
 
@@ -51,9 +50,9 @@ typedef struct woverlapped_s
     char wake_byte; // control receive, also used before the worker takes ownership
 
     int     fd;          // provisional accepted socket (accept), else the owning io fd
-    WSABUF  buf;         // recv: sbuf or wake_byte; send/accept: record-owned raw buffer
-    sbuf_t *sbuf;        // recv only: detached to read_cb on a successful receive
-    char   *send_buffer; // send only: allocation base (buf.buf advances on partial completion)
+    WSABUF  buf;         // Receive/send: sbuf or wake_byte. Accept: record-owned raw buffer.
+    sbuf_t *sbuf;        // Owned through receive delivery or final send completion.
+    size_t  send_charge; // Original capacity stays charged through canceled completions.
     DWORD   bytes;
     int     error;
 
@@ -81,8 +80,7 @@ void wioIocpOnDequeued(woverlapped_t *record, DWORD bytes, int error);
 int wioIocpRequeueReceive(woverlapped_t *record);
 
 // Retire every already-dequeued completion for a closed/inactive io without
-// invoking user callbacks. May finalize a deferred wio_t once its last record is
-// released; the caller must not touch io afterwards.
+// invoking user callbacks. The final record can release the last WIO reference.
 void wioIocpRetireCompletedWithoutCallbacks(wio_t *io);
 
 // Record-aware cancellation. Marks matching posted records and issues CancelIoEx.

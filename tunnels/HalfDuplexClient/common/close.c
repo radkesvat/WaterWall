@@ -11,14 +11,10 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
         pair->next->link = pair->link;
     if (wloopDeferPending(&pair->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &pair->wake);
+    tunnelCancelFeedback(&pair->delivery);
     closeDrainEnd(&pair->deadline);
     if (reason != NULL)
-    {
-        size_t bytes = bufferqueueGetLength(&pair->pending);
-        if (pair->upload_intro != NULL)
-            bytes += sbufGetLength(pair->upload_intro) - kHLFDIntroSize;
-        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes", reason, bytes);
-    }
+        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes", reason, bufferqueueGetLength(&pair->pending));
     halfduplexclientDiscardUpload(pair);
 
     // Revoke the whole association before the first sibling notification.
@@ -47,6 +43,8 @@ static void closeDrainExpired(close_drain_t *drain)
 
 void halfduplexclientBeginDrain(halfduplexclient_pair_t *pair)
 {
+    // Drop the obsolete application read hold before waiting on a child.
+    tunnelCancelFeedback(&pair->delivery);
     closeDrainBegin(&pair->deadline, NULL, closeDrainExpired);
     if (! closeDrainArm(&pair->deadline, getCurrentWorkerLoop()))
     {
@@ -64,6 +62,7 @@ void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     for (halfduplexclient_pair_t *pair = ts->pairs[wid]; pair != NULL; pair = pair->next)
     {
         discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
+        tunnelCancelFeedback(&pair->delivery);
         closeDrainCancelTimer(&pair->deadline);
     }
 }

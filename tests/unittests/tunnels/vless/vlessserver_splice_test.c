@@ -212,7 +212,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         for (unsigned i = 0; i < f.admission_entries; ++i)
             tunnelUpStreamPayload(f.t, f.line, bytes(data, f.admission_bytes, false, 320));
         sbuf_t *extra = f.admission_bytes == 0
-                            ? twfTrackAcquired(sbufCreateWithPadding(kVlessServerMaxInputCharge, 320))
+                            ? twfTrackAcquired(sbufCreateWithPadding(kVlessServerMaxInputCharge / 2, 320))
                             : bytes("Z", 1, false, 320);
         if (f.admission_bytes == 0)
             sbufSetLength(extra, 0);
@@ -230,8 +230,8 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         twfRequire(lineCanStartWork(l, f.t) && f.calls_down == 0 && linePendingDispatchCount(l) >= f.admission_entries,
                    "response ordering refused exact input or ran inside Est");
         tunnelDownStreamPayload(f.t, l, bytes(data, f.admission_bytes == 0 ? 0 : 1, false, 320));
-        twfRequire(lineCanStartWork(l, f.t) && f.calls_down == 0,
-                   "an additional response interrupted Est or closed the server");
+        twfRequire(lineCanStartWork(l, f.t) == (f.admission_bytes < kVlessServerMaxPendingBytes) && ! f.calls_down,
+                   "an additional response interrupted Est or exceeded the shared allowance");
         memoryFree(data);
     }
     if (action == 15)
@@ -1538,12 +1538,12 @@ static void testLimits(void)
                 f.boundary          = 2;
                 f.action            = 16;
                 f.admission_entries = entries ? 1024 : 1;
-                f.admission_bytes   = entries ? 0 : kVlessServerMaxPendingBytes;
+                f.admission_bytes   = entries ? 0 : kVlessServerMaxPendingBytes - 1;
                 unsigned n = request(data, 0, false);
                 tunnelUpStreamPayload(f.t, f.line, bytes(data, n, false, 320));
                 drainWorker();
                 twfRequire(f.action == 0 && lineIsAlive(f.line) && f.calls_down == (entries ? 0U : 2U) &&
-                               f.down_len == (entries ? 0U : kVlessServerMaxPendingBytes + 3),
+                               f.down_len == (entries ? 0U : kVlessServerMaxPendingBytes + 2),
                            "queued replies lost a body, repeated the header or closed the line");
                 end();
                 continue;
@@ -1569,6 +1569,17 @@ static void testLimits(void)
                 twfRequire(! lineIsAlive(f.line), "output budget overflow accepted");
             end();
         }
+    begin(false, false, 128);
+    f.boundary                 = 2;
+    f.action                   = 16;
+    f.admission_entries        = 1;
+    f.admission_bytes          = kVlessServerMaxPendingBytes;
+    const unsigned request_len = request(data, 0, false);
+    tunnelUpStreamPayload(f.t, f.line, bytes(data, request_len, false, 320));
+    drainWorker();
+    twfRequire(! lineIsAlive(f.line) && f.calls_down == 0 && f.branch_finishes == 1 && f.finishes == 1,
+               "reply overflow during Est did not cancel both replies and finish both sides");
+    end();
     begin(false, false, 128);
     startUdp();
     vlessserver_lstate_t *ls = lineGetState(f.line, f.t);
@@ -1669,12 +1680,11 @@ static void testRepresentationsAndPipePressure(void)
     tunnelDownStreamPause(f.t, f.line);
     tunnelUpStreamPayload(f.t, f.line, bytes("-tail", 5, false, 320));
     fallbackFinishDriveDelayedTask();
-    twfRequire(f.calls_fallback == 1 && f.replay_len == 10 && ! memcmp(f.replay, "probe-tail", 10) &&
-                   f.last_splice == (WW_HAVE_SPLICE != 0),
-               "due fallback replay waited for Resume, reordered its FIFO or lost its representation");
+    twfRequire(! f.calls_fallback && ! g_fallback_finish_task.pending, "due batch crossed Pause or retried its timer");
     tunnelDownStreamResume(f.t, f.line);
-    twfRequire(! g_fallback_finish_task.pending && f.calls_fallback == 1,
-               "Resume rescheduled an already-drained fallback batch");
+    twfRequire(f.calls_fallback == 1 && f.replay_len == 10 && ! memcmp(f.replay, "probe-tail", 10) &&
+                   f.last_splice == (WW_HAVE_SPLICE != 0) && ! g_fallback_finish_task.pending,
+               "Resume lost a due batch, reordered its FIFO or changed its representation");
     end();
     begin(true, false, 128);
     ((vlessserver_tstate_t *) tunnelGetState(f.t))->fallback_replay_config.delay_ms = 7;

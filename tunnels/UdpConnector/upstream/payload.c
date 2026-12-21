@@ -13,21 +13,15 @@ typedef enum udpconnector_packet_peer_result_e
 static void handleQueueOverflow(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, sbuf_t *buf)
 {
     const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->write_budget);
-    size_t                     incoming_charge;
-    if (sbufTryGetQueueCharge(buf, &incoming_charge))
-        LOGE("UdpConnector: closing connection: write retention admission refused "
-             "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
-             used.bytes,
-             sbufGetLength(buf),
-             (unsigned) kUdpMaxPauseQueueSize,
-             used.charge,
-             incoming_charge,
-             (unsigned) kUdpMaxPauseQueueSize);
-    else
-        LOGE("UdpConnector: closing connection: incoming write allocation charge is unrepresentable "
-             "(incoming_bytes=%zu)",
-             sbufGetLength(buf));
+    LOGE("UdpConnector: closing connection: write retention admission refused "
+         "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, retained_charge_bytes=%zu, "
+         "incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
+         used.bytes,
+         sbufGetLength(buf),
+         (unsigned) kUdpMaxPauseQueueSize,
+         used.charge,
+         sbufGetQueueCharge(buf),
+         (unsigned) kUdpMaxPauseQueueSize);
 
     lineReuseBuffer(l, buf);
     tunnelCloseFrom(t, l, udpconnectorLinestateDestroy);

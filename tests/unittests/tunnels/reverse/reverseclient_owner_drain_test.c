@@ -1170,6 +1170,30 @@ static void testActivationPressure(void)
     fixtureTeardown(&fixture);
 }
 
+static void testBlockedActivation(void)
+{
+    reverseclient_fixture_t fixture;
+    fixtureSetup(&fixture, kEndpointEstablish);
+    fixture.nested_during_init = fixture.capture_application = true;
+    createFirstPair(&fixture);
+    const uint8_t bytes[] = {0, 0, 0, 4, 'h', 'e', 'a', 'd'};
+    tunnelPrevDownStreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, sizeof(bytes)));
+    line_t *destination = fixture.downstream_line;
+    tunnelBlockUpstreamPayload(fixture.prev, destination);
+    settleActivation(&fixture);
+    reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(destination, fixture.reverse))->pair;
+    require(tunnelPayloadPending(destination, true) && ! tunnelDispatchHasFeedback(destination) &&
+                fixture.upstream_resume_count == 0 && ! fixture.delivered_buffers &&
+                bufferqueueGetEntryCount(&pair->activation.pending) == 1,
+            "parked initial body advanced activation or released its source");
+    tunnelUnblockUpstreamPayload(fixture.prev, destination);
+    require(fixture.delivered_buffers == 2 && fixture.application_length == 8 && fixture.upstream_resume_count == 1 &&
+                ! memcmp(fixture.application, "headtail", 8),
+            "activation did not continue after delivery became ready");
+    quiesceAndDrain(&fixture);
+    fixtureTeardown(&fixture);
+}
+
 typedef enum activation_drain_e
 {
     kActivationResume,
@@ -1608,6 +1632,7 @@ int main(void)
     testActivationBufferLimit(true, false);
     testActivationBufferLimit(true, true);
     testActivationPressure();
+    testBlockedActivation();
     for (activation_drain_t mode = kActivationResume; mode <= kActivationTimerRefused; ++mode)
         testTransportFinishDuringActivation(mode);
     testInitialBodyLimit();

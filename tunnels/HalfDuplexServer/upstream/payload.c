@@ -188,7 +188,7 @@ static void handlePipeToWorker(tunnel_t *t, line_t *l, sbuf_t *buf, wid_t target
         ls->upload_line = ls->download_line = NULL;
         ls->upload_tunnel = ls->download_tunnel = NULL;
         ls->state                               = kCsTransportMigrated;
-        discard pipeReplayUpStreamPayload(t, l, buf);
+        discard pipeReplayUpStreamPieces(t, l, buf);
         return;
     }
 

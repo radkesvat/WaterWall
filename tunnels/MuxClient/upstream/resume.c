@@ -14,19 +14,19 @@ void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
 
     assert(child_ls->is_child);
 
-    if (child_ls->close_state == kMuxClientChildCloseParentGonePending)
+    if (child_ls->close_state == kMuxChildCloseParentGonePending)
     {
         muxclientSetDetachedPaused(t, child_ls, false);
         return;
     }
-    if (child_ls->close_state == kMuxClientChildCloseLocalPending)
+    if (child_ls->close_state == kMuxChildCloseLocalPending)
         return;
 
-    if (child_ls->close_state == kMuxClientChildCloseParentGoneDraining)
+    if (child_ls->close_state == kMuxChildCloseParentGoneDraining)
     {
         muxclientSetDetachedPaused(t, child_ls, false);
-        muxclient_child_drain_result_t result = muxclientDrainDetachedChild(t, child_l, child_ls);
-        if (result == kMuxClientChildDrainReadyToFinish)
+        mux_child_drain_result_t result = muxDrainChild(child_ls, &ts_shutdown->memory_budget);
+        if (result == kMuxChildDrainReadyToFinish)
         {
             muxclientFinalizeDetachedChild(t, child_l, child_ls);
         }
@@ -48,11 +48,26 @@ void muxclientTunnelUpStreamResume(tunnel_t *t, line_t *child_l)
         return;
     }
 
-    if (child_ls->close_state == kMuxClientChildClosePeerDraining)
+    if (child_ls->close_state == kMuxChildClosePeerDraining)
     {
-        discard muxclientAdvancePeerClose(t, parent_ls->l, ts_shutdown, parent_ls, child_ls);
+        discard muxclientAdvancePeerClose(t, parent_ls->l, child_ls);
         return;
     }
 
     muxclientReactiveResumeInput(t, child_ls);
+}
+
+void muxclientReactiveResumeInput(tunnel_t *t, muxclient_lstate_t *child_ls)
+{
+    if (muxclientDeferOpenChildInput(t, child_ls))
+        return;
+    muxclient_lstate_t      *parent_ls = child_ls->parent;
+    mux_child_drain_result_t result    = muxDrainChild(child_ls, NULL);
+    if (result != kMuxChildDrainReadyToFinish)
+        return;
+    if (child_ls->close_state == kMuxChildClosePeerDraining)
+        discard muxclientAdvancePeerClose(t, parent_ls->l, child_ls);
+    else
+        muxDeliverKeptChildData(
+            parent_ls, child_ls->connection_id, ((muxclient_tstate_t *) tunnelGetState(t))->keepalive);
 }

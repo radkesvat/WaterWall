@@ -8,10 +8,14 @@ void tlsclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
         return;
     }
     ls->next_paused = false;
-    if (ls->shaping_producer_paused || ls->plaintext_producer_paused || wloopDeferPending(&ls->output_wake))
+    if (! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && ls->shaping_output_timer == NULL)
     {
+        /* Settle the first renewed batch before releasing this producer. */
+        ls->shaping_producer_paused = true;
+        if (! tunnelFeedbackPending(&ls->shaping_output.wire_ready))
+            tlsclientYieldOutput(ls);
         return;
     }
-    ls->source_paused = false;
-    tunnelPrevDownStreamResume(t, l);
+    if (! ls->shaping_producer_paused)
+        tunnelStartupPressure(&ls->startup, t, l, false);
 }

@@ -28,10 +28,9 @@ typedef struct tcplistener_lstate_s
     wio_t             *io;          // IO handle for the connection (socket)
     local_idle_item_t *idle_handle; // reference to the idle item for this connection
 
-    adapter_write_queue_t write_queue;
-    tunnel_feedback_t     feedback;
-    bool                  starting : 1;
-    bool   read_paused : 1;
+    tunnel_feedback_t feedback;
+    bool              starting : 1;
+    bool              read_paused : 1;
 
 } tcplistener_lstate_t;
 

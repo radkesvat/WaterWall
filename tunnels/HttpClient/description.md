@@ -379,7 +379,7 @@ port and user entries. Each starts with its own TCP destination and no line mark
 sending the upload header, download header and queued upload data in order.
 The connections can arrive at the server in either order. Application
 Pause and Resume control the download. Waiting upload data can pause
-the application until the queue drains and transport pressure clears.
+the application until the queue drains, delivery settles and transport pressure clears.
 
 For each main line, `HttpClient` generates a fresh 128-bit CSPRNG pairing identifier from two `fastRand64()` values (16 bytes from the thread's ChaCha20 stream), formatted as exactly 32 lowercase hexadecimal characters.
 
@@ -563,7 +563,10 @@ only accepts ordinary HTTP/1.1, set `http-version` to `1`.
 
 Unexpected `101` replies are treated as errors.
 
-Ordinary same-line connections relay repeated `Pause`/`Resume` notifications transparently and do not wait for Resume to send ready output. Split connections retain the main/upload/download signal mapping. HTTP/1 body framing, HTTP/2, WebSocket and split connections remain active; they still require protocol handling or line ownership cleanup.
+On a direct WebSocket or custom upgrade, uploads wait in the dispatcher
+until the opening reply succeeds. The line allows 2 MiB of waiting upstream
+data and 8 MiB of allocation charge. A failed opening cancels these bytes.
+A transport Pause can suspend replay again. Split connections retain the main/upload/download signal mapping. HTTP/1 body framing, HTTP/2, WebSocket and split connections remain active; they still require protocol handling or line ownership cleanup.
 
 ### Downstream response handling
 

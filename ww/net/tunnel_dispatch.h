@@ -11,8 +11,6 @@ enum
     kTunnelDispatchQuantum = 64
 };
 
-/* Only creator registration and Init delivery attach a normal participant. */
-void                           lineRegisterParticipant(line_t *line, const tunnel_t *t);
 extern const tunnel_line_ops_t tunnelLineOps;
 void tunnelDispatchDirectional(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
                                tunnel_t *sender);

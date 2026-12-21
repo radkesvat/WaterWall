@@ -345,7 +345,7 @@ static void fixtureTeardown(halfduplexserver_fixture_t *fixture)
     twfReleaseObservedLine(fixture->upload_line);
     twfReleaseObservedLine(fixture->download_line);
     twfReleaseObservedLine(fixture->main_line);
-    tunnelCloseFrom(fixture->replacement_line->dispatch_owner, fixture->replacement_line, NULL);
+    tunnelCloseFrom(fixture->replacement_line->creator, fixture->replacement_line, NULL);
     twfReleaseObservedLine(fixture->replacement_line);
 
     twfRequireNoLeakedBuffers();
@@ -507,7 +507,7 @@ static void protocolTransportFinish(tunnel_t *prev, line_t *line)
 
 static void protocolOwnerCleanup(tunnel_t *owner, line_t *line)
 {
-    twfRequire(owner == line->dispatch_owner, "transport cleanup used a foreign slot");
+    twfRequire(owner == line->creator, "transport cleanup used a foreign slot");
     protocolRetireTransport(g_protocol_fixture, line);
 }
 
@@ -697,7 +697,7 @@ static void protocolFixtureTeardown(halfduplexserver_protocol_fixture_t *fixture
         line_t *line = fixture->transport_lines[index];
         if (line != NULL)
         {
-            tunnelCloseFrom(line->dispatch_owner, line, protocolOwnerCleanup);
+            tunnelCloseFrom(line->creator, line, protocolOwnerCleanup);
         }
     }
 
@@ -1024,10 +1024,12 @@ static void     waitingPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
     twfRequire(! sbufIsSplice(buf) && sbufGetHeadroom(buf) >= 64, "waiting replay representation/padding changed");
-    twfRequire(sbufGetLength(buf) == waiting_expected, "waiting HalfDuplex body length changed");
-    for (uint32_t i = 0; i < waiting_expected; ++i)
+    const uint32_t length = sbufGetLength(buf);
+    twfRequire(length <= kTunnelPayloadHandoff && length <= waiting_expected - g_protocol_fixture->forwarded_length,
+               "waiting HalfDuplex body exceeded its handoff or remaining length");
+    for (uint32_t i = 0; i < length; ++i)
         twfRequire(sbufGetMutablePtr(buf)[i] == 0x71, "waiting HalfDuplex body bytes changed");
-    g_protocol_fixture->forwarded_length = waiting_expected;
+    g_protocol_fixture->forwarded_length += length;
     lineReuseBuffer(l, buf);
 }
 static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, bool available)
@@ -1056,7 +1058,8 @@ static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, boo
     }
     else
         protocolSendBytes(&fixture, upload, data, total);
-    protocolDispatchPendingTransport(&fixture);
+    for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoff)
+        protocolDispatchPendingTransport(&fixture);
     if (available)
         twfRequire(fixture.forwarded_length == waiting_expected, "available peer was limited as waiting input");
     else if (total >= limit)
@@ -1068,7 +1071,8 @@ static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, boo
         uint8_t intro[kHLFDIntroSize];
         protocolBuildIntro(intro, kHLFDCmdDownload, id);
         protocolSendBytes(&fixture, protocolCreateTransport(&fixture), intro, sizeof(intro));
-        protocolDispatchPendingTransport(&fixture);
+        for (uint32_t offset = 0; offset <= waiting_expected; offset += kTunnelPayloadHandoff)
+            protocolDispatchPendingTransport(&fixture);
         twfRequire(fixture.forwarded_length == waiting_expected, "HalfDuplex waiting data did not pair");
     }
     memoryFree(data);
@@ -1207,8 +1211,8 @@ static void orderClose(unsigned side)
     if (side == 1)
         order.upload_closed = true;
     f->closing_owner             = half;
-    half->dispatch_owner->fnEstD = transportLost;
-    tunnelDownStreamEst(half->dispatch_owner, half);
+    half->creator->fnEstD        = transportLost;
+    tunnelDownStreamEst(half->creator, half);
 }
 static void orderNextFinish(tunnel_t *t, line_t *line)
 {
@@ -1436,6 +1440,26 @@ static void caseTailPressure(void)
                "the settled tail lost its hold or duplicated Pause");
     tunnelPrevDownStreamResume(f.next, f.main_line);
     twfRequire(order.resumes == 1 && order.callbacks == 2, "final permission stranded or duplicated the upload");
+    protocolFixtureTeardown(&f);
+}
+
+static void caseParkedService(void)
+{
+    twfSetCase("HalfDuplexServer waits for a parked service delivery without polling");
+    halfduplexserver_protocol_fixture_t f;
+    orderSetup(&f, 0, 0, 0);
+    submitPair(&f, false, false, false);
+    tunnelBlockUpstreamPayload(f.next, f.main_line);
+    protocolDispatchServiceAndTransport(&f);
+    halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
+    twfRequire(tunnelPayloadPending(f.main_line, true) && ! tunnelDispatchHasFeedback(f.main_line) &&
+                   ! wloopDeferPending(&service->close_deferred) && ! order.resumes && ! f.forwarded_length &&
+                   bufferqueueGetEntryCount(&service->startup_pending) == 1,
+               "parked service handoff advanced replay or released the upload");
+    tunnelUnblockUpstreamPayload(f.next, f.main_line);
+    protocolDispatchPendingTransport(&f);
+    twfRequire(order.resumes == 1 && f.forwarded_length == 6 && memoryEqual(f.forwarded_payload, "OLDNEW", 6),
+               "unblocked service did not continue startup");
     protocolFixtureTeardown(&f);
 }
 
@@ -1827,7 +1851,9 @@ static void caseStartupBudget(void)
             submitPair(&f, overflow != 0, false, false);
             if (budget_dimension != 3)
                 checkBudgetBeforeReplay(&f);
-            protocolDispatchPendingTransport(&f);
+            // The exact byte limit can yield both dispatch and service replay.
+            protocolDispatchServiceAndTransport(&f);
+            protocolDispatchServiceAndTransport(&f);
             bool refused = overflow || budget_dimension == 3;
             twfRequire((f.main_line == NULL) == refused, "startup budget acceptance/overflow changed");
             if (refused)
@@ -1972,6 +1998,7 @@ static void runSuite(void)
     caseLastIntroDuringWorkerDrain(false);
     caseLastIntroDuringWorkerDrain(true);
     caseEarlyTransportPressure();
+    caseParkedService();
     casePairingOrder();
     caseTailPressure();
     caseUploadFinishDrainsPausedService(false);

@@ -89,11 +89,18 @@ static int      observed_send_flags[3];
 static unsigned observed_send_count;
 static unsigned fail_send_number;
 static int      short_write_fd = -1;
+static int      blocked_write_fd = -1;
 ssize_t         __real_send(int fd, const void *buf, size_t len, int flags);
 ssize_t         __wrap_send(int fd, const void *buf, size_t len, int flags);
 
 ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
 {
+    if (fd == blocked_write_fd)
+    {
+        blocked_write_fd = -1;
+        errno            = EAGAIN;
+        return -1;
+    }
     if (fd == short_write_fd)
     {
         twfRequire(len > 1, "short-write fixture needs more than one byte");
@@ -121,6 +128,7 @@ typedef struct tcp_progress_fixture_s
     local_idle_table_t *tables[1];
     line_t             *line;
     wio_t              *io;
+    int                 fd;
     int                 peer;
     unsigned            resumes, finishes;
     unsigned            init_calls, est_calls;
@@ -132,6 +140,12 @@ static tcp_progress_fixture_t *progress_fixture;
 
 static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2]);
 static void progressTeardown(tcp_progress_fixture_t *fixture);
+
+// Closing the socket returns its handle to the pool. Observe the descriptor separately.
+static bool progressSocketClosed(const tcp_progress_fixture_t *fixture)
+{
+    return ! wioExists(fixture->env.loop, fixture->fd) && fcntl(fixture->fd, F_GETFD) == -1 && errno == EBADF;
+}
 
 /* Bind first so the fixture uses the same slot order and line pools as the live path. */
 static tunnel_chain_t *bindAdapter(tunnel_t *resolver)
@@ -173,7 +187,7 @@ static line_t *createQueuedLine(tcp_progress_fixture_t *fixture)
     adapter_lstate_t *ls = lineGetState(line, adapter);
     twfRequire(ls->io == fixture->io && wioGetFD(ls->io) == sockets[0] && ls->idle_handle != NULL,
                "adapter did not register the queued socket");
-    ls->write_queue.blocked = true;
+    blocked_write_fd = sockets[0];
     return line;
 }
 
@@ -205,8 +219,8 @@ static void onPause(tunnel_t *t, line_t *line)
     twfRequire(t == neighbor && line == expected_line, "Pause used the wrong neighbor or line");
     ++pause_calls;
     adapter_lstate_t *ls = lineGetState(line, adapter);
-    twfRequire(bufferqueueGetEntryCount(&ls->write_queue.queue) == 2, "Pause preceded incoming FIFO admission");
-    twfRequire(ls->write_queue.pause_sent, "Pause latch was not published before callback");
+    twfRequire(write_queue_size(&ls->io->write_queue) == 1, "Pause preceded incoming FIFO admission");
+    twfRequire(wioGetCallBackWrite(ls->io) != NULL, "Pause latch was not published before callback");
     if (nested_payload)
     {
         nested_payload = false;
@@ -214,7 +228,7 @@ static void onPause(tunnel_t *t, line_t *line)
         sbufWrite(buf, "nested", 6);
         sbufSetLength(buf, 6);
         submit(line, buf);
-        twfRequire(lineCanStartWork(line, adapter) && bufferqueueGetEntryCount(&ls->write_queue.queue) == 2,
+        twfRequire(lineCanStartWork(line, adapter) && write_queue_size(&ls->io->write_queue) == 1,
                    "reverse payload reentered the adapter during Pause");
     }
     if (close_on_pause)
@@ -268,8 +282,6 @@ static void runPauseCase(bool splice_input, bool close_line)
     tcp_progress_fixture_t fixture;
     line_t                *line = createQueuedLine(&fixture);
     wio_t                 *io   = fixture.io;
-    adapter_lstate_t      *ls   = lineGetState(line, adapter);
-
 #if WW_HAVE_SPLICE
     twfRequire(wioEnableSplice(io) == 0, "failed to enable reads before queued preference check");
 #ifdef TCP_PAUSE_TEST_LISTENER
@@ -278,10 +290,6 @@ static void runPauseCase(bool splice_input, bool close_line)
     linePreferOrdinaryReadDownstream(line);
 #endif
 #endif
-    sbuf_t *queued = twfTrackAcquired(sbufCreate(kAwqPauseThreshold + 1));
-    sbufSetLength(queued, kAwqPauseThreshold + 1);
-    memorySet(sbufGetMutablePtr(queued), 'Q', sbufGetLength(queued));
-    queued                         = bufferqueuePushBack(&ls->write_queue.queue, queued);
     sbuf_t        *input           = makeInput(fixture.env.pool, splice_input);
     const uint32_t recycled_before = twfRecycleCount();
     close_on_pause                 = close_line;
@@ -296,48 +304,41 @@ static void runPauseCase(bool splice_input, bool close_line)
     submit(line, input);
     expected_line = NULL;
     twfRequireEqualU32(pause_calls, 1, "adapter did not emit exactly one Pause");
+    twfRequire(! wioIsSpliceEnabled(io), "queued payload did not apply read preference");
     if (close_line)
     {
-        twfRequire(! lineIsAlive(line) && wioIsClosed(io), "deferred Finish did not close the line and socket");
+        twfRequire(! lineIsAlive(line) && wioIsOpened(io) && wioIsDraining(io),
+                   "Finish did not detach the pending socket drain");
         twfRequireLineStateZeroed(line, adapter, "paused write reused destroyed line state");
-        twfRequireEqualU32(
-            twfRecycleCount(), recycled_before + 2, "queued and still-local buffers were not settled once");
-
-        if (splice_input)
-        {
-            sbuf_t *reused = bufferpoolGetSpliceBuffer(fixture.env.pool);
-            twfRequire(reused == input && sbufSpliceIsReusable(reused), "unconsumed private body was not discarded");
-            bufferpoolReuseBuffer(fixture.env.pool, reused);
-        }
     }
     else
-    {
-        twfRequire(! wioIsSpliceEnabled(io), "queued payload did not apply read preference");
         twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 2, "surviving Pause leaked a line reference");
-        twfRequire(bufferqueueGetEntryCount(&ls->write_queue.queue) == 3 &&
-                       bufferqueueGetLength(&ls->write_queue.queue) == kAwqPauseThreshold + 18,
-                   "surviving Pause lost queue entries or bytes");
-        sbuf_t *first = bufferqueuePopFront(&ls->write_queue.queue);
-        twfRequire(sbufGetLength(first) == kAwqPauseThreshold + 1 && memoryEqual(sbufGetRawPtr(first), "Q", 1),
-                   "surviving Pause changed FIFO order");
-        bufferpoolReuseBuffer(fixture.env.pool, first);
-        sbuf_t *received = bufferqueuePopFront(&ls->write_queue.queue);
-        if (splice_input)
-        {
-            twfRequire(received == input, "surviving Pause replaced a splice wrapper");
-            received =
-                sbufSpliceMaterializeToBuffer(received, bufferpoolGetLargeBuffer(fixture.env.pool), fixture.env.pool);
-        }
-        twfRequire(sbufGetLength(received) == 11 && memoryEqual(sbufGetRawPtr(received), "HDR:payload", 11),
-                   "surviving Pause corrupted its input payload");
-        bufferpoolReuseBuffer(fixture.env.pool, received);
-        sbuf_t *nested = bufferqueuePopFront(&ls->write_queue.queue);
-        twfRequire(sbufGetLength(nested) == 6 && memoryEqual(sbufGetRawPtr(nested), "nested", 6),
-                   "nested payload overtook older input");
-        bufferpoolReuseBuffer(fixture.env.pool, nested);
-        finishLine(line);
-        twfRequireLineStateZeroed(line, adapter, "normal cleanup left adapter state alive");
+
+    const size_t length = close_line ? 11 : 17;
+    twfRequire(write_queue_size(&io->write_queue) == (close_line ? 1 : 2) && wioGetWriteBufSize(io) == length &&
+                   write_queue_front(&io->write_queue)->buf == input,
+               "Pause lost the original buffer or its queued suffix");
+    for (unsigned i = 0; i < 32 && (close_line ? ! progressSocketClosed(&fixture) : ! wioCheckWriteComplete(io)); ++i)
+        discard wloopProcessEvents(fixture.env.loop, 0);
+    char wire[17];
+    if (! close_line)
+        twfRequire(wioCheckWriteComplete(io) && wioGetWriteCharge(io) == 0, "queued output retained a charge");
+    twfRequire(recv(fixture.peer, wire, length, MSG_DONTWAIT) == (ssize_t) length &&
+                   memoryEqual(wire, "HDR:payloadnested", length),
+               "queued write changed its FIFO bytes");
+    twfRequireEqualU32(
+        twfRecycleCount(), recycled_before + (close_line ? 1U : 2U), "queued buffers were not settled once");
+    twfRequire(fixture.resumes == (close_line ? 0U : 1U), "Resume did not respect socket detachment");
+    if (splice_input)
+    {
+        sbuf_t *reused = bufferpoolGetSpliceBuffer(fixture.env.pool);
+        twfRequire(reused == input && sbufSpliceIsReusable(reused), "private body was not settled");
+        bufferpoolReuseBuffer(fixture.env.pool, reused);
     }
+    if (! close_line)
+        finishLine(line);
+    twfRequire(progressSocketClosed(&fixture), "adapter close left the socket open");
+    twfRequireLineStateZeroed(line, adapter, "normal cleanup left adapter state alive");
     twfRequireEqualU32(twfLineRefCount(line), 1, "closed line retained unexpected references");
     progressTeardown(&fixture);
 }
@@ -356,7 +357,7 @@ static void onCapacityPause(tunnel_t *t, line_t *line)
 
 static void runCapacityCase(void)
 {
-    twfSetCase("TCP empty queued buffers hit finite capacity budget");
+    twfSetCase("TCP tiny queued buffers hit finite capacity budget");
     tcp_progress_fixture_t fixture;
     line_t                *line = createQueuedLine(&fixture);
     adapter_lstate_t      *ls   = lineGetState(line, adapter);
@@ -373,24 +374,29 @@ static void runCapacityCase(void)
     unsigned entries         = 0;
     while (lineIsAlive(line))
     {
-        // Large capacity, zero logical length: byte-only admission never refuses this.
-        sbuf_t      *buf    = sbufCreate(1024 * 1024);
+        // One byte in a large allocation reaches the storage ceiling first.
+        sbuf_t *buf = twfTrackAcquired(sbufCreate(1024 * 1024));
+        sbufWrite(buf, "A", 1);
+        sbufSetLength(buf, 1);
         const size_t charge = sbufGetQueueCharge(buf);
-        const bool   fits   = accepted_charge <= kAwqMaxRetained - charge;
+        const bool   fits   = accepted_charge <= MAX_WRITE_BUFSIZE - charge;
         submit(line, buf);
         ++entries;
         if (fits)
         {
             accepted_charge += charge;
             twfRequire(lineIsAlive(line), "capacity refused before hard ceiling");
-            twfRequire(bufferqueueGetCharge(&ls->write_queue.queue) == accepted_charge, "incremental charge mismatch");
-            twfRequire(bufferqueueGetLength(&ls->write_queue.queue) == 0, "empty buffers acquired logical bytes");
+            twfRequire(wioGetWriteCharge(ls->io) == accepted_charge, "incremental charge mismatch");
+            twfRequire(wioGetWriteBufSize(ls->io) == entries, "queued byte accounting diverged");
         }
         else
             twfRequire(! lineIsAlive(line), "capacity overflow did not settle line");
-        twfRequire(entries <= 16, "zero-byte queue is not bounded");
+        twfRequire(entries <= 16, "tiny-write queue is not bounded");
     }
     twfRequireEqualU32(pause_calls, 1, "capacity pressure did not latch Pause");
+    twfRequire(wioGetWriteBufSize(fixture.io) == 1, "overflow retained later queued writes");
+    discard wloopProcessEvents(fixture.env.loop, 0);
+    twfRequire(progressSocketClosed(&fixture), "overflow did not settle the active write");
     twfRequireLineStateZeroed(line, adapter, "overflow left state alive");
     twfRequireEqualU32(twfLineRefCount(line), 1, "closed line retained unexpected references");
     progressTeardown(&fixture);
@@ -400,8 +406,7 @@ static void onDrainResume(tunnel_t *t, line_t *line)
 {
     twfRequire(t == neighbor, "drain resumed wrong neighbor");
     adapter_lstate_t *ls = lineGetState(line, adapter);
-    twfRequire(! ls->write_queue.blocked && ! ls->write_queue.pause_sent && ls->write_queue.active.cost.charge == 0 &&
-                   bufferqueueGetCharge(&ls->write_queue.queue) == 0,
+    twfRequire(wioCheckWriteComplete(ls->io) && wioGetCallBackWrite(ls->io) == NULL && wioGetWriteCharge(ls->io) == 0,
                "Resume preceded drain/accounting settlement");
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(buf, 1);
@@ -430,8 +435,8 @@ static void runWriteCompletionCase(bool finish_queued)
     for (unsigned i = 0; i < 2; ++i)
     {
         // Preserve the pending Resume by crossing the independent retained-capacity watermark.
-        sbuf_t *buf = i == 0 ? twfTrackAcquired(sbufCreate(kAwqPauseChargeThreshold))
-                             : bufferpoolGetLargeBuffer(fixture.env.pool);
+        sbuf_t *buf =
+            i == 0 ? twfTrackAcquired(sbufCreate(kTcpWritePauseCharge)) : bufferpoolGetLargeBuffer(fixture.env.pool);
         sbufSetLength(buf, 1);
         sbufWrite(buf, i == 0 ? "A" : "B", 1);
         submit(line, buf);
@@ -442,17 +447,9 @@ static void runWriteCompletionCase(bool finish_queued)
     observed_write_fd   = wioGetFD(io);
     observed_send_count = 0;
     if (finish_queued)
-    {
         finishLine(line);
-    }
-    else
-    {
-#ifdef TCP_PAUSE_TEST_LISTENER
-        tcplistenerOnWriteComplete(io);
-#else
-        tcpconnectorOnWriteComplete(io);
-#endif
-    }
+    for (unsigned i = 0; i < 32 && ! progressSocketClosed(&fixture); ++i)
+        discard wloopProcessEvents(fixture.env.loop, 0);
     observed_write_fd = -1;
     twfRequire(observed_send_count == (finish_queued ? 2U : 3U), "adapter did not send each queued buffer");
     for (unsigned i = 0; i < observed_send_count; ++i)
@@ -461,7 +458,7 @@ static void runWriteCompletionCase(bool finish_queued)
                    "adapter MORE hint included an empty entry or survived the drain");
         twfRequire((observed_send_flags[i] & MSG_NOSIGNAL) != 0, "adapter send lost SIGPIPE suppression");
     }
-    twfRequire(! lineIsAlive(line), "nested Resume Finish left line alive");
+    twfRequire(! lineIsAlive(line) && progressSocketClosed(&fixture), "queued Finish left the line or socket alive");
     char         wire[3];
     const size_t bytes = finish_queued ? 2 : 3;
     twfRequire(recv(fixture.peer, wire, bytes, MSG_WAITALL) == (ssize_t) bytes && memoryEqual(wire, "ABC", bytes),
@@ -481,10 +478,10 @@ static void progressInit(tunnel_t *t, line_t *line)
 #else
     twfRequire(t == adapter && line == fixture->line, "connector Init used the wrong association");
     tcpconnector_lstate_t *ls = lineGetState(line, t);
-    tcpconnectorLinestateInitialize(ls);
-    // A resolver prefix simulates an outstanding connect. The other cases
-    // start connected and may restore the initial hold explicitly.
-    ls->write_queue.blocked = fixture->resolver != NULL;
+    // A resolver prefix simulates an outstanding connect. Otherwise the
+    // socketpair is established before WIO adoption.
+    fixture->io->connected  = fixture->resolver == NULL;
+    fixture->io->connecting = fixture->resolver != NULL;
     ls->tunnel              = t;
     ls->line                = line;
     ls->io                  = fixture->io;
@@ -493,7 +490,7 @@ static void progressInit(tunnel_t *t, line_t *line)
     ls->idle_handle = localidletableCreateItem(fixture->tables[0], wioGetID(fixture->io), ls, unexpectedExpiry, 60000);
     twfRequire(ls->idle_handle != NULL, "failed to register write-progress idle item");
     weventSetUserData(fixture->io, ls);
-    wioSetCallBackTerminal(fixture->io, tcpconnectorOnClose);
+    wioSetCallBackClose(fixture->io, tcpconnectorOnClose);
 #endif
     ++fixture->init_calls;
 }
@@ -502,7 +499,10 @@ static void progressFinish(tunnel_t *t, line_t *line)
     twfRequire(t == neighbor, "write failure finished the wrong neighbor");
     ++progress_fixture->finishes;
     twfRequireLineStateZeroed(line, adapter, "terminal callback preceded adapter cleanup");
-    twfRequire(weventGetUserdata(progress_fixture->io) == NULL, "socket loss left WIO pointing at retired state");
+    // An inline Finish can see the descriptor. A queued Finish can run after release.
+    if (wioExists(progress_fixture->env.loop, progress_fixture->fd))
+        twfRequire(weventGetUserdata(progress_fixture->env.loop->ios.ptr[progress_fixture->fd]) == NULL,
+                   "socket loss left WIO pointing at retired state");
     twfRequire(lineIsAlive(line) && ! lineTunnelIsAttached(line, adapter),
                "write failure notified its peer before adapter retirement");
 }
@@ -518,8 +518,7 @@ static void progressResume(tunnel_t *t, line_t *line)
 {
     twfRequire(t == neighbor && lineIsAlive(line), "write progress resumed a dead/wrong line");
     adapter_lstate_t *ls = lineGetState(line, adapter);
-    twfRequire(! ls->write_queue.blocked && ! ls->write_queue.pause_sent && ls->write_queue.active.cost.charge == 0 &&
-                   bufferqueueGetCharge(&ls->write_queue.queue) == 0,
+    twfRequire(wioCheckWriteComplete(ls->io) && wioGetCallBackWrite(ls->io) == NULL && wioGetWriteCharge(ls->io) == 0,
                "write progress resumed before all retained allocation charges were released");
     ++progress_fixture->resumes;
 }
@@ -552,8 +551,9 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     progressSetupTunnels(fixture, with_resolver);
     fixture->chain = bindAdapter(fixture->resolver);
     fixture->peer  = sockets[1];
+    fixture->fd    = sockets[0];
     fixture->io    = wioGet(fixture->env.loop, sockets[0]);
-    twfRequire(fixture->io != NULL && ! wioIsClosed(fixture->io), "progress WIO adoption failed");
+    twfRequire(fixture->io != NULL, "progress WIO adoption failed");
 #ifdef TCP_PAUSE_TEST_LISTENER
     neighbor->fnInitU           = progressInit;
     neighbor->fnPauseU          = onCapacityPause;
@@ -714,9 +714,7 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
     makeCloseLoopbackSockets(sockets);
     tcp_progress_fixture_t fixture;
     progressSetupWithSockets(&fixture, false, sockets);
-    /* Match runtime wake preparation while the TCP descriptor is still open.
-     * A first dispatch after close could otherwise reuse its cached WIO slot
-     * for the wake descriptor, invalidating this fixture's socket observation. */
+    // Prepare the wake before Finish so the first dispatch cannot reuse the observed fd.
     twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare loopback close fixture wakeup");
     configureCloseFixture(&fixture, linger_enabled);
     if (peer_write_shutdown)
@@ -759,13 +757,11 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
     twfRequire(! lineIsAlive(fixture.line) && twfLineRefCount(fixture.line) == 1,
                "TCP Finish did not retire the line independently of the socket");
     twfRequireLineStateZeroed(fixture.line, adapter, "TCP Finish retained paused line state");
-    twfRequire(weventGetUserdata(fixture.io) != lineGetState(fixture.line, adapter),
-               "late WIO callbacks could still enter the retired adapter");
 
     const bool expect_linger = linger_enabled || peer_write_shutdown;
     if (! expect_linger)
     {
-        twfRequire(wioIsClosed(fixture.io) && localidletableGetItemCount(fixture.tables[0]) == 0 &&
+        twfRequire(progressSocketClosed(&fixture) && localidletableGetItemCount(fixture.tables[0]) == 0 &&
                        fixture.finishes == 0 && fixture.resumes == 0,
                    "ordinary TCP Finish retained a paused socket or notified its retired line");
         if (unread_input)
@@ -777,8 +773,10 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
     }
     else
     {
-        twfRequire(! wioIsClosed(fixture.io) && localidletableGetItemCount(fixture.tables[0]) == 1,
+        twfRequire(wioExists(fixture.env.loop, fixture.fd) && localidletableGetItemCount(fixture.tables[0]) == 1,
                    "TCP Finish did not retain the socket for bounded cleanup");
+        twfRequire(weventGetUserdata(fixture.io) != lineGetState(fixture.line, adapter),
+                   "late WIO callbacks could still enter the retired adapter");
     }
 
     size_t         received    = 0;
@@ -808,18 +806,18 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
 
     if (expect_linger)
     {
-        twfRequire(! wioIsClosed(fixture.io), "adapter released the socket before peer EOF");
+        twfRequire(wioExists(fixture.env.loop, fixture.fd), "adapter released the socket before peer EOF");
         const uint32_t recycled = twfRecycleCount();
         twfRequire(send(fixture.peer, "late", 4, MSG_NOSIGNAL) == 4, "peer could not send after receiving EOF");
         for (unsigned attempt = 0; attempt < 200 && twfRecycleCount() == recycled; ++attempt)
             discard wloopProcessEvents(fixture.env.loop, 1);
         twfRequire(twfRecycleCount() > recycled, "detached adapter did not discard late input after EOF");
         twfRequire(shutdown(fixture.peer, SHUT_WR) == 0, "failed to close peer write side after EOF");
-        for (unsigned attempt = 0; attempt < 200 && ! wioIsClosed(fixture.io); ++attempt)
+        for (unsigned attempt = 0; attempt < 200 && ! progressSocketClosed(&fixture); ++attempt)
             discard wloopProcessEvents(fixture.env.loop, 1);
     }
-    twfRequire(wioIsClosed(fixture.io) && localidletableGetItemCount(fixture.tables[0]) == 0 && fixture.finishes == 0 &&
-                   fixture.resumes == 0,
+    twfRequire(progressSocketClosed(&fixture) && localidletableGetItemCount(fixture.tables[0]) == 0 &&
+                   fixture.finishes == 0 && fixture.resumes == 0,
                "TCP EOF drain retained socket state or called the retired line");
     progressTeardown(&fixture);
 }
@@ -850,7 +848,7 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
     const uint64_t finish_ms = wloopNowMonotonicMS(fixture.env.loop);
     const hash_t   socket_id = (hash_t) wioGetID(fixture.io);
     finishLine(fixture.line);
-    twfRequire(! lineIsAlive(fixture.line) && ! wioIsClosed(fixture.io),
+    twfRequire(! lineIsAlive(fixture.line) && wioExists(fixture.env.loop, fixture.fd),
                "linger Finish did not separate line death from socket lifetime");
     twfRequireLineStateZeroed(fixture.line, adapter, "linger Finish retained adapter line state");
     twfRequire(twfLineRefCount(fixture.line) == 1, "socket linger retained a line reference");
@@ -896,13 +894,12 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
         twfRequire(send(fixture.peer, "ignored", 7, 0) == 7, "half-closed adapter stopped accepting input");
         for (unsigned i = 0; i < 32 && twfRecycleCount() == recycled; ++i)
             discard wloopProcessEvents(fixture.env.loop, 0);
-        twfRequire(twfRecycleCount() > recycled && ! wioIsClosed(fixture.io),
+        twfRequire(twfRecycleCount() > recycled && wioExists(fixture.env.loop, fixture.fd),
                    "half-closed adapter did not discard input while remaining open");
         twfRequire(shutdown(fixture.peer, SHUT_WR) == 0, "failed to close linger peer sending direction");
-        for (unsigned i = 0; i < 32 && ! wioIsClosed(fixture.io); ++i)
+        for (unsigned i = 0; i < 32 && ! progressSocketClosed(&fixture); ++i)
             discard wloopProcessEvents(fixture.env.loop, 0);
-        twfRequire(wioIsClosed(fixture.io) && weventGetUserdata(fixture.io) == NULL &&
-                       localidletableGetItemCount(fixture.tables[0]) == 0,
+        twfRequire(progressSocketClosed(&fixture) && localidletableGetItemCount(fixture.tables[0]) == 0,
                    "peer EOF retained detached socket context");
     }
     twfRequire(fixture.finishes == 0 && fixture.resumes == 0, "detached socket called a tunnel after Finish");
@@ -1094,16 +1091,14 @@ static void readAtLingerDeadline(wevent_t *event)
 {
     tcp_progress_fixture_t *fixture = weventGetUserdata(event);
     wio_t                  *io      = fixture->io;
-    const int               fd      = wioGetFD(io);
     local_idle_item_t      *item    = localidletableGetIdleItemByHash(fixture->tables[0], (hash_t) wioGetID(io));
     twfRequire(item != NULL && item->userdata != NULL, "detached socket lost its deadline");
     fixture->env.loop->cur_hrtime = item->expire_at_ms * 1000;
     sbuf_t *buf                   = bufferpoolGetSmallBuffer(fixture->env.pool);
     sbufSetLength(buf, 1);
     wioHandleRead(io, buf);
-    twfRequire(wioIsClosed(io) && wioGetFD(io) == fd && fcntl(fd, F_GETFD) != -1 &&
-                   weventGetUserdata(io) == item->userdata && localidletableGetItemCount(fixture->tables[0]) == 1,
-               "detached linger reclaimed its context before returning from the read batch");
+    twfRequire(progressSocketClosed(fixture) && localidletableGetItemCount(fixture->tables[0]) == 0,
+               "detached linger did not release its socket and idle item inside the read batch");
 }
 
 static void runCloseLingerDeadlineCase(linger_expiry_t expiry)
@@ -1133,7 +1128,7 @@ static void runCloseLingerDeadlineCase(linger_expiry_t expiry)
         fixture.env.loop->cur_hrtime = (start_ms + offsets[i]) * 1000 + 999;
         deliverDiscardBytes(&fixture, 1);
         local_idle_item_t *idle = localidletableGetIdleItemByHash(fixture.tables[0], key);
-        twfRequire(! wioIsClosed(fixture.io) && idle != NULL &&
+        twfRequire(wioExists(fixture.env.loop, fixture.fd) && idle != NULL &&
                        idle->expire_at_ms == start_ms + min(offsets[i] + 5000, UINT64_C(30000)),
                    "input did not refresh inactivity within the fixed 30-second cap");
     }
@@ -1174,7 +1169,7 @@ static void runCloseLingerAdmissionCase(void)
     tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
 #endif
     finishLine(fixture.line);
-    twfRequire(! lineIsAlive(fixture.line) && wioIsClosed(fixture.io) &&
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "late Finish retained a line, socket or new idle entry during quiescence");
     twfRequire(fixture.finishes == 0 && fixture.resumes == 0,
@@ -1194,7 +1189,7 @@ static void runCloseLingerUnhealthyCase(bool read_eof)
     else
         fixture.io->error = ECONNRESET;
     finishLine(fixture.line);
-    twfRequire(! lineIsAlive(fixture.line) && wioIsClosed(fixture.io) &&
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "Finish retained an unhealthy socket or idle entry");
     twfRequire(fixture.finishes == 0 && fixture.resumes == 0,
@@ -1203,6 +1198,18 @@ static void runCloseLingerUnhealthyCase(bool read_eof)
 }
 
 #ifndef TCP_PAUSE_TEST_LISTENER
+static void beginFixtureConnect(wio_t *io)
+{
+    io->connected  = 0;
+    io->connecting = 1;
+    wioSetCallBackConnect(io, tcpconnectorOnOutBoundConnected);
+}
+
+static void checkCanceledConnect(wevent_t *event)
+{
+    twfRequire(wioResolveDeferredEvent(event) == NULL, "a canceled connect still resolved its WIO");
+}
+
 static void runCloseLingerPendingConnectCase(void)
 {
     twfSetCase("Finish during pending outbound connect refuses a detached socket drain");
@@ -1210,17 +1217,27 @@ static void runCloseLingerPendingConnectCase(void)
     progressSetup(&fixture, false);
     adapter_tstate_t *state       = tunnelGetState(adapter);
     state->linger_on_normal_close = true;
-    adapter_lstate_t *ls          = lineGetState(fixture.line, adapter);
-    ls->write_queue.blocked       = true;
-    fixture.io->connect           = 1;
+    beginFixtureConnect(fixture.io);
     twfRequire(! wioIsConnected(fixture.io), "fixture socket unexpectedly published WIO connect completion");
 
+    sbuf_t *buf = twfTrackAcquired(sbufCreate(3));
+    sbufWrite(buf, "ABC", 3);
+    sbufSetLength(buf, 3);
+    submit(fixture.line, buf);
+    twfRequire(wioGetWriteBufSize(fixture.io) == 3 && wioGetWriteCharge(fixture.io) != 0,
+               "WIO did not hold the connecting bytes");
+    // A native connect may already have succeeded while its notification was waiting.
+    wevent_t completion = wioMakeDeferredEvent(fixture.io, checkCanceledConnect);
+    twfRequire(wloopPostEvent(fixture.env.loop, &completion), "could not queue connect completion");
     finishLine(fixture.line);
-    twfRequire(! lineIsAlive(fixture.line) && wioIsClosed(fixture.io) &&
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "Finish retained a pending connection or registered it for linger");
-    twfRequire(fixture.finishes == 0 && fixture.resumes == 0,
-               "Finish during pending connect reflected a callback toward its sender");
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) > 0, "could not dispatch the canceled connect");
+    char byte;
+    twfRequire(fixture.finishes == 0 && fixture.resumes == 0 && fixture.est_calls == 0 &&
+                   recv(fixture.peer, &byte, 1, MSG_DONTWAIT) == 0,
+               "Finish sent a connecting write or allowed a late connection callback");
     progressTeardown(&fixture);
 }
 #endif
@@ -1245,7 +1262,7 @@ static void runOrdinaryCloseCase(bool fallback)
                    "clearing peer write shutdown must leave fallback mode intact");
     }
     finishLine(fixture.line);
-    twfRequire(! lineIsAlive(fixture.line) && wioIsClosed(fixture.io) &&
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "ordinary close retained a socket or idle entry");
     progressTeardown(&fixture);
@@ -1253,64 +1270,79 @@ static void runOrdinaryCloseCase(bool fallback)
 
 static void runActiveWriteChargeCase(bool overflow)
 {
-    twfSetCase(overflow ? "partial active WIO allocation plus adapter queue obeys exact combined hard limit"
+    twfSetCase(overflow ? "active and queued WIO writes obey the exact combined hard limit"
                         : "partial WIO progress retains allocation charge and drains queued suffix in FIFO order");
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
-    adapter_lstate_t *ls         = lineGetState(fixture.line, adapter);
     const uint32_t    body_bytes = 256 * 1024;
-    sbuf_t           *active     = twfTrackAcquired(sbufCreate(kAwqMaxRetained / 2));
+    sbuf_t           *active     = twfTrackAcquired(sbufCreate(MAX_WRITE_BUFSIZE / 2));
     sbufSetLength(active, body_bytes);
     memorySet(sbufGetMutablePtr(active), 'A', body_bytes);
     const size_t active_charge = sbufGetQueueCharge(active);
     submit(fixture.line, active);
     size_t pending_bytes = wioGetWriteBufSize(fixture.io);
-    twfRequire(pending_bytes > 0 && pending_bytes < body_bytes && ls->write_queue.blocked &&
-                   ls->write_queue.active.cost.charge == active_charge &&
-                   bufferqueueGetCharge(&ls->write_queue.queue) == 0 && pause_calls == 1,
+    twfRequire(pending_bytes > 0 && pending_bytes < body_bytes && wioGetWriteCharge(fixture.io) == active_charge &&
+                   write_queue_size(&fixture.io->write_queue) == 1 && pause_calls == 1,
                "real socket write did not retain the partial active allocation");
-    twfRequire(ls->write_queue.active.budget == &ls->write_queue.budget &&
-                   bufferbudgetGetUsage(&ls->write_queue.budget).bytes == pending_bytes &&
-                   bufferbudgetGetUsage(&ls->write_queue.budget).charge == active_charge,
-               "direct WIO return did not reconcile active logical bytes");
-    const size_t suffix_capacity = kAwqMaxRetained - active_charge - sizeof(sbuf_t) - kSbufAllocationAlignment;
+    const size_t suffix_capacity = MAX_WRITE_BUFSIZE - active_charge - sizeof(sbuf_t) - kSbufAllocationAlignment;
     sbuf_t      *suffix          = twfTrackAcquired(sbufCreate((uint32_t) suffix_capacity));
     sbufWrite(suffix, "BC", 2);
     sbufSetLength(suffix, 2);
     submit(fixture.line, suffix);
-    twfRequire(lineIsAlive(fixture.line) &&
-                   ls->write_queue.active.cost.charge + bufferqueueGetCharge(&ls->write_queue.queue) == kAwqMaxRetained,
+    twfRequire(lineIsAlive(fixture.line) && wioGetWriteCharge(fixture.io) == MAX_WRITE_BUFSIZE &&
+                   wioGetWriteBufSize(fixture.io) == pending_bytes + 2,
                "exact combined active-plus-queue charge was refused or uncharged");
     size_t  received = progressReadPeer(&fixture, 0, body_bytes);
     discard wloopProcessEvents(fixture.env.loop, 0);
-    twfRequire(wioGetWriteBufSize(fixture.io) < pending_bytes && wioGetWriteBufSize(fixture.io) > 0 &&
-                   ls->write_queue.active.cost.charge == active_charge &&
-                   ls->write_queue.active.cost.charge + bufferqueueGetCharge(&ls->write_queue.queue) == kAwqMaxRetained,
-               "partial WIO progress released allocation charge before completion");
-    twfRequire(ls->write_queue.active.cost.bytes == wioGetWriteBufSize(fixture.io) &&
-                   bufferbudgetGetUsage(&ls->write_queue.budget).bytes == wioGetWriteBufSize(fixture.io) + 2 &&
-                   bufferbudgetGetUsage(&ls->write_queue.budget).charge == kAwqMaxRetained,
-               "partial callback did not release only consumed logical bytes");
+    twfRequire(wioGetWriteBufSize(fixture.io) < pending_bytes && wioGetWriteBufSize(fixture.io) > 2 &&
+                   wioGetWriteCharge(fixture.io) == MAX_WRITE_BUFSIZE &&
+                   wioGetWriteBufSize(fixture.io) ==
+                       sbufGetLength(write_queue_front(&fixture.io->write_queue)->buf) + 2,
+               "partial WIO progress did not release only consumed logical bytes");
     if (overflow)
     {
         submit(fixture.line, twfTrackAcquired(sbufCreate(0)));
         twfRequire(! lineIsAlive(fixture.line) && fixture.finishes == 1 && fixture.resumes == 0,
                    "one-over active-plus-queue charge did not terminate the exact line");
     }
-    for (unsigned i = 0; i < 1024 && ! wioCheckWriteComplete(fixture.io); ++i)
+    for (unsigned i = 0;
+         i < 1024 && (overflow ? ! progressSocketClosed(&fixture) : ! wioCheckWriteComplete(fixture.io));
+         ++i)
     {
         received = progressReadPeer(&fixture, received, body_bytes);
         discard wloopProcessEvents(fixture.env.loop, 0);
     }
     received = progressReadPeer(&fixture, received, body_bytes);
-    twfRequire(wioCheckWriteComplete(fixture.io) && received == body_bytes + (overflow ? 0 : 2),
+    twfRequire((overflow ? progressSocketClosed(&fixture) : wioCheckWriteComplete(fixture.io)) &&
+                   received == body_bytes + (overflow ? 0 : 2),
                "bounded partial-write fixture did not complete all surviving bytes");
     twfRequire(fixture.resumes == (overflow ? 0U : 1U), "partial-write drain repeated or omitted Resume");
     if (! overflow)
-        twfRequire(ls->write_queue.active.budget == NULL && bufferbudgetGetUsage(&ls->write_queue.budget).charge == 0 &&
-                       bufferqueueGetCharge(&ls->write_queue.queue) == 0,
-                   "completed write leaked capacity charge");
+        twfRequire(wioGetWriteCharge(fixture.io) == 0, "completed write leaked capacity charge");
     progressTeardown(&fixture);
+}
+
+// Inspect the error and budget while the close callback still owns its descriptor.
+static wclose_cb adapter_close;
+static int       expected_socket_error;
+
+static void observeSocketFailure(wio_t *io)
+{
+    twfRequire(wioIsClosed(io) && wioGetFD(io) >= 0 && wioGetCallBackClose(io) == NULL && wioGetWriteCharge(io) == 0 &&
+                   (expected_socket_error == 0 || wioGetError(io) == expected_socket_error),
+               "terminal callback lost the descriptor, error or write settlement");
+    wclose_cb close_cb = adapter_close;
+    adapter_close      = NULL;
+    close_cb(io);
+    twfRequire(weventGetUserdata(io) == NULL, "socket loss left WIO pointing at retired state");
+}
+
+static void expectSocketFailure(wio_t *io, int error)
+{
+    twfRequire(adapter_close == NULL && wioGetCallBackClose(io) != NULL, "missing or unfinished close callback");
+    adapter_close         = wioGetCallBackClose(io);
+    expected_socket_error = error;
+    wioSetCallBackClose(io, observeSocketFailure);
 }
 
 static void runSmallPartialWriteCase(bool fail_retry)
@@ -1324,12 +1356,11 @@ static void runSmallPartialWriteCase(bool fail_retry)
     sbufWrite(buf, "AB", 2);
     sbufSetLength(buf, 2);
     const size_t charge = sbufGetQueueCharge(buf);
-    twfRequire(charge < kAwqPauseThreshold, "small write exceeds the queued Pause threshold");
+    twfRequire(charge < kTcpWritePauseBytes, "small write exceeds the queued Pause threshold");
     short_write_fd = wioGetFD(fixture.io);
     submit(fixture.line, buf);
     twfRequire(short_write_fd == -1 && wioGetWriteBufSize(fixture.io) == 1 && pause_calls == 1 &&
-                   ls->write_queue.blocked && ls->write_queue.pause_sent &&
-                   ls->write_queue.active.cost.charge == charge,
+                   wioGetCallBackWrite(ls->io) != NULL && wioGetWriteCharge(ls->io) == charge,
                "small direct partial write did not publish retained ownership and Pause");
     if (fail_retry)
     {
@@ -1337,15 +1368,18 @@ static void runSmallPartialWriteCase(bool fail_retry)
         observed_write_fd   = wioGetFD(fixture.io);
         observed_send_count = 0;
         fail_send_number    = 1;
+        expectSocketFailure(fixture.io, EPIPE);
     }
-    for (unsigned i = 0; i < 32 && ! wioCheckWriteComplete(fixture.io); ++i)
+    for (unsigned i = 0;
+         i < 32 && (fail_retry ? ! progressSocketClosed(&fixture) : ! wioCheckWriteComplete(fixture.io));
+         ++i)
         discard wloopProcessEvents(fixture.env.loop, 0);
     char wire[2];
     if (fail_retry)
     {
         observed_write_fd = -1;
-        twfRequire(observed_send_count == 1 && fail_send_number == 0 && wioGetError(fixture.io) == EPIPE &&
-                       wioGetFD(fixture.io) == -1 && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
+        twfRequire(observed_send_count == 1 && fail_send_number == 0 && adapter_close == NULL &&
+                       progressSocketClosed(&fixture) && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
                        fixture.resumes == 0 && pause_calls == 1 &&
                        recv(fixture.peer, wire, sizeof(wire), MSG_DONTWAIT) == 1 && wire[0] == 'A',
                    "failed backend write retried the suffix, resumed the producer or missed Finish");
@@ -1379,19 +1413,20 @@ static void queueReply(tcp_progress_fixture_t *fixture)
     twfRequire(linePendingDispatchCount(fixture->line) == 1, "reply did not wait for the outer operation");
 }
 
-static void completeBeforeReply(wevent_t *event)
+static void completeBeforeReply(wio_t *io)
 {
-    tcp_progress_fixture_t *fixture = weventGetUserdata(event);
-    adapter_lstate_t       *ls      = lineGetState(fixture->line, adapter);
+    tcp_progress_fixture_t *fixture = progress_fixture;
+    twfRequire(io == fixture->io && wioCheckWriteComplete(io), "expected completion of the prefix");
     queueReply(fixture);
 #ifdef TCP_PAUSE_TEST_LISTENER
-    twfRequire(wloopInvokeWriteCallback(fixture->io, tcplistenerOnWriteComplete), "write completion refused");
+    wioSetCallBackWrite(io, tcplistenerOnWriteComplete);
 #else
-    twfRequire(wloopInvokeWriteCallback(fixture->io, tcpconnectorOnWriteComplete), "write completion refused");
+    wioSetCallBackWrite(io, tcpconnectorOnWriteComplete);
 #endif
-    twfRequire(linePendingDispatchCount(fixture->line) == 1 && awqResumePending(&ls->write_queue),
+    wloopInvokeWriteCallback(io);
+    twfRequire(linePendingDispatchCount(fixture->line) == 1 && wioGetCallBackWrite(io) != NULL,
                "write completion consumed a Pause before an earlier reply reached the socket");
-    short_write_fd = wioGetFD(fixture->io);
+    short_write_fd = wioGetFD(io);
 }
 
 static void runCompletionBeforeReply(void)
@@ -1399,13 +1434,12 @@ static void runCompletionBeforeReply(void)
     twfSetCase("TCP completion waits for a queued reply before releasing Pause");
     tcp_progress_fixture_t fixture;
     line_t                *line   = createQueuedLine(&fixture);
-    sbuf_t                *prefix = twfTrackAcquired(sbufCreate(kAwqPauseChargeThreshold));
+    sbuf_t                *prefix = twfTrackAcquired(sbufCreate(kTcpWritePauseCharge));
     sbufWrite(prefix, "A", 1);
     sbufSetLength(prefix, 1);
     submit(line, prefix);
-    wevent_t event = {.cb = completeBeforeReply, .userdata = &fixture};
-    twfRequire(wloopPostEvent(fixture.env.loop, &event) && wloopProcessEvents(fixture.env.loop, 0) >= 0,
-               "failed to dispatch completion");
+    wioSetCallBackWrite(fixture.io, completeBeforeReply);
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0, "failed to dispatch completion");
     twfRequire(short_write_fd == -1 && wioGetWriteBufSize(fixture.io) == 1 && pause_calls == 1 && fixture.resumes == 0,
                "partial reply broke an outstanding Pause");
     for (unsigned i = 0; i < 32 && ! wioCheckWriteComplete(fixture.io); ++i)
@@ -1417,32 +1451,25 @@ static void runCompletionBeforeReply(void)
 
 static void requireRetiredSocket(tcp_progress_fixture_t *fixture)
 {
-    twfRequire(wioIsClosed(fixture->io) && wioGetFD(fixture->io) >= 0 && wioGetCallBackClose(fixture->io) == NULL &&
-                   weventGetUserdata(fixture->io) == NULL && ! lineTunnelIsAttached(fixture->line, adapter) &&
+    twfRequire(adapter_close == NULL && progressSocketClosed(fixture) &&
+                   ! lineTunnelIsAttached(fixture->line, adapter) &&
                    localidletableGetItemCount(fixture->tables[0]) == 0,
-               "terminal adapter retained its socket, slot or idle item until the close pass");
+               "terminal adapter retained its socket, slot or idle item");
     twfRequireLineStateZeroed(fixture->line, adapter, "terminal adapter retained write reservations or feedback");
 }
 
+#ifndef TCP_PAUSE_TEST_LISTENER
 static void failedDrain(wevent_t *event)
 {
     tcp_progress_fixture_t *fixture = weventGetUserdata(event);
-#ifdef TCP_PAUSE_TEST_LISTENER
-    twfRequire(wloopInvokeWriteCallback(fixture->io, tcplistenerOnWriteComplete), "failed write callback admission");
-#else
-    if (fixture->io->connect_cb != NULL)
-        wioConnectCallBack(fixture->io);
-    else
-        twfRequire(wloopInvokeWriteCallback(fixture->io, tcpconnectorOnWriteComplete),
-                   "failed write callback admission");
-#endif
+    wioConnectCallBack(fixture->io);
     // An independent completion on this idle line can deliver Finish inline.
     requireRetiredSocket(fixture);
-    twfRequire(observed_send_count == 2 && fail_send_number == 0 && wioGetFD(fixture->io) == observed_write_fd &&
-                   ! lineIsAlive(fixture->line) && fixture->finishes == 1 && fixture->resumes == 0 &&
-                   fixture->est_calls == 0,
+    twfRequire(observed_send_count == 2 && fail_send_number == 0 && ! lineIsAlive(fixture->line) &&
+                   fixture->finishes == 1 && fixture->resumes == 0 && fixture->est_calls == 0,
                "failed drain continued into the queued suffix or did not finish exactly once");
 }
+#endif
 
 static void runQueuedWriteFailureCase(bool connecting)
 {
@@ -1450,26 +1477,33 @@ static void runQueuedWriteFailureCase(bool connecting)
                           : "second FIFO write fails with an active reservation and a queued suffix");
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
-    adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
-    ls->write_queue.blocked = true;
+#ifndef TCP_PAUSE_TEST_LISTENER
+    if (connecting)
+        beginFixtureConnect(fixture.io);
+    else
+#endif
+        blocked_write_fd = wioGetFD(fixture.io);
     for (unsigned i = 0; i < 3; ++i)
     {
-        sbuf_t *buf = i == 0 ? twfTrackAcquired(sbufCreate(kAwqPauseChargeThreshold))
-                             : bufferpoolGetLargeBuffer(fixture.env.pool);
+        sbuf_t *buf =
+            i == 0 ? twfTrackAcquired(sbufCreate(kTcpWritePauseCharge)) : bufferpoolGetLargeBuffer(fixture.env.pool);
         sbufSetLength(buf, 1);
         sbufWrite(buf, "ABC" + i, 1);
         submit(fixture.line, buf);
     }
-#ifndef TCP_PAUSE_TEST_LISTENER
-    if (connecting)
-        wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
-#endif
     observed_write_fd   = wioGetFD(fixture.io);
     observed_send_count = 0;
     fail_send_number    = 2;
-    wevent_t event      = {.cb = failedDrain, .userdata = &fixture};
-    twfRequire(wloopPostEvent(fixture.env.loop, &event) && wloopProcessEvents(fixture.env.loop, 0) >= 0,
-               "failed to dispatch queued write failure");
+    expectSocketFailure(fixture.io, EPIPE);
+#ifndef TCP_PAUSE_TEST_LISTENER
+    if (connecting)
+    {
+        wevent_t event = {.cb = failedDrain, .userdata = &fixture};
+        twfRequire(wloopPostEvent(fixture.env.loop, &event), "failed to post connecting failure");
+    }
+#endif
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0 && progressSocketClosed(&fixture) && adapter_close == NULL,
+               "failed write left the WIO or its reservations live");
     twfRequire(observed_send_count == 2 && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
                    fixture.resumes == 0 && fixture.est_calls == 0 && pause_calls == 1 &&
                    progressReadPeer(&fixture, 0, 1) == 1,
@@ -1486,8 +1520,8 @@ static void failDirectWrite(wevent_t *event)
     sbufSetLength(first, 1);
     submit(fixture->line, first);
     requireRetiredSocket(fixture);
-    twfRequire(lineIsAlive(fixture->line) && observed_send_count == 1 && wioGetFD(fixture->io) == observed_write_fd &&
-                   linePendingDispatchCount(fixture->line) == 1 && fixture->finishes == 0,
+    twfRequire(lineIsAlive(fixture->line) && observed_send_count == 1 && linePendingDispatchCount(fixture->line) == 1 &&
+                   fixture->finishes == 0,
                "failed direct write did not queue a reverse Finish before returning");
 }
 
@@ -1505,8 +1539,8 @@ static void submitAfterFailure(wevent_t *event)
     if (event->privdata != NULL)
     {
         finishLine(fixture->line);
-        twfRequire(! lineIsAlive(fixture->line) && wioGetFD(fixture->io) == observed_write_fd,
-                   "competing close did not retire the peer before descriptor release");
+        twfRequire(! lineIsAlive(fixture->line) && progressSocketClosed(fixture),
+                   "competing close did not retire the peer after descriptor release");
     }
 }
 
@@ -1520,12 +1554,13 @@ static void runDirectWriteFailureReentryCase(bool finish_first)
     fixture.peer        = -1;
     observed_write_fd   = wioGetFD(fixture.io);
     observed_send_count = 0;
+    expectSocketFailure(fixture.io, EPIPE);
     wevent_t first      = {.cb = failDirectWrite, .userdata = &fixture};
     wevent_t second     = {.cb = submitAfterFailure, .userdata = &fixture, .privdata = finish_first ? &fixture : NULL};
     twfRequire(wloopPostEvent(fixture.env.loop, &first) && wloopPostEvent(fixture.env.loop, &second) &&
                    wloopProcessEvents(fixture.env.loop, 0) >= 0,
                "failed to drive the TCP terminal wake");
-    twfRequire(! lineIsAlive(fixture.line) && wioGetFD(fixture.io) == -1 && fixture.finishes == ! finish_first &&
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) && fixture.finishes == ! finish_first &&
                    fixture.resumes == 0 && observed_send_count == 1 &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "failed direct write did not close once without Resume");
@@ -1543,14 +1578,14 @@ static void runTerminalSocketLoss(bool queued_reply)
     if (queued_reply)
         queueReply(&fixture);
     const uint32_t recycled = twfRecycleCount();
+    expectSocketFailure(fixture.io, ECONNRESET);
     wioCloseWithError(fixture.io, ECONNRESET);
     requireRetiredSocket(&fixture);
     twfRequire(lineIsAlive(fixture.line) == queued_reply && fixture.finishes == ! queued_reply &&
                    linePendingDispatchCount(fixture.line) == (queued_reply ? 2U : 0U) && twfRecycleCount() == recycled,
                "socket loss bypassed the reply or deferred an idle Finish");
-    wioClose(fixture.io);
     wloopLeaveOperation(fixture.env.loop);
-    twfRequire(wioGetFD(fixture.io) == -1 && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
+    twfRequire(progressSocketClosed(&fixture) && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
                    fixture.resumes == 0 && twfRecycleCount() == recycled + queued_reply,
                "socket loss did not settle the earlier reply and Finish once");
     progressTeardown(&fixture);
@@ -1565,9 +1600,8 @@ static void runQuiescedWrite(void)
     sbuf_t *buf = twfTrackAcquired(sbufCreate(1));
     sbufSetLength(buf, 1);
     submit(fixture.line, buf);
-    adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
-    twfRequire(wioIsOpened(fixture.io) && lineTunnelIsAttached(fixture.line, adapter) && ls->write_queue.blocked &&
-                   ls->write_queue.active.cost.bytes == 1 && ! fixture.finishes && ! fixture.resumes,
+    twfRequire(wioIsOpened(fixture.io) && lineTunnelIsAttached(fixture.line, adapter) &&
+                   wioGetWriteCharge(fixture.io) == 0 && ! fixture.finishes && ! fixture.resumes,
                "loop refusal was mistaken for a terminal write");
     progressTeardown(&fixture);
 }
@@ -1592,6 +1626,7 @@ static void runInitialReadFailure(void)
     // Keep listener startup feedback pending until the failure is armed.
     wloopEnterOperation();
     progressSetup(&fixture, false);
+    expectSocketFailure(fixture.io, 0);
     fail_read_registration = fixture.io;
 #ifndef TCP_PAUSE_TEST_LISTENER
     wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
@@ -1600,7 +1635,7 @@ static void runInitialReadFailure(void)
 #endif
     wloopLeaveOperation(fixture.env.loop);
     twfRequire(fail_read_registration == NULL && ! lineIsAlive(fixture.line) && fixture.finishes == 1 &&
-                   ! fixture.est_calls && ! fixture.resumes && wioGetFD(fixture.io) == -1,
+                   ! fixture.est_calls && ! fixture.resumes && adapter_close == NULL && progressSocketClosed(&fixture),
                "startup survived read failure or emitted Est or Resume");
     progressTeardown(&fixture);
 }
@@ -1617,6 +1652,15 @@ static void runReadRegistrationFailure(bool watch_eof)
     wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
     wioConnectCallBack(fixture.io);
 #endif
+    // Losing read interest is terminal, even when the socket has output
+    // that an orderly close would otherwise retain under its deadline.
+    blocked_write_fd = wioGetFD(fixture.io);
+    sbuf_t *pending  = bufferpoolGetSmallBuffer(fixture.env.pool);
+    sbufWrite(pending, "A", 1);
+    sbufSetLength(pending, 1);
+    submit(fixture.line, pending);
+    twfRequire(wioGetWriteBufSize(fixture.io) == 1, "failed to arm a pending write");
+    expectSocketFailure(fixture.io, 0);
     fail_read_registration = fixture.io;
     wloopEnterOperation();
 #ifdef TCP_PAUSE_TEST_LISTENER
@@ -1634,7 +1678,7 @@ static void runReadRegistrationFailure(bool watch_eof)
                "failed read registration did not queue reverse Finish");
     requireRetiredSocket(&fixture);
     wloopLeaveOperation(fixture.env.loop);
-    twfRequire(fixture.finishes == 1 && wioGetFD(fixture.io) == -1, "failed read registration did not settle once");
+    twfRequire(fixture.finishes == 1 && progressSocketClosed(&fixture), "failed read registration did not settle once");
     progressTeardown(&fixture);
 }
 
@@ -1697,8 +1741,8 @@ static void connectorReplyToEst(tunnel_t *t, line_t *line)
 {
     connectorEst(t, line);
     adapter_lstate_t *ls = lineGetState(line, adapter);
-    twfRequire(! ls->write_queue.blocked && ls->write_queue.pause_sent && ls->write_queue.active.cost.charge == 0 &&
-                   bufferqueueGetEntryCount(&ls->write_queue.queue) == 0 && progress_fixture->resumes == 0,
+    twfRequire(wioCheckWriteComplete(ls->io) && wioGetCallBackWrite(ls->io) != NULL && wioGetWriteCharge(ls->io) == 0 &&
+                   progress_fixture->resumes == 0,
                "connect drain consumed its pending Resume before Est returned");
     if (close_during_est)
     {
@@ -1718,11 +1762,10 @@ static void connectorReplyToEst(tunnel_t *t, line_t *line)
 static void connectBeforeReply(wevent_t *event)
 {
     tcp_progress_fixture_t *fixture = weventGetUserdata(event);
-    wioSetCallBackConnect(fixture->io, tcpconnectorOnOutBoundConnected);
     wioConnectCallBack(fixture->io);
     adapter_lstate_t *ls = lineGetState(fixture->line, adapter);
-    twfRequire(linePendingDispatchCount(fixture->line) != 0 && fixture->est_calls == 1 && ls->write_queue.pause_sent &&
-                   fixture->resumes == 0 && pause_calls == 1,
+    twfRequire(linePendingDispatchCount(fixture->line) != 0 && fixture->est_calls == 1 &&
+                   wioGetCallBackWrite(ls->io) != NULL && fixture->resumes == 0 && pause_calls == 1,
                "connect callback consumed pressure before Est feedback");
 }
 
@@ -1733,21 +1776,22 @@ static void runEstReplyCase(bool close_line, twf_adapter_entry_t entry)
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
     adapter_lstate_t *ls    = lineGetState(fixture.line, adapter);
-    ls->write_queue.blocked = true;
+    beginFixtureConnect(ls->io);
     neighbor->fnEstD        = connectorReplyToEst;
     close_during_est        = close_line;
     // Capacity pressure leaves socket space for the nested two-byte write during Est.
     const uint32_t body_bytes = 1;
-    sbuf_t        *buf        = twfTrackAcquired(sbufCreate(kAwqPauseChargeThreshold));
+    sbuf_t        *buf        = twfTrackAcquired(sbufCreate(kTcpWritePauseCharge));
     memorySet(sbufGetMutablePtr(buf), 'A', body_bytes);
     sbufSetLength(buf, body_bytes);
     submit(fixture.line, buf);
-    twfRequire(pause_calls == 1 && ls->write_queue.pause_sent, "connecting input did not establish a pending Pause");
+    twfRequire(pause_calls == 1 && wioGetCallBackWrite(ls->io) != NULL,
+               "connecting input did not establish a pending Pause");
     twf_adapter_yield_t test = {0};
     if (entry == kAdapterAfterYield)
         twfAdapterYieldStart(&test, kTunnelDispatchQuantum);
     if (entry == kAdapterDirect)
-        tcpconnectorOnOutBoundConnected(fixture.io);
+        wioConnectCallBack(fixture.io);
     else
     {
         wevent_t event = {.cb = connectBeforeReply, .userdata = &fixture};
@@ -1756,7 +1800,8 @@ static void runEstReplyCase(bool close_line, twf_adapter_entry_t entry)
     }
     if (entry == kAdapterAfterYield)
     {
-        twfRequire(linePendingDispatchCount(fixture.line) != 0 && ls->write_queue.pause_sent && fixture.resumes == 0,
+        twfRequire(linePendingDispatchCount(fixture.line) != 0 && wioGetCallBackWrite(ls->io) != NULL &&
+                       fixture.resumes == 0,
                    "yield let the connecting producer restart before its reply");
         twfAdapterYieldFinish(&test);
         discard wloopProcessEvents(fixture.env.loop, 0);
@@ -1770,7 +1815,7 @@ static void runEstReplyCase(bool close_line, twf_adapter_entry_t entry)
     else
     {
         twfRequire(lineIsAlive(fixture.line) && short_write_fd == -1 && wioGetWriteBufSize(fixture.io) == 1 &&
-                       ls->write_queue.blocked && ls->write_queue.pause_sent,
+                       wioGetCallBackWrite(ls->io) != NULL,
                    "Est partial write lost the existing producer hold");
         for (unsigned i = 0; i < 32 && ! wioCheckWriteComplete(fixture.io); ++i)
             discard wloopProcessEvents(fixture.env.loop, 0);
@@ -1788,26 +1833,26 @@ static void runConnectingSmallPartialCase(void)
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
     adapter_lstate_t *ls    = lineGetState(fixture.line, adapter);
-    ls->write_queue.blocked = true;
+    beginFixtureConnect(ls->io);
     neighbor->fnEstD        = connectorEst;
     sbuf_t *buf             = twfTrackAcquired(sbufCreate(128 * 1024));
     sbufWrite(buf, "AB", 2);
     sbufSetLength(buf, 2);
-    twfRequire(sbufGetQueueCharge(buf) < kAwqPauseChargeThreshold,
+    twfRequire(sbufGetQueueCharge(buf) < kTcpWritePauseCharge,
                "ordinary read allocation exceeds the retained-capacity Pause threshold");
     submit(fixture.line, buf);
-    twfRequire(pause_calls == 0 && ! ls->write_queue.pause_sent,
+    twfRequire(pause_calls == 0 && wioGetCallBackWrite(ls->io) == NULL,
                "small connecting input unexpectedly paused its producer");
     short_write_fd = wioGetFD(fixture.io);
-    tcpconnectorOnOutBoundConnected(fixture.io);
+    wioConnectCallBack(fixture.io);
     twfRequire(short_write_fd == -1 && wioGetWriteBufSize(fixture.io) == 1 && fixture.est_calls == 1 &&
-                   fixture.resumes == 0 && pause_calls == 0 && ls->write_queue.blocked && ! ls->write_queue.pause_sent,
+                   fixture.resumes == 0 && pause_calls == 0 && wioGetCallBackWrite(ls->io) == NULL,
                "partial connecting drain changed the below-threshold notification policy");
     for (unsigned i = 0; i < 32 && ! wioCheckWriteComplete(fixture.io); ++i)
         discard wloopProcessEvents(fixture.env.loop, 0);
     char wire[2];
     twfRequire(wioCheckWriteComplete(fixture.io) && fixture.resumes == 0 && pause_calls == 0 &&
-                   ! ls->write_queue.blocked && recv(fixture.peer, wire, sizeof(wire), MSG_DONTWAIT) == sizeof(wire) &&
+                   recv(fixture.peer, wire, sizeof(wire), MSG_DONTWAIT) == sizeof(wire) &&
                    memoryEqual(wire, "AB", sizeof(wire)),
                "small connecting drain emitted pressure without an earlier Pause or changed FIFO bytes");
     progressTeardown(&fixture);
@@ -1820,14 +1865,13 @@ static void runConnectingThresholdCase(bool reach_threshold)
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
     adapter_lstate_t *ls    = lineGetState(fixture.line, adapter);
-    ls->write_queue.blocked = true;
+    beginFixtureConnect(ls->io);
     neighbor->fnEstD        = connectorEst;
     sbuf_t *first           = twfTrackAcquired(sbufCreate(64 * 1024));
     memorySet(sbufGetMutablePtr(first), 'A', 4095);
     sbufSetLength(first, 4095);
     submit(fixture.line, first);
-    twfRequire(pause_calls == 0 && ! ls->write_queue.pause_sent && ls->write_queue.blocked &&
-                   bufferqueueGetLength(&ls->write_queue.queue) == 4095,
+    twfRequire(pause_calls == 0 && wioGetCallBackWrite(ls->io) == NULL && wioGetWriteBufSize(ls->io) == 4095,
                "4095 connecting payload bytes paused before the payload watermark");
     if (reach_threshold)
     {
@@ -1835,12 +1879,11 @@ static void runConnectingThresholdCase(bool reach_threshold)
         sbufWrite(last, "A", 1);
         sbufSetLength(last, 1);
         submit(fixture.line, last);
-        twfRequire(pause_calls == 1 && ls->write_queue.pause_sent &&
-                       bufferqueueGetLength(&ls->write_queue.queue) == 4096,
+        twfRequire(pause_calls == 1 && wioGetCallBackWrite(ls->io) != NULL && wioGetWriteBufSize(ls->io) == 4096,
                    "4096 connecting payload bytes did not latch exactly one Pause");
     }
     const size_t body_bytes = reach_threshold ? 4096 : 4095;
-    tcpconnectorOnOutBoundConnected(fixture.io);
+    wioConnectCallBack(fixture.io);
     size_t received = progressReadPeer(&fixture, 0, body_bytes);
     for (unsigned i = 0; i < 32 && ! wioCheckWriteComplete(fixture.io); ++i)
     {
@@ -1850,8 +1893,7 @@ static void runConnectingThresholdCase(bool reach_threshold)
     twfRequire(wioCheckWriteComplete(fixture.io) && received == body_bytes && fixture.est_calls == 1 &&
                    pause_calls == (reach_threshold ? 1U : 0U) && fixture.resumes == (reach_threshold ? 1U : 0U),
                "connecting FIFO changed bytes or emitted unmatched Pause/Resume on connection completion");
-    twfRequire(! ls->write_queue.blocked && ! ls->write_queue.pause_sent &&
-                   bufferbudgetGetUsage(&ls->write_queue.budget).charge == 0,
+    twfRequire(wioCheckWriteComplete(ls->io) && wioGetCallBackWrite(ls->io) == NULL && wioGetWriteCharge(ls->io) == 0,
                "connecting FIFO completion left retained accounting or a producer hold");
     progressTeardown(&fixture);
 }
@@ -1886,25 +1928,24 @@ static void runResolverPreEstCase(bool literal)
         resolveConnectorLoopback();
     }
     adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
-    twfRequire(fixture.init_calls == 1 && fixture.est_calls == 0 && ls->write_queue.blocked &&
-                   bufferqueueGetEntryCount(&ls->write_queue.queue) == 1 &&
-                   bufferqueueGetCharge(&ls->write_queue.queue) > 0 && ! ls->write_queue.pause_sent &&
-                   pause_calls == (literal ? 0U : 1U) && fixture.resumes == (literal ? 0U : 1U),
+    twfRequire(fixture.init_calls == 1 && fixture.est_calls == 0 && ! wioCheckWriteComplete(ls->io) &&
+                   write_queue_size(&ls->io->write_queue) == 1 && wioGetWriteCharge(ls->io) > 0 &&
+                   wioGetCallBackWrite(ls->io) == NULL && pause_calls == (literal ? 0U : 1U) &&
+                   fixture.resumes == (literal ? 0U : 1U),
                "initialized connector did not admit DNS/literal payload before Est");
     sbuf_t *second = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufWrite(second, "B", 1);
     sbufSetLength(second, 1);
     submit(fixture.line, second);
-    twfRequire(bufferqueueGetEntryCount(&ls->write_queue.queue) == 2,
-               "admitted connecting payload was lost before Est");
-    tcpconnectorOnOutBoundConnected(fixture.io);
+    twfRequire(write_queue_size(&ls->io->write_queue) == 2, "admitted connecting payload was lost before Est");
+    wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
+    wioConnectCallBack(fixture.io);
     char received[2];
     twfRequire(recv(fixture.peer, received, sizeof(received), 0) == sizeof(received) &&
                    memoryEqual(received, "AB", 2) && fixture.est_calls == 1 && fixture.resumes == (literal ? 0U : 1U) &&
                    pause_calls == (literal ? 0U : 1U),
                "connect completion lost FIFO, Est or pressure release through resolver");
-    twfRequire(! ls->write_queue.blocked && bufferqueueGetCharge(&ls->write_queue.queue) == 0 &&
-                   ls->write_queue.active.cost.charge == 0,
+    twfRequire(wioCheckWriteComplete(ls->io) && wioGetWriteCharge(ls->io) == 0,
                "connector completion left pending accounting");
     progressTeardown(&fixture);
 }
@@ -2020,6 +2061,7 @@ static void runConnectorGreetingCase(greeting_mode_t mode)
     twfRequire(lineCanStartWork(fixture.line, adapter), "connector did not start");
     adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
     fixture.io           = ls->io;
+    fixture.fd           = wioGetFD(fixture.io);
     neighbor->fnFinD     = progressFinish;
     twfRequire(wioIsOpened(fixture.io) && ! wioIsConnected(fixture.io) && fixture.est_calls == 0 &&
                    ls->read_paused == (mode == kGreetingHeldPause),
@@ -2205,6 +2247,7 @@ typedef enum direct_close_e
     kDirectReplay,
     kDirectSingleWrite,
     kDirectSingleWriteYield,
+    kDirectPausedSocket,
     kDirectFinishDuringReplay
 } direct_close_t;
 
@@ -2232,7 +2275,7 @@ static void resolveDuringOtherLineYield(line_t *line)
 }
 
 /* The first connecting write pauses the resolver. Check the last write
- * separately from a second buffer that keeps the resolver's FIFO nonempty. */
+ * separately from a second buffer held at the resolver by dispatch. */
 static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, int backend, direct_close_t mode)
 {
     tunnel_t             *resolver  = listener->next;
@@ -2244,14 +2287,18 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
         resolveDuringOtherLineYield(line);
     else
         resolveConnectorLoopback();
-    if (single)
+    if (mode != kDirectPausedSocket)
     {
         tcpconnector_lstate_t *out = lineGetState(line, connector);
-        twfRequire(lineCanStartWork(line, connector) && awqGetQueuedBytes(&out->write_queue) == kAwqPauseThreshold &&
-                       bufferqueueGetEntryCount(&out->write_queue.queue) == 1 && out->write_queue.pause_sent &&
+        twfRequire(lineCanStartWork(line, connector) && wioGetWriteBufSize(out->io) == kTcpWritePauseBytes &&
+                       write_queue_size(&out->io->write_queue) == 1 && wioGetCallBackWrite(out->io) != NULL &&
                        ! lineIsEstablished(line),
-                   "the connecting socket did not retain the single write and request Pause");
+                   "the connecting socket did not retain the first write and request Pause");
         twfRequire(ls->read_paused && ! (io->events & WW_READ), "listener restarted while connector Pause was held");
+        twfRequire(tunnelReceiverPayloadPending(resolver, line, true) == ! single,
+                   "the resolver did not park exactly the unsent suffix");
+        if (! single)
+            short_write_fd = wioGetFD(out->io); // Keep the hold across Est.
     }
     /* Est and the release of the final replay hold can span separate turns. */
     for (unsigned i = 0;
@@ -2263,24 +2310,31 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
     const int peer = accept4(backend, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     twfRequire(peer >= 0, "connector did not reach the private loopback backend");
 
-    if (! single)
-        twfRequire(ls->read_paused && lineCanStartWork(line, resolver), "connector Resume skipped the DNS backlog");
+    if (! single && mode != kDirectPausedSocket)
+        twfRequire(short_write_fd == -1 && ls->read_paused && lineCanStartWork(line, resolver) &&
+                       tunnelReceiverPayloadPending(resolver, line, true),
+                   "Est skipped the blocked DNS backlog");
 
     if (mode == kDirectFinishDuringReplay)
     {
         wioClose(io);
-        twfRequire(! lineIsAlive(line), "source close waited for the pending resolver wake");
+        twfRequire(! lineIsAlive(line), "source close waited for the blocked resolver suffix");
     }
-    else if (! single)
+    else if (mode == kDirectReplay)
     {
+        // A newer Pause in the same outer operation must defeat the scheduled
+        // replay. The actual write completion then releases this hold.
+        wloopEnterOperation();
         tunnelPrevDownStreamResume(connector, line);
         tunnelPrevDownStreamPause(connector, line);
-        discard wloopProcessEvents(loop, 0);
-        twfRequire(lineCanStartWork(line, listener) && ls->read_paused && lineCanStartWork(line, resolver),
+        wloopLeaveOperation(loop);
+        twfRequire(lineCanStartWork(line, listener) && ls->read_paused &&
+                       tunnelReceiverPayloadPending(resolver, line, true),
                    "replay ignored a newer Pause");
-        tunnelPrevDownStreamResume(connector, line);
-        discard wloopProcessEvents(loop, 0);
     }
+    if (mode != kDirectFinishDuringReplay)
+        for (unsigned i = 0; i < 100 && lineCanStartWork(line, listener) && ls->read_paused; ++i)
+            discard wloopProcessEvents(loop, 10);
     if (mode != kDirectFinishDuringReplay)
         twfRequire(lineCanStartWork(line, listener) && ! ls->read_paused && (io->events & WW_READ) &&
                        tunnelIsTransparentForLine(resolver, line) && lineTunnelIsAttached(line, resolver) &&
@@ -2288,8 +2342,8 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
                    "replay did not make the resolver transparent and restart reads");
     twfRequireLineStateZeroed(line, resolver, "completed replay retained resolver state");
 
-    uint8_t      bytes[kAwqPauseThreshold + 1];
-    const size_t expected = single ? kAwqPauseThreshold : sizeof(bytes);
+    uint8_t      bytes[kTcpWritePauseBytes + 1];
+    const size_t expected = mode == kDirectReplay ? sizeof(bytes) : kTcpWritePauseBytes;
     size_t       count    = 0;
     for (unsigned i = 0; i < 100 && count < expected; ++i)
     {
@@ -2302,10 +2356,21 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
             discard wloopProcessEvents(loop, 10);
         }
     }
-    twfRequire(count == expected && (single || bytes[kAwqPauseThreshold] == 'B'),
+    twfRequire(count == expected && (mode != kDirectReplay || bytes[kTcpWritePauseBytes] == 'B'),
                "resolver replay lost the final byte");
-    for (size_t i = 0; i < kAwqPauseThreshold; ++i)
+    for (size_t i = 0; i < kTcpWritePauseBytes; ++i)
         twfRequire(bytes[i] == 'A', "resolver replay changed FIFO order");
+    if (mode == kDirectFinishDuringReplay)
+    {
+        ssize_t tail = -1;
+        for (unsigned i = 0; i < 100 && tail < 0; ++i)
+        {
+            tail = recv(peer, bytes, 1, MSG_DONTWAIT);
+            if (tail < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                discard wloopProcessEvents(loop, 1);
+        }
+        twfRequire(tail == 0, "source Finish delivered a blocked suffix or failed to close");
+    }
     close(peer);
     for (unsigned i = 0; i < 100 && lineIsAlive(line); ++i)
         discard wloopProcessEvents(loop, 10);
@@ -2320,13 +2385,14 @@ static void runDirectionalPair(direct_close_t mode)
         [kDirectReplay]             = "TCP resolver replays, forwards transparently and closes from the connector",
         [kDirectSingleWrite]        = "TCP resolver holds one threshold write through connect",
         [kDirectSingleWriteYield]   = "TCP resolver waits for last-write Pause across an unrelated worker yield",
-        [kDirectFinishDuringReplay] = "TCP source closes before the resolver wake",
+        [kDirectPausedSocket]       = "TCP listener leaves bytes on the socket during the DNS wait",
+        [kDirectFinishDuringReplay] = "TCP source closes with one submitted write and one blocked upload",
     };
     twfSetCase(names[mode]);
-    const bool       single = mode == kDirectSingleWrite || mode == kDirectSingleWriteYield;
+    const bool single = mode == kDirectSingleWrite || mode == kDirectSingleWriteYield || mode == kDirectPausedSocket;
     twf_worker_env_t env;
     if (single)
-        twfWorkerEnvSetupWithSmallBuffers(&env, kAwqPauseThreshold, kAwqPauseThreshold, 64);
+        twfWorkerEnvSetupWithSmallBuffers(&env, kTcpWritePauseBytes, kTcpWritePauseBytes, 64);
     else
         twfWorkerEnvSetup(&env, 4096, 64);
     twfRequire(wloopPrepareWakeup(env.loop), "failed to prepare direct-path wakeup");
@@ -2374,7 +2440,7 @@ static void runDirectionalPair(direct_close_t mode)
     {
         makeCloseLoopbackSockets(sockets);
         /* Wait for the whole threshold write before the first read. */
-        const int low_water = kAwqPauseThreshold;
+        const int low_water = kTcpWritePauseBytes;
         twfRequire(setsockopt(sockets[0], SOL_SOCKET, SO_RCVLOWAT, &low_water, sizeof(low_water)) == 0,
                    "failed to set the single-write low watermark");
     }
@@ -2397,26 +2463,29 @@ static void runDirectionalPair(direct_close_t mode)
     line_t *line          = expected_line;
     twfRequire(line != NULL, "the direct TCP chain never reached Init");
     if (mode == kDirectRefuseInit)
-        twfRequire(! lineIsAlive(line) && wioIsClosed(io), "connector refusal restarted accepted reads");
+        twfRequire(! lineIsAlive(line) && ! wioExists(env.loop, sockets[0]),
+                   "connector refusal restarted accepted reads");
     else
     {
         twfRequire(lineCanStartWork(line, listener) && lineCanStartWork(line, resolver) &&
                        ! lineTunnelIsAttached(line, connector) && connector_dns_callback != NULL &&
                        connector_dns_line == line,
                    "DNS wait did not isolate the uninitialized connector");
-        if (single)
+        twfRequire(! (io->events & WW_READ), "DNS wait did not pause reads at Init");
+        if (mode == kDirectPausedSocket)
         {
-            uint8_t input[kAwqPauseThreshold];
+            uint8_t input[kTcpWritePauseBytes];
             memorySet(input, 'A', sizeof(input));
             twfRequire(send(sockets[1], input, sizeof(input), 0) == sizeof(input), "client threshold write failed");
-            for (unsigned i = 0; i < 100 && lineCanStartWork(line, listener) && (io->events & WW_READ); ++i)
-                discard wloopProcessEvents(env.loop, 10);
+            discard wloopProcessEvents(env.loop, 0);
+            twfRequire(! tunnelPayloadPending(line, true), "paused listener pulled new input into dispatch");
         }
         else
         {
-            sbuf_t *first = twfTrackAcquired(sbufCreate(kAwqPauseThreshold));
-            sbufSetLength(first, kAwqPauseThreshold);
-            memorySet(sbufGetMutablePtr(first), 'A', kAwqPauseThreshold);
+            // Input already in flight can reach the blocked receiver after Pause.
+            sbuf_t *first = twfTrackAcquired(sbufCreate(kTcpWritePauseBytes));
+            sbufSetLength(first, kTcpWritePauseBytes);
+            memorySet(sbufGetMutablePtr(first), 'A', kTcpWritePauseBytes);
             tunnelNextUpStreamPayload(listener, line, first);
         }
         twfRequire(lineCanStartWork(line, listener) && ! (io->events & WW_READ),
@@ -2440,8 +2509,10 @@ static void runDirectionalPair(direct_close_t mode)
             else
             {
                 wloopBeginQuiesce(env.loop);
+                tunnelDispatchQuiesce(&env.worker);
                 listener->onWorkerQuiesce(listener, 0, wwLifecycleOwnedChildStop());
                 wloopQuiesceNormalWork(env.loop);
+                tunnelDispatchDrain(&env.worker);
                 listener->onWorkerStop(listener, 0, wwLifecycleOwnedChildStop());
             }
             twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 2, "pending DNS reference lost at close");
@@ -2501,6 +2572,7 @@ static void rejectDuringInit(tunnel_t *t, line_t *line)
 static void replyDuringInit(tunnel_t *t, line_t *line)
 {
     pauseDuringInit(t, line);
+    expectSocketFailure(observed_read_io, EPIPE);
     sbuf_t *reply = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufAppendBytesInPlace(reply, "A", 1);
     tunnelPrevDownStreamPayload(t, line, reply);
@@ -2743,7 +2815,8 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
         twfRequire(observed_read_starts == 0 && accepted_finishes == (mode != kAcceptedReject),
                    "startup read or Finish escaped accepted-line cancellation");
     if (mode == kAcceptedSocketLoss)
-        twfRequire(wioGetError(io) == EPIPE && wioGetFD(io) == -1, "startup reply missed the failed socket");
+        twfRequire(adapter_close == NULL && ! wioExists(env.loop, sockets[0]),
+                   "startup reply missed the failed socket");
     observed_read_io = NULL;
     twfRequire(! lineIsAlive(expected_line) &&
                    (mode == kAcceptedStop ? tables[0] == NULL : localidletableGetItemCount(tables[0]) == 0),
@@ -2806,7 +2879,8 @@ static void runReadPreferenceCase(void)
     neighbor->fnPayloadD = preferencePayload;
     neighbor->fnEstD     = connectorEst;
     linePreferOrdinaryReadUpstream(fixture.line);
-    tcpconnectorOnOutBoundConnected(fixture.io);
+    wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
+    wioConnectCallBack(fixture.io);
 #endif
     sbuf_t *empty = bufferpoolGetSmallBuffer(fixture.env.pool);
     submit(fixture.line, empty);
@@ -2848,6 +2922,7 @@ int main(int argc, char **argv)
         runDirectionalPair(kDirectFinishDuringReplay);
         runDirectionalPair(kDirectSingleWrite);
         runDirectionalPair(kDirectSingleWriteYield);
+        runDirectionalPair(kDirectPausedSocket);
 #endif
         runPausedLoopbackClose(false, true, false);
         runPausedLoopbackClose(false, false, false);

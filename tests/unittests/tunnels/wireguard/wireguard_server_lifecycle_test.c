@@ -488,7 +488,7 @@ static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
                "receiver close detached ingress during route restoration");
 }
 
-static void caseBusyOutput(bool inner, output_settlement_t settlement)
+static void caseBusyOutput(bool inner, output_settlement_t settlement, bool blocked)
 {
     testCaseSet("WireGuardServer rechecks held publication after dispatcher feedback");
     wg_server_fixture_t f;
@@ -535,8 +535,19 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement)
     line->routing_context.peer_source_port = 1111;
     twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 && atomicLoad(&f.state->dispatch.bytes) > 0,
                "unsettled authenticated output lost its validation boundary or queue charge");
+    if (blocked)
+    {
+        tunnelBlockDownstreamPayload(f.adapter, line);
+        for (unsigned i = 0; i < 3; ++i)
+            wgServerFixturePump(&f);
+        twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 &&
+                       ! wloopDeferPending(&binding->ingress->output.wake),
+                   "blocked carrier output lost its binding check or polled the receiver");
+    }
     if (settlement == kRetireBeforePublish)
         wireguardserverRetireBinding(f.state, binding);
+    if (blocked && settlement != kStopBeforePublish && settlement != kCloseBeforePublish)
+        tunnelUnblockDownstreamPayload(f.adapter, line);
     if (settlement == kStopBeforePublish)
     {
         wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
@@ -570,9 +581,10 @@ int main(void)
 {
     for (output_settlement_t settlement = kPublishBoth; settlement <= kCloseOnPublish; ++settlement)
     {
-        caseBusyOutput(false, settlement);
+        caseBusyOutput(false, settlement, false);
+        caseBusyOutput(false, settlement, true);
         if (settlement != kCloseBeforePublish && settlement != kCloseOnPublish)
-            caseBusyOutput(true, settlement);
+            caseBusyOutput(true, settlement, false);
     }
     caseMissingAuthority();
     caseConnectionMtu(1500, "", 1420);

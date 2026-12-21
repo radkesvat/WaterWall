@@ -63,7 +63,7 @@ static unsigned         wire_calls, plain_calls, finishes, inits;
 static bool             measuring, fail_queue, inject_encode, inject_decode, close_output, require_splice;
 static sbuf_t          *expected_identity;
 static bool             pause_output;
-static bool             inject_large_decode;
+static size_t           inject_large_decode;
 static bool             inject_stream_suffix;
 static bool             inject_ping;
 static bool             queue_ranges;
@@ -314,9 +314,10 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (inject_large_decode)
     {
-        inject_large_decode     = false;
+        size_t capacity         = inject_large_decode;
+        inject_large_decode     = 0;
         const uint8_t nested[]  = {0, 0, 0, 2, 1, 'B'};
-        sbuf_t       *oversized = bufferpoolGetBestFit(env.pool, readChargeLimit + 1, 128);
+        sbuf_t       *oversized = bufferpoolGetBestFit(env.pool, capacity, 128);
         sbufSetLength(oversized, sizeof(nested));
         memoryCopy(sbufGetMutablePtr(oversized), nested, sizeof(nested));
         decode(node, l, oversized);
@@ -336,7 +337,7 @@ static void setupWithSettings(const char *settings)
     measuring = inject_encode = inject_decode = close_output = require_splice = false;
     pause_output                                                              = false;
     inject_ping                                                               = false;
-    inject_large_decode                                                       = false;
+    inject_large_decode                                                       = 0;
     inject_stream_suffix                                                      = false;
     up_pauses = up_resumes = down_pauses = down_resumes = 0;
     pause_wire_at                                       = 0;
@@ -454,6 +455,17 @@ static void queueFeedback(tunnel_t *t, line_t *l)
 
 static void testWatchdogYield(void)
 {
+    watchdogSetup(true);
+    tunnelBlockUpstreamPayload(next, line);
+    tick(1010);
+    twfRequire(! wire_calls && ! ((nodeState *) lineGetState(line, node))->awaiting_pong,
+               "an empty receiver block started an unsent ping deadline");
+    tunnelUnblockUpstreamPayload(next, line);
+    tick(1010 + kKeepAlivePingRetryMs);
+    twfRequire(wire_calls == 1 && ((nodeState *) lineGetState(line, node))->awaiting_pong,
+               "a deferred ping lost its timer");
+    teardown();
+
     for (unsigned i = kTunnelDispatchQuantum - 1; i <= kTunnelDispatchQuantum + 1; ++i)
     {
         watchdogSetup(true);
@@ -995,11 +1007,17 @@ static void testDeferredReader(void)
 static void testQueuedLargeAllocation(void)
 {
     setup();
-    inject_large_decode   = true;
+    inject_large_decode   = 7U << 20;
     const uint8_t first[] = {0, 0, 0, 2, 1, 'A'};
     decode(node, line, ordinary(first, sizeof(first)));
     twfRequire(lineIsAlive(line) && plain_calls == 2 && plain_length == 2 && memoryCompare(plain, "AB", 2) == 0,
-               "queued oversized buffer changed ordered delivery");
+               "a fitting large allocation changed ordered delivery");
+    teardown();
+    setup();
+    inject_large_decode = readChargeLimit + 1;
+    decode(node, line, ordinary(first, sizeof(first)));
+    twfRequire(! lineIsAlive(line) && finishes == 2 && plain_calls == 1 && plain[0] == 'A',
+               "an oversized queued allocation reached the reader or escaped cleanup");
     teardown();
 }
 

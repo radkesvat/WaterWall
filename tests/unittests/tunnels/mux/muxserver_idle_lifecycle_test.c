@@ -106,15 +106,15 @@ static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
     tunnelBind(fixture->mux, fixture->next);
 
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit                = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold     = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit               = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold      = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold     = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit                = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit             = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit              = kMuxMinimumDetachedChildLimit;
-    ts->max_children                      = 16;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.max_children                  = 16;
     ts->max_live_children                 = 16;
     ts->memory_fallback_max_live_children = 16;
     ts->initial_child_idle_timeout_ms     = kInitialTimeout;
@@ -151,7 +151,7 @@ static void idleFixtureTeardown(muxserver_idle_fixture_t *fixture)
 static muxserver_lstate_t *findChild(muxserver_idle_fixture_t *fixture, mux_cid_t cid)
 {
     muxserver_lstate_t *parent_ls = lineGetState(fixture->parent_l, fixture->mux);
-    return muxserverFindChildByConnectionId(parent_ls, cid);
+    return muxFindChildByConnectionId(parent_ls, cid);
 }
 
 static void requireOpenInventory(muxserver_idle_fixture_t *fixture, uint32_t expected)
@@ -276,7 +276,7 @@ static void caseNaturalExpiryDetachesBeforeAddressReuse(void)
                "fixture did not deterministically exercise immediate line-address reuse");
     twfRequire(findChild(&fixture, 101) == NULL, "expired child A remained in the CID map");
     twfRequireEqualU32(parent_ls->children_count, 1, "natural expiry did not leave exactly child B attached");
-    twfRequireEqualU32((uint32_t) muxserver_child_map_t_size(&parent_ls->parent_state->child_map),
+    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
                        1,
                        "natural expiry left stale CID index state");
     twfRequireEqualU32(
@@ -583,7 +583,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
                    "MUX destroyed borrowed parent or its state before owner Finish");
         twfRequire(parent->children_count == 0 &&
                        bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == 0 &&
-                       muxserver_child_map_t_size(&parent->parent_state->child_map) == 0,
+                       mux_child_map_t_size(&parent->parent_state->child_map) == 0,
                    "worker drain retained parent membership or charge");
     }
     twfRequireEqualU32(fixture.trace.next_finish,
@@ -661,7 +661,7 @@ static void caseWorkerDrainIsLocal(void)
         child->child_slot_reserved = true;
         twfRequire(muxserverEnsureChildIdleTable(mux, child->l), "failed to create the worker's child idle table");
         muxserverArmChildIdle(mux, child);
-        muxserverJoinConnection(parent, child);
+        muxJoinConnection(parent, child);
         tunnelNextUpStreamInit(mux, children[wid]);
     }
     testWorkerBindWID(0);

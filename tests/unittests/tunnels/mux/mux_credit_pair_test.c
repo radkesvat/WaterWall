@@ -103,7 +103,11 @@ static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
         sbuf_t *suffix  = pair->held_wire;
         pair->held_wire = NULL;
         twfRequire(sbufGetLength(suffix) == 1, "unexpected pending carrier input");
-        sendBytes(s, false, kParentLimit);
+        /* One byte in this allocation fits the dispatcher's independent
+         * payload and storage limits, but exceeds Mux staging by charge. */
+        sbuf_t *reply                     = bufferpoolGetBestFit(pair->env.pool, kParentLimit, 32);
+        *sbufAppendSpaceInPlace(reply, 1) = pattern(s, false, s->sent_down++);
+        tunnelPrevDownStreamPayload(pair->sink, s->service, reply);
         tunnelUpStreamPayload(pair->wire, pair->parent, suffix);
         twfRequire(linePendingDispatchCount(line) && linePendingDispatchCount(pair->parent),
                    "crossed reply and carrier suffix did not queue");
@@ -581,7 +585,7 @@ static void crossedResetDuringDelivery(void)
     sbufReduceLength(prefix, 1);
     tunnelNextUpStreamPayload(f.wire, f.parent, prefix);
     settle();
-    twfRequire(! f.held_wire && s->received_up == 4 && s->sent_down == kParentLimit && ! s->received_down,
+    twfRequire(! f.held_wire && s->received_up == 4 && s->sent_down == 1 && ! s->received_down,
                "reset lost its delivered prefix or forwarded canceled data");
     twfRequire(! lineIsAlive(s->service) && ! lineIsAlive(s->app), "reset retained an application or service");
     twfRequire(lineCanStartWork(f.parent, f.client) && lineCanStartWork(f.parent, f.server),

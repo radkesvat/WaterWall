@@ -69,8 +69,8 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         const unsigned recycled = twfRecycleCount();
         twfRequire(checkedInput(sender, l, up, payload(l, '!')) == kTunnelPayloadRefused && ! admission.marker &&
                        admission.commits == 1 && admission.settlements == 1 && ! admission.entries &&
-                       twfRecycleCount() == recycled + 1,
-                   "declined inline grant was admitted or leaked");
+                       twfRecycleCount() == recycled + 1 && l->lifetime_holds == 0 && twfLineRefCount(l) == 2,
+                   "declined inline grant was admitted or leaked a buffer, frame or reference");
         admission = (admission_trace_t) {.close = true};
         twfRequire(checkedInput(sender, l, up, payload(l, 'x')) == kTunnelPayloadInline && admission.delivered &&
                        admission.settlements == 1 && admission.marker && ! lineIsAlive(l),
@@ -94,13 +94,15 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         line_t *l = createBackloggedLine(env);
         admission = (admission_trace_t) {.reject = reject, .last_pending = cancel ? NULL : l};
         tunnelNextUpStreamInit(path[kB], l);
+        tunnelNextUpStreamInit(path[kB], l); // A duplicate must not occupy a second FIFO position.
+        checkFresh(path[kC], l);
         unsigned before = twfRecycleCount();
         tunnelUpStreamPayload(path[kD], l, payload(l, '!'));
         twfRequire(linePendingDispatchCount(l) == 2 && twfRecycleCount() == before + 1,
                    "an unrelated fresh target borrowed C's queued Init");
         /* Exercise logical length and retained storage independently. Both
          * a large payload and an empty write in that allocation must queue. */
-        const size_t size  = 17U * 1024U * 1024U;
+        const size_t size  = 2U * 1024U * 1024U;
         const size_t bytes = mode == kLargeBody ? size : mode == kLargeEmpty ? 0 : 1;
         sbuf_t      *buf   = bufferpoolGetBestFit(env->pool, mode >= kLargeBody ? size : bytes, 0);
         sbufSetLength(buf, bytes);
@@ -113,6 +115,9 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         if (cancel)
         {
             closeHere(path[kB], l);
+            checkRetired(path[kB], l);
+            checkFresh(path[kC], l);
+            twfRequire(lineCanStartWork(l, path[kA]), "retirement lost the surviving creator");
             before = twfRecycleCount();
             twfRequire(tunnelSubmitPayload(path[kB], l, true, payload(l, '!'), &admission.marker, NULL) ==
                                kTunnelPayloadRefused &&
@@ -124,7 +129,13 @@ static void caseCheckedPayload(twf_worker_env_t *env)
                        admission.delivered == (! cancel && ! reject) && admission.marker &&
                        admission.bytes == (admission.delivered ? bytes : 0),
                    "canceled, refused or delivered grant settled incorrectly");
-        if (! cancel)
+        if (cancel)
+        {
+            checkFresh(path[kC], l);
+            checkRetired(path[kB], l);
+            twfRequireEqualU32(twfRecycleCount(), before + 2, "canceled input did not settle once");
+        }
+        else
         {
             twfRequireEqualText(events.seq, reject ? "r" : "rx", "a pending write passed its Init or Resume");
             closeHere(path[kA], l);
@@ -133,4 +144,22 @@ static void caseCheckedPayload(twf_worker_env_t *env)
     }
     path[kC]->fnPayloadU = tunnelDefaultUpStreamPayload;
     path[kC]->fnPayloadD = payloadDown;
+
+    for (unsigned empty = 0; empty < 2; ++empty)
+    {
+        twfSetCase("a 17 MiB allocation behind Init refuses the grant and retires only that stream");
+        line_t *l = createBackloggedLine(env);
+        tunnelNextUpStreamInit(path[kB], l);
+        const size_t size = 17U << 20;
+        sbuf_t      *buf  = bufferpoolGetBestFit(env->pool, size, 0);
+        sbufSetLength(buf, empty ? 0 : size);
+        admission               = (admission_trace_t) {0};
+        const unsigned recycled = twfRecycleCount();
+        twfRequire(checkedInput(path[kB], l, true, buf) == kTunnelPayloadRefused && ! admission.marker &&
+                       admission.settlements == 1 && ! admission.commits && ! admission.delivered &&
+                       twfRecycleCount() == recycled + 1 && ! lineCanStartWork(l, path[kA]),
+                   "oversized queued write was admitted, leaked or left a usable stream");
+        discard wloopProcessEvents(env->loop, 0);
+        checkDeath(l);
+    }
 }

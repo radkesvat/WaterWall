@@ -328,7 +328,8 @@ published to the fallback branch, and the internal UserController is bypassed.
 At zero delay, the server submits the saved bytes in one batch after branch
 Init. When a payload callback starts fallback, the worker delivers any input
 submitted during Init or Pause separately afterward. The server can batch
-these later bytes for the next turn.
+these later bytes for the next turn. Scheduled batches wait for branch
+permission and send at most 1 MiB per handoff.
 
 Fallback is unavailable after VMess authentication is recognized. Replayed or
 expired AuthIDs, duplicate sessions, invalid tags, malformed authenticated

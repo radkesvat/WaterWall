@@ -1,4 +1,5 @@
 #include "HttpCommon/http1.h"
+#include "HttpCommon/buffers.h"
 
 static const char *kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -278,4 +279,46 @@ void httpBuildWebSocketAccept(const char *key, char *out, size_t out_cap)
         return;
     }
     out[encoded] = '\0';
+}
+
+sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bool client)
+{
+    sbuf_t        *payload = *source;
+    const uint32_t length  = sbufGetLength(payload);
+    assert(length != 0);
+    const size_t   headroom = sbufGetHeadroom(payload);
+    const size_t   tailroom = sbufGetTailroom(payload);
+    const uint32_t limit =
+        ! client && headroom >= kHttp1ChunkPrefix && tailroom >= 2 ? kTunnelPayloadHandoff : kHttp1ChunkBody;
+    const uint32_t body_len = min(length, limit);
+    char           prefix[kHttp1ChunkPrefix + 1];
+    const int      prefix_len = snprintf(prefix, sizeof(prefix), "%x\r\n", body_len);
+    assert(prefix_len > 0 && (size_t) prefix_len < sizeof(prefix));
+
+    sbuf_t *frame;
+    if (length == body_len && headroom >= (size_t) prefix_len && tailroom >= 2 &&
+        (! cross_line || sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoff))
+    {
+        frame   = payload;
+        *source = NULL;
+        sbufShiftLeft(frame, prefix_len);
+        sbufWrite(frame, prefix, prefix_len);
+    }
+    else
+    {
+        const size_t frame_len = prefix_len + body_len + 2;
+        frame                  = cross_line ? httpDataBuffer(pool, frame_len) : httpFrameBuffer(pool, frame_len);
+        sbufSetRecalculateChecksum(frame, sbufGetRecalculateChecksum(payload));
+        sbufAppendBytesInPlace(frame, prefix, prefix_len);
+        sbufAppendBytesInPlace(frame, sbufGetRawPtr(payload), body_len);
+        if (body_len == length)
+        {
+            bufferpoolReuseBuffer(pool, payload);
+            *source = NULL;
+        }
+        else
+            sbufShiftRight(payload, body_len);
+    }
+    sbufAppendBytesInPlace(frame, "\r\n", 2);
+    return frame;
 }

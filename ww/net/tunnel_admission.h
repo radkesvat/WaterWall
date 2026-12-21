@@ -36,6 +36,10 @@ tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool u
 bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
 bool tunnelPayloadWaiting(tunnel_t *self, line_t *line);
 
+/* Bound the work a coalesced reader hands to a different normal line.
+ * The runnable count alone cannot see a blocked delivery. Advisory only. */
+bool tunnelPayloadShouldYield(const line_t *line, bool upstream);
+
 /* Cached monotonic arrival time of queued input, including same-direction
  * inline relays. Direct input uses the current owner loop's cached time. */
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line);

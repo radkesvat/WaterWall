@@ -23,6 +23,7 @@ typedef struct reverseserver_lstate_s
     tunnel_t                       *tunnel;
     line_t                         *line;
     wloop_deferred_t                wake;
+    tunnel_feedback_t               delivery;
     /* Only the opening side is set until pairing. Both lines are borrowed. */
     line_t *user_line;
     line_t *reverse_line;
@@ -105,6 +106,7 @@ void reverseserverCompleteTransfer(tunnel_t *t, wid_t wid);
 sbuf_t *reverseserverCreateActivation(const reverseserver_tstate_t *ts, line_t *reverse_line);
 void    reverseserverPair(tunnel_t *t, line_t *user_line, line_t *reverse_line);
 void    reverseserverDrainPair(tunnel_t *t, line_t *user_line);
+bool    reverseserverOutputPending(reverseserver_lstate_t *target);
 void    reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 
 void reverseserverSetOutputPaused(tunnel_t *t, line_t *line, bool paused);

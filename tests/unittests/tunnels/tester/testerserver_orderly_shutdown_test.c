@@ -378,7 +378,7 @@ static void casePacketResponseScheduleRefusalKeepsStateForWorkerStop(void)
     testerserverScheduleResponseSend(fixture.tester, fixture.line, ls);
 
     tosRequireAcceptedRequest(1);
-    twfRequire(lineIsAlive(fixture.line), "schedule refusal destroyed the chain-owned packet line");
+    twfRequirePacketHold(fixture.line);
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "schedule refusal emitted a packet-line Finish");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "schedule refusal reflected a packet-line Finish");
     twfRequire(ls->terminal_failure, "schedule refusal did not publish a terminal packet verdict");
@@ -566,7 +566,7 @@ static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
     tunnelCloseFrom(owner, line, NULL);
 }
 
-static void caseDefaultStreamResponseTurns(void)
+static void caseDefaultStreamResponseTurns(bool blocked)
 {
     twfSetCase("TesterServer yields between ordinary response buffers even without a Pause");
     testerserver_borrowed_fixture_t f;
@@ -574,9 +574,20 @@ static void caseDefaultStreamResponseTurns(void)
     tunnelNextUpStreamInit(f.owner, f.line);
     submitRequestChunk(f.owner, f.tester, f.line, 0);
     submitRequestChunk(f.owner, f.tester, f.line, 1);
+    if (blocked)
+    {
+        tunnelBlockDownstreamPayload(f.owner, f.line);
+        for (unsigned i = 0; i < 3; ++i)
+            discard wloopProcessEvents(f.env.loops[0], 0);
+        testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
+        twfRequire(! f.trace.prev_payload && ls->response_tx_index == 1 && tunnelFeedbackPending(&ls->feedback),
+                   "blocked reply ran ahead of the first handoff");
+        tunnelUnblockDownstreamPayload(f.owner, f.line);
+    }
     for (unsigned i = 1; i <= 2; ++i)
     {
-        discard wloopProcessEvents(f.env.loops[0], 0);
+        if (! blocked || i != 1)
+            discard wloopProcessEvents(f.env.loops[0], 0);
         twfRequireEqualU32(f.trace.prev_payload, i, "expected one response buffer per turn");
     }
     tunnelCloseFrom(f.owner, f.line, NULL);
@@ -850,15 +861,36 @@ static void casePayloadGeneratorInvariantAborts(void)
 // Category D: a persistent worker packet line dies during a response send
 // ---------------------------------------------------------------------------
 
-/**
- * A fake peer that kills the line while receiving the response, which is the
- * packet-line contract violation the send task must never survive.
- */
+/* Simulate losing the chain hold during response delivery. The temporary
+ * callback hold still makes lineIsAlive() true until the dispatch exit. */
 static void killLineOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
     lineReuseBuffer(l, buf);
-    l->alive = false;
+    twfRequire(l->is_packet_line && l->lifetime_holds == 2, "expected chain and delivery holds");
+    --l->lifetime_holds;
+}
+
+static void destroyLineOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard t;
+    lineReuseBuffer(l, buf);
+    lineDestroy(l);
+    _Exit(kTosChildReturned); // A later failure in leaveLine() would hide a missing destruction guard.
+}
+
+static void directPacketDeliveryBody(void *argument)
+{
+    const TunnelFlowRoutinePayload *callback = argument;
+    testerserver_fixture_t          fixture;
+    fixtureSetup(&fixture, true, false);
+    twfRequirePacketHold(fixture.line);
+    fixture.prev->fnPayloadD = *callback;
+    sbuf_t *buf              = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture.line));
+    sbufSetLength(buf, 1);
+    sbufGetMutablePtr(buf)[0] = 0;
+    // No outer TesterServer life check. Only the dispatch guard can catch the lost chain hold.
+    tunnelPrevDownStreamPayload(fixture.tester, fixture.line, buf);
 }
 
 static void packetLineDeathBody(void *argument)
@@ -889,6 +921,11 @@ static void casePacketLineDeathAborts(void)
 
     tosResetProcessApi(true);
     tosRequireChildExit("the packet-line-death invariant", packetLineDeathBody, NULL, kTosChildDirectAbort);
+    TunnelFlowRoutinePayload callback = killLineOnPayload;
+    tosRequireChildExit("the packet dispatch exit guard", directPacketDeliveryBody, &callback, kTosChildDirectAbort);
+    callback = destroyLineOnPayload;
+    tosRequireChildExit(
+        "packet destruction during delivery", directPacketDeliveryBody, &callback, kTosChildDirectAbort);
 
     tosResetProcessApi(true);
 }
@@ -935,7 +972,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterServer state behind");
-        twfRequire(lineIsAlive(line), "packet worker Stop destroyed the chain-owned packet line");
+        twfRequirePacketHold(line);
 
         /* A terminal packet flow can retain scalar progress after its stream
          * has already been settled. Stop must still invoke the full
@@ -1228,7 +1265,8 @@ int main(void)
     casePacketFailureDuringResponse();
     caseBorrowedResponseScheduleRefusalFinishesOwner();
     caseBorrowedDelayedSplitRefusalFinishesOwner();
-    caseDefaultStreamResponseTurns();
+    caseDefaultStreamResponseTurns(false);
+    caseDefaultStreamResponseTurns(true);
     caseBorrowedFinishOnFinalResponse();
     caseBorrowedSplitResumePreservesDelay();
     caseBorrowedSplitBurstAcrossYield();

@@ -324,7 +324,7 @@ void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packets
     // Est on the packet line can cause a final write to this carrier.
     // Keep an existing hold published through transient Resume, Pause pairs.
     const bool admitted =
-        tunnelAfterLinkedFeedback(ls->line, packet_line, &ls->resume_feedback, releasePacketSource, t);
+        tunnelAfterLinkedPayload(packet_line, ls->line, true, &ls->resume_feedback, releasePacketSource, t);
     discard admitted; // Worker Stop owns the still-paused source after quiescence.
 }
 

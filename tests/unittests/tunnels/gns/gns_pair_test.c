@@ -1299,6 +1299,8 @@ int main(void)
         TEST_RUN_CASE(caseIncompatibleOffers);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
+        TEST_RUN_CASE(caseParkedCarrier);
+        TEST_RUN_CASE(caseParkedService);
         TEST_RUN_CASE(caseTransferAndOwnership);
         TEST_RUN_CASE(caseClientStartupPressure);
         TEST_RUN_CASE(caseClientStartupInterrupted);

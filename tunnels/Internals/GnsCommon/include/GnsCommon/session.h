@@ -43,6 +43,9 @@ typedef struct gns_session_config_s
 
 typedef struct gns_session_callbacks_s
 {
+    /* The endpoint checks its destination before taking a staged buffer.
+     * Terminal output borrows that buffer only to check capacity. */
+    bool (*ready)(void *user, bool wire, unsigned sent, const sbuf_t *terminal);
     /* emit and payload transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -62,6 +65,8 @@ void           gnsSessionRetain(gns_session_t *session);
 void           gnsSessionRelease(gns_session_t *session);
 /* Start after the neighbouring Init has safely returned. Nothing is emitted before it. */
 void gnsSessionStart(gns_session_t *session);
+/* Continue a staged batch after a deferred or blocked output. */
+void gnsSessionContinue(void *session);
 /* Send takes ownership of application bytes. They are dropped after AppFinish, and by a server that has no
  * connection yet: its application starts with the connected callback. */
 void gnsSessionSend(gns_session_t *session, sbuf_t *payload);

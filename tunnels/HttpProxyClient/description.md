@@ -185,7 +185,8 @@ any body mode other than `fixed` is invalid.
 
 Origin DNS uses the async DNS service timeout/retry policy. Client idle accounting
 starts at core Init after origin DNS, so `idle-timeout-ms` excludes that wait but
-includes subsequent proxy DNS, connection and handshake waiting.
+includes subsequent proxy DNS, connection and handshake waiting. An upload
+waiting for CONNECT acceptance cannot refresh any of these deadlines.
 
 Timeouts accept integers 1–2147483647 milliseconds; zero does not disable them.
 Paused time counts, and expiry closes the line. HTTP mode cannot specify
@@ -354,14 +355,12 @@ packets or the application's writes.
 response.** WaterWall's `Finish` closes the exchange in both directions.
 A finite upload that needs a later response must use a known length.
 
-When the source sends `Finish`, HttpProxyClient may send `0\r\n\r\n` to terminate
-the chunked request. This happens only if the request header has already been
-sent, no older upload buffers or active chunk remain, normal dispatch is still
-allowed, and the response has not already completed. Advisory Pause does not
-suppress this terminal chunk.
-The node then clears its state and forwards `Finish` without waiting for a
-response. An incomplete upload with older pending work is
-closed without a terminal chunk, and final-byte delivery is not guaranteed.
+HttpProxyClient submits each chunk's body and trailing CRLF in two
+consecutive writes before it can process the source's `Finish`. If the
+response is still incomplete and the worker is accepting work, the client
+submits `0\r\n\r\n` after the earlier chunks, even during advisory Pause.
+It then clears its state and forwards `Finish` without waiting for a
+response. Delivery of the final bytes is not guaranteed.
 
 A terminal HTTP chunk can mark the request end without closing TCP. The
 limitation here is the absence of a separate WaterWall signal for “upload
@@ -380,15 +379,16 @@ even during advisory Pause. The header can reach the transport before the
 source receives feedback from `Init`. Each transport `Est`, including repeats,
 passes to the source independently of the proxy's acceptance decision.
 
-CONNECT holds application data until a successful final response, then relays
-opaque bytes. HTTP mode can send its body immediately after the request header
-and receive a response while uploading. Source pressure combines the latest
-next-side Pause/Resume with startup, CONNECT acceptance and active/pending upload
-holds. A CONNECT backlog drains in order on the owner worker. The source
-receives Resume only after the last write's feedback and both holds clear.
-Duplicate transport notifications pass through when no local hold remains.
-Advisory Pause still permits ready headers, admitted uploads and chunk suffixes.
-Receive-pressure notifications toward the next side continue to pass through.
+CONNECT pauses its source at startup. The dispatcher holds in-flight uploads
+until a successful final response and a writable path. A new Pause during
+replay stops the next upload. The source resumes after the last write's
+feedback and both holds clear. If the source closes, ready uploads go first
+and any still-blocked suffix is discarded.
+
+HTTP mode sends its body immediately after the request header and can receive
+a response while uploading. The current chunk and its suffix stay together
+through Pause. After startup, pressure signals pass through in both directions,
+including duplicates.
 
 Both modes remain active for the lifetime of the line: CONNECT retains its
 configured idle deadline after negotiation, and HTTP mode also retains body
@@ -432,18 +432,14 @@ ordinary reads by default and handles both ordinary and splice input in all
 phases. Adding TlsClient disables splice for the chain. Splice support does not
 guarantee zero-copy on every delivery.
 
-With local origin DNS, the internal DomainResolver retains early input in its
-separate FIFO: 2 MiB logical bytes and 2 MiB allocation charge, without a separate
-1,024-entry cap. It preserves ordinary and pipe-backed buffers, including resident
-prefixes. Resolver and client limits apply to separate stages, not one aggregate
-connection-memory budget.
+Origin DNS and CONNECT share the line's upstream dispatcher allowance of
+**2 MiB of payload** and **8 MiB of storage charge**. The downstream direction
+has its own allowance for replies. Charge includes capacity, padding and
+buffer overhead. Ordinary buffers and private pipes retain their order.
 
-Each delivered input is limited to **2 MiB**. Necessary retained input in each
-direction shares limits of **2 MiB logical bytes**, **2 MiB queue-capacity
-charge**, and **1,024 entries**. Allocation charge includes padding and buffer
-overhead, so retention can be refused before reaching the logical byte limit.
-Overflow closes the line. These limits bound individual deliveries and pending
-storage, not the total size of a streaming body.
+Each input delivered to the client is limited to **2 MiB**. A response buffer
+that needs parsing must also fit 2 MiB of queue charge after materialization.
+Overflow closes the affected line. Streaming bodies can span many deliveries.
 
 Parser limits also include an 8192-byte start line, 128 header fields, a 1024-byte
 chunk-size/extension line, and a 16384-byte/64-field trailer section. Header and

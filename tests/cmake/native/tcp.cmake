@@ -18,13 +18,11 @@ if(TARGET ww)
 endif()
 
 if(LINUX AND TARGET TcpAdapterCommon)
-  waterwall_add_native_executable(adapter_write_queue_test SUPPORT
-    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcp/adapter_write_queue_test.c
-      ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_budget.c
-      ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c
+  waterwall_add_native_executable(tcp_write_queue_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcp/tcp_write_queue_test.c
     LIBRARIES TcpAdapterCommon ww)
-  target_link_options(adapter_write_queue_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  add_waterwall_unit_test(waterwall.adapter_write_queue_unit adapter_write_queue_test
+  target_link_options(tcp_write_queue_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=connect" "-Wl,--wrap=send")
+  add_waterwall_unit_test(waterwall.tcp_write_queue_unit tcp_write_queue_test
     "unit;tunnels;tcp;buffers;splice;lifetime")
 endif()
 
@@ -33,9 +31,8 @@ if(LINUX)
     if(TARGET Tcp${tcp_side})
       string(TOLOWER "${tcp_side}" tcp_side_lower)
       set(tcp_pause_target "tcp${tcp_side_lower}_pause_close_test")
-      waterwall_add_native_executable(${tcp_pause_target} SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcp/tcp_adapter_pause_close_test.c
-        ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_budget.c
-        ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c)
+      waterwall_add_native_executable(${tcp_pause_target}
+        SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcp/tcp_adapter_pause_close_test.c)
       if(tcp_side STREQUAL "Listener")
         target_compile_definitions(${tcp_pause_target} PRIVATE TCP_PAUSE_TEST_LISTENER=1)
         target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=socketacceptresultDestroy" "-Wl,--wrap=wioRead")

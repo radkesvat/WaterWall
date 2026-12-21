@@ -2901,6 +2901,13 @@ static void testControllerBandwidth(void)
     disconnect(0);
     authTestControllerBandwidthCases(clients[0], pump);
     teardown();
+    // Closing owner-loop admission and draining dispatch are independent
+    // shutdown boundaries. Each case needs its own live worker.
+    setup(1);
+    start(0);
+    disconnect(0);
+    authTestControllerContinuationRefused(clients[0]);
+    teardown();
     const uint32_t multipliers[] = {500, 2000};
     for (size_t i = 0; i < sizeof(multipliers) / sizeof(multipliers[0]); ++i)
     {

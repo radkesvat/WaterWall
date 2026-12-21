@@ -465,17 +465,21 @@ typedef struct
 static void observeCloseObligation(wio_t *io)
 {
     close_obligation_t *trace = wioGetContext(io);
-    require(trace->controls == 2 && ! trace->notifying && ! wloopCurrentThreadInNormalCallback(io->loop),
-            "close interrupted a control batch or nested a callback");
-    trace->notifying = true;
+    require(trace->controls == 1 && ! wloopCurrentThreadInNormalCallback(io->loop) && wioIsClosed(io) &&
+                wioExists(io->loop, io->fd),
+            "close missed its control callback or lost its descriptor");
     if (trace->notifications++ == 0)
     {
         require(io == trace->first, "wrong first terminal WIO");
-        wioFree(trace->second);
+        trace->notifying    = true;
+        const int second_fd = wioGetFD(trace->second);
+        wioClose(trace->second);
+        trace->notifying = false;
+        require(trace->notifications == 2 && ! wioExists(io->loop, second_fd) && wioExists(io->loop, io->fd),
+                "nested close did not release only the second descriptor");
     }
     else
-        require(io == trace->second && trace->notifications == 2, "wrong cascaded terminal WIO");
-    trace->notifying = false;
+        require(trace->notifying && io == trace->second && trace->notifications == 2, "wrong cascaded terminal WIO");
 }
 
 static void closeInControl(wevent_t *ev)
@@ -483,8 +487,8 @@ static void closeInControl(wevent_t *ev)
     close_obligation_t *trace = weventGetUserdata(ev);
     require(! wloopCurrentThreadInNormalCallback(ev->loop), "control retained normal authority");
     if (trace->controls++ == 0)
-        wioFree(trace->first);
-    require(trace->notifications == 0, "close interrupted a control callback");
+        wioClose(trace->first);
+    require(trace->notifications == 2, "control cleanup did not close both sockets synchronously");
 }
 
 static void postCloseObligation(wloop_t *loop, close_obligation_t *trace)
@@ -510,7 +514,7 @@ static void testUnpolledControlClose(env_t *env)
     close_obligation_t trace = {0};
     postCloseObligation(runner.loop, &trace);
     runnerDestroy(&runner);
-    require(trace.notifications == 2 && countOpenDescriptors() == descriptors_before,
+    require(trace.controls == 2 && trace.notifications == 2 && countOpenDescriptors() == descriptors_before,
             "destruction lost mandatory close obligations");
 }
 
@@ -536,7 +540,8 @@ static void testClosingWakeReaderInvalidatesWriter(env_t *env)
     runnerStart(&runner);
     require(waitForFlag(&runner.finished, 2000), "the owner kept polling after losing the wake reader");
     runnerJoin(&runner);
-    require(trace.notifications == 2, "backend failure lost the control batch close obligations");
+    require(trace.controls == 2 && trace.notifications == 2,
+            "backend failure lost the control batch close obligations");
     require(runner.result == kWLoopRunErrorBackend, "permanent wake loss did not report a backend failure");
     require(fcntl(read_fd, F_GETFD) == -1 && errno == EBADF && fcntl(write_fd, F_GETFD) == -1 && errno == EBADF,
             "closing the wake reader retained a descriptor");

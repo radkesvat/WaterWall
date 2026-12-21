@@ -1,7 +1,7 @@
 #include "MuxCommon/reactive/pressure.h"
 
 void muxPressureReactiveAdmit(mux_pressure_t *p, mux_pressure_reactive_t *reactive, mux_cid_t cid, uint8_t flag,
-                              bool direct, const buffer_queue_t *queue, size_t wire_bytes, bool opening)
+                              bool direct, const buffer_queue_t *queue, size_t payload)
 {
     if (! direct)
     {
@@ -11,11 +11,6 @@ void muxPressureReactiveAdmit(mux_pressure_t *p, mux_pressure_reactive_t *reacti
     }
     if (flag == kMuxFlagData)
     {
-        /* Ordinary aggregates have maximum-size DATA frames except the
-         * final one. Compute the body sum without touching a splice body. */
-        const size_t data    = wire_bytes - (opening ? kMuxFrameLength : 0);
-        const size_t frames  = 1 + (data - 1) / kMuxMaxBufferedFrameLength;
-        const size_t payload = data - frames * kMuxFrameLength;
         reactive->committed += payload;
         muxPressureCommit(p, payload);
     }

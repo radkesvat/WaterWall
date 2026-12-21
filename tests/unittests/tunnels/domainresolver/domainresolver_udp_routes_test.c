@@ -279,7 +279,13 @@ static void testFixedRoute(bool cancel)
                        bufferqueueGetEntryCount(&ls->pending) == 1,
                    "connector Est did not leave the datagram with the resolver until feedback settled");
         setRoute(line, "127.0.0.10", 20010);
+        tunnel_t *receiver = source->next->next;
+        tunnelBlockUpstreamPayload(receiver, line);
         discard wloopProcessEvents(env.loop, 0);
+        twfRequire(route_write_count == 0 && ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 1 &&
+                       ! tunnelPayloadPending(line, true),
+                   "resolver handed off a datagram while its receiving slot was blocked");
+        tunnelUnblockUpstreamPayload(receiver, line);
         twfRequire(route_write_count == 1 && route_bytes[0] == 'B' && route_addresses[0] == htonl(0x7f000001U) &&
                        route_ports[0] == 20001,
                    "delayed connector used the restored route instead of its selected peer");

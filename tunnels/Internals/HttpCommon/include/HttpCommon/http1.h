@@ -4,7 +4,9 @@
 
 enum
 {
-    kHttp1MaxHeaderBytes = 64 * 1024
+    kHttp1MaxHeaderBytes = 64 * 1024,
+    kHttp1ChunkPrefix    = 10, // Eight hex digits and CRLF
+    kHttp1ChunkBody      = 16 * 1024 - kHttp1ChunkPrefix - 2
 };
 
 typedef struct http1_header_s
@@ -28,3 +30,8 @@ bool           httpParseContentLength(const char *value, int64_t *out);
 bool           httpShouldSkipUpgradeExtraHeader(const char *name);
 bool           httpValidateRequiredHeaders(const char *headers, const cJSON *required);
 void           httpBuildWebSocketAccept(const char *key, char *out, size_t out_cap);
+
+/* Take a complete HTTP/1 chunk including both delimiters. Publish any
+ * suffix before handing the result off. Clients keep the 16 KiB wire cap.
+ * A server can prepend to a larger ready body within one handoff. */
+sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bool client);

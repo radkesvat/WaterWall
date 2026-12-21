@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_stream.h"
 
 /* Shared request/response progress. Callers retain the session; pumping
  * serializes reentry while each callback publishes its own direction first. */
@@ -13,7 +14,7 @@ void hpsSchedulePump(hps_session_t *s)
 
 /* Each backlog write and the last pressure release need feedback from
  * both lines. A child Init can queue a refusal or Pause across a yield. */
-bool hpsCanDrain(hps_session_t *s)
+static bool hpsCanDrain(hps_session_t *s)
 {
     if (! hpsIsActive(s) || (s->child && ! lineCanStartWork(s->child, s->t)))
         return false;
@@ -32,6 +33,20 @@ bool hpsCanDrain(hps_session_t *s)
         return false;
     }
     return true;
+}
+
+bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
+{
+    if (! hpsCanDrain(s))
+        return false;
+    const bool up     = d == kHpsUpstream;
+    line_t    *target = up ? s->child : s->client;
+    if (target == NULL || ! tunnelPayloadPending(target, up))
+        return true;
+    /* A blocked upload must not prevent the response that releases it. */
+    if (! tunnelAfterPayload(target, up, &s->directions[d].writable, pumpReady, s))
+        hpsClose(s);
+    return false;
 }
 
 static void pumpReady(void *userdata)
@@ -168,7 +183,7 @@ void hpsUpdatePressure(hps_session_t *s)
             want = true;
         if (want == dir->read_paused || (d == kHpsDownstream && ! s->child))
             continue;
-        if (! want && ! hpsCanDrain(s))
+        if (! want && ! hpsCanWrite(s, d))
             continue;
         dir->read_paused = want;
         line_t *line     = d == kHpsUpstream ? s->client : s->child;
@@ -207,7 +222,7 @@ static bool flush(hps_session_t *s, hps_direction_t d)
     if (! dir->output || dir->paused || s->child_initializing || (d == kHpsUpstream && ! s->child))
         return false;
     /* A terminal error has no further work to gate on receiver feedback. */
-    if (s->phase != kHpsError && ! hpsCanDrain(s))
+    if (s->phase != kHpsError && ! hpsCanWrite(s, d))
         return false;
     sbuf_t *b   = dir->output;
     dir->output = NULL;
@@ -261,11 +276,10 @@ static bool drainRaw(hps_session_t *s, hps_direction_t d)
     /* Raw bytes need no working copy. Drain older working input first, then
      * hand off the charged remainder even if the other direction fills P. */
     sbuf_t **slot = dir->input ? &dir->input : &dir->deferred;
-    if (! *slot || ! hpsCanDrain(s))
+    if (! *slot || ! hpsCanWrite(s, d))
         return false;
-    sbuf_t *b = *slot;
-    *slot     = NULL;
-    hpsDeliverPayload(s, d, b);
+    const bool up = d == kHpsUpstream;
+    hpsDeliverPayload(s, d, tunnelTakeStreamPiece(up ? s->child : s->client, up, slot));
     return true;
 }
 
@@ -289,11 +303,17 @@ void hpsPump(hps_session_t *s)
         return;
     }
     s->pumping = true;
+    unsigned steps = 64;
     do
     {
         s->again = false;
         if (s->phase == kHpsClosed || hpsSettings(s)->workers[lineGetWID(s->client)].quiescing)
             break;
+        if (steps-- == 0)
+        {
+            hpsSchedulePump(s);
+            break;
+        }
         if (admitDeferred(s, kHpsDownstream))
             s->again = true;
         if (s->phase == kHpsClosed)

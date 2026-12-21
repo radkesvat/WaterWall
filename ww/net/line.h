@@ -34,10 +34,10 @@ static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools,
     line_t *l = genericpoolGetItem(pools[current]);
 
     *l = (line_t) {
-        .refc  = 1,
-        .wid   = wid,
-        .alive = true,
-        .pools = pools,
+        .refc           = 1,
+        .wid            = wid,
+        .lifetime_holds = 1,
+        .pools          = pools,
 
         // Port setters need a default address family.
         .routing_context.src_ctx.ip_address.type  = IPADDR_TYPE_V4,
@@ -80,89 +80,77 @@ static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
     return line;
 }
 
-/**
- * @brief Checks if the line is alive.
- *
- * @param line Pointer to the line.
- * @return true If the line is alive.
- * @return false If the line is not alive.
- */
-static inline bool lineIsAlive(const line_t *const line)
+/* Logical lifetime belongs to the owner. Other callers need exclusive
+ * access, including the final releaser after acquiring teardown writes. */
+static inline bool lineHasParticipants(const line_t *line)
 {
-    return line->alive;
+    for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
+        if (line->attached_tunnels_mask[i] != 0)
+            return true;
+    return false;
 }
 
-/* Independent work requires an active protocol. A slot can still owe
- * forwarding after its protocol has ended. Check for pending cleanup
- * or a received Finish only on lines with a retirement in progress. */
+static inline bool lineIsAlive(const line_t *line)
+{
+    return line->lifetime_holds != 0 || lineHasParticipants(line);
+}
+
+/* Independent work requires an active protocol. A received Finish or local
+ * cleanup can still own an attached slot. Each active callback holds the
+ * line and each queued cleanup has a pending entry until it starts. */
 static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
 {
-    if (! line->alive || line->aborting)
+    if (line->aborting)
         return false;
-    if (line->dispatch_owner != NULL)
-        return t != NULL && lineTunnelIsAttached(line, t) && tunnelIsActiveForLine(t, line) &&
-               (! line->has_retiring_slots || ! t->line_ops->retiring(line, t));
-    return ! line->is_packet_line || t == NULL || tunnelIsActiveForLine(t, line);
+    if (line->creator != NULL)
+    {
+        if (t == NULL || ! lineTunnelIsAttached(line, t) || ! tunnelIsActiveForLine(t, line))
+            return false;
+        if (line->lifetime_holds == 0 && linePendingDispatchCount(line) == 0)
+            return true;
+        return ! t->line_ops->retiring(line, t);
+    }
+    return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsActiveForLine(t, line));
 }
 
-/**
- * @brief Acquire one physical line reference.
- *
- * A line reference keeps the underlying allocation memory present, but does
- * not lock line contents, grant cross-thread access, or keep the line logically
- * alive across callbacks.
- *
- * @param line Pointer to the line.
- */
-static inline void lineRef(line_t *const line)
+/* The caller must protect the allocation through this increment, e.g.
+ * under a registry lock. A foreign caller cannot read owner-local state,
+ * even in assertions. This reference grants no permission to start work. */
+static inline void lineRetainAllocation(line_t *line)
 {
-    assert(line->alive);
-    if (UNLIKELY(! line->alive))
+    const uint32_t previous = atomicIncU32Relaxed(&line->refc);
+    if (UNLIKELY(previous == 0 || previous == LINE_REFC_MAX))
+    {
+        printError("lineRetainAllocation: zero or overflowing line reference count");
+        abortProgramNow(1);
+    }
+}
+
+/* Only the owner or a caller with exclusive access may check logical life.
+ * A reference keeps the allocation present across callbacks, even after close. */
+static inline void lineRef(line_t *line)
+{
+    if (UNLIKELY(! lineIsAlive(line)))
     {
         printError("lineRef: attempted to reference a dead line");
         abortProgramNow(1);
     }
-
-    const uint32_t previous = atomicIncU32Relaxed(&line->refc);
-    if (UNLIKELY(previous == 0 || previous == LINE_REFC_MAX))
-    {
-        printError("lineRef: attempted to reference a dead line or line reference count overflow");
-        abortProgramNow(1);
-    }
+    lineRetainAllocation(line);
 }
 
 /**
  * @brief Release one physical line reference.
  *
- * A final release reclaims the allocation only after lineDestroy() has marked
- * the line logically dead. Releasing a live line to zero is a fatal contract
- * violation. The acquire-release decrement publishes teardown writes to the
- * final releaser, which may run on a different thread.
+ * A final release reclaims the allocation only after logical death.
+ * Releasing a live line to zero is a fatal contract violation. The
+ * acquire-release decrement publishes teardown writes to the final releaser,
+ * which may run on a different thread.
  */
 void lineUnref(line_t *line);
-void lineValidateDispatchRelease(const line_t *line);
 
-/**
- * @brief Mark the line logically dead and release its creator reference.
- *
- * Only the dispatcher releases the creator reference of a normal flow.
- * Raw, unpublished allocations can be discarded without entering dispatch.
- * Only chain teardown releases persistent packet lines.
- *
- * @param l Pointer to the line.
- */
-static inline void lineDestroy(line_t *const l)
-{
-    assert(l->alive);
-    if (UNLIKELY(! l->alive))
-    {
-        printError("lineDestroy: duplicate line destruction or line is not alive");
-        abortProgramNow(1);
-    }
-    lineValidateDispatchRelease(l);
-    l->alive = false;
-    lineUnref(l);
-}
+/* Discard a raw allocation or release a worker packet line at chain teardown.
+ * Only the dispatcher releases the initial reference of a registered line. */
+void lineDestroy(line_t *line);
 
 /**
  * @brief Adds authenticated user marker(s) to the line.
@@ -432,7 +420,7 @@ static inline bool lineIsEstablished(const line_t *const line)
 
 static inline void lineMarkFallback(line_t *line)
 {
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     line->fallback_mode = true;
 }
 
@@ -446,13 +434,13 @@ static inline bool lineIsFallback(const line_t *line)
  * or clear it when retiring the fallback branch. */
 static inline void lineMarkPeerWriteShutdown(line_t *line)
 {
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     line->peer_write_shutdown = true;
 }
 
 static inline void lineClearPeerWriteShutdown(line_t *line)
 {
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     line->peer_write_shutdown = false;
 }
 
@@ -471,13 +459,13 @@ static inline bool lineHasPeerWriteShutdown(const line_t *line)
  */
 static inline void linePreferOrdinaryReadUpstream(line_t *line)
 {
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     line->prefer_ordinary_read_u = true;
 }
 
 static inline void linePreferOrdinaryReadDownstream(line_t *line)
 {
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     line->prefer_ordinary_read_d = true;
 }
 
@@ -591,8 +579,8 @@ typedef void (*LineDnsResolveFn)(tunnel_t *t, line_t *l, void *userdata, int sta
  * Submission is allowed from any thread only while the caller holds an
  * independently synchronized live handle which prevents logical destruction
  * and final reclamation until this function acquires its own reference. A raw
- * pointer, or a physical reference without a logical-life gate, is not enough
- * to race lineDestroy(). The task always executes on the immutable owner WID
+ * pointer or a physical reference alone cannot prevent close.
+ * The task always executes on the immutable owner WID
  * and is force-queued. Death, forced cleanup or retirement of the task's
  * participant cancels delivery. A later sibling/independent-leg
  * notification needs its own still-valid association after the original close.

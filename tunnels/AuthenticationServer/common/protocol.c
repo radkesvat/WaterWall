@@ -168,11 +168,13 @@ static void responseWake(void *userdata)
 
 static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->response_wake))
+    if (wloopDeferPending(&ls->response_wake) || tunnelFeedbackPending(&ls->response_delivery))
         return true;
     ls->response_line   = l;
     ls->response_tunnel = t;
-    if (wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseWake, ls))
+    if (tunnelPayloadPending(l, false) && ! tunnelDispatchHasFeedback(l)
+            ? tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls)
+            : wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseWake, ls))
         return true;
     authenticationserverCloseLine(t, l, ls, "could not resume response delivery");
     return false;
@@ -186,25 +188,26 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
     }
     /* A new unpaused response can make its first submission in the
      * request frame. A backlog must observe feedback before each chunk. */
+    unsigned remaining_chunks = kTunnelPayloadHandoff / kAuthenticationServerOutputChunkSize;
     for (;;)
     {
         if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
         /* A new response may submit one chunk in the request's turn.
          * Resume and subsequent chunks require a fresh feedback boundary. */
-        if (! fresh && ! tunnelDispatchCanStartBatch(l))
+        if (tunnelPayloadPending(l, false) || (! fresh && ! tunnelDispatchCanStartBatch(l)))
             return waitForResponseTurn(t, l, ls);
         settleResponse(ls);
-        if (ls->response_paused)
+        if (ls->response_paused || (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0))
             return true;
+        if (remaining_chunks == 0)
+            return waitForResponseTurn(t, l, ls);
+        --remaining_chunks;
         fresh = false;
         if (ls->active_response == NULL)
         {
             ls->active_response = bufferqueuePopFrontReserved(&ls->response_queue, &ls->active_response_cost);
-            if (ls->active_response == NULL)
-            {
-                break;
-            }
+            assert(ls->active_response != NULL);
         }
         sbuf_t        *backing   = ls->active_response;
         const uint32_t remaining = sbufGetLength(backing);
@@ -245,7 +248,6 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             return false;
         ls->response_draining = false;
     }
-    return true;
 }
 
 bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
@@ -273,7 +275,7 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
 {
     /* A policy task can also start a response. Its last chunk stays
      * reserved across reverse feedback and pending dispatch work. */
-    if (! ls->response_draining && ! tunnelDispatchHasFeedback(l))
+    if (! ls->response_draining && ! tunnelDeliveryPending(l, false))
         settleResponse(ls);
     const bool fresh = ls->active_response == NULL && ls->active_response_cost.budget == NULL &&
                        bufferqueueGetEntryCount(&ls->response_queue) == 0;

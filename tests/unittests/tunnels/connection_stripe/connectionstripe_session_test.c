@@ -780,6 +780,90 @@ static void caseReceiveWindow(bool upload)
     teardown();
 }
 
+static void caseBlockedApplication(bool upload)
+{
+    twfSetCase("a blocked application handoff earns no WINDOW and leaves reverse DATA eligible");
+    setup(2);
+    start(SIZE_MAX);
+    const unsigned pauses   = upload ? f.app_pauses : f.backend_pauses;
+    const unsigned resumes  = upload ? f.app_resumes : f.backend_resumes;
+    const size_t   controls = upload ? f.lanes[0].download_bytes : f.lanes[0].upload_bytes;
+    if (upload)
+        tunnelBlockUpstreamPayload(f.backend, f.server_main);
+    else
+        tunnelBlockDownstreamPayload(f.application, f.client_main);
+    sendPattern(upload, kTestWindow + 19, 51);
+    pump(SIZE_MAX);
+    twfRequire(! (upload ? f.upload_length : f.download_length) &&
+                   (upload ? f.lanes[0].download_bytes : f.lanes[0].upload_bytes) == controls &&
+                   (upload ? f.app_pauses : f.backend_pauses) == pauses + 1 &&
+                   (upload ? f.app_resumes : f.backend_resumes) == resumes,
+               "a parked application delivery returned credit or released its producer");
+    sendPattern(! upload, 29, 86);
+    pump(SIZE_MAX);
+    requirePattern(! upload, 29, 86);
+    if (upload)
+        tunnelUnblockUpstreamPayload(f.backend, f.server_main);
+    else
+        tunnelUnblockDownstreamPayload(f.application, f.client_main);
+    pump(SIZE_MAX);
+    requirePattern(upload, kTestWindow + 19, 51);
+    twfRequire((upload ? f.app_resumes : f.backend_resumes) == resumes + 1,
+               "application delivery failed to restore WINDOW");
+    teardown();
+}
+
+static void caseBlockedReceiveWindow(bool byte_limit)
+{
+    twfSetCase("a parked record cannot enlarge the advertised receive window");
+    setup(1);
+    start(SIZE_MAX);
+    tunnelBlockUpstreamPayload(f.backend, f.server_main);
+    sendPattern(true, 1, 21);
+    pump(SIZE_MAX);
+    twfRequire(! f.upload_length && tunnelPayloadPending(f.server_main, true), "first record was not parked");
+    sendPattern(true, 1, 24);
+    ownerTurn();
+    wire_piece_t *data = f.lanes[0].upload.head;
+    twfRequire(data && data->bytes[0] == kStripeData, "fixture did not capture the next record");
+    // Each gap is representable. Neither the first byte nor its record
+    // slot has returned to the sender's advertised allowance.
+    PUT_BE64(data->bytes + 8, byte_limit ? kTestWindow : kStripeFrameWindow);
+    PUT_BE64(data->bytes + 16, byte_limit ? 1 + kTestWindow / kStripeMaxFrame : kStripeFrameWindow);
+    pump(SIZE_MAX);
+    twfRequire(! f.upload_length && ! lineIsAlive(f.client_main) && ! lineIsAlive(f.server_main),
+               "the receive window advanced while its first delivery was parked");
+    teardown();
+}
+
+static void caseBlockedLane(unsigned count, bool cancel)
+{
+    twfSetCase("a blocked member holds only its own record while other lanes stay writable");
+    setup(count);
+    start(SIZE_MAX);
+    const unsigned pauses  = f.app_pauses;
+    const unsigned resumes = f.app_resumes;
+    tunnelBlockUpstreamPayload(f.client_transport, f.lanes[0].client);
+    // The fixture sends 32749 and 19 bytes. The last two records must
+    // both use the second member even after the cursor wraps.
+    sendPattern(true, 2 * kStripeMaxFrame, 44);
+    pump(SIZE_MAX);
+    twfRequire(f.lanes[0].upload_bytes == kStripeJoinSize && ! f.upload_length &&
+                   f.app_pauses == pauses + (count == 1) && f.app_resumes == resumes,
+               "parked record lost pressure or escaped before unblock");
+    if (count == 2)
+        twfRequire(f.lanes[1].upload_bytes == kStripeJoinSize + 2 * kStripeHeaderSize + kStripeMaxFrame,
+                   "a blocked transport prevented a healthy lane from taking later records");
+    if (! cancel)
+    {
+        tunnelUnblockUpstreamPayload(f.client_transport, f.lanes[0].client);
+        pump(SIZE_MAX);
+        requirePattern(true, 2 * kStripeMaxFrame, 44);
+        twfRequire(f.app_resumes == resumes + (count == 1), "blocked member lost its resume");
+    }
+    teardown();
+}
+
 static void caseResumePayload(bool upload, bool finish)
 {
     twfSetCase(upload ? "ConnectionStripe synchronous upload Resume drains without a later event"
@@ -1598,6 +1682,13 @@ static void caseRecordGapBoundaries(void)
 
 static void runCases(void)
 {
+    caseBlockedApplication(true);
+    caseBlockedApplication(false);
+    caseBlockedReceiveWindow(true);
+    caseBlockedReceiveWindow(false);
+    caseBlockedLane(1, false);
+    caseBlockedLane(2, false);
+    caseBlockedLane(1, true);
     caseDelayedTransportPressure(false);
     caseDelayedTransportPressure(true);
     caseStripeTimerRefused(true);

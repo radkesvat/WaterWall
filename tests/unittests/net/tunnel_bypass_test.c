@@ -5,11 +5,13 @@
  * Checks: default/explicit/context dispatch across all four mask words, consecutive boundary skips,
  * line isolation and reuse, normal Init chain identity, Init/Est directions, repeated Est, Pause/Resume, Finish,
  * packet publication and the certified packet enqueue boundary. Normal relays clear state once and stay in the
- * route until Finish. Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
+ * route until Finish. Isolated cases reject unbalanced holds and a replacement creator, even after death.
+ * Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
  */
 #include "wwapi.h"
 
 #include "fixtures/packet_workers.h"
+#include "wloop_internal.h"
 
 #if defined(OS_LINUX)
 #include <signal.h>
@@ -45,7 +47,7 @@ static void record(tunnel_t *t, line_t *line, unsigned event, bool upstream)
     require(line == expected_line, "dispatch changed the line");
     require(event == expected_event && upstream == expected_upstream, "dispatch changed the event or direction");
     if (line == transparent_line && event == kPayload)
-        require(line->dispatch_depth == kMaxChainLen - 1, "payload skipped a transparent forwarding frame");
+        require(line->lifetime_holds == kMaxChainLen - 1, "payload skipped a transparent forwarding frame");
     require(++deliveries == 1, "event was delivered more than once");
 }
 
@@ -113,6 +115,28 @@ static void requireAllEnabled(const line_t *line, const char *message)
 {
     for (size_t word = 0; word < ARRAY_SIZE(line->active_tunnels_mask); ++word)
         require(line->active_tunnels_mask[word] == UINT64_MAX, message);
+}
+
+static void requireOnlyCreator(line_t *line, tunnel_t **path, tunnel_t *owner)
+{
+    requireAllEnabled(line, "new line retained a disabled protocol");
+    for (unsigned i = 0; i < kMaxChainLen; ++i)
+        require(lineTunnelIsAttached(line, path[i]) == (path[i] == owner),
+                "fresh line attached an unexpected participant or lost its creator");
+}
+
+/* A full route would keep the first word nonzero and hide a short scan. */
+static void testSingleParticipant(tunnel_t **path)
+{
+    for (unsigned i = 0; i < kMaxChainLen; ++i)
+    {
+        line_t *line = twfObservedLine(path[i]);
+        requireOnlyCreator(line, path, path[i]);
+        require(lineHasParticipants(line) && lineIsAlive(line), "sole creator missed by participant scan");
+        tunnelCloseFrom(path[i], line, NULL);
+        require(! tunnelIsActiveForLine(path[i], line), "retired creator became fresh");
+        twfReleaseObservedLine(line);
+    }
 }
 
 static void requireOnlyBypassed(const line_t *line, tunnel_t **tunnels, const bool *bypassed)
@@ -204,6 +228,7 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
                     (up ? contextApplyOnTunnelU : contextApplyOnTunnelD)(&context, initial);
                 }
                 require(deliveries == 1, "event was not delivered");
+                twfRequirePacketHold(line);
             }
         }
     }
@@ -338,15 +363,15 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
                 events[event][up](path[up ? 0 : kMaxChainLen - 1], line);
             require(forwarding_visits == kMaxChainLen && deliveries == 1,
                     "full active path did not visit all 256 tunnels");
-            require(lineIsAlive(line), "full packet path unexpectedly destroyed its line");
+            twfRequirePacketHold(line);
             requireAllEnabled(line, "full active path disabled a tunnel");
             require(atomicLoadU32Relaxed(&line->refc) == 1, "full packet traversal leaked a reference");
         }
     }
     /* The creator is already attached. Drive all 255 receivers through
      * Init and verify every mask word clears on the return traversal. */
-    line_t *flow = lineCreateForTunnel(path[0], 0);
-    lineRef(flow);
+    line_t *flow = twfObservedLine(path[0]);
+    requireOnlyCreator(flow, path, path[0]);
     expected_line     = flow;
     expected_tunnel   = path[kMaxChainLen - 1];
     expected_event    = kInit;
@@ -355,7 +380,8 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
     deliveries        = 0;
     tunnelNextUpStreamInit(path[0], flow);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
-        require(lineTunnelIsAttached(flow, path[i]), "Init omitted a normal participant");
+        require(lineTunnelIsAttached(flow, path[i]) && tunnelIsActiveForLine(path[i], flow),
+                "Init failed to activate a normal participant");
     expected_tunnel   = path[0];
     expected_event    = kFin;
     expected_upstream = false;
@@ -365,8 +391,9 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
     require(! lineIsAlive(flow) && forwarding_visits == kMaxChainLen && deliveries == 1,
             "full normal close did not retire the chain");
     for (unsigned i = 0; i < kMaxChainLen; ++i)
-        require(! lineTunnelIsAttached(flow, path[i]), "Finish missed a mask word");
-    lineUnref(flow);
+        require(! lineTunnelIsAttached(flow, path[i]) && ! tunnelIsActiveForLine(path[i], flow),
+                "Finish left a live or fresh slot");
+    twfReleaseObservedLine(flow);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
         installRecorders(path[i]);
 }
@@ -459,7 +486,9 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
 
 static void releaseRelay(tunnel_t *t, line_t *line)
 {
-    require(line == transparent_line && ! lineCanStartWork(line, t), "cleanup ran with protocol admission open");
+    require(line == transparent_line && lineTunnelIsAttached(line, t) && tunnelIsActiveForLine(t, line) &&
+                ! lineCanStartWork(line, t),
+            "cleanup ran after retirement or with protocol admission open");
     uint8_t *state = lineGetState(line, t);
     if (t->lstate_size != 0)
     {
@@ -478,16 +507,6 @@ static void relayInit(tunnel_t *t, line_t *line)
         memorySet(lineGetState(line, t), 0xA5, t->lstate_size);
     tunnelNextUpStreamInit(t, line);
     tunnelMakeTransparent(t, line, releaseRelay);
-}
-
-static void requireReclaimed(line_t *line)
-{
-    require(! lineIsAlive(line) && linePendingDispatchCount(line) == 0 && atomicLoadU32Relaxed(&line->refc) == 1,
-            "terminal delivery retained the line or a queued reference");
-    generic_pool_t *pool = line->pools[0];
-    const size_t    used = genericpoolGetInUse(pool);
-    lineUnref(line);
-    require(genericpoolGetInUse(pool) + 1 == used, "last reference failed to reclaim one line");
 }
 
 static void testTransparentRoute(tunnel_t **path)
@@ -512,7 +531,7 @@ static void testTransparentRoute(tunnel_t **path)
 #endif
         previous = (uintptr_t) line;
         lineRef(line);
-        requireAllEnabled(line, "pooled normal line retained a disabled protocol");
+        requireOnlyCreator(line, path, owner);
         transparent_line  = line;
         expected_line     = line;
         expected_tunnel   = owner;
@@ -522,6 +541,13 @@ static void testTransparentRoute(tunnel_t **path)
         tunnelNextUpStreamInit(owner, line);
         require(deliveries == 1 && lineIsEstablished(line), "Est queued before transition missed the owner");
         require(relay_cleanups == kMaxChainLen - 2, "wrong relay cleanup count during Init");
+        // A companion of this route must not inherit its attachments or disabled protocols.
+        line_t *companion = twfObservedLine(tail);
+        requireOnlyCreator(companion, path, tail);
+        lineCopyContext(companion, line);
+        requireOnlyCreator(companion, path, tail);
+        tunnelCloseFrom(tail, companion, NULL);
+        twfReleaseObservedLine(companion);
         for (unsigned i = 1; i + 1 < kMaxChainLen; ++i)
         {
             tunnel_t *relay = path[i];
@@ -539,7 +565,7 @@ static void testTransparentRoute(tunnel_t **path)
             require(deliveries == 1, "transparent relay lost a repeated Est");
         }
         checkAdvisoryPauseResume(line, owner, tail);
-        require(linePendingDispatchCount(line) == 0 && line->dispatch_depth == 0, "line failed to go idle");
+        require(linePendingDispatchCount(line) == 0 && line->lifetime_holds == 0, "line failed to go idle");
 
         expected_line     = other;
         expected_tunnel   = path[1];
@@ -557,10 +583,10 @@ static void testTransparentRoute(tunnel_t **path)
         tunnelCloseFrom(up ? owner : tail, line, NULL);
         require(deliveries == 1 && relay_cleanups == kMaxChainLen - 2, "Finish lost a hop or repeated cleanup");
         for (unsigned i = 0; i < kMaxChainLen; ++i)
-            require(! lineTunnelIsAttached(line, path[i]) && ! tunnelIsTransparentForLine(path[i], line),
-                    "Finish left a live or transparent slot");
+            require(! lineTunnelIsAttached(line, path[i]) && ! tunnelIsActiveForLine(path[i], line),
+                    "Finish left an attachment or restored a protocol");
         transparent_line = NULL;
-        requireReclaimed(line);
+        twfReleaseObservedLine(line);
     }
     discard previous;
 
@@ -571,7 +597,7 @@ static void testTransparentRoute(tunnel_t **path)
     deliveries        = 0;
     tunnelCloseFrom(owner, other, NULL);
     require(deliveries == 1, "active companion lost its protocol Finish");
-    requireReclaimed(other);
+    twfReleaseObservedLine(other);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
         installRecorders(path[i]);
 }
@@ -626,7 +652,7 @@ static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t
         tunnelMakeTransparent(t, line, NULL);
         require(tunnelIsTransparentForLine(t, line), "clean slot could not become transparent");
         tunnelCloseFrom(t->prev, line, NULL);
-        requireReclaimed(line);
+        twfReleaseObservedLine(line);
         installRecorders(t);
     }
 }
@@ -718,9 +744,9 @@ static void testFinishQueuesCompanion(tunnel_t **path, line_t *line)
     tunnelCloseFrom(path[0], line, NULL);
     require(deliveries == 1 && lineCanStartWork(companion_line, path[1]), "queued Pause disturbed its own line");
     finishing_line = NULL;
-    requireReclaimed(line);
+    twfReleaseObservedLine(line);
     tunnelCloseFrom(path[1], companion_line, NULL);
-    requireReclaimed(companion_line);
+    twfReleaseObservedLine(companion_line);
     companion_line = NULL;
     installRecorders(path[1]);
     installRecorders(path[2]);
@@ -732,6 +758,122 @@ static void unexpectedDelivery(tunnel_t *t, line_t *line)
     discard t;
     discard line;
     _Exit(23);
+}
+
+static void attemptManagedDisposal(tunnel_t *owner, line_t *line)
+{
+    tunnelCloseFrom(owner, line, NULL);
+    // One temporary hold and no participants look like a raw allocation.
+    // The creator still identifies this as a managed lifetime.
+    if (line->creator != owner || lineHasParticipants(line) || line->lifetime_holds != 1)
+        _Exit(25);
+    lineDestroy(line);
+    _Exit(24);
+}
+
+static void loseTemporaryHold(tunnel_t *owner, line_t *line)
+{
+    if (line->lifetime_holds != 1 || ! lineTunnelIsAttached(line, owner))
+        _Exit(25);
+    // The creator is still attached, so a life check alone would miss this.
+    --line->lifetime_holds;
+}
+
+static void testTemporaryHoldGuards(tunnel_t *owner, line_t *line)
+{
+    require(lineCanStartWork(line, owner) && ! linePendingDispatchCount(line) && line->lifetime_holds == 0,
+            "hold tests need an eligible inline delivery");
+    const struct
+    {
+        uint16_t               holds;
+        TunnelFlowRoutinePause callback;
+        const char            *failure;
+    } cases[] = {
+        {0, attemptManagedDisposal, "raw disposal consumed the last managed frame"},
+        {0, loseTemporaryHold, "dispatch exit accepted a missing temporary hold"},
+        {UINT16_MAX, unexpectedDelivery, "hold overflow was not rejected before callback entry"},
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork temporary hold test");
+        if (child == 0)
+        {
+            owner->fnPauseD      = cases[i].callback;
+            line->lifetime_holds = cases[i].holds;
+            tunnelDownStreamPause(owner, line);
+            _Exit(24);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, cases[i].failure);
+    }
+}
+
+static void requireCreatorRejected(line_t *line, tunnel_t *unused, const char *message)
+{
+    require(! lineTunnelIsAttached(line, unused) && tunnelIsActiveForLine(unused, line),
+            "replacement must target a fresh slot");
+    pid_t child = fork();
+    require(child >= 0, "could not fork creator registration test");
+    if (child == 0)
+    {
+        const struct rlimit no_core = {0, 0};
+        discard             setrlimit(RLIMIT_CORE, &no_core);
+        lineRegisterCreator(line, unused);
+        _Exit(24);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, message);
+}
+
+static void closeOnPause(tunnel_t *owner, line_t *line)
+{
+    tunnelCloseFrom(owner, line, NULL);
+}
+
+static void testSelectedCreatorRetirement(void)
+{
+    tunnel_t *owner = tunnelCreate(NULL, 0, 0), *unused = tunnelCreate(NULL, 0, 0), *chosen = tunnelCreate(NULL, 0, 0);
+    require(owner && unused && chosen, "missing branch fixture");
+    tunnelBind(owner, unused);
+    tunnelBindDown(owner, chosen);
+    owner->fnPauseD       = closeOnPause;
+    chosen->fnInitU       = acceptInit;
+    chosen->fnFinU        = recordFinU;
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {owner, unused, chosen}, 3, false);
+    line_t         *line  = twfObservedLine(owner);
+    tunnelSelectUpStreamInit(owner, line, chosen);
+
+    // Keep the reverse Finish queued until the owner has returned from Pause.
+    wloopEnterOperation();
+    tunnelPrevDownStreamPause(chosen, line);
+    require(lineIsAlive(line) && line->creator == owner && line->lifetime_holds == 0 && line->selected_route != NULL &&
+                ! lineTunnelIsAttached(line, owner) && ! tunnelIsActiveForLine(owner, line) &&
+                lineCanStartWork(line, chosen) && linePendingDispatchCount(line) == 1 &&
+                atomicLoadU32Relaxed(&line->refc) == 3,
+            "creator retirement lost the surviving branch or released the route early");
+    requireCreatorRejected(line, unused, "a live line replaced its retired creator");
+    expected_line     = line;
+    expected_tunnel   = chosen;
+    expected_event    = kFin;
+    expected_upstream = true;
+    deliveries        = 0;
+    wloopLeaveOperation(getCurrentWorker()->loop);
+    require(deliveries == 1 && ! lineIsAlive(line) && line->creator == owner && line->selected_route == NULL &&
+                ! lineTunnelIsAttached(line, chosen) && ! tunnelIsActiveForLine(chosen, line),
+            "last branch Finish lost the creator identity or retained the route");
+    requireCreatorRejected(line, unused, "a dead line registered a new creator");
+    twfReleaseObservedLine(line);
+    // No remembered creator exists to reject registration after raw disposal.
+    line_t *raw = lineCreate(chain->line_pools, 0);
+    lineRef(raw);
+    lineDestroy(raw);
+    requireCreatorRejected(raw, unused, "creator registration revived a disposed allocation");
+    twfReleaseObservedLine(raw);
+    twfChainDestroy(chain);
+    tunnelDestroy(chosen);
+    tunnelDestroy(unused);
+    tunnelDestroy(owner);
 }
 
 static void attemptDownstreamInit(tunnel_t *t, line_t *line)
@@ -876,9 +1018,9 @@ static void testNormalDirections(tunnel_t **path, line_t *line)
     }
 }
 
-static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
+static void testPacketDispatchGuards(tunnel_t *t, line_t *packet)
 {
-    for (unsigned registered = 0; registered < 2; ++registered)
+    for (unsigned mode = 0; mode < 3; ++mode)
     {
         pid_t child = fork();
         require(child >= 0, "could not fork worker ownership test");
@@ -886,7 +1028,12 @@ static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
         {
             const struct rlimit no_core = {0, 0};
             discard             setrlimit(RLIMIT_CORE, &no_core);
-            if (registered)
+            if (mode == 2)
+            {
+                tunnelBlockUpstreamPayload(t, packet);
+                _Exit(24);
+            }
+            if (mode == 1)
                 testWorkerBindWID(1);
             else
                 testWorkerUnbindWID();
@@ -896,7 +1043,7 @@ static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
         }
         int status;
         require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
-                "foreign dispatch accessed the wrong worker or failed to reject the sender");
+                mode == 2 ? "packet line accepted a payload block" : "foreign dispatch accessed the wrong worker");
     }
 }
 #endif
@@ -908,6 +1055,7 @@ int main(void)
     twfPacketWorkersSetup(&workers);
 #if defined(OS_LINUX)
     testInitRejectsForeignChain();
+    testSelectedCreatorRetirement();
 #endif
 
     node_t          node  = {.type = (char *) "TestTunnel"};
@@ -937,6 +1085,7 @@ int main(void)
     for (unsigned i = 1; i < kMaxChainLen; ++i)
         tunnelBind(path[i - 1], path[i]);
     tunnel_chain_t *chain = twfChainCreateForWorkers(tunnels, ARRAY_SIZE(tunnels), true, ARRAY_SIZE(workers.pools));
+    testSingleParticipant(path);
     testFullActivePath(chain, path);
     testAdvisoryPauseResume(chain, path);
     testBoundaryDispatch(chain, tunnels, path);
@@ -952,6 +1101,7 @@ int main(void)
             "tunnel created a line with the wrong pool, worker or role");
     requireAllEnabled(line, "new line did not enable every tunnel");
 #if defined(OS_LINUX)
+    testTemporaryHoldGuards(path[0], line);
     testNormalDirections(path, line);
     testRetirementOwnership(path, line);
 #endif
@@ -961,7 +1111,7 @@ int main(void)
     // Use four still-active packet hops after all boundary bypasses.
     testPacketDispatch(chain, &path[ARRAY_SIZE(prefix)]);
 #if defined(OS_LINUX)
-    testDispatchRequiresOwner(path[0], tunnelchainGetWorkerPacketLine(chain, 0));
+    testPacketDispatchGuards(path[0], tunnelchainGetWorkerPacketLine(chain, 0));
 #endif
     twfChainDestroy(chain);
     for (unsigned i = 0; i < kMaxChainLen; ++i)

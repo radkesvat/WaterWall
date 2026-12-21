@@ -47,7 +47,8 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         }
 
         if (sent == kIpv4StreamTurnPackets || ! tunnelDispatchCanStartBatch(l) ||
-            (ping ? bufferqueueGetEntryCount(&ls->writer.pending) != 0 : ! tunnelDispatchCanStartBatch(packet_line)))
+            (ping ? bufferqueueGetEntryCount(&ls->writer.pending) != 0 || streamtopacketsWritePending(t, l)
+                  : ! tunnelDispatchCanStartBatch(packet_line)))
         {
             input->ready = packet;
             break;
@@ -93,10 +94,16 @@ static void streamtopacketsContinueInput(void *userdata)
     if (! lineCanStartWork(l, t))
         return;
 
+    streamtopackets_lstate_t       *ls = lineGetState(l, t);
+    const streamtopackets_tstate_t *ts = tunnelGetState(t);
+    if (ts->sensitive_mode && input->ready != NULL &&
+        streamtopacketsFrameMatchesFillByte(input->ready, kSensitivePingByte) &&
+        streamtopacketsWaitForWrite(t, l, &ls->writer.pong, streamtopacketsContinueInput, userdata))
+        return;
     // Reverse Finish waits for this deferred callback. A local close
     // exits immediately and cancels any future input continuation.
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    streamtopacketsDrainInput(t, l, packet_line, lineGetState(l, t));
+    streamtopacketsDrainInput(t, l, packet_line, ls);
 }
 
 void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)

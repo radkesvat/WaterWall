@@ -293,7 +293,7 @@ static void requireTcpTransparent(void)
 {
     /* A queued application drain waits for last-write pressure before
      * releasing its local hold and requesting transparent forwarding. */
-    if (wloopDeferPending(&((socks5client_lstate_t *) lineGetState(application, client))->wake))
+    if (wloopDeferPending(&env.worker.dispatch.wake))
         discard wloopProcessEvents(env.loop, 0);
     twfRequire(lineIsAlive(application) && tunnelIsTransparentForLine(client, application),
                "settled TCP client did not turn transparent");
@@ -458,7 +458,7 @@ static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
     const unsigned empty_entries = 2000;
     for (unsigned i = 0; i < empty_entries; ++i)
         deliver(NULL, 0);
-    sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(8U * 1024U * 1024U, 300));
+    sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(2U * 1024U * 1024U, 300));
     sbufSetLength(extra, 1);
     sbufWrite(extra, "X", 1);
     tunnelDownStreamPayload(client, control, extra);
@@ -475,7 +475,7 @@ static void queuedReplies(void)
         negotiate();
         prev->fnPayloadD = fillBacklog;
         nested_entries   = scenario ? 2048 : 1;
-        nested_bytes     = scenario ? 1 : 2U * 1024U * 1024U + 1;
+        nested_bytes     = scenario ? 1 : 2U * 1024U * 1024U - 1; // Leave room for the final X.
         uint8_t wire[sizeof(command_reply) + 1];
         memoryCopy(wire, command_reply, sizeof(command_reply));
         wire[sizeof(command_reply)] = 'A';
@@ -552,6 +552,30 @@ static void addressSplits(void)
         teardown();
     }
 }
+static void blockedUdpRelay(void)
+{
+    twfSetCase("a blocked SOCKS UDP relay keeps the ordered startup suffix with the application");
+    setup(false, true);
+    negotiate();
+    tunnelUpStreamPayload(client, application, bytes("A", 1));
+    tunnelUpStreamPayload(client, application, bytes("B", 1));
+    deliver(command_reply, sizeof(command_reply));
+    tunnelBlockUpstreamPayload(next, relay);
+    socks5client_lstate_t *ls = lineGetState(application, client);
+    for (unsigned i = 0; i < 3; ++i)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(up_length == 0 && ls->source_pause_sent && ! wloopDeferPending(&ls->wake) &&
+                   bufferqueueGetEntryCount(&ls->pending_up) != 0,
+               "UDP replay ran through a blocked relay");
+    tunnelUpStreamPayload(client, application, bytes("C", 1));
+    tunnelUnblockUpstreamPayload(next, relay);
+    discard wloopProcessEvents(env.loop, 0);
+    twfRequire(up_length == 33 && upstream[10] == 'A' && upstream[21] == 'B' && upstream[32] == 'C' &&
+                   ! ls->source_pause_sent,
+               "relay lost datagram ordering or the final Resume");
+    teardown();
+}
+
 static void udpWireVectors(void)
 {
     const uint8_t vectors[][19] = {{1, 192, 0, 2, 1, 0x12, 0x34},
@@ -884,6 +908,7 @@ int main(int argc, char **argv)
     spliceUdp();
 #endif
     udpWireVectors();
+    blockedUdpRelay();
     udpInvalidAddresses();
     rejection();
     queuedReplies();

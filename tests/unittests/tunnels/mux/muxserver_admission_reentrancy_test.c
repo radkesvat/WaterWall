@@ -128,15 +128,15 @@ static void fixtureSetup(muxserver_admission_fixture_t *fixture, uint32_t captur
     tunnelBind(fixture->mux, fixture->next);
 
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit                = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold     = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit               = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold      = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold     = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit                = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit             = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit              = kMuxMinimumDetachedChildLimit;
-    ts->max_children                      = 16;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.max_children                  = 16;
     ts->max_live_children                 = 16;
     ts->memory_fallback_max_live_children = 16;
     ts->initial_child_idle_timeout_ms     = 60000;
@@ -245,7 +245,7 @@ static void caseExactPerParentCapPreservesSiblings(void)
     fixtureSetup(&fixture, kMuxFrameLength);
     line_t             *parent_l = fixtureCreateParent(&fixture);
     muxserver_tstate_t *ts       = tunnelGetState(fixture.mux);
-    ts->max_children             = 3;
+    ts->limits.max_children      = 3;
 
     sendFrame(&fixture, parent_l, 101, kMuxFlagOpen, 0);
     sendFrame(&fixture, parent_l, 205, kMuxFlagOpen, 0);
@@ -313,7 +313,7 @@ static void caseRejectedOpenRefillIgnoresWallClockChanges(void)
     muxserver_admission_fixture_t fixture;
     fixtureSetup(&fixture, kMuxFrameLength);
     muxserver_tstate_t *ts = tunnelGetState(fixture.mux);
-    ts->max_children       = 1;
+    ts->limits.max_children = 1;
     line_t *parent_l       = fixtureCreateParent(&fixture);
     sendFrame(&fixture, parent_l, 101, kMuxFlagOpen, 0);
 
@@ -611,7 +611,7 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     fixtureSetup(&fixture, kMuxFrameLength);
     muxserver_tstate_t *ts                = tunnelGetState(fixture.mux);
     ts->max_live_children                 = 0;
-    ts->max_children                      = 1;
+    ts->limits.max_children               = 1;
     ts->memory_fallback_max_live_children = 2;
     line_t *parent_l                      = fixtureCreateParent(&fixture);
 
@@ -636,7 +636,7 @@ static void caseUnlimitedHardCeilingRetainsOtherAdmissionGates(void)
     requireCloseFrame(&fixture, 802);
     twfRequireEqualU32(parent_ls->children_count, 1, "unlimited aggregate admission bypassed the per-parent cap");
 
-    ts->max_children = 4;
+    ts->limits.max_children = 4;
     provider.result  = kSystemMemoryProviderUnavailable;
     atomicStoreU64Relaxed(&provider.now_ms, 1101);
     discard systemLoadSamplerUpdate(&sampler);
@@ -685,7 +685,7 @@ static void caseRejectionCanDestroyParentReentrantly(void)
     fixtureSetup(&fixture, kMuxFrameLength);
     line_t             *parent_l = fixtureCreateParent(&fixture);
     muxserver_tstate_t *ts       = tunnelGetState(fixture.mux);
-    ts->max_children             = 1;
+    ts->limits.max_children      = 1;
     sendFrame(&fixture, parent_l, 61, kMuxFlagOpen, 0);
 
     fixture.prev->fnPayloadD = destroyParentOnRejection;
@@ -712,7 +712,7 @@ static void caseChildInitCanDestroyOnlyChild(void)
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
     twfRequire(lineIsAlive(parent_l), "child-only Init rejection destroyed the parent");
     twfRequireEqualU32(parent_ls->children_count, 0, "child-only Init rejection retained its CID entry");
-    twfRequireEqualU32((uint32_t) muxserver_child_map_t_size(&parent_ls->parent_state->child_map),
+    twfRequireEqualU32((uint32_t) mux_child_map_t_size(&parent_ls->parent_state->child_map),
                        0,
                        "child-only Init rejection retained its CID index entry");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
@@ -751,13 +751,13 @@ static void caseDuplicatePeerDrainingCidClosesParent(void)
     sendFrame(&fixture, parent_l, 79, kMuxFlagOpen, 0);
 
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
-    muxserver_lstate_t *child_ls  = muxserverFindChildByConnectionId(parent_ls, 79);
+    muxserver_lstate_t *child_ls  = muxFindChildByConnectionId(parent_ls, 79);
     line_t             *child_l   = child_ls->l;
     child_ls->paused              = true;
     sendFrame(&fixture, parent_l, 79, kMuxFlagClose, 0);
-    twfRequire(child_ls->close_state == kMuxServerChildClosePeerDraining,
+    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining,
                "the paused peer Close did not enter the draining state");
-    twfRequire(muxserverFindChildByConnectionId(parent_ls, 79) == child_ls,
+    twfRequire(muxFindChildByConnectionId(parent_ls, 79) == child_ls,
                "the peer-draining CID left the index prematurely");
 
     sendFrame(&fixture, parent_l, 79, kMuxFlagOpen, 0);
@@ -830,8 +830,8 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
     muxserver_admission_fixture_t f;
     fixtureSetup(&f, 128);
     muxserver_tstate_t *ts           = tunnelGetState(f.mux);
-    ts->parent_write_pause_threshold  = aggregate ? 1 : kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = 0;
+    ts->limits.parent_write_pause_threshold  = aggregate ? 1 : kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = 0;
     line_t *parent                   = fixtureCreateParent(&f);
     tunnelNextUpStreamPause(f.prev, parent);
     f.next->fnInitU             = parentOutputInit;
@@ -858,7 +858,7 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
                    "new child missed gate or dead child received Pause");
         if (release_in_init)
         {
-            muxserver_lstate_t *second = muxserverFindChildByConnectionId(state, 102);
+            muxserver_lstate_t *second = muxFindChildByConnectionId(state, 102);
             twfRequire(second != NULL && ! second->child_flow.parent_write_paused,
                        "Init completion retained obsolete parent gate");
         }
@@ -869,7 +869,7 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
         tunnelNextUpStreamResume(f.prev, parent);
         muxTestSettle();
         twfRequire(parent_output_resumes == parent_output_pauses, "startup permission callbacks did not balance");
-        twfRequire(state->parent_state->output.charge == 0, "Init output remained stranded");
+        twfRequire(bufferqueueGetCharge(&state->parent_state->output.pending) == 0, "Init output remained stranded");
     }
     lineUnref(parent);
     fixtureTeardown(&f);

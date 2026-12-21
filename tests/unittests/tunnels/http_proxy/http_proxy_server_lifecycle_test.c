@@ -951,7 +951,7 @@ static void responseOrdering(tunnel_chain_t *chain, const char *request, bool fa
         finish_response   = event == 1 || event == 3;
         pause_response    = event == 2 || event == 3;
         if (event == 4)
-            nested_bytes = wire; /* Active remainder and nested input share D. */
+            nested_bytes = wire + 32768; /* Fits dispatch alone. The active remainder already uses part of D. */
         else if (event == 5)
             close_on = 3;
         else if (event == 6)
@@ -1008,6 +1008,40 @@ static void restoreProxy(tunnel_t *saved)
     proxy = saved;
 }
 
+static void blockedRelay(tunnel_chain_t *chain)
+{
+    for (unsigned down = 0; down < 2; ++down)
+    {
+        resetClient(chain);
+        automatic_response = false;
+        sendBytes(
+            client, false, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic YWxpY2U6b25l\r\n\r\n");
+        require(child != NULL && received_len, "missing CONNECT relay");
+        received_len = sent_len = 0;
+        if (down)
+            tunnelBlockDownstreamPayload(prev, client);
+        else
+            tunnelBlockUpstreamPayload(next, child);
+        line_t *source = down ? child : client;
+        sendBytes(source, down, "A");
+        sendBytes(source, down, "B");
+        sendBytes(down ? client : child, ! down, "X");
+        hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
+        require(s && s->directions[down].deferred && ! wloopDeferPending(&s->wake) &&
+                    (down ? ! received_len && sent_len == 1 : ! sent_len && received_len == 1),
+                "parked relay polled, released its suffix or stalled the return path");
+        if (down)
+            tunnelUnblockDownstreamPayload(prev, client);
+        else
+            tunnelUnblockUpstreamPayload(next, child);
+        settleServer();
+        require((down ? received_len : sent_len) == 2 && ! memoryCompare(down ? received : sent, "AB", 2),
+                "relay did not resume in order when its receiver opened");
+        clientClose();
+        twfReleaseObservedLine(client);
+    }
+}
+
 static void fallbackCases(tunnel_chain_t *chain)
 {
     tunnel_t *saved = proxy;
@@ -1018,6 +1052,7 @@ static void fallbackCases(tunnel_chain_t *chain)
     hps_tstate_t *ts   = tunnelGetState(proxy);
     ts->fallback       = fallback;
     ts->max_pending    = 65536;
+    blockedRelay(chain);
     const char *raw    = "POST http://untrusted.invalid:19/a HTTP/1.1\r\nhoST: unchanged\r\n"
                          "pRoXy-Authorization: Basic !!!\r\nConnection: X-Hop\r\nX-Hop:  value \t\r\n"
                          "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n3;x=y\r\nabc\r\n0\r\n\r\npipeline";

@@ -81,7 +81,7 @@ outside the range rejects startup with a message that names the setting.
 | `ping-interval-ms` | `10000` | Silence after which ENet sends a ping, from `1`. It must be smaller than `no-recv-timeout-ms`. |
 | `send-buffer-limit` | `524288` | Outstanding stream bytes above which the previous node is paused, from `4096` to `134217728`. |
 | `receive-buffer-limit` | `1048576` | Admission threshold for queued ENet receive allocations, including payload and bookkeeping, from `131072` to `268435456`. The largest accepted packet payload is half of it. |
-| `carrier-queue-limit` | `256` | Datagrams that one ENet call may hand to the next node, from `1` to `65535`. |
+| `carrier-queue-limit` | `256` | Datagrams that can wait for carrier delivery, from `1` to `65535`. |
 | `close-drain-timeout-ms` | `30000` | How long a closing connection may wait for the peer to acknowledge the remaining bytes, from `1` to `2147483647`. |
 | `incoming-bandwidth` | `0` | ENet's incoming bandwidth in bytes per second, from `0` to `4294967295`. `0` means unlimited. |
 | `outgoing-bandwidth` | `0` | ENet's outgoing bandwidth in bytes per second, from `0` to `4294967295`. `0` means unlimited. |
@@ -164,9 +164,9 @@ up native compatibility.
   the next node, which stops datagram intake. That also stops acknowledgements:
   a pause longer than the liveness timeout can end the connection.
 - An immediately processed stream write can exceed 2 MiB and follows the
-  ordinary send limits. Input that must wait for startup or a running callback
-  shares a queue capped at 2 MiB of payload and 8 MiB of buffer allocation
-  charge. Exceeding either queue limit closes the connection.
+  ordinary send limits. Input waiting for startup, a running callback or
+  an earlier receive batch shares a queue capped at 2 MiB of payload and
+  8 MiB of buffer allocation charge. Exceeding either queue limit closes the connection.
 - At `receive-buffer-limit` ENet stops admitting new queued messages. Refused
   reliable data is not acknowledged, so the peer can send it again later.
   To make room for loss recovery, the driver doubles the threshold for a datagram
@@ -176,8 +176,9 @@ up native compatibility.
   for empty messages. It excludes allocator overhead, other ENet allocations and
   buffers already delivered to WaterWall. A packet payload larger than half the
   limit is never acknowledged, so that connection ends by the peer's timeout.
-- Datagrams above `carrier-queue-limit` in one ENet call are dropped and ENet
-  sends them again after its timeout. The connection stays open.
+- At `carrier-queue-limit` staged datagrams, the node drops further
+  datagrams until a handoff makes room. ENet retries reliable data after
+  its timeout. The connection stays open.
 
 ### Close and timeouts
 
@@ -191,14 +192,16 @@ up native compatibility.
   disconnect and closes. It logs a warning with the number of unacknowledged
   bytes. A close that finished earlier is not proof of delivery either: ENet
   reports the end of a close in the same way when the peer times out.
-- When the peer disconnects, bytes that arrived before the disconnect are
+- When the peer disconnects, ready bytes preceding the disconnect are
   delivered first and the previous node then receives Finish. Bytes that were
   still unsent locally are discarded; ENet has no half-close.
 - When the next node finishes the carrier, `EnetClient` retires its owned
-  carrier immediately. During normal operation it delivers any already decoded
+  carrier immediately. During normal operation it delivers ready decoded
   bytes to the attached application in order before sending Finish to the
   previous node.
 - A connect request that gets no answer ends by the same liveness timeout.
+- At peer or carrier close, the node discards decoded bytes that still
+  cannot be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ### Troubleshooting

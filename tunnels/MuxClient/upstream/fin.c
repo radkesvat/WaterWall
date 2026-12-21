@@ -11,21 +11,20 @@ void muxclientTunnelUpStreamFinish(tunnel_t *t, line_t *child_l)
     assert(child_ls->is_child);
 
     // A competing Finish can claim an unattached child after selection fails.
-    if (child_ls->parent == NULL && child_ls->close_state == kMuxClientChildCloseOpen)
+    if (child_ls->parent == NULL && child_ls->close_state == kMuxChildCloseOpen)
     {
         muxclientLinestateDestroy(child_ls);
         return;
     }
 
-    if (child_ls->close_state == kMuxClientChildCloseParentGoneDraining)
+    if (child_ls->close_state == kMuxChildCloseParentGoneDraining)
     {
         // The previous side sent Finish, so release retained data without reflecting Finish back to it.
         muxclientAbortDetachedChild(t, child_l, child_ls, false);
         return;
     }
 
-    if (child_ls->close_state == kMuxClientChildCloseParentGonePending ||
-        child_ls->close_state == kMuxClientChildCloseLocalPending)
+    if (child_ls->close_state == kMuxChildCloseParentGonePending || child_ls->close_state == kMuxChildCloseLocalPending)
     {
         muxclientFinishPendingChild(t, child_ls, false);
         return;

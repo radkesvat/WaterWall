@@ -43,6 +43,7 @@ FIXTURE_EXPORT node_t   nodeGet(void);
 FIXTURE_EXPORT void     lifecycleNodeFixtureReset(void);
 FIXTURE_EXPORT void     lifecycleNodeFixtureSetAllocator(void *(*allocate)(size_t) );
 FIXTURE_EXPORT void     lifecycleNodeFixtureGetSnapshot(lifecycle_node_fixture_snapshot_t *result);
+FIXTURE_EXPORT bool     lifecycleNodeFixtureLineIsAlive(const line_t *line);
 
 static uintptr_t currentThreadToken(void)
 {
@@ -96,7 +97,9 @@ static void fixtureInit(tunnel_t *t, line_t *line)
         tunnelNextUpStreamInit(t, line);
         return;
     }
+    tunnelBlockUpstreamPayload(t, line);
     tunnelSelectUpStreamInit(t, line, t->next);
+    tunnelUnblockUpstreamPayload(t, line);
     tunnelMakeTransparent(t, line, fixtureCleanup);
 }
 
@@ -210,6 +213,12 @@ static tunnel_t *fixtureCreate(node_t *node)
 FIXTURE_EXPORT uint32_t waterwallNodeLifecycleAbiVersion(void)
 {
     return WW_EXTERNAL_NODE_ABI_VERSION;
+}
+
+/* This query must work from the public headers alone, outside a callback. */
+FIXTURE_EXPORT bool lifecycleNodeFixtureLineIsAlive(const line_t *line)
+{
+    return lineIsAlive(line);
 }
 
 FIXTURE_EXPORT node_t nodeGet(void)

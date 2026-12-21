@@ -129,7 +129,8 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     Close external callback admission and quiesce before reclaiming reachable state.
     A terminal WIO stops I/O immediately. Its [terminal callback](WaterWall-Docs/docs/05-devguides/runtime/event-dispatch.mdx#wio-lifetime)
     can retire the calling slot inline. Return on `kWioWriteTerminal` without
-    touching the slot. Preserve or detach deferred cleanup owners until notification.
+    touching the slot. Never access a WIO after terminal close. Use
+    `wioCloseAfterDrain()` for accepted TCP output that must flush first.
 13. Line scheduling transfers any buffer on every result. With a cancellation
     callback, exactly one of task or cancellation runs. Cancellation may run
     synchronously, on a foreign or teardown thread, or after logical death.

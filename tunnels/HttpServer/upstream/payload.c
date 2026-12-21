@@ -71,29 +71,62 @@ static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf
     return httpserverTransportFlushPendingDown(t, l, ls) && ! (ls->websocket_active && ls->websocket_close_received);
 }
 
-static void rejectInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
+
+static void resumeReceive(void *userdata)
 {
-    if (ls->split_role != kHttpServerSplitRoleNone)
-        httpserverSplitRejectInput(t, l);
-    else
-        httpserverTransportCloseBothDirections(t, l, ls);
+    httpserver_lstate_t *ls = userdata;
+    if (lineCanStartWork(ls->line, ls->tunnel) && ls->split_close == kHttpServerSplitCloseNone)
+        discard drainReceivedInput(ls->tunnel, ls->line, ls);
+}
+
+void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused)
+{
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    httpReceivePressure(&ls->receive, t, l, true, paused, resumeReceive);
 }
 
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    sbuf_t *slice;
-    while (ls->split_close == kHttpServerSplitCloseNone &&
-           (slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
+    http_receive_t *receive = &ls->receive;
+    for (unsigned slices = 0; ls->split_close == kHttpServerSplitCloseNone; ++slices)
     {
+        line_t                     *target = httpserverUpstreamTargetLine(ls, l);
+        const http_receive_result_t ready =
+            httpReceiveCheck(receive, t, l, target, true, receive->active != NULL, slices, resumeReceive);
+        if (ready == kHttpReceiveWaiting)
+            return true;
+        if (ready == kHttpReceiveRejected)
+        {
+            httpserverTransportCloseBothDirections(t, l, ls);
+            return false;
+        }
+        if (receive->active == NULL)
+        {
+            httpReceiveDone(receive, t, l, true);
+            break;
+        }
+        sbuf_t *slice = httpReceiveTakeSlice(&receive->active, lineGetBufferPool(l));
         if (ls->split_role == kHttpServerSplitRoleUnknown || ls->split_role == kHttpServerSplitRoleUpload ||
             ls->split_role == kHttpServerSplitRoleDownload)
         {
             if (! httpserverSplitProcessUpStreamPayload(t, l, slice))
                 return false;
+            if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_request_finished)
+            {
+                /* This transport carries one request. Release any trailing
+                 * bytes now, even when the paired download outlives it. */
+                bufferstreamEmpty(&ls->in_stream);
+                if (receive->active != NULL)
+                {
+                    lineReuseBuffer(l, receive->active);
+                    receive->active = NULL;
+                }
+            }
         }
         else if (! processPayload(t, l, ls, slice))
         {
-            rejectInput(t, l, ls);
+            httpserverTransportCloseBothDirections(t, l, ls);
             return false;
         }
         /* A delayed request can select HTTP/1, raw Upgrade or HTTP/2. Once
@@ -102,6 +135,13 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         if (ls->line_role == kHttpServerLineWire && ls->next_finished && ls->split_close == kHttpServerSplitCloseNone &&
             httpserverRequestReady(ls))
         {
+            if (ls->runtime_proto != kHttpServerRuntimeHttp2)
+            {
+                /* Framing can push a full startup response past the reverse
+                 * FIFO limit. Reuse the independent wire close turn. */
+                httpserverQueueClose(t, l, kHttpServerSplitCloseResponse);
+                return true;
+            }
             if (! httpserverFinishResponse(t, l))
                 return false;
         }
@@ -120,13 +160,13 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
                  limit,
                  bufferstreamGetCharge(&ls->in_stream),
                  (unsigned) kHttpReceiveStreamCharge);
-            rejectInput(t, l, ls);
+            httpserverTransportCloseBothDirections(t, l, ls);
             return false;
         }
     }
     if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw && ! httpserverTransportFlushPendingDown(t, l, ls))
     {
-        rejectInput(t, l, ls);
+        httpserverTransportCloseBothDirections(t, l, ls);
         return false;
     }
     return true;
@@ -135,24 +175,28 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 bool httpserverDrainSplitInput(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->receive.draining);
-    if (! httpserverTransportDrainHttp1RequestBody(t, l, ls))
-        return false;
-    /* Paired waiting input may have no queued slice to trigger settlement.
-     * Bytes beyond this single request are already ignored by Payload. */
-    if (ls->h1_request_finished)
-        bufferstreamEmpty(&ls->in_stream);
-    if (! httpReceiveSettle(&ls->in_stream, kHttpReceiveStreamBytes))
+    assert(ls->receive.draining && ls->receive.active == NULL);
+    if (bufferstreamIsEmpty(&ls->in_stream) || ls->h1_request_finished ||
+        (ls->h1_body_mode != kHttpServerH1BodyChunked && ls->h1_body_remaining == 0))
     {
-        rejectInput(t, l, ls);
-        return false;
+        /* Empty and bodyless requests can complete at pairing. */
+        ls->receive.draining = false;
+        if (ls->h1_request_finished)
+            bufferstreamEmpty(&ls->in_stream);
+        return httpserverTransportDrainHttp1RequestBody(t, l, ls);
     }
+    /* The previously unmatched upload owns a separately budgeted prefix.
+     * Give it the same cursor and pacing as one new wire delivery. */
+    ls->receive.paired_prefix = true;
+    ls->receive.active        = bufferstreamFullRead(&ls->in_stream);
     return drainReceivedInput(t, l, ls);
 }
 
 void httpserverResumeInput(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
+    if (! ls->receive.held)
+        tunnelUnblockUpstreamPayload(t, l);
     if (ls->receive.draining)
         discard drainReceivedInput(t, l, ls);
 }
@@ -161,38 +205,13 @@ void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     if (ls->prev_finished || ls->split_role == kHttpServerSplitRoleMoved ||
-        (ls->split_close != kHttpServerSplitCloseNone &&
-         ! (ls->line_role == kHttpServerLineWire && ls->split_close == kHttpServerSplitCloseResponse)))
+        ls->split_close != kHttpServerSplitCloseNone || sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);
         return;
     }
-    const http_receive_result_t admitted = httpReceiveAdmit(&ls->receive, lineGetBufferPool(l), buf);
-    if (admitted == kHttpReceiveRejected)
-    {
-        const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->receive.budget);
-        const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->receive.budget);
-        const size_t               incoming_bytes  = sbufGetLength(buf);
-        const size_t               incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("HttpServer: closing connection: nested receive refused: %s "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-             incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-             : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                              : "queue admission failed",
-             usage.bytes,
-             incoming_bytes,
-             limits.bytes,
-             usage.charge,
-             incoming_charge,
-             limits.charge);
-        lineReuseBuffer(l, buf);
-        rejectInput(t, l, ls);
-    }
-    if (admitted != kHttpReceiveDrain)
-    {
-        return;
-    }
-
+    assert(! ls->receive.draining && ls->receive.active == NULL);
+    ls->receive.draining = true;
+    ls->receive.active   = buf;
     discard drainReceivedInput(t, l, ls);
 }

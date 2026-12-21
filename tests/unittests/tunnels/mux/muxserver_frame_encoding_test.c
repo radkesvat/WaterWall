@@ -112,14 +112,14 @@ static void fixtureSetup(muxserver_fixture_t *fixture, uint32_t capture_capacity
 
 
     muxserver_tstate_t *ts            = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit            = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit            = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
@@ -181,6 +181,7 @@ static void caseDownstreamFraming(uint32_t payload_length, uint32_t expected_fra
     fixtureSetup(&fixture, payload_length + (kTestMaxFrames * kMuxFrameLength));
 
     tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
+    muxTestSettle();
 
     frame_view_t frames[kTestMaxFrames];
     uint32_t     frame_count = parseFrames(fixture.capture, fixture.trace.capture_len, frames, kTestMaxFrames);
@@ -191,6 +192,7 @@ static void caseDownstreamFraming(uint32_t payload_length, uint32_t expected_fra
     // A second payload must produce the same framing; MuxServer never emits an Open frame.
     fixture.trace.capture_len = 0;
     tunnelPrevDownStreamPayload(fixture.next, fixture.child_l, makePatternPayload(&fixture, payload_length));
+    muxTestSettle();
 
     frame_count = parseFrames(fixture.capture, fixture.trace.capture_len, frames, kTestMaxFrames);
     twfRequireEqualU32(frame_count, expected_frames, "the second payload produced the wrong frame count");
@@ -218,7 +220,7 @@ static void caseLargeCompleteBatchIsDrained(void)
 
     muxserver_fixture_t fixture;
     fixtureSetup(&fixture, batch_bytes + 17U);
-    ((muxserver_tstate_t *) tunnelGetState(fixture.mux))->parent_buffer_limit = 4096;
+    ((muxserver_tstate_t *) tunnelGetState(fixture.mux))->limits.parent_buffer_limit = 4096;
 
     sbuf_t *batch = bufferpoolGetLargeBuffer(fixture.env.pool);
     batch         = sbufReserveSpace(batch, batch_bytes + kMuxFrameLength + 3U);
@@ -378,8 +380,8 @@ static void caseParsedTinyFrameUsesAllocationCharge(uint32_t payload_length, con
     const size_t        charge    = pooledBufferCharge(fixture.env.pool, true);
     twfRequire(charge <= UINT32_MAX / 2U, "tiny-frame child charge limit is not representable");
 
-    ts->child_buffer_limit  = (uint32_t) (2U * charge);
-    ts->parent_buffer_limit = kMuxParentBufferLimitUnlimited;
+    ts->limits.child_buffer_limit  = (uint32_t) (2U * charge);
+    ts->limits.parent_buffer_limit = kMuxParentBufferLimitUnlimited;
     child_ls->paused        = true;
     line_t *sibling_l       = createServerSibling(&fixture, parent_ls, kTestChildCid + 1U);
 
@@ -478,9 +480,8 @@ static void caseQueueLimitClosesOnlyServerChild(void)
     muxserver_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
     child_ls->paused              = true;
 
-    ts->child_buffer_limit = 1;
-    twfRequire(muxserverQueueChildPayload(
-                   fixture.mux, fixture.parent_l, ts, parent_ls, child_ls, makePatternPayload(&fixture, 1)),
+    ts->limits.child_buffer_limit = 1;
+    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, 1)),
                "child charge limit tore down the server parent");
 
     twfRequire(lineIsAlive(fixture.parent_l), "child charge limit closed the server parent");
@@ -512,17 +513,14 @@ static void caseConfiguredResumeThresholdControlsFlowResume(void)
     fixtureSetup(&fixture, kFirst + kSecond + kMuxFrameLength);
 
     muxserver_tstate_t *ts            = tunnelGetState(fixture.mux);
-    muxserver_lstate_t *parent_ls     = lineGetState(fixture.parent_l, fixture.mux);
     muxserver_lstate_t *child_ls      = lineGetState(fixture.child_l, fixture.mux);
-    ts->child_buffer_resume_threshold = kThreshold;
+    ts->limits.child_buffer_resume_threshold = kThreshold;
     child_ls->paused                  = true;
     child_ls->flow_paused_sent        = true;
 
-    twfRequire(muxserverQueueChildPayload(
-                   fixture.mux, fixture.parent_l, ts, parent_ls, child_ls, makePatternPayload(&fixture, kFirst)),
+    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, kFirst)),
                "queueing the first paused MuxServer child payload failed");
-    twfRequire(muxserverQueueChildPayload(
-                   fixture.mux, fixture.parent_l, ts, parent_ls, child_ls, makePatternPayload(&fixture, kSecond)),
+    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, kSecond)),
                "queueing the second paused MuxServer child payload failed");
 
     tunnelPrevDownStreamResume(fixture.next, fixture.child_l);
@@ -545,7 +543,7 @@ static void casePerParentAdmissionRejectsWithClose(bool blocked)
     muxserver_fixture_t fixture;
     fixtureSetup(&fixture, (3U * kMuxFrameLength) + 1U);
     muxserver_tstate_t *ts = tunnelGetState(fixture.mux);
-    ts->max_children       = 1;
+    ts->limits.max_children = 1;
 
     if (blocked)
         tunnelNextUpStreamPause(fixture.prev, fixture.parent_l);
@@ -698,7 +696,7 @@ static void casePeerCloseDropsLateFramesAndKeepsSiblingProgress(void)
 
     twfRequire(lineIsAlive(fixture.parent_l), "late terminal frames killed the borrowed parent");
     twfRequire(lineIsAlive(fixture.child_l), "late control frames killed the terminal owned child");
-    twfRequire(child_ls->close_state == kMuxServerChildClosePeerDraining,
+    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining,
                "same-batch Close did not retain the server cid for ordered draining");
     twfRequire(child_ls->parent == parent_ls, "same-batch Close removed the blocked server cid from routing");
     twfRequire(! child_ls->child_flow.peer_flow_paused && ! child_ls->child_flow.parent_write_paused,
@@ -761,10 +759,11 @@ static void caseDetachedConfiguration(void)
     tunnel_t *mux           = muxserverTunnelCreate(&node);
     twfRequire(mux != NULL, "explicit detached MuxServer settings were rejected");
     muxserver_tstate_t *ts = tunnelGetState(mux);
-    twfRequireEqualU32(ts->detached_buffer_limit, 0, "MuxServer zero byte limit was not preserved");
-    twfRequireEqualU32(ts->detached_child_limit, 9, "MuxServer explicit child limit was not preserved");
-    twfRequireEqualU32(
-        ts->child_buffer_resume_threshold, 1000, "MuxServer child resume threshold was not capped to its buffer limit");
+    twfRequireEqualU32(ts->limits.detached_buffer_limit, 0, "MuxServer zero byte limit was not preserved");
+    twfRequireEqualU32(ts->limits.detached_child_limit, 9, "MuxServer explicit child limit was not preserved");
+    twfRequireEqualU32(ts->limits.child_buffer_resume_threshold,
+                       1000,
+                       "MuxServer child resume threshold was not capped to its buffer limit");
     muxserverTunnelDestroy(mux, wwLifecycleProcessShutdown());
     cJSON_Delete(settings);
 
@@ -789,7 +788,7 @@ static void caseDetachedConfiguration(void)
     mux                     = muxserverTunnelCreate(&node);
     twfRequire(mux != NULL, "valid explicit MuxServer admission settings were rejected");
     ts = tunnelGetState(mux);
-    twfRequireEqualU32(ts->max_children, 11, "MuxServer max-children override was not preserved");
+    twfRequireEqualU32(ts->limits.max_children, 11, "MuxServer max-children override was not preserved");
     twfRequireEqualU32(ts->max_live_children, 12, "MuxServer max-live-children override was not preserved");
     twfRequireEqualU32(
         ts->memory_fallback_max_live_children, 7, "MuxServer fallback ceiling override was not preserved");
@@ -823,7 +822,7 @@ static void caseDetachedConfiguration(void)
         twfRequireEqualU32(ts->max_live_children,
                            valid_admission_settings[i].hard_limit,
                            "MuxServer aggregate limit setting was not preserved");
-        twfRequireEqualU32(ts->max_children,
+        twfRequireEqualU32(ts->limits.max_children,
                            valid_admission_settings[i].parent_limit,
                            "MuxServer per-parent limit changed with the aggregate limit");
         twfRequireEqualU32(ts->memory_fallback_max_live_children,

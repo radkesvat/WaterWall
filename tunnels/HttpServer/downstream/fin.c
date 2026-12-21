@@ -11,10 +11,9 @@ static bool waitForWireInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         httpserverTransportClosePrevDirection(t, l, ls);
         return false;
     }
-    if (! ls->service_read_paused)
+    if (! ls->receive.paused)
         return true;
-    ls->service_read_paused = false;
-    tunnelPrevDownStreamResume(t, l);
+    httpserverReadPressure(t, l, false);
     /* Worker Stop can enter this helper outside a loop callback. Its
      * independent wire hold protects the allocation across Resume. */
     return lineCanStartWork(l, t);
@@ -56,6 +55,8 @@ bool httpserverFinishResponse(tunnel_t *t, line_t *l)
 
     ls->next_finished      = true;
     ls->finish_dispatching = true;
+    if (ls->line_role == kHttpServerLineDirect && ! ls->h1_headers_parsed)
+        goto close;
 
     if (ls->runtime_proto == kHttpServerRuntimeHttp2)
     {

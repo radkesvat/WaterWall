@@ -2,6 +2,7 @@
 
 #include "wwapi.h"
 
+#include "../../../Internals/session_output.h"
 #include "KcpCommon/session.h"
 
 typedef struct kcpserver_carrier_s kcpserver_carrier_t;
@@ -42,6 +43,7 @@ struct kcpserver_session_s
     kcp_session_t       *engine;
     line_t              *service; // Managed creator slot, detached before Finish callouts.
     tunnel_feedback_t    resume_feedback;
+    session_output_t     output;
     bool                 service_paused; // Last combined pressure delivered to this service.
     bool                 carrier_read_held;
     bool                 service_est_delivered;

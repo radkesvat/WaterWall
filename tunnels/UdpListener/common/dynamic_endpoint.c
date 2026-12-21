@@ -173,7 +173,7 @@ bool udplistenerDynamicEndpointOpen(tunnel_t *t, wid_t wid, const udplistener_dy
         return false;
     }
 
-    wioSetCallBackTerminal(wio, udplistenerOnDynamicEndpointClose);
+    wioSetCallBackClose(wio, udplistenerOnDynamicEndpointClose);
     res_out->handle           = ep->handle;
     res_out->bound_local_addr = ep->bound_local_addr;
     res_out->bound_local_port = ep->bound_local_port;
@@ -221,7 +221,7 @@ void udplistenerQuiesceDynamicEndpoint(udplistener_dynamic_endpoint_t *ep)
         ep->wio   = NULL;
         weventSetUserData(io, NULL);
         wioSetCallBackRead(io, NULL);
-        wioSetCallBackTerminal(io, NULL);
+        wioSetCallBackClose(io, NULL);
         wioClose(io);
     }
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ep->close_wake);

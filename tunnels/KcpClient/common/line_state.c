@@ -7,6 +7,8 @@ kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls)
 {
     kcpclient_session_t *session = ls->session;
     tunnelCancelFeedback(&session->resume_feedback);
+    tunnelCancelFeedback(&session->output.handoff[ls->role == kKcpClientTransport]);
+    tunnelCancelFeedback(&session->output.resume_reads);
     if (ls->role == kKcpClientApplication)
         session->application = NULL;
     else
@@ -39,8 +41,8 @@ static void signalPressure(kcpclient_session_t *session, bool paused)
         tunnelPrevDownStreamPause(session->tunnel, session->application);
         return;
     }
-    const bool waiting = tunnelAfterLinkedFeedback(
-        session->application, session->transport, &session->resume_feedback, resumeApplication, session);
+    const bool waiting = tunnelAfterLinkedPayload(
+        session->application, session->transport, true, &session->resume_feedback, resumeApplication, session);
     discard waiting;
 }
 
@@ -51,28 +53,23 @@ void kcpclientSetCarrierPaused(kcpclient_session_t *session, bool paused)
         signalPressure(session, paused);
 }
 
+static bool clientReady(void *user, bool wire, unsigned sent, bool backlog)
+{
+    kcpclient_session_t *session = user;
+    line_t              *target  = wire ? session->transport : session->application;
+    return sessionOutputReady(&session->output, target, wire, backlog && session->application_read_hold, sent, NULL);
+}
+
 static void clientEmit(void *user, sbuf_t *packet)
 {
-    kcpclient_session_t *session   = user;
-    line_t              *transport = session->transport;
-    if (transport == NULL)
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(session->wid), packet);
-        return;
-    }
-    tunnelNextUpStreamPayload(session->tunnel, transport, packet);
+    kcpclient_session_t *session = user;
+    tunnelNextUpStreamPayload(session->tunnel, session->transport, packet);
 }
 
 static void clientPayload(void *user, sbuf_t *payload)
 {
-    kcpclient_session_t *session     = user;
-    line_t              *application = session->application;
-    if (application == NULL)
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(session->wid), payload);
-        return;
-    }
-    tunnelPrevDownStreamPayload(session->tunnel, application, payload);
+    kcpclient_session_t *session = user;
+    tunnelPrevDownStreamPayload(session->tunnel, session->application, payload);
 }
 
 static void clientPeerClose(void *user)
@@ -82,6 +79,7 @@ static void clientPeerClose(void *user)
     if (application != NULL)
     {
         tunnelCancelFeedback(&session->resume_feedback);
+        sessionOutputCancel(&session->output);
         session->application = NULL;
         tunnelCloseFrom(session->tunnel, application, kcpclientLinestateDestroy);
     }
@@ -129,6 +127,7 @@ static void clientTerminal(void *user, kcp_result_t result)
     /* The dead engine cannot admit work. Each published slot holds its own
      * session reference until its managed cleanup or a competing Finish. */
     tunnelCancelFeedback(&session->resume_feedback);
+    sessionOutputCancel(&session->output);
     if (session->prev != NULL)
         session->prev->next = session->next;
     else
@@ -189,6 +188,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
            .loop    = getWorkerLoop(wid),
     };
     const kcp_callbacks_t callbacks = {
+        .ready        = clientReady,
         .emit         = clientEmit,
         .payload      = clientPayload,
         .peer_close   = clientPeerClose,
@@ -207,6 +207,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
         return false;
     }
 
+    session->output =
+        (session_output_t) {.owner = t, .client = true, .run = kcpSessionContinue, .session = session->engine};
     kcpSessionRetain(session->engine); // Application slot.
     *application_ls                  = (kcpclient_lstate_t) {.session = session, .role = kKcpClientApplication};
     kcpclient_lstate_t *transport_ls = lineGetState(transport, t);

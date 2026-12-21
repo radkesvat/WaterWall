@@ -9,7 +9,7 @@ static line_t *createCreditParent(muxserver_admission_fixture_t *fixture, uint32
 {
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
     ts->flow_control                      = kMuxCredit;
-    ts->max_children                      = slots;
+    ts->limits.max_children               = slots;
     ts->max_live_children                 = slots;
     ts->memory_fallback_max_live_children = slots;
     line_t             *parent            = fixtureCreateParent(fixture);
@@ -142,7 +142,7 @@ static void caseCreditDetachedFirstRequest(void)
     line_t             *parent = createCreditParent(&f, 1);
     muxserver_lstate_t *state  = lineGetState(parent, f.mux);
     sendFrame(&f, parent, 41, kMuxFlagOpen, 0);
-    muxserver_lstate_t *child = muxserverFindChildByConnectionId(state, 41);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(state, 41);
     twfRequire(child != NULL, "server did not open the first request");
     line_t *line = child->l;
     lineRef(line);
@@ -196,7 +196,7 @@ static void caseCreditFinishDuringFirstRequest(void)
     f.next->fnPayloadU         = checkCreditSiblingRequest;
     sendFrame(&f, parent, 11, kMuxFlagOpen, 0);
     sendFrame(&f, parent, 12, kMuxFlagOpen, 0);
-    muxserver_lstate_t *child = muxserverFindChildByConnectionId(state, 11);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(state, 11);
     twfRequire(child != NULL && state->children_count == 2, "server did not admit both siblings");
 
     sbuf_t *head = bufferpoolGetSmallBuffer(f.env.pool);
@@ -227,8 +227,7 @@ static void caseCreditFinishDuringFirstRequest(void)
     sendFrame(&f, parent, 11, kMuxFlagClose, 0);
     sendFrame(&f, parent, 11, kMuxFlagDone, 0);
     twfRequire(f.trace.prev_finish == 0 && f.trace.next_finish == 0 &&
-                   muxCreditCount(state->parent_state->credit) == 1 &&
-                   muxserverFindChildByConnectionId(state, 12) != NULL,
+                   muxCreditCount(state->parent_state->credit) == 1 && muxFindChildByConnectionId(state, 12) != NULL,
                "retiring the incomplete frame affected its sibling");
     fixtureTeardown(&f);
 }
@@ -248,7 +247,7 @@ static void caseCreditPeerCloseAfterBlockedHandoff(void)
     line_t             *parent = createCreditParent(&f, 1);
     muxserver_lstate_t *state  = lineGetState(parent, f.mux);
     sendFrame(&f, parent, 17, kMuxFlagOpen, 0);
-    muxserver_lstate_t *child = muxserverFindChildByConnectionId(state, 17);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(state, 17);
     twfRequire(child != NULL, "server did not admit the peer-close child");
     line_t *line = child->l;
     lineRef(line);
@@ -277,7 +276,7 @@ static void caseCreditWorkerStopsBeforeParent(void)
     muxserver_lstate_t *state  = lineGetState(parent, f.mux);
     muxserver_tstate_t *ts     = tunnelGetState(f.mux);
     sendFrame(&f, parent, 3, kMuxFlagOpen, 0);
-    muxserver_lstate_t *child = muxserverFindChildByConnectionId(state, 3);
+    muxserver_lstate_t *child = muxFindChildByConnectionId(state, 3);
     twfRequire(child != NULL, "server failed to open the worker-stop test child");
     line_t *line = child->l;
     lineRef(line);

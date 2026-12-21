@@ -17,9 +17,9 @@ void tcplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
         abortProgramNow(1);
     }
-    tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
+    tcpAdapterDetach(ls->io);
     if (atomicLoadRelaxed(&ts->stopping) || ! tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close) ||
         ! tcpAdapterBeginCloseLinger(ls->io, table, 0))
-        wioClose(ls->io);
+        wioCloseAfterDrain(ls->io);
     tcplistenerLinestateDestroy(t, l);
 }

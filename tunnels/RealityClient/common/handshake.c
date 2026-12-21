@@ -67,7 +67,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
         if (tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
         {
             ls->phase = kRealityClientPhaseRealityActive;
-            accepted  = realityclientFlushPendingUpstream(t, l);
+            accepted  = tunnelStartupOpen(&ls->startup, NULL);
         }
     }
     else if (ls->tls_version == kRealityV2Tls13 && tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))

@@ -5,7 +5,8 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * the current external node can forward and hand off cleanup to its host. Lifecycle stages run in order.
+ * the current external node can query line lifetime, forward and hand off cleanup to its host.
+ * Lifecycle stages run in order.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -44,6 +45,7 @@ typedef unsigned int (*RejectedGetGetterCalls)(void);
 typedef void (*LifecycleReset)(void);
 typedef void (*LifecycleSetAllocator)(void *(*) (size_t) );
 typedef void (*LifecycleGetSnapshot)(lifecycle_node_fixture_snapshot_t *);
+typedef bool (*LifecycleLineIsAlive)(const line_t *);
 
 typedef struct worker_stage_driver_s
 {
@@ -259,9 +261,11 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     LifecycleReset        reset         = NULL;
     LifecycleSetAllocator set_allocator = NULL;
     LifecycleGetSnapshot  get_snapshot  = NULL;
+    LifecycleLineIsAlive  is_alive      = NULL;
     loadSymbol(handle, "lifecycleNodeFixtureReset", &reset, sizeof(reset));
     loadSymbol(handle, "lifecycleNodeFixtureSetAllocator", &set_allocator, sizeof(set_allocator));
     loadSymbol(handle, "lifecycleNodeFixtureGetSnapshot", &get_snapshot, sizeof(get_snapshot));
+    loadSymbol(handle, "lifecycleNodeFixtureLineIsAlive", &is_alive, sizeof(is_alive));
     set_allocator(memoryAllocate);
     reset();
 
@@ -286,19 +290,24 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     testWorkerRegistryInstallForDispatch(&registry);
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
+    require(is_alive(packet), "external node missed the worker packet line's chain hold");
     tunnelUpStreamPause(tunnel, packet);
     require(packet->watch_paused_eof, "external node could not forward a flow event");
     /* A header-only relay needs the host for both the transition and
      * admission checks during cleanup. Keep its packet role independent. */
     line_t *line = lineCreateForTunnel(&owner, 0);
+    require(is_alive(line), "external node missed the idle creator's attachment");
     lineRef(line);
+    require(atomicLoadU32Relaxed(&line->refc) == 2 && lineGetWID(line) == 0,
+            "taking the observer reference changed the owner or lost the creator reference");
     tunnelNextUpStreamInit(&owner, line);
     require(line->watch_paused_eof && tunnelIsTransparentForLine(tunnel, line) &&
                 lineTunnelIsAttached(line, &observer) && tunnelIsActiveForLine(tunnel, packet),
             "external node could not settle its protocol on one normal line");
     line->watch_paused_eof = false;
     tunnelCloseFrom(&owner, line, NULL);
-    require(line->watch_paused_eof && ! lineIsAlive(line), "external relay lost Finish or retained its line");
+    require(line->watch_paused_eof && ! lineIsAlive(line) && ! is_alive(line) && atomicLoadU32Relaxed(&line->refc) == 1,
+            "external relay lost Finish or disagreed with the host about retirement and the remaining observer");
     lineUnref(line);
     tunnelchainDestroy(chain);
     tunnel->prev  = NULL;

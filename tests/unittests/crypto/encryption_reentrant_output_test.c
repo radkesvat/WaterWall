@@ -382,7 +382,7 @@ static void testStreamTail(void)
 
 enum
 {
-    kQueuedPlaintextBytes = 3U * 1024U * 1024U
+    kQueuedPlaintextBytes = kTunnelPayloadHandoff
 };
 
 static size_t delivered_bytes;
@@ -399,7 +399,7 @@ static void measureStream(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (++outputs != 1)
         return;
 
-    sbuf_t *pending = bufferpoolGetBestFit(env.pool, 9U * 1024U * 1024U, kEncryptionFramePrefixSize);
+    sbuf_t *pending = bufferpoolGetBestFit(env.pool, 7U << 20, kEncryptionFramePrefixSize);
     sbufSetLength(pending, kQueuedPlaintextBytes);
     memoryZero(sbufGetMutablePtr(pending), kQueuedPlaintextBytes);
     encodePayload(encryption, line, pending);
@@ -415,8 +415,10 @@ static void testQueuedStream(void)
     line_t *line            = begin(true);
     delivered_bytes         = 0;
     prev->fnPayloadD = next->fnPayloadU = measureStream;
-    const size_t bytes                  = ts->max_frame_payload + 1U;
-    sbuf_t      *input                  = bufferpoolGetBestFit(env.pool, bytes, kEncryptionFramePrefixSize);
+    /* A large inline input exercises the encoder independently of the
+     * dispatcher budget. The nested write fits both directional limits. */
+    const size_t bytes = 3U << 20;
+    sbuf_t      *input = bufferpoolGetBestFit(env.pool, 9U << 20, kEncryptionFramePrefixSize);
     sbufSetLength(input, bytes);
     memoryZero(sbufGetMutablePtr(input), bytes);
     encodePayload(encryption, line, input);

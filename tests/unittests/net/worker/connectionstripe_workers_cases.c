@@ -286,7 +286,9 @@ void testConnectionStripeWorkers(void)
                     line_t *observed[] = {sw.lanes[0], sw.lanes[1], sw.application};
                     for (unsigned i = 0; i < ARRAY_SIZE(observed); ++i)
                     {
-                        require(! lineIsAlive(observed[i]) && atomicLoadU32Relaxed(&observed[i]->refc) == 1,
+                        // Only the observer remains once the remote owner publishes its final cleanup.
+                        require(atomicLoadU32Explicit(&observed[i]->refc, memory_order_acquire) == 1 &&
+                                    ! lineIsAlive(observed[i]),
                                 "Stripe worker still owns a retired line");
                         lineUnref(observed[i]);
                     }

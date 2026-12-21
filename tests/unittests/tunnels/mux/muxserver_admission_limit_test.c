@@ -302,7 +302,7 @@ static void testCidIndexesAndRejectionBucket(void)
     {
         kChildren = 4096,
     };
-    muxserver_parent_state_t server_parent_state = {.child_map = muxserver_child_map_t_init()};
+    muxserver_parent_state_t server_parent_state = {.child_map = mux_child_map_t_init()};
     muxserver_lstate_t       server_parent       = {.parent_state = &server_parent_state};
     muxserver_lstate_t      *server_children     = memoryAllocateZero(sizeof(*server_children) * kChildren);
     require(server_children != NULL, "failed to allocate server CID fixture");
@@ -311,27 +311,26 @@ static void testCidIndexesAndRejectionBucket(void)
     {
         server_children[i].is_child      = true;
         server_children[i].connection_id = (i * 65537U) + 17U;
-        muxserverJoinConnection(&server_parent, &server_children[i]);
+        muxJoinConnection(&server_parent, &server_children[i]);
     }
     require(server_parent.children_count == kChildren &&
-                muxserver_child_map_t_size(&server_parent_state.child_map) == kChildren,
+                mux_child_map_t_size(&server_parent_state.child_map) == kChildren,
             "server map/list/count join invariant failed");
     for (uint32_t i = 0; i < kChildren; ++i)
     {
-        require(muxserverFindChildByConnectionId(&server_parent, server_children[i].connection_id) ==
-                    &server_children[i],
+        require(muxFindChildByConnectionId(&server_parent, server_children[i].connection_id) == &server_children[i],
                 "server CID index resolved the wrong child");
     }
     for (uint32_t i = 1; i < kChildren; i += 2)
     {
-        muxserverLeaveConnection(&server_children[i]);
+        muxLeaveConnection(&server_children[i]);
     }
     for (uint32_t i = 0; i < kChildren; i += 2)
     {
-        muxserverLeaveConnection(&server_children[i]);
+        muxLeaveConnection(&server_children[i]);
     }
     require(server_parent.children_count == 0 && server_parent.child_next == NULL &&
-                muxserver_child_map_t_size(&server_parent_state.child_map) == 0,
+                mux_child_map_t_size(&server_parent_state.child_map) == 0,
             "server arbitrary removals broke map/list/count agreement");
 
     server_parent_state.rejection_bucket.tokens = kMuxServerRejectedOpenBurst;
@@ -346,7 +345,7 @@ static void testCidIndexesAndRejectionBucket(void)
     }
     require(! muxserverConsumeRejectedOpenToken(&server_parent, 1100), "rejection refill exceeded 64 tokens");
 
-    muxserver_child_map_t_drop(&server_parent_state.child_map);
+    mux_child_map_t_drop(&server_parent_state.child_map);
     memoryFree(server_children);
 }
 

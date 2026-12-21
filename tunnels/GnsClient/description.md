@@ -76,7 +76,7 @@ be an integer in its documented range.
 | `timeout-initial-ms` | `10000` | Time from session creation through the handshake, from `1` to `2147483647`. This includes time waiting for the carrier to accept writes. |
 | `send-buffer-limit` | `524288` | Accepted but unacknowledged bytes above which the previous node is paused, from `4096` to `134217728`. If the value exceeds half the [send budget](#flow-control-and-memory), WaterWall warns and lowers it to that threshold. The threshold is 9,600,000 bytes when `send-mtu` is at least `1328`. |
 | `receive-buffer-limit` | `1048576` | Limit for received data that waits behind a missing packet, from `131072` to `268435456`. The largest accepted GNS message is half of it. |
-| `carrier-queue-limit` | `256` | Datagrams that may wait for the next node, from `1` to `65535`. |
+| `carrier-queue-limit` | `256` | Datagrams that may wait in the native port queue, from `1` to `65535`. |
 | `close-drain-timeout-ms` | `30000` | How long a closing connection may wait for the peer to acknowledge the remaining bytes, from `1` to `2147483647`. |
 
 Each side applies its own values; nothing is negotiated. `send-rate` is the
@@ -226,6 +226,8 @@ when efficient batching matters more than isolated write latency.
   else. A message larger than half the receive limit ends the connection.
 - When `carrier-queue-limit` datagrams are waiting for the worker, the
   queue refuses additional datagrams. GNS can retry reliable data.
+  While the carrier is blocked, the worker can hold the remainder of one
+  previously collected batch of up to `carrier-queue-limit` datagrams.
 
 ## Close and timeouts
 
@@ -241,7 +243,7 @@ when efficient batching matters more than isolated write latency.
   and acknowledgements when setting this deadline. At `send-rate=1024`,
   64 KiB of data alone takes about 64 seconds, longer than the default
   30-second deadline.
-- When the peer closes, bytes that arrived before the close are delivered first
+- When the peer closes, ready bytes preceding the close are delivered first
   and the previous node then receives Finish. Bytes that were still unsent
   locally are discarded; GNS has no half-close.
 - When the next node finishes the carrier, `GnsClient` retires its owned
@@ -256,6 +258,8 @@ when efficient batching matters more than isolated write latency.
   it. Waiting for Resume counts toward `timeout-initial-ms`. Once started,
   GNS retries unanswered connection requests every half second until the
   deadline.
+- At peer or carrier close, the node discards messages that still cannot
+  be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ## Troubleshooting

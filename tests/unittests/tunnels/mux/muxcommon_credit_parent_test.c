@@ -336,7 +336,8 @@ static app_state_t *attach(mux_cid_t cid)
 static void teardown(void)
 {
     expectQuiet();
-    twfRequire(! f.expect_loss && f.output.charge == 0 && bufferbudgetGetUsage(&f.inbound).charge == 0,
+    twfRequire(! f.expect_loss && bufferqueueGetCharge(&f.output.pending) == 0 &&
+                   bufferbudgetGetUsage(&f.inbound).charge == 0,
                "parent retained queued work or missed the expected loss");
     if (f.credit)
     {
@@ -534,6 +535,8 @@ static void expectDataBytes(mux_cid_t cid, uint32_t bytes)
 {
     while (bytes)
     {
+        if (! splicestreamLength(f.capture))
+            advanceClock(0); // A bounded pump must schedule its own next turn.
         mux_frame_t frame;
         twfRequire(muxPeekFrameHeader(f.capture, &frame) == kMuxPeekReady && frame.length && frame.length <= bytes,
                    "sender stopped short of its window or exceeded the expected credit");
@@ -549,6 +552,8 @@ static void testFixedWindow(void)
     negotiateWindow(1, 16 * kWindow);
     app_state_t *app = attach(1);
     produce(1, 6 * kWindow + 1);
+    twfRequire(app->flow.source_pause_notified && splicestreamLength(f.capture) < 3 * kWindow,
+               "an inline pump ignored its byte budget or released an unsent suffix");
     expectFrame(1, kMuxFlagOpen, 0);
     expectDataBytes(1, 6 * kWindow + 1);
     twfRequire(! app->flow.source_pause_notified, "default sender used the adaptive starting window");
@@ -753,6 +758,80 @@ static void testReentrantProgress(void)
     expectFrame(1, kMuxFlagRelease, 50);
     if (next.flags != kMuxFlagFlowResume)
         expectFrame(1, kMuxFlagFlowResume, 0);
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testBlockedChildHandoff(void)
+{
+    setup();
+    negotiate(2);
+    app_state_t *slow = attach(1);
+    attach(2);
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+
+    tunnelBlockDownstreamPayload(f.owner, f.app[1]);
+    receiveFrame(1, kMuxFlagData, 3);
+    receiveFrame(1, kMuxFlagData, 5);
+    advanceClock(5);
+    twfRequire(! f.delivered && bufferqueueGetLength(&slow->queue) == 5 && tunnelPayloadPending(f.app[1], false) &&
+                   ! tunnelDispatchHasFeedback(f.app[1]),
+               "parked handoff bypassed packed storage or reached the receiver");
+    /* A blocked destination alone cannot hold up the opposite stream,
+     * a sibling or a control frame. No Release has been earned. */
+    produce(1, 2);
+    expectFrame(1, kMuxFlagData, 2);
+    produce(2, 1);
+    expectFrame(2, kMuxFlagOpen, 0);
+    expectFrame(2, kMuxFlagData, 1);
+    expectQuiet();
+    tunnelUnblockDownstreamPayload(f.owner, f.app[1]);
+    advanceClock(5);
+    twfRequire(f.delivered == 8 && ! bufferqueueGetCharge(&slow->queue), "child unblock stranded an earlier suffix");
+    expectFrame(1, kMuxFlagRelease, 8);
+
+    tunnelBlockDownstreamPayload(f.owner, f.app[1]);
+    receiveFrame(1, kMuxFlagData, 2);
+    localFinish(1);
+    expectFrame(1, kMuxFlagClose, 0);
+    expectFrame(1, kMuxFlagRelease, 10);
+    receiveFrame(1, kMuxFlagClose, 0);
+    expectFrame(1, kMuxFlagDone, 0);
+    receiveFrame(1, kMuxFlagDone, 0);
+    twfRequire(f.delivered == 8, "detachment entered a retired sink");
+    localFinish(2);
+    completeClose(2);
+    teardown();
+}
+
+static void testBlockedCarrierHandoff(void)
+{
+    setup();
+    negotiateWindow(1, 4 * kWindow);
+    app_state_t *app = attach(1);
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+    tunnelBlockUpstreamPayload(f.carrier, f.parent);
+    produce(1, 2 * kWindow);
+    advanceClock(5);
+    twfRequire(tunnelPayloadPending(f.parent, true) && ! tunnelDispatchHasFeedback(f.parent) &&
+                   app->flow.source_pause_notified,
+               "blocked carrier lost a framed write or released the producer");
+    expectQuiet();
+    receiveFrame(1, kMuxFlagData, 3);
+    advanceClock(5);
+    twfRequire(f.delivered == 3, "blocked carrier output stopped decoding the other direction");
+    expectQuiet();
+    tunnelUnblockUpstreamPayload(f.carrier, f.parent);
+    advanceClock(5);
+    expectFrame(1, kMuxFlagData, kWindow);
+    expectFrame(1, kMuxFlagRelease, 3);
+    expectFrame(1, kMuxFlagData, kWindow);
+    twfRequire(! app->flow.source_pause_notified, "carrier unblocked without resuming the writer");
     localFinish(1);
     completeClose(1);
     teardown();
@@ -976,6 +1055,8 @@ int main(void)
     TEST_RUN_CASE(testSplitSplice);
 #endif
     TEST_RUN_CASE(testReentrantProgress);
+    TEST_RUN_CASE(testBlockedChildHandoff);
+    TEST_RUN_CASE(testBlockedCarrierHandoff);
     TEST_RUN_CASE(testDeferredInputBudget);
     TEST_RUN_CASE(testStagingRefusal);
     TEST_RUN_CASE(testPeerCloseCancelsStaging);

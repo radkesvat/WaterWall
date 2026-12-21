@@ -334,6 +334,12 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
         if (g_fallback_finish_task.pending)
         {
             fallbackFinishDriveDelayedTask();
+            if (action == 4)
+            {
+                twfRequire(! f.fallback.capture_len && ! g_fallback_finish_task.pending,
+                           "delayed transcript bypassed the final Init Pause");
+                tunnelDownStreamResume(f.tls, f.line);
+            }
         }
         twfRequire(f.fallback.capture_len == n + 5 && memcmp(f.captured, bytes, n) == 0 &&
                        memcmp(f.captured + n, "LATER", 5) == 0,

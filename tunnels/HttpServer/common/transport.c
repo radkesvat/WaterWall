@@ -1,6 +1,7 @@
 #include "transport.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_stream.h"
 
 /* A delayed request can select HTTP/1 or Upgrade before the due timer
  * runs. Check at each new handoff, never partway through a frame. */
@@ -156,6 +157,99 @@ static bool sendResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sb
     return httpserverSendRawDown(t, l, ls, buf);
 }
 
+static line_t *responseSource(httpserver_lstate_t *ls)
+{
+    return ls->split_role == kHttpServerSplitRoleDownload ? ls->split_main_line : ls->service_line;
+}
+
+static void resumeResponse(void *userdata)
+{
+    httpserver_lstate_t *ls   = userdata;
+    tunnel_t            *t    = ls->tunnel;
+    line_t              *wire = ls->line;
+    if (! lineCanStartWork(wire, t) || ls->next_finished)
+        return;
+    if (! httpserverTransportFlushPendingDown(t, wire, ls) && lineCanStartWork(wire, t))
+        httpserverTransportCloseBothDirections(t, wire, ls);
+}
+
+bool httpserverAwaitResponseWire(httpserver_lstate_t *ls)
+{
+    line_t *source = responseSource(ls);
+    assert(source != NULL);
+    if (! ls->source_paused)
+    {
+        ls->source_paused = true;
+        if (! ls->prev_paused)
+            tunnelNextUpStreamPause(ls->tunnel, source);
+    }
+    if (ls->prev_paused || tunnelFeedbackPending(&ls->source_resume))
+        return true;
+    if (tunnelNextPayloadBlocked(ls->tunnel, ls->line, false))
+        return tunnelAfterNextPayload(ls->tunnel, ls->line, false, &ls->source_resume, resumeResponse, ls);
+    return tunnelAfterLinkedPayload(source, ls->line, false, &ls->source_resume, resumeResponse, ls);
+}
+
+/* The separate wire owns an accepted response even when its service
+ * finishes. Keep only the current encoder cursor outside the startup FIFO. */
+static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
+{
+    size_t written = 0;
+    for (unsigned count = 0;; ++count)
+    {
+        if (ls->response_body == NULL)
+            ls->response_body = bufferqueuePopFront(&ls->pending_down);
+        const bool more = ls->response_body != NULL;
+        if (! more && (! ls->source_paused || ls->next_finished))
+            return true;
+        /* A WebSocket frame is indivisible. A large one needs an idle
+         * wire for immediate delivery, outside the service traversal. */
+        const bool wait_frame =
+            more && ls->websocket_active &&
+            (tunnelNextPayloadBlocked(t, wire, false) ||
+             (sbufGetLength(ls->response_body) > kTunnelPayloadHandoff && ! tunnelDispatchCanStartBatch(wire)));
+        if (! ls->next_finished && (wait_frame || ls->prev_paused || tunnelDeliveryPending(wire, false) ||
+                                    written >= kTunnelPayloadHandoff || count == 64))
+        {
+            if (more && sbufGetQueueCharge(ls->response_body) > kHttpServerPendingCharge)
+                return false;
+            /* A queued header normally drains at the end of this call.
+             * Settle it before deciding whether a short reply needs pressure. */
+            if (! ls->source_paused && ! ls->prev_paused && tunnelDispatchHasFeedback(wire) &&
+                sbufGetLength(ls->response_body) <= kTunnelPayloadHandoff)
+                return tunnelAfterLinkedFeedback(wire, responseSource(ls), &ls->source_resume, resumeResponse, ls);
+            return httpserverAwaitResponseWire(ls);
+        }
+        if (! more)
+        {
+            ls->source_paused = false;
+            tunnelNextUpStreamResume(t, responseSource(ls));
+            return true;
+        }
+        if (ls->next_finished && (ls->prev_paused || tunnelNextPayloadBlocked(t, wire, false)))
+            return false;
+
+        sbuf_t *body = ls->response_body;
+        if (ls->runtime_proto == kHttpServerRuntimeHttp1 && ! ls->websocket_active && sbufGetLength(body) != 0)
+        {
+            sbuf_t *chunk = http1TakeChunk(lineGetBufferPool(wire), &ls->response_body, true, false);
+            written += sbufGetLength(chunk);
+            if (! httpserverSendRawDown(t, wire, ls, chunk))
+                return false;
+        }
+        else
+        {
+            if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw && ! ls->next_finished)
+                body = tunnelTakeStreamPiece(wire, false, &ls->response_body);
+            else
+                ls->response_body = NULL;
+            written += sbufGetLength(body);
+            if (! sendResponseBody(t, wire, ls, body))
+                return false;
+        }
+    }
+}
+
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
 {
     const httpserver_tstate_t *ts = tunnelGetState(t);
@@ -166,9 +260,20 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
             lineReuseBuffer(l, payload);
         return true;
     }
+    if (ls->line_role == kHttpServerLineDirect && ls->split_role == kHttpServerSplitRoleNone)
+    {
+        assert(ls->h1_headers_parsed && payload != NULL);
+        if (! sendResponseHeaders(t, l, ls))
+        {
+            lineReuseBuffer(l, payload);
+            return false;
+        }
+        return sendResponseBody(t, l, ls, payload);
+    }
     if (payload != NULL && ls->runtime_proto == kHttpServerRuntimeUpgradedRaw)
     {
-        const size_t held = bufferqueueGetCharge(&ls->pending_down);
+        const size_t held =
+            bufferqueueGetCharge(&ls->pending_down) + (ls->response_body ? sbufGetQueueCharge(ls->response_body) : 0);
         if (held > kHttpServerUpgradeQueueChargeLimit ||
             sbufGetQueueCharge(payload) > kHttpServerUpgradeQueueChargeLimit - held)
         {
@@ -178,8 +283,7 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
         if (ls->receive.draining)
             return httpserverTransportQueuePendingDown(l, ls, payload);
     }
-    if (ls->pending_down_draining || (ts->websocket_enabled && ! ls->websocket_active) ||
-        ls->runtime_proto == kHttpServerRuntimeUnknown ||
+    if ((ts->websocket_enabled && ! ls->websocket_active) || ls->runtime_proto == kHttpServerRuntimeUnknown ||
         (ls->runtime_proto == kHttpServerRuntimeHttp1 &&
          (! ls->h1_headers_parsed || (ts->websocket_enabled && ! ls->h1_response_headers_sent))) ||
         (ls->runtime_proto == kHttpServerRuntimeHttp2 && ls->h2_stream_id <= 0))
@@ -187,53 +291,59 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
         return payload == NULL || httpserverTransportQueuePendingDown(l, ls, payload);
     }
 
-    /* Keep a ready response outside the backlog allowance. */
-    if (bufferqueueGetEntryCount(&ls->pending_down) != 0)
+    if (ls->response_body != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0)
     {
         if (payload != NULL && ! httpserverTransportQueuePendingDown(l, ls, payload))
             return false;
         payload = NULL;
     }
-    else if (payload == NULL && ls->split_role != kHttpServerSplitRoleDownload)
+    else if (payload == NULL && ls->split_role != kHttpServerSplitRoleDownload &&
+             (! ls->source_paused || ls->runtime_proto == kHttpServerRuntimeHttp2))
         return true;
 
-    buffer_pool_t *pool       = lineGetBufferPool(l);
-    ls->pending_down_draining = true;
     if (! sendResponseHeaders(t, l, ls))
     {
         if (payload != NULL)
-            bufferpoolReuseBuffer(pool, payload);
+            lineReuseBuffer(l, payload);
         return false;
     }
-
-    /* Independent drains can receive a new response before a write
-     * returns. Finish the current body before taking another entry. */
-    while (! ls->websocket_close_sent)
+    if (ls->runtime_proto != kHttpServerRuntimeHttp2)
     {
-        if (payload == NULL)
-        {
-            payload = bufferqueuePopFront(&ls->pending_down);
-            if (payload == NULL)
-                break;
-        }
+        if (payload != NULL)
+            ls->response_body = payload;
+        return tunnelFeedbackPending(&ls->source_resume) || drainResponse(t, l, ls);
+    }
+
+    /* The nghttp2 provider owns pacing and credit after stream selection. */
+    if (payload != NULL)
+        return sendResponseBody(t, l, ls, payload);
+    while ((payload = bufferqueuePopFront(&ls->pending_down)) != NULL)
         if (! sendResponseBody(t, l, ls, payload))
             return false;
-        payload = NULL;
-    }
-    if (payload != NULL)
-        bufferpoolReuseBuffer(pool, payload);
-    ls->pending_down_draining = false;
     return true;
 }
 
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
+    /* A detached HTTP/1 greeting belongs to the wire's final output turn.
+     * The opening request still runs in the opposite direction. */
+    if (ls->line_role == kHttpServerLineWire && ls->next_finished && ! ls->finish_dispatching &&
+        ls->runtime_proto != kHttpServerRuntimeHttp2)
+        return true;
+    if (ls->line_role == kHttpServerLineDirect && ls->split_role == kHttpServerSplitRoleNone)
+    {
+        if (ls->h1_headers_parsed && ! ls->prev_paused && ! ls->next_finished)
+            tunnelUnblockDownstreamPayload(t, l);
+        return true;
+    }
     return httpserverTransportWriteResponse(t, l, ls, NULL);
 }
 
 void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    if (ls->line_role == kHttpServerLineWire)
+    if (ls->split_role != kHttpServerSplitRoleNone)
+        httpserverSplitRejectInput(t, l);
+    else if (ls->line_role == kHttpServerLineWire)
         httpserverWireClose(t, l, true);
     else if (ls->line == l)
     {

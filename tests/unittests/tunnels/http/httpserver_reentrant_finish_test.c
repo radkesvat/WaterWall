@@ -22,6 +22,7 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
+#include "tunnel_dispatch.h"
 #include "wloop_internal.h"
 
 enum
@@ -303,7 +304,10 @@ static void fixtureStartDirect(httpserver_fixture_t *fixture)
     ((httpserver_tstate_t *) tunnelGetState(fixture->http))->version_mode = kHttpVersionModeHttp1;
     fixture->next->fnInitU                                                = stopInit;
     tunnelNextUpStreamInit(fixture->prev, fixture->line);
-    ((httpserver_lstate_t *) lineGetState(fixture->line, fixture->http))->h1_response_headers_sent = true;
+    httpserver_lstate_t *ls      = lineGetState(fixture->line, fixture->http);
+    ls->h1_headers_parsed        = true;
+    ls->h1_response_headers_sent = true;
+    tunnelUnblockDownstreamPayload(fixture->http, fixture->line);
 }
 
 static void fixtureTeardown(httpserver_fixture_t *fixture)
@@ -667,7 +671,10 @@ static void caseBadRequestClosesWire(bool capable)
     else
     {
         fixtureStartDirect(&fixture);
-        ((httpserver_lstate_t *) lineGetState(fixture.line, fixture.http))->h1_response_headers_sent = false;
+        httpserver_lstate_t *ls      = lineGetState(fixture.line, fixture.http);
+        ls->h1_headers_parsed        = false;
+        ls->h1_response_headers_sent = false;
+        tunnelBlockDownstreamPayload(fixture.http, fixture.line);
     }
 
     static const uint8_t request[] = "POST / HTTP/1.1\r\nContent-Length:\r\n\r\n";
@@ -1013,6 +1020,9 @@ static void pauseDuringResponseCredit(tunnel_t *prev, line_t *wire, sbuf_t *buf)
 {
     lineReuseBuffer(wire, buf);
     prev->fnPayloadD = discardSetupWire;
+    /* Delay the first write's Pause across a worker yield. */
+    for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
+        tunnelNextUpStreamPayload(prev, wire, bufferpoolGetSmallBuffer(lineGetBufferPool(wire)));
     tunnelNextUpStreamPause(prev, wire);
 }
 
@@ -1028,17 +1038,20 @@ static void caseHttp2ResponsePressure(void)
     const uint32_t bytes     = kHttpServerHttp2PauseDataBytes + 1U;
     tunnelPrevDownStreamPayload(fixture.next, fixture.service, fixturePayload(&fixture, bytes));
     twfRequireEqualText(fixture.trace.seq, "U", "response high water did not hold the service");
-    /* Credit for the connection and then the stream. The DATA spans
-     * several dispatch quanta at the fixture's forced chunk size. */
+    /* Credit for the connection and then the stream. */
     const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 16, 0, 0};
     fixtureFeedWire(&fixture, credit, sizeof(credit));
     fixtureIncreaseResponseWindow(&fixture, bytes);
-    twfRequire(linePendingDispatchCount(fixture.line) != 0, "DATA did not cross a worker yield");
+    twfRequire(linePendingDispatchCount(fixture.line) != 0, "DATA feedback did not cross a worker yield");
     twfRequireEqualText(fixture.trace.seq, "U", "service resumed before DATA feedback");
     httpTestSettle(fixture.env.loop);
-    twfRequireEqualText(fixture.trace.seq, "UU", "service resumed through transport pressure");
+    twfRequireEqualText(fixture.trace.seq, "U", "service resumed through transport pressure");
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    twfRequire(h2DataPendingBytes(&ls->h2_data) >= bytes - 16384 && ls->h2_output.waiting,
+               "server kept writing after the first DATA feedback");
     tunnelNextUpStreamResume(fixture.prev, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "UUR", "clearing both holds did not Resume once");
+    twfRequire(h2DataPendingBytes(&ls->h2_data) == 0, "transport Resume stalled the server response");
+    twfRequireEqualText(fixture.trace.seq, "UR", "clearing both holds did not Resume once");
     fixtureTeardown(&fixture);
 }
 
@@ -1314,6 +1327,7 @@ static void caseServiceFinishesBeforeDetection(bool http1, bool expire)
             now_us                  = ls->close_drain_deadline_ms * 1000;
         }
         fixtureFeedWire(&fixture, request + sizeof(request) - 3, 2);
+        fixtureAdvanceTo(&fixture, now_us);
         if (expire)
             twfRequire(fixture.trace.capture_len == 0, "late HTTP/1 request released expired bytes");
         else
@@ -1326,6 +1340,46 @@ static void caseServiceFinishesBeforeDetection(bool http1, bool expire)
         fixtureRequireResponse(&fixture, NULL, 5);
     }
     twfRequire(fixture.trace.prev_finish == 1 && fixture.trace.next_finish == 0, "early response Finish mismatch");
+    fixtureTeardown(&fixture);
+}
+
+static void caseFullGreetingBeforeDetection(void)
+{
+    twfSetCase("a full HTTP/1 greeting and its framing outlive the finished service");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixtureStartCapable(&fixture, kHttpVersionModeBoth);
+    forced_send_chunk_size         = kTestLargeBufferSize;
+    fixture.prev->fnPayloadD       = twfPrevPayload;
+    fixture.trace.capture_capacity = kHttpServerPendingBytes + kTestLargeBufferSize;
+    fixture.trace.capture          = memoryAllocateZero(fixture.trace.capture_capacity);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, kTunnelPayloadHandoff + 2, 32);
+        sbufSetLength(buf, kTunnelPayloadHandoff);
+        memorySet(sbufGetMutablePtr(buf), 'A' + i, kTunnelPayloadHandoff);
+        tunnelDownStreamPayload(fixture.http, fixture.service, buf);
+    }
+    fixtureFinishService(&fixture);
+    static const uint8_t request[] = "GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n";
+    fixtureFeedWire(&fixture, request, sizeof(request) - 1);
+    fixtureAdvanceTo(&fixture, now_us);
+    const char *part = strstr((const char *) fixture.trace.capture, "\r\n\r\n");
+    twfRequire(part != NULL, "missing response headers");
+    part += 4;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfRequire(memcmp(part, "100000\r\n", 8) == 0, "missing greeting chunk");
+        part += 8;
+        for (size_t j = 0; j < kTunnelPayloadHandoff; ++j)
+            twfRequire(part[j] == (char) ('A' + i), "greeting changed or reordered");
+        part += kTunnelPayloadHandoff;
+        twfRequire(memcmp(part, "\r\n", 2) == 0, "truncated greeting chunk");
+        part += 2;
+    }
+    twfRequire(strcmp(part, "0\r\n\r\n") == 0 && fixture.trace.prev_finish == 1 && ! fixture.trace.next_finish,
+               "detached response lost its final chunk or Finish");
+    memoryFree(fixture.trace.capture);
     fixtureTeardown(&fixture);
 }
 
@@ -1740,6 +1794,7 @@ int main(void)
     caseServiceFinishesBeforeDetection(false, false);
     caseServiceFinishesBeforeDetection(true, false);
     caseServiceFinishesBeforeDetection(true, true);
+    caseFullGreetingBeforeDetection();
     caseBadRequestClosesWire(false);
     caseBadRequestClosesWire(true);
     caseWebSocketPongClosesWire();

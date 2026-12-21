@@ -38,6 +38,9 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     if (ts->version_mode == kHttpVersionModeHttp1)
     {
+        /* A greeting cannot be framed before the request. Keep both
+         * handshake readers running when another client follows us. */
+        tunnelBlockDownstreamPayload(t, l);
         tunnelNextUpStreamInit(t, l);
         return;
     }

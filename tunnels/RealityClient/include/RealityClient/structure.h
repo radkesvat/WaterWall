@@ -2,6 +2,7 @@
 
 #include "RealityCommon/reality_v2.h"
 #include "TlsClient/interface.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef struct realityclient_tstate_s
@@ -24,14 +25,10 @@ typedef enum realityclient_phase_e
 
 typedef struct realityclient_lstate_s
 {
-    tunnel_t        *owner;
-    line_t          *line;
-    wloop_deferred_t producer_wake;
+    tunnel_startup_t startup;
     bool             preparing_takeover;
-    buffer_stream_t read_stream;
+    buffer_stream_t  read_stream;
     buffer_stream_t  handoff_stream;
-    buffer_budget_t  pending_budget;
-    buffer_queue_t   pending_up;
 
     uint8_t                     session_id[kRealityV2SessionIdSize];
     uint8_t                     c2s_key[kRealityV2KeySize];
@@ -50,9 +47,6 @@ typedef struct realityclient_lstate_s
     bool                  handoff_request_sent : 1;
     bool                  handoff_ack_authenticated : 1;
     bool                  handoff_confirm_sent : 1;
-
-    bool plaintext_producer_paused : 1; // Local plaintext FIFO/protocol hold.
-    bool next_paused : 1;               // Independent received pressure toward prev.
 } realityclient_lstate_t;
 
 typedef enum realityclient_read_result_e
@@ -65,8 +59,6 @@ typedef enum realityclient_read_result_e
 enum
 {
     kRealityClientMaxFramePrefixSize = kRealityV2TlsRecordHeaderSize + kRealityV2MaxVisiblePrefixSize,
-    kRealityClientPendingBytes       = 2U * 1024U * 1024U,
-    kRealityClientPendingCharge      = 8U * 1024U * 1024U,
 };
 
 WW_EXPORT void         realityclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -97,7 +89,6 @@ sbuf_t *realityclientEncryptFrame(tunnel_t *t, line_t *l, uint8_t record_kind, c
 bool    realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 bool    realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind);
 bool    realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool    realityclientFlushPendingUpstream(tunnel_t *t, line_t *l);
 void    realityclientCleanup(tunnel_t *t, line_t *l);
 void    realityclientCloseLineBidirectional(tunnel_t *t, line_t *l);
 void    realityclientFailAuthenticated(tunnel_t *t, line_t *l);

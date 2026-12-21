@@ -265,14 +265,14 @@ static void testLatestPressureAndNullFirst(void)
 static unsigned received;
 enum
 {
-    kLargePayload = 3 * 1024 * 1024
+    kLargePayload = 1024 * 1024
 };
 
 static void enqueueLarge(est_fixture_t *f, line_t *l)
 {
     sbuf_t *body = bufferpoolGetBestFit(lineGetBufferPool(l), kLargePayload, 16);
     sbufSetLength(body, kLargePayload);
-    sbuf_t *empty = twfTrackAcquired(sbufCreateWithPadding(16U * 1024U * 1024U, 64));
+    sbuf_t *empty = twfTrackAcquired(sbufCreateWithPadding(6U * 1024U * 1024U, 64));
     sbufSetLength(empty, 0);
     twfRequire(tunnelSubmitPayload(f->prev, l, true, body, NULL, NULL) == kTunnelPayloadQueued &&
                    tunnelSubmitPayload(f->prev, l, true, empty, NULL, NULL) == kTunnelPayloadQueued,
@@ -301,6 +301,9 @@ static void testAdmissionOwnership(void)
         handoff_after_open = handoff;
         received           = 0;
         submit(&f, "A");
+        twfRequire(received == 4 && wloopDeferPending(&f.env.worker.dispatch.wake),
+                   "the byte quantum did not preserve the final empty write");
+        discard wloopProcessEvents(f.env.loop, 0);
         twfRequire(received == 5 && lineIsAlive(f.line) && tunnelIsTransparentForLine(f.node, f.line) == handoff,
                    "queued startup inputs were lost or closed the gate");
         teardown(&f);

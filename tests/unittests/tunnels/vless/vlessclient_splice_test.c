@@ -109,6 +109,7 @@ enum
 {
     kQueueFragments,
     kQueueLargeAllocation,
+    kQueueChargeOverflow,
     kQueueEmptyBodies,
     kCloseBeforeDelivery
 };
@@ -199,17 +200,27 @@ static void performAction(unsigned boundary)
         const unsigned empty = f.retention_case == kQueueEmptyBodies ? 4096 : 0;
         for (unsigned i = 0; i < empty; ++i)
             tunnelDownStreamPayload(f.t, f.carrier, bytes("", 0, false, 320));
-        for (unsigned i = 0; i < 1024; ++i)
+        const unsigned count = f.retention_case == kQueueLargeAllocation ? 1023U : 1024U;
+        for (unsigned i = 0; i < count; ++i)
         {
             memset(data, (int) (i % 251), f.retention_size);
             tunnelDownStreamPayload(f.t, f.carrier, bytes(data, f.retention_size, f.retention_pipe, 384));
         }
         if (f.retention_case == kQueueLargeAllocation)
-            tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes("x", 1));
+        {
+            sbuf_t *last = twfTrackAcquired(sbufCreateWithPadding(4U << 20, 320));
+            sbufSetLength(last, 1);
+            sbufWriteUI8(last, 'x');
+            tunnelDownStreamPayload(f.t, f.carrier, last);
+        }
         twfRequire(lineCanStartWork(f.application, f.t) && f.down_len == 1 &&
-                       linePendingDispatchCount(f.carrier) ==
-                           empty + 1024U + (f.retention_case == kQueueLargeAllocation),
+                       linePendingDispatchCount(f.carrier) == empty + 1024U,
                    "dispatcher did not preserve all waiting body entries");
+        if (f.retention_case == kQueueChargeOverflow)
+        {
+            tunnelDownStreamPayload(f.t, f.carrier, oversizedBytes("", 0));
+            twfRequire(! lineCanStartWork(f.application, f.t), "oversized empty replay left admission open");
+        }
         if (f.retention_case == kCloseBeforeDelivery)
             finishFromApplication();
     }
@@ -840,6 +851,57 @@ static void testPressure(void)
                "nested admitted batch overtook empty or older input");
     end();
 }
+static void testLargeDatagramRun(bool blocked)
+{
+    twfSetCase("a fitting carrier read can exceed one application dispatch allowance");
+    begin(true, "127.0.0.1", 128, 0, false);
+    /* Room for all 33 frame headers, with more than 2 MiB of decoded data. */
+    enum
+    {
+        count     = 33,
+        body_size = UINT16_MAX - 16
+    };
+    static_assert(count * (body_size + 2) <= kVlessClientMaxUdpBufferedBytes, "wire exceeds reader");
+    static_assert(count * body_size > 2 * kTunnelPayloadHandoff, "test must cross a dispatch allowance");
+    uint8_t *wire   = memoryAllocate(kVlessClientMaxUdpBufferedBytes);
+    uint32_t length = 0;
+    establish();
+    response();
+    for (unsigned i = 0; i < count; ++i)
+    {
+        wire[length++] = (uint8_t) (body_size >> 8);
+        wire[length++] = (uint8_t) body_size;
+        memorySet(wire + length, i, body_size);
+        length += body_size;
+    }
+    if (blocked)
+        tunnelBlockDownstreamPayload(f.prev, f.application);
+    tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+    memoryFree(wire);
+    vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
+    twfRequire(lineIsAlive(f.application) && wloopDeferPending(&ls->input_wake) &&
+                   (blocked ? ! f.deliveries_down : f.deliveries_down > 0) &&
+                   f.down_len <= kTunnelPayloadHandoff + UINT16_MAX,
+               "large coalesced datagrams exceeded a turn or closed the application");
+    if (blocked)
+    {
+        const size_t held = bufferreaderLength(&ls->reader);
+        for (unsigned i = 0; i < 3; ++i)
+            twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not settle carrier feedback");
+        twfRequire(held && lineIsAlive(f.application) && ! wloopDeferPending(&ls->input_wake) &&
+                       ! wloopDeferPending(&f.env.worker.dispatch.wake) && bufferreaderLength(&ls->reader) == held,
+                   "parser polled or consumed a blocked datagram suffix");
+        tunnelUnblockDownstreamPayload(f.prev, f.application);
+    }
+    for (unsigned i = 0; i < count && f.deliveries_down < count; ++i)
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "UDP parser continuation");
+    twfRequire(f.deliveries_down == count && f.down_len == count * body_size,
+               "a delayed datagram stalled, split or disappeared");
+    for (unsigned i = 0; i < f.down_len; ++i)
+        twfRequire(f.down[i] == i / body_size, "coalesced datagrams changed order or bytes");
+    end();
+}
+
 static void testUdpRetention(bool pipe)
 {
     twfSetCase("UDP incomplete body compacts excessive fragments without rejecting the datagram");
@@ -963,11 +1025,17 @@ static void testNestedTcpRetention(void)
         f.boundary     = 5;
         f.action       = 11;
         tunnelDownStreamPayload(f.t, f.carrier, bytes("\0\0A", 3, false, 320));
-        twfRequire(lineIsAlive(f.application) && f.down_len == 1U + kVlessClientMaxOrderBytes + extra &&
-                       f.down[0] == 'A' && f.down[kVlessClientMaxOrderBytes] == 'r' &&
-                       (! extra || f.down[f.down_len - 1] == 'x'),
-                   "queued body bytes were lost or reordered");
-        requireTcpTransparent();
+        if (extra)
+            twfRequire(! lineIsAlive(f.application) && f.down_len == 1 && f.down[0] == 'A' && f.finishes == 1 &&
+                           f.transport_finishes == 1,
+                       "dispatcher overflow delivered a partial suffix or failed to close");
+        else
+        {
+            twfRequire(lineIsAlive(f.application) && f.down_len == 1U + kVlessClientMaxOrderBytes && f.down[0] == 'A' &&
+                           f.down[kVlessClientMaxOrderBytes] == 'r',
+                       "queued body bytes were lost or reordered");
+            requireTcpTransparent();
+        }
         end();
     }
     twfSetCase("TCP handoff preserves queued fragments, large allocations and Finish");
@@ -986,14 +1054,15 @@ static void testNestedTcpRetention(void)
                 const size_t turns = linePendingDispatchCount(f.carrier) / kTunnelDispatchQuantum + 2;
                 for (size_t turn = 0; turn < turns && linePendingDispatchCount(f.carrier) != 0; ++turn)
                     discard wloopProcessEvents(f.env.loop, 0);
-                const bool closed = mode == kCloseBeforeDelivery;
+                const bool   closed     = mode == kCloseBeforeDelivery || mode == kQueueChargeOverflow;
+                const size_t body_bytes = (mode == kQueueLargeAllocation ? 1023U : 1024U) * size;
                 twfRequire(linePendingDispatchCount(f.carrier) == 0 && lineIsAlive(f.application) == ! closed,
                            "retained TCP settlement changed");
-                twfRequire(f.down_len == (closed ? 1U : 1U + 1024U * size + (mode == kQueueLargeAllocation)),
+                twfRequire(f.down_len == (closed ? 1U : 1U + body_bytes + (mode == kQueueLargeAllocation)),
                            "nested TCP delivery count changed");
                 if (! closed)
                 {
-                    for (unsigned i = 0; i < 1024U * size; ++i)
+                    for (unsigned i = 0; i < body_bytes; ++i)
                         twfRequire(f.down[1 + i] == (i / size) % 251, "nested TCP FIFO bytes changed");
                     if (mode == kQueueLargeAllocation)
                         twfRequire(f.down[f.down_len - 1] == 'x', "lost last byte in a large allocation");
@@ -1830,8 +1899,7 @@ static void testExistingAssociationAfterAdmissionClose(void)
             size_t  prior_up = f.up_len;
             line_t *carrier  = f.carrier;
             twfRequire(f.requests == 1 && f.inits == 1, "fixture did not establish its original association");
-            twfRequire(wloopInvokeNormalCallback(f.env.loop, sendFinalAdmittedPayload, &admission),
-                       "fixture failed to admit its final callback root");
+            wloopInvokeNormalCallback(f.env.loop, sendFinalAdmittedPayload, &admission);
             twfRequire(lineIsAlive(f.application) && f.carrier == carrier && f.inits == 1 && f.finishes == 0 &&
                            f.transport_finishes == 0 && f.requests == 1 && f.up_len == prior_up + (udp ? 3 : 1) &&
                            f.up[f.up_len - 1] == 'B' && f.down_len == 1 && f.down[0] == 'R',
@@ -1867,6 +1935,8 @@ int main(void)
     testEmptyUdp(false);
     testEmptyUdp(true);
     testPressure();
+    testLargeDatagramRun(false);
+    testLargeDatagramRun(true);
     testUdpRetention(false);
     testUdpRetention(true);
     testUdpRetentionRefusal();

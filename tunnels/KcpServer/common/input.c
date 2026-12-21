@@ -141,21 +141,16 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
     }
     /* The carrier slot serializes datagrams. Preserve the admission
      * limits for this delivery before handing it to the session. */
-    buffer_budget_cost_t cost;
-    const bool           valid_cost = bufferbudgetTryGetCost(buf, &cost);
-    if (! valid_cost || cost.bytes > kKcpInputByteLimit || cost.charge > kKcpInputChargeLimit)
+    const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
+    if (cost.bytes > kKcpInputByteLimit || cost.charge > kKcpInputChargeLimit)
     {
-        if (valid_cost)
-            LOGW("KcpServer: closing carrier: input admission refused "
-                 "(worker=%u, incoming_bytes=%zu, byte_limit=%u, incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
-                 (unsigned) carrier->wid,
-                 cost.bytes,
-                 (unsigned) kKcpInputByteLimit,
-                 cost.charge,
-                 (unsigned) kKcpInputChargeLimit);
-        else
-            LOGW("KcpServer: closing carrier: input allocation charge is unrepresentable (incoming_bytes=%zu)",
-                 sbufGetLength(buf));
+        LOGW("KcpServer: closing carrier: input admission refused "
+             "(worker=%u, incoming_bytes=%zu, byte_limit=%u, incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
+             (unsigned) carrier->wid,
+             cost.bytes,
+             (unsigned) kKcpInputByteLimit,
+             cost.charge,
+             (unsigned) kKcpInputChargeLimit);
         lineReuseBuffer(carrier->line, buf);
         kcpserverCarrierClose(carrier, true);
         return;

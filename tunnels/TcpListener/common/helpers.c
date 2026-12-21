@@ -38,7 +38,7 @@ void tcplistenerInitiateClose(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
     tcpAdapterDetach(ls->io);
-    wioClose(ls->io);
+    wioCloseAfterDrain(ls->io);
     tunnelCloseFrom(t, l, tcplistenerLinestateDestroy);
 }
 
@@ -82,7 +82,7 @@ static void settleSocket(void *userdata)
     }
 
     // An earlier queued reply can block the writer again before Resume.
-    if (wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
+    if (tcpAdapterResumeWrite(ls->io))
         tunnelNextUpStreamResume(ls->tunnel, ls->line);
 }
 
@@ -157,7 +157,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     socketacceptresultDestroy(data);
 
     wioSetCallBackRead(io, onRecv);
-    wioSetCallBackTerminal(io, onClose);
+    wioSetCallBackClose(io, onClose);
     // wioSetReadTimeout(io, 1600 * 1000);
 
     ls->idle_handle = localidletableCreateItem(
@@ -173,12 +173,12 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
 
     /* A direct Init can retire this source. In a loop callback an already
      * pressured Mux parent can still have a Pause waiting behind a yield. */
-    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->io == io)
+    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->io != NULL)
         awaitSocketFeedback(ls);
     return;
 
 refuse_socket:
-    wioFree(io);
+    wioClose(io);
     socketacceptresultDestroy(data);
 }
 
@@ -187,11 +187,7 @@ void tcplistenerOnWriteComplete(wio_t *io)
     tcplistener_lstate_t *ls = weventGetUserdata(io);
     assert(ls != NULL && ls->io == io);
     tcplistenerApplyReadPreference(ls);
-    awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(io));
-    if (! wioCheckWriteComplete(io))
-        return;
-    const awq_write_result_t result = tcpAdapterDrainWrites(io, &ls->write_queue, tcplistenerOnWriteComplete);
-    if (result == kAwqWriteComplete && awqResumePending(&ls->write_queue))
+    if (wioCheckWriteComplete(io))
         awaitSocketFeedback(ls);
 }
 
@@ -208,7 +204,7 @@ void tcplistenerOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
     line_t   *l = ls->line;
 
     LOGW("TcpListener: expired 1 tcp connection on FD:%x ", wioGetFD(ls->io));
-    tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
-    wioClose(ls->io);
+    tcpAdapterDetach(ls->io);
+    wioCloseAfterDrain(ls->io);
     tunnelCloseFrom(t, l, tcplistenerLinestateDestroy);
 }

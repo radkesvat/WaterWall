@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_admission.h"
 
 /* A successful admission transfers buf to the reader. Refusal leaves it with the caller. */
 static bool admitInput(vlessclient_lstate_t *ls, sbuf_t *buf)
@@ -52,9 +53,9 @@ static void continueInput(void *userdata)
     tunnel_t             *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(ls->application_line))
+    if (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(ls->application_line, false))
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+        if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             vlessclientCloseLine(t, l, kVlessClientCloseInternal);
         return;
     }
@@ -77,11 +78,15 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
 
     /* Complete UDP frames drain through Pause, including after a worker yield. */
     const bool independent = application != l && tunnelDispatchCanStartBatch(l);
+    /* A legal coalesced read can exceed the other line's entire
+     * allowance. Yield between whole datagrams as well as by count. */
+    const size_t initial   = bufferreaderLength(&ls->reader);
     unsigned remaining = kVlessUdpBurst;
     for (;;)
     {
         if (application != l && bufferreaderLength(&ls->reader) != 0 &&
-            (remaining-- == 0 || linePendingDispatchCount(application) >= kVlessUdpBurst))
+            (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoff || remaining-- == 0 ||
+             tunnelPayloadShouldYield(application, false) || linePendingDispatchCount(application) >= kVlessUdpBurst))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;
@@ -93,7 +98,7 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
         if (body == NULL)
             break;
         tunnelPrevDownStreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDispatchHasFeedback(application)))
+        if (independent && (tunnelDispatchHasFeedback(l) || tunnelDeliveryPending(application, false)))
             remaining = 0;
     }
     return true;
@@ -131,7 +136,7 @@ void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         vlessclientCloseLine(t, l, kVlessClientCloseInternal);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake))
+    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
     {
         discard settleInput(ls);
         return;

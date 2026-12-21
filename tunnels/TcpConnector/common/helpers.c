@@ -43,7 +43,7 @@ void tcpconnectorInitiateClose(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
     tcpAdapterDetach(ls->io);
-    wioClose(ls->io);
+    wioCloseAfterDrain(ls->io);
     tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
 }
 
@@ -74,19 +74,8 @@ static void onRecv(wio_t *io, sbuf_t *buf)
 static void releaseWritePause(void *userdata)
 {
     tcpconnector_lstate_t *ls = userdata;
-    if (wioCheckWriteComplete(ls->io) && awqTakeResume(&ls->write_queue))
+    if (tcpAdapterResumeWrite(ls->io))
         tunnelPrevDownStreamResume(ls->tunnel, ls->line);
-}
-
-static void resumeAfterWrites(tcpconnector_lstate_t *ls)
-{
-    // Est and the last write completion share this decision. An Est
-    // reply can block the socket again while the old Pause is outstanding.
-    if (awqResumePending(&ls->write_queue))
-    {
-        const bool admitted = tunnelAfterFeedback(ls->line, &ls->resume_feedback, releaseWritePause, ls);
-        discard    admitted; // Quiescence keeps the Pause in force through owner drain.
-    }
 }
 
 void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
@@ -113,21 +102,8 @@ void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
     if (! lstate->read_paused && wioRead(upstream_io) != 0)
         return;
 
-    const awq_write_result_t result =
-        tcpAdapterDrainWrites(upstream_io, &lstate->write_queue, tcpconnectorOnWriteComplete);
-    if (result == kAwqWriteFailed)
-        return;
-
-    // Transport readiness is independent of application write backpressure.
-    if (! awqResumePending(&lstate->write_queue))
-    {
-        tunnelPrevDownStreamEst(t, l);
-        return;
-    }
-
-    // On a direct call the entire exchange can finish before Est returns.
-    if (lineCallWithRef(l, tunnelPrevDownStreamEst, t) && lstate->io == upstream_io)
-        resumeAfterWrites(lstate);
+    // WIO has started connecting writes. A short write never delays Est.
+    tunnelPrevDownStreamEst(t, l);
 }
 
 void tcpconnectorOnWriteComplete(wio_t *io)
@@ -135,12 +111,11 @@ void tcpconnectorOnWriteComplete(wio_t *io)
     tcpconnector_lstate_t *ls = weventGetUserdata(io);
     assert(ls != NULL && ls->io == io);
     tcpconnectorApplyReadPreference(ls);
-    awqRefreshPending(&ls->write_queue, wioGetWriteBufSize(io));
-    if (! wioCheckWriteComplete(io))
-        return;
-    const awq_write_result_t result = tcpAdapterDrainWrites(io, &ls->write_queue, tcpconnectorOnWriteComplete);
-    if (result == kAwqWriteComplete)
-        resumeAfterWrites(ls);
+    if (wioCheckWriteComplete(io))
+    {
+        const bool admitted = tunnelAfterFeedback(ls->line, &ls->resume_feedback, releaseWritePause, ls);
+        discard    admitted; // Quiescence keeps the Pause in force through owner drain.
+    }
 }
 
 void tcpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
@@ -156,7 +131,7 @@ void tcpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_tcp)
     line_t   *l = ls->line;
 
     LOGW("TcpConnector: expired 1 tcp connection on FD:%x ", wioGetFD(ls->io));
-    tcpAdapterDetachAndFlush(ls->io, &ls->write_queue);
-    wioClose(ls->io);
+    tcpAdapterDetach(ls->io);
+    wioCloseAfterDrain(ls->io);
     tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
 }

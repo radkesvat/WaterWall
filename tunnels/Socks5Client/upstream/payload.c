@@ -1,7 +1,5 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
@@ -19,16 +17,9 @@ void socks5clientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->phase == kSocks5ClientPhaseEstablished && bufferqueueGetEntryCount(&ls->pending_up) == 0)
-    {
-        tunnelNextUpStreamPayload(t, l, buf);
-        return;
-    }
-
-    if (UNLIKELY(sbufGetLength(buf) == 0))
-    {
+    assert(ls->phase == kSocks5ClientPhaseEstablished);
+    if (sbufGetLength(buf) == 0)
         lineReuseBuffer(l, buf);
-        return;
-    }
-    socks5clientQueuePayload(t, l, buf);
+    else
+        tunnelNextUpStreamPayload(t, l, buf);
 }

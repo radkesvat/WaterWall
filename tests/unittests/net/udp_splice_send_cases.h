@@ -330,13 +330,14 @@ static void runSpliceUdpChecks(wloop_t *loop, buffer_pool_t *pool)
     {
         wio_t *io = wloopCreateUdpServer(loop, "127.0.0.1", 0);
         require(io != NULL, "failure socket");
+        const int fd     = wioGetFD(io);
         sbuf_t *buf    = makePipePayload(pool, 4000, "head");
         int     reader = dup(sbufSpliceMetadata(buf).pipefd[0]);
         require(reader >= 0, "observe discarded pipe");
         force_sendto_errno   = errors[e];
         int        sent      = wioWriteDatagram(io, buf, &peer);
         const bool transient = errors[e] == EINTR || errors[e] == EAGAIN || errors[e] == ENOBUFS;
-        require(sent == (transient ? 0 : -1) && ! wioIsClosed(io), "materialized send changed error policy");
+        require(sent == (transient ? 0 : -1) && wioExists(loop, fd), "materialized send changed error policy");
         require(wioGetWriteBufSize(io) == 0 && ! (wioGetEvents(io) & WW_WRITE), "failed UDP write was queued");
         require(pipe_reads > 0 && splice_calls == 0 && udp_sendto_calls == 1 && udp_sendto_length == 4004 &&
                     udp_sendto_flags == 0,

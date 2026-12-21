@@ -7,14 +7,14 @@
 typedef struct httpclient_split_start_s
 {
     wloop_deferred_t wake;
+    tunnel_feedback_t handoff;
     http1_header_t   header;
     size_t           offset;
     enum
     {
         kSplitUploadHeader,
         kSplitDownloadHeader,
-        kSplitUploadBody,
-        kSplitRelease
+        kSplitUploadBody
     } stage;
 } httpclient_split_start_t;
 
@@ -24,6 +24,7 @@ void httpclientSplitCancelStartup(httpclient_lstate_t *ls)
     if (start == NULL)
         return;
     ls->split_start = NULL;
+    tunnelCancelFeedback(&start->handoff);
     if (wloopDeferPending(&start->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &start->wake);
     memoryFree(start->header.data);
@@ -32,7 +33,7 @@ void httpclientSplitCancelStartup(httpclient_lstate_t *ls)
 
 static bool splitOpening(const httpclient_lstate_t *ls)
 {
-    return ls->split_start != NULL && ls->split_start->stage != kSplitRelease;
+    return ls->split_start != NULL && ls->split_start->stage != kSplitUploadBody;
 }
 
 bool httpclientSplitIsEnabled(tunnel_t *t)
@@ -131,6 +132,35 @@ static void httpclientSplitDestroyCreatedLine(tunnel_t *t, line_t *l, bool send_
         httpclientLinestateDestroy(ls);
 }
 
+static bool hasUploadBody(const httpclient_lstate_t *ls)
+{
+    return ls->upload_body != NULL || bufferqueueGetEntryCount(&ls->pending_up) != 0;
+}
+
+/* The transport owns its active cursor through the last handoff, even
+ * when the application finishes. Later bodies stay in the startup FIFO. */
+static bool sendUploadChunk(httpclient_lstate_t *ls)
+{
+    if (! ls->upload_body)
+        ls->upload_body = bufferqueuePopFront(&ls->pending_up);
+    if (sbufGetLength(ls->upload_body) == 0)
+    {
+        lineReuseBuffer(ls->line, ls->upload_body);
+        ls->upload_body = NULL;
+        return true;
+    }
+    sbuf_t *frame = http1TakeChunk(lineGetBufferPool(ls->line), &ls->upload_body, true, true);
+    return httpclientSendRawUp(ls->tunnel, ls->line, ls, frame);
+}
+
+static bool finishUpload(httpclient_lstate_t *ls)
+{
+    while (hasUploadBody(ls))
+        if (ls->next_paused || tunnelPayloadPending(ls->line, true) || ! sendUploadChunk(ls))
+            return false;
+    return ! tunnelPayloadPending(ls->line, true);
+}
+
 static void splitDrainCloses(httpclient_worker_state_t *ws, struct list_head *pending, bool graceful)
 {
     while (! list_empty(pending))
@@ -155,7 +185,7 @@ static void splitDrainCloses(httpclient_worker_state_t *ws, struct list_head *pe
             /* Stop can run this drain directly outside a loop callback.
              * An independent peer Finish can take cleanup during output. */
             lineRef(l);
-            if (httpclientTransportDrainHttp1Upload(t, l, ls))
+            if (finishUpload(ls))
                 discard httpclientTransportSendHttp1FinalChunk(t, l);
             const bool attached = lineCanStartWork(l, t);
             lineUnref(l);
@@ -264,6 +294,22 @@ static void scheduleStartup(httpclient_lstate_t *ls)
         splitCloseMain(ls->tunnel, ls->line, false);
 }
 
+void httpclientSplitPressure(tunnel_t *t, httpclient_lstate_t *ls, bool paused)
+{
+    ls->next_paused                 = paused;
+    httpclient_lstate_t      *main  = lineGetState(ls->split_main_line, t);
+    httpclient_split_start_t *start = main->split_start;
+    if (ls->split_role == kHttpClientSplitRoleUpload && ! main->split_source_held)
+    {
+        if (paused)
+            tunnelPrevDownStreamPause(t, main->line);
+        else
+            tunnelPrevDownStreamResume(t, main->line);
+    }
+    if (! paused && start && ! wloopDeferPending(&start->wake) && ! tunnelFeedbackPending(&start->handoff))
+        scheduleStartup(main);
+}
+
 static void splitStart(void *userdata)
 {
     httpclient_lstate_t      *ls       = userdata;
@@ -279,31 +325,42 @@ static void splitStart(void *userdata)
     /* A transport reply and a cross-line application close both wait for
      * this callback to return. Neither may turn a failed first fragment
      * into a complete request or an orderly upload half-close. */
-    while (tunnelDispatchCanStartBatch(main) && tunnelDispatchCanStartBatch(upload) &&
+    unsigned remaining = 64;
+    while (remaining-- && tunnelDispatchCanStartBatch(main) && tunnelDispatchCanStartBatch(upload) &&
            tunnelDispatchCanStartBatch(download))
     {
-        if (start->stage == kSplitRelease)
+        line_t *pending = tunnelPayloadPending(upload, true)     ? upload
+                          : tunnelPayloadPending(download, true) ? download
+                                                                 : NULL;
+        if (pending)
         {
-            httpclientSplitCancelStartup(ls);
-            if (ls->split_source_held)
-            {
-                ls->split_source_held = false;
-                if (! uls->next_paused)
-                    tunnelPrevDownStreamResume(t, main);
-            }
+            if (! tunnelAfterLinkedPayload(main, pending, true, &start->handoff, splitStart, ls))
+                goto fail;
             return;
         }
         if (start->stage == kSplitUploadBody)
         {
-            /* Open both transports before the backlog to respect the
-             * server's unmatched upload limit. */
-            start->stage = kSplitRelease;
-            if (! httpclientTransportFlushPendingUp(t, upload, uls))
+            if (! hasUploadBody(uls))
+            {
+                httpclientSplitCancelStartup(ls);
+                if (ls->split_source_held)
+                {
+                    ls->split_source_held = false;
+                    if (! uls->next_paused)
+                        tunnelPrevDownStreamResume(t, main);
+                }
+                return;
+            }
+            if (uls->next_paused)
+                return;
+            if (! sendUploadChunk(uls))
                 goto fail;
             continue;
         }
 
         line_t *wire = start->stage == kSplitUploadHeader ? upload : download;
+        if (((httpclient_lstate_t *) lineGetState(wire, t))->next_paused)
+            return;
         if (start->header.data == NULL)
         {
             start->header = httpclientBuildHttp1RequestHeaders(t, wire);
@@ -411,23 +468,44 @@ void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     httpclient_lstate_t *uls = lineGetState(upload_line, t);
-    if (splitOpening(ls))
+    if (ls->split_start || uls->next_paused || tunnelDeliveryPending(upload_line, true))
     {
         if (! httpclientQueuePendingUp(upload_line, uls, buf))
-            splitCloseMain(t, l, false);
-        else if (! ls->split_source_held)
         {
-            ls->split_source_held = true;
-            if (! uls->next_paused)
-                tunnelPrevDownStreamPause(t, l);
+            splitCloseMain(t, l, false);
+            return;
         }
-        return;
     }
-
-    /* Cross-line application deliveries wait for the startup writer.
-     * The upload now has no independently draining startup queue. */
-    if (! httpclientTransportSendHttp1ChunkedPayload(t, upload_line, buf))
-        splitCloseMain(t, l, false);
+    else
+    {
+        assert(! hasUploadBody(uls));
+        if (sbufGetLength(buf) > kHttp1ChunkBody && sbufGetQueueCharge(buf) > kHttpClientPendingMaxCharge)
+        {
+            lineReuseBuffer(l, buf);
+            splitCloseMain(t, l, false);
+            return;
+        }
+        uls->upload_body = buf;
+        if (! sendUploadChunk(uls))
+        {
+            splitCloseMain(t, l, false);
+            return;
+        }
+        if (! uls->upload_body)
+            return;
+    }
+    if (! ls->split_source_held)
+    {
+        ls->split_source_held = true;
+        if (! uls->next_paused)
+            tunnelPrevDownStreamPause(t, l);
+    }
+    if (! ls->split_start)
+    {
+        ls->split_start        = memoryAllocateZero(sizeof(*ls->split_start));
+        ls->split_start->stage = kSplitUploadBody;
+        scheduleStartup(ls);
+    }
 }
 
 void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l)

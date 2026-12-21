@@ -15,5 +15,5 @@ void muxclientTunnelDownStreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf
         muxCreditReceive(parent->parent_state->credit, buf);
         return;
     }
-    muxclientReactiveReceive(t, parent_l, buf);
+    muxReactiveReceive(parent, buf, ts->keepalive);
 }

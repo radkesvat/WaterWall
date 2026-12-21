@@ -561,8 +561,7 @@ static void runMessage(unsigned index)
     captured_message_t message      = fixture.messages[index];
     fixture.messages[index].settled = true;
     testWorkerBindWID(message.wid);
-    require(wloopInvokeNormalCallback(fixture.loops[message.wid], invokeMessage, &message),
-            "callback admission failed");
+    wloopInvokeNormalCallback(fixture.loops[message.wid], invokeMessage, &message);
     testWorkerBindWID(0);
 }
 
@@ -1646,8 +1645,7 @@ static void testUnrecoverableReceiveBatch(void)
             "unrecoverable batch admitted delayed publication or retained FIFO credits after failure");
     sendPacket(0, 5, 1);
     for (unsigned i = 0; i < 2; ++i)
-        require(wloopInvokeNormalCallback(fixture.loops[0], invokeStoredReady, queue),
-                "failed-reader callback admission failed");
+        wloopInvokeNormalCallback(fixture.loops[0], invokeStoredReady, queue);
     require(queue->reads == reads + 1 && fixture.verdicts[5] == UINT32_MAX && fixture.shutdown_calls == 1 &&
                 fixture.deliveries[0] == 0 && fixture.deliveries[1] == 0,
             "failed capture read new native input, published a packet or requested shutdown again");

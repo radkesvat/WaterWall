@@ -30,6 +30,8 @@ typedef struct
 
 struct mux_session_s
 {
+    mux_credit_parent_t *owner;
+    tunnel_feedback_t    handoff;
     mux_link_t   links[kListCount];
     mux_credit_t tx;
     mux_window_t window;
@@ -91,12 +93,13 @@ struct mux_credit_parent_s
     buffer_budget_t     *inbound;
     bool                 input_failed, finishing;
     mux_frame_t          frame;
+    size_t               turn_bytes;
     uint32_t             remaining;
     uint32_t             pong;
     mux_cid_t            pending_writer;
     uint16_t             padding;
     bool                 client, started, sent, received, pong_pending;
-    bool                 running, destroyed, input_ready, check_idle, read_turn, wait_feedback;
+    bool                 running, destroyed, input_ready, check_idle, read_turn;
 };
 
 static inline uint64_t muxNow(const mux_credit_parent_t *p)

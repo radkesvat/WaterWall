@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
@@ -53,7 +54,8 @@ static void replay(void *userdata)
         return;
 
     connectionfisherclient_lstate_t *source    = main_line == NULL ? ls : lineGetState(main_line, t);
-    unsigned remaining = 64;
+    size_t                           bytes     = 0;
+    unsigned                         remaining = 64;
     for (;;)
     {
         if (main_line == NULL && closeDrainTimeRemaining(&ls->close_drain) == 0)
@@ -61,16 +63,12 @@ static void replay(void *userdata)
             finishDrain(ls, "close drain deadline ended");
             return;
         }
-        if (remaining-- == 0)
-        {
-            connectionfisherclientScheduleReplay(ls);
-            return;
-        }
-        if (tunnelDispatchHasFeedback(child) || (main_line != NULL && tunnelDispatchHasFeedback(main_line)))
+        if (tunnelDeliveryPending(child, true) || (main_line != NULL && tunnelDispatchHasFeedback(main_line)))
         {
             // An echo or Pause can queue more work on the main line.
             // Revalidate both at delivery. Stop owns a refused wake.
-            const bool waiting = tunnelAfterLinkedFeedback(child, main_line, &ls->feedback, replay, ls);
+            const bool waiting = main_line ? tunnelAfterLinkedPayload(main_line, child, true, &ls->feedback, replay, ls)
+                                           : tunnelAfterPayload(child, true, &ls->feedback, replay, ls);
             discard    waiting;
             return;
         }
@@ -88,7 +86,14 @@ static void replay(void *userdata)
         }
         if (ls->next_paused)
             return;
-        tunnelNextUpStreamPayload(t, child, bufferqueuePopFront(&source->pending_up));
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoff)
+        {
+            connectionfisherclientScheduleReplay(ls);
+            return;
+        }
+        sbuf_t *buf = tunnelPopStreamPiece(child, true, &source->pending_up);
+        bytes += sbufGetLength(buf);
+        tunnelNextUpStreamPayload(t, child, buf);
     }
 }
 
@@ -161,7 +166,8 @@ static void retireGroup(tunnel_t *t, line_t *main_line, bool received, line_t *f
     {
         connectionfisherclient_lstate_t *child_ls = lineGetState(winner, t);
         assert(child_ls->child_handshake_complete);
-        if (bufferqueueGetEntryCount(&ls->pending_up) == 0 || ! lineCanStartWork(winner, t))
+        if (! lineCanStartWork(winner, t) ||
+            (bufferqueueGetEntryCount(&ls->pending_up) == 0 && ! tunnelPayloadPending(winner, true)))
             closeCandidate(t, winner);
         else
         {

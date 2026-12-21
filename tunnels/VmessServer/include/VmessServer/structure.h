@@ -148,6 +148,7 @@ struct vmessserver_lstate_s
     bool                                  closing_output;
     bool                                  next_finished;
     /* The independent wire drain may outlive its detached TCP service. */
+    tunnel_feedback_t                     input_ready;
     wloop_deferred_t                      input_wake, response_wake, permission_wake;
     tunnel_feedback_t                     branch_feedback;
     size_t                                unauth_bytes;

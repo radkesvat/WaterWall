@@ -18,8 +18,7 @@ static const char *domainresolverCopyDomainForLog(const address_context_t *dest_
 void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls     = lineGetState(l, t);
-    if (ls->phase == kDomainResolverPhaseClosing)
-        return;
+    assert(! ls->stream);
     const bool               paused = ls->pending_source_hold || ls->next_paused;
     if (ls->source_paused == paused)
         return;
@@ -55,8 +54,7 @@ static size_t datagramRouteCharge(const address_context_t *source, const address
 static domainresolver_datagram_route_t popDatagramRoute(domainresolver_lstate_t *ls)
 {
     domainresolver_datagram_route_t route = domainresolver_route_queue_t_pull_front(&ls->routes);
-    bufferbudgetRelease(&ls->pending_budget,
-                        (buffer_budget_cost_t) {.charge = datagramRouteCharge(&route.source, &route.destination)});
+    bufferbudgetReleaseCharge(&ls->pending_budget, datagramRouteCharge(&route.source, &route.destination));
     return route;
 }
 
@@ -140,7 +138,9 @@ static bool scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->line                    = l;
     replay->action                  = action;
     ls->replay                      = replay;
-    if (wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
+    if (action == kDomainResolverAwaitReceiver
+            ? tunnelAfterNextPayload(t, l, true, &replay->receiver, replayPending, replay)
+            : wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
         return true;
     domainresolverCloseLine(t, l);
     return false;
@@ -159,24 +159,41 @@ static void openResolvedPath(tunnel_t *t, line_t *l)
     domainresolverOpenPath(t, l, true);
 }
 
+static void openResolvedStream(void *userdata)
+{
+    tunnel_startup_t *startup = userdata;
+    if (lineCanStartWork(startup->line, startup->owner))
+        domainresolverOpenPath(startup->owner, startup->line, true);
+}
+
 void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
+    assert(! ls->stream);
     if (ls->phase != kDomainResolverPhaseOpen || ls->init_dispatching || ls->draining || ls->replay != NULL)
     {
         domainresolverUpdateSourcePressure(t, l);
         return;
     }
     ls->draining = true;
+    unsigned entries = 0;
+    size_t   bytes   = 0;
     while (ls->pending_source_hold)
     {
         const bool empty = bufferqueueGetEntryCount(&ls->pending) == 0;
         if (! empty && ls->next_paused)
             break;
+        /* The connector borrows the detached route only during delivery. */
+        if (! empty && ! l->is_packet_line && tunnelNextPayloadBlocked(t, l, true))
+        {
+            if (! scheduleReplay(t, l, ls, kDomainResolverAwaitReceiver))
+                return;
+            break;
+        }
 
         /* A worker yield can leave the last write's Pause queued. Wait
          * for feedback before both the next write and the final release. */
-        if (! tunnelDispatchCanStartBatch(l))
+        if (! tunnelDispatchCanStartBatch(l) || (! empty && (entries == 64 || bytes >= kTunnelPayloadHandoff)))
         {
             if (! scheduleReplay(t, l, ls, kDomainResolverReplayWrites))
                 return;
@@ -187,6 +204,8 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
             ls->pending_source_hold = false;
             break;
         }
+        ++entries;
+        bytes += sbufGetLength(bufferqueueFront(&ls->pending));
         if (! deliverPending(t, l, ls))
             return;
     }
@@ -221,10 +240,6 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
         return;
 
     ls->init_dispatching = false;
-    /* Input queued during Init must join the resolver backlog before
-     * it releases the producer or becomes transparent. */
-    if (tunnelPayloadWaiting(t, l))
-        ls->pending_source_hold = true;
     if (ls->prev_paused && ! ls->read_pause_sent)
     {
         ls->read_pause_sent = true;
@@ -232,6 +247,28 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
         if (independent && ! lineCanStartWork(l, t))
             return;
     }
+
+    if (ls->stream)
+    {
+        if (ls->startup.owner == NULL)
+        {
+            /* A literal or already resolved destination normally needs
+             * no startup hold. Input submitted to this busy Init still
+             * needs its ordered turn and final feedback. */
+            if (! tunnelPayloadWaiting(t, l))
+            {
+                tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
+                return;
+            }
+            tunnelStartupHold(&ls->startup, t, l);
+        }
+        if (! tunnelStartupOpen(&ls->startup, domainresolverLinestateDestroy))
+            domainresolverCloseLine(t, l);
+        return;
+    }
+
+    if (tunnelPayloadWaiting(t, l))
+        ls->pending_source_hold = true;
     domainresolverDrainPending(t, l, independent);
 }
 
@@ -310,6 +347,15 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
             discard dnsstrategyApplyResolvedAddress(live_destination, selected);
     }
     domainresolverLogResolved(domain, dest_ctx);
+    if (ls->stream)
+    {
+        /* Even a synchronous cache hit can arrive inside the original
+         * Init. Run next Init at a fresh boundary with preparation intact.
+         * Parked uploads do not count as runnable feedback. */
+        if (! tunnelAfterFeedback(l, &ls->startup.release, openResolvedStream, &ls->startup))
+            domainresolverCloseLine(t, l);
+        return;
+    }
     openResolvedPath(t, l);
 }
 
@@ -345,6 +391,8 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
 
     ls->phase                               = kDomainResolverPhaseResolving;
     *started_out                            = true;
+    if (ls->stream)
+        tunnelStartupHold(&ls->startup, t, l);
     const domainresolver_tstate_t *provider = ts->provider != NULL ? tunnelGetState(ts->provider) : ts;
     if (provider->mode != kDomainResolverModeNative)
     {
@@ -402,27 +450,24 @@ static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolv
     domainresolver_tstate_t *ts  = tunnelGetState(t);
     const wid_t              wid = lineGetWID(l);
     assert(ts->pending_logs != NULL && wid < getWorkersCount());
-    const buffer_budget_cost_t used         = bufferbudgetGetUsage(&ls->pending_budget);
-    const buffer_budget_cost_t limits       = bufferbudgetGetLimits(&ls->pending_budget);
-    const size_t               length       = sbufGetLength(buf);
-    size_t                     charge       = 0;
-    const bool                 charge_valid = sbufTryGetQueueCharge(buf, &charge) && charge <= SIZE_MAX - route_charge;
-    if (charge_valid)
-        charge += route_charge;
-    unsigned                   reason       = kDomainResolverLogPendingAdmission;
-    const char                *name         = "application-queue-admission";
+    const buffer_budget_cost_t used    = bufferbudgetGetUsage(&ls->pending_budget);
+    const buffer_budget_cost_t limits  = bufferbudgetGetLimits(&ls->pending_budget);
+    const size_t               length  = sbufGetLength(buf);
+    const size_t               charge  = sbufGetQueueCharge(buf);
+    unsigned                   reason  = kDomainResolverLogPendingAdmission;
+    const char                *name    = "application-queue-admission";
     size_t                     current = used.bytes, incoming = length, limit = limits.bytes;
     if (length > limits.bytes - used.bytes)
     {
         reason = kDomainResolverLogPendingBytes;
         name   = "application-payload-bytes";
     }
-    else if (charge_valid && charge > limits.charge - used.charge)
+    else if (charge <= SIZE_MAX - route_charge && charge + route_charge > limits.charge - used.charge)
     {
         reason   = kDomainResolverLogPendingCharge;
         name     = "application-buffer-charge";
         current  = used.charge;
-        incoming = charge;
+        incoming = charge + route_charge;
         limit    = limits.charge;
     }
     const log_rate_limiter_report_t report =
@@ -493,7 +538,6 @@ void domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t 
 void domainresolverCloseLine(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->phase != kDomainResolverPhaseClosing);
     if (l->is_packet_line)
     {
         const bool notify_next = ls->phase == kDomainResolverPhaseOpen;

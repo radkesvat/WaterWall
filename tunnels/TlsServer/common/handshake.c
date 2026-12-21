@@ -103,10 +103,8 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
         tlsserverDisarmHandshakeDeadline(ls);
         tlsserverLogHandshakeComplete(l, ls);
 
-        if (! tlsserverFlushPendingDownQueue(t, l, ls, false))
-        {
-            return kTlsServerHandshakeFatal;
-        }
+        if (! ls->prev_paused)
+            tunnelUnblockDownstreamPayload(t, l);
     }
 
     if (failed)

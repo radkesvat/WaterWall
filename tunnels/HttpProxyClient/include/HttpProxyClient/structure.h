@@ -1,5 +1,6 @@
 #pragma once
 #include "HttpProxyCommon/parser.h"
+#include "tunnel_startup.h"
 #include "wwapi.h"
 
 enum
@@ -43,11 +44,8 @@ struct hpc_lstate_s
     line_t                     *line;
     hpc_lstate_t               *timer_prev, *timer_next;
     wtimer_t                   *timer;
-    wloop_deferred_t            replay;
-    buffer_budget_t             budgets[2];
-    buffer_queue_t              uploads;
-    buffer_budget_reservation_t active_cost;
-    sbuf_t                     *request, *active;
+    tunnel_startup_t            startup;
+    sbuf_t                     *request;
     char                       *carry, *saved_header;
     size_t                      carry_length;
     hps_header_t                response;
@@ -57,8 +55,4 @@ struct hpc_lstate_s
     bool                        header_started : 1;
     bool                        status_line_done : 1;
     bool                        accepted : 1;
-    bool                        up_busy : 1;
-    bool                        next_paused : 1;
-    bool                        source_paused : 1;
-    bool                        replay_hold : 1;
 };

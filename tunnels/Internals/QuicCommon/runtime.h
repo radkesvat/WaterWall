@@ -26,6 +26,8 @@ struct quic_context
     wtimer_t                   *timer;
     wloop_deferred_t            pump_deferred;
     tunnel_feedback_t           release_pressure;
+    tunnel_feedback_t           resume_carrier;
+    tunnel_feedback_t           output_ready;
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -59,7 +61,9 @@ void            quicPeerFinish(quic_context_t *context);
 void            quicReleaseActiveApplication(quic_context_t *context);
 bool            quicFeedCarrierDatagram(quic_context_t *context);
 void            quicForwardApplicationFlow(quic_context_t *context, bool paused);
+void            quicResumeApplication(quic_context_t *context);
 void            quicUpdateApplicationPressure(quic_context_t *context);
 void            quicPump(quic_context_t *context);
+void            quicWake(void *userdata);
 void            quicCancelWakeups(quic_context_t *context);
 void            quicScheduleWakeups(quic_context_t *context, bool more_work);

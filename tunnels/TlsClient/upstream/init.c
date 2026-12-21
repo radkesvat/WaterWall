@@ -60,6 +60,10 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         goto failed_before_next_init;
     }
 
+    /* A takeover owner holds its own application input. The private
+     * TLS path must remain open to its post-handshake control records. */
+    if (! ts->handshake_takeover_enabled)
+        tunnelStartupHold(&ls->startup, t, l);
     tunnelNextUpStreamInit(t, l);
 
     tlsclientLogSSLState(ls);

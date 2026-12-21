@@ -15,7 +15,13 @@ void wireguardclientWaitForCarrier(wireguardclient_tstate_t *state)
 {
     /* Repeated requests share the carrier's decision, even over a yield.
      * On shutdown or abort the FIFO remains owned by the client. */
-    const bool waiting = tunnelAfterFeedback(state->carrier, &state->feedback, afterCarrierFeedback, state);
+    if (tunnelFeedbackPending(&state->feedback))
+        return;
+    line_t    *line = state->carrier;
+    const bool waiting =
+        tunnelNextPayloadBlocked(state->tunnel, line, true)
+            ? tunnelAfterNextPayload(state->tunnel, line, true, &state->feedback, afterCarrierFeedback, state)
+            : tunnelAfterPayload(line, true, &state->feedback, afterCarrierFeedback, state);
     discard    waiting;
 }
 
@@ -29,7 +35,8 @@ static bool settleCarrier(wireguardclient_tstate_t *state)
     if (line == NULL || tunnelFeedbackPending(&state->feedback) || ! atomicLoad(&state->dispatch.open) ||
         ! lineCanStartWork(line, state->tunnel))
         return false;
-    if (! tunnelDispatchCanStartBatch(line))
+    if (! tunnelDispatchCanStartBatch(line) || tunnelPayloadPending(line, true) ||
+        tunnelNextPayloadBlocked(state->tunnel, line, true))
     {
         wireguardclientWaitForCarrier(state);
         return false;

@@ -1007,8 +1007,12 @@ static void fixtureOutputLimit(bgp_fixture_t *f)
     for (uint32_t i = 0; i < length; ++i)
         sbufGetMutablePtr(pending)[i] = pattern(i + 1);
     fixtureSubmit(f, pending);
+    if (! charge && step > 0)
+        return;
     const uint8_t tail = pattern(length + 1);
     fixtureSubmit(f, fixtureBytes(f, &tail, 1, false));
+    if (! charge)
+        return;
     const bgp_stream_t *s = lineGetState(f->line, f->t);
     twfRequire(lineCanStartWork(f->line, f->t) && f->deliveries == 1 && linePendingDispatchCount(f->line) == 2 &&
                    bufferqueueGetEntryCount(&s->output) == 0,
@@ -1023,10 +1027,14 @@ static void testOutputLimits(void)
         {
             bgp_fixture_t f;
             fixtureBegin(&f, client, true, 8192);
-            f.action            = 15;
+            f.action            = mode >= 3 ? 15 : 0;
             f.admission_mode    = mode;
             const uint8_t first = pattern(0);
             fixtureSubmit(&f, fixtureBytes(&f, &first, 1, false));
+            /* The BGP byte limit exceeds the dispatcher allowance. Reach
+             * that protocol boundary inline. Charge cases fit the FIFO. */
+            if (mode < 3)
+                fixtureOutputLimit(&f);
             if (mode % 3 == 2)
                 twfRequire(! lineIsAlive(f.line) && f.deliveries == 1 && f.finishes == 1 && f.trace.next_finish == 1,
                            "over-limit encoded batch was delivered or did not close both neighbors");

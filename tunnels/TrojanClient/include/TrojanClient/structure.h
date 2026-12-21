@@ -74,6 +74,7 @@ typedef struct trojanclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
+    tunnel_feedback_t      input_ready;
     wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
     wloop_deferred_t       due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
 

@@ -267,29 +267,45 @@ static void testStartupPause(void)
     }
 }
 
+static bool overflow_during_init;
+
 static void queueDuringHeaderInit(est_fixture_t *f, line_t *l)
 {
-    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(9U * 1024U * 1024U, 64));
+    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding((overflow_during_init ? 9U : 7U) << 20, 64));
     sbufSetLength(buf, 1);
     sbufWrite(buf, "B", 1);
     tunnelUpStreamPayload(f->node, l, buf);
-    twfRequire(linePendingDispatchCount(l) == 1 && f->up_len == 0, "queued input interrupted header Init");
+    twfRequire(f->up_len == 0 &&
+                   (overflow_during_init ? ! lineCanStartWork(l, f->node) : linePendingDispatchCount(l) == 1),
+               "queued input interrupted header Init or missed its limit");
 }
 
 static void testLargeQueuedInput(void)
 {
-    est_fixture_t f;
-    headerSetup(&f);
-    ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
-    f.on_init                                                         = queueDuringHeaderInit;
-    tunnelUpStreamInit(f.node, f.line);
-    const uint8_t input[] = {0x01, 0xbb, 'A'};
-    tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
-    twfRequire(f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0,
-               "HeaderServer lost or reordered a large queued allocation");
-    headerRequireTransparent(&f);
-    tunnelCloseFrom(f.prev, f.line, NULL);
-    estFixtureDestroy(&f);
+    for (unsigned mode = 0; mode < 2; ++mode)
+    {
+        overflow_during_init = mode != 0;
+        est_fixture_t f;
+        headerSetup(&f);
+        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
+        f.on_init                                                         = queueDuringHeaderInit;
+        tunnelUpStreamInit(f.node, f.line);
+        const uint8_t input[] = {0x01, 0xbb, 'A'};
+        tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
+        if (overflow_during_init)
+        {
+            twfRequire(! lineIsAlive(f.line) && f.up_len == 0, "header tail escaped after dispatch overflow");
+            twfRequireLineStateZeroed(f.line, f.node, "overflow retained header state");
+        }
+        else
+        {
+            twfRequire(f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0,
+                       "HeaderServer lost or reordered a large queued allocation");
+            headerRequireTransparent(&f);
+            tunnelCloseFrom(f.prev, f.line, NULL);
+        }
+        estFixtureDestroy(&f);
+    }
 }
 
 #if WW_HAVE_SPLICE

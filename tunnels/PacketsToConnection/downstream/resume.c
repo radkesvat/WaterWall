@@ -13,6 +13,6 @@ void ptcTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     ls->read_paused = false;
 
-    if (ls->kind == kPtcLineKindTcp && ls->read_paused_len != 0)
+    if (ls->kind == kPtcLineKindTcp)
         ptcAwaitFeedback(ls);
 }

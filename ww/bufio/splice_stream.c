@@ -68,8 +68,8 @@ bool splicestreamPush(splice_stream_t *s, sbuf_t *input)
         bufferpoolReuseBuffer(s->pool, input);
         return true;
     }
-    size_t cost;
-    if (UNLIKELY(! sbufTryGetQueueCharge(input, &cost) || s->charge > SIZE_MAX - cost || s->total > SIZE_MAX - length ||
+    const size_t cost = sbufGetQueueCharge(input);
+    if (UNLIKELY(s->charge > SIZE_MAX - cost || s->total > SIZE_MAX - length ||
                  ! bufferqueueReserveExtra(&s->pending, 1)))
     {
         bufferpoolReuseBuffer(s->pool, input);
@@ -107,8 +107,7 @@ bool splicestreamCanAdmit(const splice_stream_t *s, const sbuf_t *input, size_t 
     const size_t length = sbufGetLength(input);
     if (s->total > max_bytes || length > max_bytes - s->total || s->charge > max_charge)
         return false;
-    size_t charge = 0;
-    return (length == 0 || sbufTryGetQueueCharge(input, &charge)) && charge <= max_charge - s->charge;
+    return length == 0 || sbufGetQueueCharge(input) <= max_charge - s->charge;
 }
 
 const uint8_t *splicestreamPeekHeader(const splice_stream_t *s)

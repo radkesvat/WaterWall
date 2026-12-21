@@ -76,14 +76,14 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
     tunnelBind(fixture->mux, fixture->next);
 
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit                = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold     = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit               = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold      = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold     = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit                = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit             = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit              = kMuxMinimumDetachedChildLimit;
+    ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
+    ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+    ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+    ts->limits.parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
+    ts->limits.parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
+    ts->limits.parent_write_limit            = kMuxDefaultParentWriteLimit;
+    ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
+    ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->max_live_children                 = 1024;
     ts->memory_fallback_max_live_children = 1024;
     ts->initial_child_idle_timeout_ms     = 60000;
@@ -109,7 +109,7 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
     twfRequire(muxserverEnsureChildIdleTable(fixture->mux, child_ls->l),
                "failed to create the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
-    muxserverJoinConnection(parent_ls, child_ls);
+    muxJoinConnection(parent_ls, child_ls);
     tunnelNextUpStreamInit(fixture->mux, fixture->child_l);
     requireLiveChildResources(fixture, 1, "fixture child was not both reserved and armed");
 }
@@ -232,29 +232,20 @@ static size_t pooledBufferCharge(muxserver_fixture_t *fixture, bool small)
 
 static void queueTwoPausedServerPayloads(muxserver_fixture_t *fixture, uint32_t first_len, uint32_t second_len)
 {
-    muxserver_tstate_t *ts        = tunnelGetState(fixture->mux);
-    muxserver_lstate_t *parent_ls = lineGetState(fixture->parent_l, fixture->mux);
     muxserver_lstate_t *child_ls  = lineGetState(fixture->child_l, fixture->mux);
 
     child_ls->paused = true;
-    twfRequire(
-        muxserverQueueChildPayload(
-            fixture->mux, fixture->parent_l, ts, parent_ls, child_ls, makeMuxserverQueuedPayload(fixture, first_len)),
-        "queueing the first paused server child payload failed");
-    twfRequire(
-        muxserverQueueChildPayload(
-            fixture->mux, fixture->parent_l, ts, parent_ls, child_ls, makeMuxserverQueuedPayload(fixture, second_len)),
-        "queueing the second paused server child payload failed");
+    twfRequire(muxQueueChildPayload(child_ls, makeMuxserverQueuedPayload(fixture, first_len)),
+               "queueing the first paused server child payload failed");
+    twfRequire(muxQueueChildPayload(child_ls, makeMuxserverQueuedPayload(fixture, second_len)),
+               "queueing the second paused server child payload failed");
 }
 
-static void queuePausedServerPayload(muxserver_fixture_t *fixture, line_t *parent_l, line_t *child_l, uint32_t length)
+static void queuePausedServerPayload(muxserver_fixture_t *fixture, line_t *child_l, uint32_t length)
 {
-    muxserver_tstate_t *ts        = tunnelGetState(fixture->mux);
-    muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture->mux);
     muxserver_lstate_t *child_ls  = lineGetState(child_l, fixture->mux);
     child_ls->paused              = true;
-    twfRequire(muxserverQueueChildPayload(
-                   fixture->mux, parent_l, ts, parent_ls, child_ls, makeMuxserverQueuedPayload(fixture, length)),
+    twfRequire(muxQueueChildPayload(child_ls, makeMuxserverQueuedPayload(fixture, length)),
                "queueing a paused server child payload failed");
 }
 
@@ -272,7 +263,7 @@ static line_t *createPausedServerChild(muxserver_fixture_t *fixture, muxserver_l
                "failed to ensure the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
     child_ls->paused = true;
-    muxserverJoinConnection(parent_ls, child_ls);
+    muxJoinConnection(parent_ls, child_ls);
     tunnelNextUpStreamInit(fixture->mux, child_l);
     return child_l;
 }
@@ -309,7 +300,7 @@ static void caseParentBufferLimitClosesActualLargestQueue(void)
 
     const size_t entry_charge = pooledBufferCharge(&fixture, false);
     twfRequire(entry_charge <= UINT32_MAX / 3U, "test parent charge is not representable by the setting");
-    ts->parent_buffer_limit = (uint32_t) (3U * entry_charge);
+    ts->limits.parent_buffer_limit = (uint32_t) (3U * entry_charge);
     trigger_ls->paused      = true;
 
     line_t *large_l = createPausedServerChild(&fixture, parent_ls, kTestChildCid + 1U);
@@ -319,22 +310,17 @@ static void caseParentBufferLimitClosesActualLargestQueue(void)
         idle[i] = createPausedServerChild(&fixture, parent_ls, kTestChildCid + 2U + i);
     }
 
-    muxserverLeaveConnection(trigger_ls);
-    /* This fixture reorders an empty child; settle its former binding before joining again. */
-    muxserverReleaseParentInputForChildClose(parent_ls, trigger_ls);
-    muxserverJoinConnection(parent_ls, trigger_ls);
+    /* This fixture reorders an empty child and settles its former binding before joining again. */
+    muxDetachChild(trigger_ls, false);
+    muxJoinConnection(parent_ls, trigger_ls);
 
     muxserver_lstate_t *large_ls = lineGetState(large_l, fixture.mux);
     lineRef(large_l);
 
-    twfRequire(
-        muxserverQueueChildPayload(
-            fixture.mux, fixture.parent_l, ts, parent_ls, large_ls, makeMuxserverQueuedPayload(&fixture, kLargeEntry)),
-        "queueing the first large-child entry tore down the parent");
-    twfRequire(
-        muxserverQueueChildPayload(
-            fixture.mux, fixture.parent_l, ts, parent_ls, large_ls, makeMuxserverQueuedPayload(&fixture, kLargeEntry)),
-        "queueing the second large-child entry tore down the parent");
+    twfRequire(muxQueueChildPayload(large_ls, makeMuxserverQueuedPayload(&fixture, kLargeEntry)),
+               "queueing the first large-child entry tore down the parent");
+    twfRequire(muxQueueChildPayload(large_ls, makeMuxserverQueuedPayload(&fixture, kLargeEntry)),
+               "queueing the second large-child entry tore down the parent");
     requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
                        2U * entry_charge,
                        "the first child did not add two exact allocation charges");
@@ -343,12 +329,7 @@ static void caseParentBufferLimitClosesActualLargestQueue(void)
                        "the largest child did not retain its two allocation charges");
     twfRequire(bufferqueueGetLength(&large_ls->pending_child_data) < kTriggerQueue,
                "the largest-charge child must have less logical payload than the trigger");
-    twfRequire(muxserverQueueChildPayload(fixture.mux,
-                                          fixture.parent_l,
-                                          ts,
-                                          parent_ls,
-                                          trigger_ls,
-                                          makeMuxserverQueuedPayload(&fixture, kTriggerQueue)),
+    twfRequire(muxQueueChildPayload(trigger_ls, makeMuxserverQueuedPayload(&fixture, kTriggerQueue)),
                "shedding the largest owned child tore down the parent");
 
     twfRequire(lineIsAlive(fixture.parent_l), "the borrowed parent was closed under child queue pressure");
@@ -393,13 +374,11 @@ static void caseParentBufferLimitCanBeDisabled(void)
     muxserver_tstate_t *ts        = tunnelGetState(fixture.mux);
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
     muxserver_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-    ts->parent_buffer_limit       = kMuxParentBufferLimitUnlimited;
+    ts->limits.parent_buffer_limit = kMuxParentBufferLimitUnlimited;
     child_ls->paused              = true;
 
-    twfRequire(
-        muxserverQueueChildPayload(
-            fixture.mux, fixture.parent_l, ts, parent_ls, child_ls, makeMuxserverQueuedPayload(&fixture, kQueuedBytes)),
-        "an unlimited server parent budget tore down the parent");
+    twfRequire(muxQueueChildPayload(child_ls, makeMuxserverQueuedPayload(&fixture, kQueuedBytes)),
+               "an unlimited server parent budget tore down the parent");
     twfRequire(lineIsAlive(fixture.child_l), "an unlimited server parent budget destroyed its child");
     twfRequire(child_ls->parent == parent_ls, "an unlimited server parent budget unlinked its child");
     requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
@@ -442,13 +421,11 @@ static void casePeerCloseWaitsForOwnedChildResume(bool child_finishes)
                        2U * entry_charge,
                        "peer-close setup did not retain two parent allocation charges");
 
-    sbuf_t *close = muxParentOutputControlBuffer(fixture.env.pool);
-    muxMakeMuxFrame(close, kTestChildCid, kMuxFlagClose);
+    sbuf_t *close = muxControlFrame(fixture.mux, fixture.parent_l, kTestChildCid, kMuxFlagClose, false);
     tunnelNextUpStreamPayload(fixture.prev, fixture.parent_l, close);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "peer Close forced Payload through child Pause");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "peer Close finished the owned child before its queue drained");
-    twfRequire(child_ls->close_state == kMuxServerChildClosePeerDraining,
-               "peer Close did not publish server drain state");
+    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining, "peer Close did not publish server drain state");
     twfRequire(child_ls->parent == parent_ls, "blocked peer-close child was removed from attached routing");
     requireLiveChildResources(&fixture, 1, "peer-close drain released a live child's slot or timer");
 
@@ -747,7 +724,7 @@ static void caseDetachedChildLimitAbortsOnlyNewBlockedChild(void)
     fixtureSetup(&fixture);
     queueTwoPausedServerPayloads(&fixture, 5, 9);
     muxserver_tstate_t *ts   = tunnelGetState(fixture.mux);
-    ts->detached_child_limit = 1;
+    ts->limits.detached_child_limit = 1;
 
     lineRef(fixture.child_l);
     tunnelCloseFrom(fixture.prev, fixture.parent_l, NULL);
@@ -776,7 +753,7 @@ static void requireDetachedRegistryLinks(muxserver_detached_registry_t *registry
     {
         twfRequire(ls->detached_registered, message);
         twfRequire(ls->detached_prev == prev, message);
-        twfRequire(ls->parent == NULL && ls->close_state == kMuxServerChildCloseParentGoneDraining, message);
+        twfRequire(ls->parent == NULL && ls->close_state == kMuxChildCloseParentGoneDraining, message);
         twfRequire(bufferqueueGetCharge(&ls->pending_child_data) <= SIZE_MAX - charge, message);
         charge += bufferqueueGetCharge(&ls->pending_child_data);
         prev = ls;
@@ -805,7 +782,7 @@ static void casePopulatedDetachedRegistrySupportsEveryRemovalPosition(void)
     }
     for (uint32_t i = 0; i < ARRAY_SIZE(children); ++i)
     {
-        queuePausedServerPayload(&fixture, fixture.parent_l, children[i], kQueueBytes[i]);
+        queuePausedServerPayload(&fixture, children[i], kQueueBytes[i]);
     }
 
     tunnelCloseFrom(fixture.prev, fixture.parent_l, NULL);
@@ -891,7 +868,7 @@ static void runMuxserverDetachedByteLimitCase(bool unlimited)
 
     muxserver_tstate_t *ts           = tunnelGetState(fixture.mux);
     const size_t        entry_charge = pooledBufferCharge(&fixture, true);
-    queuePausedServerPayload(&fixture, fixture.parent_l, fixture.child_l, kOlderBytes);
+    queuePausedServerPayload(&fixture, fixture.child_l, kOlderBytes);
     tunnelCloseFrom(fixture.prev, fixture.parent_l, NULL);
     muxserver_detached_registry_t *registry = &ts->worker_states[0].detached_registry;
     requireDetachedRegistryLinks(registry, 1, entry_charge, "older detached server child was not retained");
@@ -899,11 +876,11 @@ static void runMuxserverDetachedByteLimitCase(bool unlimited)
     line_t             *new_parent    = createServerParent(&fixture);
     muxserver_lstate_t *new_parent_ls = lineGetState(new_parent, fixture.mux);
     line_t             *new_child     = createPausedServerChild(&fixture, new_parent_ls, kTestChildCid + 1U);
-    queuePausedServerPayload(&fixture, new_parent, new_child, kNewBytes);
+    queuePausedServerPayload(&fixture, new_child, kNewBytes);
 
-    ts->detached_child_limit = kMuxDetachedLimitUnlimited;
+    ts->limits.detached_child_limit = kMuxDetachedLimitUnlimited;
     twfRequire(entry_charge <= UINT32_MAX / 2U, "test detached charge limit is not representable");
-    ts->detached_buffer_limit = unlimited ? kMuxDetachedLimitUnlimited : (uint32_t) (2U * entry_charge);
+    ts->limits.detached_buffer_limit = unlimited ? kMuxDetachedLimitUnlimited : (uint32_t) (2U * entry_charge);
     lineRef(new_child);
     tunnelCloseFrom(fixture.prev, new_parent, NULL);
 

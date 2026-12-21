@@ -8,8 +8,6 @@ void domainresolverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         domainresolverTransportFinish(t, l);
         return;
     }
-    bool source_finished = ls->phase == kDomainResolverPhaseClosing;
     domainresolverLinestateDestroy(t, l);
-    if (! source_finished)
-        tunnelPrevDownStreamFinish(t, l);
+    tunnelPrevDownStreamFinish(t, l);
 }

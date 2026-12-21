@@ -84,11 +84,13 @@ typedef struct httpserver_lstate_s
     uint64_t         close_drain_deadline_ms;
 
     buffer_stream_t in_stream;
+    sbuf_t           *response_body;
     buffer_queue_t  pending_down;
     buffer_budget_t pending_down_budget;
     context_queue_t events_up;
     h2_data_queue_t h2_data;
-    tunnel_feedback_t h2_resume;
+    h2_output_t       h2_output;
+    tunnel_feedback_t source_resume;
 
     httpserver_runtime_proto_t runtime_proto;
 
@@ -122,8 +124,6 @@ typedef struct httpserver_lstate_s
     bool h1_request_finished : 1;
     bool h1_trailing_bytes_logged : 1;
     bool h1_response_headers_sent : 1;
-    bool pending_down_draining : 1;
-    bool h2_sending : 1;
     bool h2_response_headers_sent : 1;
     bool h2_request_finished : 1;
     bool h2_request_rejected : 1;
@@ -131,9 +131,8 @@ typedef struct httpserver_lstate_s
     bool h2_stream_closed : 1;
     bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
-    bool h2_source_paused : 1;    // our DATA backlog paused next
+    bool source_paused : 1;       // our output backlog paused next
     bool prev_paused : 1;         // prev paused next through us
-    bool service_read_paused : 1; // next paused carrier reads through us
     bool prev_finished : 1;
     bool next_finished : 1;
     bool finish_dispatching : 1; // synchronous final output owns cleanup until it returns
@@ -208,7 +207,6 @@ enum
 
     kHttpServerRequiredPaddingLeft = 16,
 
-    kHttpServerBufferQueueCap          = 8,
     kHttpServerPendingBytes            = 2 * 1024 * 1024,
     kHttpServerPendingCharge           = 8 * 1024 * 1024,
     kHttpServerHttp2StreamWindow       = 6 * 1024 * 1024,
@@ -263,6 +261,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 /* Takes ownership on both success and refusal; the caller closes on refusal. */
 bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
+bool httpserverAwaitResponseWire(httpserver_lstate_t *ls);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);
 bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
@@ -298,6 +297,8 @@ void httpserverServiceClose(tunnel_t *t, line_t *service);
 void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls);
 void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
 bool httpserverFinishResponse(tunnel_t *t, line_t *wire);
+void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused);
+void httpserverResumeHttp2(void *userdata);
 void httpserverResumeInput(tunnel_t *t, line_t *wire);
 void httpserverQueueClose(tunnel_t *t, line_t *line, httpserver_split_close_t how);
 

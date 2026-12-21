@@ -6,6 +6,16 @@ void httpclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
 
+    if (ls->line_role == kHttpClientLineCarrier)
+        ls->next_paused = false;
+    if (ls->h2_output.waiting)
+    {
+        /* Transfer the wire hold until the last write's feedback. */
+        ls->h2_source_paused = ! ls->prev_finished;
+        if (! h2OutputWait(&ls->h2_output, l, true, false, httpclientResumeHttp2, ls))
+            httpclientTransportCloseBothDirections(t, l, ls);
+        return;
+    }
     if (ls->prev_finished)
     {
         return;
@@ -13,25 +23,15 @@ void httpclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
 
     if (ls->line_role == kHttpClientLineCarrier)
     {
-        ls->next_paused = false;
         if (! ls->h2_source_paused)
             tunnelPrevDownStreamResume(t, ls->application_line);
         return;
     }
 
-    // Mirror of DownStreamPause: the upload transport's next can accept data again, so resume
-    // the request-body source on main's prev.
-    if (ls->split_role == kHttpClientSplitRoleUpload)
+    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
     {
-        assert(ls->split_main_line != NULL);
-        ls->next_paused = false;
-        if (! ((httpclient_lstate_t *) lineGetState(ls->split_main_line, t))->split_source_held)
-            tunnelPrevDownStreamResume(t, ls->split_main_line);
+        httpclientSplitPressure(t, ls, false);
         return;
     }
-    if (ls->split_role == kHttpClientSplitRoleDownload)
-    {
-        return;
-    }
-    tunnelPrevDownStreamResume(t, l);
+    tunnelStartupPressure(&ls->startup, t, l, false);
 }

@@ -29,6 +29,7 @@ void reverseserverLinestateDestroy(reverseserver_lstate_t *ls)
         ls->next_active->active_link = ls->active_link;
     if (wloopDeferPending(&ls->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
+    tunnelCancelFeedback(&ls->delivery);
     closeDrainEnd(&ls->close_drain);
     if (ls->activation != NULL)
         lineReuseBuffer(ls->line, ls->activation);

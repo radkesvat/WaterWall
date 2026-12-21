@@ -75,7 +75,7 @@ It also raises the amount this node can queue per connection when the applicatio
 ## Usage and troubleshooting
 
 - **Setup times out.** Check the connector's address and port, TLS placement and certificate name. A successful TCP connection still leaves RTMP setup to complete. Check that the peer speaks the WaterWall RTMP profile and uses the same `app` and `stream`.
-- **The last bytes are missing.** Application-side EOF closes both directions and cancels unsent bytes. A direct TCP carrier can also reset during close and truncate bytes sent just before EOF. Read any required reply while the stream is open.
+- **The last bytes are missing.** Application-side EOF ends both directions. An active session sends ready bytes first and cancels any tail waiting for credit or a writable carrier. TCP delivery is still unconfirmed. Read any required reply while the stream is open.
 - **Application reads have different sizes.** The receiving application sees the bytes in order. It can receive one write across several reads, or several writes together.
 
 For a custom build, the CMake option is `INCLUDE_RTMP_CLIENT`. RTMP framing uses ordinary buffers and blocks

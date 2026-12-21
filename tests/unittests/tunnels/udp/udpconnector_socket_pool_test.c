@@ -565,8 +565,7 @@ static void testFinalPacketBindingAdmission(void)
     const uint32_t          fds  = countOpenFileDescriptors();
     packet_admission_case_t test = {.fixture = &fixture, .line = line};
     g_capture_wio_write          = true;
-    twfRequire(wloopInvokeNormalCallback(fixture.env.loop, sendFinalPacketsAcrossStop, &test),
-               "failed to start final packet callback before stop");
+    wloopInvokeNormalCallback(fixture.env.loop, sendFinalPacketsAcrossStop, &test);
     g_capture_wio_write = false;
     twfRequire(g_captured_wio_write_calls == 2 && g_captured_wio_write_result == sizeof("no binding yet") - 1 &&
                    g_captured_wio_write_io == initial->socket->io && ls->bindings_count == 2 &&
@@ -705,6 +704,9 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
     fixture.pause_reentrant_on_est = mode == kEstPause || mode == kEstPauseResume || mode == kEstQuiesce;
     fixture.resume_after_est_pause = mode == kEstPauseResume;
     fixture.check_receive_order    = true;
+    const bool parked              = mode == kEstDeliver && yield_first;
+    if (parked)
+        tunnelBlockDownstreamPayload(fixture.prev, line);
     twf_adapter_yield_t test       = {0};
     if (yield_first)
         twfAdapterYieldStart(&test, kTunnelDispatchQuantum);
@@ -731,6 +733,13 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
         }
         else
             discard wloopProcessEvents(fixture.env.loop, 0);
+    }
+    if (parked)
+    {
+        twfRequire(tunnelPayloadPending(line, false) && ! tunnelDispatchHasFeedback(line) && ls->ingress != NULL &&
+                       fixture.payload_calls == 0,
+                   "the second UDP reply overtook a parked first reply");
+        tunnelUnblockDownstreamPayload(fixture.prev, line);
     }
     twfRequireEqualU32(fixture.payload_calls, mode == kEstDeliver ? 2 : 0, "incorrect UDP startup delivery count");
     if (mode == kEstFinish || mode == kEstSocketLoss || mode == kEstQuiesce)
@@ -1932,9 +1941,12 @@ static void poisonAndFinish(wevent_t *event)
     udpconnector_lstate_t *second  = lineGetState(b, fixture->connector);
     wio_t                 *io      = first->bindings_head->socket->io;
     twfRequire(second->bindings_head->socket->io == io, "expected a shared socket");
+    const int    fd          = wioGetFD(io);
+    const size_t checked_out = masterpoolGetCheckedOut(fixture->env.wios_master);
     udp_test_retire_send = true;
     tunnelNextUpStreamPayload(fixture->prev, a, udpTestSplicePayload(fixture->env.pool));
-    twfRequire(! udp_test_retire_send && wioIsClosed(io) && wioGetFD(io) >= 0 && weventGetUserdata(io) == NULL &&
+    twfRequire(! udp_test_retire_send && ! wioExists(event->loop, fd) &&
+                   masterpoolGetCheckedOut(fixture->env.wios_master) + 1 == checked_out &&
                    ! lineTunnelIsAttached(a, fixture->connector) && ! lineCanStartWork(b, fixture->connector) &&
                    second->socket_lost && second->bindings_head == NULL && second->idle_handle == NULL &&
                    tunnelDispatchHasFeedback(a) && tunnelDispatchHasFeedback(b) && fixture->finish_calls == 0,

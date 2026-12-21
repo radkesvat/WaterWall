@@ -107,6 +107,11 @@ static void dnsStart(void)
     require(entry == tunnelGetBranchEntry(prev, proxy), "exported entry");
     tunnelUpStreamInit(entry, line);
 }
+static void dnsStartWithUpload(void *userdata)
+{
+    dnsStart();
+    tunnelUpStreamPayload(entry, line, userdata);
+}
 static void numericWire(const char *authority)
 {
     char expected[640];
@@ -293,11 +298,10 @@ static void dnsTests(void)
     {
         representation = rep;
         dnsOpen(2, false, false, "origin.test");
-        dnsStart();
         sbuf_t   *b        = input("older", 5);
         uintptr_t identity = (uintptr_t) b;
         inject_pause_input = inject_resume_input = true;
-        tunnelUpStreamPayload(entry, line, b);
+        wloopInvokeNormalCallback(getWorkerLoop(0), dnsStartWithUpload, b);
         source_in_est = init_est = init_pause = true;
         dnsComplete(ARES_SUCCESS, both, 2);
         require(source_paused && writes == 1 && established == 2, "startup pressure/Est");
@@ -305,8 +309,9 @@ static void dnsTests(void)
         require(source_paused && writes == 1, "transport Resume released the pending CONNECT protocol hold");
         sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
         require(strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! source_paused &&
+                    ! tunnelPayloadPending(line, true) && tunnelIsTransparentForLine(entry, line) &&
                     (! rep || second_up == identity),
-                "resolver FIFO or opaque wrapper lost");
+                "stacked startup blocks lost FIFO, wrapper identity or source release");
         closeLine();
     }
     representation = 0;
@@ -322,13 +327,13 @@ static void dnsTests(void)
     for (unsigned event = 1; event <= 2; ++event)
     {
         dnsOpen(2, false, false, "origin.test");
-        dnsStart();
         init_est     = event == 1;
         init_pause   = event == 2;
         close_signal = event;
+        dnsStart();
         dnsComplete(ARES_SUCCESS, both, 2);
-        require(! lineIsAlive(line) && finishes == 1 && writes == 1,
-                "feedback after resolved Init changed the admitted header");
+        require(! lineIsAlive(line) && finishes == (event == 1) && writes == (event == 1),
+                "source close during DNS Pause or transport Est reached the wrong initialized side");
         closeLine();
     }
     puts("http_proxy_client_dns: passed");

@@ -5,7 +5,6 @@
 void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
-
     assert(! ls->upstream_finished);
     if (ls->fallback_mode)
     {
@@ -13,6 +12,7 @@ void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    assert(ls->handshake_completed);
     if (ls->verbose)
     {
         LOGD("TlsServer: worker %u received %zu downstream cleartext bytes",
@@ -20,22 +20,30 @@ void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              sbufGetLength(buf));
     }
 
-    /* An independent output wake can still own the earlier reply. */
-    if (! ls->handshake_completed || ls->active_down != NULL)
+    /* OpenSSL can fill the write BIO with the entire call. Coalesce only
+     * small batches and check a live shaper at each record boundary. */
+    while (sbufGetLength(buf) != 0)
     {
-        if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_down, &buf)))
+        const size_t limit = ls->shaping_output.initialized ? SSL3_RT_MAX_PLAIN_LENGTH : 4U * SSL3_RT_MAX_PLAIN_LENGTH;
+        const int    count = (int) min(sbufGetLength(buf), limit);
+        ls->shaping_writing_application = true;
+        const int written               = SSL_write(ls->ssl, sbufGetRawPtr(buf), count);
+        ls->shaping_writing_application = false;
+        if (UNLIKELY(written <= 0))
         {
-            LOGW("TlsServer: pending downstream plaintext queue limit exceeded");
-            lineReuseBuffer(l, buf);
-            tlsserverCloseLineFatal(t, l);
+            LOGW("TlsServer: SSL_write failed (ssl_error=%d)", SSL_get_error(ls->ssl, written));
+            tlsserverPrintSSLError();
+            goto failed;
         }
-        return;
+        if (UNLIKELY(! tlsserverFlushSslOutput(t, l, ls, false)))
+            goto failed;
+        sbufShiftRight(buf, (size_t) written);
     }
+    lineReuseBuffer(l, buf);
+    return;
 
-    if (! tlsserverEncryptAndSendApplicationData(t, l, ls, buf))
-    {
-        LOGW("TlsServer: failed to encrypt downstream payload; closing line");
-        tlsserverPrintSSLState(ls->ssl);
-        tlsserverCloseLineFatal(t, l);
-    }
+failed:
+    lineReuseBuffer(l, buf);
+    tlsserverPrintSSLState(ls->ssl);
+    tlsserverCloseLineFatal(t, l);
 }

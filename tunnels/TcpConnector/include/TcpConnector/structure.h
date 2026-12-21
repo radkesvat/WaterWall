@@ -79,13 +79,12 @@ typedef struct tcpconnector_destination_s
 
 typedef struct tcpconnector_lstate_s
 {
-    tunnel_t                     *tunnel;      // reference to the tunnel (TcpConnector)
-    line_t                       *line;        // reference to the line
-    wio_t                        *io;          // IO handle for the connection (socket)
-    local_idle_item_t            *idle_handle; // reference to the idle item for this connection
-    adapter_write_queue_t         write_queue;
-    tunnel_feedback_t             resume_feedback;
-    bool           read_paused : 1;
+    tunnel_t          *tunnel;      // reference to the tunnel (TcpConnector)
+    line_t            *line;        // reference to the line
+    wio_t             *io;          // IO handle for the connection (socket)
+    local_idle_item_t *idle_handle; // reference to the idle item for this connection
+    tunnel_feedback_t  resume_feedback;
+    bool               read_paused : 1;
 
 } tcpconnector_lstate_t;
 
@@ -152,7 +151,6 @@ void tcpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l);
 
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
-void                tcpconnectorLinestateInitialize(tcpconnector_lstate_t *ls);
 void                tcpconnectorLinestateDestroy(tunnel_t *t, line_t *l);
 void                tcpconnectorInitiateClose(tunnel_t *t, line_t *l);
 local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);

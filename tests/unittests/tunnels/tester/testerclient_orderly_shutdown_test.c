@@ -457,13 +457,14 @@ static void runPacketStartScheduleRefusal(uint32_t start_delay_ms)
     forbid_delayed_line_task_after_refusal = start_delay_ms > 0;
     delayed_line_task_submissions          = 0;
     tester->fnInitU                        = testerclientStartLine;
+    twfRequirePacketHold(packet_lines[0]);
     tunnelUpStreamInit(tester, packet_lines[0]);
 
     tosRequireAcceptedRequest(1);
     twfRequireEqualU32(delayed_line_task_submissions,
                        start_delay_ms > 0 ? 1U : 0U,
                        "request admission failure still submitted a line watchdog");
-    twfRequire(lineIsAlive(packet_lines[0]), "request admission failure destroyed the worker packet line");
+    twfRequirePacketHold(packet_lines[0]);
     testerclient_lstate_t *ls = lineGetState(packet_lines[0], tester);
     twfRequire(! ls->request_send_scheduled, "rejected packet request remained marked as scheduled");
     tunnelPrevDownStreamResume(next, packet_lines[0]);
@@ -474,6 +475,7 @@ static void runPacketStartScheduleRefusal(uint32_t start_delay_ms)
     forbid_delayed_line_task               = false;
     forbid_delayed_line_task_after_refusal = false;
     testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+    twfRequirePacketHold(packet_lines[0]);
     twfRequireLineStateZeroed(packet_lines[0], tester, "worker Stop left rejected packet-start state alive");
     discard tosSetCurrentWorker(previous_wid);
 
@@ -537,6 +539,7 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     // The manager admits each worker's Init before invoking the node's onStart.
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
+        twfRequirePacketHold(packet_lines[wid]);
         twfRequire(sendWorkerMessageForceQueueWithCleanup(
                        wid, nodemanagerInitializeLineOnTargetWorker, NULL, tester, packet_lines[wid], NULL) ==
                        kWorkerMessageSubmitAccepted,
@@ -545,10 +548,12 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     tester->onStart(tester);
     // Another head in a Bridge pair can initialize the same line from downstream first.
     tunnelDownStreamInit(tester, packet_lines[0]);
+    twfRequirePacketHold(packet_lines[0]);
     tunnelDownStreamPause(tester, packet_lines[0]);
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
         tosPumpWorker(&env, wid);
+        twfRequirePacketHold(packet_lines[wid]);
         twfRequire(lineIsEstablished(packet_lines[wid]), "synchronous Est did not mark the packet line established");
         twfRequireEqualU32(wloopNTimers(env.loops[wid]), 2, "expected only the delayed request and its watchdog");
     }
@@ -566,6 +571,7 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
         workerMessagesCleanupPending(getWorker(wid));
         twfRequireEqualU32(twfLineRefCount(packet_lines[wid]), 1, "canceled packet start retained line references");
         tester->onWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        twfRequirePacketHold(packet_lines[wid]);
         twfRequireLineStateZeroed(packet_lines[wid], tester, "worker Stop left delayed packet-start state alive");
     }
     tester->onDestroy(tester, wwLifecycleProcessShutdown());
@@ -653,7 +659,7 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
     request_line_task_submissions = delayed_line_task_submissions = 0;
     fail_next_line_task                                           = start_case == kOwnedStartRefused;
     if (in_callback)
-        twfRequire(wloopInvokeNormalCallback(env.loops[0], startInCallback, tester), "worker callback was refused");
+        wloopInvokeNormalCallback(env.loops[0], startInCallback, tester);
     else
         testerclientStartWorkerTestInvoke(getWorker(0), tester);
     twfRequireEqualU32(trace.next_init, 1, "startup did not initialize the next node");
@@ -826,7 +832,7 @@ static void pauseFirstPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     tunnelPrevDownStreamPause(t, l);
 }
 
-static void caseDefaultStreamRequestTurns(void)
+static void caseDefaultStreamRequestTurns(bool blocked)
 {
     twfSetCase("TesterClient yields between ordinary request buffers even without a Pause");
     tosResetProcessApi(true);
@@ -837,10 +843,21 @@ static void caseDefaultStreamRequestTurns(void)
     testerclient_lstate_t *ls = lineGetState(f.line, f.tester);
     ls->request_complete      = false;
     ls->request_ready         = true;
+    if (blocked)
+        tunnelBlockUpstreamPayload(f.next, f.line);
     twfRequire(testerclientScheduleRequestSend(f.tester, f.line, ls), "request scheduling failed");
+    if (blocked)
+    {
+        for (unsigned i = 0; i < 3; ++i)
+            discard wloopProcessEvents(f.env.loop, 0);
+        twfRequire(! f.trace.next_payload && ls->request_tx_index == 1 && tunnelFeedbackPending(&ls->feedback),
+                   "blocked request ran ahead of the first handoff");
+        tunnelUnblockUpstreamPayload(f.next, f.line);
+    }
     for (unsigned i = 1; i <= kTestChunkCount; ++i)
     {
-        discard wloopProcessEvents(f.env.loop, 0);
+        if (! blocked || i != 1)
+            discard wloopProcessEvents(f.env.loop, 0);
         twfRequireEqualU32(f.trace.next_payload, i, "expected one request buffer per turn");
     }
     twfRequire(ls->request_complete && ! ls->request_send_scheduled, "request sender did not settle");
@@ -1155,7 +1172,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterClient state behind");
-        twfRequire(lineIsAlive(line), "packet worker Stop destroyed the chain-owned packet line");
+        twfRequirePacketHold(line);
 
         /* A terminal packet flow can retain scalar progress after its stream
          * has already been settled. Stop must still invoke the full
@@ -1495,7 +1512,8 @@ int main(void)
 {
     casePacketResponseDuringPause(false);
     casePacketResponseDuringPause(true);
-    caseDefaultStreamRequestTurns();
+    caseDefaultStreamRequestTurns(false);
+    caseDefaultStreamRequestTurns(true);
     caseQueuedPacketPause();
     casePacketConsumerAffinity(true);
     casePacketConsumerAffinity(false);

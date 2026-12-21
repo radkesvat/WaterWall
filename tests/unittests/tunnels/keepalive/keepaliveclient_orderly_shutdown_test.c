@@ -250,7 +250,7 @@ static void caseIdleTableAdmissionClosed(void)
     est_context_t             context = {.next = fixture.next, .line = l};
 
     g_quiescing_loop = loop;
-    twfRequire(wloopInvokeNormalCallback(loop, deliverEst, &context), "normal Est callback was refused");
+    wloopInvokeNormalCallback(loop, deliverEst, &context);
     twfRequire(g_quiescing_loop == NULL && ! wloopIsQuiescing(loop), "stop request revoked the admitted Est callback");
     twfRequire(owner->est_count == 1 && lineIsAlive(l), "admitted Est did not finish normally");
     twfRequire(! ts->worker_states[0].quiesced && ts->worker_states[0].active_lines == 1 &&

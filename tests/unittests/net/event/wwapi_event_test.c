@@ -16,10 +16,15 @@ static void require(bool condition, const char *message)
     }
 }
 
+static void unexpectedEvent(wevent_t *event);
+
 static void onClose(wio_t *io)
 {
     require(wioGetContext(io) == &closes && wioGetError(io) == ETIMEDOUT, "socket lost its context or close error");
     require(++closes == 1 && wioIsClosed(io) && wioGetFD(io) >= 0, "socket close lost its descriptor or repeated");
+    weventSetCallBack(io, unexpectedEvent);
+    require(weventGetCallBack(io) == NULL, "terminal socket accepted a replacement event callback");
+    require(wioGetCallBackClose(io) == NULL && wioClose(io) == 0, "recursive close retained its callback");
     require(requestProgramShutdown(0), "shutdown request refused");
 }
 
@@ -39,12 +44,9 @@ static void onTimer(wtimer_t *timer)
     require(io != NULL && wioIsOpened(io), "could not create UDP handle");
     wioSetContext(io, &closes);
     wioSetCallBackClose(io, onClose);
-    require(wioCloseWithError(io, ETIMEDOUT) == 0 && wioIsClosed(io) && closes == 0,
-            "socket close callback interrupted the timer");
-    weventSetCallBack(io, unexpectedEvent);
-    require(weventGetCallBack(io) == NULL, "terminal socket accepted a replacement event callback");
-    wioFree(io);
-    require(closes == 0, "free bypassed the pending close callback");
+    const int fd = wioGetFD(io);
+    require(wioCloseWithError(io, ETIMEDOUT) == 0 && closes == 1 && ! wioExists(loop, fd),
+            "socket close did not notify and release the descriptor before returning");
 }
 
 int main(void)

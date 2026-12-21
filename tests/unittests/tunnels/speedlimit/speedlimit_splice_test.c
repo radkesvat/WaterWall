@@ -28,13 +28,13 @@ static tunnel_chain_t  *chain;
 static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static line_t          *line;
-static uint8_t          received[65536];
+static uint8_t          received[2 * kTunnelPayloadHandoff + 32];
 static size_t           received_length, materialized;
 static unsigned         payloads, pauses, resumes, finishes;
 static bool upstream, measuring, expect_splice, expect_ordinary, pause_output, close_output, close_resume, inject_input;
 static bool    finish_source_on_pause, inside_payload, nested_finish;
 static unsigned final_writes;
-static bool     probe_final_reentry;
+static bool     probe_final_reentry, block_output;
 static size_t  bytes_at_finish;
 static sbuf_t *expected_identity;
 static bool    independent_sources;
@@ -220,6 +220,14 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         pauseConsumer();
         twfRequire(! (upstream ? state()->up.externally_paused : state()->down.externally_paused),
                    "reversed pressure entered the active receiver");
+    }
+    if (block_output)
+    {
+        block_output = false;
+        if (upstream)
+            tunnelBlockUpstreamPayload(t, l);
+        else
+            tunnelBlockDownstreamPayload(t, l);
     }
     if (pause_output)
         pauseConsumer();
@@ -800,6 +808,74 @@ static void testReleaseAcrossYield(bool up, unsigned count)
     teardown();
 }
 
+static void testBlockedOutput(bool up, bool final, bool cancel)
+{
+    twfSetCase("a blocked receiver keeps the shaper's FIFO and final producer hold without polling");
+    setup(up, "pause", "per-line");
+    tokens(0);
+    submit(ordinary("A", 1));
+    if (! final)
+        submit(ordinary("B", 1));
+    block_output = true;
+    tokens(2);
+    tick();
+    tick();
+    twfRequire(received_length == 1 && ! resumes && ! timer() && bufferqueueGetLength(queue()) == ! final &&
+                   ! tunnelPayloadPending(line, up),
+               "consumer block leaked a second grant, sent Resume or kept polling");
+    if (cancel)
+    {
+        tunnelCloseFrom(up ? prev : next, line, NULL);
+        twfRequire(! lineIsAlive(line) && received_length == 1 && ! resumes,
+                   "Finish waited for a blocked receiver or leaked a suffix");
+    }
+    else
+    {
+        if (up)
+            tunnelUnblockUpstreamPayload(next, line);
+        else
+            tunnelUnblockDownstreamPayload(prev, line);
+        discard wloopProcessEvents(env.loop, 0);
+        for (unsigned i = 0; i < 3 && timer(); ++i)
+            tick();
+        twfRequire(received_length == 2U - final && memoryEqual(received, "AB", received_length) && resumes == 1 &&
+                       ! timer(),
+                   "unblock failed to deliver the ordered suffix and release producer pressure");
+    }
+    teardown();
+}
+
+static void testLargePacedWrite(bool up, bool terminal)
+{
+    twfSetCase("queued stream output uses bounded handoffs, including orderly Finish");
+    setup(up, "pause", "per-line");
+    tokens(0);
+    const uint32_t length = 2 * kTunnelPayloadHandoff + 7;
+    sbuf_t        *buf    = bufferpoolGetBestFit(env.pool, length, kPadding);
+    sbufSetLength(buf, length);
+    for (unsigned i = 0; i < length; ++i)
+        sbufGetMutablePtr(buf)[i] = (uint8_t) i;
+    submit(buf);
+    if (terminal)
+        tunnelCloseFrom(up ? prev : next, line, NULL);
+    else
+    {
+        tokens(length);
+        tick();
+        twfRequire(received_length == kTunnelPayloadHandoff && ! resumes &&
+                       bufferqueueGetLength(queue()) == length - kTunnelPayloadHandoff,
+                   "a paced output turn consumed an oversized handoff");
+        tick();
+        tick();
+        tick();
+    }
+    twfRequire(received_length == length && payloads == 3 && resumes == ! terminal && lineIsAlive(line) != terminal,
+               "a large queued write lost a slice or its final settlement");
+    for (unsigned i = 0; i < length; ++i)
+        twfRequire(received[i] == (uint8_t) i, "a large paced write reordered bytes");
+    teardown();
+}
+
 static void testClockDomain(void)
 {
     twfSetCase("SpeedLimit token credit tracks elapsed time through a wall-clock correction");
@@ -827,6 +903,11 @@ int main(void)
     testRetryRounding();
     for (unsigned up = 0; up < 2; ++up)
     {
+        testBlockedOutput(up, false, false);
+        testBlockedOutput(up, true, false);
+        testBlockedOutput(up, false, true);
+        testLargePacedWrite(up, false);
+        testLargePacedWrite(up, true);
         testFinishDrain(up, false);
         testFinishDrain(up, true);
         testSourceFinishDuringPayload(up);

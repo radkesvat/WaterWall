@@ -89,9 +89,9 @@ ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer
         return kIpv4StreamInputDrain;
     }
 
-    const size_t         extra = ipv4streamRouteCharge(&batch);
-    buffer_budget_cost_t cost;
-    if (! bufferbudgetTryGetCost(buf, &cost) || cost.charge > SIZE_MAX - extra ||
+    const size_t               extra = ipv4streamRouteCharge(&batch);
+    const buffer_budget_cost_t cost  = bufferbudgetGetCost(buf);
+    if (cost.charge > SIZE_MAX - extra ||
         ! bufferbudgetTryAcquire(&input->budget, (buffer_budget_cost_t) {cost.bytes, cost.charge + extra}))
     {
         ipv4streamReleaseBatch(input, &batch);

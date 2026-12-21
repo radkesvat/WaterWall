@@ -1,7 +1,8 @@
 /*
  * Actual HttpClient/HttpServer receive callbacks: very large declared HTTP chunks
  * and WebSocket frames stream progressively, including coalesced deliveries,
- * masking offsets, nested input, callback-driven Finish and bounded metadata.
+ * masking offsets, nested input, callback-driven Finish, bounded metadata
+ * and the charge limit on a coalesced HTTP/2 receive across turns.
  * The fixture owns the normal line; the HTTP middle node borrows it.
  * CTest: waterwall.httpclient_receive_streaming_unit,
  *        waterwall.httpserver_receive_streaming_unit
@@ -28,6 +29,7 @@ typedef httpserver_lstate_t http_lstate_t;
 #include "HttpCommon/receive.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
+#include "http_receive_ledger.h"
 #ifndef TEST_HTTP_CLIENT
 #include "httpserver_request_framing_cases.h"
 #endif
@@ -36,7 +38,7 @@ enum
 {
     kBodyBytes     = 4U * 1024U * 1024U,
     kDeclaredBytes = 1024U * 1024U * 1024U,
-    kNestedBytes   = kHttpReceiveNestedCharge + 1,
+    kNestedBytes   = kTunnelPayloadHandoff + 1,
     kOuterBytes    = 32771
 };
 
@@ -64,39 +66,6 @@ static receive_fixture_t f;
 #ifndef TEST_HTTP_CLIENT
 static const uint8_t mask[4] = {0xa7, 0x31, 0xd2, 0x5c};
 #endif
-
-sbuf_t *__real_sbufCreateWithPadding(size_t length, uint16_t padding);
-sbuf_t *__wrap_sbufCreateWithPadding(size_t length, uint16_t padding);
-sbuf_t *__wrap_sbufCreateWithPadding(size_t length, uint16_t padding)
-{
-    /* A dedicated DATA or receive slice can reuse an allocation retired
-     * by sbufAppendMerge. Clear the old address only on actual allocation.
-     * Pooled checkouts enter the ownership ledger separately. */
-    sbuf_t *buf = __real_sbufCreateWithPadding(length, padding);
-    twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, buf),
-               "allocated an already-live buffer");
-    twfLedgerForget(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, buf);
-    return buf;
-}
-
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* The buffer_pool.c internal recycle bypasses GNU's external call wrapper. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    if (! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, second))
-        twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers");
-    if (merged != first)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        if (! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, merged))
-            twfTrackAcquired(merged);
-    }
-    return merged;
-}
 
 static http_lstate_t *state(void)
 {
@@ -598,19 +567,19 @@ static void prepareHttp2(bool coalesced, bool websocket)
                "HTTP/2 stream receive window setup failed");
 }
 
-static void caseHttp2Data(bool websocket, bool coalesced, bool close)
+static sbuf_t *http2DataInput(bool websocket, size_t charge)
 {
-    twfSetCase(websocket ? "HTTP/2 WebSocket streams a 1 GiB frame" : "HTTP/2 DATA spans multiple dispatch turns");
-    prepareHttp2(coalesced, websocket);
-    f.close = close;
     uint8_t        ws_header[14];
     uint32_t       ws_length      = websocket ? frameHeader(ws_header, kDeclaredBytes, 2) : 0;
     const uint32_t payload_length = ws_length + kBodyBytes;
     const uint32_t frames         = (payload_length + 16383U) / 16384U;
-    sbuf_t        *input          = allocateInput(payload_length + 9U * frames);
-    uint8_t       *wire           = sbufGetMutablePtr(input);
-    uint32_t       consumed       = 0;
-    uint32_t       written        = 0;
+    const uint32_t wire_length    = payload_length + 9U * frames;
+    sbuf_t        *input          = charge ? httpTestChargedBuffer(charge) : allocateInput(wire_length);
+    if (charge)
+        sbufSetLength(input, wire_length);
+    uint8_t *wire     = sbufGetMutablePtr(input);
+    uint32_t consumed = 0;
+    uint32_t written  = 0;
     while (consumed < payload_length)
     {
         uint32_t length = min(16384U, payload_length - consumed);
@@ -641,18 +610,91 @@ static void caseHttp2Data(bool websocket, bool coalesced, bool close)
         consumed += length;
     }
     twfRequireEqualU32(written, sbufGetLength(input), "HTTP/2 fixture wire length mismatch");
+    return input;
+}
+
+static void caseHttp2CursorCharge(bool overflow)
+{
+    twfSetCase(overflow ? "HTTP/2 rejects an oversized receive cursor at the first yield"
+                        : "HTTP/2 retains a receive cursor at the exact charge limit");
+    prepareHttp2(true, false);
+    /* Supply the same valid DATA inline. Only the backing charge changes
+     * when the parser needs to retain its unread suffix across turns. */
+    const size_t charge = (8U << 20) + (overflow ? kSbufAllocationAlignment : 0);
+#ifndef TEST_HTTP_CLIENT
+    line_t *service = state()->service_line;
+    if (overflow)
+        lineRef(service);
+#endif
+    httpReceive(f.http, f.line, http2DataInput(false, charge));
+    if (overflow)
+    {
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "HTTP/2 companion close turn failed");
+        httpTestSettle(f.env.loop);
+        twfRequire(f.delivered > 0 && f.delivered <= kTunnelPayloadHandoff && ! lineIsAlive(f.line) &&
+                       ! lineIsAlive(f.owner_line) && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
+                   "oversized cursor bypassed the yield or failed to close both lines");
+        twfRequireLineStateZeroed(f.line, f.http, "HTTP/2 cursor survived rejection");
+#ifndef TEST_HTTP_CLIENT
+        twfReleaseObservedLine(service);
+#endif
+    }
+    else
+    {
+        twfRequire(lineCanStartWork(f.line, f.http) && state()->receive.held && state()->receive.active != NULL &&
+                       sbufGetQueueCharge(state()->receive.active) == charge,
+                   "HTTP/2 failed to retain the exact-limit cursor");
+        httpTestSettle(f.env.loop);
+        twfRequire(lineCanStartWork(f.line, f.http) && f.delivered == kBodyBytes && ! state()->receive.held &&
+                       state()->receive.active == NULL,
+                   "HTTP/2 failed to drain and release the exact-limit cursor");
+        requireBounded();
+    }
+    teardown();
+}
+
+static void caseHttp2Data(bool websocket, bool coalesced, bool close, bool block)
+{
+    twfSetCase(websocket ? "HTTP/2 WebSocket streams a 1 GiB frame" : "HTTP/2 DATA spans multiple dispatch turns");
+    prepareHttp2(coalesced, websocket);
+    f.close       = close;
+    sbuf_t *input = http2DataInput(websocket, 0);
     if (coalesced)
         httpReceive(f.http, f.line, input);
     else
     {
-        uint32_t offset = 0;
+        const uint8_t *wire    = sbufGetRawPtr(input);
+        const uint32_t written = sbufGetLength(input);
+        uint32_t       offset  = 0;
+        if (block)
+        {
+#ifdef TEST_HTTP_CLIENT
+            tunnelBlockDownstreamPayload(f.prev, f.owner_line);
+#else
+            tunnelBlockUpstreamPayload(f.next, state()->service_line);
+#endif
+        }
         while (offset < written)
         {
             uint32_t length = min(16393U, written - offset);
             receiveBytes(wire + offset, length);
             offset += length;
-            twfRequire(f.delivered != 0, "HTTP/2 WebSocket waited for a complete body");
             requireBounded();
+            if (block)
+            {
+                if (offset <= 2 * kTunnelPayloadHandoff + 65536)
+                    continue;
+                twfRequire(! f.delivered && state()->receive.held && ! wloopDeferPending(&f.env.worker.dispatch.wake),
+                           "blocked consumer was polled");
+#ifdef TEST_HTTP_CLIENT
+                tunnelUnblockDownstreamPayload(f.prev, f.owner_line);
+#else
+                tunnelUnblockUpstreamPayload(f.next, state()->service_line);
+#endif
+                httpTestSettle(f.env.loop);
+                block = false;
+            }
+            twfRequire(f.delivered != 0, "HTTP/2 WebSocket waited for a complete body");
         }
         lineReuseBuffer(f.line, input);
     }
@@ -669,6 +711,71 @@ static void caseHttp2Data(bool websocket, bool coalesced, bool close)
         twfRequireEqualU32(f.delivered, kBodyBytes, "HTTP/2 body was truncated or retained");
         requireBounded();
     }
+    teardown();
+}
+
+static void checkWireData(tunnel_t *t, line_t *wire, sbuf_t *buf)
+{
+    discard        t;
+    const uint8_t *frame = sbufGetRawPtr(buf);
+    twfRequire(wire == f.line && sbufGetLength(buf) >= 9, "incomplete HTTP/2 wire frame");
+    if (frame[3] == NGHTTP2_DATA)
+    {
+        size_t length = ((size_t) frame[0] << 16) | ((size_t) frame[1] << 8) | frame[2];
+        twfRequire(length + 9 == sbufGetLength(buf), "unexpected HTTP/2 body length");
+        for (size_t i = 0; i < length; ++i)
+            twfRequire(frame[9 + i] == pattern(f.delivered + i), "HTTP/2 output lost ordering");
+        f.delivered += length;
+    }
+    lineReuseBuffer(wire, buf);
+}
+
+static void caseBlockedHttp2Output(bool finish)
+{
+    twfSetCase("a blocked HTTP/2 writer retains large DATA in its provider");
+    prepareHttp2(true, false);
+    /* Supply 4 MiB of extra credit on the connection and stream. */
+    const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 64, 0, 0,
+                              0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 64, 0, 0};
+    receiveBytes(credit, sizeof(credit));
+    sbuf_t *body = allocateInput(kBodyBytes);
+    for (uint32_t i = 0; i < kBodyBytes; ++i)
+        sbufGetMutablePtr(body)[i] = pattern(i);
+#ifdef TEST_HTTP_CLIENT
+    f.next->fnPayloadU = checkWireData;
+    f.http->fnPayloadU = httpclientTunnelUpStreamPayload;
+    tunnelBlockUpstreamPayload(f.next, f.line);
+    tunnelNextUpStreamPayload(f.prev, f.owner_line, body);
+#else
+    f.prev->fnPayloadD = checkWireData;
+    f.http->fnPayloadD = httpserverTunnelDownStreamPayload;
+    tunnelBlockDownstreamPayload(f.prev, f.line);
+    tunnelPrevDownStreamPayload(f.next, state()->service_line, body);
+#endif
+    twfRequire(lineCanStartWork(f.line, f.http) && ! f.delivered &&
+                   h2DataPendingBytes(&state()->h2_data) >= kBodyBytes - kTunnelPayloadHandoff &&
+                   ! wloopDeferPending(&f.env.worker.dispatch.wake),
+               "blocked wire polled or overflowed");
+    if (finish)
+    {
+#ifdef TEST_HTTP_CLIENT
+        tunnelCloseFrom(f.prev, f.owner_line, NULL);
+#else
+        tunnelCloseFrom(f.next, state()->service_line, NULL);
+#endif
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not transfer the response to the wire");
+        twfRequire(lineCanStartWork(f.line, f.http) && state()->close_drain_timer != NULL,
+                   "detached HTTP/2 provider lost its independent deadline");
+    }
+#ifdef TEST_HTTP_CLIENT
+    tunnelUnblockUpstreamPayload(f.next, f.line);
+#else
+    tunnelUnblockDownstreamPayload(f.prev, f.line);
+#endif
+    httpTestSettle(f.env.loop);
+    twfRequire(f.delivered == kBodyBytes && ! h2DataRetainedCharge(&state()->h2_data) &&
+                   lineIsAlive(f.line) == ! finish,
+               "wire did not drain its complete provider after unblock");
     teardown();
 }
 
@@ -695,11 +802,16 @@ int main(void)
             for (unsigned terminated = 0; terminated < 2; ++terminated)
                 caseMetadataLimit(trailer, overflow, terminated);
     caseInvalidWebSocketHeader();
+    caseHttp2CursorCharge(false);
+    caseHttp2CursorCharge(true);
+    caseBlockedHttp2Output(false);
+    caseBlockedHttp2Output(true);
     for (unsigned websocket = 0; websocket < 2; ++websocket)
     {
-        caseHttp2Data(websocket, false, false);
-        caseHttp2Data(websocket, true, false);
-        caseHttp2Data(websocket, true, true);
+        caseHttp2Data(websocket, false, false, false);
+        caseHttp2Data(websocket, false, false, true);
+        caseHttp2Data(websocket, true, false, false);
+        caseHttp2Data(websocket, true, true, false);
     }
 #ifdef TEST_HTTP_CLIENT
     frandThreadCleanup();

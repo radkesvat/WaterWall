@@ -1,5 +1,13 @@
 #include "structure.h"
 
+static void resumeTransport(void *user)
+{
+    kcpclient_session_t *session   = user;
+    session->application_read_hold = false;
+    sessionOutputResume(&session->output, session->application);
+    tunnelNextUpStreamResume(session->tunnel, session->transport);
+}
+
 void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused)
 {
     kcpclient_lstate_t *ls = lineGetState(l, t);
@@ -8,9 +16,12 @@ void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused)
     line_t              *transport = session->transport;
     if (session->application != l || ! kcpSessionIsAlive(session->engine) || transport == NULL)
         return;
-    session->application_read_hold = paused;
     if (paused)
+    {
+        tunnelCancelFeedback(&session->output.resume_reads);
+        session->application_read_hold = true;
         tunnelNextUpStreamPause(t, transport);
+    }
     else
-        tunnelNextUpStreamResume(t, transport);
+        sessionOutputAllowReads(&session->output, transport, l, resumeTransport, session);
 }

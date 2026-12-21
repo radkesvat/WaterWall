@@ -2,29 +2,16 @@
 
 #include "loggers/network_logger.h"
 
-static bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool peer_closed)
+static bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     assert(! ls->resources_released && ls->ssl != NULL && ls->upstream_finished);
-    if (! ls->handshake_completed && ! SSL_is_init_finished(ls->ssl))
-    {
+    if (! ls->handshake_completed)
         return true;
-    }
 
-    /* Backend Finish can interrupt the last handshake handoff. Flush its
-     * remaining bytes before enabling application shaping. For an established
-     * line this sends all older ciphertext ahead of the active plaintext. */
+    /* A delivered write completed in its own frame. Finish overtakes
+     * only blocked backend input. Submit older ciphertext before alert. */
     if (! tlsserverFlushSslOutput(t, l, ls, false))
-    {
         return false;
-    }
-    ls->handshake_completed = true;
-
-    /* Once the peer has closed, only already encrypted data and our reciprocal
-     * alert can go out. Local Finish also settles the accepted cleartext. */
-    if (! peer_closed && ! tlsserverFlushPendingDownQueue(t, l, ls, false))
-    {
-        return false;
-    }
 
     int shutdown_result = SSL_shutdown(ls->ssl);
     if (! tlsserverFlushSslOutput(t, l, ls, false))
@@ -44,7 +31,7 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l, bool peer_closed)
     tlsserver_lstate_t *ls = lineGetState(l, t);
     ls->upstream_finished  = true;
     tlsserverCancelShapedOutputTimer(ls);
-    if (! tlsserverSendCloseNotify(t, l, ls, peer_closed))
+    if (! tlsserverSendCloseNotify(t, l, ls))
     {
         LOGW("TlsServer: final TLS output failed, closing the transport");
         tlsserverPrintSSLState(ls->ssl);

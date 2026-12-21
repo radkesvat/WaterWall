@@ -27,7 +27,10 @@ static bool muxserverReadUintSetting(const cJSON *settings, const char *name, ui
 static void muxserverPrepareCredit(tunnel_t *t)
 {
     const muxserver_tstate_t *ts = tunnelGetState(t);
-    muxCreditPrepareConfig(ts->max_children, ts->child_buffer_limit, ts->parent_buffer_limit, ts->parent_write_limit);
+    muxCreditPrepareConfig(ts->limits.max_children,
+                           ts->limits.child_buffer_limit,
+                           ts->limits.parent_buffer_limit,
+                           ts->limits.parent_write_limit);
 }
 
 tunnel_t *muxserverTunnelCreate(node_t *node)
@@ -164,20 +167,15 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->max_children                  = limits.max_children;
-    ts->child_buffer_limit            = limits.child_buffer_limit;
-    ts->child_buffer_resume_threshold = limits.child_buffer_resume_threshold;
-    ts->parent_buffer_limit           = limits.parent_buffer_limit;
-    ts->parent_write_limit            = limits.parent_write_limit;
-    ts->parent_write_pause_threshold  = limits.parent_write_pause_threshold;
-    ts->parent_write_resume_threshold = limits.parent_write_resume_threshold;
-    ts->detached_buffer_limit         = limits.detached_buffer_limit;
-    ts->detached_child_limit          = limits.detached_child_limit;
+    ts->limits = limits;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
-        if (! muxCreditValidateConfig(
-                ts->max_children, ts->child_buffer_limit, ts->parent_buffer_limit, ts->parent_write_limit, 0))
+        if (! muxCreditValidateConfig(ts->limits.max_children,
+                                      ts->limits.child_buffer_limit,
+                                      ts->limits.parent_buffer_limit,
+                                      ts->limits.parent_write_limit,
+                                      0))
         {
             tunnelDestroy(t);
             return NULL;
@@ -214,11 +212,11 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
          muxSelectorSourceName(ts->selector_source),
          boolToYesNo(ts->adaptive_window),
          muxNodeLabel(node),
-         ts->max_children,
-         ts->child_buffer_limit,
-         ts->child_buffer_resume_threshold,
-         ts->parent_buffer_limit,
-         ts->parent_write_limit,
+         ts->limits.max_children,
+         ts->limits.child_buffer_limit,
+         ts->limits.child_buffer_resume_threshold,
+         ts->limits.parent_buffer_limit,
+         ts->limits.parent_write_limit,
          boolToYesNo(ts->keepalive),
          boolToYesNo(ts->log_main_line_stats),
          (unsigned long long) ts->memory_budget.limit);

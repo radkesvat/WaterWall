@@ -232,7 +232,7 @@ up to 1 MiB. A blocked destination leaves parent reads active.
 
 Use bounded child-facing adapters such as `TcpListener` and `TcpConnector`.
 A handoff to an adapter can precede the application's read. Account separately
-for adapter queues, socket buffers and process memory.
+for WIO write queues, kernel socket buffers and process memory.
 
 ### Adaptive sender window
 
@@ -339,19 +339,23 @@ inside `settings` (explicitly selects a 1.5 MiB resume threshold):
 The Reactive Mux gate counts retained capacity, padding, the buffer header
 and alignment. It waits for the last transport handoff and any queued Pause
 before resuming writers or taking the next frame. Resumed output follows
-existing frames and complete splice batches. A new Pause stops this pass.
+existing frames and complete split batches. A new Pause stops this pass.
 Writers keep their places for later release. The worker reconciles startup
 holds after Init and Est feedback. Peer FlowPause and terminal close remain
 independent reasons to stop a source.
 
 One carrier read can contain many frames. Reactive Mux submits up to 64
-fresh chunks and 4 MiB of buffer charge across lines before queuing the
-remainder for the affected children. A local Pause requests `FlowPause`
+fresh chunks and 4 MiB of buffer charge across lines. Each child also
+needs room in its own delivery direction. Mux retains any remaining
+bytes in that child's queue, allocated on first use. A local Pause requests `FlowPause`
 immediately for an open stream. If startup or dispatch delays a writable
 child, reaching `child-buffer-resume-threshold` in its decoded queue also
 requests `FlowPause` for that `cid`. The worker drains that queue in order
-and requests `FlowResume` once the child is writable and queued payload
-falls below the threshold.
+and requests `FlowResume` once the child is writable, the previous
+handoff has settled and queued payload falls below the threshold.
+A blocked receiver can delay its own delivery while siblings keep
+making progress. Credit Mux also waits for delivery and pressure
+feedback before returning credit.
 
 Reactive Mux releases local writer holds when the transport is writable
 and the queue charge is at or below the resume threshold. Data already
@@ -773,14 +777,18 @@ instantaneous memory ceiling. More retained splice data can use more descriptors
 and nominal kernel capacity under the same logical budget. Pools may cache empty
 pipes after recycling; lower charge does not prove those resources were closed.
 
-Inputs through 1 MiB use the fitting single-buffer path, including one Data header
-for empty input. Larger ordinary input uses one encoded aggregate; larger splice
-input uses a complete ordered batch, with Open once before the first client Data.
-A real 1 MiB pipe body plus a resident prefix can require splitting. Batch staging
-uses completed logical capacity for pipe estimates and reserves ordinary fallback
-costs for the remaining frames. All fallible admission precedes publication and
-callbacks. Refusal discards the local batch and closes only the affected parent.
-A fitting writable-parent direct write still needs no FIFO admission.
+Reactive Mux sends up to 1 MiB of Data per handoff, plus the 8-byte
+header and, on the first client Data, one 8-byte Open. Empty input emits
+one Data header. A fitting direct write needs no FIFO admission. Larger
+ordinary and splice inputs enter the parent FIFO as complete ordered
+batches, one buffer per Data frame. A 1 MiB pipe body plus a resident
+prefix can require splitting.
+
+The whole batch must fit the parent write limit before the first handoff.
+Mux reserves ordinary fallback costs for the remaining frames when choosing
+pipes. Queue refusal closes the affected parent. Once admitted, unsent
+frames stay charged to the parent while delivery is blocked. A child Close
+or a later write follows the batch.
 
 Actual pipe creation, capacity and slot pressure remain transfer constraints.
 Short progress/EINTR and complete ordinary fallback preserve every byte, even
@@ -931,16 +939,11 @@ Frame flags:
 
 Payload length is the framed data length after the header.
 
-`1,048,576` bytes is the maximum payload of one `Data` frame, not a limit on one
-child `Payload` callback. The encoder splits a larger callback payload into
-consecutive `Data` frames of at most `1,048,576` bytes and preserves the exact byte
-order. The checked aggregate encoded size (payload plus every 8-byte frame
-header and an optional `Open` frame) must fit in `uint32_t`. If it does not, the
-ordinary input buffer is recycled and only that child is closed; no partial frame
-is published. Large splice batches instead use affected-parent refusal and their
-complete-batch resource limit, described below. Allocation of the checked aggregate buffer follows the shift-buffer
-fail-fast allocation contract, so an actual allocator refusal terminates rather
-than forwarding a truncated encoding.
+Each `Data` frame carries up to 1,048,576 payload bytes. A larger child
+write becomes a sequence of frames in byte order. In Reactive Mux,
+the complete encoded size, including every header and an optional `Open`,
+must fit in `uint32_t`. An unrepresentable size closes only that child
+without publishing a partial encoding.
 
 ## Implementation details
 
@@ -976,7 +979,7 @@ that child's `cid`. `FlowPause` is sent as soon as the local child write side pa
 If writing parent-delivered data to a child causes that child to pause, `MuxClient` queues later data for that child.
 If the child paused before its first payload submitted `Open`, MuxClient submits `FlowPause` after that
 `Open` and its complete first Data payload, provided the child is still paused and attached. This also applies to
-large splice batches. A child that resumes before submission completes needs no deferred `FlowPause`.
+large split batches. A child that resumes before submission completes needs no deferred `FlowPause`.
 Queued data is flushed when the child resumes. `FlowResume` is sent
 once the child's queue drops below `child-buffer-resume-threshold`, allowing the peer to begin sending before the queue
 is completely empty.
@@ -1001,11 +1004,11 @@ storage, and the buffer pools' fixed baseline may remain allocated outside a par
 Parent transport `Pause` stops parent-bound Payload, including Open, Close,
 flow controls and Ping/Pong. Admitted frames share one FIFO and charge limit;
 Resume continues their original order. A child submitting Data while transport is
-blocked acquires an individual local producer hold after its complete payload or
-splice batch is admitted. A direct submission that leaves transport paused also
-holds its writer before returning. A transient Pause followed by Resume uses the
-final state. Empty Data follows the same policy; control frames alone do not make
-the referenced child a writer. Idle siblings below the aggregate threshold remain
+blocked acquires an individual local producer hold after its complete batch
+is admitted. A direct submission that leaves transport paused or delivery
+blocked holds its writer when feedback settles. A transient Pause followed
+by Resume uses the final state. Empty Data follows the same policy. A
+control frame alone leaves the referenced child's permission unchanged. Idle siblings below the aggregate threshold remain
 unpaused until they write.
 
 At charge greater than or equal to `parent-write-buffer-pause-threshold`, the
@@ -1031,7 +1034,7 @@ already-emitted producer permission, then reconciles once safe. Unlink, terminal
 transition and shutdown remove registry membership before state destruction and
 never emit Resume just to clear the registry. The registry holds no persistent
 line references. Reentrant output follows existing Data, controls and admitted
-splice-batch remainders. Incoming parent reads and unrelated parents remain active.
+batch remainders. Incoming parent reads and unrelated parents remain active.
 
 A candidate that would exceed `parent-write-buffer-limit`, or a queue reservation
 failure, closes only the affected parent through normal local teardown. The

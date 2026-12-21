@@ -129,7 +129,7 @@ static uint8_t *queueBeginRead(rtmp_queue_t *queue, size_t count)
     entry->offset += count;
     if (entry->offset == entry->length)
         --queue->retention->entries;
-    bufferbudgetRelease(&queue->retention->budget, (buffer_budget_cost_t) {count, 0});
+    bufferbudgetReleaseBytes(&queue->retention->budget, count);
     return bytes;
 }
 
@@ -142,7 +142,7 @@ static void queueEndRead(rtmp_queue_t *queue)
     queue->head = entry->next;
     if (queue->head == NULL)
         queue->tail = NULL;
-    bufferbudgetRelease(&queue->retention->budget, (buffer_budget_cost_t) {0, sizeof(*entry) + entry->length});
+    bufferbudgetReleaseCharge(&queue->retention->budget, sizeof(*entry) + entry->length);
     memoryFree(entry);
 }
 
@@ -394,17 +394,20 @@ bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress)
     return receiveCarrier(session, progress);
 }
 
-bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress)
+bool rtmpSessionEncodeNext(rtmp_session_t *session, uint32_t elapsed_ms)
 {
     assert(! session->receive_only);
+    return session->phase == kActive && session->plain.head != NULL && session->wire_data.head == NULL &&
+           sessionCheck(session, encodePlain(session, elapsed_ms));
+}
+
+bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress)
+{
     if (! receiveCarrier(session, progress))
         return false;
-    if (session->phase == kActive && session->plain.head != NULL && session->wire_data.head == NULL)
-    {
+    if (rtmpSessionEncodeNext(session, elapsed_ms))
         *progress = true;
-        return sessionCheck(session, encodePlain(session, elapsed_ms));
-    }
-    return true;
+    return session->phase != kFailed;
 }
 
 bool rtmpSessionPublishPending(const rtmp_session_t *session)
@@ -451,10 +454,12 @@ static const rtmp_queue_t *wireHead(const rtmp_session_t *session)
     return NULL;
 }
 
-size_t rtmpSessionPeekWire(const rtmp_session_t *session)
+size_t rtmpSessionPeekWire(const rtmp_session_t *session, bool paused)
 {
     const rtmp_queue_t *queue = wireHead(session);
-    return queue == NULL ? 0 : queuePeek(queue);
+    /* A carrier hold stops the data backlog. Handshake and credit
+     * traffic can be what the peer needs to clear its own hold. */
+    return queue == NULL || (paused && queue == &session->wire_data) ? 0 : queuePeek(queue);
 }
 
 bool rtmpSessionNeedsSendCredit(const rtmp_session_t *session)

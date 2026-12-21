@@ -39,7 +39,7 @@ void trojanserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     /* A suspended datagram pump cannot drain this input yet. */
-    if (wloopDeferPending(&ls->input_wake))
+    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
     {
         assert(trojanserverIsUdp(ls));
         if (! bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))

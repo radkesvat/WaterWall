@@ -356,20 +356,6 @@ bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
     return sendTextUp(t, l, "0\r\n\r\n");
 }
 
-bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
-{
-    while (! ls->websocket_close_sent)
-    {
-        sbuf_t *payload = bufferqueuePopFront(&ls->pending_up);
-        if (payload == NULL)
-            break;
-        if (ls->websocket_active ? ! httpclientTransportSendWebSocketData(t, l, ls, payload)
-                                 : ! httpclientTransportSendHttp1ChunkedPayload(t, l, payload))
-            return false;
-    }
-    return true;
-}
-
 bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
@@ -379,45 +365,12 @@ bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *
         return httpclientCanSendUpstream(ls);
     }
 
+    static_assert((unsigned) kHttp1ChunkPrefix <= kHttpClientRequiredPaddingLeft,
+                  "HTTP chunk exceeds HttpClient padding");
     buffer_pool_t *pool = lineGetBufferPool(l);
     do
     {
-        uint32_t body_len = min(sbufGetLength(payload), (uint32_t) kHttpClientHttp1ChunkBodyBytes);
-        char     chunk_prefix[16];
-        int      prefix_len = snprintf(chunk_prefix, sizeof(chunk_prefix), "%x\r\n", body_len);
-        assert(prefix_len > 0 && (size_t) prefix_len < sizeof(chunk_prefix));
-        uint32_t framed_len = (uint32_t) prefix_len + body_len + 2;
-        sbuf_t  *framed;
-
-        if (body_len == sbufGetLength(payload) && sbufGetHeadroom(payload) >= (uint32_t) prefix_len &&
-            sbufGetWritableCapacity(payload) - body_len >= 2)
-        {
-            /* Preserve the original allocation when the complete chunk fits. */
-            framed  = payload;
-            payload = NULL;
-            sbufShiftLeft(framed, prefix_len);
-            sbufSetLength(framed, framed_len);
-            sbufWrite(framed, chunk_prefix, prefix_len);
-        }
-        else
-        {
-            framed = ls->split_role == kHttpClientSplitRoleUpload ? httpDataBuffer(pool, framed_len)
-                                                                  : httpFrameBuffer(pool, framed_len);
-            sbufSetRecalculateChecksum(framed, sbufGetRecalculateChecksum(payload));
-            sbufSetLength(framed, framed_len);
-            sbufWrite(framed, chunk_prefix, prefix_len);
-            memoryCopyLarge(sbufGetMutablePtr(framed) + prefix_len, sbufGetRawPtr(payload), body_len);
-            sbufShiftRight(payload, body_len);
-            if (sbufGetLength(payload) == 0)
-            {
-                bufferpoolReuseBuffer(pool, payload);
-                payload = NULL;
-            }
-        }
-        memoryCopy(sbufGetMutablePtr(framed) + framed_len - 2, "\r\n", 2);
-
-        /* No flow on this slot can take over the suffix. A split
-         * transport can still retire during its independent startup. */
+        sbuf_t *framed = http1TakeChunk(pool, &payload, false, true);
         if (! httpclientSendRawUp(t, l, ls, framed))
         {
             if (payload != NULL)
@@ -700,7 +653,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                 while (! bufferstreamIsEmpty(&ls->in_stream))
                     if (! httpclientForwardDownstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
                         return false;
-                return httpclientTransportFlushPendingUp(t, l, ls);
+                return true;
             }
 
             if (ls->runtime_proto == kHttpClientRuntimeWaitUpgrade && info.connection_upgrade &&
@@ -804,7 +757,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
         }
 
         memoryFree(header_text);
-        return httpclientTransportFlushPendingUp(t, l, ls);
+        return true;
     }
 
     return true;
