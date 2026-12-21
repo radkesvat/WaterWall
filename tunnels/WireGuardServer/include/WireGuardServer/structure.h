@@ -36,12 +36,27 @@ struct binding_s
     bool     usable, retiring;
 };
 
-typedef struct wireguardserver_delivery_s wireguardserver_delivery_t;
+typedef struct wireguardserver_delivery_s
+{
+    sbuf_t  *packet;
+    uint64_t epoch;
+    size_t   charge;
+} wireguardserver_delivery_t;
+
+#define i_type wireguardserver_fifo_t
+#define i_key  wireguardserver_delivery_t
+#define i_opt  c_no_clone
+#include "stc/queue.h"
+
+/* The wake and receiver wait need stable addresses even when the FIFO grows.
+ * The owner is the ingress worker or worker 0 for the packet edge. */
 typedef struct wireguardserver_queue_s
 {
-    wloop_deferred_t            wake;
-    tunnel_feedback_wait_t      writable;
-    wireguardserver_delivery_t *head, *tail;
+    wloop_deferred_t       wake;
+    tunnel_feedback_wait_t writable;
+    server_t              *state;
+    ingress_t             *ingress;
+    wireguardserver_fifo_t pending;
 } wireguardserver_queue_t;
 
 struct ingress_s

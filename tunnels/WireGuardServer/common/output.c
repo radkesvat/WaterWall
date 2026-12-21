@@ -14,19 +14,6 @@ static void releaseSend(void *argument)
     memoryFree(send);
 }
 
-/* A send post may arrive while earlier dispatcher events are pending.
- * Keep the authorization epoch until the actual independent handoff. The
- * queue belongs to the ingress owner, or worker 0 for the packet edge. */
-struct wireguardserver_delivery_s
-{
-    wireguardserver_delivery_t *next;
-    server_t                   *state;
-    ingress_t                  *ingress;
-    sbuf_t                     *packet;
-    uint64_t                    epoch;
-    size_t                      charge;
-};
-
 static bool stillAuthorized(server_t *state, const ingress_t *ingress, uint64_t epoch)
 {
     if (epoch == 0)
@@ -91,14 +78,16 @@ static void publish(server_t *state, ingress_t *ingress, uint64_t epoch, line_t 
     lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, &route);
 }
 
-static wireguardserver_delivery_t *takeOutput(wireguardserver_queue_t *queue)
+static wireguardserver_delivery_t takeOutput(wireguardserver_queue_t *queue)
 {
-    wireguardserver_delivery_t *item = queue->head;
-    queue->head                      = item->next;
-    if (queue->head == NULL)
-        queue->tail = NULL;
-    wireguardDispatchRelease(&item->state->dispatch, item->charge);
+    wireguardserver_delivery_t item = wireguardserver_fifo_t_pull(&queue->pending);
+    wireguardDispatchRelease(&queue->state->dispatch, item.charge);
     return item;
+}
+
+static void releaseOutputStorage(wireguardserver_queue_t *queue)
+{
+    wireguardserver_fifo_t_take(&queue->pending, wireguardserver_fifo_t_init());
 }
 
 void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
@@ -106,12 +95,9 @@ void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
     tunnelCancelFeedback(&queue->writable);
     if (wloopDeferPending(&queue->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wake);
-    while (queue->head != NULL)
-    {
-        wireguardserver_delivery_t *item = takeOutput(queue);
-        sbufDestroy(item->packet);
-        memoryFree(item);
-    }
+    while (! wireguardserver_fifo_t_is_empty(&queue->pending))
+        sbufDestroy(takeOutput(queue).packet);
+    releaseOutputStorage(queue);
 }
 
 static void flushOutput(void *userdata)
@@ -121,15 +107,15 @@ static void flushOutput(void *userdata)
         kOutputTurn = 64
     };
     wireguardserver_queue_t *queue   = userdata;
-    server_t                *state   = queue->head->state;
-    ingress_t               *ingress = queue->head->ingress;
-    for (unsigned i = 0; i < kOutputTurn && queue->head != NULL; ++i)
+    server_t                *state   = queue->state;
+    ingress_t               *ingress = queue->ingress;
+    for (unsigned i = 0; i < kOutputTurn && ! wireguardserver_fifo_t_is_empty(&queue->pending); ++i)
     {
         line_t *line = outputLine(state, ingress);
         if (line == NULL)
         {
             wireguardserverDiscardOutput(queue);
-            break;
+            return;
         }
         /* Keep the binding epoch and reservation in this ingress FIFO
          * until the receiver opens. Recheck authority at that handoff. */
@@ -148,11 +134,16 @@ static void flushOutput(void *userdata)
         }
         else if (! tunnelDispatchCanStartBatch(line))
             break;
-        wireguardserver_delivery_t *item = takeOutput(queue);
-        publish(state, ingress, item->epoch, line, item->packet, true);
-        memoryFree(item);
+        const wireguardserver_delivery_t item = takeOutput(queue);
+        publish(state, ingress, item.epoch, line, item.packet, true);
     }
-    if (queue->head != NULL && ! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+    if (wireguardserver_fifo_t_is_empty(&queue->pending))
+    {
+        // Only the single worker-0 packet queue keeps storage between bursts.
+        if (ingress != NULL)
+            releaseOutputStorage(queue);
+    }
+    else if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
         wireguardserverDiscardOutput(queue);
 }
 
@@ -162,7 +153,8 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
     if (line == NULL)
         goto refuse;
     wireguardserver_queue_t *queue = ingress == NULL ? &state->packet_output : &ingress->output;
-    if (queue->head == NULL && tunnelDispatchCanStartBatch(line) &&
+    const bool               empty = wireguardserver_fifo_t_is_empty(&queue->pending);
+    if (empty && tunnelDispatchCanStartBatch(line) &&
         (ingress == NULL ||
          (! tunnelPayloadPending(line, false) && ! tunnelNeighborPayloadBlocked(state->tunnel, line, false))))
     {
@@ -176,19 +168,18 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
     const size_t charge = allocation + sizeof(wireguardserver_delivery_t);
     if (! wireguardDispatchReserve(&state->dispatch, charge))
         goto refuse;
-    if (queue->head == NULL && ! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+    if (empty)
     {
-        wireguardDispatchRelease(&state->dispatch, charge);
-        goto refuse;
+        if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+        {
+            wireguardDispatchRelease(&state->dispatch, charge);
+            goto refuse;
+        }
+        queue->state   = state;
+        queue->ingress = ingress;
     }
-    wireguardserver_delivery_t *item = memoryAllocate(sizeof(*item));
-    *item                            = (wireguardserver_delivery_t) {
-                                   .state = state, .ingress = ingress, .epoch = epoch, .packet = packet, .charge = charge};
-    if (queue->tail == NULL)
-        queue->head = item;
-    else
-        queue->tail->next = item;
-    queue->tail = item;
+    wireguardserver_fifo_t_push(&queue->pending,
+                                (wireguardserver_delivery_t) {.epoch = epoch, .packet = packet, .charge = charge});
     return;
 refuse:
     sbufDestroy(packet);

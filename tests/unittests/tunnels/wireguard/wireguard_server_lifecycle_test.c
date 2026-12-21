@@ -452,7 +452,7 @@ static unsigned int published;
 
 typedef enum output_settlement
 {
-    kPublishBoth,
+    kPublishAll,
     kRetireBeforePublish,
     kStopBeforePublish,
     kCloseBeforePublish,
@@ -490,6 +490,10 @@ static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
 
 static void caseBusyOutput(bool inner, output_settlement_t settlement, bool blocked)
 {
+    enum
+    {
+        kBurst = 129 // More than two output turns.
+    };
     testCaseSet("WireGuardServer rechecks held publication after dispatcher feedback");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 1, "");
@@ -512,10 +516,23 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         tunnelPrevDownstreamEst(f.server, line);
     }
     twfRequire(lineRunnableEventCount(line) != 0, "test requires a pending feedback turn");
-    for (unsigned i = 1; i <= 2; ++i)
+    size_t charge = 0;
+    for (unsigned i = 1; i <= kBurst; ++i)
     {
+        if (blocked && i == 3)
+        {
+            // Install the receiver wait before growing the pending FIFO.
+            tunnelBlockDownstreamPayload(f.adapter, line);
+            for (unsigned turn = 0; turn < 3; ++turn)
+                wgServerFixturePump(&f);
+            twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 &&
+                           tunnelFeedbackPending(&binding->ingress->output.writable) &&
+                           ! wloopDeferPending(&binding->ingress->output.wake),
+                       "blocked carrier output lost its binding check or polled the receiver");
+        }
         sbuf_t *packet                = wgServerFixtureUdpPacket(&f, 40001);
         sbufGetMutablePtr(packet)[28] = (uint8_t) i;
+        charge += sbufGetAllocationCharge(packet) + sizeof(wireguardserver_delivery_t);
         if (inner)
             wireguardserverInner(f.state, packet, binding->peer);
         else
@@ -533,17 +550,9 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         }
     }
     line->routing_context.peer_source_port = 1111;
-    twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 && atomicLoad(&f.state->dispatch.bytes) > 0,
+    twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == kBurst &&
+                   (size_t) atomicLoad(&f.state->dispatch.bytes) == charge,
                "unsettled authenticated output lost its validation boundary or queue charge");
-    if (blocked)
-    {
-        tunnelBlockDownstreamPayload(f.adapter, line);
-        for (unsigned i = 0; i < 3; ++i)
-            wgServerFixturePump(&f);
-        twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 &&
-                       ! wloopDeferPending(&binding->ingress->output.wake),
-                   "blocked carrier output lost its binding check or polled the receiver");
-    }
     if (settlement == kRetireBeforePublish)
         wireguardserverRetireBinding(f.state, binding);
     if (blocked && settlement != kStopBeforePublish && settlement != kCloseBeforePublish)
@@ -567,8 +576,12 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         twfRequire(published == 1 && f.ingress[0] == NULL && f.ingress_finished == 1,
                    "first handoff did not cancel its sibling and release the exact ingress");
     else
-        twfRequire(published == (settlement == kPublishBoth ? 2 : 0) && line->routing_context.peer_source_port == 1111,
+        twfRequire(published == (settlement == kPublishAll ? kBurst : 0) &&
+                       line->routing_context.peer_source_port == 1111,
                    "stale output escaped or publication changed the receiving worker's live route");
+    if (! inner && settlement == kPublishAll)
+        twfRequire(wireguardserver_fifo_t_capacity(&binding->ingress->output.pending) == 0,
+                   "empty ingress retained the burst's packet storage");
     if (settlement == kCloseBeforePublish)
     {
         twfRequire(! lineIsAlive(line) && f.ingress_finished == 1, "late output survived adapter close");
@@ -579,7 +592,7 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
 
 int main(void)
 {
-    for (output_settlement_t settlement = kPublishBoth; settlement <= kCloseOnPublish; ++settlement)
+    for (output_settlement_t settlement = kPublishAll; settlement <= kCloseOnPublish; ++settlement)
     {
         caseBusyOutput(false, settlement, false);
         caseBusyOutput(false, settlement, true);
