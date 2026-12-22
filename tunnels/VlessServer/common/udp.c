@@ -65,8 +65,7 @@ static void continueInput(void *userdata)
     line_t               *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    if (tunnelDispatchHasRunnableEntries(l) ||
-        (ls->udp_remote_line != NULL && tunnelDeliveryPending(ls->udp_remote_line, true)))
+    if (tunnelLinkedDeliveryPending(l, ls->udp_remote_line, true))
     {
         if (! tunnelAfterLinkedPayload(l, ls->udp_remote_line, true, &ls->input_ready, continueInput, ls))
             vlessserverCloseLineBidirectional(t, l);
@@ -85,8 +84,7 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
     while (bufferreaderLength(&ls->reader) != 0)
     {
         if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
-            (ls->udp_remote_line != NULL && (tunnelPayloadShouldYield(ls->udp_remote_line, true) ||
-                                             lineRunnableEventCount(ls->udp_remote_line) >= kVlessUdpBurst)))
+            (ls->udp_remote_line != NULL && tunnelPayloadBatchShouldYield(ls->udp_remote_line, true, kVlessUdpBurst)))
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge) ||
                 ! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
@@ -117,7 +115,7 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         /* An independent wake can reach a backend immediately. Let a
          * resulting source close or backend replacement win before
          * selecting a destination for another datagram. */
-        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(remote_l, true)))
+        if (independent && tunnelLinkedDeliveryPending(l, remote_l, true))
             remaining = 0;
     }
     return true;

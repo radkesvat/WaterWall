@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_pressure.h"
 
 static void sendDueRequest(tunnel_t *t, line_t *l)
 {
@@ -82,23 +83,15 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     if (ls->kind == kVmessClientLineKindDirect)
     {
-        if (paused)
-            tunnelPrevDownstreamPause(t, l);
-        else
-            tunnelPrevDownstreamResume(t, l);
+        tunnelPrevDownstreamPressure(t, l, paused);
         return;
     }
     if (ls->carrier_paused == paused)
         return;
-    line_t *application = ls->application_line;
-    ls->carrier_paused  = paused;
-    if (paused)
-    {
-        tunnelPrevDownstreamPause(t, application);
-        return;
-    }
-    tunnelPrevDownstreamResume(t, application);
-    sendDueRequest(t, l);
+    ls->carrier_paused = paused;
+    tunnelPrevDownstreamPressure(t, ls->application_line, paused);
+    if (! paused)
+        sendDueRequest(t, l);
 }
 
 /* Only application Payload supplies a body. A first-write deadline can

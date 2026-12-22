@@ -63,8 +63,7 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
         /* A failed delivery can request client retirement immediately,
          * or queue backend Finish during Init. Do not select another
          * destination while either outcome is outstanding. */
-        if (tunnelPayloadShouldYield(remote, true) ||
-            (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(remote, true))))
+        if (tunnelPayloadShouldYield(remote, true) || (independent && tunnelLinkedDeliveryPending(l, remote, true)))
         {
             if (! lineCanStartWork(l, t))
                 return false;

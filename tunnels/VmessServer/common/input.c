@@ -125,8 +125,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
          * backend, or let wire/service loss cancel the reader. */
         if (used >= kVmessServerBurst || initial - ls->input_bytes >= kTunnelPayloadHandoffBytes ||
             (selected && tunnelPayloadShouldYield(selected, true)) ||
-            (independent &&
-             (tunnelDispatchHasRunnableEntries(l) || (selected && tunnelDeliveryPending(selected, true)))))
+            (independent && tunnelLinkedDeliveryPending(l, selected, true)))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;

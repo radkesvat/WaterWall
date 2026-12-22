@@ -53,7 +53,7 @@ static void continueInput(void *userdata)
     tunnel_t             *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(ls->application_line, false))
+    if (tunnelLinkedDeliveryPending(l, ls->application_line, false))
     {
         if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             vlessclientCloseLine(t, l, kVlessClientCloseInternal);
@@ -86,7 +86,7 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
     {
         if (application != l && bufferreaderLength(&ls->reader) != 0 &&
             (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
-             tunnelPayloadShouldYield(application, false) || lineRunnableEventCount(application) >= kVlessUdpBurst))
+             tunnelPayloadBatchShouldYield(application, false, kVlessUdpBurst)))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                 return true;
@@ -98,7 +98,7 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
         if (body == NULL)
             break;
         tunnelPrevDownstreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(application, false)))
+        if (independent && tunnelLinkedDeliveryPending(l, application, false))
             remaining = 0;
     }
     return true;

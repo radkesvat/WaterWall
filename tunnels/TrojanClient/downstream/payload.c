@@ -29,7 +29,7 @@ static void continueInput(void *userdata)
     tunnel_t              *t  = ls->tunnel;
     if (! lineCanStartWork(l, t) || ! lineCanStartWork(ls->application_line, t))
         return;
-    if (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(ls->application_line, false))
+    if (tunnelLinkedDeliveryPending(l, ls->application_line, false))
     {
         if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
             trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
@@ -51,7 +51,7 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
     {
         if (bufferreaderLength(&ls->reader) != 0 &&
             (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
-             tunnelPayloadShouldYield(application, false) || lineRunnableEventCount(application) >= kTrojanUdpBurst))
+             tunnelPayloadBatchShouldYield(application, false, kTrojanUdpBurst)))
         {
             if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             {
@@ -71,7 +71,7 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
         sbuf_t *body = trojanclientExtractUdpBody(ls);
         /* Parser cursor and accounting are committed before any reentrant callback. */
         tunnelPrevDownstreamPayload(t, application, body);
-        if (independent && (tunnelDispatchHasRunnableEntries(l) || tunnelDeliveryPending(application, false)))
+        if (independent && tunnelLinkedDeliveryPending(l, application, false))
             remaining = 0;
     }
     settleUdpInput(ls);

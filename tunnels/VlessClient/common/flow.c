@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_pressure.h"
 
 void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
@@ -105,21 +106,13 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect)
     {
-        if (paused)
-            tunnelPrevDownstreamPause(t, l);
-        else
-            tunnelPrevDownstreamResume(t, l);
+        tunnelPrevDownstreamPressure(t, l, paused);
         return;
     }
     if (ls->carrier_paused == paused)
         return;
-    line_t *application = ls->application_line;
-    ls->carrier_paused  = paused;
-    if (paused)
-    {
-        tunnelPrevDownstreamPause(t, application);
-        return;
-    }
-    tunnelPrevDownstreamResume(t, application);
-    sendDueRequest(t, l);
+    ls->carrier_paused = paused;
+    tunnelPrevDownstreamPressure(t, ls->application_line, paused);
+    if (! paused)
+        sendDueRequest(t, l);
 }
