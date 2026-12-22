@@ -212,8 +212,6 @@ enum
     kHttpServerHttp2StreamWindow       = 6 * 1024 * 1024,
     kHttpServerHttp2ConnectionWindow   = 6 * 1024 * 1024,
     kHttpServerHttp2FrameBytes         = 32 * 1024,
-    kHttpServerHttp2PauseDataBytes     = 1024 * 1024,
-    kHttpServerHttp2ResumeDataBytes    = 256 * 1024,
     kHttpServerUpgradeQueueChargeLimit = 2 * 1024 * 1024,
     kHttpServerSplitMaxBuffering       = 65535 * 2,
 };

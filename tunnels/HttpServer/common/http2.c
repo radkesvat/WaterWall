@@ -23,8 +23,7 @@ static void releaseHttp2Source(void *userdata)
 {
     httpserver_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->h2_output.waiting || ls->next_finished ||
-        h2DataPendingBytes(&ls->h2_data) >= kHttpServerHttp2ResumeDataBytes)
+    if (! lineCanStartWork(ls->line, t) || ls->next_finished || ! h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
         return;
     line_t *target = httpserverUpstreamTargetLine(ls, ls->line);
     if (target != ls->line && ! lineCanStartWork(target, t))
@@ -40,14 +39,13 @@ static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpser
 {
     if (ls->next_finished)
         return true;
-    const size_t pending = h2DataPendingBytes(&ls->h2_data);
-    if (! ls->source_paused && pending > kHttpServerHttp2PauseDataBytes)
+    if (! ls->source_paused && h2DataShouldPauseSource(&ls->h2_data))
     {
         ls->source_paused = true;
         if (! ls->prev_paused)
             tunnelNextUpstreamPause(t, httpserverUpstreamTargetLine(ls, l));
     }
-    else if (ls->source_paused && ! ls->h2_output.waiting && pending < kHttpServerHttp2ResumeDataBytes)
+    else if (ls->source_paused && h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
         return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->source_resume, releaseHttp2Source, ls);
     return true;
 }
@@ -74,7 +72,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
         }
         if (ls->h2_output.waiting)
             return true;
-        if (ls->prev_paused || tunnelDeliveryPending(l, false) || written >= kTunnelPayloadHandoffBytes || frames >= 64)
+        if (ls->prev_paused || httpOutputShouldYield(l, false, written, frames))
             return h2OutputWait(&ls->h2_output, l, false, ls->prev_paused, httpserverResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);

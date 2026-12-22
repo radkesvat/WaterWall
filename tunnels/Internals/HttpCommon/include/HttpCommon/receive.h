@@ -28,6 +28,12 @@ typedef enum http_receive_result_e
     kHttpReceiveRejected
 } http_receive_result_t;
 
+/* Decoding the last wire byte can still leave one body to deliver. */
+static inline bool httpReceiveHasInput(const http_receive_t *receive)
+{
+    return receive->active != NULL || receive->websocket_body != NULL;
+}
+
 /* Split one owned delivery into receive slices. Clear *active when the
  * last slice transfers. The caller retains any remaining suffix. */
 sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool);
@@ -42,7 +48,7 @@ http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_w
 /* Check the other line before continuing a coalesced receive or releasing
  * its producer. A paused drain restarts only on Resume or peer departure. */
 http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target,
-                                       bool upstream, unsigned slices, void (*resume)(void *));
+                                       bool upstream, unsigned slices, TunnelFeedbackFn resume);
 void                  httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream);
 void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool paused,
-                         void (*resume)(void *));
+                         TunnelFeedbackFn resume);

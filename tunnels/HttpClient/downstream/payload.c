@@ -79,8 +79,17 @@ static void resumeReceive(void *userdata)
 
 void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused)
 {
-    httpclient_lstate_t *ls = lineGetState(l, t);
-    httpReceivePressure(&ls->receive, t, l, false, paused, resumeReceive);
+    const httpclient_lstate_t *ls   = lineGetState(l, t);
+    line_t                    *wire = l;
+    if (ls->line_role == kHttpClientLineApplication)
+        wire = ls->carrier_line;
+    else if (ls->split_role == kHttpClientSplitRoleMain)
+        wire = ls->split_download_line;
+    if (wire == NULL)
+        return;
+
+    httpclient_lstate_t *wire_ls = lineGetState(wire, t);
+    httpReceivePressure(&wire_ls->receive, t, wire, false, paused, resumeReceive);
 }
 
 void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -121,7 +130,7 @@ static void drainReceive(httpclient_lstate_t *ls)
             rejectInput(t, l, ls);
             return;
         }
-        if (receive->active == NULL && receive->websocket_body == NULL)
+        if (! httpReceiveHasInput(receive))
             break;
         if (! processPayload(t, l, ls))
         {
@@ -146,7 +155,7 @@ static void drainReceive(httpclient_lstate_t *ls)
     if (ls->pending_up_draining)
     {
         ls->pending_up_draining = false;
-        if (ls->websocket_active && ! httpclientTransportFlushPendingUp(t, l, ls))
+        if (httpclientTransportFlushPendingUp(t, l, ls) == kHttpClientUploadFailed)
         {
             httpclientTransportCloseBothDirections(t, l, ls);
             return;

@@ -113,13 +113,16 @@ void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_l
     }
 }
 
-bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
+httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     const httpclient_tstate_t *ts = tunnelGetState(t);
     assert(ls->line_role == kHttpClientLineCarrier);
-    if (ls->pending_up_draining || ls->h2_stream_id <= 0 ||
-        (ts->websocket_enabled && (! ls->websocket_active || ls->websocket_close_received)))
-        return true;
+    /* A yielded opening receive can still find a peer Close, even if the
+     * upload queue is empty. It retries after the last accepted slice. */
+    if (ls->pending_up_draining || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
+        return kHttpClientUploadWaiting;
+    if (ls->websocket_close_received)
+        return kHttpClientUploadDrained; // Peer Close already discarded the startup queue.
 
     /* Only the independent carrier can owe startup bytes after its
      * source has closed. Its HTTP/2 provider owns subsequent pacing. */
@@ -129,8 +132,8 @@ bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate
     {
         if (ts->websocket_enabled ? ! httpclientTransportSendWebSocketData(t, l, ls, buf)
                                   : ! httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false))
-            return false;
+            return kHttpClientUploadFailed;
     }
     ls->pending_up_draining = false;
-    return true;
+    return kHttpClientUploadDrained;
 }

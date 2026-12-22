@@ -335,6 +335,24 @@ static void caseWindowExhaustion(bool connection)
     teardown(&f);
 }
 
+static void caseSourcePressure(void)
+{
+    twfSetCase("H2 source pressure uses strict thresholds and waits for wire output");
+    fixture_t f;
+    setup(&f, 16375, kWindow, kWindow);
+    const h2_output_t idle = {0}, waiting = {.waiting = true};
+    append(&f, kH2DataResumeBytes - 1, true, false);
+    twfRequire(h2DataCanReleaseSource(&f.queue, &idle) && ! h2DataCanReleaseSource(&f.queue, &waiting),
+               "low DATA backlog released the source before wire output settled");
+    append(&f, 1, true, false);
+    twfRequire(! h2DataCanReleaseSource(&f.queue, &idle), "resumed at the low watermark");
+    append(&f, kH2DataPauseBytes - kH2DataResumeBytes, true, false);
+    twfRequire(! h2DataShouldPauseSource(&f.queue), "paused at the high watermark");
+    append(&f, 1, true, false);
+    twfRequire(h2DataShouldPauseSource(&f.queue), "did not pause above the high watermark");
+    teardown(&f);
+}
+
 static void caseSubmissionFailure(void)
 {
     twfSetCase("H2 failed submission releases only its rejected payload");
@@ -382,6 +400,7 @@ int main(void)
     caseDataExists();
     caseWindowExhaustion(false);
     caseWindowExhaustion(true);
+    caseSourcePressure();
     caseSubmissionFailure();
     caseSessionFirstCleanup();
     return 0;

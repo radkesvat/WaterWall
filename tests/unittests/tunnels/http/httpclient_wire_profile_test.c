@@ -640,8 +640,8 @@ static void casePendingLimits(unsigned mode, bool charge_limit)
         buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->pending_up_budget);
         twfRequire(used.bytes == (charge_limit ? 0 : kHttpClientPendingMaxBytes) && used.charge == charge,
                    "readiness queue did not account its retained input");
-        twfRequire(httpclientTransportFlushPendingUp(f.http, f.carrier, ls) && f.writes == 0 &&
-                       bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
+        twfRequire(httpclientTransportFlushPendingUp(f.http, f.carrier, ls) == kHttpClientUploadWaiting &&
+                       f.writes == 0 && bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
                        bufferbudgetGetUsage(&ls->pending_up_budget).charge == charge,
                    "not-ready flush changed or uncharged the backlog");
     }
@@ -1819,6 +1819,24 @@ static void caseWebSocketFinishDuringOpening(unsigned messages, bool peer_close)
     teardown(&f);
 }
 
+static void caseWebSocketUploadReplayRefused(void)
+{
+    twfSetCase("HttpClient aborts a detached upload when HTTP/2 refuses a queued WebSocket frame");
+    fixture_t f;
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"http2-data-limit\":2097152}");
+    enableWebSocketConnect(&f);
+    resetWire(&f);
+    /* The startup queue accepts this charge. The DATA provider cannot. */
+    tunnelUpstreamPayload(f.http, f.line, chargedPayload((2U << 20) + 64, "x"));
+    tunnelUpstreamPayload(f.http, f.line, textPayload(&f, "tail"));
+    finishApplication(&f);
+    twfRequire(lineIsAlive(f.carrier) && ! f.writes, "Finish did not wait for CONNECT");
+    peerStartResponse(&f, false);
+    twfRequire(! f.writes, "failed replay sent a later upload or a normal Close");
+    requireCarrierClosed(&f, 1);
+    teardown(&f);
+}
+
 static void caseWebSocketExtensionsRejected(void)
 {
     twfSetCase("HttpClient rejects negotiated HTTP/2 WebSocket extensions before releasing queued data");
@@ -2274,6 +2292,7 @@ int main(void)
         caseWebSocketFinishDuringOpening(messages, false);
         caseWebSocketFinishDuringOpening(messages, true);
     }
+    caseWebSocketUploadReplayRefused();
     caseWebSocketExtensionsRejected();
     caseWebSocketCloseDuringConnect(false, false);
     caseWebSocketCloseDuringConnect(true, false);

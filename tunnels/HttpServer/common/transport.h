@@ -1,5 +1,6 @@
 #pragma once
 
+#include "HttpCommon/output.h"
 #include "structure.h"
 
 static inline bool httpserverVerboseEnabled(tunnel_t *t)

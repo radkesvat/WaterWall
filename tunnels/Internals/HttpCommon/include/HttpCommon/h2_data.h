@@ -7,6 +7,8 @@ typedef struct h2_data_item_s h2_data_item_t;
 
 enum
 {
+    kH2DataPauseBytes   = 1024 * 1024,
+    kH2DataResumeBytes  = 256 * 1024,
     kH2DataMinLimit     = 2 * 1024 * 1024,
     kH2DataDefaultLimit = 16 * 1024 * 1024
 };
@@ -79,5 +81,17 @@ typedef struct h2_output_s
     bool                   waiting;
 } h2_output_t;
 
-bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, void (*resume)(void *),
+bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, TunnelFeedbackFn resume,
                   void *userdata);
+
+static inline bool h2DataShouldPauseSource(const h2_data_queue_t *queue)
+{
+    return h2DataPendingBytes(queue) > kH2DataPauseBytes;
+}
+
+/* DATA can leave the provider before its wire handoff settles. Recheck
+ * this hold after linked feedback. Transport pressure stays node-local. */
+static inline bool h2DataCanReleaseSource(const h2_data_queue_t *queue, const h2_output_t *output)
+{
+    return ! output->waiting && h2DataPendingBytes(queue) < kH2DataResumeBytes;
+}

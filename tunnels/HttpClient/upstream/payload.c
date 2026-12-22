@@ -25,7 +25,8 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     else if (ls->pending_up_draining || bufferqueueGetEntryCount(&ls->pending_up) != 0 ||
              (ts->websocket_enabled ? ! ls->websocket_active : ls->h2_stream_id <= 0))
-        ok = httpclientQueuePendingUp(l, ls, buf) && httpclientTransportFlushPendingUp(t, l, ls);
+        ok = httpclientQueuePendingUp(l, ls, buf) &&
+             httpclientTransportFlushPendingUp(t, l, ls) != kHttpClientUploadFailed;
     else if (ts->websocket_enabled)
         ok = httpclientTransportSendWebSocketData(t, l, ls, buf);
     else

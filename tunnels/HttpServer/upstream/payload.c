@@ -94,8 +94,17 @@ static void resumeReceive(void *userdata)
 
 void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused)
 {
-    httpserver_lstate_t *ls = lineGetState(l, t);
-    httpReceivePressure(&ls->receive, t, l, true, paused, resumeReceive);
+    const httpserver_lstate_t *ls   = lineGetState(l, t);
+    line_t                    *wire = l;
+    if (ls->line_role == kHttpServerLineService)
+        wire = ls->wire_line;
+    else if (ls->split_role == kHttpServerSplitRoleMain)
+        wire = ls->split_upload_line;
+    if (wire == NULL)
+        return;
+
+    httpserver_lstate_t *wire_ls = lineGetState(wire, t);
+    httpReceivePressure(&wire_ls->receive, t, wire, true, paused, resumeReceive);
 }
 
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -112,7 +121,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             httpserverTransportCloseBothDirections(t, l, ls);
             return false;
         }
-        if (receive->active == NULL && receive->websocket_body == NULL)
+        if (! httpReceiveHasInput(receive))
         {
             httpReceiveDone(receive, t, l, true);
             break;

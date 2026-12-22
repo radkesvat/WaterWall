@@ -1035,7 +1035,7 @@ static void caseHttp2ResponsePressure(void)
     fixture.next->fnPauseU   = twfNextPause;
     fixture.next->fnResumeU  = twfNextResume;
     fixture.prev->fnPayloadD = pauseDuringResponseCredit;
-    const uint32_t bytes     = kHttpServerHttp2PauseDataBytes + 1U;
+    const uint32_t bytes     = kH2DataPauseBytes + 1U;
     tunnelPrevDownstreamPayload(fixture.next, fixture.service, fixturePayload(&fixture, bytes));
     twfRequireEqualText(fixture.trace.seq, "U", "response high water did not hold the service");
     /* Credit for the connection and then the stream. */

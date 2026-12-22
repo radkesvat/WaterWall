@@ -680,7 +680,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                     }
                 }
 
-                return httpclientTransportFlushPendingUp(t, l, ls);
+                return httpclientTransportFlushPendingUp(t, l, ls) != kHttpClientUploadFailed;
             }
 
             memoryFree(header_text);

@@ -11,6 +11,7 @@
 #ifdef TEST_HTTP_CLIENT
 #include "HttpClient/structure.h"
 #include "wfrand.h"
+static const bool           kWireOutputUpstream = true;
 typedef httpclient_tstate_t http_tstate_t;
 typedef httpclient_lstate_t http_lstate_t;
 #define httpInitialize httpclientLinestateInitialize
@@ -19,6 +20,7 @@ typedef httpclient_lstate_t http_lstate_t;
 #define kBodyChunked   kHttpClientH1BodyChunked
 #else
 #include "HttpServer/structure.h"
+static const bool           kWireOutputUpstream = false;
 typedef httpserver_tstate_t http_tstate_t;
 typedef httpserver_lstate_t http_lstate_t;
 #define httpInitialize httpserverLinestateInitialize
@@ -27,6 +29,7 @@ typedef httpserver_lstate_t http_lstate_t;
 #define kBodyChunked   kHttpServerH1BodyChunked
 #endif
 
+#include "HttpCommon/output.h"
 #include "HttpCommon/receive.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
@@ -903,6 +906,12 @@ static void caseBlockedHttp2Output(bool finish)
     const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 64, 0, 0,
                               0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 64, 0, 0};
     receiveBytes(credit, sizeof(credit));
+    /* A blocked wire stops on its first handoff. Check the independent
+     * limits for an idle wire before blocking that handoff. */
+    twfRequire(! httpOutputShouldYield(f.line, kWireOutputUpstream, kTunnelPayloadHandoffBytes - 1, 63) &&
+                   httpOutputShouldYield(f.line, kWireOutputUpstream, kTunnelPayloadHandoffBytes, 63) &&
+                   httpOutputShouldYield(f.line, kWireOutputUpstream, 64 * 1024, 64),
+               "HTTP output did not yield at the byte and span boundaries independently");
     sbuf_t *body = allocateInput(kBodyBytes);
     for (uint32_t i = 0; i < kBodyBytes; ++i)
         sbufGetMutablePtr(body)[i] = pattern(i);
@@ -917,6 +926,9 @@ static void caseBlockedHttp2Output(bool finish)
     tunnelBlockDownstreamPayload(f.prev, f.line);
     tunnelPrevDownstreamPayload(f.next, state()->service_line, body);
 #endif
+    twfRequire(httpOutputShouldYield(f.line, kWireOutputUpstream, 0, 0) &&
+                   ! httpOutputShouldYield(f.line, ! kWireOutputUpstream, 0, 0),
+               "parked wire output should hold only the sending direction");
     twfRequire(lineCanStartWork(f.line, f.http) && ! f.delivered &&
                    h2DataPendingBytes(&state()->h2_data) >= kBodyBytes - kTunnelPayloadHandoffBytes &&
                    ! wloopDeferPending(&f.env.worker.dispatch.wake),

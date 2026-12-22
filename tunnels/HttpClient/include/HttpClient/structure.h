@@ -210,10 +210,8 @@ enum
 
     kHttpClientRequiredPaddingLeft = 16,
 
-    kHttpClientPendingMaxBytes      = 2 * 1024 * 1024,
-    kHttpClientPendingMaxCharge     = 8 * 1024 * 1024,
-    kHttpClientHttp2PauseDataBytes  = 1024 * 1024,
-    kHttpClientHttp2ResumeDataBytes = 256 * 1024,
+    kHttpClientPendingMaxBytes  = 2 * 1024 * 1024,
+    kHttpClientPendingMaxCharge = 8 * 1024 * 1024,
 
     kHttpClientHttp1NestedMaxCharge  = 2 * 1024 * 1024,
     kHttpClientHttp2DataBytes        = 16 * 1024 - 9,
@@ -291,7 +289,17 @@ bool httpclientTransportHandleUpgradeAccepted(tunnel_t *t, line_t *l, httpclient
 bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload,
                                            bool end_stream);
 
-bool httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
+/* Drained covers the carrier's startup queue only. DATA can still be waiting for credit. */
+typedef enum httpclient_upload_result_e
+{
+    kHttpClientUploadWaiting,
+    kHttpClientUploadDrained,
+    kHttpClientUploadFailed
+} httpclient_upload_result_t;
+
+WW_MUST_USE httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l,
+                                                                         httpclient_lstate_t *ls);
+
 bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainHttp1ChunkedBody(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);

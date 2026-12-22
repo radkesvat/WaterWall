@@ -51,7 +51,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
             return false;
         if (ls->h2_output.waiting)
             return true;
-        if (ls->next_paused || tunnelDeliveryPending(l, true) || written >= kTunnelPayloadHandoffBytes || frames >= 64)
+        if (ls->next_paused || httpOutputShouldYield(l, true, written, frames))
             return h2OutputWait(&ls->h2_output, l, true, ls->next_paused, httpclientResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
@@ -110,9 +110,8 @@ static void releaseHttp2Source(void *userdata)
 {
     httpclient_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->h2_output.waiting || ls->prev_finished || ! ls->application_line ||
-        ! lineCanStartWork(ls->application_line, t) ||
-        h2DataPendingBytes(&ls->h2_data) >= kHttpClientHttp2ResumeDataBytes)
+    if (! lineCanStartWork(ls->line, t) || ls->prev_finished || ! ls->application_line ||
+        ! lineCanStartWork(ls->application_line, t) || ! h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
         return;
     ls->h2_source_paused = false;
     if (! ls->next_paused)
@@ -127,14 +126,13 @@ static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         return false;
     if (ls->line_role != kHttpClientLineCarrier || ls->prev_finished)
         return true;
-    const size_t pending = h2DataPendingBytes(&ls->h2_data);
-    if (! ls->h2_source_paused && pending > kHttpClientHttp2PauseDataBytes)
+    if (! ls->h2_source_paused && h2DataShouldPauseSource(&ls->h2_data))
     {
         ls->h2_source_paused = true;
         if (! ls->next_paused)
             tunnelPrevDownstreamPause(t, ls->application_line);
     }
-    else if (ls->h2_source_paused && ! ls->h2_output.waiting && pending < kHttpClientHttp2ResumeDataBytes)
+    else if (ls->h2_source_paused && h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
     {
         /* WINDOW_UPDATE can queue the writes that create transport
          * pressure. Keep the provider's hold until those writes settle. */

@@ -208,8 +208,8 @@ static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
             more && ls->websocket_active &&
             (tunnelNeighborPayloadBlocked(t, wire, false) ||
              (sbufGetLength(ls->response_body) > kTunnelPayloadHandoffBytes && ! tunnelDispatchCanStartBatch(wire)));
-        if (! ls->next_finished && (wait_frame || ls->prev_paused || tunnelDeliveryPending(wire, false) ||
-                                    written >= kTunnelPayloadHandoffBytes || count == 64))
+        if (! ls->next_finished &&
+            (wait_frame || ls->prev_paused || httpOutputShouldYield(wire, false, written, count)))
         {
             if (more && sbufGetQueueCharge(ls->response_body) > kHttpServerPendingCharge)
                 return false;
