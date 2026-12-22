@@ -84,7 +84,6 @@ typedef struct line_s
     wid_t                  wid;                // Worker ID fixed when this line was created.
     uint8_t                is_packet_line : 1; // Set for the chain's reusable packet line on this worker.
     uint8_t                aborting : 1;       // Overflow or worker shutdown stopped new work on this line.
-    uint8_t                init_queued : 1;    // A queued Init reserves the next hop until delivery or cancellation.
     uint16_t               lifetime_holds;     // Running operations plus the initial hold on raw or packet lines.
 
     // Shared information for tunnels and socket adapters on this exact line.
@@ -99,6 +98,7 @@ typedef struct line_s
 
     // Dispatch follows the same path through final cleanup, even after the creator retires.
     tunnel_t              *creator;                 // Tunnel that opened this line. NULL on raw and packet lines.
+    tunnel_t              *pending_init;            // Sole normal receiver reserved until its Init leaves the FIFO.
     struct tunnel_route_s *selected_route;          // Branch or merge choices. NULL for the usual next/prev path.
     size_t                 runnable_event_count;    // Queued deliveries and cleanup, excluding blocked input.
     size_t                 runnable_upstream_count; // Queued upstream events that must precede upstream Finish.

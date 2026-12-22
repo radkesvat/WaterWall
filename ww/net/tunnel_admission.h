@@ -1,6 +1,13 @@
 #pragma once
 
-#include "tunnel.h"
+#include "line_types.h"
+#include "shiftbuffer.h"
+
+enum
+{
+    // Stream producers leave space for framing. Datagram boundaries are indivisible.
+    kTunnelPayloadHandoffBytes = 1U << 20
+};
 
 /* In-tree accounting and completion helpers. External forwarders continue
  * to use the host dispatch callback in tunnel.h. */
@@ -37,9 +44,25 @@ tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool u
 bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
 bool tunnelFrameHasQueuedReplay(tunnel_t *self, line_t *line);
 
+/* In-tree owner-worker queries. Fits checks queue space without reserving
+ * it or taking the buffer. Inline delivery needs no space. */
+bool tunnelPayloadFitsQueue(const line_t *line, bool upstream, const sbuf_t *buf);
+
+/* Include an inline handoff to the selected neighbor. Useful when a middle
+ * writer's parked input already occupies the directional allowance. */
+bool tunnelNeighborPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
+
 /* Bound the work a coalesced reader hands to a different normal line.
  * The runnable count alone cannot see a blocked delivery. Advisory only. */
 bool tunnelPayloadShouldYield(const line_t *line, bool upstream);
+
+/* Also bound runnable work on the destination, including control events
+ * in either direction. The caller still bounds its own inline work and
+ * checks the actual buffer against the queue before a required handoff. */
+static inline bool tunnelPayloadBatchShouldYield(const line_t *line, bool upstream, size_t max_events)
+{
+    return tunnelPayloadShouldYield(line, upstream) || lineRunnableEventCount(line) >= max_events;
+}
 
 /* Cached monotonic arrival time of queued input, including same-direction
  * inline relays. Direct input uses the current owner loop's cached time. */

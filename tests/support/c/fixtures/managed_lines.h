@@ -80,7 +80,7 @@ static inline void twfReleaseObservedLine(line_t *line)
 {
     twfRequire(! lineIsAlive(line) && line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0,
                "line, lifetime hold or queued work survived close");
-    twfRequire(line->selected_route == NULL && ! line->init_queued, "line retained route or Init metadata");
+    twfRequire(line->selected_route == NULL && line->pending_init == NULL, "line retained route or Init metadata");
     twfRequireEqualU32(atomicLoadU32Relaxed(&line->allocation_refs), 1, "expected only the observer reference");
     for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
         twfRequire(line->attached_tunnels_mask[i] == 0, "participant survived close");

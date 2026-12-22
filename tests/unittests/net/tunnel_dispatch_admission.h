@@ -96,6 +96,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         tunnelNextUpstreamInit(path[kB], l);
         tunnelNextUpstreamInit(path[kB], l); // A duplicate must not occupy a second FIFO position.
         checkFresh(path[kC], l);
+        twfRequire(l->pending_init == path[kC], "queued Init did not reserve C");
         unsigned before = twfRecycleCount();
         tunnelUpstreamPayload(path[kD], l, payload(l, '!'));
         twfRequire(lineRunnableEventCount(l) == 2 && twfRecycleCount() == before + 1,
@@ -118,6 +119,11 @@ static void caseCheckedPayload(twf_worker_env_t *env)
             checkRetired(path[kB], l);
             checkFresh(path[kC], l);
             twfRequire(lineCanStartWork(l, path[kA]), "retirement lost the surviving creator");
+            /* A resolved send has no sender check. C still has a queued Init,
+             * but it cannot join the line after B retires. */
+            before = twfRecycleCount();
+            tunnelUpstreamPayload(path[kC], l, payload(l, '!'));
+            twfRequireEqualU32(twfRecycleCount(), before + 1, "retired predecessor admitted a later payload");
             before = twfRecycleCount();
             twfRequire(tunnelSubmitPayload(path[kB], l, true, payload(l, '!'), &admission.marker, NULL) ==
                                kTunnelPayloadRefused &&
@@ -125,6 +131,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
                        "a stale sender submitted again or erased earlier admission");
         }
         discard wloopProcessEvents(env->loop, 0);
+        twfRequire(l->pending_init == NULL, "settled Init retained its reservation");
         twfRequire(admission.commits == (unsigned) ! cancel && admission.settlements == 1 &&
                        admission.delivered == (! cancel && ! reject) && admission.marker &&
                        admission.bytes == (admission.delivered ? bytes : 0),

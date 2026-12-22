@@ -330,9 +330,9 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         tunnelCloseFrom(branch.b, other_line, branchCleanup);
         checkRetired(branch.b, other_line);
         checkFresh(branch.prefix, other_line);
-        twfRequire(! lineIsAlive(other_line) && other_line->selected_route == NULL && other_line->init_queued &&
-                       twfLineRefCount(other_line) == 2,
-                   "pending Init retained the selected route or creator reference");
+        twfRequire(! lineIsAlive(other_line) && other_line->selected_route == NULL &&
+                       other_line->pending_init == branch.prefix && twfLineRefCount(other_line) == 2,
+                   "pending Init lost its receiver or retained the route or creator reference");
         discard wloopProcessEvents(env->loop, 0);
         checkFresh(branch.prefix, other_line);
         twfRequireEqualText(branch.e_events.seq, "IPIF", "canceled branch received work");

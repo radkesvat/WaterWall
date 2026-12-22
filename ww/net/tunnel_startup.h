@@ -1,6 +1,7 @@
 #pragma once
 
 #include "line.h"
+#include "tunnel_pressure.h"
 
 /* A borrowed stream can wait for an independent reply or lookup. Hold the
  * source once, and let dispatch keep in-flight uploads at this receiver.
@@ -31,10 +32,7 @@ static inline void tunnelStartupPressure(tunnel_startup_t *startup, tunnel_t *t,
 {
     if (startup->owner == NULL)
     {
-        if (paused)
-            tunnelPrevDownstreamPause(t, line);
-        else
-            tunnelPrevDownstreamResume(t, line);
+        tunnelPrevDownstreamPressure(t, line, paused);
         return;
     }
 

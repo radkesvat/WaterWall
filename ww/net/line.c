@@ -233,7 +233,7 @@ void lineUnref(line_t *l)
         abortProgramNow(1);
     }
     assert(lineRunnableEventCount(l) == 0 && l->dispatch_abort_next == NULL && l->payloads == NULL &&
-           l->selected_route == NULL);
+           l->selected_route == NULL && l->pending_init == NULL);
 
     assert((l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)) &&
            (l->ordered_decisions.next == NULL || list_empty(&l->ordered_decisions)));

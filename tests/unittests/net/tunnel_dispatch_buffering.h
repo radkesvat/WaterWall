@@ -98,9 +98,17 @@ static void caseBlockedReplay(twf_worker_env_t *env)
                            tunnelAfterNeighborGateClears(path[kB], line, true, &writer, recordDecision, &four) &&
                            tunnelFeedbackPending(&writer) && ! wloopDeferPending(&env->worker.dispatch.wake),
                        "empty block polled or allowed the next handoff");
+            /* B's neighbor and the receiver are both C. Only the wait kind differs. */
+            twfRequire(! tunnelAfterReceiverPayload(path[kC], line, true, &writer, recordDecision, &four) &&
+                           tunnelAfterNeighborGateClears(path[kB], line, true, &writer, recordDecision, &four),
+                       "gate wait accepted a different request or rejected its duplicate");
+            twfRequire(tunnelAfterReceiverPayload(path[kC], line, true, &local, recordDecision, &two) &&
+                           ! tunnelFeedbackPending(&local) && tunnelFeedbackPending(&writer) && events.len == 12 &&
+                           events.seq[11] == two,
+                       "an empty gate should hold only the writer");
             tunnelUnblockUpstreamPayload(path[kC], line);
             twfRequire(! tunnelNeighborPayloadBlocked(path[kB], line, true) && ! tunnelFeedbackPending(&writer) &&
-                           events.len == 12,
+                           events.len == 13 && events.seq[12] == four,
                        "empty unblock lost a waiting writer");
             closeHere(path[kA], line);
         }
@@ -140,6 +148,8 @@ static void caseSerialGates(twf_worker_env_t *env)
         tunnel_feedback_wait_t settled = {0}, source = {0};
         char              done = '!', quiet = '#';
         twfRequire(tunnelAfterPayload(line, true, &settled, recordDecision, &done), "writer failed to wait");
+        twfRequire(! tunnelPayloadBatchShouldYield(line, true, 1), "small parked bodies counted as runnable events");
+        twfRequire(! tunnelLinkedDeliveryPending(line, NULL, true), "source-only wait counted its own parked input");
         twfRequire(tunnelAfterLinkedPayload(line, NULL, true, &source, recordDecision, &quiet),
                    "reader without a backend could not wait for source feedback");
         tunnelUnblockUpstreamPayload(path[first], line);
@@ -188,6 +198,9 @@ static void caseDirectionalLimits(twf_worker_env_t *env)
         for (unsigned j = 0; j < 2; ++j)
         {
             sbuf_t *body = queuedAllocation(1U << 20, 1U << 20);
+            twfRequire(tunnelPayloadBatchShouldYield(line, true, 1) == (j == 1) &&
+                           ! tunnelPayloadBatchShouldYield(line, false, 1),
+                       "parked input should yield only upstream at 1 MiB while a second body still fits");
             twfRequire(tunnelPayloadFitsQueue(line, true, body) &&
                            tunnelSubmitPayload(path[j], line, true, body, NULL, NULL) == kTunnelPayloadQueued,
                        "a fitting body was refused");
@@ -220,6 +233,8 @@ static void caseDirectionalLimits(twf_worker_env_t *env)
 
 static void caseBlockedGrant(void)
 {
+    line_t *source = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], source);
     path[kC]->fnPayloadD = acceptInput;
     for (unsigned cancel = 0; cancel < 2; ++cancel)
     {
@@ -228,9 +243,17 @@ static void caseBlockedGrant(void)
         tunnelNextUpstreamInit(path[kA], line);
         tunnelBlockDownstreamPayload(path[kC], line);
         admission = (admission_trace_t) {0};
-        twfRequire(checkedInput(path[kD], line, false, payload(line, 'x')) == kTunnelPayloadQueued &&
-                       admission.marker && ! admission.commits && ! admission.settlements,
+        sbuf_t *body = queuedAllocation((4U << 20) - sizeof(sbuf_t) - kSbufAllocationAlignment, 1);
+        twfRequire(sbufGetQueueCharge(body) == (4U << 20) &&
+                       checkedInput(path[kD], line, false, body) == kTunnelPayloadQueued && admission.marker &&
+                       ! admission.commits && ! admission.settlements,
                    "blocked grant ran early");
+        twfRequire(! tunnelDispatchHasRunnableEntries(line) && tunnelPayloadBatchShouldYield(line, false, 1) &&
+                       ! tunnelPayloadBatchShouldYield(line, true, 1),
+                   "one parked byte should yield only downstream at 4 MiB of charge");
+        twfRequire(tunnelLinkedDeliveryPending(source, line, false) &&
+                       ! tunnelLinkedDeliveryPending(source, line, true),
+                   "linked delivery lost the direction of a parked grant");
         if (! cancel)
             tunnelUnblockDownstreamPayload(path[kC], line);
         closeHere(path[kC], line);
@@ -239,6 +262,8 @@ static void caseBlockedGrant(void)
         checkDeath(line);
     }
     path[kC]->fnPayloadD = payloadDown;
+    closeHere(path[kA], source);
+    checkDeath(source);
 }
 
 static void receiveBlockedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)

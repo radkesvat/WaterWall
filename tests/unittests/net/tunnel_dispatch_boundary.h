@@ -101,6 +101,13 @@ static void burstInControl(void *userdata)
     tunnelNextUpstreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
     twfRequire(lineRunnableEventCount(boundary.carrier) == boundary.submitted && ! boundary.delivered,
                "a callback observed its own queued response");
+    twfRequire(tunnelPayloadBatchShouldYield(boundary.carrier, true, boundary.submitted) &&
+                   ! tunnelPayloadBatchShouldYield(boundary.carrier, true, boundary.submitted + 1),
+               "queued controls did not yield at the caller's event limit");
+    twfRequire(tunnelLinkedDeliveryPending(boundary.carrier, NULL, true) &&
+                   tunnelLinkedDeliveryPending(boundary.carrier, boundary.child, true) &&
+                   tunnelLinkedDeliveryPending(boundary.child, boundary.carrier, true),
+               "linked delivery missed runnable feedback on the source or destination");
 }
 
 static void submitBurst(wevent_t *ev)
@@ -112,11 +119,16 @@ static void submitBurst(wevent_t *ev)
     twfRequire(tunnelAfterLinkedFeedback(
                    boundary.child, boundary.carrier, &boundary.inherited, afterCarrierFeedback, boundary.child) &&
                    tunnelAfterFeedback(boundary.child, &boundary.canceled, rejectDecision, NULL) &&
-                   tunnelAfterFeedback(boundary.child, &boundary.reads, afterChildFeedback, boundary.child) &&
-                   tunnelAfterFeedback(boundary.child, &boundary.reads, afterChildFeedback, boundary.child) &&
-                   ! tunnelAfterFeedback(boundary.child, &boundary.reads, rejectDecision, NULL) &&
-                   tunnelAfterFeedback(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
-               "feedback registration, coalescing or conflict handling failed");
+                   tunnelAfterFeedback(boundary.child, &boundary.reads, afterChildFeedback, boundary.child),
+               "ordered feedback registration failed");
+    twfRequire(tunnelAfterFeedback(boundary.child, &boundary.reads, afterChildFeedback, boundary.child) &&
+                   ! tunnelAfterFeedback(boundary.child, &boundary.reads, rejectDecision, NULL),
+               "feedback coalescing or conflict handling failed");
+    twfRequire(
+        tunnelAfterLinkedPayload(boundary.child, NULL, true, &boundary.reads, afterChildFeedback, boundary.child),
+        "a missing destination did not reuse the ordered source decision");
+    twfRequire(tunnelAfterFeedback(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
+               "independent feedback registration failed");
     tunnelCancelFeedback(&boundary.canceled);
     tunnelCancelFeedback(&boundary.canceled);
 }

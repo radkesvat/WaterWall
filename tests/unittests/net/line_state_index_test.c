@@ -215,7 +215,7 @@ static void testDenseSlots(void)
                 "new or recycled line inherited fallback or peer write-shutdown state");
         require(! line->watch_eof_while_paused && ! line->wants_datagram_peer,
                 "new or recycled line inherited an adapter request");
-        require(line->selected_route == NULL && ! line->init_queued && ! line->aborting,
+        require(line->selected_route == NULL && line->pending_init == NULL && ! line->aborting,
                 "new or recycled line inherited a route or pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
         require(sizeof(line->allocation_refs) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,

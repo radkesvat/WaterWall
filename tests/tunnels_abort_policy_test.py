@@ -404,7 +404,7 @@ MANIFEST = [
      "only the owning worker may dispatch a line"),
     ("ww/net/tunnel_dispatch.c", "dispatchBoundary", 1, "LOGF",
      "only the worker bound to the callback loop may service its queued deliveries"),
-    ("ww/net/tunnel_dispatch.c", "selectEdge", 1, "LOGF",
+    ("ww/net/tunnel_route_internal.h", "selectEdge", 1, "LOGF",
      "normal Init requires membership in the same finalized chain"),
     ("ww/net/tunnel_dispatch.c", "lineRegisterCreator", 2, "LOGF",
      "only a fresh normal allocation and a fresh creator slot permit registration"),
