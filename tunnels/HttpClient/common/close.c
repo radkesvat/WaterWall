@@ -110,7 +110,9 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         goto close;
 
     httpclient_tstate_t *ts = tunnelGetState(t);
-    if (! ls->h2_request_headers_sent || (ts->websocket_enabled && ! ls->websocket_active))
+    /* A yielded opening receive can still find a peer Close. It owns
+     * upload replay and calls us again after the last accepted slice. */
+    if (! ls->h2_request_headers_sent || (ts->websocket_enabled && (! ls->websocket_active || ls->pending_up_draining)))
         return;
     if (! httpclientTransportFlushPendingUp(t, l, ls))
         goto close;

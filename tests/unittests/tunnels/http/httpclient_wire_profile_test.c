@@ -1719,6 +1719,38 @@ static void writeDuringWebSocketHandshake(tunnel_t *prev, line_t *line, sbuf_t *
     tunnelNextUpstreamPayload(prev, line, textPayload(active, "nested"));
 }
 
+/* End the last binary message exactly at the slice boundary so the
+ * remaining four bytes always start a new frame in the same delivery. */
+static size_t webSocketOpeningSlice(fixture_t *f, uint8_t *response, size_t capacity, bool http2, unsigned messages)
+{
+    size_t off;
+    if (http2)
+    {
+        const uint8_t success[] = {0, 0, 1, NGHTTP2_HEADERS, NGHTTP2_FLAG_END_HEADERS, 0, 0, 0, 1, 0x88};
+        memoryCopy(response, success, sizeof(success));
+        const http2_frame_hd header = {
+            .length = capacity - sizeof(success) - HTTP2_FRAME_HDLEN, .type = kHttP2Data, .stream_id = 1};
+        http2FrameHdPack(&header, response + sizeof(success));
+        off = sizeof(success) + HTTP2_FRAME_HDLEN;
+    }
+    else
+        off = webSocketUpgradeResponse(f, response, capacity, NULL);
+    if (messages == 0)
+        return off;
+    for (unsigned i = 1; i < messages; ++i)
+    {
+        response[off++] = 0x82;
+        response[off++] = 1;
+        response[off++] = 'x';
+    }
+    const size_t bytes = kHttpReceiveSliceBytes - off - 4;
+    response[off]      = 0x82;
+    response[off + 1]  = 126;
+    response[off + 2]  = (uint8_t) (bytes >> 8);
+    response[off + 3]  = (uint8_t) bytes;
+    return kHttpReceiveSliceBytes;
+}
+
 static void caseWebSocketCloseDuringHandshake(bool http2, bool split_slice)
 {
     twfSetCase("HttpClient consumes a coalesced WebSocket Close before replaying the upload");
@@ -1730,31 +1762,10 @@ static void caseWebSocketCloseDuringHandshake(bool http2, bool split_slice)
         setupPending(&f, 2);
         tunnelUpstreamPayload(f.http, f.line, textPayload(&f, "queued"));
     }
-    uint8_t response[kHttpReceiveSliceBytes + 4] = {0};
-    size_t  off;
-    if (http2)
-    {
-        const uint8_t success[] = {0, 0, 1, NGHTTP2_HEADERS, NGHTTP2_FLAG_END_HEADERS, 0, 0, 0, 1, 0x88};
-        memoryCopy(response, success, sizeof(success));
-        const http2_frame_hd header = {
-            .length = sizeof(response) - sizeof(success) - HTTP2_FRAME_HDLEN, .type = kHttP2Data, .stream_id = 1};
-        http2FrameHdPack(&header, response + sizeof(success));
-        off = sizeof(success) + HTTP2_FRAME_HDLEN;
-    }
-    else
-        off = webSocketUpgradeResponse(&f, response, sizeof(response), NULL);
     if (split_slice)
-    {
-        /* One complete binary frame fills the first receive slice. Its callback
-         * submits another upload while Close is still in the same delivery. */
         f.prev->fnPayloadD = writeDuringWebSocketHandshake;
-        const size_t bytes = kHttpReceiveSliceBytes - off - 4;
-        response[off]      = 0x82;
-        response[off + 1]  = 126;
-        response[off + 2]  = (uint8_t) (bytes >> 8);
-        response[off + 3]  = (uint8_t) bytes;
-        off                = kHttpReceiveSliceBytes;
-    }
+    uint8_t       response[kHttpReceiveSliceBytes + 4] = {0};
+    const size_t  off     = webSocketOpeningSlice(&f, response, sizeof(response), http2, split_slice ? 1 : 0);
     const uint8_t close[] = {0x88, 2, 0x03, 0xe8};
     memoryCopy(response + off, close, sizeof(close));
     feedWire(&f, response, (uint32_t) (off + sizeof(close)));
@@ -1763,6 +1774,47 @@ static void caseWebSocketCloseDuringHandshake(bool http2, bool split_slice)
                    f.trace.prev_payload == (split_slice ? 1U : 0U),
                "data preceded the coalesced Close reply");
     twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 1, "coalesced Close did not retire the application");
+    requireCarrierClosed(&f, 1);
+    teardown(&f);
+}
+
+static void caseWebSocketFinishDuringOpening(unsigned messages, bool peer_close)
+{
+    twfSetCase(peer_close ? "Application Finish during CONNECT preserves the peer Close status"
+                          : "Application Finish during CONNECT drains the upload before Close");
+    fixture_t f;
+    setupWebSocketConnect(&f);
+    f.prev->fnPayloadD = captureRawDown;
+    f.raw_down_finish  = true;
+
+    uint8_t       response[kHttpReceiveSliceBytes + 4] = {0};
+    const size_t  off    = webSocketOpeningSlice(&f, response, sizeof(response), true, messages);
+    const uint8_t last[] = {peer_close ? 0x88 : 0x82, 2, 0x03, 0xe8};
+    memoryCopy(response + off, last, sizeof(last));
+    feedWire(&f, response, sizeof(response));
+    httpTestSettle(f.env.loop);
+    twfRequire(! f.raw_down_finish && f.trace.prev_payload == 1 && ! lineIsAlive(f.line) && ! f.trace.prev_finish,
+               "first body failed to finish the application or received a reflected Finish");
+
+    const uint8_t *data = f.wire;
+    if (! peer_close)
+    {
+        const uint8_t *frame = data + HTTP2_FRAME_HDLEN;
+        twfRequire(f.wire_length >= HTTP2_FRAME_HDLEN + 12 && frameLength(data) == 12 && data[3] == NGHTTP2_DATA &&
+                       data[4] == 0 && read32(data + 5) == 1 && frame[0] == 0x82 && frame[1] == 0x86,
+                   "queued upload missing before WebSocket Close");
+        for (size_t i = 0; i < 6; ++i)
+            twfRequire((frame[6 + i] ^ frame[2 + i % 4]) == "queued"[i], "queued upload changed during Finish");
+        data = frame + 12;
+    }
+    const size_t   length = peer_close ? 8 : 6;
+    const uint8_t *close  = data + HTTP2_FRAME_HDLEN;
+    twfRequire(data + HTTP2_FRAME_HDLEN + length == f.wire + f.wire_length && frameLength(data) == length &&
+                   data[3] == NGHTTP2_DATA && data[4] == NGHTTP2_FLAG_END_STREAM && read32(data + 5) == 1 &&
+                   close[0] == 0x88 && close[1] == (peer_close ? 0x82 : 0x80),
+               "expected exactly one masked Close with END_STREAM");
+    if (peer_close)
+        twfRequire((close[6] ^ close[2]) == 3 && (close[7] ^ close[3]) == 0xe8, "lost peer Close status 1000");
     requireCarrierClosed(&f, 1);
     teardown(&f);
 }
@@ -2217,6 +2269,11 @@ int main(void)
         caseWebSocketCloseDuringHandshake(http2 != 0, true);
     }
     caseWebSocketCloseDuringHandshake(false, false);
+    for (unsigned messages = kTunnelDispatchQuantum - 1; messages <= kTunnelDispatchQuantum + 1; ++messages)
+    {
+        caseWebSocketFinishDuringOpening(messages, false);
+        caseWebSocketFinishDuringOpening(messages, true);
+    }
     caseWebSocketExtensionsRejected();
     caseWebSocketCloseDuringConnect(false, false);
     caseWebSocketCloseDuringConnect(true, false);
