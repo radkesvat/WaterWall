@@ -149,6 +149,13 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     Fix invalid setup or expectations. Never weaken an invariant or add a runtime
     guard or fallback solely to make a test pass. Preserve deliberate fault
     injection and tests that verify a violated precondition is rejected.
+18. **ABI revisions are routine and need no approval.** ABI stability is
+    required only on explicit maintainer request. Choose the simplest
+    correct layout. Add, remove, reorder or resize fields as needed. Never
+    reuse unrelated fields, add indirection or preserve `sizeof` solely to
+    avoid a revision. For incompatible changes, bump the relevant revision
+    and update affected tests and documentation. See the
+    [external-node ABI](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#external-node-abi).
 
 ## 4. Implementation
 

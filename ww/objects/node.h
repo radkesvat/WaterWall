@@ -241,8 +241,8 @@ typedef tunnel_t *(*TunnelCreateHandle)(node_t *node);
 
 /*
  * node_t is part of the external-node ABI. Dynamically loaded node libraries
- * receive this structure from the core and may read its public metadata. Do not
- * change its layout without an explicit ABI compatibility plan.
+ * receive this structure from the core and may read its public metadata.
+ * Update the external-node ABI revision for incompatible layout changes.
  */
 struct node_s
 {
