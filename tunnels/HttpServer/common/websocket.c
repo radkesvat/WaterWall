@@ -107,15 +107,15 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
 {
     while (! ls->websocket_close_received)
     {
-        if (ls->next_finished)
+        if (ls->next_finished && ls->receive.websocket_body == NULL)
         {
             bufferstreamEmpty(&ls->in_stream);
             return true;
         }
         sbuf_t                       *payload = NULL;
-        const http_websocket_result_t result =
-            httpWebSocketDecoderStep(&ls->websocket_decoder, &ls->in_stream, true, &payload);
-        if (result == kHttpWebSocketNeedMore)
+        const http_websocket_result_t result  = httpReceiveWebSocketStep(
+            &ls->receive, &ls->websocket_decoder, &ls->in_stream, ls->service_line, true, &payload);
+        if (result == kHttpWebSocketNeedMore || result == kHttpWebSocketYield)
             return true;
         if (result == kHttpWebSocketError)
         {

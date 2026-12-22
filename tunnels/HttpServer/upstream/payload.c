@@ -8,12 +8,24 @@ static bool processHttp2(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t
     if ((buf != NULL && ! httpserverTransportFeedHttp2Input(t, l, ls, buf)) ||
         ! httpserverTransportFlushPendingDown(t, l, ls))
         return false;
-    return ls->next_finished || ! ls->websocket_active || ! ls->h2_request_finished;
+    /* A peer Close can follow a yielded body in the DATA frame that set
+     * END_STREAM. Check for a missing Close only after draining that frame. */
+    return ls->next_finished || ! ls->websocket_active || ! ls->h2_request_finished ||
+           ls->receive.websocket_body != NULL;
 }
 
-/* Consume one slice. The receive owner stops and closes on parser failure. */
-static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
+/* Finish decoding the current slice before taking another one. */
+static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
+    if (ls->receive.websocket_body != NULL)
+    {
+        if (! httpserverTransportDrainWebSocketUp(t, l, ls))
+            return false;
+        return ls->runtime_proto == kHttpServerRuntimeHttp2 ? processHttp2(t, l, ls, NULL)
+                                                            : ! ls->websocket_close_received;
+    }
+
+    sbuf_t                    *buf = httpReceiveTakeSlice(&ls->receive.active, lineGetBufferPool(l));
     const httpserver_tstate_t *ts = tunnelGetState(t);
     if (ts->verbose)
         LOGD("HttpServer: upstream payload runtime=%d len=%zu", ls->runtime_proto, sbufGetLength(buf));
@@ -92,8 +104,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     for (unsigned slices = 0; ls->split_close == kHttpServerSplitCloseNone; ++slices)
     {
         line_t                     *target = httpserverUpstreamTargetLine(ls, l);
-        const http_receive_result_t ready =
-            httpReceiveCheck(receive, t, l, target, true, receive->active != NULL, slices, resumeReceive);
+        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, true, slices, resumeReceive);
         if (ready == kHttpReceiveWaiting)
             return true;
         if (ready == kHttpReceiveRejected)
@@ -101,15 +112,15 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             httpserverTransportCloseBothDirections(t, l, ls);
             return false;
         }
-        if (receive->active == NULL)
+        if (receive->active == NULL && receive->websocket_body == NULL)
         {
             httpReceiveDone(receive, t, l, true);
             break;
         }
-        sbuf_t *slice = httpReceiveTakeSlice(&receive->active, lineGetBufferPool(l));
         if (ls->split_role == kHttpServerSplitRoleUnknown || ls->split_role == kHttpServerSplitRoleUpload ||
             ls->split_role == kHttpServerSplitRoleDownload)
         {
+            sbuf_t *slice = httpReceiveTakeSlice(&receive->active, lineGetBufferPool(l));
             if (! httpserverSplitProcessUpstreamPayload(t, l, slice))
                 return false;
             if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_request_finished)
@@ -124,7 +135,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
                 }
             }
         }
-        else if (! processPayload(t, l, ls, slice))
+        else if (! processPayload(t, l, ls))
         {
             httpserverTransportCloseBothDirections(t, l, ls);
             return false;

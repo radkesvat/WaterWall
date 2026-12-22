@@ -125,9 +125,9 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
     while (! ls->websocket_close_received)
     {
         sbuf_t                       *payload = NULL;
-        const http_websocket_result_t result =
-            httpWebSocketDecoderStep(&ls->websocket_decoder, &ls->in_stream, false, &payload);
-        if (result == kHttpWebSocketNeedMore)
+        const http_websocket_result_t result  = httpReceiveWebSocketStep(
+            &ls->receive, &ls->websocket_decoder, &ls->in_stream, ls->application_line, false, &payload);
+        if (result == kHttpWebSocketNeedMore || result == kHttpWebSocketYield)
             return true;
         if (result == kHttpWebSocketError)
         {

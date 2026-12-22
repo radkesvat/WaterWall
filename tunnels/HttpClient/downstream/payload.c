@@ -2,10 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-/* Every parser consumes its slice. The receive owner releases the unread
- * suffix and closes on false, before any further use of the line state. */
-static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
+/* Finish decoding the current slice before taking another one. The receive
+ * owner releases the unread suffix and closes on false. */
+static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
+    if (ls->receive.websocket_body != NULL)
+        return httpclientTransportDrainWebSocketDown(t, l, ls);
+
+    sbuf_t                    *buf = httpReceiveTakeSlice(&ls->receive.active, lineGetBufferPool(l));
     const httpclient_tstate_t *ts = tunnelGetState(t);
     if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
         return httpclientSplitProcessDownstreamPayload(t, l, buf);
@@ -109,8 +113,7 @@ static void drainReceive(httpclient_lstate_t *ls)
     for (unsigned slices = 0;; ++slices)
     {
         line_t                     *target = httpclientDownstreamTargetLine(ls, l);
-        const http_receive_result_t ready =
-            httpReceiveCheck(receive, t, l, target, false, receive->active != NULL, slices, resumeReceive);
+        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, false, slices, resumeReceive);
         if (ready == kHttpReceiveWaiting)
             return;
         if (ready == kHttpReceiveRejected)
@@ -118,10 +121,9 @@ static void drainReceive(httpclient_lstate_t *ls)
             rejectInput(t, l, ls);
             return;
         }
-        if (receive->active == NULL)
+        if (receive->active == NULL && receive->websocket_body == NULL)
             break;
-        sbuf_t *slice = httpReceiveTakeSlice(&receive->active, lineGetBufferPool(l));
-        if (! processPayload(t, l, ls, slice))
+        if (! processPayload(t, l, ls))
         {
             rejectInput(t, l, ls);
             return;

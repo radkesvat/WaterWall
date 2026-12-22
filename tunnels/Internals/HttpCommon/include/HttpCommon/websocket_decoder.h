@@ -20,6 +20,7 @@ typedef struct http_websocket_decoder_s
 typedef enum http_websocket_result_e
 {
     kHttpWebSocketNeedMore,
+    kHttpWebSocketYield, /* Only httpReceiveWebSocketStep can defer a decoded body. */
     kHttpWebSocketData,
     kHttpWebSocketPing,
     kHttpWebSocketPong,
