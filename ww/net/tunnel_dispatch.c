@@ -1568,7 +1568,10 @@ static void requestTransition(tunnel_t *self, line_t *line, TunnelSlotCleanup cl
     worker_t                *worker   = dispatchWorker(line);
     tunnel_dispatch_t       *dispatch = &worker->dispatch;
     tunnel_dispatch_frame_t *active   = dispatch->active;
-    if (UNLIKELY(line->is_packet_line || line->creator == NULL || (active != NULL && active->target != self)))
+    /* A library can complete another owner's work inside this frame. That
+     * owner's request on its own line joins the FIFO below. */
+    if (UNLIKELY(line->is_packet_line || line->creator == NULL ||
+                 (active != NULL && active->line == line && active->target != self)))
     {
         LOGF("A tunnel can retire only its own slot on a managed normal line");
         abortProgramNow(1);
