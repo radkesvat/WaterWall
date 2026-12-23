@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 205
+EXPECTED_TOTAL_ABORTS = 206
 
 
 # ---------------------------------------------------------------------------
@@ -406,8 +406,8 @@ MANIFEST = [
      "only the worker bound to the callback loop may service its queued deliveries"),
     ("ww/net/tunnel_route_internal.h", "selectEdge", 1, "LOGF",
      "normal Init requires membership in the same finalized chain"),
-    ("ww/net/tunnel_dispatch.c", "lineRegisterCreator", 2, "LOGF",
-     "only a fresh normal allocation and a fresh creator slot permit registration"),
+    ("ww/net/tunnel_dispatch.c", "lineRegisterCreator", 3, "LOGF",
+     "registration requires a fresh normal allocation, an owner in the line's finalized chain and a fresh creator slot"),
     ("ww/net/tunnel_dispatch.c", "enterLine", 1, "LOGF",
      "a temporary lifetime hold must never wrap the counter"),
     ("ww/net/tunnel_dispatch.c", "leaveLine", 1, "LOGF",
