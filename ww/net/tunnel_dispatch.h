@@ -8,7 +8,10 @@ enum
 {
     // Each eligible exit has separate budgets for deliveries and decisions.
     // Only the scheduled fairness wake can resume a yielded suffix.
-    kTunnelDispatchQuantum = 64
+    kTunnelDispatchQuantum = 64,
+    // A resumed pass serves what the yielding pass left, up to this bound. A
+    // fixed quantum below the arrival rate would never clear a backlog.
+    kTunnelDispatchResumeLimit = 4096
 };
 
 /* Install the host services without changing the node's own handlers. */

@@ -673,6 +673,7 @@ static void appendEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
     if (! entry->transition)
         indexEntry(dispatch, entry);
     list_add_tail(&entry->node, queueHead(&dispatch->runnable));
+    ++dispatch->runnable_count;
     ++entry->line->runnable_event_count;
     if (entry->upstream)
         ++entry->line->runnable_upstream_count;
@@ -748,7 +749,7 @@ static void mergePacketBypass(tunnel_dispatch_t *dispatch, line_t *line, tunnel_
 
 /* Only the worker loop consumes queued events. Remove the head before
  * calling out so a new submission sees just the remaining backlog. */
-static void unlinkHead(tunnel_dispatch_entry_t *entry)
+static void unlinkHead(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *entry)
 {
     line_t *line = entry->line;
     if (! entry->transition)
@@ -759,7 +760,9 @@ static void unlinkHead(tunnel_dispatch_entry_t *entry)
             releaseSlotExtra(line, entry->start);
     }
     list_del(&entry->node);
-    assert(line->runnable_event_count != 0 && (! entry->upstream || line->runnable_upstream_count != 0));
+    assert(dispatch->runnable_count != 0 && line->runnable_event_count != 0 &&
+           (! entry->upstream || line->runnable_upstream_count != 0));
+    --dispatch->runnable_count;
     --line->runnable_event_count;
     if (entry->upstream)
         --line->runnable_upstream_count;
@@ -1219,7 +1222,7 @@ static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
 {
     assert(entry == firstEntry(dispatch) && dispatch->active == NULL);
     line_t *line = entry->line;
-    unlinkHead(entry);
+    unlinkHead(dispatch, entry);
 
     if (dispatch->stopping && lineIsAlive(line) && ! line->is_packet_line)
         requestAbort(dispatch, line);
@@ -1322,15 +1325,24 @@ static void drive(void *userdata)
     assert(currentThreadOwnsWorker(worker->wid) && dispatch->active == NULL && ! dispatch->driving);
     const bool cleanup = wloopIsQuiescing(loop) && ! dispatch->stopping;
     /* A fresh root may decide for a quiet line while the FIFO awaits its wake. */
-    unsigned remaining = wloopDeferPending(&dispatch->wake) ? 0 : kTunnelDispatchQuantum;
+    size_t backlog = 0, remaining = 0;
+    if (! wloopDeferPending(&dispatch->wake))
+    {
+        backlog                 = dispatch->resume_budget;
+        remaining               = max(backlog, (size_t) kTunnelDispatchQuantum) - backlog;
+        dispatch->resume_budget = 0;
+    }
     unsigned decisions = kTunnelDispatchQuantum;
     size_t   bytes     = 0;
     for (;;)
     {
         dispatch->driving = true;
-        while ((dispatch->stopping || remaining != 0) && canSettleNext(dispatch, cleanup))
+        while ((dispatch->stopping || backlog != 0 || remaining != 0) && canSettleNext(dispatch, cleanup))
         {
-            if (! dispatch->stopping)
+            const bool resumed = backlog != 0;
+            if (resumed)
+                --backlog;
+            else if (! dispatch->stopping)
                 --remaining;
             if (dispatch->aborts != NULL)
             {
@@ -1338,7 +1350,8 @@ static void drive(void *userdata)
                 continue;
             }
             tunnel_dispatch_entry_t *entry = firstEntry(dispatch);
-            bytes += entry->cost.bytes;
+            if (! resumed)
+                bytes += entry->cost.bytes;
             settleEntry(dispatch, entry);
             if (bytes >= 2U * kTunnelPayloadHandoffBytes)
                 remaining = 0;
@@ -1356,7 +1369,13 @@ static void drive(void *userdata)
         (queueHasEntries(&dispatch->runnable) || dispatch->aborts != NULL ||
          queueHasEntries(&dispatch->feedback_ready)))
     {
-        if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
+        if (wloopDeferPending(&dispatch->wake))
+            return;
+        /* The next turn finishes this suffix regardless of its size in bytes.
+         * The service rate then follows the arrival rate. A fixed quantum below
+         * that rate leaves a growing backlog that ends in overflow. */
+        dispatch->resume_budget = min(dispatch->runnable_count, (size_t) kTunnelDispatchResumeLimit);
+        if (! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
             dispatch->stopping = true;
     }
 }

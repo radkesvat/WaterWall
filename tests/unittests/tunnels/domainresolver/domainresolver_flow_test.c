@@ -572,7 +572,8 @@ static void checkDelayedFeedback(wloop_t *loop, line_t *line, unsigned action)
     twfRequire(lineCanStartWork(line, resolver) && tunnelFeedbackPending(&ls->startup.release) &&
                    ! tunnelPayloadPending(line, true) && wire_length == 1 && wire[0] == 'A',
                "an empty queue released the resolver before final-write feedback");
-    while (lineRunnableEventCount(line) > kTunnelDispatchQuantum)
+    // A resumed turn finishes the whole suffix up to this bound.
+    while (lineRunnableEventCount(line) > kTunnelDispatchResumeLimit)
         twfRequire(wloopProcessEvents(loop, 0) >= 0, "could not run the pending feedback");
     twfRequire(lineRunnableEventCount(line) && tunnelFeedbackPending(&ls->startup.release) &&
                    ! ls->startup.next_paused && held_resume_count == 0,

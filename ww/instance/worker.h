@@ -24,6 +24,8 @@ typedef struct tunnel_dispatch_s
 {
     struct tunnel_dispatch_frame_s *active;
     struct list_head                runnable;
+    size_t                          runnable_count;
+    size_t                          resume_budget; // Suffix which the next fairness wake finishes.
     struct tunnel_dispatch_entry_s *delivering;
     struct list_head                feedback_ready;
     struct list_head                gates; // Includes receivers whose only backlog is blocked.

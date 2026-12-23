@@ -1863,7 +1863,7 @@ static void caseLargeBacklog(twf_worker_env_t *env)
     // Both lines have a creator, an observer and one shared queue reference regardless of backlog size.
     twfRequire(twfLineRefCount(root) == 3 && twfLineRefCount(other_line) == 3,
                "the burst and companion must each retain exactly one queue reference");
-    for (unsigned i = 0; i < pending / kTunnelDispatchQuantum; ++i)
+    for (unsigned i = 0; i < pending / kTunnelDispatchResumeLimit; ++i)
         discard wloopProcessEvents(env->loop, 0);
     twfRequire(pause_count == kBurstPauses && ! lineRunnableEventCount(root) && twfLineRefCount(root) == 2 &&
                    ! events.len && lineRunnableEventCount(other_line) == 3 && twfLineRefCount(other_line) == 3,
@@ -2248,6 +2248,7 @@ int main(void)
     caseIndependentLoss(&env, false);
     caseYield(&env);
     caseCallbackQuanta(&env);
+    caseSustainedArrivals(&env);
     caseDetachedClose(&env);
     caseFeedbackAcrossClose(&env, kCloseDuringFifo);
     caseFeedbackAcrossClose(&env, kCloseDuringFeedback);
