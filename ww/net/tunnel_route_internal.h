@@ -44,7 +44,7 @@ static inline tunnel_t *lineNeighbor(const line_t *line, tunnel_t *self, bool up
 
 static inline bool freshSlot(const line_t *line, const tunnel_t *t)
 {
-    return tunnelIsEnabledForLine(t, line) && ! lineTunnelIsAttached(line, t);
+    return lineSlotPhase(line, t) == kLineSlotFresh;
 }
 
 /* Selection fixes the route before the call can queue or enter a callback.
@@ -55,11 +55,9 @@ static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
     if (from == NULL || to == NULL || line->pending_init != NULL)
         return false;
 
-    /* Slot numbers are only meaningful inside one finalized chain. This
-     * includes resolved Init on an otherwise ordinary reciprocal pair. */
-    tunnel_chain_t *chain = line->creator->chain;
-    if (UNLIKELY(chain == NULL || ! chain->finalized || from->chain != chain || to->chain != chain ||
-                 line->pools != chain->line_pools))
+    /* Registration already matched the creator's chain to the allocation. */
+    const tunnel_chain_t *chain = line->creator->chain;
+    if (UNLIKELY(from->chain != chain || to->chain != chain))
     {
         LOGF("Normal Init does not belong to this line's finalized chain");
         abortProgramNow(1);

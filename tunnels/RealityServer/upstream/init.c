@@ -29,7 +29,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     /* Keep the frontend's normal next edge unused until authentication.
      * The visitor inherits the exact route, including any observed name
-     * on a numeric destination. Its participant masks start empty. */
+     * on a numeric destination. Only its own creator starts attached. */
     line_t *visitor = lineCreateForTunnel(t, wid);
     lineCopyIngressContext(visitor, l);
     *lineGetDestinationAddressContext(visitor) = addresscontextSnapshot(destination);

@@ -1412,11 +1412,9 @@ static void caseConcurrentSelectionAndClose(void)
     line_t *carrier = openStreamLine("10.0.0.1", 0);
     validateLine(carrier, 40000);
     const uint64_t generation = lineGeneration(carrier);
-    twfRequire(generation != 0 && lineTunnelIsAttached(carrier, g_fixture.prev) &&
-                   lineTunnelIsAttached(carrier, g_fixture.s2p) &&
-                   g_fixture.prev->chain_index / kTunnelMaskWordBits ==
-                       g_fixture.s2p->chain_index / kTunnelMaskWordBits,
-               "creator and active carrier must share a participation word");
+    twfRequire(generation != 0 && carrier->participant_count == 2 && lineTunnelIsAttached(carrier, g_fixture.prev) &&
+                   lineTunnelIsAttached(carrier, g_fixture.s2p),
+               "expected the stream creator and bridge to share one carrier");
     lineRef(carrier);
 
     streamtopackets_selected_line_t selected = {0};
@@ -1426,8 +1424,8 @@ static void caseConcurrentSelectionAndClose(void)
     wthread_t selector;
     twfRequire(threadCreate(&selector, selectReturnLineOnWorker, &selected) == kWThreadErrorNone,
                "could not start the return-line selector");
-    // The creator clears its bit before the bridge takes the write lock
-    // in Finish. Neither that clear nor the retain orders the other.
+    // The creator changes the participant count before the bridge takes
+    // the write lock in Finish. The selector may retain only the allocation.
     awaitSelectionAndClose();
     tunnelCloseFrom(g_fixture.prev, carrier, NULL);
     twfRequire(threadJoin(selector) == 0, "could not join the return-line selector");

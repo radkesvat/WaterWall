@@ -2,8 +2,8 @@
 
 #include "wwapi.h"
 
-/* Initialize only the header of fresh, unpublished storage. Some probes
- * place a guard page at the first slot. Use a pooled line for dispatch. */
+/* Initialize only the header of fresh storage with no runtime slots.
+ * Some probes protect the page immediately after it. Use a chain for dispatch. */
 static inline void testRawLineInit(line_t *line, wid_t wid)
 {
     *line = (line_t) {
@@ -13,5 +13,4 @@ static inline void testRawLineInit(line_t *line, wid_t wid)
         .routing_context.src_ctx.ip_address.type  = IPADDR_TYPE_V4,
         .routing_context.dest_ctx.ip_address.type = IPADDR_TYPE_V4,
     };
-    memorySet(line->enabled_tunnels_mask, 0xFF, sizeof(line->enabled_tunnels_mask));
 }

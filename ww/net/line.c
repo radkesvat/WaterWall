@@ -232,8 +232,8 @@ void lineUnref(line_t *l)
         LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
-    assert(lineRunnableEventCount(l) == 0 && l->dispatch_abort_next == NULL && l->payloads == NULL &&
-           l->selected_route == NULL && l->pending_init == NULL);
+    assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->dispatch_abort_next == NULL &&
+           l->payload_budgets == NULL && l->selected_route == NULL && l->pending_init == NULL);
 
     assert((l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)) &&
            (l->ordered_decisions.next == NULL || list_empty(&l->ordered_decisions)));
@@ -242,7 +242,9 @@ void lineUnref(line_t *l)
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    debugAssertZeroBuf(l->tunnels_line_state, genericpoolGetItemSize(provenance_pool) - sizeof(line_t));
+    // Phase bytes survive retirement. Every optional dispatch pointer and protocol byte must be clear.
+    debugAssertZeroBuf(l->slot_storage + l->slot_count,
+                       genericpoolGetItemSize(provenance_pool) - offsetof(line_t, slot_storage) - l->slot_count);
 
     addresscontextReset(&l->routing_context.src_ctx);
     addresscontextReset(&l->routing_context.dest_ctx);

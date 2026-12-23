@@ -114,6 +114,20 @@ static void twfWorkerEnvSetup(twf_worker_env_t *env, uint32_t large_buffer_size,
     twfWorkerEnvSetupWithSmallBuffers(env, large_buffer_size, kTwfDefaultSmallBufferSize, left_padding);
 }
 
+static inline size_t twfWorkerRunnableCount(const twf_worker_env_t *env)
+{
+    const struct list_head *queue = &env->worker.dispatch.runnable;
+    if (queue->next == NULL)
+        return 0;
+    size_t                  count = 0;
+    const struct list_node *node;
+    list_for_each(node, queue)
+    {
+        ++count;
+    }
+    return count;
+}
+
 static void twfWorkerEnvTeardown(twf_worker_env_t *env)
 {
     twfRequireNoLeakedBuffers();
@@ -186,8 +200,8 @@ static void twfRequireLineStateZeroed(const line_t *l, const tunnel_t *t, const 
 // pool-backed lines
 // ---------------------------------------------------------------------------
 //
-// A standalone pool exercises raw allocation or explicit registration.
-// Managed flow fixtures should prefer the indexed chain in managed_lines.h.
+// Standalone pools exercise raw allocations without runtime slots.
+// Use the indexed chain in managed_lines.h for dispatch.
 
 typedef struct twf_line_pool_s
 {
@@ -196,9 +210,9 @@ typedef struct twf_line_pool_s
 } twf_line_pool_t;
 
 /**
- * Publish a single-worker line pool sized for one tunnel's line state.
+ * Publish a single-worker pool for raw lifetime and storage checks.
  *
- * @param lstate_size the combined aligned reservation of the test participants.
+ * @param lstate_size Aligned storage following the raw line header.
  */
 static void twfLinePoolSetup(twf_line_pool_t *lp, uint32_t lstate_size, uint32_t capacity)
 {
@@ -214,7 +228,7 @@ static void twfLinePoolSetup(twf_line_pool_t *lp, uint32_t lstate_size, uint32_t
 
 static line_t *twfLinePoolCreateLine(twf_line_pool_t *lp)
 {
-    line_t *l = lineCreateForWorker(0, lp->pools, 0);
+    line_t *l = lineCheckout(0, lp->pools, 0, 0);
     twfRequire(l != NULL, "failed to create a pooled test line");
     return l;
 }

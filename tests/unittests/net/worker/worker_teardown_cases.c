@@ -313,10 +313,11 @@ static void exerciseRefcountPublication(line_t *line, tunnel_t *owner)
      * worker mutex, or condition variable publishes them. */
     lineAddUser(line, NULL, "published-user", "published-password");
     line->routing_context.dest_ctx.domain = stringDuplicate("published.example");
-    memorySet(line->tunnels_line_state, 0xA5, kCpuLineCacheSize);
+    uint8_t *state                        = (uint8_t *) line + lineStateOffset(line->slot_count);
+    memorySet(state, 0xA5, kCpuLineCacheSize);
     if (owner == NULL)
     {
-        memoryZero(line->tunnels_line_state, kCpuLineCacheSize);
+        memoryZero(state, kCpuLineCacheSize);
         lineReleaseUnregistered(line);
     }
     else
@@ -342,7 +343,7 @@ void testLineRefcountPublishesTeardownToFinalReleaser(void)
         master, (uint32_t) (sizeof(line_t) + kCpuLineCacheSize), 2);
     require(pool != NULL, "failed to create refcount-publication line pool");
     generic_pool_t *pools[] = {pool};
-    exerciseRefcountPublication(lineCreateForWorker(0, pools, 0), NULL);
+    exerciseRefcountPublication(lineCheckout(0, pools, 0, 0), NULL);
 
     genericpoolDestroy(pool);
     masterpoolMakeEmpty(master);
@@ -417,15 +418,15 @@ static void exerciseForeignFinalLineReleaseDuringDetach(void)
     generic_pool_t *pools[] = {pool, other_pool};
 
     /* Control: an ordinary event-worker terminal release stays local. */
-    line_t        *control                         = lineCreateForWorker(0, pools, 0);
+    line_t        *control                         = lineCheckout(0, pools, 0, 0);
     const uint32_t local_len_before_control_return = pool->len;
     require(genericpoolGetInUse(pool) == 1, "line pool did not account for its checked-out control line");
     lineReleaseUnregistered(control);
     require(genericpoolGetInUse(pool) == 0 && pool->len == local_len_before_control_return + 1,
             "event-worker final release did not return to the local line pool");
 
-    line_t *plain_line        = lineCreateForWorker(0, pools, 0);
-    line_t *unregistered_line = lineCreateForWorker(1, pools, 0);
+    line_t *plain_line        = lineCheckout(0, pools, 0, 0);
+    line_t *unregistered_line = lineCheckout(1, pools, 0, 0);
     lineAddUser(plain_line, NULL, "plain-user", "plain-password");
     lineAddUser(unregistered_line, NULL, "lwip-user", "lwip-password");
     plain_line->routing_context.dest_ctx.domain        = stringDuplicate("plain.example");

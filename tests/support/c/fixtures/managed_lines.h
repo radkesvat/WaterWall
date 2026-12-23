@@ -65,7 +65,8 @@ static inline void twfChainDestroy(tunnel_chain_t *chain)
 static inline line_t *twfObservedLine(tunnel_t *owner)
 {
     line_t *line = lineCreateForTunnel(owner, getCurrentWorkerWID());
-    twfRequire(line->creator == owner && line->lifetime_holds == 0 && lineCanStartWork(line, owner),
+    twfRequire(line->creator == owner && line->lifetime_holds == 0 && line->participant_count == 1 &&
+                   line->slot_count == owner->chain->tunnels.len && lineCanStartWork(line, owner),
                "creator failed to take over the allocation hold before Init");
     twfRequireEqualU32(
         atomicLoadU32Relaxed(&line->allocation_refs), 1, "creator registration changed the reference count");
@@ -78,16 +79,22 @@ static inline line_t *twfObservedLine(tunnel_t *owner)
  * concurrent checkouts or returns on this chain may race the balance check. */
 static inline void twfReleaseObservedLine(line_t *line)
 {
-    twfRequire(! lineIsAlive(line) && line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0,
-               "line, lifetime hold or queued work survived close");
+    twfRequire(! lineIsAlive(line), "line survived close");
+    twfRequire(lineRunnableEventCount(line) == 0 && line->backlog_count == 0, "queued work survived close");
     twfRequire(line->selected_route == NULL && line->pending_init == NULL, "line retained route or Init metadata");
     twfRequireEqualU32(atomicLoadU32Relaxed(&line->allocation_refs), 1, "expected only the observer reference");
-    for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
-        twfRequire(line->attached_tunnels_mask[i] == 0, "participant survived close");
     generic_pool_t *pool = line->pools[lineGetWID(line)];
-    const size_t    size = genericpoolGetItemSize(pool) - sizeof(line_t);
-    for (size_t i = 0; i < size; ++i)
-        twfRequire(line->tunnels_line_state[i] == 0, "retired slot retained state");
+    // Retired slots keep their identity after all protocol storage is clear.
+    const size_t size  = genericpoolGetItemSize(pool);
+    const size_t start = offsetof(line_t, slot_storage) + line->slot_count;
+    twfRequire(start <= size, "runtime slots exceed the line allocation");
+    for (uint16_t i = 0; i < line->slot_count; ++i)
+    {
+        const uint8_t phase = line->slot_storage[i];
+        twfRequire(phase == kLineSlotFresh || phase == kLineSlotRetired, "participant survived close");
+    }
+    for (size_t i = start; i < size; ++i)
+        twfRequire(((const uint8_t *) line)[i] == 0, "retired slot retained dispatch data or protocol state");
     const size_t in_use = genericpoolGetInUse(pool);
     lineUnref(line);
     twfRequire(genericpoolGetInUse(pool) + 1 == in_use, "pool did not reclaim the observed line");

@@ -13,9 +13,10 @@
 
 #include "WireGuardClient/structure.h"
 
+#include "../support/c/fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 #include "wevent.h"
-#include "wfrand.h"
 
 enum
 {
@@ -401,10 +402,7 @@ static void benchSetup(bench_env_t *env)
 {
     memoryZero(env, sizeof(*env));
     g_bench = env;
-    benchRequire(globalstateInitializeSecureRandom(), "secure random init failed");
-    benchRequire(frandGlobalInit(), "frand global init failed");
-    frandInit();
-    benchRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto global init failed");
+    benchRequire(userTestRuntimeInitialize(), "runtime crypto setup failed");
     benchRequire(createNetworkLogger(NULL, false) != NULL, "logger init failed");
 
     GSTATE.flag_initialized      = true;
@@ -439,15 +437,17 @@ static void benchSetup(bench_env_t *env)
         benchRequire(env->pools[wi] != NULL, "bufferpoolCreate failed");
         env->wios_pools[wi] =
             threadsafegenericpoolCreateWithDefaultAllocatorAndCapacity(env->wios_master, sizeof(wio_t), 8);
-        env->loops[wi]               = wloopCreate(WLOOP_FLAG_AUTO_FREE, env->pools[wi], wi);
-        env->loops[wi]->status       = WLOOP_STATUS_RUNNING;
+        benchRequire(env->wios_pools[wi] != NULL, "WIO pool creation failed");
+        env->loops[wi] = wloopCreate(WLOOP_FLAG_AUTO_FREE, env->pools[wi], wi);
+        benchRequire(env->loops[wi] != NULL, "worker loop creation failed");
+        atomicStoreExplicit(&env->loops[wi]->status, WLOOP_STATUS_RUNNING, memory_order_release);
         env->workers[wi].wid         = wi;
         env->workers[wi].loop        = env->loops[wi];
         env->workers[wi].buffer_pool = env->pools[wi];
         env->workers[wi].wios_pool   = env->wios_pools[wi];
         mutexInit(&env->workers[wi].control_mutex);
         workerMessagesInit(&env->workers[wi]);
-        workerMessagesOpenAdmission(&env->workers[wi]);
+        benchRequire(workerMessagesOpenAdmission(&env->workers[wi]), "worker message admission failed");
     }
     testWorkerBindWID(0);
 
@@ -461,9 +461,22 @@ static void benchSetup(bench_env_t *env)
     benchRequire(env->client != NULL, "WireGuardClient creation failed");
     env->state = tunnelGetState(env->client);
 
-    env->prev_sink                = tunnelCreate(NULL, 0, 0);
+    static node_t packet_node  = {.type                  = (char *) "BenchmarkPacketSource",
+                                  .flags                 = kNodeFlagChainHead,
+                                  .layer_group           = kNodeLayer3,
+                                  .layer_group_prev_node = kNodeLayerNone,
+                                  .layer_group_next_node = kNodeLayer3,
+                                  .can_have_next         = true};
+    static node_t carrier_node = {.type                  = (char *) "BenchmarkCarrierSink",
+                                  .flags                 = kNodeFlagChainEnd,
+                                  .layer_group           = kNodeLayer4,
+                                  .layer_group_prev_node = kNodeLayer4Datagram,
+                                  .layer_group_next_node = kNodeLayerNone,
+                                  .can_have_prev         = true};
+    env->prev_sink             = tunnelCreate(&packet_node, 0, 0);
+    env->carrier_sink          = tunnelCreate(&carrier_node, 0, 0);
+    benchRequire(env->prev_sink != NULL && env->carrier_sink != NULL, "benchmark endpoint creation failed");
     env->prev_sink->fnPayloadD    = prevSinkPayload;
-    env->carrier_sink             = tunnelCreate(NULL, 0, 0);
     env->carrier_sink->fnInitU    = carrierSinkInit;
     env->carrier_sink->fnPayloadU = carrierSinkPayload;
     env->carrier_sink->fnFinishU  = carrierSinkFinish;
@@ -471,13 +484,21 @@ static void benchSetup(bench_env_t *env)
     tunnelBind(env->prev_sink, env->client);
     tunnelBind(env->client, env->carrier_sink);
 
-    env->chain                       = tunnelchainCreate(kBenchWorkers);
-    env->chain->sum_line_state_size  = env->client->lstate_size;
-    env->chain->sum_padding_left     = env->client_node.required_padding_left;
-    env->chain->contains_packet_node = true;
-    globalstateUpdateAllocationPadding(env->chain->sum_padding_left);
+    // Both worker packet lines and the client's normal carrier use the full indexed chain.
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    tunnel_t *path[] = {env->prev_sink, env->client, env->carrier_sink};
+    env->chain       = tunnelchainCreate(kBenchWorkers);
+    for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
+        tunnelchainInsert(env->chain, path[i]);
+    benchRequire(! startupFailurePending(), "benchmark chain insertion failed");
+    node_layer_solver_status_t status;
+    benchRequire(nodeLayerSolveChain(env->chain, &status), status.message);
+    uint32_t offset = 0;
+    for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
+        path[i]->onIndex(path[i], i, &offset);
     tunnelchainFinalize(env->chain);
-    env->prev_sink->chain = env->client->chain = env->carrier_sink->chain = env->chain;
+    benchRequire(env->chain->finalized, "benchmark chain finalization failed");
     env->pad_left = bufferpoolGetLargeBufferPadding(env->pools[0]);
 
     benchRequire(ipaddr_aton("192.0.2.1", &env->carrier_src), "invalid carrier IP");
@@ -493,6 +514,12 @@ static void benchSetup(bench_env_t *env)
 
     /* Establish carrier and session key once before timing. */
     env->client->onStart(env->client);
+    benchRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "client startup failed");
+    for (wid_t wi = 0; wi < kBenchWorkers; ++wi)
+    {
+        testWorkerBindWID(wi);
+        tunnelNextUpstreamInit(env->prev_sink, tunnelchainGetWorkerPacketLine(env->chain, wi));
+    }
     line_t *input = tunnelchainGetWorkerPacketLine(env->chain, 1);
     testWorkerBindWID(1);
     tunnelUpstreamPayload(env->client, input, makeInnerPayload(env->pools[1], 0, env->pad_left, 0, 64));
@@ -505,32 +532,37 @@ static void benchSetup(bench_env_t *env)
         tunnelDownstreamPayload(env->client, env->state->carrier, resp);
         pumpWorker(env, 0);
     }
-    benchRequire(wireguardCommonPeerCanSend(env->state->engine.first_peer) && env->state->pending_count == 0,
+    benchRequire(env->state->carrier != NULL && lineCanStartWork(env->state->carrier, env->carrier_sink) &&
+                     wireguardCommonPeerCanSend(env->state->engine.first_peer) && env->state->pending_count == 0,
                  "client warmup failed to settle");
 }
 
 static void benchTeardown(bench_env_t *env)
 {
     testWorkerBindWID(0);
-    wireguardDeviceDestroy(&env->remote);
-    if (env->handshake_response != NULL)
-        reuseBuffer(env->handshake_response);
     env->client->onQuiesceRequest(env->client, wwLifecycleProcessShutdown());
     for (wid_t wi = 0; wi < kBenchWorkers; ++wi)
     {
         testWorkerBindWID(wi);
-        workerMessagesCloseAdmission(&env->workers[wi]);
+        wloopBeginQuiesce(env->loops[wi]);
+        tunnelDispatchQuiesce(&env->workers[wi]);
         env->client->onWorkerQuiesce(env->client, wi, wwLifecycleProcessShutdown());
         workerMessagesCleanupPending(&env->workers[wi]);
         wloopQuiesceNormalWork(env->loops[wi]);
     }
     testWorkerBindWID(0);
+    env->client->onQuiesceWait(env->client, wwLifecycleProcessShutdown());
     for (wid_t wi = 0; wi < kBenchWorkers; ++wi)
     {
         testWorkerBindWID(wi);
+        tunnelDispatchDrain(&env->workers[wi]);
         env->client->onWorkerStop(env->client, wi, wwLifecycleProcessShutdown());
     }
     testWorkerBindWID(0);
+    env->client->onStop(env->client, wwLifecycleProcessShutdown());
+    wireguardDeviceDestroy(&env->remote);
+    if (env->handshake_response != NULL)
+        reuseBuffer(env->handshake_response);
     env->client->onDestroy(env->client, wwLifecycleProcessShutdown());
     tunnelDestroy(env->prev_sink);
     tunnelDestroy(env->carrier_sink);
@@ -555,15 +587,13 @@ static void benchTeardown(bench_env_t *env)
         masterpoolDestroy(env->small_masters[wi]);
         masterpoolDestroy(env->splice_masters[wi]);
     }
+    testWorkerUnbindWID();
     masterpoolMakeEmpty(env->message_master);
     masterpoolDestroy(env->message_master);
     masterpoolMakeEmpty(env->wios_master);
     masterpoolDestroy(env->wios_master);
     networkloggerDestroy();
-    wCryptoGlobalCleanup();
-    frandThreadCleanup();
-    frandGlobalCleanup();
-    globalstateDestroySecureRandom();
+    userTestRuntimeCleanup();
     GSTATE  = (ww_global_state_t) {0};
     g_bench = NULL;
 }
@@ -691,9 +721,9 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
     line_t *input = tunnelchainGetWorkerPacketLine(env->chain, 1);
 
     /* Measure actual single buffer allocation charge before timing. */
+    testWorkerBindWID(1);
     sbuf_t      *probe         = makeInnerPayload(env->pools[1], tier_request, env->pad_left, 0, packet_len);
     const size_t sample_charge = sbufGetAllocationCharge(probe);
-    testWorkerBindWID(1);
     reuseBuffer(probe);
     testWorkerBindWID(0);
 

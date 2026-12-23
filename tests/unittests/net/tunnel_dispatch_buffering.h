@@ -133,6 +133,37 @@ static void caseBlockedReplay(twf_worker_env_t *env)
     path[kC]->fnResumeU  = tunnelDefaultUpstreamResume;
 }
 
+static void caseReblockAcrossYield(twf_worker_env_t *env)
+{
+    twfSetCase("a receiver blocks again after its oldest payload becomes runnable but before delivery");
+    events       = (twf_trace_t) {0};
+    line_t *line = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    tunnelBlockUpstreamPayload(path[kC], line);
+    tunnelNextUpstreamPayload(path[kB], line, payload(line, 'a'));
+    tunnelNextUpstreamPayload(path[kB], line, payload(line, 'b'));
+
+    // The other line spent the worker's delivery quantum. Feedback can still
+    // schedule 'a', but the worker must wait for its fairness wake to deliver it.
+    line_t *other = createBackloggedLine(env);
+    tunnelUnblockUpstreamPayload(path[kC], line);
+    twfRequire(lineRunnableEventCount(line) == 1 && tunnelReceiverPayloadPending(path[kC], line, true) && ! events.len,
+               "replay skipped the yield or failed to schedule the oldest payload");
+    tunnelBlockUpstreamPayload(path[kC], line);
+    tunnelNextUpstreamPayload(path[kB], line, payload(line, 'c'));
+    twfRequire(wloopProcessEvents(env->loop, 0) >= 0 && ! tunnelDispatchHasRunnableEntries(line) &&
+                   tunnelReceiverPayloadPending(path[kC], line, true) &&
+                   ! wloopDeferPending(&env->worker.dispatch.wake),
+               "reblocked input remained runnable or lost its waiting queue");
+    twfRequireEqualText(events.seq, "r", "the other line's Resume did not run alone");
+    tunnelUnblockUpstreamPayload(path[kC], line);
+    twfRequireEqualText(events.seq, "rabc", "reblocking lost the oldest payload's position");
+    closeHere(path[kA], line);
+    closeHere(path[kA], other);
+    checkDeath(line);
+    checkDeath(other);
+}
+
 static void caseSerialGates(twf_worker_env_t *env)
 {
     twfSetCase("two slots on one line unblock independently without releasing the final writer early");
@@ -174,6 +205,40 @@ static sbuf_t *queuedAllocation(size_t capacity, size_t length)
     sbufSetLength(buf, length);
     memorySet(sbufGetMutablePtr(buf), 'x', length);
     return buf;
+}
+
+static void overflowAndCloseCompanion(void *userdata)
+{
+    line_t      *root = userdata;
+    const size_t size = (2U << 20) + 1;
+    twfRequire(tunnelSubmitPayload(path[kB], other_line, true, queuedAllocation(size, size), NULL, NULL) ==
+                   kTunnelPayloadRefused,
+               "an oversized upload did not trigger forced cleanup");
+    // B requests its companion's cleanup after admission closes, while
+    // the abort still waits for the current callback to return.
+    tunnelPrevDownstreamEst(path[kC], root);
+    checkProtectedState(path[kB], other_line);
+    twfRequire(! lineCanStartWork(other_line, path[kB]) && ! tunnelDispatchHasRunnableEntries(other_line),
+               "an aborting companion admitted more work");
+}
+
+static void caseCleanupAfterOverflow(twf_worker_env_t *env)
+{
+    twfSetCase("forced cleanup honors a companion's destructor without a queued notification");
+    events       = (twf_trace_t) {0};
+    line_t *root = createLine(path[kA]);
+    other_line   = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], root);
+    tunnelNextUpstreamInit(path[kA], other_line);
+    tunnelBlockUpstreamPayload(path[kC], other_line);
+    path[kB]->fnEstD = closeBeforeDrain;
+    wloopInvokeNormalCallback(env->loop, overflowAndCloseCompanion, root);
+    path[kB]->fnEstD = tunnelDefaultDownstreamEst;
+    twfRequireEqualText(events.seq, "kCDEA", "forced cleanup lost B's destructor or also entered its Finish");
+    checkDeath(other_line);
+    other_line = NULL;
+    closeHere(path[kA], root);
+    checkDeath(root);
 }
 
 static void caseDirectionalLimits(twf_worker_env_t *env)
@@ -322,4 +387,34 @@ static line_t *parkBeforeDrain(tunnel_feedback_wait_t *decision, admission_trace
                    tunnelAfterPayload(line, true, decision, rejectDecision, NULL),
                "missing blocked-only shutdown work");
     return line;
+}
+
+static void caseEmptyGateDrain(void)
+{
+    twfSetCase("an empty gate owns a writer wait even without a payload or runnable event");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 8192, 0);
+    twf_trace_t trace = {0};
+    tunnel_t   *owner = twfCreatePrevTunnel(&trace);
+    tunnel_t   *sink  = twfCreateNextTunnel(&trace);
+    tunnelBind(owner, sink);
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {owner, sink}, 2, false);
+    line_t         *line  = twfObservedLine(owner);
+    tunnelNextUpstreamInit(owner, line);
+    tunnelBlockUpstreamPayload(sink, line);
+    tunnel_feedback_wait_t writer = {0};
+    twfRequire(! tunnelNeighborPayloadBlocked(owner, line, false) && tunnelNeighborPayloadBlocked(owner, line, true) &&
+                   ! tunnelPayloadPending(line, true) && ! tunnelDispatchHasRunnableEntries(line) &&
+                   tunnelAfterNeighborGateClears(owner, line, true, &writer, rejectDecision, NULL) &&
+                   tunnelFeedbackPending(&writer),
+               "an empty receiver block failed to hold only its incoming writer");
+    tunnelDispatchQuiesce(&env.worker);
+    twfRequire(! tunnelFeedbackPending(&writer), "quiescence missed the empty gate's writer");
+    tunnelDispatchDrain(&env.worker);
+    twfRequireEqualText(trace.seq, "IFf", "drain missed a line with only an empty gate");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    tunnelDestroy(sink);
+    tunnelDestroy(owner);
+    twfWorkerEnvTeardown(&env);
 }

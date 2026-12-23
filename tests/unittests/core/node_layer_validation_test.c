@@ -977,6 +977,33 @@ static node_t makeOptionalTransparentNode(const char *name)
     return node;
 }
 
+static void assignOutOfRangeSlot(tunnel_t *t, uint16_t index, uint32_t *offset)
+{
+    tunnelDefaultOnIndex(t, index + 1U, offset);
+}
+
+static void testInvalidDispatchIndex(void)
+{
+    // A stateless node can report the correct protocol size and still
+    // select storage outside the chain's dispatch slots.
+    node_t          node    = makeOptionalTransparentNode("bad-index");
+    tunnel_t        t       = {.node = &node, .onIndex = assignOutOfRangeSlot};
+    tunnel_t       *nodes[] = {&t};
+    tunnel_chain_t *chain   = tunnelchainCreate(1);
+    tunnelchainInsert(chain, &t);
+    node_layer_solver_status_t status = {0};
+    require(nodeLayerSolveChain(chain, &status), "invalid index fixture did not solve");
+
+    node_manager_config_t config  = {.chains = vec_chains_t_init()};
+    ww_startup_context_t  startup = {0};
+    wwStartupContextBegin(&startup);
+    finalizeTunnelChains(&config, nodes, ARRAY_SIZE(nodes));
+    require(wwStartupContextEnd(&startup).exit_code == 1 && ! chain->finalized && chain->masterpool_line_pool == NULL,
+            "startup published a chain with an out-of-range slot index");
+    vec_chains_t_drop(&config.chains);
+    tunnelchainDestroy(chain);
+}
+
 static node_t makeDisturberNode(const char *name)
 {
     node_t node = {
@@ -1591,7 +1618,7 @@ static void testPacketLineInitAndPayloadExecution(void)
     tunnel_t t_head = {.node = &n_head, .fnInitU = absorbPacketInit, .fnPayloadU = tunnelNextUpstreamPayload};
     tunnel_t t_mid  = {
          .node        = &n_mid,
-         .lstate_size = sizeof(test_packet_lstate_t),
+         .lstate_size = tunnelGetCorrectAlignedLineStateSize(sizeof(test_packet_lstate_t)),
          .fnInitU     = fakePacketMiddleInitU,
          .fnPayloadU  = fakePacketMiddlePayloadU,
     };
@@ -1609,6 +1636,9 @@ static void testPacketLineInitAndPayloadExecution(void)
     require(nodeLayerSolveChain(chain, &status), "Failed to solve test packet chain");
     require(chain->contains_packet_node, "Packet chain not classified as packet chain");
 
+    uint32_t offset = 0;
+    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
+        tunnelDefaultOnIndex(chain->tunnels.tuns[i], i, &offset);
     tunnelchainFinalize(chain);
     require(chain->packet_lines != NULL, "Finalize did not allocate packet lines for packet chain");
 
@@ -2272,6 +2302,7 @@ int main(void)
     testValidMultiHopTransparent();
     testFullChainSolvingAndIndexing(false);
     testFullChainSolvingAndIndexing(true);
+    testInvalidDispatchIndex();
     testValidOppositeLayerChainL3toL4();
     testValidOppositeLayerChainL4toL3();
     testValidBridgeSameLayerL3();

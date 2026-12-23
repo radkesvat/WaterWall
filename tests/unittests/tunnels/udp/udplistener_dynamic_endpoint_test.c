@@ -854,7 +854,7 @@ static line_t *makeWrongWorkerProtectedLine(void)
     const long page_size_long = sysconf(_SC_PAGESIZE);
     twfRequire(page_size_long > 0, "failed to determine page size for wrong-worker guard test");
     const size_t page_size     = (size_t) page_size_long;
-    const size_t line_state_at = offsetof(line_t, tunnels_line_state);
+    const size_t line_state_at = sizeof(line_t);
     twfRequire(line_state_at < page_size, "line header does not fit before wrong-worker guard page");
 
     uint8_t *mapping = mmap(NULL, page_size * 2U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

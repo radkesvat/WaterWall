@@ -74,9 +74,9 @@ void __wrap_memoryFree(void *ptr)
     __real_memoryFree(ptr);
 }
 
-static void testLineDomainRelease(generic_pool_t **pools, bool owns_source, bool owns_dest)
+static void testLineDomainRelease(tunnel_chain_t *chain, bool owns_source, bool owns_dest)
 {
-    line_t            *line       = lineCreateForWorker(0, pools, 0);
+    line_t            *line       = lineCreateForWorker(0, chain, 0);
     address_context_t *contexts[] = {lineGetSourceAddressContext(line), lineGetDestinationAddressContext(line)};
     const bool         owned[]    = {owns_source, owns_dest};
     for (size_t i = 0; i < ARRAY_SIZE(contexts); ++i)
@@ -118,9 +118,9 @@ static void requireReferenceFailure(line_t *line, uint32_t allocation_refs, void
 }
 #endif
 
-static void testRawLifetime(generic_pool_t **pools)
+static void testRawLifetime(tunnel_chain_t *chain)
 {
-    line_t *line = lineCreateForWorker(0, pools, 0);
+    line_t *line = lineCreateForWorker(0, chain, 0);
     require(lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1, "invalid initial line lifetime");
 #ifdef OS_LINUX
     // Corrupt only the physical count. The line still passes the logical check.
@@ -144,7 +144,7 @@ static void testRawLifetime(generic_pool_t **pools)
     requireReferenceFailure(line, 1, lineReleaseUnregistered, "lineReleaseUnregistered allowed duplicate disposal");
 #endif
     lineUnref(line);
-    require(genericpoolGetInUse(pools[0]) == 0, "observer release left a raw line checked out");
+    require(genericpoolGetInUse(chain->line_pools[0]) == 0, "observer release left a raw line checked out");
 }
 
 static void testDenseSlots(void)
@@ -181,33 +181,33 @@ static void testDenseSlots(void)
     require(tunnels[255]->lstate_size != 0 && tunnels[255]->lstate_offset > tunnels[192]->lstate_offset,
             "fixture did not reserve distinct nonzero high-index line state");
 
+    tunnelchainFinalize(chain);
+    require(chain->finalized && chain->tunnels.len == kMaxChainLen, "dense chain lost a slot at finalization");
+    const size_t state_at = lineStateOffset(chain->tunnels.len);
     uint32_t item_size;
-    require(tunnelchainTryComputeLineItemSize(offset, &item_size), "dense line item size failed");
+    require(tunnelchainTryComputeLineItemSize(offset, chain->tunnels.len, &item_size), "dense line item size failed");
+    require(genericpoolGetItemSize(chain->line_pools[0]) == item_size, "dense pool omitted the runtime slots");
     require(item_size % kCpuLineCacheSize == 0, "complete line item is not cache rounded");
-    require(item_size >= sizeof(line_t) + offset && item_size - sizeof(line_t) - offset < kCpuLineCacheSize,
+    require(item_size >= state_at + offset && item_size - state_at - offset < kCpuLineCacheSize,
             "complete line has excessive or insufficient terminal padding");
 
-    master_pool_t *master = masterpoolCreateWithCapacity(4);
-    require(master != NULL, "failed to create dense master pool");
-    generic_pool_t *pools[] = {genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(master, item_size, 2)};
-    require(pools[0] != NULL, "failed to create dense line pool");
-
-    testRawLifetime(pools);
+    testRawLifetime(chain);
 #ifdef WW_TEST_LINE_DOMAIN_RELEASE
-    testLineDomainRelease(pools, true, true);
-    testLineDomainRelease(pools, true, false);
-    testLineDomainRelease(pools, false, true);
+    testLineDomainRelease(chain, true, true);
+    testLineDomainRelease(chain, true, false);
+    testLineDomainRelease(chain, false, true);
 #endif
 
-    // This fixture creates and owns normal lines. Exercise recycling as well as first allocation.
+    // Raw checkouts exercise the real chain layout without attaching a creator.
     for (unsigned int iteration = 0; iteration < 3; ++iteration)
     {
-        line_t *line = lineCreateForWorker(0, pools, 0);
+        line_t *line = lineCreateForWorker(0, chain, 0);
         require(lineIsAlive(line) && lineCanStartWork(line, NULL) && line->lifetime_holds == 1 &&
                     line->creator == NULL && ! lineHasParticipants(line),
                 "fresh allocation did not have one raw hold and no participants");
-        for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
-            require(line->attached_tunnels_mask[word] == 0 && line->enabled_tunnels_mask[word] == UINT64_MAX,
+        require(line->slot_count == kMaxChainLen, "line checkout truncated its runtime slot count");
+        for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
+            require(! lineTunnelIsAttached(line, tunnels[i]) && tunnelIsEnabledForLine(tunnels[i], line),
                     "new or recycled line inherited a slot");
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
@@ -226,10 +226,9 @@ static void testDenseSlots(void)
         require(atomicLoadU32Relaxed(&line->allocation_refs) == 1 && lineIsAlive(line),
                 "lineUnref released the creator reference");
         require((uintptr_t) line % kCpuLineCacheSize == 0, "line allocation is not cache aligned");
-        uint8_t *states = line->tunnels_line_state;
-        require(states == (uint8_t *) line + sizeof(line_t) && (uintptr_t) states % kCpuLineCacheSize == 0,
-                "line-state storage must start at the cache-aligned end of the header");
-        for (size_t byte = 0; byte < item_size - sizeof(line_t); ++byte)
+        uint8_t *states = (uint8_t *) line + state_at;
+        require((uintptr_t) states % kCpuLineCacheSize == 0, "protocol storage must start on a cache boundary");
+        for (size_t byte = 0; byte < item_size - state_at; ++byte)
         {
             require(states[byte] == 0, "line creation left state or terminal padding dirty");
         }
@@ -254,12 +253,14 @@ static void testDenseSlots(void)
         {
             lineZeroState(lineGetState(line, tunnels[i]), sizes[i]);
             const size_t cleared = tunnels[i]->lstate_offset + reserved[i];
-            for (size_t byte = 0; byte < item_size - sizeof(line_t); ++byte)
+            for (size_t byte = 0; byte < item_size - state_at; ++byte)
             {
                 const uint8_t expected = byte >= cleared && byte < offset ? 0xA5 : 0;
                 require(states[byte] == expected, "line-state clearing crossed a slot boundary");
             }
-            require(lineIsAlive(line) && lineGetWID(line) == 0, "slot clearing damaged the line header");
+            require(lineIsAlive(line) && lineGetWID(line) == 0 && ! lineTunnelIsAttached(line, tunnels[i]) &&
+                        tunnelIsEnabledForLine(tunnels[i], line),
+                    "protocol state clearing damaged the line header or runtime slot");
         }
         // This fixture has no event-worker binding; seed old pooled storage to
         // prove creation clears the flags without invoking owner-only setters.
@@ -271,12 +272,9 @@ static void testDenseSlots(void)
         line->watch_eof_while_paused          = true;
         line->wants_datagram_peer             = true;
         lineReleaseUnregistered(line);
-        require(masterpoolGetCheckedOut(master) == 0, "dense line was not returned to its pool");
+        require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "dense line was not returned to its pool");
     }
 
-    genericpoolDestroy(pools[0]);
-    masterpoolMakeEmpty(master);
-    masterpoolDestroy(master);
     tunnelchainDestroy(chain);
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
     {
@@ -300,16 +298,32 @@ static void testSizeLimits(void)
 
     const uint64_t allocator_limit = min((uint64_t) UINT32_MAX, (uint64_t) SIZE_MAX - kCpuLineCacheSize);
     const uint32_t max_item        = (uint32_t) (allocator_limit & ~((uint64_t) kCpuLineCacheSize - 1U));
-    const uint32_t max_aggregate   = max_item - (uint32_t) sizeof(line_t);
-    require(tunnelchainTryComputeLineItemSize(max_aggregate, &value) && value == max_item,
+    require(lineStateOffset(0) == sizeof(line_t), "raw lines reserved slots without a chain");
+    for (uint16_t count = 0; count <= kMaxChainLen; ++count)
+    {
+        const size_t phases_end = offsetof(line_t, slot_storage) + count;
+        const size_t extras     = lineSlotExtraOffset(count);
+        const size_t end        = extras + count * sizeof(struct line_slot_extra_s *);
+        const size_t start      = lineStateOffset(count);
+        require(extras >= phases_end && extras - phases_end < sizeof(struct line_slot_extra_s *) &&
+                    extras % _Alignof(struct line_slot_extra_s *) == 0,
+                "runtime pointer table overlaps phase bytes or is misaligned");
+        require(start >= end && start - end < kCpuLineCacheSize && start % kCpuLineCacheSize == 0,
+                "runtime slots overlap protocol state or have excessive padding");
+        require(tunnelchainTryComputeLineItemSize(32, count, &value) && value == start + kCpuLineCacheSize,
+                "single short protocol slot did not preserve the complete line boundary");
+    }
+
+    const uint32_t max_aggregate = max_item - (uint32_t) lineStateOffset(kMaxChainLen);
+    require(tunnelchainTryComputeLineItemSize(max_aggregate, kMaxChainLen, &value) && value == max_item,
             "largest representable complete line item was rejected");
     value = 123;
-    require(! tunnelchainTryComputeLineItemSize(max_aggregate + 1U, &value) && value == 123,
+    require(! tunnelchainTryComputeLineItemSize(max_aggregate + 1U, kMaxChainLen, &value) && value == 123,
             "complete line rounding or allocator overhead overflow was accepted");
-    require(! tunnelchainTryComputeLineItemSize(UINT32_MAX, &value), "complete line header overflow was accepted");
-    require(! tunnelchainTryComputeLineItemSize(0, NULL), "null line-item output was accepted");
-    require(tunnelchainTryComputeLineItemSize(32, &value) && value == sizeof(line_t) + kCpuLineCacheSize,
-            "single short slot did not preserve the complete line boundary");
+    require(! tunnelchainTryComputeLineItemSize(0, kMaxChainLen + 1, &value) && value == 123,
+            "complete line accepted more slots than the maximum chain length");
+    require(! tunnelchainTryComputeLineItemSize(UINT32_MAX, 0, &value), "complete line header overflow was accepted");
+    require(! tunnelchainTryComputeLineItemSize(0, 0, NULL), "null line-item output was accepted");
 }
 
 int main(void)

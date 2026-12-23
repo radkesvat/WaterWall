@@ -644,7 +644,7 @@ bool streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopa
     }
 
     // The registry lock pins the carrier. Its owner can still change
-    // participation in another slot, including one in the same mask word.
+    // the participant count while retiring another slot.
 #ifdef WW_STREAMTOPACKETS_SELECTION_TEST_SEAM
     streamtopacketsBeforeRetainTestSeam();
 #endif

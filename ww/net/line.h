@@ -21,22 +21,18 @@
  */
 void lineClearUsers(line_t *const line);
 
-/**
- * @brief Allocate and initialize a line in a specific worker pool.
- *
- * @param current Worker whose pool is used for allocation.
- * @param pools Per-worker line pools.
- * @param wid Owner worker id written into the line.
- * @return line_t* Initialized line.
- */
-static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools, wid_t wid)
+/* Low-level checkout for the runtime and standalone raw pools. Chain
+ * callers always get their pool family and slot count together below. */
+static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t wid, uint16_t slot_count)
 {
+    assert(slot_count <= kMaxChainLen && lineStateOffset(slot_count) <= genericpoolGetItemSize(pools[current]));
     line_t *l = genericpoolGetItem(pools[current]);
 
     *l = (line_t) {
         .allocation_refs = 1,
         .wid             = wid,
         .lifetime_holds  = 1,
+        .slot_count      = slot_count,
         .pools           = pools,
 
         // Port setters need a default address family.
@@ -44,38 +40,33 @@ static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools,
         .routing_context.dest_ctx.ip_address.type = IPADDR_TYPE_V4,
     };
 
-    for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
-    {
-        l->enabled_tunnels_mask[word] = UINT64_MAX;
-    }
-
-    memoryZero(l->tunnels_line_state, genericpoolGetItemSize(pools[current]) - sizeof(line_t));
+    // Zero is a fresh slot, including on pool reuse.
+    memoryZero(l->slot_storage, genericpoolGetItemSize(pools[current]) - offsetof(line_t, slot_storage));
 
     return l;
 }
 
-/**
- * @brief Creates a new line instance.
- *
- * @param pools Pointer to the array of generic pools. (per WID)
- * @param wid Owner worker id.
- * @return line_t* Pointer to the created line.
- */
-static inline line_t *lineCreate(generic_pool_t **pools, wid_t wid)
+/* Allocate on the current worker for a possibly different owner. Chain
+ * startup also uses this while it has exclusive access to all pools. */
+static inline line_t *lineCreateForWorker(wid_t current, tunnel_chain_t *chain, wid_t wid)
 {
-    assert(currentThreadOwnsWorker(wid));
-
-    return lineCreateForWorker(wid, pools, wid);
+    return lineCheckout(current, chain->line_pools, wid, chain->tunnels.len);
 }
 
-/* Low-level lineCreate() callers must register the creator on the owner
- * before first use. Chain-owned packet lines never register a creator. */
+static inline line_t *lineCreate(tunnel_chain_t *chain, wid_t wid)
+{
+    assert(currentThreadOwnsWorker(wid));
+    return lineCreateForWorker(wid, chain, wid);
+}
+
+/* Register a creator from the allocation's finalized chain on the owner
+ * worker before dispatch. Chain-owned packet lines never register a creator. */
 void lineRegisterCreator(line_t *line, tunnel_t *owner);
 
 /** Create a normal line and register its creator before the first Init. */
 static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
 {
-    line_t *line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *line = lineCreate(tunnelGetChain(t), wid);
     lineRegisterCreator(line, t);
     return line;
 }
@@ -84,10 +75,7 @@ static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
  * access, including the final releaser after acquiring teardown writes. */
 static inline bool lineHasParticipants(const line_t *line)
 {
-    for (unsigned i = 0; i < kTunnelMaskWordCount; ++i)
-        if (line->attached_tunnels_mask[i] != 0)
-            return true;
-    return false;
+    return line->participant_count != 0;
 }
 
 static inline bool lineIsAlive(const line_t *line)
@@ -95,21 +83,14 @@ static inline bool lineIsAlive(const line_t *line)
     return line->lifetime_holds != 0 || lineHasParticipants(line);
 }
 
-/* Independent work requires an active protocol. A received Finish or local
- * cleanup can still own an attached slot. Each active callback holds the
- * line and each queued cleanup has a pending entry until it starts. */
+/* A received Finish or a pending local cleanup still owns an attached
+ * slot, but independent work requires an active protocol. */
 static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
 {
     if (line->aborting)
         return false;
     if (line->creator != NULL)
-    {
-        if (t == NULL || ! lineTunnelIsAttached(line, t) || ! tunnelIsEnabledForLine(t, line))
-            return false;
-        if (line->lifetime_holds == 0 && lineRunnableEventCount(line) == 0)
-            return true;
-        return ! t->fnSlotRetiring(line, t);
-    }
+        return t != NULL && lineSlotPhase(line, t) == kLineSlotActive;
     return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsEnabledForLine(t, line));
 }
 
@@ -219,7 +200,7 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * The caller selects the final endpoints and protocols
  * before Init. No callback is dispatched and no association is created.
  *
- * Lifetime, pool/worker ownership, tunnel state and both masks remain
+ * Lifetime, pool/worker ownership, tunnel state and dispatch slots remain
  * unchanged. Read preferences, fallback and peer write-shutdown state
  * remain the caller's responsibility. Select and register independent line roles
  * before Init; never replace the identity of an already initialized path merely
@@ -326,9 +307,9 @@ static inline const line_user_auth_t *lineGetUserAuthAt(const line_t *const line
  * @param t Pointer to the tunnel.
  * @return void* Pointer to the state of the line.
  */
-static inline void *lineGetState(line_t *l, tunnel_t *t)
+static inline void *lineGetState(line_t *l, const tunnel_t *t)
 {
-    return l->tunnels_line_state + t->lstate_offset;
+    return (uint8_t *) l + lineStateOffset(l->slot_count) + t->lstate_offset;
 }
 
 /**

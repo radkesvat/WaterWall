@@ -15,9 +15,7 @@ typedef struct line_s   line_t;
 
 enum
 {
-    kMaxChainLen         = 256,
-    kTunnelMaskWordBits  = 64,
-    kTunnelMaskWordCount = (kMaxChainLen + kTunnelMaskWordBits - 1) / kTunnelMaskWordBits
+    kMaxChainLen = 256
 };
 
 typedef enum
@@ -111,11 +109,11 @@ static inline bool tunnelchainTryAddPadding(uint16_t current, uint16_t additiona
  * Compute the complete cache-line-rounded generic-pool item size for one line.
  *
  * Line-state offsets and generic-pool item sizes are intentionally 32-bit.
- * Round only the complete allocation so neighboring lines cannot share a cache
- * line. Reject aggregates that leave no room for line_t, final rounding, or the
- * aligned allocator's overhead before a chain publishes them.
+ * The slot count covers every indexed tunnel, including stateless helpers
+ * and unselected branches. Include the host slots, protocol reservations,
+ * cache rounding and the aligned allocator's overhead in the representability check.
  */
-bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint32_t *item_size);
+bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint16_t slot_count, uint32_t *item_size);
 
 /**
  * @brief Allocate a new empty tunnel chain for all workers.

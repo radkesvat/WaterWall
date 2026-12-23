@@ -62,6 +62,7 @@ typedef void (*TunnelChainFn)(tunnel_t *, tunnel_chain_t *chain);
  * onIndex runs once after layer resolution and topology expansion have reached
  * a fixed point. The chain topology and its solved edge domains are final by
  * then; implementations may consume them, but must not mutate the chain.
+ * Record the supplied index unchanged, including for a zero-byte reservation.
  */
 typedef void (*TunnelIndexFn)(tunnel_t *, uint16_t index, uint32_t *mem_offset);
 /*
@@ -138,15 +139,14 @@ typedef void (*TunnelDispatchFlowFn)(tunnel_t *start, line_t *line, tunnel_flow_
 typedef void (*TunnelCloseFn)(tunnel_t *, line_t *, TunnelSlotCleanup);
 typedef void (*TunnelTransparentFn)(tunnel_t *, line_t *, TunnelSlotCleanup);
 typedef void (*TunnelBypassFn)(tunnel_t *, line_t *);
-typedef bool (*TunnelSlotRetiringFn)(const line_t *, const tunnel_t *);
 typedef bool (*TunnelNeighborAttachedFn)(tunnel_t *, line_t *, bool upstream);
 typedef void (*TunnelPayloadBlockFn)(tunnel_t *, line_t *, bool upstream, bool block);
 
 /*
  * External nodes use this layout for callbacks and inline state access.
  * Update the external-node ABI revision for incompatible layout changes.
- * chain_index selects the per-line mask bits. lstate_offset locates this tunnel's
- * byte range in each line.
+ * chain_index selects the host dispatch slot. lstate_offset is measured
+ * from the start of the line's separate protocol reservations.
  */
 struct tunnel_s
 {
@@ -215,7 +215,6 @@ struct tunnel_s
     TunnelCloseFn            fnCloseFrom;
     TunnelTransparentFn      fnMakeTransparent;
     TunnelBypassFn           fnBypassPacket;
-    TunnelSlotRetiringFn     fnSlotRetiring;
     TunnelNeighborAttachedFn fnNeighborAttached;
     TunnelPayloadBlockFn     fnSetPayloadBlocked;
 
@@ -613,30 +612,40 @@ static uint32_t tunnelGetCorrectAlignedLineStateSize(size_t size)
     return aligned_size;
 }
 
-static_assert(sizeof(((line_t *) 0)->enabled_tunnels_mask) * CHAR_BIT >= kMaxChainLen,
-              "Every tunnel must fit in the line's enabled mask");
+/* WW writes these bytes. A pending cleanup closes independent admission
+ * immediately, while already ordered events still use the protocol. */
+enum
+{
+    kLineSlotFresh = 0,
+    kLineSlotActive,
+    kLineSlotRetiring,
+    kLineSlotTransparent,
+    kLineSlotRetired
+};
 
-/* Normal lines visit every hop. A new slot starts enabled and unattached.
- * Init attaches it, transparency disables the protocol, and retirement
- * clears both bits. Packet lines use only the enabled bit for route bypass. */
+static inline uint8_t lineSlotPhase(const line_t *line, const tunnel_t *t)
+{
+    assert(line != NULL && t != NULL && t->chain_index < line->slot_count);
+    return line->slot_storage[t->chain_index];
+}
+
+/* Packet slots go directly from fresh to bypassed (retired). */
 static inline bool tunnelIsEnabledForLine(const tunnel_t *t, const line_t *line)
 {
-    assert(t != NULL && line != NULL && t->chain_index < kMaxChainLen);
-    return (line->enabled_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
-            (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
+    const uint8_t phase = lineSlotPhase(line, t);
+    return phase != kLineSlotTransparent && phase != kLineSlotRetired;
 }
 
 /* A transparent relay still owes forwarding and retirement on Finish. */
 static inline bool lineTunnelIsAttached(const line_t *line, const tunnel_t *t)
 {
-    assert(line != NULL && t != NULL && t->chain_index < kMaxChainLen);
-    return (line->attached_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
-            (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
+    const uint8_t phase = lineSlotPhase(line, t);
+    return phase != kLineSlotFresh && phase != kLineSlotRetired;
 }
 
 static inline bool tunnelIsTransparentForLine(const tunnel_t *t, const line_t *line)
 {
-    return ! line->is_packet_line && lineTunnelIsAttached(line, t) && ! tunnelIsEnabledForLine(t, line);
+    return lineSlotPhase(line, t) == kLineSlotTransparent;
 }
 
 /* Inspect the actual normal-line hop, including transparent slots and

@@ -23,15 +23,12 @@ typedef struct worker_message_queue_s worker_message_queue_t;
 typedef struct tunnel_dispatch_s
 {
     struct tunnel_dispatch_frame_s *active;
-    struct tunnel_dispatch_entry_s *head, *tail;
+    struct list_head                runnable;
     struct tunnel_dispatch_entry_s *delivering;
     struct list_head                feedback_ready;
     struct list_head                gates; // Includes receivers whose only backlog is blocked.
-    struct tunnel_hop_map_t        *hops;
-    struct tunnel_transition_map_t *transitions;
     struct line_s                  *aborts;
     wloop_deferred_t                wake;
-    size_t                          count;
     bool                            driving, stopping, draining;
 } tunnel_dispatch_t;
 

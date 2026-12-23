@@ -77,7 +77,7 @@ static inline void routingcontextReset(routing_context_t *route)
  * owner worker changes flags and tunnel slots. Other threads can hold references
  * to the allocation, so the final release must acquire earlier cleanup writes.
  */
-typedef struct line_s
+typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
 {
     // A hold or an attached tunnel keeps the line alive. References can outlast both.
     line_allocation_refs_t allocation_refs;    // Atomic references keeping this allocation out of the pool.
@@ -85,6 +85,8 @@ typedef struct line_s
     uint8_t                is_packet_line : 1; // Set for the chain's reusable packet line on this worker.
     uint8_t                aborting : 1;       // Overflow or worker shutdown stopped new work on this line.
     uint16_t               lifetime_holds;     // Running operations plus the initial hold on raw or packet lines.
+    uint16_t               participant_count;  // Attached normal slots, including transparent relays.
+    uint16_t               slot_count;         // Full indexed chain, even for a line using only one branch.
 
     // Shared information for tunnels and socket adapters on this exact line.
     uint8_t user_count;                          // Number of occupied entries at the start of user_auths.
@@ -100,15 +102,12 @@ typedef struct line_s
     tunnel_t              *creator;                 // Tunnel that opened this line. NULL on raw and packet lines.
     tunnel_t              *pending_init;            // Sole normal receiver reserved until its Init leaves the FIFO.
     struct tunnel_route_s *selected_route;          // Branch or merge choices. NULL for the usual next/prev path.
+    size_t                 backlog_count;           // All queued entries, including parked input, share one reference.
     size_t                 runnable_event_count;    // Queued deliveries and cleanup, excluding blocked input.
     size_t                 runnable_upstream_count; // Queued upstream events that must precede upstream Finish.
 
-    struct tunnel_payload_state_s *payloads;            // Optional queue budgets and blocked input for each direction.
+    struct buffer_budget_s        *payload_budgets;     // Two directional budgets while normal Payload is queued.
     struct line_s                 *dispatch_abort_next; // Next line in the worker's circular queue for forced cleanup.
-
-    // Each tunnel's chain_index selects one bit in each mask.
-    uint64_t enabled_tunnels_mask[kTunnelMaskWordCount];  // Handlers enabled before Init. Packet bypass clears the bit.
-    uint64_t attached_tunnels_mask[kTunnelMaskWordCount]; // Normal participants, including transparent relays.
 
     generic_pool_t **pools;             // Per-worker pools for returning this allocation after final release.
     struct list_head ordered_decisions; // Decisions for this line, in the order they were requested.
@@ -118,9 +117,23 @@ typedef struct line_s
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.
     line_user_auth_t  user_auths[kLineMaxUsers]; // User identities and credentials recorded by authentication layers.
 
-    // Private storage follows the header. Each tunnel's lstate_offset counts bytes from this base.
-    MSVC_ATTR_ALIGNED_LINE_CACHE uint8_t tunnels_line_state[] GNU_ATTR_ALIGNED_LINE_CACHE;
-} line_t;
+    // WW owns the phase bytes and optional dispatch pointers. Protocol reservations start at lineStateOffset().
+    uint8_t slot_storage[];
+} GNU_ATTR_ALIGNED_LINE_CACHE line_t;
+
+struct line_slot_extra_s;
+
+/* Pack the two arrays separately so a phase byte never costs a whole
+ * pointer's worth of padding. The first protocol slot starts on a cache line. */
+static inline size_t lineSlotExtraOffset(uint16_t slot_count)
+{
+    return ALIGN2(offsetof(line_t, slot_storage) + slot_count, sizeof(struct line_slot_extra_s *));
+}
+
+static inline size_t lineStateOffset(uint16_t slot_count)
+{
+    return ALIGN2(lineSlotExtraOffset(slot_count) + slot_count * sizeof(struct line_slot_extra_s *), kCpuLineCacheSize);
+}
 
 static inline size_t lineRunnableEventCount(const line_t *line)
 {

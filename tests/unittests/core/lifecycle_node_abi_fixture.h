@@ -18,6 +18,7 @@ enum
 typedef struct lifecycle_node_fixture_snapshot_s
 {
     size_t                      tunnel_state_offset;
+    size_t                      line_state_offset;
     unsigned int                count;
     unsigned int                stages[kLifecycleNodeFixtureStageCount];
     ww_lifecycle_scope_e        scopes[kLifecycleNodeFixtureStageCount];

@@ -12,10 +12,10 @@ test stops the selector under the registry read lock just before it retains
 the allocation. The creator reaches the same barrier before requesting close.
 Both waits have a five-second deadline.
 
-The creator clears its bit before the bridge takes the registry write lock
-in Finish. The two slots share a mask word. Reading that word at the retain
-would race the clear. The selector must release the read lock without
-waiting for Finish. After joining the selector, the test checks that just the
-selection and observer references remain on the dead line. A new stream
-from the same source must reject the old generation's write. The buffer
-ledger and line pool must balance after settlement.
+The creator retires its slot and decrements the participant count before
+the bridge takes the registry write lock in Finish. Checking logical life
+on the selector thread would race those updates. The selector releases the
+read lock without waiting for Finish. After joining the selector, the test
+checks that only the selection and observer references remain on the dead line.
+A new stream from the same source must reject the old generation's write.
+The buffer ledger and line pool must balance after settlement.

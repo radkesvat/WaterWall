@@ -2,7 +2,7 @@
  * Covers: chain node limit; the explicit inputs, callbacks and expected results below define this suite.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: 64-, 65-, and 256-node chains and arrays, indexed insertion, and 256/257-node merges.
+ * Cases: 64-, 65-, and 256-node chains and arrays, indexed insertion, 256/257-node merges and slot storage overflow.
  * Checks: A rejected 257th tunnel leaves input contents, metadata, and ownership intact;
  * diagnostics state the 256-node maximum.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -182,6 +182,42 @@ static void testCombineLimit(tunnel_t **tunnels, uint16_t count)
     }
 }
 
+static void testStatelessMergeOverflow(node_t *node)
+{
+    // Reserve the largest possible one-tunnel line without allocating it.
+    // A branch of stateless helpers adds only dispatch slots.
+    const uint64_t  limit       = min((uint64_t) UINT32_MAX, (uint64_t) SIZE_MAX - kCpuLineCacheSize);
+    const uint32_t  item        = (uint32_t) (limit & ~((uint64_t) kCpuLineCacheSize - 1U));
+    tunnel_t       *owner       = tunnelCreate(node, 0, item - lineStateOffset(1));
+    tunnel_chain_t *destination = tunnelchainCreate(0);
+    tunnel_chain_t *branch      = tunnelchainCreate(0);
+    require(owner != NULL && destination != NULL && branch != NULL, "failed to create line-size fixture");
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    tunnelchainInsert(destination, owner);
+    tunnel_t *helpers[kCpuLineCacheSize / sizeof(void *)];
+    for (size_t i = 0; i < ARRAY_SIZE(helpers); ++i)
+    {
+        helpers[i] = tunnelCreate(node, 0, 0);
+        require(helpers[i] != NULL, "failed to create stateless helper");
+        tunnelchainInsert(branch, helpers[i]);
+    }
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "individually representable chains were refused");
+
+    wwStartupContextBegin(&startup);
+    tunnelchainCombine(destination, branch);
+    require(wwStartupContextEnd(&startup).exit_code == 1, "merge omitted the new dispatch slots from the size check");
+    require(destination->tunnels.len == 1 && branch->tunnels.len == ARRAY_SIZE(helpers),
+            "oversized merge partially transferred the branch");
+    for (size_t i = 0; i < ARRAY_SIZE(helpers); ++i)
+        require(helpers[i]->chain == branch, "oversized merge changed a helper's owner");
+    tunnelchainDestroy(branch);
+    tunnelchainDestroy(destination);
+    for (size_t i = 0; i < ARRAY_SIZE(helpers); ++i)
+        tunnelDestroy(helpers[i]);
+    tunnelDestroy(owner);
+}
+
 int main(void)
 {
     testCaseSet("chain_node_limit_test");
@@ -203,6 +239,7 @@ int main(void)
     testArrayLimit(tunnels);
     testCombineLimit(tunnels, 256);
     testCombineLimit(tunnels, 257);
+    testStatelessMergeOverflow(&node);
 
     for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
     {

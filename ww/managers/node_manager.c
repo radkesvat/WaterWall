@@ -227,11 +227,10 @@ static void finalizeTunnelChains(node_manager_config_t *cfg, tunnel_t **t_array,
                 return;
             }
 
-            uint16_t index      = 0;
             uint32_t mem_offset = 0;
-            for (int tci = 0; tci < chain->tunnels.len; tci++)
+            for (uint16_t index = 0; index < chain->tunnels.len; ++index)
             {
-                tunnel_t *tunnel_in_chain = chain->tunnels.tuns[tci];
+                tunnel_t *tunnel_in_chain = chain->tunnels.tuns[index];
                 if (UNLIKELY(tunnel_in_chain->lstate_size > UINT32_MAX - mem_offset))
                 {
                     LOGF("NodeManager: total line-state size overflow while indexing chain");
@@ -240,10 +239,10 @@ static void finalizeTunnelChains(node_manager_config_t *cfg, tunnel_t **t_array,
                 }
 
                 uint32_t expected_offset = mem_offset + tunnel_in_chain->lstate_size;
-                tunnel_in_chain->onIndex(tunnel_in_chain, index++, &mem_offset);
-                if (UNLIKELY(mem_offset != expected_offset))
+                tunnel_in_chain->onIndex(tunnel_in_chain, index, &mem_offset);
+                if (UNLIKELY(tunnel_in_chain->chain_index != index || mem_offset != expected_offset))
                 {
-                    LOGF("NodeManager: invalid line-state offset after indexing node (\"%s\")",
+                    LOGF("NodeManager: invalid slot index or line-state offset after indexing node (\"%s\")",
                          configPolicyDiagnostic(tunnel_in_chain->node->name));
                     startupFailureRecord(1);
                     return;

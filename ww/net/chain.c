@@ -11,12 +11,13 @@
 
 #include "loggers/internal_logger.h"
 
-bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint32_t *item_size)
+bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint16_t slot_count, uint32_t *item_size)
 {
+    if (slot_count > kMaxChainLen || item_size == NULL)
+        return false;
     const uint64_t mask  = (uint64_t) kCpuLineCacheSize - 1U;
-    const uint64_t total = ((uint64_t) sizeof(line_t) + aggregate_lstate_size + mask) & ~mask;
-    if (item_size == NULL || total > UINT32_MAX ||
-        ! memoryAlignedAllocationSizeIsRepresentable((size_t) total, kCpuLineCacheSize))
+    const uint64_t total = ((uint64_t) lineStateOffset(slot_count) + aggregate_lstate_size + mask) & ~mask;
+    if (total > UINT32_MAX || ! memoryAlignedAllocationSizeIsRepresentable((size_t) total, kCpuLineCacheSize))
     {
         return false;
     }
@@ -70,7 +71,7 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
         return;
     }
     next_line_state_size = tci->sum_line_state_size + t->lstate_size;
-    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(next_line_state_size, &line_item_size)))
+    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(next_line_state_size, tci->tunnels.len + 1U, &line_item_size)))
     {
         LOGF("tunnelchainInsert: complete line-pool item size exceeds uint32_t");
         startupFailureRecord(1);
@@ -123,7 +124,7 @@ tunnel_chain_t *tunnelchainCreate(wid_t workers_count)
 void tunnelchainFinalize(tunnel_chain_t *tc)
 {
     uint32_t line_item_size;
-    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(tc->sum_line_state_size, &line_item_size)))
+    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(tc->sum_line_state_size, tc->tunnels.len, &line_item_size)))
     {
         LOGF("tunnelchainFinalize: complete line-pool item size exceeds uint32_t");
         startupFailureRecord(1);
@@ -167,7 +168,7 @@ void tunnelchainFinalize(tunnel_chain_t *tc)
     {
         if (tc->contains_packet_node)
         {
-            packet_lines[i]                 = lineCreateForWorker(0, tc->line_pools, i);
+            packet_lines[i]                 = lineCreateForWorker(0, tc, i);
             packet_lines[i]->is_packet_line = true;
         }
         else
@@ -414,7 +415,8 @@ void tunnelchainCombine(tunnel_chain_t *destination, tunnel_chain_t *source)
         return;
     }
     combined_line_state_size = destination->sum_line_state_size + source->sum_line_state_size;
-    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(combined_line_state_size, &line_item_size)))
+    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(
+            combined_line_state_size, destination->tunnels.len + source->tunnels.len, &line_item_size)))
     {
         LOGF("tunnelchainCombine: complete line-pool item size exceeds uint32_t");
         startupFailureRecord(1);

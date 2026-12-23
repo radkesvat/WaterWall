@@ -49,6 +49,7 @@ void pipeTunnelRegisteredTestSeam(tunnel_t *wrapper, line_t *line);
 void pipeTunnelRegisteredTestSeam(tunnel_t *wrapper, line_t *line)
 {
     require(lineIsOnCurrentWorker(line) && line->creator == wrapper && line->lifetime_holds == 0 &&
+                line->slot_count == wrapper->chain->tunnels.len && line->participant_count == 1 &&
                 lineCanStartWork(line, wrapper),
             "pipe companion registration missed its destination worker or wrapper");
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 2, "registration changed the initial and pair references");
@@ -292,8 +293,8 @@ void pipeQueueBarrier(worker_t *worker, void *arg1, void *arg2, void *arg3)
 static void testIngressContextCopy(tunnel_chain_t *chain)
 {
     tunnel_t          *owner   = chain->tunnels.tuns[0];
-    line_t            *source  = lineCreate(tunnelchainGetLinePools(chain), 0);
-    line_t            *child   = lineCreate(tunnelchainGetLinePools(chain), 0);
+    line_t            *source  = lineCreate(chain, 0);
+    line_t            *child   = lineCreate(chain, 0);
     routing_context_t *ingress = lineGetRoutingContext(source);
     routing_context_t *copy    = lineGetRoutingContext(child);
     require(lineIsAlive(source) && source->creator == NULL && source->lifetime_holds == 1 &&
@@ -343,7 +344,7 @@ static void testIngressContextCopy(tunnel_chain_t *chain)
     require(lineGetAuthenticatedPassword(child) != lineGetAuthenticatedPassword(source),
             "ingress copy shared owned credential storage");
     require(lineGetMark(child) == NULL, "copying ingress identity marked an independent line");
-    line_t *companion = lineCreate(tunnelchainGetLinePools(chain), 0);
+    line_t *companion = lineCreate(chain, 0);
     addresscontextSetOnlyProtocol(&ingress->dest_ctx, IP_PROTO_TCP);
     lineCopyContext(companion, source);
     require(lineGetMark(source) != NULL && memoryCompare(lineGetMark(source)->bytes, mark.bytes, kLineMarkSize) == 0 &&
@@ -363,8 +364,8 @@ static void testIngressContextCopy(tunnel_chain_t *chain)
     // observed IP name is extra metadata, independent of the selected IP.
     for (unsigned observed = 0; observed < 2; ++observed)
     {
-        source                    = lineCreate(tunnelchainGetLinePools(chain), 0);
-        child                     = lineCreate(tunnelchainGetLinePools(chain), 0);
+        source                    = lineCreate(chain, 0);
+        child                     = lineCreate(chain, 0);
         address_context_t *src    = lineGetSourceAddressContext(source);
         address_context_t *saved  = lineGetSourceAddressContext(child);
         char               name[] = "mutable.example";

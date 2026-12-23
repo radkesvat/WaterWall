@@ -93,8 +93,9 @@ static void fixtureFinish(tunnel_t *t, line_t *line)
 
 static void fixtureCleanup(tunnel_t *t, line_t *line)
 {
-    line->watch_eof_while_paused = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t) &&
-                                   tunnelNeighborIsAttached(t, line, false) && tunnelNeighborIsAttached(t, line, true);
+    line->watch_eof_while_paused = lineTunnelIsAttached(line, t) && tunnelIsEnabledForLine(t, line) &&
+                                   ! lineCanStartWork(line, t) && tunnelNeighborIsAttached(t, line, false) &&
+                                   tunnelNeighborIsAttached(t, line, true);
 }
 
 static void fixtureInit(tunnel_t *t, line_t *line)
@@ -104,6 +105,7 @@ static void fixtureInit(tunnel_t *t, line_t *line)
         tunnelNextUpstreamInit(t, line);
         return;
     }
+    snapshot.line_state_offset = (size_t) ((uintptr_t) lineGetState(line, t) - (uintptr_t) line);
     tunnelBlockUpstreamPayload(t, line);
     tunnelSelectUpstreamInit(t, line, t->next);
     tunnelUnblockUpstreamPayload(t, line);
@@ -125,9 +127,9 @@ static void fixtureChain(tunnel_t *t, tunnel_chain_t *chain)
 
 static void fixtureIndex(tunnel_t *t, uint16_t index, uint32_t *offset)
 {
-    discard t;
-    discard index;
-    discard offset;
+    t->chain_index   = index;
+    t->lstate_offset = *offset;
+    *offset += t->lstate_size;
 }
 
 static void fixtureStatus(tunnel_t *t)
@@ -192,6 +194,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     }
     memset(t, 0, allocation_size);
 
+    t->lstate_size      = kTunnelLineStateAlignment;
     t->fnInitU          = fixtureInit;
     t->fnInitD          = fixtureFlow;
     t->fnPayloadU       = fixturePayload;

@@ -47,10 +47,11 @@ int main(void)
     require(resolver->lstate_offset == 32 && after->lstate_offset == following,
             "resolver did not receive the expected adjacent reservations");
     uint32_t item_size;
-    require(tunnelchainTryComputeLineItemSize(following + 32, &item_size), "resolver line item overflowed");
+    require(tunnelchainTryComputeLineItemSize(following + 32, chain->tunnels.len, &item_size),
+            "resolver line item overflowed");
     require(genericpoolGetItemSize(chain->line_pools[0]) == item_size, "finalized line has the wrong reservation");
     line_t  *line   = twfObservedLine(resolver);
-    uint8_t *states = line->tunnels_line_state;
+    uint8_t *states = lineGetState(line, before);
     memorySet(states, 0xA5, 32);
     memorySet(states + following, 0xA5, 32);
 

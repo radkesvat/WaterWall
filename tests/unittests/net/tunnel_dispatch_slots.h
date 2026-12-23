@@ -134,7 +134,7 @@ static void caseSelfReplay(twf_worker_env_t *env)
         while (replayed <= replay_target)
         {
             twfRequire(replayed == 1 + turns * kTunnelDispatchQuantum && lineRunnableEventCount(l) == 1 &&
-                           twfLineRefCount(l) == 3 && env->worker.dispatch.count == 1 &&
+                           twfLineRefCount(l) == 3 && twfWorkerRunnableCount(env) == 1 &&
                            wloopDeferPending(&env->worker.dispatch.wake),
                        "worker did not yield with exactly one queued self-delivery");
             line_t *idle = createLine(path[kA]);
@@ -311,7 +311,7 @@ static void caseTransparentReplay(twf_worker_env_t *env)
     tunnelNextUpstreamInit(path[kA], other_line);
     tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
     tunnelNextUpstreamPayload(path[kA], other_line, payload(other_line, 'y'));
-    twfRequire(pause_count == kTunnelDispatchQuantum && env->worker.dispatch.count == 6 &&
+    twfRequire(pause_count == kTunnelDispatchQuantum && twfWorkerRunnableCount(env) == 6 &&
                    wloopDeferPending(&env->worker.dispatch.wake),
                "lost a waiting entry or wake");
     twfRequireEqualText(events.seq, "xkyk", "a replay ran inside the opening call");

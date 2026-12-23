@@ -170,7 +170,7 @@ static void teardown(est_fixture_t *f)
     if (lineIsAlive(f->line))
         tunnelCloseFrom(f->prev, f->line, NULL);
     twfRequireLineStateZeroed(f->line, f->node, "gate state survived cleanup");
-    twfRequire(f->env.worker.dispatch.count == 0, "startup retained queued work");
+    twfRequire(twfWorkerRunnableCount(&f->env) == 0, "startup retained queued work");
     estFixtureDestroy(f);
 }
 

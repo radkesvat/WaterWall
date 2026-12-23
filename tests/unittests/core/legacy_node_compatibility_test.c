@@ -277,18 +277,31 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     get_snapshot(&snapshot);
     require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state),
             "external node and host disagree on tunnel state offset");
-    tunnel_t owner    = {.node = &node, .chain_index = 2};
-    tunnel_t        observer = {.node        = &node,
-                                .chain_index = 1,
-                                .fnPauseU    = observeForward,
-                                .fnInitU     = observeInit,
-                                .fnFinishU   = observeForward};
+    tunnel_t owner    = {.node = &node, .lstate_size = kCpuLineCacheSize};
+    tunnel_t observer = {
+        .node = &node, .fnPauseU = observeForward, .fnInitU = observeInit, .fnFinishU = observeForward};
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelchainInsert(chain, &owner);
     tunnelchainInsert(chain, tunnel);
     tunnelchainInsert(chain, &observer);
     tunnelBind(&owner, tunnel);
     tunnelBind(tunnel, &observer);
+    /* Reserve enough stateless successors to push the protocol area
+     * beyond sizeof(line_t). The observer stops this particular path. */
+    tunnel_t *unused[kCpuLineCacheSize / sizeof(void *)];
+    for (size_t i = 0; i < ARRAY_SIZE(unused); ++i)
+    {
+        unused[i] = tunnelCreate(&node, 0, 0);
+        require(unused[i] != NULL, "failed to create an unselected slot");
+        tunnelBind(i == 0 ? &observer : unused[i - 1], unused[i]);
+        tunnelchainInsert(chain, unused[i]);
+    }
+    uint32_t offset = 0;
+    tunnelDefaultOnIndex(&owner, 0, &offset);
+    tunnel->onIndex(tunnel, 1, &offset);
+    tunnelDefaultOnIndex(&observer, 2, &offset);
+    for (uint16_t i = 3; i < chain->tunnels.len; ++i)
+        tunnelDefaultOnIndex(chain->tunnels.tuns[i], i, &offset);
     chain->contains_packet_node = true;
     tunnelchainFinalize(chain);
     const wid_t saved_workers       = GSTATE.workers_count;
@@ -300,14 +313,18 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
     tunnelUpstreamPause(tunnel, packet);
     require(packet->watch_eof_while_paused, "external node could not forward a flow event");
-    /* A header-only relay needs the host for both the transition and
-     * admission checks during cleanup. Keep its packet role independent. */
+    /* The header-only relay checks admission during host-managed cleanup.
+     * Its packet role stays independent. */
     line_t *line = lineCreateForTunnel(&owner, 0);
     require(is_alive(line), "external node missed the idle creator's attachment");
     lineRef(line);
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
             "taking the observer reference changed the owner or lost the creator reference");
     tunnelNextUpstreamInit(&owner, line);
+    get_snapshot(&snapshot);
+    require(line->slot_count == chain->tunnels.len && lineStateOffset(line->slot_count) > sizeof(line_t) &&
+                snapshot.line_state_offset == lineStateOffset(chain->tunnels.len) + owner.lstate_size,
+            "external node and host disagree on line state offset");
     require(line->watch_eof_while_paused && tunnelIsTransparentForLine(tunnel, line) &&
                 lineTunnelIsAttached(line, &observer) && tunnelIsEnabledForLine(tunnel, packet),
             "external node could not settle its protocol on one normal line");
@@ -322,6 +339,8 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(packet->watch_eof_while_paused && ! tunnelIsEnabledForLine(tunnel, packet) && is_alive(packet),
             "external relay failed to bypass and forward Finish on the worker packet line");
     tunnelchainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(unused); ++i)
+        tunnelDestroy(unused[i]);
     tunnel->prev  = NULL;
     tunnel->next  = NULL;
     tunnel->chain = NULL;

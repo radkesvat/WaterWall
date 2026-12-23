@@ -26,7 +26,7 @@ void httpserverServiceStart(tunnel_t *t, line_t *wire)
 
     lineCopyIngressContext(service, wire);
     /* Preserve an observed name even when this destination is already numeric.
-     * Each new service has its own creator and starts with fresh slot masks. */
+     * Only the new service's creator is attached at this point. */
     *lineGetDestinationAddressContext(service) = addresscontextSnapshot(lineGetDestinationAddressContext(wire));
     /* The service continues the original route. Protocol/lifetime storage and
      * the wire's transport-close policy remain independent. */

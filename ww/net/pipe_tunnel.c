@@ -1212,7 +1212,7 @@ bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
 
     pipe_pair_t *pair = memoryAllocateZero(sizeof(*pair));
 
-    line_t *owned = lineCreateForWorker(wid, tunnelchainGetLinePools(tunnelGetChain(t)), wid_to);
+    line_t *owned = lineCreateForWorker(wid, tunnelGetChain(t), wid_to);
     lineCopyIngressContext(owned, line);
     const line_mark_t *mark = lineGetMark(line);
     if (mark != NULL)
