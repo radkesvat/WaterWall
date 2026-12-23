@@ -1264,7 +1264,7 @@ static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
         discardPayload(line, entry->payload);
     else
     {
-        routing_context_t saved;
+        routing_context_t saved = {0};
         if (entry->has_route)
         {
             /* The callback may replace either name or forward to another queue. */
