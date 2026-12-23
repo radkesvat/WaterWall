@@ -235,8 +235,8 @@ void lineUnref(line_t *l)
     assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->dispatch_abort_next == NULL &&
            l->payload_budgets == NULL && l->selected_route == NULL && l->pending_init == NULL);
 
-    assert((l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)) &&
-           (l->ordered_decisions.next == NULL || list_empty(&l->ordered_decisions)));
+    assert(! l->has_decision && (l->later_decisions.next == NULL || list_empty(&l->later_decisions)) &&
+           (l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's

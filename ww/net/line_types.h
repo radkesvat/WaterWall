@@ -84,6 +84,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     wid_t                  wid;                // Worker ID fixed when this line was created.
     uint8_t                is_packet_line : 1; // Set for the chain's reusable packet line on this worker.
     uint8_t                aborting : 1;       // Overflow or worker shutdown stopped new work on this line.
+    uint8_t                has_decision : 1;   // The first ordered decision is waiting for feedback or ready to run.
     uint16_t               lifetime_holds;     // Running operations plus the initial hold on raw or packet lines.
     uint16_t               participant_count;  // Attached normal slots, including transparent relays.
     uint16_t               slot_count;         // Full indexed chain, even for a line using only one branch.
@@ -110,7 +111,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     struct line_s                 *dispatch_abort_next; // Next line in the worker's circular queue for forced cleanup.
 
     generic_pool_t **pools;             // Per-worker pools for returning this allocation after final release.
-    struct list_head ordered_decisions; // Decisions for this line, in the order they were requested.
+    struct list_head later_decisions;   // Ordered decisions waiting behind the first one.
     struct list_head feedback_waiters;  // Waiters for this backlog, including those from other lines.
 
     routing_context_t routing_context;           // Source, destination, transport and ports for this flow or packet.

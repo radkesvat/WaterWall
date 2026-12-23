@@ -127,15 +127,20 @@ static void submitBurst(wevent_t *ev)
     twfRequire(
         tunnelAfterLinkedPayload(boundary.child, NULL, true, &boundary.reads, afterChildFeedback, boundary.child),
         "a missing destination did not reuse the ordered source decision");
-    twfRequire(tunnelAfterFeedback(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
-               "independent feedback registration failed");
     tunnelCancelFeedback(&boundary.canceled);
     tunnelCancelFeedback(&boundary.canceled);
+
+    // Reuse the canceled follower as the first decision on another line.
+    twfRequire(tunnelAfterLinkedFeedback(boundary.quiet, boundary.carrier, &boundary.canceled, rejectDecision, NULL) &&
+                   tunnelAfterFeedback(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
+               "failed to queue an independent decision behind a linked wait");
 }
 
 static void submitBurstSuffix(wevent_t *ev)
 {
     discard ev;
+    // The successor must run at this exit even when the carrier yields.
+    tunnelCancelFeedback(&boundary.canceled);
     twfRequire(boundary.delivered == 0 && ! boundary.observed && boundary.decisions == 0,
                "work escaped between events of one wake");
     boundary.returned = true;

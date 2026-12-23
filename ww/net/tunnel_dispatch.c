@@ -885,9 +885,7 @@ static line_t *waitingFor(const tunnel_feedback_wait_t *item)
     return NULL;
 }
 
-/* Park only the first decision on each primary line. Reconsider both
- * backlogs at delivery. Later decisions must not overtake an earlier
- * one whose companion is still waiting for a yielded FIFO position. */
+/* Wait on one backlog at a time. Reconsider both lines at delivery. */
 static void scheduleFeedback(worker_t *worker, tunnel_feedback_wait_t *item)
 {
     line_t *pending = waitingFor(item);
@@ -902,17 +900,21 @@ static void scheduleFeedback(worker_t *worker, tunnel_feedback_wait_t *item)
 
 static line_t *unlinkFeedback(tunnel_feedback_wait_t *item)
 {
-    line_t    *line   = item->line;
-    worker_t  *worker = dispatchWorker(line);
-    const bool ordered = item->order.next != NULL;
-    const bool first   = ! ordered || line->ordered_decisions.next == &item->order;
-    if (ordered)
-        list_del(&item->order);
-    if (first)
+    line_t   *line   = item->line;
+    worker_t *worker = dispatchWorker(line);
+    list_del(&item->node);
+    if (item->first_decision)
     {
-        list_del(&item->node);
-        if (ordered && ! list_empty(&line->ordered_decisions))
-            scheduleFeedback(worker, list_first_entry(&line->ordered_decisions, tunnel_feedback_wait_t, order));
+        assert(line->has_decision);
+        if (queueHasEntries(&line->later_decisions))
+        {
+            tunnel_feedback_wait_t *next = list_first_entry(&line->later_decisions, tunnel_feedback_wait_t, node);
+            list_del(&next->node);
+            next->first_decision = true;
+            scheduleFeedback(worker, next);
+        }
+        else
+            line->has_decision = false;
     }
     *item = (tunnel_feedback_wait_t) {0};
     return line;
@@ -933,16 +935,12 @@ static void cancelFeedbackQueue(struct list_head *queue)
 {
     while (queueHasEntries(queue))
     {
-        /* Cancel successors first. No new position may be published after
-         * the worker has started walking the parked and ready inventories. */
-        tunnel_feedback_wait_t *first = list_first_entry(queue, tunnel_feedback_wait_t, node);
-        if (first->order.next != NULL)
-        {
-            struct list_head *order = &first->line->ordered_decisions;
-            while (order->prev != &first->order)
-                tunnelCancelFeedback(list_entry(order->prev, tunnel_feedback_wait_t, order));
-        }
-        tunnelCancelFeedback(first);
+        /* Cancel successors here too. Removing the first must not schedule
+         * another decision on a queue that quiescence already visited. */
+        tunnel_feedback_wait_t *item = list_first_entry(queue, tunnel_feedback_wait_t, node);
+        if (item->first_decision && queueHasEntries(&item->line->later_decisions))
+            list_splice_init(&item->line->later_decisions, queue);
+        tunnelCancelFeedback(item);
     }
 }
 
@@ -974,9 +972,15 @@ static bool afterFeedback(tunnel_feedback_wait_t *item, tunnel_feedback_wait_t r
     *item = request;
     if (item->kind == kFeedbackRunnable)
     {
-        list_add_tail(&item->order, queueHead(&line->ordered_decisions));
-        if (line->ordered_decisions.next != &item->order)
+        /* Only the first decision competes for delivery, even while it
+         * waits on a companion. Later decisions use their link here. */
+        if (line->has_decision)
+        {
+            list_add_tail(&item->node, queueHead(&line->later_decisions));
             return true;
+        }
+        line->has_decision   = true;
+        item->first_decision = true;
     }
     scheduleFeedback(worker, item);
     if (dispatch->active == NULL && ! dispatch->driving)

@@ -55,13 +55,14 @@ typedef enum
  * Quiescence unlinks without calling run. The owner still owes cleanup. */
 typedef struct tunnel_feedback_wait_s
 {
-    struct list_node       node, order;
+    struct list_node       node; // In later_decisions, feedback_waiters or feedback_ready.
     line_t                *line, *companion;
     tunnel_t              *receiver;
     TunnelFeedbackFn       run;
     void                  *userdata;
     tunnel_feedback_kind_t kind;
     bool                   upstream;
+    bool                   first_decision; // Only this wait can advance the primary line's ordered decisions.
 } tunnel_feedback_wait_t;
 
 /* Ordered decisions wait for the current root and runnable feedback on
