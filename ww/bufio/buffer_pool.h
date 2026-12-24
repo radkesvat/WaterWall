@@ -231,7 +231,7 @@ static inline sbuf_t *bufferpoolCompactShort(buffer_pool_t *pool, sbuf_t *buf)
     {
         kShortPayload = 2048 // Above this the copy costs more than the space.
     };
-    const uint32_t length = sbufGetLength(buf);
+    const size_t length = sbufGetLength(buf);
     if (length > kShortPayload || sbufIsSplice(buf))
         return buf;
     sbuf_t *small = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
