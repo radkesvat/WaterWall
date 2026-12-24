@@ -44,6 +44,7 @@ typedef enum
 {
     kFeedbackRunnable,
     kFeedbackPayload,
+    kFeedbackPayloadOrRefusal,
     kFeedbackReceiverPayload,
     kFeedbackNeighborGate
 } tunnel_feedback_kind_t;
@@ -81,6 +82,11 @@ WW_MUST_USE static inline bool tunnelAfterFeedback(line_t *line, tunnel_feedback
  * runnable feedback on the line. */
 WW_MUST_USE bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
                                     void *userdata);
+
+/* The same wait for a closing producer. It also ends once a receiver refuses
+ * the Payload, because a close cannot depend on a future Resume. */
+WW_MUST_USE bool tunnelAfterPayloadOrRefusal(line_t *line, bool upstream, tunnel_feedback_wait_t *item,
+                                             TunnelFeedbackFn run, void *userdata);
 
 /* Resume after the destination handoff and both lines' feedback.
  * With no destination, register an ordered source decision with

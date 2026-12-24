@@ -1366,9 +1366,9 @@ static void testUdpEmptyFrames(void)
         }
         drainWorker();
         /* Only the first quantum was submitted when the receiver
-         * closed. Backend loss permits recreation for the unread suffix,
-         * while client loss cancels the rest of the batch. */
-        const unsigned expected = close == 0 ? frames : close == 2 ? 1 + frames - 64 : close == 3 ? 65 : 64;
+         * closed. Backend loss permits recreation for the unread suffix.
+         * Client loss waits behind the rest of the batch. Stop cancels it. */
+        const unsigned expected = close == 2 ? 1 + frames - 64 : close == 4 ? 64 : frames;
         twfRequire(f.calls_up == expected && f.up_len == 0 && lineIsAlive(f.line) == (close == 0 || close == 2) &&
                        f.remote_count == (close == 2 ? 2U : 1U) && f.ests == 1,
                    "empty UDP batch ignored receiver retirement or the ordered suffix");

@@ -199,6 +199,113 @@ static void caseSerialGates(twf_worker_env_t *env)
     }
 }
 
+static void casePacedReceiver(void)
+{
+    enum
+    {
+        kOwnTurn,       // C only waits for its next turn.
+        kRefused,       // C waits for output which D refuses to take.
+        kRefusedLate,   // D first paces itself, then refuses.
+        kResumedInTime, // D takes the output again before the close.
+        kPacedModes
+    };
+    static const char *const names[]    = {"Finish waits for the input of a receiver that paces itself",
+                                           "Finish passes a paced receiver whose own output is refused",
+                                           "a late refusal releases a Finish that already waits",
+                                           "a paced receiver keeps Finish again once its output was taken"};
+    static const char *const waiting[]  = {"B", "BCDE", "B", "x!B"};
+    static const char *const released[] = {"BaCDE", "BCDE", "BCDE", "x!BaCDE"};
+    for (unsigned mode = kOwnTurn; mode < kPacedModes; ++mode)
+    {
+        twfSetCase(names[mode]);
+        events         = (twf_trace_t) {0};
+        line_t *line   = createLine(path[kA]);
+        line_t *output = createLine(path[kA]);
+        tunnelNextUpstreamInit(path[kA], line);
+        tunnelNextUpstreamInit(path[kA], output);
+        tunnel_feedback_wait_t settled = {0};
+        char                   done    = '!';
+        if (mode != kOwnTurn)
+        {
+            if (mode == kRefusedLate)
+                tunnelPacePayload(path[kD], output, true, NULL);
+            else
+                tunnelBlockUpstreamPayload(path[kD], output);
+            tunnelNextUpstreamPayload(path[kC], output, payload(output, 'x'));
+            twfRequire(tunnelAfterLinkedPayload(line, output, true, &settled, recordDecision, &done),
+                       "a paced receiver could not wait for its output");
+        }
+        tunnelPacePayload(path[kC], line, true, mode == kOwnTurn ? NULL : &settled);
+        tunnelNextUpstreamPayload(path[kB], line, payload(line, 'a'));
+        if (mode == kResumedInTime)
+            tunnelUnblockUpstreamPayload(path[kD], output);
+        closeHere(path[kA], line);
+        twfRequireEqualText(events.seq, waiting[mode], "Finish overtook paced input or waited for a refused output");
+        if (mode == kRefusedLate)
+            tunnelBlockUpstreamPayload(path[kD], output);
+        else if (mode != kRefused)
+            tunnelUnblockUpstreamPayload(path[kC], line);
+        twfRequireEqualText(events.seq, released[mode], "a paced receiver lost input or left its Finish waiting");
+        tunnelCancelFeedback(&settled);
+        closeHere(path[kA], output);
+        checkDeath(line);
+        checkDeath(output);
+    }
+}
+
+/* B paces itself behind the input of a second paced receiver. Only the last
+ * line is refused, so the refusal has to reach the Finish through both. */
+static void casePacedRoute(void)
+{
+    enum
+    {
+        kSource,
+        kMiddle,
+        kLast,
+        kRouteLines
+    };
+    for (unsigned late = 0; late < 2; ++late)
+    {
+        twfSetCase(late ? "a late refusal releases a Finish through two paced receivers"
+                        : "Finish passes two paced receivers in front of a refusal");
+        events = (twf_trace_t) {0};
+        line_t                *route[kRouteLines];
+        tunnel_feedback_wait_t waits[2] = {0};
+        char                   done     = '!';
+        for (unsigned i = 0; i < kRouteLines; ++i)
+        {
+            route[i] = createLine(path[kA]);
+            tunnelNextUpstreamInit(path[kA], route[i]);
+        }
+        tunnelPacePayload(path[kD], route[kLast], true, NULL);
+        if (! late)
+            tunnelBlockUpstreamPayload(path[kD], route[kLast]);
+        for (unsigned i = kLast; i != kSource; --i)
+        {
+            tunnelNextUpstreamPayload(path[kC], route[i], payload(route[i], 'x'));
+            twfRequire(tunnelAfterLinkedPayload(route[i - 1], route[i], true, &waits[i - 1], recordDecision, &done),
+                       "a paced receiver could not wait for its output");
+            tunnelPacePayload(i - 1 == kSource ? path[kC] : path[kD], route[i - 1], true, &waits[i - 1]);
+        }
+        tunnelNextUpstreamPayload(path[kB], route[kSource], payload(route[kSource], 'a'));
+        closeHere(path[kA], route[kSource]);
+        if (late)
+        {
+            twfRequireEqualText(events.seq, "B", "Finish overtook input whose output could still move");
+            tunnelBlockUpstreamPayload(path[kD], route[kLast]);
+        }
+        twfRequireEqualText(events.seq, "BCDE", "Finish waited for a Resume behind two paced receivers");
+        /* The waits hold references on both of their lines. */
+        tunnelCancelFeedback(&waits[0]);
+        tunnelCancelFeedback(&waits[1]);
+        tunnelUnblockUpstreamPayload(path[kD], route[kMiddle]);
+        for (unsigned i = kMiddle; i < kRouteLines; ++i)
+            closeHere(path[kA], route[i]);
+        for (unsigned i = 0; i < kRouteLines; ++i)
+            checkDeath(route[i]);
+    }
+}
+
 static sbuf_t *queuedAllocation(size_t capacity, size_t length)
 {
     sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(capacity, 0));

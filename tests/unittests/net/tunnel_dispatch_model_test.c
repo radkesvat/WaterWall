@@ -43,7 +43,9 @@ typedef enum
     kWaitLinked,
     kWaitPayload,
     kWaitReceiver,
-    kWaitNeighbor
+    kWaitNeighbor,
+    kWaitRefusal,
+    kWaitOutput // Filed by a paced receiver, whose hold ends with it.
 } wait_kind_t;
 
 typedef struct model_s model_t;
@@ -58,6 +60,9 @@ typedef struct
     uint32_t               last_seq[2];
     uint8_t                last_sender[2];
     bool                   blocked[2], ever_blocked[2], paused[2];
+    bool                   paced[2];    // Blocked with a wake of its own, so Finish waits.
+    bool                   settling[2]; // Paced by the wait for its own output. Finish passes a refusal of it.
+    wloop_deferred_t       pace_wake[2];
     uint32_t               outstanding[2];
     uint64_t               leave_serial;
     tunnel_feedback_wait_t wait;
@@ -94,7 +99,8 @@ static bool             big_payloads, quiescing, heavy;
 static uint64_t         serial;
 static char             case_name[96];
 static uint64_t         stat_payloads, stat_queued, stat_closes, stat_transparent, stat_waits, stat_lines, stat_aborts,
-    stat_blocks, stat_finishes;
+    stat_blocks, stat_finishes, stat_paced, stat_settling, stat_refused;
+static unsigned paced_slots;
 
 static uint32_t rnd(uint32_t n)
 {
@@ -164,10 +170,124 @@ static void dropWait(slot_t *s)
     s->wait_kind = kWaitNone;
 }
 
+static void dropPace(slot_t *s, bool up)
+{
+    if (s->settling[up])
+    {
+        s->settling[up] = false;
+        dropWait(s);
+    }
+    if (! s->paced[up])
+        return;
+    s->paced[up] = false;
+    --paced_slots;
+    if (wloopDeferPending(&s->pace_wake[up]))
+        discard wloopDeferCancel(env.loop, &s->pace_wake[up]);
+}
+
+static void unblock(slot_t *s, bool up)
+{
+    dropPace(s, up);
+    s->blocked[up] = false;
+    up ? tunnelUnblockUpstreamPayload(path[s->index], s->m->line)
+       : tunnelUnblockDownstreamPayload(path[s->index], s->m->line);
+}
+
+static void onPaceWakeUp(void *userdata)
+{
+    unblock(userdata, true);
+}
+static void onPaceWakeDown(void *userdata)
+{
+    unblock(userdata, false);
+}
+
+static void onOutputSettled(void *userdata)
+{
+    slot_t *s = userdata;
+    twfRequire(s->wait_kind == kWaitOutput && s->settling[0] != s->settling[1], "I7: a canceled output wait ran");
+    twfRequire(! tunnelPayloadPending(s->wait_companion->line, s->wait_up), "I7: the output had not settled");
+    unblock(s, s->settling[1]);
+}
+
+/* Prefer output that is itself held by a paced receiver, for longer routes. */
+static model_t *settlingLine(bool up)
+{
+    const uint32_t first = rnd(kLines);
+    for (uint32_t i = 0; i < kLines; ++i)
+    {
+        model_t *m = &lines[(first + i) % kLines];
+        for (int k = 0; k < kTunnels && m->line != NULL && lineIsAlive(m->line); ++k)
+            if (m->slot[k].settling[up] && tunnelReceiverPayloadPending(path[k], m->line, up))
+                return m;
+    }
+    return &lines[first];
+}
+
+/* A decoder can also wait for the output it already produced, on any line. */
+static bool paceBehindOutput(slot_t *s, bool up)
+{
+    const bool output_up = chance(70) ? up : ! up;
+    model_t   *other     = chance(75) ? settlingLine(output_up) : s->m;
+    if (s->wait_kind != kWaitNone || other->line == NULL || ! lineIsAlive(other->line) || other->line->aborting ||
+        ! tunnelPayloadPending(other->line, output_up) ||
+        ! tunnelAfterLinkedPayload(s->m->line, other->line, output_up, &s->wait, onOutputSettled, s))
+        return false;
+    s->wait_kind      = kWaitOutput;
+    s->wait_up        = output_up;
+    s->wait_companion = other;
+    s->settling[up]   = true;
+    ++stat_settling;
+    tunnelPacePayload(path[s->index], s->m->line, up, &s->wait);
+    return true;
+}
+
+/* Independent of the dispatcher's own search. Some input on this line waits
+ * for a receiver which needs a Resume, directly or through other receivers. */
+static bool outputIsRefused(const model_t *m, bool up, unsigned route)
+{
+    const unsigned bit = 1U << (2 * (unsigned) (m - lines) + up);
+    if (route & bit)
+        return true;
+    for (int k = 0; k < kTunnels; ++k)
+    {
+        const slot_t *s = &m->slot[k];
+        /* A slot keeps its parked input until its Finish callback returns. */
+        if (! s->attached || (s->dead && s->depth == 0) || s->transparent || ! s->blocked[up] || s->paced[up] ||
+            ! tunnelReceiverPayloadPending(path[k], m->line, up))
+            continue;
+        if (! s->settling[up] || outputIsRefused(s->wait_companion, s->wait_up, route | bit))
+            return true;
+    }
+    return false;
+}
+
+static void block(slot_t *s, bool up, bool paced)
+{
+    dropPace(s, up);
+    s->blocked[up] = s->ever_blocked[up] = true;
+    ++stat_blocks;
+    if (paced && ! quiescing && chance(70) && paceBehindOutput(s, up))
+        return;
+    /* A paced receiver promises to continue without any other event. */
+    if (paced && ! quiescing && wloopDefer(env.loop, &s->pace_wake[up], up ? onPaceWakeUp : onPaceWakeDown, s))
+    {
+        s->paced[up] = true;
+        ++paced_slots;
+        ++stat_paced;
+        tunnelPacePayload(path[s->index], s->m->line, up, NULL);
+    }
+    else
+        up ? tunnelBlockUpstreamPayload(path[s->index], s->m->line)
+           : tunnelBlockDownstreamPayload(path[s->index], s->m->line);
+}
+
 /* I5: every attached protocol slot is cleaned exactly once, by cleanup or Finish. */
 static void retire(slot_t *s, bool transparent)
 {
     dropWait(s);
+    dropPace(s, true);
+    dropPace(s, false);
     twfRequire(s->cleanups == 0, "I5: a slot was cleaned twice");
     ++s->cleanups;
     lineZeroState(lineGetState(s->m->line, path[s->index]), path[s->index]->lstate_size);
@@ -291,6 +411,9 @@ static void onDecision(void *userdata)
     twfRequire(tunnelDispatchCanStartBatch(l), "I7: a decision cannot start a batch");
     if (kind == kWaitPayload)
         twfRequire(! tunnelPayloadPending(l, s->wait_up), "I7: decision ran before the payload settled");
+    if (kind == kWaitRefusal)
+        twfRequire(! tunnelPayloadPending(l, s->wait_up) || outputIsRefused(s->m, s->wait_up, 0),
+                   "I7: a closing producer stopped waiting for a receiver that only paces itself");
     if (kind == kWaitReceiver)
         twfRequire(! tunnelReceiverPayloadPending(path[s->index], l, s->wait_up), "I7: decision ran before own input");
     s->wait_kind = kWaitNone;
@@ -309,7 +432,7 @@ static void registerWait(slot_t *s)
     bool       ok     = false;
     s->wait_up        = up;
     s->wait_companion = NULL;
-    switch (1 + rnd(5))
+    switch (1 + rnd(6))
     {
     case kWaitFeedback:
         s->wait_kind = kWaitFeedback;
@@ -338,6 +461,10 @@ static void registerWait(slot_t *s)
             return;
         s->wait_kind = kWaitNeighbor;
         ok           = tunnelAfterNeighborGateClears(t, l, up, &s->wait, onDecision, s);
+        break;
+    case kWaitRefusal:
+        s->wait_kind = kWaitRefusal;
+        ok           = tunnelAfterPayloadOrRefusal(l, up, &s->wait, onDecision, s);
         break;
     }
     if (! ok)
@@ -464,17 +591,10 @@ static void act(int index, model_t *here, bool in_frame, bool frame_up, bool fin
         case 10:
         case 11:
             /* Only the receiver operates its block, in its own frame or as a root. */
-            s->blocked[up] = ! s->blocked[up];
-            if (s->blocked[up])
-            {
-                s->ever_blocked[up] = true;
-                ++stat_blocks;
-                up ? tunnelBlockUpstreamPayload(path[index], m->line)
-                   : tunnelBlockDownstreamPayload(path[index], m->line);
-            }
+            if (! s->blocked[up] || chance(20))
+                block(s, up, chance(50));
             else
-                up ? tunnelUnblockUpstreamPayload(path[index], m->line)
-                   : tunnelUnblockDownstreamPayload(path[index], m->line);
+                unblock(s, up);
             break;
         case 12:
             if (! s->next_init && index + 1 < kTunnels && m->slot[index + 1].inits == 0)
@@ -648,6 +768,13 @@ static void onFinish(tunnel_t *t, line_t *l, bool up)
           l->pending_init != NULL);
     twfRequire(++s->finishes == 1, "I5: Finish delivered twice");
     twfRequire(m->closing || l->aborting || quiescing, "I5: Finish without a close");
+    twfRequire(! s->paced[up] || l->aborting || quiescing, "I4: Finish overtook input which a paced receiver holds");
+    if (s->settling[up] && ! l->aborting && ! quiescing)
+    {
+        twfRequire(outputIsRefused(s->wait_companion, s->wait_up, 0),
+                   "I4: Finish overtook input which waits for output that still moves");
+        ++stat_refused;
+    }
     ++stat_finishes;
     /* I4: accepted input toward a live, unblocked receiver precedes Finish. */
     if (! l->aborting && ! quiescing && ! s->blocked[up])
@@ -727,7 +854,7 @@ static void releaseDeadLines(void)
 static void settle(void)
 {
     unsigned turns = 0;
-    while (! dispatcherIdle())
+    while (! dispatcherIdle() || (paced_slots != 0 && ! quiescing))
     {
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(++turns < kSettleCap, "I9: the dispatcher never became idle (lost wake or livelock)");
@@ -767,6 +894,9 @@ static void checkQuiet(void)
             twfRequire(tunnelFeedbackPending(&s->wait), "I7: a decision vanished without running");
             const bool unsettled =
                 (s->wait_kind == kWaitPayload && tunnelPayloadPending(l, s->wait_up)) ||
+                (s->wait_kind == kWaitOutput && tunnelPayloadPending(s->wait_companion->line, s->wait_up)) ||
+                (s->wait_kind == kWaitRefusal && tunnelPayloadPending(l, s->wait_up) &&
+                 ! outputIsRefused(m, s->wait_up, 0)) ||
                 (s->wait_kind == kWaitReceiver && tunnelReceiverPayloadPending(path[k], l, s->wait_up)) ||
                 (s->wait_kind == kWaitNeighbor && tunnelNeighborPayloadBlocked(path[k], l, s->wait_up));
             if (! unsettled)
@@ -798,9 +928,7 @@ static void unblockAll(void)
                 slot_t *s = &lines[i].slot[k];
                 if (lines[i].line == NULL || ! s->blocked[up] || ! actingAllowed(s, false))
                     continue;
-                s->blocked[up] = false;
-                up ? tunnelUnblockUpstreamPayload(path[k], lines[i].line)
-                   : tunnelUnblockDownstreamPayload(path[k], lines[i].line);
+                unblock(s, up);
             }
 }
 
@@ -929,9 +1057,12 @@ int main(int argc, char **argv)
     }
     tunnel_t       *nodes[] = {path[3], path[0], path[5], path[1], path[4], path[2]};
     tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    /* A circle of paced receivers with a closing producer behind it. */
+    run(100879);
     for (uint64_t i = 0; i < runs; ++i)
         run(first + i);
     printf("runs %llu lines %llu payloads %llu queued %llu closes %llu finishes %llu transparent %llu blocks %llu "
+           "paced %llu settling %llu past a refusal %llu "
            "decisions %llu aborts %llu\n",
            (unsigned long long) runs,
            (unsigned long long) stat_lines,
@@ -941,6 +1072,9 @@ int main(int argc, char **argv)
            (unsigned long long) stat_finishes,
            (unsigned long long) stat_transparent,
            (unsigned long long) stat_blocks,
+           (unsigned long long) stat_paced,
+           (unsigned long long) stat_settling,
+           (unsigned long long) stat_refused,
            (unsigned long long) stat_waits,
            (unsigned long long) stat_aborts);
     twfChainDestroy(chain);

@@ -414,7 +414,7 @@ MANIFEST = [
      "dispatch must release a temporary hold and preserve the worker packet line's chain hold"),
     ("ww/net/tunnel_dispatch.c", "bypassPacket", 1, "LOGF",
      "physical bypass is restricted to worker packet lines"),
-    ("ww/net/tunnel_dispatch.c", "blockPayload", 1, "LOGF",
+    ("ww/net/tunnel_dispatch.c", "setPayloadGate", 1, "LOGF",
      "a shared packet line cannot park a peer's payload or enter normal overflow cleanup"),
     ("ww/net/tunnel_dispatch.c", "invokeFlow", 1, "LOGF",
      "a dispatch entry must name a valid flow event"),

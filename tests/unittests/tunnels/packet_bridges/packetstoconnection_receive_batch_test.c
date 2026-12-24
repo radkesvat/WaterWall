@@ -40,6 +40,9 @@ typedef struct fixture_s
     uint16_t                  last_window;
     uint32_t                  last_ack;
     bool                      record_credit_output;
+    unsigned                  paced_turns; // Payloads after which the service holds its input for a turn.
+    bool                      refuse_after_pace;
+    wloop_deferred_t          pace_wake;
 } fixture_t;
 
 typedef struct queued_task_s
@@ -247,6 +250,28 @@ static void onInit(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l, NULL);
 }
 
+static void endPace(void *userdata)
+{
+    fixture_t *f = userdata;
+    if (f->refuse_after_pace)
+    {
+        f->submitted = f->delivered; // Only a Resume could deliver the rest.
+        tunnelBlockUpstreamPayload(f->next, f->line);
+    }
+    else
+        tunnelUnblockUpstreamPayload(f->next, f->line);
+}
+
+/* Hold input as a decoder does which yields between two quanta. */
+static void paceService(fixture_t *f)
+{
+    if (f->paced_turns == 0)
+        return;
+    --f->paced_turns;
+    tunnelPacePayload(f->next, f->line, true, NULL);
+    twfRequire(wloopDefer(f->env.loop, &f->pace_wake, endPace, f), "service could not schedule its next turn");
+}
+
 static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard        t;
@@ -275,6 +300,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelPrevDownstreamPause(t, l);
     if (fixture->close_on_payload)
         tunnelCloseFrom(t, l, NULL);
+    paceService(fixture);
 }
 
 static void onWritePause(tunnel_t *t, line_t *l)
@@ -580,10 +606,26 @@ static void deliverAndClose(wevent_t *event)
     runTask();
 }
 
-static void caseWindowAndFin(bool blocked, bool paused)
+typedef enum
 {
-    twfSetCase(paused ? "PTC delivers acknowledged bytes before peer FIN through Pause"
-                      : "PTC delivers ready receive pieces before peer FIN and cancels blocked data");
+    kFinReady,
+    kFinPaused,
+    kFinBlocked,
+    kFinPaced,        // The service holds its input for one turn after each piece.
+    kFinPacedRefused, // It refuses the input at the end of its first turn.
+    kFinModes
+} fin_mode_t;
+
+static void caseWindowAndFin(fin_mode_t mode)
+{
+    static const char *const names[] = {"PTC delivers ready receive pieces before peer FIN",
+                                        "PTC delivers acknowledged bytes before peer FIN through Pause",
+                                        "PTC cancels blocked data at peer FIN",
+                                        "PTC keeps peer FIN behind a service that only paces itself",
+                                        "PTC closes once a paced service refuses its input"};
+    const bool               blocked = mode == kFinBlocked;
+    const bool               paused  = mode == kFinPaused;
+    twfSetCase(names[mode]);
     fixture_t f;
     setup(&f);
     ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
@@ -592,6 +634,9 @@ static void caseWindowAndFin(bool blocked, bool paused)
         tunnelBlockUpstreamPayload(f.next, f.line);
     if (paused)
         pauseService(&f);
+    f.paced_turns       = mode == kFinPaced ? 4 : mode == kFinPacedRefused ? 1 : 0;
+    f.refuse_after_pace = mode == kFinPacedRefused;
+    paceService(&f);
     for (unsigned i = 0; i < TCP_WND / 8192; ++i)
         submit(8192);
     ww_lwip_engine_t *previous;
@@ -604,9 +649,9 @@ static void caseWindowAndFin(bool blocked, bool paused)
     wevent_t wake = {.cb = deliverAndClose};
     lineRef(f.line);
     twfRequire(wloopPostEvent(f.env.loop, &wake), "receive and FIN wake submission failed");
-    for (unsigned i = 0; i < 4 && lineIsAlive(f.line); ++i)
+    for (unsigned i = 0; i < 16 && lineIsAlive(f.line); ++i)
         discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.delivered == f.submitted,
+    twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.delivered == f.submitted && f.paced_turns == 0,
                "PTC waited for another input or lost ready bytes before FIN");
     lineUnref(f.line);
     f.line = NULL;
@@ -981,9 +1026,8 @@ int main(void)
     caseDeferredReceiveCreditAcks(true, false);
     caseDeferredReceiveCreditAcks(false, true);
     caseDeferredReceiveCreditAcks(true, true);
-    caseWindowAndFin(false, false);
-    caseWindowAndFin(false, true);
-    caseWindowAndFin(true, false);
+    for (unsigned mode = 0; mode < kFinModes; ++mode)
+        caseWindowAndFin((fin_mode_t) mode);
     caseReentryAndFin();
     caseDetachedReceiveCredit(false, false);
     caseDetachedReceiveCredit(true, false);

@@ -2238,6 +2238,8 @@ int main(void)
     caseBlockedReplay(&env);
     caseReblockAcrossYield(&env);
     caseSerialGates(&env);
+    casePacedReceiver();
+    casePacedRoute();
     caseQueuedHandoff();
     caseQueuedFinish(&env);
     caseDeferredPredecessor(&env);

@@ -1817,7 +1817,7 @@ static void testUdpParserTurns(void)
                "selected Pause loss exposed data or reflected Finish");
     end();
 
-    twfSetCase("owner close and worker Stop cancel retained UDP input");
+    twfSetCase("owner close follows retained UDP input and worker Stop cancels it");
     for (unsigned stop = 0; stop < 2; ++stop)
     {
         begin(false, false, 128);
@@ -1838,8 +1838,9 @@ static void testUdpParserTurns(void)
             tunnelCloseFrom(f.prev, f.line, NULL);
             drainWorker();
         }
-        twfRequire(! lineIsAlive(f.line) && ! wloopDeferPending(&ls->input_wake) && f.calls_up <= 64,
-                   "shutdown continued parsing or leaked a carrier");
+        twfRequire(! lineIsAlive(f.line) && ! wloopDeferPending(&ls->input_wake) &&
+                       (stop ? f.calls_up <= 64 : f.calls_up == 4096),
+                   "close lost admitted datagrams, or shutdown continued parsing or leaked a carrier");
         end();
     }
     memoryFree(wire);

@@ -130,8 +130,8 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             {
                 /* Leave later input in the queue, where the line's allowance slows its
-                 * producer. The record queue would fill up and close the line. */
-                tunnelBlockUpstreamPayload(t, l);
+                 * producer. Finish waits there too, behind records the wire already sent. */
+                tunnelPacePayload(t, l, true, &ls->input_ready);
                 return true;
             }
             vmessserverReason(ls, kVmessServerReasonAdmission);

@@ -93,8 +93,8 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
                 return false;
             }
             /* Leave later input in the queue, where the line's allowance slows its
-             * producer. The reader would fill up and close the line. */
-            tunnelBlockUpstreamPayload(t, l);
+             * producer. Finish waits there too, behind datagrams the wire already sent. */
+            tunnelPacePayload(t, l, true, &ls->input_ready);
             return true;
         }
         sbuf_t *packet = vlessTakeUdpPacket(&ls->reader);

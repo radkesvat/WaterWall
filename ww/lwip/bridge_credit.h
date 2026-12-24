@@ -98,9 +98,10 @@ static inline bool wwLwipBridgeContinueReceive(ww_lwip_bridge_credit_t *credit, 
                                                bool upstream, bool paused, LineTaskFnWithBuf deliver,
                                                LineTaskFnNoBuf finish)
 {
-    if (credit->tail != NULL &&
-        (credit->finishing ? ! tunnelPayloadPending(line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream)
-                           : ! paused))
+    /* A receiver that paces itself takes the rest in its next turns. */
+    const bool refused = credit->finishing && credit->tail != NULL && tunnelNeighborPayloadRefused(t, line, upstream);
+    assert(! credit->finishing || credit->tail == NULL || refused || ! tunnelPayloadPending(line, upstream));
+    if (credit->tail != NULL && (credit->finishing ? ! refused : ! paused))
     {
         sbuf_t *buf  = credit->tail;
         credit->tail = NULL;
@@ -122,7 +123,7 @@ static inline void wwLwipBridgeAwaitFeedback(ww_lwip_bridge_credit_t *credit, li
 {
     if (credit->finishing)
     {
-        const bool admitted = tunnelAfterFeedback(line, &credit->delivery, settle, owner);
+        const bool admitted = tunnelAfterPayloadOrRefusal(line, upstream, &credit->delivery, settle, owner);
         discard    admitted;
     }
     else if (credit->pending != 0 || paused != 0 || credit->tail != NULL)
