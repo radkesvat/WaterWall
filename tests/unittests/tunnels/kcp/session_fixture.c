@@ -1407,6 +1407,35 @@ static void caseZeroWindowReopen(bool fec)
             "reopened-window transfer did not complete reliable CLOSE");
     teardown();
 }
+/* The peer keeps sending while the service holds its input. Datagrams past the
+ * retained-input limit are lost like any other packet, not fatal. */
+static void caseSlowServiceKeepsSession(bool fec)
+{
+    testCaseSet("a slow service loses datagrams past the input limit but keeps its session");
+    enum
+    {
+        kTransferBytes = 8 * 1024 * 1024
+    };
+    fixture_t fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    tunnelBlockUpstreamPayload(fixture.service, ep->service);
+    for (unsigned sent = 0; sent < kTransferBytes; sent += 65536)
+        sendBytes(ep, 0, 65536);
+    pump(1000);
+    refreshSessions();
+    require(ep->received[0] < kTransferBytes && ep->service_finishes == 0 && lineIsAlive(ep->service) &&
+                kcpSessionIsAlive(ep->client_session) && kcpSessionIsAlive(ep->server_session),
+            "input which the service had yet to read ended the session");
+    tunnelUnblockUpstreamPayload(fixture.service, ep->service);
+    pump(4000);
+    require(ep->received[0] == kTransferBytes, "retransmission did not recover the lost datagrams");
+    closeApp(ep);
+    pump(200);
+    require(ep->service_finishes == 1, "recovered transfer did not close");
+    teardown();
+}
 static void caseHandshakeLoss(bool fec, unsigned kind, bool direct)
 {
     testCaseSet("handshake packet loss and duplicate confirmation");
@@ -2744,6 +2773,7 @@ int kcpSessionCases(const char *selection)
             caseLargeFlight(fec != 0, false);
             caseLargeFlight(fec != 0, true);
             caseZeroWindowReopen(fec != 0);
+            caseSlowServiceKeepsSession(fec != 0);
             caseKeepaliveTimer(fec != 0);
             caseAckBatchKeepalive(fec != 0, 0);
             caseAckBatchKeepalive(fec != 0, 32);

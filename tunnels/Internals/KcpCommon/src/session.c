@@ -924,15 +924,21 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
         if (wire && s->driving)
             buffer = kcpCompactWireInput(s->config.pool, buffer);
         kcp_work_t event = {.buffer = buffer, .wire = wire};
-        if (! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
+        const bool admitted = bufferbudgetTryReserve(&s->budget, buffer, &event.reservation);
+        if (UNLIKELY(! admitted) && wire)
+        {
+            /* Lose this datagram as a full socket buffer would. The peer sends
+             * it again. A slow application must not end its own session. */
+            bufferpoolReuseBuffer(s->config.pool, buffer);
+        }
+        else if (UNLIKELY(! admitted))
         {
             const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
             const buffer_budget_cost_t limits = bufferbudgetGetLimits(&s->budget);
-            LOGW("Kcp%s: closing session: %s input retention admission refused "
+            LOGW("Kcp%s: closing session: nested application input retention admission refused "
                  "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, retained_charge_bytes=%zu, "
                  "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
                  s->client ? "Client" : "Server",
-                 wire ? "carrier" : "nested application",
                  used.bytes,
                  sbufGetLength(buffer),
                  limits.bytes,
