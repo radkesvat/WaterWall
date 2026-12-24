@@ -1519,10 +1519,27 @@ static void testFallbackReceiverPressure(void)
     }
 }
 
+enum
+{
+    kFillBody = 0x4000
+};
+
+/* Whole datagrams of 16 KiB, at least the requested number of bytes. */
+static uint32_t fillFrames(uint8_t *data, uint32_t bytes)
+{
+    uint32_t length = 0;
+    for (; length < bytes; length += 2 + kFillBody)
+    {
+        data[length]     = (uint8_t) (kFillBody >> 8);
+        data[length + 1] = 0;
+    }
+    return length;
+}
+
 static void testLimits(void)
 {
     twfSetCase("transactional byte/charge budgets and parser settlement");
-    uint8_t *data = memoryAllocateZero(kVlessServerMaxBufferedBytes + 512);
+    uint8_t *data = memoryAllocateZero(kVlessServerMaxBufferedBytes + kFillBody + 512);
     for (unsigned direction = 0; direction < 2; ++direction)
         for (unsigned entries = 0; entries < 2; ++entries)
         {
@@ -1583,18 +1600,41 @@ static void testLimits(void)
     begin(false, false, 128);
     startUdp();
     vlessserver_lstate_t *ls = lineGetState(f.line, f.t);
-    /* Yield a real UDP batch with a one-byte suffix, then fill it. */
-    memoryZero(data, kVlessServerMaxBufferedBytes);
+    /* Yield a real UDP batch with a one-byte suffix. Later input waits in
+     * the queue, where its producer can see it, and leaves the parser alone. */
+    memoryZero(data, kVlessServerMaxBufferedBytes + 1);
     tunnelUpstreamPayload(f.t, f.line, bytes(data, 2 * kVlessUdpBurst + 1, false, 320));
     twfRequire(wloopDeferPending(&ls->input_wake) && bufferreaderLength(&ls->reader) == 1,
                "expected a one-byte suffix after UDP yield");
-    tunnelUpstreamPayload(f.t, f.line, bytes(data, kVlessServerMaxBufferedBytes - 1, false, 320));
-    twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == kVlessServerMaxBufferedBytes,
-               "parser equality rejected");
-    tunnelUpstreamPayload(f.t, f.line, bytes(data, 1, false, 320));
+    /* The first byte completes an empty frame. */
+    uint32_t length = 1 + fillFrames(data + 1, kTunnelPayloadHandoffBytes);
+    tunnelUpstreamPayload(f.t, f.line, bytes(data, length, false, 320));
+    twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == 1 && tunnelPayloadShouldYield(f.line, true),
+               "a yielding parser hid its backlog from the producer");
     drainWorker();
-    twfRequire(! lineIsAlive(f.line), "parser overflow accepted");
+    twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == 0 &&
+                   f.up_len == length - 1 - 2 * ((length - 1) / (2 + kFillBody)) &&
+                   ! tunnelPayloadShouldYield(f.line, true),
+               "input held during a parser turn was lost");
     end();
+    /* One turn of empty frames, then more input than another turn takes. */
+    memoryZero(data, 2 * kVlessUdpBurst);
+    discard fillFrames(data + 2 * kVlessUdpBurst, kVlessServerMaxBufferedBytes);
+    for (unsigned extra = 0; extra < 2; ++extra)
+    {
+        begin(false, false, 128);
+        startUdp();
+        ls = lineGetState(f.line, f.t);
+        tunnelUpstreamPayload(f.t, f.line, bytes(data, kVlessServerMaxBufferedBytes + extra, false, 320));
+        if (extra)
+            twfRequire(! lineIsAlive(f.line), "parser overflow accepted");
+        else
+            twfRequire(lineIsAlive(f.line) &&
+                           bufferreaderLength(&ls->reader) == kVlessServerMaxBufferedBytes - 2 * kVlessUdpBurst,
+                       "parser equality rejected");
+        drainWorker();
+        end();
+    }
     begin(false, false, 128);
     unsigned n = request(data, 0, false);
     tunnelUpstreamPayload(f.t, f.line, bytes(data, 17, true, 320));

@@ -1895,14 +1895,26 @@ static void testRetentionAndIndependentDelay(void)
     trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
     twfRequire(wloopDeferPending(&ls->input_wake) && bufferreaderLength(&ls->reader) == suffix,
                "worker yield failed to preserve the next full datagram");
-    tunnelUpstreamPayload(f.t, f.line, bytes(wire, kTrojanServerMaxWireBytes - suffix, false, 320));
-    twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == kTrojanServerMaxWireBytes,
-               "exact wire budget was not charged while waiting for the worker");
-    tunnelUpstreamPayload(f.t, f.line, bytes("x", 1, false, 320));
-    drainWorker();
-    twfRequire(! lineIsAlive(f.line) && ! wloopDeferPending(&ls->input_wake),
-               "wire overflow left a parser wake or reopened the association");
+    /* Later input waits in the queue, where its producer can see it. */
+    tunnelUpstreamPayload(f.t, f.line, bytes(wire, kTunnelPayloadHandoffBytes, false, 320));
+    twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == suffix &&
+                   tunnelPayloadShouldYield(f.line, true),
+               "a yielding parser hid its backlog from the producer");
     end();
+    for (unsigned extra = 0; extra < 2; ++extra)
+    {
+        begin(false, false, 128);
+        startUdp();
+        ls = lineGetState(f.line, f.t);
+        tunnelUpstreamPayload(f.t, f.line, bytes(wire, kTrojanServerMaxWireBytes + extra, false, 320));
+        if (extra)
+            twfRequire(! lineIsAlive(f.line) && ! wloopDeferPending(&ls->input_wake),
+                       "wire overflow left a parser wake or reopened the association");
+        else
+            twfRequire(lineIsAlive(f.line) && bufferreaderLength(&ls->reader) == kTrojanServerMaxWireBytes - n,
+                       "exact wire budget was refused");
+        end();
+    }
 
     twfSetCase("coalesced 2 MiB TCP body precedes input queued during Init or Est");
     for (unsigned boundary = 1; boundary <= 2; ++boundary)

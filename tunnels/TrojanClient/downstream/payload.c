@@ -58,7 +58,11 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
                 trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
                 return;
             }
-            break;
+            /* Leave later input in the queue, where the line's allowance slows its
+             * producer. The reader would fill up and close the line. */
+            tunnelBlockDownstreamPayload(t, l);
+            settleUdpInput(ls);
+            return;
         }
         const socks_address_result_t header = trojanclientReadUdpHeader(ls);
         if (UNLIKELY(header == kSocksAddressInvalid))
@@ -74,6 +78,7 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
         if (independent && tunnelLinkedDeliveryPending(l, application, false))
             remaining = 0;
     }
+    tunnelUnblockDownstreamPayload(t, l);
     settleUdpInput(ls);
 }
 

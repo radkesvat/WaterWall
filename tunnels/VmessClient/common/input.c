@@ -106,6 +106,9 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             {
                 if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                     goto close;
+                /* Leave later input in the queue, where the line's allowance slows its
+                 * producer. The record queue would fill up and close the line. */
+                tunnelBlockDownstreamPayload(t, l);
                 return;
             }
             --remaining;
@@ -114,7 +117,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         {
             sbuf_t *out = receiveHead(ls);
             if (out == NULL)
-                return;
+                goto drained;
             ls->receive_head = NULL;
             bufferbudgetReservationRelease(&ls->input_reservation);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
@@ -126,7 +129,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         switch (result.status)
         {
         case kVmessRecordNeedMore:
-            return;
+            goto drained;
         case kVmessRecordLengthError:
             vmessclientSetReason(ls, kVmessClientReasonLengthFailure);
             goto close;
@@ -183,6 +186,9 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             goto close;
         }
     }
+drained:
+    tunnelUnblockDownstreamPayload(t, l);
+    return;
 close:
     vmessclientCloseLine(t, l, kVmessClientCloseInternal);
 }
