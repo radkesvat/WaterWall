@@ -152,6 +152,37 @@ static void testBestFitQuery(void)
     }
 }
 
+static void testShortCompaction(void)
+{
+    master_pool_t *masters[3];
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        masters[i] = masterpoolCreateWithCapacity(8);
+    buffer_pool_t *pool = bufferpoolCreate(masters[0], masters[1], masters[2], 2, 8192, 65536, 1024, 8192, 8192);
+    require(pool != NULL, "compaction pool construction failed");
+    /* A chain gives every tier the same padding. */
+    bufferpoolUpdateAllocationPaddings(pool, 64, 64, 64, 64);
+    sbuf_t *record = bufferpoolGetBestFit(pool, 4096, 64);
+    sbufSetLength(record, 3);
+    memoryCopy(sbufGetMutablePtr(record), "abc", 3);
+    const size_t charge = sbufGetQueueCharge(record);
+    record              = bufferpoolCompactShort(pool, record);
+    require(sbufGetLength(record) == 3 && memcmp(sbufGetRawPtr(record), "abc", 3) == 0 &&
+                sbufGetQueueCharge(record) < charge && sbufGetInitialHeadroom(record) >= 64,
+            "compaction changed a short payload, lost its headroom or kept the large allocation");
+    require(bufferpoolCompactShort(pool, record) == record, "compaction copied a payload that already fits");
+    bufferpoolReuseBuffer(pool, record);
+    record = bufferpoolGetBestFit(pool, 4096, 64);
+    sbufSetLength(record, 4096);
+    require(bufferpoolCompactShort(pool, record) == record, "compaction copied a long payload");
+    bufferpoolReuseBuffer(pool, record);
+    bufferpoolDestroy(pool);
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+    {
+        masterpoolMakeEmpty(masters[i]);
+        masterpoolDestroy(masters[i]);
+    }
+}
+
 static void testMediumPoolGeometry(uint32_t large_size, uint32_t medium_size)
 {
     master_pool_t *masters[4];
@@ -490,6 +521,7 @@ int main(void)
     testDevicePoolGeometry();
     testIndependentSizing();
     testBestFitQuery();
+    testShortCompaction();
     testLowProfilePoolWidths();
     testWorkerCacheRetention();
     const uint32_t profiles[] = {kRamProfileS1Memory,

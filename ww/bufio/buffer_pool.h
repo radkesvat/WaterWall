@@ -220,3 +220,28 @@ WW_MUST_USE sbuf_t *sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sb
  * @return A pointer to the duplicated buffer.
  */
 sbuf_t *sbufDuplicateByPool(buffer_pool_t *pool, const sbuf_t *b);
+
+/** Move a short payload out of a buffer that was sized for the largest one.
+ * A decoder has to offer room for a whole record before it knows the length.
+ * Queues charge the allocation, so a few hundred short records would use the
+ * allowance of a line. Takes the buffer and returns it or its replacement. */
+static inline sbuf_t *bufferpoolCompactShort(buffer_pool_t *pool, sbuf_t *buf)
+{
+    enum
+    {
+        kShortPayload = 2048 // Above this the copy costs more than the space.
+    };
+    const uint32_t length = sbufGetLength(buf);
+    if (length > kShortPayload || sbufIsSplice(buf))
+        return buf;
+    sbuf_t *small = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    if (sbufGetQueueCharge(small) >= sbufGetQueueCharge(buf))
+    {
+        bufferpoolReuseBuffer(pool, small);
+        return buf;
+    }
+    sbufSetLength(small, length);
+    memoryCopy(sbufGetMutablePtr(small), sbufGetRawPtr(buf), length);
+    bufferpoolReuseBuffer(pool, buf);
+    return small;
+}
