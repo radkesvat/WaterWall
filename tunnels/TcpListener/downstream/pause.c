@@ -7,11 +7,8 @@ void tcplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l)
     if (! lstate->read_paused)
     {
         lstate->read_paused = true;
-        if (lstate->starting)
+        if (lstate->starting || tunnelFeedbackPending(&lstate->backlog))
             return;
-        if (l->watch_eof_while_paused)
-            discard wioPauseTcpReadWatchingEOF(lstate->io);
-        else
-            wioPauseTcpRead(lstate->io);
+        tcplistenerStopRead(lstate);
     }
 }

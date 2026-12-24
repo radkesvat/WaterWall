@@ -84,6 +84,7 @@ typedef struct tcpconnector_lstate_s
     wio_t                 *io;          // IO handle for the connection (socket)
     local_idle_item_t     *idle_handle; // reference to the idle item for this connection
     tunnel_feedback_wait_t resume_feedback;
+    tunnel_feedback_wait_t backlog; // Restarts a read which this line's own queue stopped.
     bool               read_paused : 1;
 
 } tcpconnector_lstate_t;

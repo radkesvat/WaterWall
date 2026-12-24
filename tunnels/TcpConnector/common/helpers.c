@@ -58,6 +58,18 @@ void tcpconnectorOnClose(wio_t *io)
     tcpconnectorInitiateClose(ls->tunnel, l);
 }
 
+/* A receiver can work through its input more slowly than the socket delivers
+ * it, without ever asking for Pause. Stop at the common yield mark. The queue
+ * limit behind it closes the line. The consumer's Pause is a separate hold. */
+static void resumeBacklog(void *userdata)
+{
+    tcpconnector_lstate_t *ls = userdata;
+    if (ls->read_paused)
+        return;
+    tcpconnectorApplyReadPreference(ls);
+    discard wioRead(ls->io);
+}
+
 static void onRecv(wio_t *io, sbuf_t *buf)
 {
     tcpconnector_lstate_t *ls = weventGetUserdata(io);
@@ -68,7 +80,13 @@ static void onRecv(wio_t *io, sbuf_t *buf)
     tcpconnectorApplyReadPreference(ls);
     localidletableKeepIdleItemForAtleast(tcpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kReadWriteTimeoutMs);
 
+    lineRef(l);
     tunnelPrevDownstreamPayload(t, l, buf);
+    if (lineCanStartWork(l, t) && UNLIKELY(tunnelPayloadShouldYield(l, false)) &&
+        ! tunnelFeedbackPending(&ls->backlog) && tunnelAfterPayload(l, false, &ls->backlog, resumeBacklog, ls) &&
+        ! ls->read_paused)
+        wioPauseTcpRead(io);
+    lineUnref(l);
 }
 
 static void releaseWritePause(void *userdata)

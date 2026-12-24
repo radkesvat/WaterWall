@@ -8,6 +8,7 @@ void tcpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l)
     if (! lstate->read_paused)
     {
         lstate->read_paused = true;
-        wioPauseTcpRead(lstate->io);
+        if (! tunnelFeedbackPending(&lstate->backlog))
+            wioPauseTcpRead(lstate->io);
     }
 }

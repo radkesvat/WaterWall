@@ -29,6 +29,7 @@ typedef struct tcplistener_lstate_s
     local_idle_item_t *idle_handle; // reference to the idle item for this connection
 
     tunnel_feedback_wait_t feedback;
+    tunnel_feedback_wait_t backlog; // Restarts a read which this line's own queue stopped.
     bool              starting : 1;
     bool              read_paused : 1;
 
@@ -38,6 +39,14 @@ static inline void tcplistenerApplyReadPreference(const tcplistener_lstate_t *ls
 {
     if (UNLIKELY(wioIsSpliceEnabled(ls->io) && linePrefersOrdinaryReadUpstream(ls->line)))
         wioDisableSplice(ls->io);
+}
+
+static inline void tcplistenerStopRead(const tcplistener_lstate_t *ls)
+{
+    if (ls->line->watch_eof_while_paused)
+        discard wioPauseTcpReadWatchingEOF(ls->io);
+    else
+        wioPauseTcpRead(ls->io);
 }
 
 enum
