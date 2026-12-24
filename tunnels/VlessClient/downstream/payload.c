@@ -89,7 +89,12 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
              tunnelPayloadBatchShouldYield(application, false, kVlessUdpBurst)))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            {
+                /* Leave later input in the queue, where the line's allowance slows its
+                 * producer. The reader would fill up and close the line. */
+                tunnelBlockDownstreamPayload(t, l);
                 return true;
+            }
             vlessclientCloseLine(t, l, kVlessClientCloseInternal);
             return false;
         }
@@ -101,6 +106,7 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
         if (independent && tunnelLinkedDeliveryPending(l, application, false))
             remaining = 0;
     }
+    tunnelUnblockDownstreamPayload(t, l);
     return true;
 }
 

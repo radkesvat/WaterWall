@@ -51,7 +51,12 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
         {
             if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge) &&
                 wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            {
+                /* Leave later input in the queue, where the line's allowance slows its
+                 * producer. Finish waits there too, behind datagrams the wire already sent. */
+                tunnelPacePayload(t, l, true, &ls->input_ready);
                 return true;
+            }
             trojanserverCloseLineBidirectional(t, l);
             return false;
         }
@@ -70,6 +75,7 @@ static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bo
             remaining = 0;
         }
     }
+    tunnelUnblockUpstreamPayload(t, l);
     return true;
 }
 

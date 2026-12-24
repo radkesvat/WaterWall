@@ -3,7 +3,7 @@
  * Cases: runCapacityCase, runWriteCompletionCase, runActiveWriteChargeCase, runQueuedWriteFailureCase,
  * runCloseDiscardBudgetCase, runCloseDiscardFlushCase, runCloseLingerUncappedCase, runLateInitCase,
  * runResolverPreEstCase, runAcceptedInitPauseCase, runDirectionalPair, runReadPreferenceCase,
- * runConnectorGreetingCase. Remaining scenario calls are explicit in main.
+ * runConnectorGreetingCase, runInputBacklogCase. Remaining scenario calls are explicit in main.
  * CTest: waterwall.tcpconnector_pause_close_unit; waterwall.tcplistener_pause_close_unit
  * Loopback: waterwall.tcpconnector_paused_eof; waterwall.tcplistener_paused_eof
  * Organization: One source is compiled separately for TcpListener and TcpConnector. The shared
@@ -2845,6 +2845,110 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
 }
 #endif
 
+static size_t backlog_received;
+
+static void backlogPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    twfRequire(t == neighbor && line == progress_fixture->line, "backlog input reached the wrong line");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    for (uint32_t i = 0; i < sbufGetLength(buf); ++i, ++backlog_received)
+        twfRequire(bytes[i] == closeLoopbackByte(backlog_received), "backlog changed the input stream");
+    lineReuseBuffer(line, buf);
+}
+
+static void holdInput(line_t *line, bool blocked)
+{
+#ifdef TCP_PAUSE_TEST_LISTENER
+    blocked ? tunnelBlockUpstreamPayload(neighbor, line) : tunnelUnblockUpstreamPayload(neighbor, line);
+#else
+    blocked ? tunnelBlockDownstreamPayload(neighbor, line) : tunnelUnblockDownstreamPayload(neighbor, line);
+#endif
+}
+
+/* The neighbor works through accepted input without asking for Pause. The peer
+ * offers several times the line's queue limit, which would close the line. */
+static void runInputBacklogCase(bool pause_during_backlog)
+{
+    twfSetCase(pause_during_backlog ? "a consumer Pause outlives the adapter's own backlog stop"
+                                    : "the adapter stops reading at the common yield mark");
+    enum
+    {
+        kOfferedBytes = 6U << 20
+    };
+    tcp_progress_fixture_t fixture;
+    progressSetup(&fixture, false);
+    backlog_received = 0;
+#ifdef TCP_PAUSE_TEST_LISTENER
+    const bool upstream  = true;
+    neighbor->fnPayloadU = backlogPayload;
+    twfRequire(wioRead(fixture.io) == 0, "could not start listener reads");
+#else
+    const bool upstream  = false;
+    neighbor->fnPayloadD = backlogPayload;
+    wioSetCallBackConnect(fixture.io, tcpconnectorOnOutBoundConnected);
+    wioConnectCallBack(fixture.io);
+#endif
+    holdInput(fixture.line, true);
+    uint8_t *stream = memoryAllocate(kOfferedBytes);
+    for (size_t i = 0; i < kOfferedBytes; ++i)
+        stream[i] = closeLoopbackByte(i);
+
+    size_t offered = 0;
+    for (unsigned idle = 0; idle < 64;)
+    {
+        const ssize_t sent = send(fixture.peer, stream + offered, min(kOfferedBytes - offered, (size_t) 65536), 0);
+        idle               = sent > 0 ? 0 : idle + 1;
+        offered += sent > 0 ? (size_t) sent : 0;
+        discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(lineIsAlive(fixture.line) && ! fixture.line->aborting,
+                   "input which the neighbor had yet to process closed the line");
+    }
+    twfRequire(offered < kOfferedBytes && ! (fixture.io->events & WW_READ), "the adapter never stopped reading");
+    twfRequire(backlog_received == 0 && tunnelPayloadShouldYield(fixture.line, upstream),
+               "the adapter stopped before the common yield mark");
+
+    if (pause_during_backlog)
+    {
+        pauseAdapter(fixture.line);
+        holdInput(fixture.line, false);
+        for (unsigned i = 0; i < 64; ++i)
+            discard wloopProcessEvents(fixture.env.loop, 0);
+        twfRequire(backlog_received > 0 && ! (fixture.io->events & WW_READ),
+                   "the end of the backlog overrode the consumer's Pause");
+#ifdef TCP_PAUSE_TEST_LISTENER
+        tunnelPrevDownstreamResume(neighbor, fixture.line);
+#else
+        tunnelNextUpstreamResume(neighbor, fixture.line);
+#endif
+    }
+    else
+    {
+        pauseAdapter(fixture.line);
+#ifdef TCP_PAUSE_TEST_LISTENER
+        tunnelPrevDownstreamResume(neighbor, fixture.line);
+#else
+        tunnelNextUpstreamResume(neighbor, fixture.line);
+#endif
+        twfRequire(! (fixture.io->events & WW_READ), "a consumer Resume overrode the backlog stop");
+        holdInput(fixture.line, false);
+    }
+    for (unsigned idle = 0; idle < 64;)
+    {
+        const size_t  before = backlog_received;
+        const ssize_t sent =
+            offered == kOfferedBytes
+                ? 0
+                : send(fixture.peer, stream + offered, min(kOfferedBytes - offered, (size_t) 65536), 0);
+        offered += sent > 0 ? (size_t) sent : 0;
+        discard wloopProcessEvents(fixture.env.loop, 0);
+        idle = sent > 0 || backlog_received != before ? 0 : idle + 1;
+    }
+    memoryFree(stream);
+    twfRequire(offered == kOfferedBytes && backlog_received == kOfferedBytes,
+               "reads did not restart after the backlog");
+    progressTeardown(&fixture);
+}
+
 #if WW_HAVE_SPLICE
 static unsigned preference_reads;
 
@@ -3016,6 +3120,8 @@ int main(int argc, char **argv)
     runCloseLingerUnhealthyCase(false);
     runOrdinaryCloseCase(false);
     runOrdinaryCloseCase(true);
+    runInputBacklogCase(false);
+    runInputBacklogCase(true);
 #if WW_HAVE_SPLICE
     runReadPreferenceCase();
     runPauseCase(true, true);

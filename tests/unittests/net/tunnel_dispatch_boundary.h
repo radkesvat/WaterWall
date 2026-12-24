@@ -354,7 +354,8 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
     for (unsigned n = 0; n < max(busy, quiet); n += quantum)
     {
         twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "failed to dispatch feedback burst");
-        const unsigned delivered = min(n + quantum, busy);
+        // The first exit serves one quantum. The resumed turn finishes the rest.
+        const unsigned delivered = n == 0 ? min(quantum, busy) : busy;
         const unsigned decisions = min(n + quantum, quiet);
         const unsigned closes    = mode == kCloseDuringFifo ? delivered / quantum : (mode == kCloseDuringFeedback);
         twfRequire(boundary.notifications == closes, "wrong count of inline socket notifications");
@@ -369,6 +370,50 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
     closeHere(path[kA], boundary.quiet);
     checkDeath(boundary.carrier);
     checkDeath(boundary.quiet);
+    path[kA]->fnPauseD   = recordPause;
+    path[kB]->fnPayloadU = observeUp;
+}
+
+static void queueArrivals(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    lineReuseBuffer(line, buf);
+    for (unsigned i = 0; i < boundary.submitted; ++i)
+        tunnelPrevDownstreamPause(t, line);
+}
+
+static void submitArrivals(wevent_t *ev)
+{
+    discard ev;
+    tunnelNextUpstreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
+}
+
+static void caseSustainedArrivals(twf_worker_env_t *env)
+{
+    twfSetCase("arrivals above one quantum per turn leave no growing backlog");
+    enum
+    {
+        kArrivals = 3 * kTunnelDispatchQuantum
+    };
+    events               = (twf_trace_t) {0};
+    boundary             = (boundary_trace_t) {.env = env, .submitted = kArrivals};
+    pause_count          = 0;
+    path[kA]->fnPauseD   = countPause;
+    path[kB]->fnPayloadU = queueArrivals;
+    boundary.carrier     = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], boundary.carrier);
+    for (unsigned turn = 0; turn < 32; ++turn)
+    {
+        wevent_t event = {.cb = submitArrivals};
+        twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
+                   "could not run an arrival turn");
+        twfRequire(lineRunnableEventCount(boundary.carrier) <= 2 * (kArrivals + 1),
+                   "the drain fell permanently behind a steady arrival rate");
+    }
+    while (lineRunnableEventCount(boundary.carrier) != 0)
+        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not drain the last arrivals");
+    twfRequire(pause_count == 32 * kArrivals, "sustained arrivals lost an event");
+    closeHere(path[kA], boundary.carrier);
+    checkDeath(boundary.carrier);
     path[kA]->fnPauseD   = recordPause;
     path[kB]->fnPayloadU = observeUp;
 }

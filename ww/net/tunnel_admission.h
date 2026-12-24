@@ -2,6 +2,7 @@
 
 #include "line_types.h"
 #include "shiftbuffer.h"
+#include "tunnel_feedback.h"
 
 enum
 {
@@ -44,6 +45,16 @@ tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool u
 bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
 bool tunnelFrameHasQueuedReplay(tunnel_t *self, line_t *line);
 
+/* Hold this receiver's own Payload while it works through input which it
+ * already accepted. Unlike a plain block, the receiver has armed its own
+ * wake and needs no Resume, so an ordered Finish waits for the end of the
+ * hold. The optional wait is the one the receiver uses when its output has
+ * to settle first. Finish proceeds while that output is refused, directly
+ * or behind other paced receivers, because only a Resume could end the hold.
+ * Keep the wait in place until the hold ends. Block turns the hold into a refusal and
+ * releases a waiting Finish. Unblock ends either kind. */
+void tunnelPacePayload(tunnel_t *self, line_t *line, bool upstream, const tunnel_feedback_wait_t *wait);
+
 /* In-tree owner-worker queries. Fits checks queue space without reserving
  * it or taking the buffer. Inline delivery needs no space. */
 bool tunnelPayloadFitsQueue(const line_t *line, bool upstream, const sbuf_t *buf);
@@ -51,6 +62,10 @@ bool tunnelPayloadFitsQueue(const line_t *line, bool upstream, const sbuf_t *buf
 /* Include an inline handoff to the selected neighbor. Useful when a middle
  * writer's parked input already occupies the directional allowance. */
 bool tunnelNeighborPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
+
+/* Input in this direction, or the selected neighbor before it holds any,
+ * cannot go on without a Resume. A receiver that only paces itself can. */
+bool tunnelNeighborPayloadRefused(tunnel_t *self, line_t *line, bool upstream);
 
 /* Bound the work a coalesced reader hands to a different normal line.
  * The runnable count alone cannot see a blocked delivery. Advisory only. */

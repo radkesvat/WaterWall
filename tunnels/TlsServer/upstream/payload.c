@@ -52,7 +52,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
                 bufferpoolReuseBuffer(pool, data_buf);
                 return false;
             }
-            tunnelNextUpstreamPayload(t, l, data_buf);
+            tunnelNextUpstreamPayload(t, l, bufferpoolCompactShort(pool, data_buf));
             continue;
         }
 

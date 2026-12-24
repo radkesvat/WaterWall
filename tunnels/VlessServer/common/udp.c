@@ -92,6 +92,9 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
                 vlessserverCloseLineBidirectional(t, l);
                 return false;
             }
+            /* Leave later input in the queue, where the line's allowance slows its
+             * producer. Finish waits there too, behind datagrams the wire already sent. */
+            tunnelPacePayload(t, l, true, &ls->input_ready);
             return true;
         }
         sbuf_t *packet = vlessTakeUdpPacket(&ls->reader);
@@ -102,7 +105,7 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
                 vlessserverCloseLineBidirectional(t, l);
                 return false;
             }
-            return true;
+            break;
         }
         line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
         if (UNLIKELY(remote_l == NULL))
@@ -118,5 +121,6 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         if (independent && tunnelLinkedDeliveryPending(l, remote_l, true))
             remaining = 0;
     }
+    tunnelUnblockUpstreamPayload(t, l);
     return true;
 }

@@ -1253,8 +1253,9 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
         twfRequireEqualU32(base->trace.prev_finish,
                            finish_at == 3 ? 0 : 1,
                            "startup failure duplicated or reflected application Finish");
+        /* The turn which resumes after the yield also closes the download. */
         twfRequireEqualU32(base->trace.next_finish,
-                           finish_at == 3 && ! split ? 1 : 0,
+                           (finish_at == 3 && ! split) || pressure == kYieldDuringOpening ? 1 : 0,
                            "startup failure duplicated or reflected transport Finish");
     }
 

@@ -92,6 +92,18 @@ http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_w
     return kHttpWebSocketData;
 }
 
+/* The cursor continues on its own wake until the consumer asks for Pause.
+ * Only then may the wire's Finish cancel what is still unread. */
+static void holdWire(const http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
+{
+    if (! receive->paused)
+        tunnelPacePayload(t, wire, upstream, &receive->wake);
+    else if (upstream)
+        tunnelBlockUpstreamPayload(t, wire);
+    else
+        tunnelBlockDownstreamPayload(t, wire);
+}
+
 static void signalProducer(tunnel_t *t, line_t *wire, bool upstream, bool paused)
 {
     if (upstream)
@@ -104,6 +116,8 @@ void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, boo
                          TunnelFeedbackFn resume)
 {
     receive->paused = paused;
+    if (receive->held)
+        holdWire(receive, t, wire, upstream);
     if (! receive->held)
         signalProducer(t, wire, upstream, paused);
     else if (! paused && ! tunnelFeedbackPending(&receive->wake))
@@ -161,10 +175,7 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
     if (! receive->held)
     {
         receive->held = true;
-        if (upstream)
-            tunnelBlockUpstreamPayload(t, wire);
-        else
-            tunnelBlockDownstreamPayload(t, wire);
+        holdWire(receive, t, wire, upstream);
         if (! receive->paused)
             signalProducer(t, wire, upstream, true);
     }

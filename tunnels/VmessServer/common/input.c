@@ -128,7 +128,12 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             (independent && tunnelLinkedDeliveryPending(l, selected, true)))
         {
             if (wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
+            {
+                /* Leave later input in the queue, where the line's allowance slows its
+                 * producer. Finish waits there too, behind records the wire already sent. */
+                tunnelPacePayload(t, l, true, &ls->input_ready);
                 return true;
+            }
             vmessserverReason(ls, kVmessServerReasonAdmission);
             goto close;
         }
@@ -212,6 +217,6 @@ void vmessserverProcessInput(tunnel_t *t, line_t *l)
         return;
     if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
         return;
-    if (ls->crypto_ready)
-        discard drainRecords(t, l, ls);
+    if (ls->crypto_ready && drainRecords(t, l, ls) && ! wloopDeferPending(&ls->input_wake))
+        tunnelUnblockUpstreamPayload(t, l);
 }

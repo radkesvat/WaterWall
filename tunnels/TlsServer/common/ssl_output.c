@@ -15,6 +15,9 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, boo
     sbuf_t *ssl_buf;
     while ((ssl_buf = tlsbufferbioTake(wbio)) != NULL)
     {
+        /* Encryption reserves room for a full record. Queues charge that room, so
+         * a run of short records would reach their limit with little data queued. */
+        ssl_buf = bufferpoolCompactShort(lineGetBufferPool(l), ssl_buf);
         if (ls->verbose)
         {
             LOGD("TlsServer: worker %u flushing %zu TLS bytes downstream",

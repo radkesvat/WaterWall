@@ -60,7 +60,8 @@ mux_encode_result_t muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t
     const size_t      full    = length / kMuxMaxDataFrameLength;
     const size_t      tail    = length % kMuxMaxDataFrameLength;
     const size_t      used    = bufferqueueGetCharge(&output->pending);
-    buffer_pool_fit_t large, small;
+    buffer_pool_fit_t large;
+    buffer_pool_fit_t small = {0}; // Queried only when there is a tail.
     if (used > limit || encoded_length > limit - used ||
         ! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, padding, &large) ||
         (tail && ! bufferpoolQueryBestFit(pool, tail, padding, &small)))

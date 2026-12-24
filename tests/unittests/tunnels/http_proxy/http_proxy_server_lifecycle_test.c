@@ -806,6 +806,28 @@ static void closeChildOnConnectSuccess(tunnel_t *t, line_t *l, sbuf_t *buf)
     requestChildEof();
 }
 
+/* The upload pump waits for one feedback boundary. A client can send its last
+ * bytes and close before that boundary, for example with TLS close_notify. */
+static void finishBehindRawUpload(tunnel_chain_t *chain, const char *opening, unsigned pieces, bool paused)
+{
+    resetClient(chain);
+    automatic_response = false;
+    sendBytes(client, false, opening);
+    require(child != NULL, "the raw route did not open its child");
+    sent_len = 0;
+    sent[0]  = 0;
+    /* A producer can deliver what it already read through the Pause. */
+    if (paused)
+        tunnelPrevDownstreamPause(next, child);
+    for (unsigned i = 0; i < pieces; ++i)
+        tunnelNextUpstreamPayload(prev, client, makeInput(client, "0123456789", representation));
+    clientClose();
+    require(sent_len == (size_t) pieces * 10 && closes == 1 && child == NULL,
+            "client Finish discarded accepted upload bytes or lost the child's Finish");
+    twfReleaseObservedLine(client);
+    require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "raw upload leaked a line reference");
+}
+
 static void connectAdmissionCases(tunnel_chain_t *chain)
 {
     const char *request = "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\nearly";
@@ -1057,6 +1079,11 @@ static void fallbackCases(tunnel_chain_t *chain)
                          "pRoXy-Authorization: Basic !!!\r\nConnection: X-Hop\r\nX-Hop:  value \t\r\n"
                          "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n3;x=y\r\nabc\r\n0\r\n\r\npipeline";
     size_t      length = stringLength(raw);
+    for (unsigned paused = 0; paused < 2; ++paused)
+    {
+        finishBehindRawUpload(chain, raw, 1, paused != 0);
+        finishBehindRawUpload(chain, raw, 8, paused != 0);
+    }
     responseOrdering(chain, raw, true, false);
     responseOrdering(
         chain, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic YWxpY2U6b25l\r\n\r\n", false, false);
@@ -2249,6 +2276,11 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
 
     const char *get = "GET http://127.0.0.1:80/a HTTP/1.1\r\nHost: ignored.test\r\n\r\n";
     connectAdmissionCases(chain);
+    for (unsigned paused = 0; paused < 2; ++paused)
+    {
+        finishBehindRawUpload(chain, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 1, paused != 0);
+        finishBehindRawUpload(chain, "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 8, paused != 0);
+    }
     cachedTimeoutClock(chain, get);
     const char *fix_case = getenv("HPS_FIX_CASE");
     if (! fix_case || ! stringCompare(fix_case, "R1"))

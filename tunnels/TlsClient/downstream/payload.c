@@ -34,7 +34,7 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
         }
 
         sbufSetLength(data_buf, n);
-        tunnelPrevDownstreamPayload(t, l, data_buf);
+        tunnelPrevDownstreamPayload(t, l, bufferpoolCompactShort(pool, data_buf));
     }
 }
 

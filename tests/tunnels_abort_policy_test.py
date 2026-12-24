@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 205
+EXPECTED_TOTAL_ABORTS = 206
 
 
 # ---------------------------------------------------------------------------
@@ -406,15 +406,15 @@ MANIFEST = [
      "only the worker bound to the callback loop may service its queued deliveries"),
     ("ww/net/tunnel_route_internal.h", "selectEdge", 1, "LOGF",
      "normal Init requires membership in the same finalized chain"),
-    ("ww/net/tunnel_dispatch.c", "lineRegisterCreator", 2, "LOGF",
-     "only a fresh normal allocation and a fresh creator slot permit registration"),
+    ("ww/net/tunnel_dispatch.c", "lineRegisterCreator", 3, "LOGF",
+     "registration requires a fresh normal allocation, an owner in the line's finalized chain and a fresh creator slot"),
     ("ww/net/tunnel_dispatch.c", "enterLine", 1, "LOGF",
      "a temporary lifetime hold must never wrap the counter"),
     ("ww/net/tunnel_dispatch.c", "leaveLine", 1, "LOGF",
      "dispatch must release a temporary hold and preserve the worker packet line's chain hold"),
     ("ww/net/tunnel_dispatch.c", "bypassPacket", 1, "LOGF",
      "physical bypass is restricted to worker packet lines"),
-    ("ww/net/tunnel_dispatch.c", "blockPayload", 1, "LOGF",
+    ("ww/net/tunnel_dispatch.c", "setPayloadGate", 1, "LOGF",
      "a shared packet line cannot park a peer's payload or enter normal overflow cleanup"),
     ("ww/net/tunnel_dispatch.c", "invokeFlow", 1, "LOGF",
      "a dispatch entry must name a valid flow event"),

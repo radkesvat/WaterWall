@@ -70,7 +70,16 @@ typedef struct tunnel_payload_gate_s
     struct list_head              payloads;
     tunnel_dispatch_entry_t      *finish;
     tunnel_feedback_wait_t        wake;
-    bool                          upstream, blocked;
+    const tunnel_feedback_wait_t *pacer; // The paced receiver's wait for its own output.
+    struct tunnel_payload_gate_s *seen_next;
+    enum
+    {
+        kRouteUnseen,
+        kRouteOpen,  // On the route which the current search follows.
+        kRouteMoves, // This search found no refusal behind the gate.
+    } route;
+    bool upstream, blocked;
+    bool paced; // Blocked by the receiver's own turn limit.
 } tunnel_payload_gate_t;
 
 /* The line owns one nullable pointer per slot. Only receivers with
@@ -83,11 +92,16 @@ typedef struct line_slot_extra_s
     transition_request_t   pending;
 } line_slot_extra_t;
 
+static line_slot_extra_t **slotExtraAt(line_t *line, uint32_t index)
+{
+    assert(index < line->slot_count);
+    line_slot_extra_t **slots = (void *) ((uint8_t *) line + lineSlotExtraOffset(line->slot_count));
+    return &slots[index];
+}
+
 static line_slot_extra_t **slotExtraAddress(line_t *line, const tunnel_t *t)
 {
-    assert(t->chain_index < line->slot_count);
-    line_slot_extra_t **slots = (void *) ((uint8_t *) line + lineSlotExtraOffset(line->slot_count));
-    return &slots[t->chain_index];
+    return slotExtraAt(line, t->chain_index);
 }
 
 static line_slot_extra_t *slotExtra(line_t *line, const tunnel_t *t)
@@ -143,20 +157,101 @@ static tunnel_payload_gate_t *payloadGate(line_t *line, const tunnel_t *target, 
     return extra == NULL ? NULL : extra->gates[upstream];
 }
 
-/* Finish waits for ready input. A receiver that is still blocked cannot
+static line_t *awaitedLine(const tunnel_feedback_wait_t *item)
+{
+    return item->companion != NULL ? item->companion : item->line;
+}
+
+static void markGate(tunnel_payload_gate_t *gate, tunnel_payload_gate_t **seen)
+{
+    assert(gate->route == kRouteUnseen);
+    gate->route     = kRouteOpen;
+    gate->seen_next = *seen;
+    *seen           = gate;
+}
+
+static tunnel_payload_gate_t *unmarkGate(tunnel_payload_gate_t *gate)
+{
+    tunnel_payload_gate_t *next = gate->seen_next;
+    gate->route                 = kRouteUnseen;
+    gate->seen_next             = NULL;
+    return next;
+}
+
+static bool endSearch(tunnel_payload_gate_t *seen, bool refused)
+{
+    while (seen != NULL)
+        seen = unmarkGate(seen);
+    return refused;
+}
+
+static bool searchPayload(line_t *line, bool upstream, tunnel_payload_gate_t **seen);
+
+/* Paced receivers can wait for each other through several lines. Visit each
+ * once. A circular route needs a Resume as well, so no Finish waits on it. */
+static bool searchGate(tunnel_payload_gate_t *gate, tunnel_payload_gate_t **seen)
+{
+    if (! gate->blocked || ! gate->paced)
+        return gate->blocked;
+    if (gate->route != kRouteUnseen)
+        return gate->route == kRouteOpen;
+    const tunnel_feedback_wait_t *wait = gate->pacer;
+    markGate(gate, seen);
+    if (wait != NULL && wait->kind == kFeedbackPayload && tunnelFeedbackPending(wait) &&
+        searchPayload(awaitedLine(wait), wait->upstream, seen))
+        return true;
+    gate->route = kRouteMoves;
+    return false;
+}
+
+static bool searchPayload(line_t *line, bool upstream, tunnel_payload_gate_t **seen)
+{
+    for (uint32_t i = 0; i < line->slot_count; ++i)
+    {
+        const line_slot_extra_t *extra = *slotExtraAt(line, i);
+        tunnel_payload_gate_t   *gate  = extra == NULL ? NULL : extra->gates[upstream];
+        if (gate != NULL && ! list_empty(&gate->payloads) && searchGate(gate, seen))
+            return true;
+    }
+    return false;
+}
+
+/* The receiver needs a Resume to go on, unlike one that only paces itself. */
+static bool gateIsRefused(tunnel_payload_gate_t *gate)
+{
+    tunnel_payload_gate_t *seen    = NULL;
+    const bool             refused = searchGate(gate, &seen);
+    return endSearch(seen, refused);
+}
+
+/* The same for any Payload that is parked in this direction. */
+static bool payloadIsRefused(line_t *line, bool upstream)
+{
+    tunnel_payload_gate_t *seen    = NULL;
+    const bool             refused = searchPayload(line, upstream, &seen);
+    return endSearch(seen, refused);
+}
+
+/* Finish waits for ready input and for a receiver that only paces itself.
+ * A receiver that is still blocked, or whose own output is refused, cannot
  * wait for a future Resume during close. */
 static bool gateHasReadyInput(const tunnel_payload_gate_t *gate)
 {
     return ! gate->blocked && ! list_empty(&gate->payloads);
 }
 
-static bool gateHolds(const tunnel_payload_gate_t *gate, tunnel_flow_kind_t kind, bool resuming)
+static bool gateHolds(tunnel_payload_gate_t *gate, tunnel_flow_kind_t kind, bool resuming)
 {
     if (gate == NULL)
         return false;
     if (kind == kTunnelFlowPayload)
         return ! resuming || gate->blocked;
-    return kind == kTunnelFlowFinish && gateHasReadyInput(gate);
+    if (kind != kTunnelFlowFinish)
+        return false;
+    if (! gate->paced)
+        return gateHasReadyInput(gate);
+    /* Quiesce cancels the wake which would have ended the hold. */
+    return ! wloopIsQuiescing(getCurrentWorker()->loop) && ! gateIsRefused(gate);
 }
 
 static void retireGates(line_t *line, const tunnel_t *target, bool transparent);
@@ -673,6 +768,7 @@ static void appendEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
     if (! entry->transition)
         indexEntry(dispatch, entry);
     list_add_tail(&entry->node, queueHead(&dispatch->runnable));
+    ++dispatch->runnable_count;
     ++entry->line->runnable_event_count;
     if (entry->upstream)
         ++entry->line->runnable_upstream_count;
@@ -748,7 +844,7 @@ static void mergePacketBypass(tunnel_dispatch_t *dispatch, line_t *line, tunnel_
 
 /* Only the worker loop consumes queued events. Remove the head before
  * calling out so a new submission sees just the remaining backlog. */
-static void unlinkHead(tunnel_dispatch_entry_t *entry)
+static void unlinkHead(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *entry)
 {
     line_t *line = entry->line;
     if (! entry->transition)
@@ -759,7 +855,9 @@ static void unlinkHead(tunnel_dispatch_entry_t *entry)
             releaseSlotExtra(line, entry->start);
     }
     list_del(&entry->node);
-    assert(line->runnable_event_count != 0 && (! entry->upstream || line->runnable_upstream_count != 0));
+    assert(dispatch->runnable_count != 0 && line->runnable_event_count != 0 &&
+           (! entry->upstream || line->runnable_upstream_count != 0));
+    --dispatch->runnable_count;
     --line->runnable_event_count;
     if (entry->upstream)
         --line->runnable_upstream_count;
@@ -873,10 +971,12 @@ static line_t *waitingFor(const tunnel_feedback_wait_t *item)
     {
     case kFeedbackRunnable:
         break;
-    case kFeedbackPayload: {
-        line_t *target = item->companion != NULL ? item->companion : item->line;
-        return tunnelPayloadPending(target, item->upstream) ? target : NULL;
-    }
+    case kFeedbackPayload:
+        return tunnelPayloadPending(awaitedLine(item), item->upstream) ? awaitedLine(item) : NULL;
+    case kFeedbackPayloadOrRefusal:
+        return tunnelPayloadPending(item->line, item->upstream) && ! payloadIsRefused(item->line, item->upstream)
+                   ? item->line
+                   : NULL;
     case kFeedbackReceiverPayload:
         return tunnelReceiverPayloadPending(item->receiver, item->line, item->upstream) ? item->line : NULL;
     case kFeedbackNeighborGate:
@@ -885,12 +985,80 @@ static line_t *waitingFor(const tunnel_feedback_wait_t *item)
     return NULL;
 }
 
+static void armGate(worker_t *worker, tunnel_payload_gate_t *gate);
+
+/* Collect the paced receivers which need the refused wait to end, and those
+ * which wait for their parked input in turn. */
+static void collectHeldGates(const tunnel_feedback_wait_t *item, tunnel_payload_gate_t **held)
+{
+    line_t *line = item->line;
+    for (uint32_t i = 0; i < line->slot_count; ++i)
+    {
+        const line_slot_extra_t *extra = *slotExtraAt(line, i);
+        for (unsigned up = 0; extra != NULL && up < 2; ++up)
+        {
+            tunnel_payload_gate_t *gate = extra->gates[up];
+            if (gate == NULL || ! gate->paced || gate->pacer != item || gate->route != kRouteUnseen)
+                continue;
+            markGate(gate, held);
+            if (list_empty(&gate->payloads) || ! queueHasEntries(&line->feedback_waiters))
+                continue;
+            struct list_node *node;
+            list_for_each(node, &line->feedback_waiters)
+            {
+                const tunnel_feedback_wait_t *waiter = list_entry(node, tunnel_feedback_wait_t, node);
+                if (waiter->kind == kFeedbackPayload && awaitedLine(waiter) == line && waiter->upstream == up)
+                    collectHeldGates(waiter, held);
+            }
+        }
+    }
+}
+
+/* A closing producer on this line no longer has to wait for the receiver. */
+static void wakeRefusedProducers(worker_t *worker, line_t *line, bool upstream)
+{
+    if (! queueHasEntries(&line->feedback_waiters))
+        return;
+    struct list_node *node, *next;
+    list_for_each_safe(node, next, &line->feedback_waiters)
+    {
+        const tunnel_feedback_wait_t *waiter = list_entry(node, tunnel_feedback_wait_t, node);
+        if (waiter->kind != kFeedbackPayloadOrRefusal || waiter->upstream != upstream)
+            continue;
+        list_move_tail(node, queueHead(&worker->dispatch.feedback_ready));
+        worker->loop->on_boundary = dispatchBoundary;
+    }
+}
+
+/* A Finish may already wait behind the paced receiver that filed this wait.
+ * Let it proceed once a refusal, not a turn limit, holds that receiver. */
+static void releaseRefusedFinish(worker_t *worker, const tunnel_feedback_wait_t *item)
+{
+    if (item == NULL || item->kind != kFeedbackPayload || ! tunnelFeedbackPending(item) ||
+        ! payloadIsRefused(awaitedLine(item), item->upstream))
+        return;
+    tunnel_payload_gate_t *held = NULL;
+    collectHeldGates(item, &held);
+    while (held != NULL)
+    {
+        tunnel_payload_gate_t *gate = held;
+        held                        = unmarkGate(gate);
+        if (! list_empty(&gate->payloads))
+            wakeRefusedProducers(worker, gate->line, gate->upstream);
+        if (gate->finish != NULL)
+            armGate(worker, gate);
+    }
+}
+
 /* Wait on one backlog at a time. Reconsider both lines at delivery. */
 static void scheduleFeedback(worker_t *worker, tunnel_feedback_wait_t *item)
 {
     line_t *pending = waitingFor(item);
     if (pending != NULL)
+    {
         list_add_tail(&item->node, queueHead(&pending->feedback_waiters));
+        releaseRefusedFinish(worker, item);
+    }
     else
     {
         list_add_tail(&item->node, queueHead(&worker->dispatch.feedback_ready));
@@ -1014,6 +1182,15 @@ bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_wait_t *ite
     return tunnelAfterReceiverPayload(NULL, line, upstream, item, run, userdata);
 }
 
+bool tunnelAfterPayloadOrRefusal(line_t *line, bool upstream, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
+                                 void *userdata)
+{
+    return afterFeedback(
+        item,
+        (tunnel_feedback_wait_t) {
+            .line = line, .kind = kFeedbackPayloadOrRefusal, .upstream = upstream, .run = run, .userdata = userdata});
+}
+
 bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream, tunnel_feedback_wait_t *item,
                               TunnelFeedbackFn run, void *userdata)
 {
@@ -1045,6 +1222,16 @@ bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream)
     return frame == NULL || frame->kind != kTunnelFlowFinish;
 }
 
+bool tunnelNeighborPayloadRefused(tunnel_t *self, line_t *line, bool upstream)
+{
+    if (! lineIsAlive(line) || line->aborting)
+        return false;
+    discard                dispatchWorker(line);
+    tunnel_t              *target = lineNeighbor(line, self, upstream);
+    tunnel_payload_gate_t *gate   = target != NULL ? payloadGate(line, target, upstream) : NULL;
+    return (gate != NULL && gateIsRefused(gate)) || payloadIsRefused(line, upstream);
+}
+
 bool tunnelAfterNeighborGateClears(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_wait_t *item,
                                    TunnelFeedbackFn run, void *userdata)
 {
@@ -1068,6 +1255,7 @@ static void runFeedback(tunnel_dispatch_t *dispatch)
     if (pending != NULL)
     {
         list_move_tail(&item->node, queueHead(&pending->feedback_waiters));
+        releaseRefusedFinish(getCurrentWorker(), item);
         return;
     }
     TunnelFeedbackFn run       = item->run;
@@ -1113,8 +1301,6 @@ static void makeRunnable(tunnel_dispatch_t *dispatch, tunnel_payload_gate_t *gat
     appendEntry(dispatch, entry);
 }
 
-static void armGate(worker_t *worker, tunnel_payload_gate_t *gate);
-
 static void resumePayload(void *userdata)
 {
     tunnel_payload_gate_t *gate   = userdata;
@@ -1148,6 +1334,8 @@ static void armGate(worker_t *worker, tunnel_payload_gate_t *gate)
 static void openGate(worker_t *worker, tunnel_payload_gate_t *gate)
 {
     gate->blocked = false;
+    gate->paced   = false;
+    gate->pacer   = NULL;
     if (list_empty(&gate->payloads) && gate->finish == NULL &&
         ! hasPendingHop(gate->line, gate->target, gate->upstream))
         releaseGate(gate);
@@ -1176,7 +1364,8 @@ static void retireGates(line_t *line, const tunnel_t *target, bool transparent)
     }
 }
 
-static void blockPayload(tunnel_t *self, line_t *line, bool upstream, bool block)
+static void setPayloadGate(tunnel_t *self, line_t *line, bool upstream, bool block, bool paced,
+                           const tunnel_feedback_wait_t *pacer)
 {
     worker_t          *worker   = dispatchWorker(line);
     tunnel_dispatch_t *dispatch = &worker->dispatch;
@@ -1204,22 +1393,40 @@ static void blockPayload(tunnel_t *self, line_t *line, bool upstream, bool block
             list_add_tail(&gate->inventory, queueHead(&dispatch->gates));
         }
         gate->blocked = true;
-        if (gate->finish == NULL)
+        gate->paced   = paced;
+        gate->pacer   = pacer;
+        if (gate->finish == NULL || paced)
             tunnelCancelFeedback(&gate->wake);
+        else
+            armGate(worker, gate);
+        /* A sender may have been waiting while this receiver only paced itself. */
+        if (! paced)
+            wakeFeedback(dispatch, line);
+        else
+            releaseRefusedFinish(worker, pacer);
     }
     else if (gate != NULL)
-    {
         openGate(worker, gate);
-        if (dispatch->active == NULL && ! dispatch->driving)
-            wloopRequestBoundary(worker->loop);
-    }
+    /* A helper outside any delivery still owes its released work a turn. */
+    if (gate != NULL && ! paced && dispatch->active == NULL && ! dispatch->driving)
+        wloopRequestBoundary(worker->loop);
+}
+
+static void blockPayload(tunnel_t *self, line_t *line, bool upstream, bool block)
+{
+    setPayloadGate(self, line, upstream, block, false, NULL);
+}
+
+void tunnelPacePayload(tunnel_t *self, line_t *line, bool upstream, const tunnel_feedback_wait_t *wait)
+{
+    setPayloadGate(self, line, upstream, true, true, wait);
 }
 
 static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *entry)
 {
     assert(entry == firstEntry(dispatch) && dispatch->active == NULL);
     line_t *line = entry->line;
-    unlinkHead(entry);
+    unlinkHead(dispatch, entry);
 
     if (dispatch->stopping && lineIsAlive(line) && ! line->is_packet_line)
         requestAbort(dispatch, line);
@@ -1264,7 +1471,7 @@ static void settleEntry(tunnel_dispatch_t *dispatch, tunnel_dispatch_entry_t *en
         discardPayload(line, entry->payload);
     else
     {
-        routing_context_t saved;
+        routing_context_t saved = {0};
         if (entry->has_route)
         {
             /* The callback may replace either name or forward to another queue. */
@@ -1322,15 +1529,24 @@ static void drive(void *userdata)
     assert(currentThreadOwnsWorker(worker->wid) && dispatch->active == NULL && ! dispatch->driving);
     const bool cleanup = wloopIsQuiescing(loop) && ! dispatch->stopping;
     /* A fresh root may decide for a quiet line while the FIFO awaits its wake. */
-    unsigned remaining = wloopDeferPending(&dispatch->wake) ? 0 : kTunnelDispatchQuantum;
+    size_t backlog = 0, remaining = 0;
+    if (! wloopDeferPending(&dispatch->wake))
+    {
+        backlog                 = dispatch->resume_budget;
+        remaining               = max(backlog, (size_t) kTunnelDispatchQuantum) - backlog;
+        dispatch->resume_budget = 0;
+    }
     unsigned decisions = kTunnelDispatchQuantum;
     size_t   bytes     = 0;
     for (;;)
     {
         dispatch->driving = true;
-        while ((dispatch->stopping || remaining != 0) && canSettleNext(dispatch, cleanup))
+        while ((dispatch->stopping || backlog != 0 || remaining != 0) && canSettleNext(dispatch, cleanup))
         {
-            if (! dispatch->stopping)
+            const bool resumed = backlog != 0;
+            if (resumed)
+                --backlog;
+            else if (! dispatch->stopping)
                 --remaining;
             if (dispatch->aborts != NULL)
             {
@@ -1338,7 +1554,8 @@ static void drive(void *userdata)
                 continue;
             }
             tunnel_dispatch_entry_t *entry = firstEntry(dispatch);
-            bytes += entry->cost.bytes;
+            if (! resumed)
+                bytes += entry->cost.bytes;
             settleEntry(dispatch, entry);
             if (bytes >= 2U * kTunnelPayloadHandoffBytes)
                 remaining = 0;
@@ -1356,7 +1573,13 @@ static void drive(void *userdata)
         (queueHasEntries(&dispatch->runnable) || dispatch->aborts != NULL ||
          queueHasEntries(&dispatch->feedback_ready)))
     {
-        if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
+        if (wloopDeferPending(&dispatch->wake))
+            return;
+        /* The next turn finishes this suffix regardless of its size in bytes.
+         * The service rate then follows the arrival rate. A fixed quantum below
+         * that rate leaves a growing backlog that ends in overflow. */
+        dispatch->resume_budget = min(dispatch->runnable_count, (size_t) kTunnelDispatchResumeLimit);
+        if (! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
             dispatch->stopping = true;
     }
 }
@@ -1568,7 +1791,10 @@ static void requestTransition(tunnel_t *self, line_t *line, TunnelSlotCleanup cl
     worker_t                *worker   = dispatchWorker(line);
     tunnel_dispatch_t       *dispatch = &worker->dispatch;
     tunnel_dispatch_frame_t *active   = dispatch->active;
-    if (UNLIKELY(line->is_packet_line || line->creator == NULL || (active != NULL && active->target != self)))
+    /* A library can complete another owner's work inside this frame. That
+     * owner's request on its own line joins the FIFO below. */
+    if (UNLIKELY(line->is_packet_line || line->creator == NULL ||
+                 (active != NULL && active->line == line && active->target != self)))
     {
         LOGF("A tunnel can retire only its own slot on a managed normal line");
         abortProgramNow(1);

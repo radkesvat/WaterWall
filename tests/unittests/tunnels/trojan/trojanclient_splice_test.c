@@ -788,15 +788,32 @@ static void testLimits(uint32_t pool_size)
         begin(udp, "127.0.0.1", pool_size, 0, false);
         trojanclient_lstate_t *ls    = lineGetState(f.carrier, f.t);
         size_t                 limit = kTrojanClientMaxUdpBufferedBytes;
-        uint8_t               *data  = memoryAllocateZero(limit);
+        uint8_t               *data  = memoryAllocateZero(limit + 1);
+        /* A yielding parser leaves later input in the queue, where its producer can see it. */
         yieldAfterDatagrams();
-        tunnelDownstreamPayload(f.t, f.carrier, bytes(data, (uint32_t) limit - 1, false, 320));
-        twfRequire(lineIsAlive(f.application) && bufferreaderLength(&ls->reader) == limit,
-                   "exact retained limit refused");
-        tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, false, 320));
-        twfRequire(! lineIsAlive(f.application), "retained input overflow survived");
-        memoryFree(data);
+        const size_t suffix = bufferreaderLength(&ls->reader);
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(data, kTunnelPayloadHandoffBytes, false, 320));
+        twfRequire(lineIsAlive(f.application) && bufferreaderLength(&ls->reader) == suffix &&
+                       tunnelPayloadShouldYield(f.carrier, false),
+                   "a yielding parser hid its backlog from the producer");
         end();
+
+        uint32_t used = 0;
+        for (unsigned i = 0; i < kTrojanUdpBurst; ++i)
+            used += frame(data + used, 0, "", 0);
+        for (unsigned extra = 0; extra < 2; ++extra)
+        {
+            begin(udp, "127.0.0.1", pool_size, 0, false);
+            ls = lineGetState(f.carrier, f.t);
+            tunnelDownstreamPayload(f.t, f.carrier, bytes(data, (uint32_t) limit + extra, false, 320));
+            if (extra)
+                twfRequire(! lineIsAlive(f.application), "retained input overflow survived");
+            else
+                twfRequire(lineIsAlive(f.application) && bufferreaderLength(&ls->reader) == limit - used,
+                           "exact retained limit refused");
+            end();
+        }
+        memoryFree(data);
     }
 }
 
@@ -845,6 +862,48 @@ static void testLargeDatagramRun(bool blocked)
                "a delayed datagram stalled, split or disappeared");
     for (unsigned i = 0; i < f.down_len; ++i)
         twfRequire(f.down[i] == i / body_size, "coalesced datagrams changed order or bytes");
+    end();
+}
+
+/* One turn decodes a bounded number of datagrams, and a download arrives
+ * faster than that. Its producer has to see the backlog and stop reading. */
+static void testDownloadOutrunsParser(void)
+{
+    twfSetCase("a producer that heeds dispatch pressure never overfills the UDP parser");
+    enum
+    {
+        reads     = 21,
+        per_read  = 100, // More than one turn decodes, like a full socket read.
+        count     = reads * per_read,
+        body_size = 1400,
+        frame_len = 11 + body_size
+    };
+    static_assert((int) per_read > (int) kTrojanUdpBurst, "a read must leave a suffix");
+    static_assert(count * body_size > kTrojanClientMaxUdpBufferedBytes + per_read * frame_len,
+                  "the download must exceed the parser");
+    begin(true, "127.0.0.1", 128, 0, false);
+    uint8_t *wire = memoryAllocate(per_read * frame_len + kTrojanMaxUdpHeaderLen), body[body_size];
+    unsigned sent = 0;
+    for (unsigned turn = 0; f.deliveries_down < count && turn < 2 * count; ++turn)
+    {
+        while (sent < count && ! tunnelPayloadShouldYield(f.carrier, false))
+        {
+            uint32_t length = 0;
+            for (unsigned i = 0; i < per_read; ++i, ++sent)
+            {
+                memorySet(body, (int) (sent % 251), sizeof(body));
+                length += frame(wire + length, 0, body, sizeof(body));
+            }
+            tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+            twfRequire(lineIsAlive(f.application) && lineIsAlive(f.carrier), "a steady download closed its session");
+        }
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "UDP parser continuation");
+    }
+    memoryFree(wire);
+    twfRequire(f.deliveries_down == count && f.down_len == (size_t) count * body_size,
+               "a held datagram stalled, split or disappeared");
+    for (size_t i = 0; i < f.down_len; ++i)
+        twfRequire(f.down[i] == (i / body_size) % 251, "a held datagram changed order or bytes");
     end();
 }
 
@@ -1569,6 +1628,7 @@ int main(void)
     testUdpPause();
     testLargeDatagramRun(false);
     testLargeDatagramRun(true);
+    testDownloadOutrunsParser();
     testUdpRetention();
     testMalformed();
     testLimits(128);
