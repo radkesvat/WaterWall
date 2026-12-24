@@ -70,7 +70,8 @@ WW_MUST_USE static inline sbuf_t *wwLwipBridgeReceive(ww_lwip_bridge_credit_t *c
         return NULL;
     }
     credit->tail = buf;
-    if (paused || tunnelFeedbackPending(&credit->delivery) || tunnelDeliveryPending(line, upstream))
+    if ((paused && ! credit->finishing) || tunnelFeedbackPending(&credit->delivery) ||
+        tunnelDeliveryPending(line, upstream))
         return NULL;
 
     sbuf_t *piece = tunnelTakeStreamPiece(line, upstream, &credit->tail);
@@ -80,7 +81,8 @@ WW_MUST_USE static inline sbuf_t *wwLwipBridgeReceive(ww_lwip_bridge_credit_t *c
 
 /* If FIN follows an accepted receive in the same worker wake, settle
  * runnable feedback and submit ready data before closing. Never wait for
- * another unblock or Resume from the closing line. */
+ * another unblock or Resume from the closing line. Pause only slows a
+ * producer. These bytes are already acknowledged, so submit them through it. */
 static inline bool wwLwipBridgeBeginFinish(ww_lwip_bridge_credit_t *credit)
 {
     if (credit->tail == NULL || credit->finishing)
@@ -96,9 +98,9 @@ static inline bool wwLwipBridgeContinueReceive(ww_lwip_bridge_credit_t *credit, 
                                                bool upstream, bool paused, LineTaskFnWithBuf deliver,
                                                LineTaskFnNoBuf finish)
 {
-    if (! paused && credit->tail != NULL &&
-        (! credit->finishing ||
-         (! tunnelPayloadPending(line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))))
+    if (credit->tail != NULL &&
+        (credit->finishing ? ! tunnelPayloadPending(line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream)
+                           : ! paused))
     {
         sbuf_t *buf  = credit->tail;
         credit->tail = NULL;

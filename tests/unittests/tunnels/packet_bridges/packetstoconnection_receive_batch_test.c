@@ -580,15 +580,18 @@ static void deliverAndClose(wevent_t *event)
     runTask();
 }
 
-static void caseWindowAndFin(bool blocked)
+static void caseWindowAndFin(bool blocked, bool paused)
 {
-    twfSetCase("PTC delivers ready receive pieces before peer FIN and cancels blocked data");
+    twfSetCase(paused ? "PTC delivers acknowledged bytes before peer FIN through Pause"
+                      : "PTC delivers ready receive pieces before peer FIN and cancels blocked data");
     fixture_t f;
     setup(&f);
     ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
     twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
     if (blocked)
         tunnelBlockUpstreamPayload(f.next, f.line);
+    if (paused)
+        pauseService(&f);
     for (unsigned i = 0; i < TCP_WND / 8192; ++i)
         submit(8192);
     ww_lwip_engine_t *previous;
@@ -978,8 +981,9 @@ int main(void)
     caseDeferredReceiveCreditAcks(true, false);
     caseDeferredReceiveCreditAcks(false, true);
     caseDeferredReceiveCreditAcks(true, true);
-    caseWindowAndFin(false);
-    caseWindowAndFin(true);
+    caseWindowAndFin(false, false);
+    caseWindowAndFin(false, true);
+    caseWindowAndFin(true, false);
     caseReentryAndFin();
     caseDetachedReceiveCredit(false, false);
     caseDetachedReceiveCredit(true, false);
