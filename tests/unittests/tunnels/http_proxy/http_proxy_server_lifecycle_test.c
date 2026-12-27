@@ -15,10 +15,10 @@
 #include "HttpProxyServer/internal.h"
 #include "splice_buffer.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 
 #ifdef HPS_CLOCK_TEST
 #include "fixtures/controlled_clock.h"
-#include "wloop_internal.h"
 #endif
 
 #if WW_HAVE_SPLICE
