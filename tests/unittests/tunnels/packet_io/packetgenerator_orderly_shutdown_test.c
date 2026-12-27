@@ -288,6 +288,7 @@ static void casePauseAndResume(bool stop)
     packetgenerator_tstate_t       *state = tunnelGetState(fixture.sender);
     slot->packet_index_begin              = 0;
     state->schedule_start_ms              = 0;
+    state->duration_ms                    = 1; // Both packets are due, also on a host that has just started.
     fixture.next->fnPayloadU              = pauseFromFirstPacket;
     tunnelPrevDownstreamPause(fixture.next, fixture.packet_line);
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
