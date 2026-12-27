@@ -19,7 +19,7 @@ Additional selection edges: `password-router` also selects `target-connector` th
 
 - `waterwall.trojan_local_password_router_rejects_wrong_password`
 
-The runtime must exit with status `1` and include the diagnostic `received finish before full response verification`.
+The runtime must exit with status `1` and include the diagnostic `stream aborted before verification settled`.
 
 Contract exercised: Negative case: verifies `Router` does not take a Trojan local-user route when the authenticated username matches but
   the configured password condition is wrong.
