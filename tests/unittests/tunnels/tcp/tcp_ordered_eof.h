@@ -209,6 +209,49 @@ static void runPacedRead(paced_read_t mode)
     progressTeardown(&f);
 }
 
+static void readFirstByte(void *userdata)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(progress_fixture->env.pool);
+    sbufAppendBytesInPlace(buf, "A", 1);
+    wioHandleRead(userdata, buf);
+}
+
+/* One poll can report more sockets than a pass has turns. A consumer that
+ * closed its gate cannot stop the socket then, because its Pause waits too. */
+static void runReadBehindYield(void)
+{
+    twfSetCase("a closed gate stops TCP reads at once while the dispatcher has yielded");
+    tcp_progress_fixture_t f;
+    progressSetup(&f, false);
+    line_t *line = f.line;
+#ifdef TCP_PAUSE_TEST_LISTENER
+    neighbor->fnPayloadU = pacedRead;
+    twfRequire(wioRead(f.io) == 0, "could not start listener read");
+#else
+    neighbor->fnPayloadD = pacedRead;
+    wioSetCallBackConnect(f.io, tcpconnectorOnOutBoundConnected);
+    wioConnectCallBack(f.io);
+#endif
+    if (kWriteUpstream)
+        tunnelBlockDownstreamPayload(neighbor, line);
+    else
+        tunnelBlockUpstreamPayload(neighbor, line);
+    twf_adapter_yield_t pending;
+    twfAdapterYieldStart(&pending, kTunnelDispatchQuantum);
+    wloopInvokeNormalCallback(f.env.loop, readFirstByte, f.io);
+    twfRequire(lineQueuedCost(line, ! kWriteUpstream).bytes == 1 && ! (wioGetEvents(f.io) & WW_READ),
+               "the socket kept reading into a backlog that nothing serves");
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfAdapterYieldFinish(&pending);
+    if (kWriteUpstream)
+        tunnelUnblockDownstreamPayload(neighbor, line);
+    else
+        tunnelUnblockUpstreamPayload(neighbor, line);
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.greeting_bytes == 1 && (wioGetEvents(f.io) & WW_READ), "the read did not resume after the backlog");
+    progressTeardown(&f);
+}
+
 static struct
 {
     tcp_write_grant_t data, empty;

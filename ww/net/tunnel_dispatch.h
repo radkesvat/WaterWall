@@ -17,6 +17,10 @@ enum
 void tunnelDispatchQuiesce(worker_t *worker);
 void tunnelDispatchDrain(worker_t *worker);
 
+/* Current worker. Has the last pass spent its quantum with ready work left?
+ * One poll can report more sockets than a pass has turns. */
+bool tunnelDispatchYielded(void);
+
 /* Owner worker. Admit a fresh operation on a normal line, including a
  * timer or loop wake. Check each linked owner before using its work.
  * A flow callback or scoped decision already has admission on its line. */

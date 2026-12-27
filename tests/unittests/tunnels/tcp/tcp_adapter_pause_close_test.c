@@ -3362,6 +3362,7 @@ static void runDispatchCases(void)
     runPacedRead(kReadGateFirst);
     runPacedRead(kReadResumeFirst);
     runPacedRead(kReadSocketLost);
+    runReadBehindYield();
     runQueuedWriteFailureCase(false);
     runDirectWriteFailureReentryCase(false);
     runDirectWriteFailureReentryCase(true);

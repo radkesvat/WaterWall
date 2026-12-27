@@ -1713,6 +1713,11 @@ void tunnelDispatchQuiesce(worker_t *worker)
         discard wloopDeferCancel(worker->loop, &dispatch->wake);
 }
 
+bool tunnelDispatchYielded(void)
+{
+    return wloopDeferPending(&getCurrentWorker()->dispatch.wake);
+}
+
 static void cancelLineQueue(struct list_head *queue)
 {
     while (queueHasEntries(queue))

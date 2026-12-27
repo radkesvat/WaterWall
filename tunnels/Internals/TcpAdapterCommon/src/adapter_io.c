@@ -141,8 +141,9 @@ void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
 
     // A decoder may need more wire input for credit even with decoded
     // bytes parked farther along this direction. Wait only at our handoff.
-    if (tunnelProducerShouldYield(line, upstream) && tunnelNeighborPayloadBlocked(t, line, upstream) &&
-        ! tunnelFeedbackPending(&ls->read_ready))
+    // A yielded dispatcher cannot deliver the Pause this input may cause.
+    if ((tunnelProducerShouldYield(line, upstream) || tunnelDispatchYielded()) &&
+        tunnelNeighborPayloadBlocked(t, line, upstream) && ! tunnelFeedbackPending(&ls->read_ready))
     {
         if (! ls->read_paused)
             wioPauseTcpRead(io);
