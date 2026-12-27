@@ -313,7 +313,8 @@ static void caseReadyLineOrder(twf_worker_env_t *env)
         {
             twfRequire(boundary.observed && pause_count == kTunnelDispatchQuantum - 1,
                        "quiet decision did not run within its independent allowance");
-            for (unsigned used = kTunnelDispatchQuantum - 1; used < boundary.submitted; used += kTunnelDispatchQuantum)
+            // Every pass over the same backlog serves as much as all earlier ones.
+            for (unsigned used = kTunnelDispatchQuantum - 1; used < boundary.submitted; used = 2 * used + 1)
             {
                 twfRequire(pause_count == used && wloopDeferPending(&env->worker.dispatch.wake),
                            "the busy suffix lost its turn or its continuation");
@@ -333,6 +334,54 @@ static void caseReadyLineOrder(twf_worker_env_t *env)
         checkDeath(y);
     }
     path[kA]->fnPayloadD = payloadDown;
+}
+
+static void queueArrivals(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    lineReuseBuffer(line, buf);
+    for (unsigned i = 0; i < boundary.submitted; ++i)
+        tunnelPrevDownstreamPause(t, line);
+}
+
+static void submitArrivals(wevent_t *event)
+{
+    discard event;
+    tunnelNextUpstreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
+}
+
+static void caseSustainedArrivals(twf_worker_env_t *env)
+{
+    twfSetCase("arrivals above one quantum per turn leave no growing backlog");
+    enum
+    {
+        kArrivals = 3 * kTunnelDispatchQuantum,
+        kTurns    = 32
+    };
+    boundary             = (boundary_trace_t) {.env = env, .submitted = kArrivals};
+    pause_count          = 0;
+    path[kA]->fnPauseD   = countPause;
+    path[kB]->fnPayloadU = queueArrivals;
+    line_t *line = boundary.carrier = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    unsigned emptied = 0;
+    for (unsigned turn = 0; turn < kTurns; ++turn)
+    {
+        wevent_t event = {.cb = submitArrivals};
+        twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
+                   "could not run an arrival turn");
+        twfRequire(lineRunnableEventCount(line) <= 8 * (kArrivals + 1),
+                   "service fell permanently behind a steady arrival rate");
+        emptied += lineRunnableEventCount(line) == 0;
+    }
+    twfRequire(emptied, "a producer that waits for an empty queue never got its turn");
+    for (unsigned i = 0; i < kTurns && lineRunnableEventCount(line); ++i)
+        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not drain the last arrivals");
+    twfRequire(pause_count == kTurns * kArrivals && ! wloopDeferPending(&env->worker.dispatch.wake),
+               "sustained arrivals lost an event or kept a continuation");
+    closeHere(path[kA], line);
+    checkDeath(line);
+    path[kA]->fnPauseD   = recordPause;
+    path[kB]->fnPayloadU = observeUp;
 }
 
 static void caseCallbackQuanta(twf_worker_env_t *env)
@@ -517,10 +566,11 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
 
     wevent_t event = {.cb = submitFeedbackBurst, .userdata = items};
     twfRequire(wloopPostEvent(env->loop, &event), "could not post feedback burst");
-    for (unsigned n = 0; n < max(busy, quiet); n += quantum)
+    // A busy suffix gets more events per pass. Decisions keep their budget.
+    for (unsigned n = 0, total = quantum; n < quiet || total / 2 < busy; n += quantum, total *= 2)
     {
         twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "failed to dispatch feedback burst");
-        const unsigned delivered = min(n + quantum, busy);
+        const unsigned delivered = min(total, busy);
         const unsigned decisions = min(n + quantum, quiet);
         const unsigned closes    = mode == kCloseDuringFifo ? delivered / quantum : (mode == kCloseDuringFeedback);
         twfRequire(boundary.notifications == closes, "wrong count of inline socket notifications");

@@ -32,6 +32,7 @@ typedef struct tunnel_dispatch_s
     struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
     unsigned                        decisions_left;
+    unsigned                        granted; // Event budget of the next pass over this backlog. Zero without one.
     bool                            driving, stopping, draining;
 } tunnel_dispatch_t;
 

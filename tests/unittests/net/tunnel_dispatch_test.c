@@ -2427,6 +2427,7 @@ int main(void)
     caseIndependentLoss(&env, false);
     caseYield(&env);
     caseCallbackQuanta(&env);
+    caseSustainedArrivals(&env);
     caseDetachedClose(&env);
     caseFeedbackAcrossClose(&env, kCloseDuringFifo);
     caseFeedbackAcrossClose(&env, kCloseDuringFeedback);
