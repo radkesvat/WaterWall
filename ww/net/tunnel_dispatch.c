@@ -599,7 +599,8 @@ static void cancelMatching(line_t *line, tunnel_t *receiver, int direction, bool
         if (! queueHasEntries(pending))
             return;
     }
-    LIST_HEAD(removed);
+    struct list_head removed;
+    list_init(&removed);
     struct list_node *node, *next;
     list_for_each_safe(node, next, pending)
     {
@@ -1564,7 +1565,8 @@ static size_t serviceEvent(tunnel_dispatch_t *dispatch, line_t *line)
         return 0;
     }
     dispatch->delivering = event;
-    routing_context_t saved;
+    // Read again only for a routed event, which MSVC cannot tell (C4701).
+    routing_context_t saved = {0};
     if (event->has_route)
     {
         saved = line->routing_context;

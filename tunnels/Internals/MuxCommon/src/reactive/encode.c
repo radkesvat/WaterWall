@@ -68,7 +68,8 @@ mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *
      * the storage sum also proves the full encoded length fits. */
     const size_t      full = length / kMuxMaxDataFrameLength;
     const size_t      tail = length % kMuxMaxDataFrameLength;
-    buffer_pool_fit_t large, small;
+    buffer_pool_fit_t large;
+    buffer_pool_fit_t small = {0}; // Queried only when there is a tail.
     if (! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, encoding->padding, &large) ||
         (tail && ! bufferpoolQueryBestFit(pool, tail, encoding->padding, &small)))
         return kMuxEncodeLimit;
