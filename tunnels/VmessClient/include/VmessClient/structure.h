@@ -2,6 +2,7 @@
 #include "DomainResolver/interface.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VmessCommon/record_reader.h"
+#include "tunnel_input_hold.h"
 #include "wwapi.h"
 
 typedef enum vmessclient_protocol_e
@@ -89,6 +90,7 @@ typedef struct vmessclient_lstate_s
     bool                        request_sent, carrier_paused;
     bool                        response_complete;
     tunnel_feedback_wait_t      input_ready;
+    tunnel_input_hold_t         input_hold;
     tunnel_feedback_wait_t      due_wake;
     wloop_deferred_t            input_wake;
     bool                        stats_counted, reason_recorded;

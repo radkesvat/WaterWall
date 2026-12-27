@@ -926,6 +926,75 @@ static void coalescedUdp(void)
     }
 }
 
+/* A transform such as TLS hides the closed gate. Its producer stops only for Pause. */
+static void downloadOutrunsParser(void)
+{
+    enum
+    {
+        kBody    = 1400,
+        kPerRead = 100,
+        kReads   = 21
+    };
+    static_assert((int) kPerRead > (int) kVmessClientUdpBurst, "a read must leave a suffix");
+    static_assert(kBody * kPerRead * kReads > (int) kVmessClientMaxOrderBytes, "the download must exceed the parser");
+    uint8_t *wire = memoryAllocate(kPerRead * (kBody + 64) + VMESS_RESPONSE_HEADER_SIZE);
+    for (unsigned close = 0; close < 3; ++close)
+    {
+        cJSON *settings = configuration("aes-128-gcm", true);
+        if (close == 2)
+            cJSON_AddStringToObject(settings, "encrypted-counter-policy", "strict");
+        begin(settings, true);
+        sendApplication("Q", 1);
+        unsigned sent = 0, most = 0;
+        for (unsigned turn = 0; f.down_calls < kReads * kPerRead && turn < 2 * kReads * kPerRead; ++turn)
+        {
+            while (sent < kReads * kPerRead && (f.pauses == f.resumes || (close && sent < 3 * kPerRead)))
+            {
+                size_t used = 0;
+                for (unsigned i = 0; i < kPerRead; ++i, ++sent)
+                {
+                    uint8_t body[kBody];
+                    memorySet(body, (int) (sent % 251), sizeof(body));
+                    used += response(wire + used, kPerRead * (kBody + 64), body, sizeof(body), false);
+                }
+                sendWire(wire, used);
+                twfRequire(lineIsAlive(f.application) && lineIsAlive(f.carrier),
+                           "a steady download closed its session");
+            }
+            most = max(most, f.pauses - f.resumes);
+            if (close)
+                break;
+            discard wloopProcessEvents(f.env.loop, 0);
+        }
+        twfRequire(most == 1, "the yielding parser did not send exactly one Pause");
+        if (close)
+        {
+            /* Input waits behind the gate, and no parser turn will open it. */
+            twfRequire(tunnelReceiverPayloadPending(f.client, f.carrier, false), "no input waits behind the parser");
+            if (close == 2)
+            {
+                vmessclient_lstate_t *ls  = lineGetState(f.carrier, f.client);
+                ls->output_crypto.counter = UINT16_MAX;
+                sendApplication("B", 1);
+            }
+            else
+                finishApplication();
+            for (unsigned turn = 0; turn < 8 && (lineIsAlive(f.application) || lineIsAlive(f.carrier)); ++turn)
+                discard wloopProcessEvents(f.env.loop, 0);
+            twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.transport_finishes == 1,
+                       "a close waited behind the parser's closed gate");
+        }
+        else
+        {
+            twfRequire(f.pauses == f.resumes && f.down_calls == sent && f.down_size == (size_t) sent * kBody,
+                       "a held record was lost or its producer stayed paused");
+            for (size_t i = 0; i < f.down_size; ++i)
+                twfRequire(f.down[i] == (i / kBody) % 251, "a held record changed order or bytes");
+        }
+        end();
+    }
+    memoryFree(wire);
+}
 static void modesAndSplits(void)
 {
     const char *names[] = {"aes-128-gcm", "chacha20-poly1305", "none", "zero"};
@@ -1848,6 +1917,7 @@ int main(void)
     TEST_RUN_CASE(queuedCarrierStartup);
     TEST_RUN_CASE(queuedCarrierTimer);
     TEST_RUN_CASE(coalescedUdp);
+    TEST_RUN_CASE(downloadOutrunsParser);
     TEST_RUN_CASE(modesAndSplits);
     TEST_RUN_CASE(reentryAndPressure);
     TEST_RUN_CASE(closeAndMalformed);

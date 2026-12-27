@@ -2,6 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "TrojanCommon/protocol.h"
+#include "tunnel_input_hold.h"
 #include "wwapi.h"
 
 /* Each remote owns its immutable key; the client map borrows it until detach.
@@ -135,6 +136,7 @@ typedef struct trojanserver_lstate_s
     size_t                    paused_remotes;
     uint16_t                  pending_udp;
     tunnel_feedback_wait_t    input_ready;
+    tunnel_input_hold_t       input_hold;
     bool                      waiting_for_creator;
     bool                      orderly_finish;
 

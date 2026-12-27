@@ -39,6 +39,7 @@ void vmessserverLinestateDestroy(vmessserver_lstate_t *ls)
     assert(ls->tcp_service_line == NULL && ls->client_line == NULL && ! ls->client_line_ref_held);
     assert(ls->udp_destination_count == 0);
     tunnelCancelFeedback(&ls->input_ready);
+    tunnelCancelFeedback(&ls->input_hold.release);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     tunnelCancelFeedback(&ls->response_wake);

@@ -4,16 +4,17 @@
 #include "tunnel_dispatch.h"
 
 /* A yielded suffix and a partial datagram share the same charge limit. */
-static void settleUdpInput(trojanclient_lstate_t *ls)
+static bool settleUdpInput(trojanclient_lstate_t *ls)
 {
     if (bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))
-        return;
+        return true;
 
     LOGW("TrojanClient: closing connection: retained input charge limit exceeded "
          "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
          bufferreaderCharge(&ls->reader),
          (unsigned) kTrojanClientMaxInputCharge);
     tunnelCloseFrom(ls->tunnel, ls->line);
+    return false;
 }
 
 /* Keep a coalesced wire suffix in the bounded reader. Its complete
@@ -54,7 +55,8 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
     /* A legal coalesced read can exceed the other line's entire
      * allowance. Yield between whole datagrams as well as by count. */
     const size_t initial   = bufferreaderLength(&ls->reader);
-    unsigned remaining = kTrojanUdpBurst;
+    unsigned     remaining = kTrojanUdpBurst;
+    bool         yielded   = false;
     for (;;)
     {
         if (bufferreaderLength(&ls->reader) != 0 &&
@@ -66,6 +68,7 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
                 tunnelCloseFrom(t, l);
                 return;
             }
+            yielded = true;
             break;
         }
         const socks_address_result_t header = trojanclientReadUdpHeader(ls);
@@ -80,7 +83,10 @@ static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
         /* Parser cursor and accounting are committed before any reentrant callback. */
         tunnelPrevDownstreamPayload(t, application, body);
     }
-    settleUdpInput(ls);
+    /* Later input waits in the queue, where the line's allowance slows
+     * its producer. In the reader it would only fill the private limit. */
+    if (settleUdpInput(ls))
+        tunnelInputHoldSet(&ls->input_hold, t, l, false, yielded);
 }
 
 void trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -117,10 +123,6 @@ void trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
-    {
-        settleUdpInput(ls);
-        return;
-    }
+    assert(! wloopDeferPending(&ls->input_wake) && ! tunnelFeedbackPending(&ls->input_ready));
     runInput(t, l, ls);
 }

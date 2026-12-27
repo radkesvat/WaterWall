@@ -21,10 +21,7 @@ void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l)
     /* Publish before reentry. Resume may replace the backend and acquire a new
      * hold, or destroy this client; nothing writes state after the callback. */
     client->udp_source_pause_sent = client->udp_backend_paused;
-    if (client->udp_source_pause_sent)
-        tunnelPrevDownstreamPause(t, client_l);
-    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        tunnelPrevDownstreamResume(t, client_l);
+    tunnelInputHoldPressure(&client->input_hold, t, client_l, true, client->udp_source_pause_sent);
 }
 
 void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)

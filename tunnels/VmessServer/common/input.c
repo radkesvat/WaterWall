@@ -100,7 +100,7 @@ static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls, lin
     return pending;
 }
 
-static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, bool resume_udp);
+static void processRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, bool resume_udp);
 
 static void continueInput(void *userdata)
 {
@@ -121,7 +121,7 @@ static void continueInput(void *userdata)
             tunnelFailLine(t, line);
         return;
     }
-    discard drainRecords(t, line, ls, ls->request.command == kVmessCmdUdp);
+    processRecords(t, line, ls, ls->request.command == kVmessCmdUdp);
 }
 
 static void wakeInput(void *userdata)
@@ -248,6 +248,20 @@ close:
     return false;
 }
 
+static void processRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, bool resume_udp)
+{
+    if (! drainRecords(t, l, ls, resume_udp))
+        return;
+    /* Later input waits in the queue, where the line's allowance slows
+     * its producer. In the reader it would only fill the private limit. */
+    tunnelInputHoldSet(&ls->input_hold,
+                       t,
+                       l,
+                       true,
+                       ls->waiting_for_remote || wloopDeferPending(&ls->input_wake) ||
+                           tunnelFeedbackPending(&ls->input_ready));
+}
+
 static void drainFinalInput(void *userdata);
 
 /* Finish can enter between decoder batches. Resume the closing wire's
@@ -306,5 +320,5 @@ void vmessserverProcessInput(tunnel_t *t, line_t *l)
     if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
         return;
     if (ls->crypto_ready)
-        discard drainRecords(t, l, ls, false);
+        processRecords(t, l, ls, false);
 }

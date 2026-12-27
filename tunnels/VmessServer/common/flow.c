@@ -162,7 +162,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
             if (ls->next_finished)
                 tunnelCompleteFinish(t, line);
             else
-                tunnelCloseFrom(t, line);
+                tunnelInputHoldClose(&ls->input_hold, t, line, true);
             return false;
         }
         /* Publish the remainder before a callback can append or retire

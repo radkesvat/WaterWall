@@ -113,8 +113,14 @@ static bool drainInput(tunnel_t *t, line_t *l, line_t *application, vlessclient_
 static void runInput(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
     line_t *application = ls->kind == kVlessClientLineKindUdpCarrier ? ls->application_line : l;
-    if (drainInput(t, l, application, ls) && settleInput(ls))
+    if (! drainInput(t, l, application, ls) || ! settleInput(ls))
+        return;
+    if (application == l)
         vlessclientTryCompleteTcp(t, l, ls);
+    else
+        /* Later input waits in the queue, where the line's allowance slows
+         * its producer. In the reader it would only fill the private limit. */
+        tunnelInputHoldSet(&ls->input_hold, t, l, false, wloopDeferPending(&ls->input_wake));
 }
 
 void vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -146,11 +152,6 @@ void vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelCloseFrom(t, l);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
-    {
-        discard settleInput(ls);
-        return;
-    }
-
+    assert(! wloopDeferPending(&ls->input_wake) && ! tunnelFeedbackPending(&ls->input_ready));
     runInput(t, l, ls);
 }

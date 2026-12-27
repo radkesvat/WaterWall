@@ -1509,6 +1509,159 @@ static void submitSplitBatch(tunnel_t *owner, line_t *line, sbuf_t *input)
     tunnelNextUpstreamPayload(owner, line, input);
 }
 
+static size_t upload_bytes;
+
+static void checkUploadBytes(tunnel_t *sink, line_t *service, sbuf_t *buf)
+{
+    discard        sink;
+    const uint8_t *data = sbufGetRawPtr(buf);
+    for (size_t i = 0; i < sbufGetLength(buf); ++i, ++upload_bytes)
+        twfRequire(data[i] == (uint8_t) (upload_bytes % 251), "the upload lost or reordered a byte");
+    lineReuseBuffer(service, buf);
+}
+
+static void discardReply(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    discard prev;
+    lineReuseBuffer(line, buf);
+}
+
+static void closeServiceAtPayload(tunnel_t *sink, line_t *service, sbuf_t *buf)
+{
+    lineReuseBuffer(service, buf);
+    tunnelCloseFrom(sink, service);
+}
+
+static unsigned wire_pauses, wire_resumes;
+static void     countWirePause(tunnel_t *prev, line_t *line)
+{
+    discard prev;
+    discard line;
+    ++wire_pauses;
+}
+
+static void countWireResume(tunnel_t *prev, line_t *line)
+{
+    discard prev;
+    discard line;
+    ++wire_resumes;
+}
+
+/* The parser cannot run while its service is blocked. Input beyond its private
+ * 2 MiB has to wait in the line's queue, where the socket reader sees it. */
+static void uploadOutrunsParser(void)
+{
+    enum
+    {
+        kRecord  = 1000,
+        kBatch   = 32,
+        kBatches = 96
+    };
+    enum
+    {
+        kUnblock,
+        kStrictReply,
+        kServiceFinish,
+        kEndings
+    };
+    for (unsigned ending = 0; ending < kEndings; ++ending)
+    {
+        est_fixture_t f;
+        setup(&f, 1000);
+        vmessserver_tstate_t *ts = tunnelGetState(f.node);
+        if (ending == kStrictReply)
+            ts->counter_policy = kVmessCounterStrict;
+        customRequest(&f, VMESS_SECURITY_AES128_GCM, VMESS_OPTION_CHUNK, false, false);
+        f.prev->fnPauseD   = countWirePause;
+        f.prev->fnResumeD  = countWireResume;
+        f.next->fnPayloadU = checkUploadBytes;
+        upload_bytes       = 0;
+        wire_pauses = wire_resumes = 0;
+        vmess_body_ctx_t tx        = {0};
+        twfRequire(vmessBodyInit(&tx,
+                                 vector_key,
+                                 vector_iv,
+                                 VMESS_SECURITY_AES128_GCM,
+                                 VMESS_OPTION_CHUNK,
+                                 kVmessCmdTcp,
+                                 true,
+                                 kVmessCounterWrap) == kWCryptoOk,
+                   "upload sender setup");
+        tunnelBlockUpstreamPayload(f.next, tcpService(&f));
+        static uint8_t wire[kBatch * (kRecord + 32)];
+        size_t         sent = 0, sent_wire = 0;
+        for (unsigned i = 0; i < kBatches; ++i)
+        {
+            size_t size = 0;
+            for (unsigned j = 0; j < kBatch; ++j)
+            {
+                uint8_t plain[kRecord];
+                for (unsigned k = 0; k < kRecord; ++k)
+                    plain[k] = (uint8_t) (sent++ % 251);
+                size_t written = 0;
+                twfRequire(vmessBodySeal(&tx, plain, kRecord, false, wire + size, sizeof(wire) - size, &written) ==
+                               kWCryptoOk,
+                           "failed to append an upload record");
+                size += written;
+            }
+            sendBytes(&f, wire, size);
+            settle(&f);
+            sent_wire += size;
+            twfRequire(lineCanStartWork(f.line, f.node), "a blocked service closed a healthy upload");
+        }
+        twfRequire(sent_wire > kVmessServerMaxPendingBytes && ! upload_bytes, "the upload did not outrun the parser");
+        twfRequire(tunnelInputBlocked(f.node, f.line, true) && tunnelReceiverPayloadPending(f.node, f.line, true) &&
+                       wire_pauses == 1 && ! wire_resumes,
+                   "the parser did not stop its reader exactly once");
+        vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
+        if (ending == kUnblock)
+        {
+            tunnelUnblockUpstreamPayload(f.next, tcpService(&f));
+            settle(&f);
+            twfRequire(upload_bytes == sent && lineCanStartWork(f.line, f.node) && ! ls->input_bytes &&
+                           ! tunnelInputBlocked(f.node, f.line, true) && wire_pauses == wire_resumes,
+                       "the parser left input behind or kept its reader stopped");
+        }
+        else if (ending == kStrictReply)
+        {
+            /* The reply starts on the service line, so the close of the
+             * wire waits behind the input that the closed gate holds. */
+            line_t *service           = tcpService(&f);
+            ls->output_crypto.counter = UINT16_MAX;
+            tunnelPrevDownstreamPayload(f.next, service, estBytes(f.line, "B", 1));
+            settle(&f);
+            twfRequire(! lineIsAlive(f.line) && f.down_finish_count == 1 &&
+                           atomic_load(&ts->stats.strict_exhaustion) == 1,
+                       "a strict close waited behind the parser's closed gate");
+            tunnelUnblockUpstreamPayload(f.next, service);
+            settle(&f);
+        }
+        else
+        {
+            /* The wire still drains the reply. Nothing parses its upload now. */
+            f.prev->fnPayloadD = discardReply;
+            tunnelBlockDownstreamPayload(f.prev, f.line);
+            for (unsigned i = 0; i < 1000 && ! bufferqueueGetEntryCount(&ls->pending_down); ++i)
+            {
+                tunnelPrevDownstreamPayload(f.next, tcpService(&f), estBytes(f.line, "B", 1));
+                settle(&f);
+            }
+            twfRequire(bufferqueueGetEntryCount(&ls->pending_down), "the wire accepted the whole reply");
+            f.next->fnPayloadU = closeServiceAtPayload;
+            tunnelUnblockUpstreamPayload(f.next, tcpService(&f));
+            settle(&f);
+            twfRequire(lineIsAlive(f.line) && ! f.down_finish_count && ! tunnelInputBlocked(f.node, f.line, true) &&
+                           ! tunnelReceiverPayloadPending(f.node, f.line, true) && wire_pauses == wire_resumes,
+                       "service loss left the wire reader stopped");
+            tunnelUnblockDownstreamPayload(f.prev, f.line);
+            settle(&f);
+            twfRequire(! lineIsAlive(f.line) && f.down_finish_count == 1, "the wire did not finish after its reply");
+        }
+        vmessBodyDestroy(&tx);
+        closeFixture(&f);
+    }
+}
+
 static void recordBurstAcrossTurns(void)
 {
     enum
@@ -1577,7 +1730,7 @@ static void recordBurstAcrossTurns(void)
                        burst_count <= kVmessServerBurst && wire->input_bytes > 0 &&
                        bufferbudgetGetUsage(&wire->upstream_budget).charge > 0,
                    "first burst missed its yield or lost the reserved wire suffix");
-        /* Further input joins the suffix. No receiver Resume is necessary. */
+        /* Further input waits behind the suffix. No receiver Resume is necessary. */
         plain[prefix] = (uint8_t) expected[0]++;
         sealSend(&f, &tx, plain, prefix + 1);
         if (finish)
@@ -1586,7 +1739,8 @@ static void recordBurstAcrossTurns(void)
             lineRef(service);
             tunnelCloseFrom(f.prev, f.line);
             settle(&f);
-            twfRequire(tunnelFinishIsDeferred(f.node, f.line) && f.line->close_item &&
+            /* Finish waits behind the input that the closed gate holds. */
+            twfRequire(tunnelReceiverPayloadPending(f.node, f.line, true) && f.line->close_item &&
                            tunnelReceiverPayloadPending(f.next, service, true) && ! burst_count &&
                            ! f.up_finish_count && ! lineRunnableEventCount(f.line),
                        "wire Finish abandoned the charged input suffix or spun through a blocked handoff");
@@ -3114,6 +3268,7 @@ int main(void)
     TEST_RUN_CASE(packetaddrPendingInitAtWorkerDrain);
     TEST_RUN_CASE(packetaddrTerminalFlushDuringDrain);
     TEST_RUN_CASE(recordBurstAcrossTurns);
+    TEST_RUN_CASE(uploadOutrunsParser);
     TEST_RUN_CASE(packetaddrDeniedBeforeTable);
     TEST_RUN_CASE(packetaddrReplayBeforeTable);
     TEST_RUN_CASE(packetaddrSourceDrainsBackends);

@@ -4,6 +4,7 @@
 #include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "TrojanCommon/protocol.h"
+#include "tunnel_input_hold.h"
 #include "wwapi.h"
 
 typedef enum trojanclient_phase_e
@@ -68,6 +69,7 @@ typedef struct trojanclient_lstate_s
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
     tunnel_feedback_wait_t input_ready;
+    tunnel_input_hold_t    input_hold;
     wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
     tunnel_feedback_wait_t due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
 

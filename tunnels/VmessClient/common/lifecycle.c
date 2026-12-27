@@ -74,7 +74,7 @@ void vmessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
         if (reason == kLineCleanupAbort)
             tunnelFailLine(t, peer);
         else
-            tunnelCloseFrom(t, peer);
+            tunnelInputHoldClose(&other->input_hold, t, peer, false);
     }
     vmessclientLinestateDestroy(ls);
 }
@@ -107,5 +107,5 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     }
 
     if (origin == kVmessClientCloseInternal)
-        tunnelCloseFrom(t, l);
+        tunnelInputHoldClose(&ls->input_hold, t, l, false);
 }

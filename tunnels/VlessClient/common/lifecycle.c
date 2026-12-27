@@ -44,7 +44,7 @@ void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
         if (reason == kLineCleanupAbort)
             tunnelFailLine(t, peer);
         else
-            tunnelCloseFrom(t, peer);
+            tunnelInputHoldClose(&other->input_hold, t, peer, false);
     }
     vlessclientLinestateDestroy(ls);
 }

@@ -2,6 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "VlessCommon/protocol.h"
+#include "tunnel_input_hold.h"
 #include "wwapi.h"
 
 typedef enum vlessserver_line_kind_e
@@ -65,6 +66,7 @@ typedef struct vlessserver_lstate_s
      * into pending_up before its separate budget is attached. */
     buffer_reader_t         reader;
     tunnel_feedback_wait_t  input_ready;
+    tunnel_input_hold_t     input_hold;
     wloop_deferred_t        input_wake; // Resume the wire suffix after the queued datagrams.
     buffer_queue_t          pending_up;
     uint8_t                 header[kVlessMaxRequestLen];

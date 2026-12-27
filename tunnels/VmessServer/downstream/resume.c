@@ -23,7 +23,8 @@ void vmessserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
     if (ls->line_kind == kVmessServerLineKindTcpService)
     {
         assert(ls->client_line != NULL);
-        tunnelPrevDownstreamResume(t, ls->client_line);
+        vmessserver_lstate_t *client = lineGetState(ls->client_line, t);
+        tunnelInputHoldPressure(&client->input_hold, t, ls->client_line, true, false);
         return;
     }
     if (ls->phase == kVmessServerPhaseFallback)

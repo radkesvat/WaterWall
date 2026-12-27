@@ -9,6 +9,7 @@ void vlessclientLinestateInitialize(vlessclient_lstate_t *ls, line_t *l)
 void vlessclientLinestateDestroy(vlessclient_lstate_t *ls)
 {
     tunnelCancelFeedback(&ls->input_ready);
+    tunnelCancelFeedback(&ls->input_hold.release);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     tunnelCancelFeedback(&ls->due_wake);

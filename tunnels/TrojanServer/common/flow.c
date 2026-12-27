@@ -80,6 +80,12 @@ bool trojanserverPump(tunnel_t *t, line_t *l)
     {
         if (! drainDatagrams(t, l, ls))
             return false;
+        ls->pumping = false;
+        /* Later input waits in the queue, where the line's allowance slows
+         * its producer. In the reader it would only fill the private limit. */
+        tunnelInputHoldSet(
+            &ls->input_hold, t, l, true, ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready));
+        return true;
     }
     else if (ls->branch == kTrojanServerBranchFallback)
     {
@@ -177,10 +183,7 @@ void trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client)
     if (client->prev_pause_sent == paused)
         return;
     client->prev_pause_sent = paused;
-    if (paused)
-        tunnelPrevDownstreamPause(t, client->line);
-    else if (! wloopIsQuiescing(getCurrentWorkerLoop()))
-        tunnelPrevDownstreamResume(t, client->line);
+    tunnelInputHoldPressure(&client->input_hold, t, client->line, true, paused);
 }
 
 void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)

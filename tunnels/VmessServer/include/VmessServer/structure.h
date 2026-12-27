@@ -4,6 +4,7 @@
 #include "FallbackReplay/fallback_replay.h"
 #include "VmessCommon/record_reader.h"
 #include "replay.h"
+#include "tunnel_input_hold.h"
 #include "wwapi.h"
 
 typedef struct vmessserver_auth_runtime_s vmessserver_auth_runtime_t;
@@ -149,6 +150,7 @@ struct vmessserver_lstate_s
     bool                                  next_finished;
     /* The independent wire drain may outlive its detached TCP service. */
     tunnel_feedback_wait_t      input_ready;
+    tunnel_input_hold_t         input_hold;
     wloop_deferred_t            input_wake;
     line_t                     *waiting_for_remote; // Exact sealed member blocking an unread record.
     tunnel_feedback_wait_t      member_ready, response_wake, permission_wake;

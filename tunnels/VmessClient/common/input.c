@@ -99,7 +99,7 @@ static void continueInput(void *userdata)
     vmessclientReceive(t, l);
 }
 
-static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
+static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
 {
     vmessclient_tstate_t      *ts    = tunnelGetState(t);
     const vmess_record_input_t input = {
@@ -115,7 +115,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             {
                 if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
                     goto close;
-                return;
+                return true;
             }
             --remaining;
         }
@@ -123,7 +123,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         {
             sbuf_t *out = receiveHead(ls);
             if (out == NULL)
-                return;
+                return true;
             ls->receive_head = NULL;
             bufferbudgetReservationRelease(&ls->input_reservation);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
@@ -135,7 +135,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         switch (result.status)
         {
         case kVmessRecordNeedMore:
-            return;
+            return true;
         case kVmessRecordLengthError:
             vmessclientSetReason(ls, kVmessClientReasonLengthFailure);
             goto close;
@@ -192,6 +192,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
     }
 close:
     vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+    return false;
 }
 
 void vmessclientReceive(tunnel_t *t, line_t *l)
@@ -207,6 +208,8 @@ void vmessclientReceive(tunnel_t *t, line_t *l)
         vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
         vmessclientCloseLine(t, l, kVmessClientCloseInternal);
     }
-    else if (result > 0)
-        drainRecords(t, l, application, ls);
+    else if (result > 0 && drainRecords(t, l, application, ls) && application != l)
+        /* Later input waits in the queue, where the line's allowance slows
+         * its producer. In the reader it would only fill the private limit. */
+        tunnelInputHoldSet(&ls->input_hold, t, l, false, wloopDeferPending(&ls->input_wake));
 }

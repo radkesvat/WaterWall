@@ -80,7 +80,7 @@ static void continueInput(void *userdata)
         tunnelFailLine(t, l);
 }
 
-bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
+static bool drainPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
     /* A legal coalesced read can exceed the other line's entire
      * allowance. Yield between whole datagrams as well as by count. */
@@ -123,5 +123,15 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
         tunnelNextUpstreamPayload(t, remote_l, packet);
     }
+    return true;
+}
+
+bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
+{
+    if (! drainPackets(t, l, ls))
+        return false;
+    /* Later input waits in the queue, where the line's allowance slows
+     * its producer. In the reader it would only fill the private limit. */
+    tunnelInputHoldSet(&ls->input_hold, t, l, true, ls->waiting_for_remote || wloopDeferPending(&ls->input_wake));
     return true;
 }

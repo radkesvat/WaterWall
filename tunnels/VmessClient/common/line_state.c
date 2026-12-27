@@ -21,6 +21,7 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
                                                                        : &ts->stats.active_applications);
     }
     tunnelCancelFeedback(&ls->input_ready);
+    tunnelCancelFeedback(&ls->input_hold.release);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     tunnelCancelFeedback(&ls->due_wake);

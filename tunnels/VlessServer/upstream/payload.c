@@ -28,11 +28,5 @@ void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l);
         return;
     }
-    if (ls->waiting_for_remote || wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
-    {
-        if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
-            tunnelCloseFrom(t, l);
-        return;
-    }
     discard vlessserverDrainInput(t, l, ls);
 }

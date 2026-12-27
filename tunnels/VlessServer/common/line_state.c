@@ -18,6 +18,7 @@ void vlessserverLinestateInitialize(vlessserver_lstate_t *ls, tunnel_t *t, line_
 void vlessserverLinestateDestroy(vlessserver_lstate_t *ls)
 {
     tunnelCancelFeedback(&ls->input_ready);
+    tunnelCancelFeedback(&ls->input_hold.release);
     tunnelCancelFeedback(&ls->remote_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);

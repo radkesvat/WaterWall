@@ -58,6 +58,11 @@ static void memberRetired(void *userdata)
     vmessserver_lstate_t *client = userdata;
     if (client->next_finished)
     {
+        /* Nothing parses the remaining upload. Let it through to be
+         * discarded, so that the wire reader does not stay stopped. */
+        client->input_hold.held = false;
+        tunnelUnblockUpstreamPayload(client->tunnel, client->line);
+        tunnelInputHoldPressure(&client->input_hold, client->tunnel, client->line, true, false);
         vmessserverFinishResponse(client->tunnel, client->line);
         return;
     }
