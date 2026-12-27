@@ -2,6 +2,7 @@
 
 #include "async_dns.h"
 #include "lifecycle.h"
+#include "loggers/log_rate_limiter.h"
 #include "threadsafe_generic_pool.h"
 #include "watomic.h"
 #include "wlibc.h"
@@ -31,6 +32,7 @@ typedef struct tunnel_dispatch_s
     struct list_head                decisions; // All registrations, ready or parked, for quiescence.
     struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
+    log_rate_limiter_t              drops; // Connections that WW itself ended.
     unsigned                        decisions_left;
     unsigned                        granted; // Event budget of the next pass over this backlog. Zero without one.
     bool                            driving, stopping, draining;

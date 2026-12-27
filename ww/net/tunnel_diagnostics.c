@@ -1,8 +1,10 @@
-#include "tunnel.h"
-
+/* The first logger header selects the log for this file. */
 #include "loggers/network_logger.h"
+
+#include "loggers/log_rate_limiter.h"
 #include "node_builder/config_policy.h"
 #include "objects/node.h"
+#include "tunnel_dispatch_internal.h"
 
 static const char *lineTransportName(const address_context_t *destination, char *mixed, size_t capacity)
 {
@@ -51,4 +53,53 @@ void tunnelLogTransportRefusal(tunnel_t *t, const address_context_t *destination
                               : allowed == kAddressContextTransportUdp ? "UDP"
                                                                        : "TCP or UDP";
     tunnelLogTransportRequirement(t, destination, requirement);
+}
+
+/* One line per second and worker. A flood ends many connections. */
+static bool dropIsReported(const line_t *line, log_rate_limiter_report_t *report)
+{
+    *report = logRateLimiterRecordImmediate(&dispatchWorker(line)->dispatch.drops, 1000);
+    return report->should_log;
+}
+
+static const char *nodeName(const tunnel_t *t)
+{
+    const node_t *node = t->node;
+    return configPolicyDiagnostic(node != NULL && node->name != NULL ? node->name : "<internal>");
+}
+
+void dispatchLogRefusedInput(const line_t *line, const tunnel_t *at, bool upstream, size_t charge, const char *reason)
+{
+    log_rate_limiter_report_t report;
+    if (! dropIsReported(line, &report))
+        return;
+    const line_direction_t *dir    = &line->directions[upstream];
+    const size_t            shared = bufferbudgetGetLimits(dir->budget).charge;
+    LOGW("Dispatch: dropping a connection: %s (node=%s, direction=%s, incoming_charge_bytes=%zu, "
+         "queued_charge_bytes=%zu, line_limit_bytes=%zu, budget_used_bytes=%zu, budget_limit_bytes=%zu, dropped=%llu, "
+         "total_dropped=%llu, worker=%u)",
+         reason,
+         nodeName(at),
+         upstream ? "upstream" : "downstream",
+         charge,
+         dir->queued.charge,
+         min(dir->ceiling, shared),
+         bufferbudgetGetUsage(dir->budget).charge,
+         shared,
+         (unsigned long long) report.events,
+         (unsigned long long) report.total,
+         (unsigned) lineGetWID(line));
+}
+
+void dispatchLogCloseTimeout(const line_t *line)
+{
+    log_rate_limiter_report_t report;
+    if (! dropIsReported(line, &report))
+        return;
+    LOGW("Dispatch: dropping a connection: line-close-timeout-ms passed before it could finish (created_by=%s, "
+         "dropped=%llu, total_dropped=%llu, worker=%u)",
+         nodeName(line->creator),
+         (unsigned long long) report.events,
+         (unsigned long long) report.total,
+         (unsigned) lineGetWID(line));
 }

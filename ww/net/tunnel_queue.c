@@ -143,7 +143,10 @@ void dispatchNotify(line_t *line, bool upstream)
         observer->changed(observer->context);
 }
 
-static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, bool snapshot, buffer_budget_cost_t *cost)
+static const char kGroupRefusal[] = "buffer limit of its owner reached";
+
+static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, bool snapshot, buffer_budget_cost_t *cost,
+                         const char **refusal)
 {
     const bool        upstream = event->upstream;
     line_direction_t *dir      = &line->directions[upstream];
@@ -161,6 +164,7 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, boo
     if (! observeCost(dir, dir->queued.charge + cost->charge, parked))
     {
         bufferbudgetRelease(dir->budget, *cost);
+        *refusal = kGroupRefusal;
         return false;
     }
     dir->queued.charge += cost->charge;
@@ -258,7 +262,7 @@ void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
     refreshInput(line, extra, upstream);
     refreshReceiver(line, extra);
     if (parked != (dir->parked != 0) && ! observeCost(dir, dir->queued.charge, dir->parked != 0))
-        dispatchAbort(line);
+        dispatchRefuseInput(line, t, upstream, 0, kGroupRefusal);
     dispatchSchedule(getCurrentWorker(), line);
     dispatchNotify(line, upstream);
     dispatchWakeDecisions(line);
@@ -373,10 +377,11 @@ static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_
 tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, bool snapshot)
 {
     line_t              *line = event->line;
-    buffer_budget_cost_t cost = {0};
-    if (! line->is_packet_line && ! reserveEvent(line, event, snapshot, &cost))
+    buffer_budget_cost_t cost    = {0};
+    const char          *refusal = "waiting input limit reached";
+    if (! line->is_packet_line && ! reserveEvent(line, event, snapshot, &cost, &refusal))
     {
-        dispatchAbort(line);
+        dispatchRefuseInput(line, event->start, event->upstream, cost.charge, refusal);
         return NULL;
     }
 

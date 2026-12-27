@@ -368,6 +368,22 @@ void dispatchAbort(line_t *line)
     dispatchRequestBoundary(worker);
 }
 
+/* No tunnel sees why WW ends its line, so WW reports it. Shutdown expires the
+ * remaining deadlines too, but that is no fault. */
+void dispatchRefuseInput(line_t *line, tunnel_t *at, bool upstream, size_t charge, const char *reason)
+{
+    if (! line->aborting && lineIsAlive(line))
+        dispatchLogRefusedInput(line, at, upstream, charge, reason);
+    dispatchAbort(line);
+}
+
+static void closeDeadlinePassed(line_t *line)
+{
+    if (! line->aborting && lineIsAlive(line) && ! dispatchWorker(line)->dispatch.stopping)
+        dispatchLogCloseTimeout(line);
+    dispatchAbort(line);
+}
+
 /* A Stop hook can walk its owned lines until empty in one operation.
  * Its own close has to consume the item before that loop advances. */
 static void settleStopAborts(tunnel_dispatch_t *dispatch)
@@ -397,7 +413,7 @@ static void closeExpired(local_idle_item_t *item)
     // Expiry owns the item. During table drain it is already detached.
     line->close_item        = NULL;
     line->close_deadline_ms = 0;
-    dispatchAbort(line);
+    closeDeadlinePassed(line);
     lineUnref(line);
 }
 
@@ -410,7 +426,7 @@ bool tunnelDispatchHasTime(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     if (deadlineReached(line))
-        dispatchAbort(line);
+        closeDeadlinePassed(line);
     return ! line->aborting;
 }
 
@@ -465,7 +481,7 @@ static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce
     if (deadlineReached(line))
     {
         if (enforce_deadline)
-            dispatchAbort(line);
+            closeDeadlinePassed(line);
         return false;
     }
     if (! lineTunnelIsAttached(line, self))

@@ -132,6 +132,7 @@ static inline bool inputHeld(const tunnel_input_t *input)
 worker_t *dispatchWorker(const line_t *line);
 void      dispatchSchedule(worker_t *worker, line_t *line);
 void      dispatchAbort(line_t *line);
+void      dispatchRefuseInput(line_t *line, tunnel_t *at, bool upstream, size_t charge, const char *reason);
 void      dispatchRequestBoundary(worker_t *worker);
 
 line_slot_extra_t       *ensureSlotExtra(line_t *line, tunnel_t *t);
@@ -146,6 +147,9 @@ void                     dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry);
 void                     dispatchReleaseBindings(line_t *line);
 
 void dispatchWakeDecisions(line_t *line);
+
+void dispatchLogRefusedInput(const line_t *line, const tunnel_t *at, bool upstream, size_t charge, const char *reason);
+void dispatchLogCloseTimeout(const line_t *line);
 void dispatchRunDecision(tunnel_dispatch_t *dispatch);
 void dispatchCancelDecisions(tunnel_dispatch_t *dispatch);
 void dispatchRevokeSlot(line_slot_extra_t *extra, bool keep_drains);

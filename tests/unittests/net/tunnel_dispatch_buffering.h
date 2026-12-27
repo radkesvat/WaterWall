@@ -380,7 +380,7 @@ static void caseBlockedGrant(void)
         line_t *line = createLine(path[kA]);
         tunnelNextUpstreamInit(path[kA], line);
         tunnelBlockDownstreamPayload(path[kC], line);
-        admission = (admission_trace_t) {0};
+        admission    = (admission_trace_t) {0};
         sbuf_t *body = queuedAllocation((4U << 20) - sizeof(sbuf_t) - kSbufAllocationAlignment, 1);
         twfRequire(sbufGetQueueCharge(body) == (4U << 20) &&
                        checkedInput(path[kD], line, false, body) == kTunnelPayloadQueued && admission.marker &&
@@ -496,7 +496,7 @@ static void caseEmptyGateDrain(void)
     twfSetCase("an empty gate owns a writer wait even without a payload or runnable event");
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 0);
-    twf_trace_t trace = {0};
+    twf_trace_t trace   = {0};
     tunnel_t   *owner   = twfCreatePrevTunnel(&trace);
     tunnel_t   *sink    = twfCreateNextTunnel(&trace);
     sink->onLineCleanup = releaseSiblingGate;
