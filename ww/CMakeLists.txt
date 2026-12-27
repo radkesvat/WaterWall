@@ -171,6 +171,7 @@ add_library(ww STATIC
     net/tunnel_diagnostics.c
     net/line.c
     net/chain.c
+    net/topology.c
     net/node_layer_solver.c
     net/context.c
     net/generic_sniffer.c
@@ -1746,6 +1747,8 @@ if(BUILD_TESTING)
         managers/socket_manager_iptables_recovery.c
         net/adapter.c
         net/tunnel.c
+        net/chain.c
+        net/topology.c
         net/tunnel_dispatch.c
         net/tunnel_queue.c
         net/tunnel_decision.c

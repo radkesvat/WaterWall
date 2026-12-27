@@ -19,7 +19,8 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->fnPauseD   = &ctpTunnelDownstreamPause;
     t->fnResumeD  = &ctpTunnelDownstreamResume;
 
-    t->onChain          = &ctpTunnelOnChain;
+    t->onDescribe       = &ctpTunnelDescribe;
+    t->onPrepare        = &ctpTunnelOnPrepair;
     t->onStart          = &ctpTunnelOnStart;
     t->onQuiesceRequest = &ctpTunnelOnQuiesceRequest;
     t->onQuiesceWait    = &ctpTunnelOnQuiesceWait;
@@ -30,7 +31,7 @@ static void initializeTunnelCallbacks(tunnel_t *t)
 
 /*
  * The same internal-resolver pattern the connectors use: a DomainResolver is
- * inserted directly in front of this node during chaining. Preparation remains
+ * the first hop into this node. Preparation remains
  * active with lookup disabled; Init rejects unresolved input in that case. With
  * lookup enabled, DNS settles before Init without retaining payload in this node.
  */
@@ -43,7 +44,6 @@ static bool ctpCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("ConnectionToPackets: failed to configure internal DomainResolver node");

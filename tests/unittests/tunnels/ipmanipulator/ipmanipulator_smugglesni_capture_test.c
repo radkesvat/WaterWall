@@ -467,7 +467,6 @@ static tunnel_t *createTestTunnel(tunnel_t *normal, tunnel_t *real)
     require(t != NULL, "failed to allocate test tunnel");
 
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
-    normal->onIndex = real->onIndex = tunnelDefaultOnIndex;
     tunnelBind(t, normal);
     tunnelBindDown(t, real);
     tunnel_t *path[] = {t, normal, real};

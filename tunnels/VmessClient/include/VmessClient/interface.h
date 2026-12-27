@@ -8,7 +8,7 @@ WW_EXPORT void         vmessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_
 WW_EXPORT tunnel_t    *vmessclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t vmessclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void vmessclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool vmessclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vmessclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);

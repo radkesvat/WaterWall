@@ -107,7 +107,7 @@ if(TARGET TlsClient)
     target_include_directories(tlsclient_fragment_test BEFORE PRIVATE
       ${CMAKE_SOURCE_DIR}/tunnels/TlsClient/boringssl/include)
     target_link_options(tlsclient_fragment_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=nodemanagerGetConfigNodeByHash" "-Wl,--wrap=nodemanagerCreateTunnelInstance"
+      "-Wl,--wrap=nodemanagerCreateTunnelInstance"
       "-Wl,--wrap=WW_BSSL_SSL_CTX_new" "-Wl,--wrap=WW_BSSL_BIO_new" "-Wl,--wrap=WW_BSSL_BIO_write"
       "-Wl,--wrap=WW_BSSL_X509_STORE_add_cert" "-Wl,--wrap=WW_BSSL_SSL_CTX_add_cert_compression_alg")
     target_link_libraries(tlsclient_fragment_test PRIVATE StreamFragmenter ww ssl crypto ww_test_support)

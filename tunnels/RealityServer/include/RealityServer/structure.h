@@ -200,7 +200,7 @@ void    realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
 void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
 line_t *realityserverFrontend(tunnel_t *t, line_t *source);
-void realityserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool    realityserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void realityserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

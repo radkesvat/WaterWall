@@ -577,7 +577,7 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
 
     if (ts->fallback_node != NULL)
     {
-        t->onChain = &tlsserverTunnelOnChain;
+        t->onDescribe = &tlsserverTunnelDescribe;
     }
 
     tlsserverInitializeSessionIdContext(ts, node);

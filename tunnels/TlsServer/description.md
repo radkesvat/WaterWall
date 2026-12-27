@@ -193,7 +193,7 @@ Use decimal digits only for the size in `builtin:SIZE`, within the same integer 
   Default: `true`
 
 - `fallback-node-name` `(string)`
-  Optional node name that receives the connection when the first upstream bytes are clearly not TLS before `TlsServer`
+  Optional stream branch that receives the connection when the first upstream bytes are clearly not TLS before `TlsServer`
   has committed to TLS. With `sni` configured, mismatched or absent SNI also selects this branch.
 
   Aliases: `fallback-node`, `fallback`
@@ -362,6 +362,11 @@ Common examples:
 So if your goal is wire-level similarity to default nginx, keep the defaults unless you have a specific reason to change them.
 
 ### Fallback behavior
+
+Fallback carries the incoming byte stream. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
 
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,

@@ -31,7 +31,6 @@ static bool vmessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("VmessClient: failed to configure internal DomainResolver node");
@@ -48,6 +47,7 @@ static bool vmessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
     domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, vmessclientDomainResolverPrepare, NULL);
     ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    t->onDescribe                     = vmessclientTunnelDescribe;
     return true;
 }
 
@@ -360,7 +360,6 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     t->fnPauseD   = &vmessclientTunnelDownstreamPause;
     t->fnResumeD  = &vmessclientTunnelDownstreamResume;
 
-    t->onChain   = &vmessclientTunnelOnChain;
     t->onLineCleanup = vmessclientCleanup;
     t->onDestroy = &vmessclientTunnelDestroy;
 

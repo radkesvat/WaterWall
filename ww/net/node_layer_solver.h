@@ -80,8 +80,7 @@ typedef enum node_layer_solver_code_e
     kNodeLayerSolverErrMetadataShape,
     kNodeLayerSolverErrStructural,
     kNodeLayerSolverErrRelativeMissingSide,
-    kNodeLayerSolverErrConflict,
-    kNodeLayerSolverErrConvergence
+    kNodeLayerSolverErrConflict
 
 } node_layer_solver_code_t;
 
@@ -107,10 +106,9 @@ bool nodeLayerValidateNodeMetadata(const node_t *node, node_layer_solver_status_
  * @brief Solves the edge layer domains for an assembled tunnel chain.
  *
  * Inspects all internal tunnels in the chain for metadata shape and structural consistency,
- * constructs the callback edge graph, seeds edge domains, propagates relations to a fixed point,
+ * constructs the callback edge graph, seeds edge domains, solves each group of related edges,
  * caches the solved edge domains in chain->resolved_{prev,next}_layer, and determines
- * chain->contains_packet_node. The cache remains valid only while chain topology is unchanged;
- * layer-dependent topology expansion must be followed by another solve before indexing.
+ * chain->contains_packet_node. The builder completes expansion and indexing before this solve.
  *
  * Does NOT call startupFailureRecord().
  *
@@ -124,7 +122,9 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
  * side may still resolve to L3 when the chain is solved. */
 unsigned nodeLayerDeclaredL4Kinds(const node_t *node, tunnel_layer_side_t side);
 
-/* Check a configured next link after solving the assembled sides. The physical
+/* Check a declared or expanded link after solving both sides. A raw fallback
+ * carries the input of its selector, so its source side is prev. The physical
  * callback edge can include private helpers, such as an embedded resolver.
  * The returned diagnostic redacts both endpoint identifiers under restricted config. */
-bool nodeLayerValidateL4Link(const tunnel_t *from, const tunnel_t *to, node_layer_solver_status_t *status);
+bool nodeLayerValidateL4Link(const tunnel_t *from, tunnel_layer_side_t side, const tunnel_t *to,
+                             node_layer_solver_status_t *status);

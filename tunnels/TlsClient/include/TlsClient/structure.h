@@ -121,7 +121,7 @@ static enum sslstatus getSslStatus(SSL *ssl, int n)
 WW_EXPORT void         tlsclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tlsclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t tlsclientTunnelApi(tunnel_t *instance, sbuf_t *message);
-void                   tlsclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool                   tlsclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 WW_EXPORT bool tlsclientTunnelIsHandshakeCompleted(tunnel_t *t, line_t *l);
 WW_EXPORT bool tlsclientTunnelGetHandshakeBinding(tunnel_t *t, line_t *l, tlsclient_handshake_binding_t *binding);

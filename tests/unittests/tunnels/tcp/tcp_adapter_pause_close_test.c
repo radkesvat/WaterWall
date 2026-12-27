@@ -2819,14 +2819,15 @@ static void runDirectionalPair(direct_close_t mode)
     // Observe the event where the listener normally consumes it.
     direct_est_calls      = 0;
     listener->fnEstD      = observeDirectEst;
-    tunnel_chain_t *chain = tunnelchainCreate(1);
-    tunnelBind(listener, connector);
-    tunnelchainInsert(chain, listener);
-    connector->onChain(connector, chain);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onIndex(chain->tunnels.tuns[i], i, &offset);
-    tunnelchainFinalize(chain);
+    source.hash_name      = calcHashBytes(source.name, stringLength(source.name));
+    source.hash_next = destination.hash_name = calcHashBytes(destination.name, stringLength(destination.name));
+    tunnel_t       *roots[]                  = {connector, listener};
+    tunnel_chain_t *chains[ARRAY_SIZE(roots)];
+    size_t          count = 0;
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
+               "direct TCP graph assembly failed");
+    tunnel_chain_t *chain = chains[0];
+    twfRequire(tunnelchainFinalize(chain), "direct TCP graph validation failed");
     twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "direct TCP startup rejected the fixture");
     tunnel_t *resolver = listener->next;
     twfRequire(resolver != NULL && resolver != connector && resolver->next == connector,

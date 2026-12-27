@@ -16,6 +16,9 @@
  */
 tunnel_t *pipetunnelCreate(tunnel_t *child);
 
+/** Borrow the wrapped tunnel during construction, before next is linked. */
+tunnel_t *pipetunnelGetChild(tunnel_t *wrapper);
+
 /**
  * @brief Destroy the pipeline tunnel.
  *

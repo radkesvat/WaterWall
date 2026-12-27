@@ -90,7 +90,6 @@ static bool vlessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("VlessServer: failed to configure internal UserController node");
@@ -427,9 +426,9 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &vlessserverTunnelOnChain;
+        t->onDescribe = &vlessserverTunnelDescribe;
     }
 
     const bool                  stream   = ts->allow_connect;

@@ -26,7 +26,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     t->fnPayloadD      = httpproxyserverTunnelDownstreamPayload;
     t->fnPauseD        = httpproxyserverTunnelDownstreamPause;
     t->fnResumeD       = httpproxyserverTunnelDownstreamResume;
-    t->onChain         = httpproxyserverTunnelOnChain;
     t->onPrepare       = httpproxyserverTunnelOnPrepair;
     t->onWorkerQuiesce = httpproxyserverTunnelOnWorkerQuiesce;
     t->onDestroy       = httpproxyserverTunnelDestroy;
@@ -43,7 +42,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
                                  nodeUserControllerGet(),
                                  node,
                                  ".user-controller",
-                                 kNodeChildLinkOwnerNext,
                                  node->node_settings_json))
             goto fail;
         ts->controller = nodemanagerCreateTunnelInstance(&ts->controller_node);
@@ -54,6 +52,8 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
         ts->controller_node.layer_group_prev_node = kNodeLayer4Stream;
         ts->controller_node.layer_group_next_node = kNodeLayer4Stream;
     }
+    if (ts->controller != NULL || ts->fallback_node != NULL)
+        t->onDescribe = httpproxyserverTunnelDescribe;
     return t;
 fail:
     httpproxyserverTunnelDestroy(t, NULL);

@@ -228,7 +228,6 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
     t->fnResumeD  = &testerserverTunnelDownstreamResume;
 
     t->onPrepare    = &testerserverTunnelOnPrepair;
-    t->onStart      = &testerserverTunnelOnStart;
     t->onWorkerStop = &testerserverTunnelOnWorkerStop;
     t->onDestroy    = &testerserverTunnelDestroy;
 

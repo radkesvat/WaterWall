@@ -4,7 +4,7 @@ add_library(StreamToPackets STATIC
                     instance/destroy.c
                     instance/api.c
                     instance/node.c
-                    instance/start.c
+                    instance/prepair.c
                     instance/stop.c
                     common/helpers.c
                     common/line_state.c

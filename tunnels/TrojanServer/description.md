@@ -172,7 +172,7 @@ configuration error.
   other nodes still apply.
 
 - `fallback-node-name` `(string)`
-  Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
+  Name of a stream branch for unauthenticated invalid probes or failed authentication.
 
   Aliases:
 
@@ -411,6 +411,14 @@ The exact listener, TLS, connector, and fallback node settings depend on those n
 - Optionally forwards unauthenticated invalid probes to a fallback branch.
 
 ### Fallback Behavior
+
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In database mode, use a separate branch so fallback traffic bypasses the
+private UserController.
 
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,

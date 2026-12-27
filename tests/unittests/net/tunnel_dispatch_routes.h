@@ -6,7 +6,7 @@
  * selected entry during cleanup, before the dispatcher sends local Finish. */
 typedef struct
 {
-    tunnel_t       *a, *x, *b, *c, *prefix, *d, *e;
+    tunnel_t       *a, *x, *b, *c, *prefix, *d, *e, *entry;
     tunnel_chain_t *chain;
     twf_trace_t     a_events, x_events, c_events, e_events;
     unsigned        cleanups;
@@ -27,7 +27,7 @@ static void branchInit(tunnel_t *t, line_t *l)
 {
     tunnel_t **selected = lineGetState(l, t);
     twfRequire(*selected == NULL, "branch Init reentered an attached slot");
-    *selected = lineGetMark(l) == NULL ? t->next : tunnelGetBranchEntry(t, branch.d);
+    *selected = lineGetMark(l) == NULL ? t->next : branch.entry;
     twfRequire(*selected != NULL, "could not resolve callable branch");
     tunnelSelectUpstreamInit(t, l, *selected);
 }
@@ -58,13 +58,10 @@ static void branchSetup(bool with_prefix, bool merge)
         tunnelBind(branch.a, branch.b);
     tunnelBindUp(branch.x, branch.b);
     tunnelBind(branch.b, branch.c);
+    branch.entry = with_prefix ? branch.prefix : branch.d;
+    tunnelBindDown(branch.b, branch.entry);
     if (with_prefix)
-    {
-        tunnelBindDown(branch.b, branch.prefix);
         tunnelBind(branch.prefix, branch.d);
-    }
-    else
-        tunnelBindDown(branch.b, branch.d);
     tunnelBind(branch.d, branch.e);
     tunnel_t *nodes[] = {branch.d, branch.a, branch.e, branch.c, branch.b, branch.x, branch.prefix};
     branch.chain      = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);

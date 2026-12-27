@@ -8,7 +8,7 @@ typedef struct bridge_tstate_s
     tunnel_t *pair_tun;
 } bridge_tstate_t;
 
-// Resolve only after all branch chaining and private insertions. An
+// Resolve only after topology assembly and private helper placement. An
 // intervening node cannot participate in these selected normal-line edges.
 static inline tunnel_t *bridgeGetPeer(tunnel_t *bridge)
 {

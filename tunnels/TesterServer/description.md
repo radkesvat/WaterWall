@@ -68,8 +68,9 @@ Stream mode:
 
 - `packet-init-on-start` `(boolean)`
   Only meaningful when `packet-mode=true`.
-  When `true`, `TesterServer` initializes its packet-line state once per worker during tunnel startup if it has not
-  already been initialized by an upstream packet-line `Init`.
+  Enable this when a packet-side `Init` may never reach `TesterServer`.
+  During preparation, the server queues setup on each worker before any reader can post a request.
+  An earlier `Init` in either direction keeps its existing state. If any worker refuses setup, startup fails.
   Default: `false`
 
 - `streaming-response` `(boolean)`

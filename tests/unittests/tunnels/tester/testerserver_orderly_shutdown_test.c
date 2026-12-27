@@ -15,6 +15,7 @@
  * orderly shutdown, while an impossible payload-generator state and the death
  * of a persistent worker packet line are invariants that must hard-abort.
  */
+#include "TesterServer/interface.h"
 #include "TesterServer/structure.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
@@ -956,6 +957,85 @@ static void casePacketLineDeathAborts(void)
 // Packet-line state must be drained by the exact owning worker
 // ---------------------------------------------------------------------------
 
+static void firstReaderPacket(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard   arg3;
+    tunnel_t *reader  = arg1;
+    tunnel_t *tester  = arg2;
+    line_t   *line    = tunnelchainGetWorkerPacketLine(reader->chain, ((worker_t *) worker)->wid);
+    sbuf_t   *request = testerserverCreatePayload(
+        tester, line, 0, 0, testerserverGetChunkSize(tester, 0), kTesterServerDirectionRequest);
+    tunnelPrevDownstreamPayload(reader, line, request);
+}
+
+static void casePacketHeadPreparation(bool refuse)
+{
+    twfSetCase(refuse ? "TesterServer rejects packet setup refusal before readers start"
+                      : "TesterServer preserves the first packet from an earlier reader");
+    tosResetProcessApi(true);
+    tos_worker_env_t env;
+    tosWorkerEnvSetup(&env, 2, kTestLargeBufferSize, kTestSmallBufferSize);
+    node_t node    = nodeTesterServerGet();
+    node.next      = (char *) "reader";
+    node.hash_next = calcHashBytes(node.next, stringLength(node.next));
+    node.node_settings_json =
+        cJSON_Parse("{\"packet-mode\":true,\"packet-init-on-start\":true,\"chunk-count\":1,"
+                    "\"packet-ipv4\":{\"source-ip\":\"192.0.2.1\",\"dest-ip\":\"198.51.100.1\"}}");
+    twfRequire(node.node_settings_json != NULL, "invalid packet startup settings");
+    twf_trace_t trace  = {0};
+    tunnel_t   *tester = node.createHandle(&node);
+    tunnel_t   *reader = twfCreateNextTunnel(&trace);
+    twfRequire(tester != NULL, "failed to create packet-mode head");
+    tunnelBind(tester, reader);
+    tunnel_chain_t *chain = twfChainCreateForWorkers((tunnel_t *[]) {reader, tester}, 2, true, env.count);
+
+    // The manager's head Init goes to the reader. It does not initialize TesterServer's slot.
+    for (wid_t wid = 0; wid < env.count; ++wid)
+        twfRequire(sendWorkerMessageForceQueueWithCleanup(
+                       wid, nodemanagerInitializeLineOnTargetWorker, NULL, tester, chain->packet_lines[wid], NULL) ==
+                       kWorkerMessageSubmitAccepted,
+                   "failed to submit packet head Init");
+    if (refuse)
+        workerMessagesCloseAdmission(&env.workers[1]);
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    tester->onPrepare(tester);
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)) != refuse, "incorrect packet preparation result");
+    if (! refuse)
+    {
+        // A reader earlier in storage can post its first packet from onStart.
+        for (wid_t wid = 0; wid < env.count; ++wid)
+            twfRequire(sendWorkerMessageForceQueueWithCleanup(wid, firstReaderPacket, NULL, reader, tester, NULL) ==
+                           kWorkerMessageSubmitAccepted,
+                       "failed to post the first request");
+        tester->onStart(tester);
+        for (wid_t wid = 0; wid < env.count; ++wid)
+        {
+            tosPumpWorker(&env, wid);
+            twfRequireEqualU32(trace.next_init, wid + 1U, "missing reader Init");
+            twfRequireEqualU32(trace.next_payload, wid + 1U, "packet setup lost the first response");
+        }
+    }
+
+    const ww_lifecycle_context_t *context = refuse ? wwLifecycleStartupRollback() : wwLifecycleProcessShutdown();
+    for (wid_t wid = 0; wid < env.count; ++wid)
+    {
+        testWorkerBindWID(wid);
+        workerMessagesCloseAdmission(getWorker(wid));
+        workerMessagesCleanupPending(getWorker(wid));
+        tester->onWorkerStop(tester, wid, context);
+        twfRequirePacketHold(chain->packet_lines[wid]);
+    }
+    tosRequireNoProcessApiCall();
+    twfRequireNoLeakedBuffers();
+    tester->onDestroy(tester, context);
+    tunnelDestroy(reader);
+    tunnelchainDestroy(chain);
+    cJSON_Delete(node.node_settings_json);
+    memoryFree(node.type);
+    tosWorkerEnvTeardown(&env);
+}
+
 static void casePacketWorkerStopSettlesOwnerState(void)
 {
     enum
@@ -1274,6 +1354,8 @@ static void casePacketConsumerAffinity(bool enabled, bool downstream)
 
 int main(void)
 {
+    casePacketHeadPreparation(false);
+    casePacketHeadPreparation(true);
     casePacketConsumerAffinity(true, false);
     casePacketConsumerAffinity(true, true);
     casePacketConsumerAffinity(false, false);

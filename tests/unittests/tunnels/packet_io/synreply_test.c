@@ -283,20 +283,13 @@ static void setupChain(const char *settings)
     tunnelBind(fixture.synreply, fixture.next);
 
     fixture.chain = tunnelchainCreate(kWorkers);
-    tunnelchainInsert(fixture.chain, fixture.prev);
-    tunnelchainInsert(fixture.chain, fixture.synreply);
-    tunnelchainInsert(fixture.chain, fixture.next);
+    require(tunnelchainInsert(fixture.chain, fixture.prev) && tunnelchainInsert(fixture.chain, fixture.synreply) &&
+                tunnelchainInsert(fixture.chain, fixture.next),
+            "chain assembly failed");
     node_layer_solver_status_t status = {0};
     require(nodeLayerSolveChain(fixture.chain, &status), status.message);
     require(fixture.chain->contains_packet_node, "chain was not classified as Layer 3");
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < fixture.chain->tunnels.len; ++i)
-    {
-        tunnel_t *t = fixture.chain->tunnels.tuns[i];
-        t->onIndex(t, i, &offset);
-    }
-    tunnelchainFinalize(fixture.chain);
-    require(fixture.chain->finalized, "chain finalization failed");
+    require(tunnelchainFinalize(fixture.chain), "chain finalization failed");
 }
 
 static void teardownChain(void)

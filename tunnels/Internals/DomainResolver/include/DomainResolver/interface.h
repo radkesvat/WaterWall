@@ -31,15 +31,10 @@ WW_EXPORT void   domainresolverTunnelSetPrepareHook(tunnel_t *t, tunnel_t *owner
                                                     domainresolver_user_lstate_destroy_fn destroy);
 WW_EXPORT void  *domainresolverTunnelGetUserLineState(tunnel_t *t, line_t *l);
 
-/* Call after the embedding owner's topology is assembled, before indexing.
- * A NULL shared entry requires a separately bound dns-next for chain mode. */
-WW_EXPORT bool domainresolverTunnelAttachEmbedded(tunnel_t *resolver, tunnel_t *owner, tunnel_t *shared_entry);
-
-/* Assemble a proxy owner's path to its configured next, inserting an optional
- * resolver before the owner. Pass NULL for shared_entry when chain DNS needs a
- * separate branch. The chain pointer may be consumed during assembly. */
-WW_EXPORT void domainresolverTunnelChainOwner(tunnel_t *owner, tunnel_chain_t *chain, tunnel_t *resolver,
-                                              tunnel_t *shared_entry);
+/* Describe the resolver as the owner's ordinary inlet or as an independent
+ * DNS provider. A NULL shared entry requires explicit dns-next in chain mode. */
+WW_MUST_USE WW_EXPORT bool domainresolverDescribeEmbedded(topology_t *graph, tunnel_t *resolver, tunnel_t *owner,
+                                                          tunnel_t *shared_entry);
 
 /* A private helper keeps destination preparation but borrows this provider.
  * Configure before chaining; only the provider owns channels and DNS branches. */

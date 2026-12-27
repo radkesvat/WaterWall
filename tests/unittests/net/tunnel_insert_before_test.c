@@ -1,11 +1,7 @@
 /*
- * Covers: startup helper insertion before an unchained target, including ordinary
- * adjacency, side branches, chain metadata, and rejected insertion.
- * Setup: Plain tunnels and an unfinalized zero-worker chain; no lines. Linux wraps
- * node lookup to check onward callback suppression after insertion failure.
- * Checks: The callable branch entry includes the helper, a side branch preserves
- * the owner's next link, insertion invalidates layer caches, and capacity failure
- * leaves bindings and chain ownership unchanged.
+ * Covers: ordinary and alternative paths through private helpers. An owner
+ * with a private successor forwards its default through the successor while
+ * the alternative still starts at the owner. No lines or pools are needed.
  * CTest: waterwall.tunnel_insert_before_unit
  */
 #include "loggers/internal_logger.h"
@@ -15,213 +11,244 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
+typedef struct
+{
+    tunnel_t *before, *after, *target, *entry;
+    unsigned  visits;
+    bool      reject;
+} description_t;
+
+static bool describe(tunnel_t *self, topology_t *graph)
+{
+    description_t *local = tunnelGetState(self);
+    ++local->visits;
+    require(! self->chain && ! self->next && ! self->prev, "a description saw a partial graph");
+    if (local->before && ! topologyBefore(graph, self, local->before))
+        return false;
+    if (local->after && ! topologyAfter(graph, self, local->after))
+        return false;
+    if (local->reject)
+        return false;
+    if (local->target == NULL)
+        return true;
+    if (topologyNext(graph, self) == local->target)
+        return topologyConnect(graph, self, local->target, &local->entry);
+    return topologyBranch(graph, self, kTunnelLayerSideNext, local->target, &local->entry);
+}
+
 static tunnel_t *createTunnel(node_t *node, size_t line_state_size)
 {
-    tunnel_t *t = tunnelCreate(node, 0, line_state_size);
+    tunnel_t *t = node->instance = tunnelCreate(node, sizeof(description_t), line_state_size);
     require(t != NULL, "failed to create tunnel");
+    t->onDescribe = describe;
     return t;
+}
+
+static node_t testNode(const char *name, enum node_flags role, uint16_t padding)
+{
+    return (node_t) {
+        .type                  = (char *) "TestTunnel",
+        .name                  = (char *) name,
+        .hash_name             = calcHashBytes(name, stringLength(name)),
+        .flags                 = role,
+        .required_padding_left = padding,
+        .layer_group           = kNodeLayer4,
+        .layer_group_prev_node = role == kNodeFlagChainHead ? kNodeLayerNone : kNodeLayer4,
+        .layer_group_next_node = role == kNodeFlagChainEnd ? kNodeLayerNone : kNodeLayer4,
+        .can_have_prev         = role != kNodeFlagChainHead,
+        .can_have_next         = role != kNodeFlagChainEnd,
+    };
+}
+
+static void setNext(node_t *from, const node_t *to)
+{
+    from->next      = to->name;
+    from->hash_next = to->hash_name;
 }
 
 static void testInsertion(bool side_branch)
 {
-    testCaseSet(side_branch ? "side branch insertion" : "ordinary insertion");
-    node_t    node        = {.name = (char *) "target", .type = (char *) "TestTunnel", .required_padding_left = 3};
-    node_t    helper_node = {.name = (char *) "helper", .type = (char *) "DomainResolver", .required_padding_left = 7};
-    tunnel_t *previous    = createTunnel(&node, 32);
-    tunnel_t *target      = createTunnel(&node, 32);
-    tunnel_t *helper      = createTunnel(&helper_node, 64);
-    tunnel_t *primary     = createTunnel(&node, 0);
-    tunnel_chain_t *chain = tunnelchainCreate(0);
-    require(chain != NULL, "failed to create chain");
+    testCaseSet(side_branch ? "private output and side branch" : "private input on ordinary path");
+    node_t nodes[] = {
+        testNode("source", kNodeFlagChainHead, 3),
+        testNode("sink", kNodeFlagChainEnd, 3),
+        testNode("other", kNodeFlagChainEnd, 0),
+    };
+    node_t before_node = testNode("before", kNodeFlagNone, 7);
+    node_t after_node  = testNode("after", kNodeFlagNone, 5);
+    setNext(&nodes[0], side_branch ? &nodes[2] : &nodes[1]);
+    tunnel_t      *source   = createTunnel(&nodes[0], 32);
+    tunnel_t      *target   = createTunnel(&nodes[1], 32);
+    tunnel_t      *before   = createTunnel(&before_node, 64);
+    tunnel_t      *after    = side_branch ? createTunnel(&after_node, 0) : NULL;
+    tunnel_t      *other    = side_branch ? createTunnel(&nodes[2], 0) : NULL;
+    description_t *sender   = tunnelGetState(source);
+    description_t *receiver = tunnelGetState(target);
+    sender->target          = target;
+    sender->after           = after;
+    receiver->before        = before;
 
-    tunnelBind(previous, side_branch ? primary : target);
-    if (side_branch)
-    {
-        tunnelBindDown(previous, target);
-    }
+    tunnel_t            *roots[] = {target, source, other};
+    const size_t         n       = side_branch ? 3 : 2;
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     startupFailureRecord(7);
-    require(! tunnelInsertBefore(target, helper, chain), "insertion proceeded after a pending startup failure");
-    require(wwStartupContextEnd(&startup).exit_code == 7, "insertion changed the pending startup failure");
-    require(previous->next == (side_branch ? primary : target) && target->prev == previous,
-            "pending startup failure allowed target rewiring");
-    require(helper->prev == NULL && helper->next == NULL && helper->chain == NULL && target->chain == NULL,
-            "pending startup failure allowed helper binding or chain registration");
-    require(chain->tunnels.len == 0 && chain->sum_padding_left == 0 && chain->sum_line_state_size == 0,
-            "pending startup failure changed chain metadata");
+    require(! topologyBuild(roots, n, 0, chains, &count), "assembly ignored a prior startup failure");
+    require(wwStartupContextEnd(&startup).exit_code == 7 && count == 0, "assembly changed the pending failure");
+    require(! sender->entry && ! sender->visits && ! receiver->visits, "assembly started after failure");
 
     wwStartupContextBegin(&startup);
-    tunnelchainInsert(chain, previous);
+    require(topologyBuild(roots, n, 0, chains, &count), "helper assembly failed");
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)) && count == 1, "wrong startup result or chain count");
+    tunnel_chain_t *chain = chains[0];
+    require(source->next == (side_branch ? after : before), "insertion changed the wrong successor");
     if (side_branch)
+        require(after->prev == source && after->next == other && other->prev == after, "lost ordinary output helper");
+    require(sender->entry == before && before->prev == source && before->next == target && target->prev == before,
+            "callable entry bypassed the private predecessor");
+    require(chain->tunnels.len == (side_branch ? 5 : 3) && chain->sum_padding_left == (side_branch ? 18 : 13) &&
+                chain->sum_line_state_size == 128,
+            "expanded layout omitted or duplicated a helper");
+    require(chain->layer_solution_ready && ! chain->finalized && ! chain->masterpool_line_pool,
+            "expected solved helper topology without pools");
+    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
     {
-        tunnelchainInsert(chain, primary);
+        tunnel_t            *t     = chain->tunnels.tuns[i];
+        const description_t *local = tunnelGetState(t);
+        require(local->visits == 1 && t->chain == chain && t->chain_index == i, "incorrect description or indexing");
+        tunnelDestroy(t);
     }
-    const uint16_t initial_length     = chain->tunnels.len;
-    const uint16_t initial_padding    = chain->sum_padding_left;
-    const uint32_t initial_state_size = chain->sum_line_state_size;
-    chain->layer_solution_ready       = true;
-    memorySet(chain->resolved_prev_layer, kNodeLayer4, sizeof(chain->resolved_prev_layer));
-    memorySet(chain->resolved_next_layer, kNodeLayer4, sizeof(chain->resolved_next_layer));
-
-    require(tunnelInsertBefore(target, helper, chain), "helper insertion failed");
-    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "helper insertion failed startup");
-    require(previous->next == (side_branch ? primary : helper), "insertion changed the wrong predecessor link");
-    require(helper->prev == previous && helper->next == target && target->prev == helper,
-            "helper was not bound before target");
-    require(tunnelGetBranchEntry(previous, target) == helper, "branch entry bypassed inserted helper");
-    require(chain->tunnels.len == initial_length + 1 && chain->tunnels.tuns[initial_length] == helper,
-            "helper was not appended in construction order");
-    require(helper->chain == chain && target->chain == NULL, "insertion changed the wrong chain ownership");
-    require(chain->sum_padding_left == initial_padding + helper_node.required_padding_left &&
-                chain->sum_line_state_size == initial_state_size + helper->lstate_size,
-            "helper requirements were not included in chain metadata");
-    require(! chain->layer_solution_ready, "insertion kept a stale solved layer snapshot");
-    for (uint16_t i = 0; i < kMaxChainLen; ++i)
-    {
-        require(chain->resolved_prev_layer[i] == 0 && chain->resolved_next_layer[i] == 0,
-                "insertion kept stale resolved layer domains");
-    }
-
     tunnelchainDestroy(chain);
-    tunnelDestroy(primary);
-    tunnelDestroy(helper);
-    tunnelDestroy(target);
-    tunnelDestroy(previous);
 }
 
-static void testCapacity(bool reject)
+typedef enum
 {
-    testCaseSet(reject ? "capacity rejection" : "helper fills final capacity slot");
-    node_t          node   = {.name = (char *) "target", .type = (char *) "TestTunnel", .required_padding_left = 1};
-    tunnel_t       *target = createTunnel(&node, 32);
-    tunnel_t       *helper = createTunnel(&node, 64);
-    tunnel_t       *existing[kMaxChainLen];
-    const uint16_t  initial_length = kMaxChainLen - (reject ? 0 : 1);
-    tunnel_chain_t *chain          = tunnelchainCreate(0);
-    require(chain != NULL, "failed to create chain");
+    kRejectDescription,
+    kConflictingInput,
+    kIncompatiblePayload,
+    kRejectValidation
+} refusal_t;
+
+static unsigned validations;
+
+static bool rejectValidation(const tunnel_t *owner)
+{
+    const description_t *local = tunnelGetConstState(owner);
+    require(owner->chain->layer_solution_ready && owner->next != NULL && local->entry == owner->next &&
+                local->entry != local->target,
+            "validator did not see the solved helper entry");
+    ++validations;
+    return false;
+}
+
+static void testFailure(refusal_t refusal)
+{
+    static const char *cases[] = {
+        [kRejectDescription]   = "description fails after declaring helper",
+        [kConflictingInput]    = "two ordinary inputs claim one inlet",
+        [kIncompatiblePayload] = "private inlet cannot accept the configured stream",
+        [kRejectValidation]    = "validation refusal restores the original entry",
+    };
+    const bool conflicting_input = refusal == kConflictingInput;
+    testCaseSet(cases[refusal]);
+    node_t nodes[] = {
+        testNode("first", kNodeFlagChainHead, 0),
+        testNode("second", kNodeFlagChainHead, 0),
+        testNode("sink", kNodeFlagChainEnd, 0),
+    };
+    setNext(&nodes[0], &nodes[2]);
+    setNext(&nodes[1], &nodes[2]);
+    node_t helper_node = testNode("before", kNodeFlagNone, 0);
+    if (refusal == kIncompatiblePayload)
+    {
+        // The named endpoints agree. The actual first hop cannot take the input.
+        nodes[0].layer_group_next_node    = kNodeLayer4Stream;
+        nodes[2].layer_group_prev_node    = kNodeLayer4Stream;
+        helper_node.layer_group_prev_node = kNodeLayer4Datagram;
+    }
+    tunnel_t      *first    = createTunnel(&nodes[0], 32);
+    tunnel_t      *second   = conflicting_input ? createTunnel(&nodes[1], 0) : NULL;
+    tunnel_t      *sink     = createTunnel(&nodes[2], 0);
+    tunnel_t      *helper   = createTunnel(&helper_node, 0);
+    description_t *sender   = tunnelGetState(first);
+    sender->target          = sink;
+    description_t *receiver = tunnelGetState(sink);
+    receiver->before        = helper;
+    receiver->reject        = refusal == kRejectDescription;
+    validations             = 0;
+    if (refusal == kRejectValidation)
+    {
+        first->onValidateTopology = rejectValidation;
+        sender->entry             = sink;
+    }
+
+    tunnel_t            *roots[] = {first, sink, second};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    for (uint16_t i = 0; i < initial_length; ++i)
+    require(! topologyBuild(roots, conflicting_input ? 3 : 2, 0, chains, &count), "invalid topology accepted");
+    require(wwStartupContextEnd(&startup).exit_code == 1 && ! count, "failed assembly published chains");
+    require(validations == (refusal == kRejectValidation) &&
+                sender->entry == (refusal == kRejectValidation ? sink : NULL),
+            "wrong validation count or failed to restore the entry");
+    if (refusal == kRejectDescription)
+        require(((description_t *) tunnelGetState(helper))->visits == 0, "builder continued after failed description");
+    if (refusal == kIncompatiblePayload)
+        require(((description_t *) tunnelGetState(helper))->visits == 1, "L4 refusal missed the inlet");
+    tunnel_t *instances[] = {first, sink, helper, second};
+    for (size_t i = 0; i < ARRAY_SIZE(instances); ++i)
     {
-        existing[i] = createTunnel(&node, 32);
-        tunnelchainInsert(chain, existing[i]);
+        tunnel_t *t = instances[i];
+        if (t == NULL)
+            continue;
+        require(! t->chain && ! t->prev && ! t->next && ! t->chain_index && ! t->lstate_offset,
+                "failed assembly published links, membership or layout");
+        tunnelDestroy(t);
     }
-    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "capacity fixture chain was rejected");
-    tunnel_t *previous = existing[initial_length - 1];
-    tunnelBind(previous, target);
-
-    wwStartupContextBegin(&startup);
-    require(tunnelInsertBefore(target, helper, chain) == ! reject, "helper insertion ignored chain capacity");
-    require(wwStartupSucceeded(wwStartupContextEnd(&startup)) == ! reject,
-            "helper insertion returned wrong startup result");
-    if (reject)
-    {
-        require(previous->next == target && target->prev == previous, "rejected insertion rewired the target");
-        require(helper->prev == NULL && helper->next == NULL && helper->chain == NULL,
-                "rejected helper acquired bindings or chain ownership");
-    }
-    else
-    {
-        require(previous->next == helper && helper->prev == previous && helper->next == target &&
-                    target->prev == helper,
-                "last-slot helper was not bound before target");
-        require(helper->chain == chain && chain->tunnels.tuns[kMaxChainLen - 1] == helper,
-                "last-slot helper lost chain membership");
-        require(tunnelGetBranchEntry(previous, target) == helper, "last-slot branch entry skipped the helper");
-    }
-    require(target->chain == NULL, "helper insertion registered the target");
-    require(chain->tunnels.len == kMaxChainLen && chain->sum_padding_left == kMaxChainLen &&
-                chain->sum_line_state_size == initial_length * 32 + (reject ? 0 : helper->lstate_size),
-            "helper insertion changed the wrong chain metadata");
-    for (uint16_t i = 0; i < initial_length; ++i)
-    {
-        require(chain->tunnels.tuns[i] == existing[i] && existing[i]->chain == chain,
-                "rejected insertion changed existing chain membership");
-    }
-
-    tunnelchainDestroy(chain);
-    for (uint16_t i = 0; i < initial_length; ++i)
-    {
-        tunnelDestroy(existing[i]);
-    }
-    tunnelDestroy(helper);
-    tunnelDestroy(target);
 }
 
-#if WW_TUNNEL_LOOKUP_WRAP_TEST
-static node_t  *configured_next;
-static unsigned onward_callbacks;
-
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
+static bool describeDetachedPair(tunnel_t *owner, topology_t *graph)
 {
-    require(config == NULL && configured_next != NULL && hash == configured_next->hash_name,
-            "unexpected configured next lookup");
-    return configured_next;
+    tunnel_t **pair = tunnelGetState(owner);
+    return topologyConnect(graph, pair[0], pair[1], NULL);
 }
 
-static void countOnwardCallback(tunnel_t *t, tunnel_chain_t *chain)
+static void testDetachedPair(void)
 {
-    discard t;
-    discard chain;
-    ++onward_callbacks;
-}
+    // Both configured roots belong to one chain. Counting groups alone would
+    // allow a second, entirely private group to escape the owner check.
+    testCaseSet("private group disconnected from configured owner");
+    node_t source = testNode("source", kNodeFlagChainHead, 0);
+    node_t sink   = testNode("sink", kNodeFlagChainEnd, 0);
+    node_t head   = testNode("private-source", kNodeFlagChainHead, 0);
+    node_t tail   = testNode("private-sink", kNodeFlagChainEnd, 0);
+    setNext(&source, &sink);
+    source.instance = tunnelCreate(&source, 2 * sizeof(tunnel_t *), 0);
+    require(source.instance != NULL, "failed to create owner");
+    source.instance->onDescribe = describeDetachedPair;
+    tunnel_t **pair             = tunnelGetState(source.instance);
+    pair[0] = head.instance = tunnelCreate(&head, 0, 0);
+    pair[1] = tail.instance = tunnelCreate(&tail, 0, 0);
+    require(pair[0] && pair[1], "failed to create helper pair");
 
-static void testDefaultChainFailure(bool with_helper)
-{
-    testCaseSet(with_helper ? "default chaining after final helper slot" : "default chaining on full chain");
-    node_t          next_node   = {.name = (char *) "next", .type = (char *) "TestTunnel", .hash_name = 1};
-    node_t          target_node = {.name      = (char *) "target",
-                                   .type      = (char *) "TestTunnel",
-                                   .next      = next_node.name,
-                                   .hash_next = next_node.hash_name};
-    node_t          node        = {.name = (char *) "existing", .type = (char *) "TestTunnel"};
-    tunnel_t       *target      = createTunnel(&target_node, 32);
-    tunnel_t       *helper      = with_helper ? createTunnel(&node, 32) : NULL;
-    tunnel_t       *next        = createTunnel(&next_node, 32);
-    tunnel_t       *existing[kMaxChainLen];
-    const uint16_t  initial_length = kMaxChainLen - (with_helper ? 1 : 0);
-    tunnel_chain_t *chain          = tunnelchainCreate(0);
-    require(chain != NULL, "failed to create chain");
-    next_node.instance           = next;
-    next->onChain                = countOnwardCallback;
-    configured_next              = &next_node;
-    onward_callbacks             = 0;
+    tunnel_t            *roots[] = {source.instance, createTunnel(&sink, 0)};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    for (uint16_t i = 0; i < initial_length; ++i)
-    {
-        existing[i] = createTunnel(&node, 32);
-        tunnelchainInsert(chain, existing[i]);
-    }
-    tunnelBind(existing[0], target);
-    if (with_helper)
-    {
-        require(tunnelInsertBefore(target, helper, chain), "helper did not fill the last free slot");
-    }
-    require(! startupFailurePending(), "chain setup unexpectedly failed");
-
-    target->onChain(target, chain);
-    require(! wwStartupSucceeded(wwStartupContextEnd(&startup)), "default chaining did not reject excess target");
-    require(onward_callbacks == 0, "default chaining invoked next after its own insertion failed");
-    require(chain->tunnels.len == kMaxChainLen && target->chain == NULL && next->chain == NULL,
-            "failed default chaining changed chain membership");
-
-    configured_next = NULL;
-    tunnelchainDestroy(chain);
-    for (uint16_t i = 0; i < initial_length; ++i)
-    {
-        tunnelDestroy(existing[i]);
-    }
-    if (helper != NULL)
-    {
-        tunnelDestroy(helper);
-    }
-    tunnelDestroy(next);
-    tunnelDestroy(target);
+    require(! topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count), "detached helper group accepted");
+    require(wwStartupContextEnd(&startup).exit_code == 1 && count == 0, "detached helper group retained chains");
+    require(! source.instance->chain && ! sink.instance->chain && ! pair[0]->chain && ! pair[1]->chain &&
+                ! source.instance->next && ! pair[0]->next,
+            "detached group partially committed the topology");
+    tunnelDestroy(pair[0]);
+    tunnelDestroy(pair[1]);
+    tunnelDestroy(source.instance);
+    tunnelDestroy(sink.instance);
 }
-#endif
 
 int main(void)
 {
@@ -231,12 +258,11 @@ int main(void)
     setInternalLogger(logger);
     testInsertion(false);
     testInsertion(true);
-    testCapacity(false);
-    testCapacity(true);
-#if WW_TUNNEL_LOOKUP_WRAP_TEST
-    testDefaultChainFailure(false);
-    testDefaultChainFailure(true);
-#endif
+    testFailure(kRejectDescription);
+    testFailure(kConflictingInput);
+    testFailure(kIncompatiblePayload);
+    testFailure(kRejectValidation);
+    testDetachedPair();
     internaloggerDestroy();
     return 0;
 }

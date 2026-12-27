@@ -2,6 +2,18 @@
 
 #include "loggers/network_logger.h"
 
+bool usercontrollerDescribeOutput(topology_t *graph, tunnel_t *owner, tunnel_t *controller)
+{
+    tunnel_t *outbound = topologyNext(graph, owner);
+    if (outbound == NULL || stringCompare(tunnelGetNode(outbound)->type, "UserController") == 0)
+    {
+        LOGF("%s: authenticated mode inserts its own UserController. Point next to the outbound node.",
+             tunnelGetNode(owner)->type);
+        return false;
+    }
+    return topologyAfter(graph, owner, controller);
+}
+
 static hash_t usercontrollerAuthenticationClientTypeHash(void)
 {
     const char *type_name = "AuthenticationClient";

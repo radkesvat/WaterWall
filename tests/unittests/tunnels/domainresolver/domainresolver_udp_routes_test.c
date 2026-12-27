@@ -72,7 +72,14 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     route_write_count                 = 0;
     route_output                      = NULL;
     source_finishes                   = 0;
-    source_node                       = (node_t) {.type = (char *) "route-source", .name = (char *) "route-source"};
+    source_node                       = (node_t) {.type                  = (char *) "route-source",
+                                                  .name                  = (char *) "route-source",
+                                                  .next                  = (char *) "out",
+                                                  .flags                 = kNodeFlagChainHead,
+                                                  .layer_group           = kNodeLayer4,
+                                                  .layer_group_prev_node = kNodeLayerNone,
+                                                  .layer_group_next_node = kNodeLayer4Datagram,
+                                                  .can_have_next         = true};
     connector_node                    = combined ? nodeTcpUdpConnectorGet() : nodeUdpConnectorGet();
     connector_node.name               = (char *) "out";
     connector_node.node_settings_json = cJSON_Parse(settings);
@@ -87,15 +94,18 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     source->fnPauseD  = ignoreSignal;
     source->fnResumeD = ignoreSignal;
     source->fnFinishD = sourceFinish;
-    chain             = tunnelchainCreate(1);
-    tunnelBind(source, connector);
-    tunnelchainInsert(chain, source);
-    connector->onChain(connector, chain);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onIndex(chain->tunnels.tuns[i], i, &offset);
-    twfRequire(offset == chain->sum_line_state_size, "incorrect chain state layout");
-    tunnelchainFinalize(chain);
+    source_node.instance    = source;
+    connector_node.instance = connector;
+    source_node.hash_name   = calcHashBytes(source_node.name, stringLength(source_node.name));
+    source_node.hash_next   = connector_node.hash_name =
+        calcHashBytes(connector_node.name, stringLength(connector_node.name));
+    tunnel_t       *roots[] = {source, connector};
+    tunnel_chain_t *chains[ARRAY_SIZE(roots)];
+    size_t          count = 0;
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
+               "UDP connector graph assembly failed");
+    chain = chains[0];
+    twfRequire(tunnelchainFinalize(chain), "UDP connector graph validation failed");
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
     twfRequire(chain->finalized && wwStartupSucceeded(result), "fixture chain startup failed");
     return source;

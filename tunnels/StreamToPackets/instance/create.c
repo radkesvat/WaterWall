@@ -75,7 +75,7 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
     t->fnPauseD   = &streamtopacketsTunnelDownstreamPause;
     t->fnResumeD  = &streamtopacketsTunnelDownstreamResume;
 
-    t->onStart          = &streamtopacketsTunnelOnStart;
+    t->onPrepare        = &streamtopacketsTunnelOnPrepair;
     t->onQuiesceRequest = &streamtopacketsTunnelOnQuiesceRequest;
     t->onDestroy        = &streamtopacketsTunnelDestroy;
 

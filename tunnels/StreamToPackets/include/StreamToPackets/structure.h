@@ -143,8 +143,7 @@ WW_EXPORT void         streamtopacketsTunnelDestroy(tunnel_t *t, const ww_lifecy
 WW_EXPORT tunnel_t    *streamtopacketsTunnelCreate(node_t *node);
 WW_EXPORT api_result_t streamtopacketsTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void streamtopacketsTunnelOnStart(tunnel_t *t);
-void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3);
+void streamtopacketsTunnelOnPrepair(tunnel_t *t);
 void streamtopacketsTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l);

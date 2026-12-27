@@ -8,17 +8,10 @@ static void faketcpheaderclientDestroy(tunnel_t *t, const ww_lifecycle_context_t
     tunnelDestroy(t);
 }
 
-static void faketcpheaderclientChain(tunnel_t *t, tunnel_chain_t *chain)
+static bool faketcpheaderclientDescribe(tunnel_t *t, topology_t *graph)
 {
     faketcpheaderclient_tstate_t *state = tunnelGetState(t);
-    tunnel_t                     *child = state->encryption.tunnel;
-    assert(child != NULL && t->next == NULL && child->prev == NULL && child->next == NULL && child->chain == NULL);
-    tunnelBind(t, child);
-    tunnelchainInsert(chain, t);
-    if (! startupFailurePending())
-    {
-        child->onChain(child, chain);
-    }
+    return topologyAfter(graph, t, state->encryption.tunnel);
 }
 
 tunnel_t *faketcpheaderclientCreate(node_t *node)
@@ -50,7 +43,7 @@ tunnel_t *faketcpheaderclientCreate(node_t *node)
             faketcpheaderclientDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
-        t->onChain   = faketcpheaderclientChain;
+        t->onDescribe = faketcpheaderclientDescribe;
         t->onDestroy = faketcpheaderclientDestroy;
     }
     faketcpheaderWireInitState(&state->wire, state_count != 0 ? state->values : NULL);

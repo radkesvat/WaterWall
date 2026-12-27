@@ -6,7 +6,7 @@ WW_EXPORT node_t nodeWireGuardServerGet(void);
 
 tunnel_t *wireguardserverTunnelCreate(node_t *node);
 void      wireguardserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
-void      wireguardserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool      wireguardserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void      wireguardserverTunnelOnPrepare(tunnel_t *t);
 void      wireguardserverTunnelOnStart(tunnel_t *t);
 void      wireguardserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);

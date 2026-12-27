@@ -1,7 +1,7 @@
 #include "chain.h"
 
 /*
- * Implements tunnel chain construction, finalization, merging, and teardown.
+ * Implements tunnel chain layout, finalization and teardown.
  */
 
 #include "global_state.h"
@@ -37,19 +37,14 @@ void tunnelarrayInsert(tunnel_array_t *tc, tunnel_t *t)
     tc->tuns[tc->len++] = t;
 }
 
-void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
+bool tunnelchainInsert(tunnel_chain_t *tci, tunnel_t *t)
 {
+    assert(! tci->layer_solution_ready && ! tci->finalized);
     if (tci->tunnels.len >= kMaxChainLen)
     {
         LOGF("Tunnel chain exceeds the maximum of %d nodes per chain. Reduce the number of nodes.", kMaxChainLen);
         startupFailureRecord(1);
-        return;
-    }
-    if (UNLIKELY(index > tci->tunnels.len))
-    {
-        LOGF("tunnelchainInsertAt: invalid insertion index");
-        startupFailureRecord(1);
-        return;
+        return false;
     }
 
     uint16_t next_padding;
@@ -58,7 +53,7 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
     {
         LOGF("tunnelchainInsert: total left-padding size overflow");
         startupFailureRecord(1);
-        return;
+        return false;
     }
 
     uint32_t next_line_state_size;
@@ -67,31 +62,23 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
     {
         LOGF("tunnelchainInsert: total line-state size overflow");
         startupFailureRecord(1);
-        return;
+        return false;
     }
     next_line_state_size = tci->sum_line_state_size + t->lstate_size;
     if (UNLIKELY(! tunnelchainTryComputeLineItemSize(next_line_state_size, tci->tunnels.len + 1U, &line_item_size)))
     {
         LOGF("tunnelchainInsert: complete line-pool item size exceeds uint32_t");
         startupFailureRecord(1);
-        return;
+        return false;
     }
     discard line_item_size;
 
-    if (index < tci->tunnels.len)
-    {
-        memoryMove(&tci->tunnels.tuns[index + 1],
-                   &tci->tunnels.tuns[index],
-                   (size_t) (tci->tunnels.len - index) * sizeof(tci->tunnels.tuns[0]));
-    }
-    tci->tunnels.tuns[index] = t;
-    tci->tunnels.len++;
+    t->chain                              = tci;
+    t->chain_index                        = tci->tunnels.len;
+    t->lstate_offset                      = tci->sum_line_state_size;
+    tci->tunnels.tuns[tci->tunnels.len++] = t;
     tci->sum_padding_left     = next_padding;
     tci->sum_line_state_size  = next_line_state_size;
-    tci->contains_packet_node = false;
-    tci->layer_solution_ready = false;
-    memoryZero(tci->resolved_prev_layer, sizeof(tci->resolved_prev_layer));
-    memoryZero(tci->resolved_next_layer, sizeof(tci->resolved_next_layer));
     const node_t *node = tunnelGetNode(t);
     if (stringCompare(node->type, "MuxClient") == 0)
     {
@@ -102,12 +89,7 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
         tci->mux_server_tunnel_present = true;
     }
 
-    t->chain = tci;
-}
-
-void tunnelchainInsert(tunnel_chain_t *tci, tunnel_t *t)
-{
-    tunnelchainInsertAt(tci, t, tci->tunnels.len);
+    return true;
 }
 
 tunnel_chain_t *tunnelchainCreate(wid_t workers_count)
@@ -118,14 +100,14 @@ tunnel_chain_t *tunnelchainCreate(wid_t workers_count)
     return tc;
 }
 
-void tunnelchainFinalize(tunnel_chain_t *tc)
+bool tunnelchainFinalize(tunnel_chain_t *tc)
 {
     uint32_t line_item_size;
     if (UNLIKELY(! tunnelchainTryComputeLineItemSize(tc->sum_line_state_size, tc->tunnels.len, &line_item_size)))
     {
         LOGF("tunnelchainFinalize: complete line-pool item size exceeds uint32_t");
         startupFailureRecord(1);
-        return;
+        return false;
     }
 
     master_pool_t *master_pool = masterpoolCreateWithCapacity(2 * ((8) + GSTATE.ram_profile));
@@ -133,7 +115,7 @@ void tunnelchainFinalize(tunnel_chain_t *tc)
     {
         LOGF("TunnelChain: failed to construct line master-pool metadata");
         startupFailureRecord(1);
-        return;
+        return false;
     }
 
     line_t **packet_lines = memoryAllocate(sizeof(*packet_lines) * tc->workers_count);
@@ -154,7 +136,7 @@ void tunnelchainFinalize(tunnel_chain_t *tc)
             masterpoolDestroy(master_pool);
             LOGF("TunnelChain: failed to construct line-pool metadata for worker %d", (int) i);
             startupFailureRecord(1);
-            return;
+            return false;
         }
     }
 
@@ -176,7 +158,7 @@ void tunnelchainFinalize(tunnel_chain_t *tc)
 
     globalstateUpdateAllocationPadding(tc->sum_padding_left);
 
-    // Topology expansion is complete, including helpers added by onSolvedTopology.
+    // Every helper and alternative participates in splice eligibility.
     tc->supports_splice =
         WW_HAVE_SPLICE && ! GSTATE.splice_disabled && ! tc->contains_packet_node && tc->tunnels.len != 0;
     for (uint16_t i = 0; tc->supports_splice && i < tc->tunnels.len; ++i)
@@ -189,6 +171,7 @@ void tunnelchainFinalize(tunnel_chain_t *tc)
         }
     }
     tc->finalized = true;
+    return true;
 }
 
 bool tunnelchainIsWorkerPacketLine(tunnel_chain_t *tc, const line_t *l)
@@ -279,9 +262,9 @@ bool tunnelchainRegisterLayerRelation(tunnel_chain_t *chain, tunnel_t *left, tun
         return false;
     }
 
-    if (chain->finalized)
+    if (chain->layer_solution_ready || chain->finalized)
     {
-        LOGF("tunnelchainRegisterLayerRelation: cannot register relation on finalized chain");
+        LOGF("tunnelchainRegisterLayerRelation: cannot change a solved or finalized chain");
         startupFailureRecord(1);
         return false;
     }
@@ -313,147 +296,6 @@ bool tunnelchainRegisterLayerRelation(tunnel_chain_t *chain, tunnel_t *left, tun
         return false;
     }
 
-    tunnel_layer_relation_registration_t *reg = &chain->layer_relations[chain->layer_relations_count++];
-    reg->left_tunnel                          = left;
-    reg->left_side                            = left_side;
-    reg->right_tunnel                         = right;
-    reg->right_side                           = right_side;
-    reg->kind                                 = kind;
-
-    chain->contains_packet_node = false;
-    chain->layer_solution_ready = false;
-    memoryZero(chain->resolved_prev_layer, sizeof(chain->resolved_prev_layer));
-    memoryZero(chain->resolved_next_layer, sizeof(chain->resolved_next_layer));
+    chain->layer_relations[chain->layer_relations_count++] = candidate;
     return true;
-}
-
-void tunnelchainCombine(tunnel_chain_t *destination, tunnel_chain_t *source)
-{
-    if (destination->finalized || source->finalized)
-    {
-        LOGF("tunnelchainCombine: cannot combine finalized chains");
-        startupFailureRecord(1);
-        return;
-    }
-
-    // Check if combining would exceed maximum chain length
-    if (destination->tunnels.len + source->tunnels.len > kMaxChainLen)
-    {
-        LOGF("Combining chains would exceed the maximum of %d nodes per chain (%d + %d nodes). "
-             "Reduce the number of nodes.",
-             kMaxChainLen,
-             destination->tunnels.len,
-             source->tunnels.len);
-        startupFailureRecord(1);
-        return;
-    }
-
-    // Check if worker counts match
-    if (destination->workers_count != source->workers_count)
-    {
-        LOGF("tunnelchainCombine: Worker counts don't match (%d != %d)",
-             destination->workers_count,
-             source->workers_count);
-        startupFailureRecord(1);
-        return;
-    }
-
-    uint16_t combined_relations_count = destination->layer_relations_count;
-    for (uint16_t i = 0; i < source->layer_relations_count; ++i)
-    {
-        const tunnel_layer_relation_registration_t *candidate = &source->layer_relations[i];
-        bool                                        duplicate = false;
-
-        for (uint16_t j = 0; j < destination->layer_relations_count; ++j)
-        {
-            if (tunnelchainLayerRelationsMatch(candidate, &destination->layer_relations[j]))
-            {
-                duplicate = true;
-                break;
-            }
-        }
-        if (! duplicate)
-        {
-            for (uint16_t j = 0; j < i; ++j)
-            {
-                if (tunnelchainLayerRelationsMatch(candidate, &source->layer_relations[j]))
-                {
-                    duplicate = true;
-                    break;
-                }
-            }
-        }
-
-        if (! duplicate && combined_relations_count++ >= kMaxLayerRelations)
-        {
-            LOGF("tunnelchainCombine: combined layer-relation count exceeds capacity (%u)",
-                 (unsigned int) kMaxLayerRelations);
-            startupFailureRecord(1);
-            return;
-        }
-    }
-
-    uint16_t combined_padding;
-    if (UNLIKELY(
-            ! tunnelchainTryAddPadding(destination->sum_padding_left, source->sum_padding_left, &combined_padding)))
-    {
-        LOGF("tunnelchainCombine: combined left-padding size overflow");
-        startupFailureRecord(1);
-        return;
-    }
-    discard combined_padding;
-
-    uint32_t combined_line_state_size;
-    uint32_t line_item_size;
-    if (UNLIKELY(source->sum_line_state_size > UINT32_MAX - destination->sum_line_state_size))
-    {
-        LOGF("tunnelchainCombine: combined line-state size overflow");
-        startupFailureRecord(1);
-        return;
-    }
-    combined_line_state_size = destination->sum_line_state_size + source->sum_line_state_size;
-    if (UNLIKELY(! tunnelchainTryComputeLineItemSize(
-            combined_line_state_size, destination->tunnels.len + source->tunnels.len, &line_item_size)))
-    {
-        LOGF("tunnelchainCombine: complete line-pool item size exceeds uint32_t");
-        startupFailureRecord(1);
-        return;
-    }
-    discard line_item_size;
-
-    // Append all tunnels from source to destination using existing insert function
-    for (uint16_t i = 0; i < source->tunnels.len; i++)
-    {
-        tunnel_t *tunnel = source->tunnels.tuns[i];
-        tunnelchainInsert(destination, tunnel);
-        if (UNLIKELY(startupFailurePending()))
-        {
-            return;
-        }
-    }
-
-    // Copy all layer relation registrations from source into destination
-    for (uint16_t i = 0; i < source->layer_relations_count; i++)
-    {
-        const tunnel_layer_relation_registration_t *r = &source->layer_relations[i];
-        if (! tunnelchainRegisterLayerRelation(
-                destination, r->left_tunnel, r->left_side, r->right_tunnel, r->right_side, r->kind))
-        {
-            return;
-        }
-    }
-
-    // Clear the source chain (tunnels are now owned by destination)
-    source->tunnels.len               = 0;
-    source->sum_padding_left          = 0;
-    source->sum_line_state_size       = 0;
-    source->contains_packet_node      = false;
-    source->mux_client_tunnel_present = false;
-    source->mux_server_tunnel_present = false;
-    source->layer_solution_ready      = false;
-    source->layer_relations_count     = 0;
-    memoryZero(source->resolved_prev_layer, sizeof(source->resolved_prev_layer));
-    memoryZero(source->resolved_next_layer, sizeof(source->resolved_next_layer));
-
-    tunnelchainDestroy(source);
 }

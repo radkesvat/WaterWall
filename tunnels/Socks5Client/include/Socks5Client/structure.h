@@ -95,7 +95,7 @@ WW_EXPORT void         socks5clientTunnelDestroy(tunnel_t *t, const ww_lifecycle
 WW_EXPORT tunnel_t    *socks5clientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void socks5clientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool socks5clientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

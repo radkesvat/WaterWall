@@ -2,8 +2,8 @@
 
 #include "DomainResolver/interface.h"
 
-void vmessclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
+bool vmessclientTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     vmessclient_tstate_t *ts = tunnelGetState(t);
-    domainresolverTunnelChainOwner(t, chain, ts->domain_resolver_tunnel, t);
+    return domainresolverDescribeEmbedded(graph, ts->domain_resolver_tunnel, t, t);
 }

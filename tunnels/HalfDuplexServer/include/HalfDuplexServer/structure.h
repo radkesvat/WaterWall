@@ -140,7 +140,7 @@ WW_EXPORT void         halfduplexserverTunnelDestroy(tunnel_t *t, const ww_lifec
 WW_EXPORT tunnel_t    *halfduplexserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t halfduplexserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void halfduplexserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool halfduplexserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void halfduplexserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

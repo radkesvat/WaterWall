@@ -25,6 +25,9 @@
 
 #include "vectors.h"
 
+typedef vmessserver_tstate_t proxy_server_state_t;
+#include "fixtures/protocols/proxy_server_topology.h"
+
 static bool    allow_controller_shutdown;
 _Noreturn void __wrap_abortProgramNow(int exit_code);
 bool           __real_requestProgramShutdown(int exit_code);
@@ -3118,6 +3121,7 @@ int main(void)
     TEST_RUN_CASE(packetaddrReplayBeforeTable);
     TEST_RUN_CASE(packetaddrSourceDrainsBackends);
     TEST_RUN_CASE(serverConfiguration);
+    testProxyServerTopology(nodeVmessServerGet(), vmessserverTunnelDescribe);
     TEST_RUN_CASE(serverStats);
     TEST_RUN_CASE(serverConcurrentStats);
     TEST_RUN_CASE(coalescedInputAtByteLimit);

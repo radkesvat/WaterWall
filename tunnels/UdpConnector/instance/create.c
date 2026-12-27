@@ -12,7 +12,7 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->fnPauseU   = &udpconnectorTunnelUpstreamPause;
     t->fnResumeU  = &udpconnectorTunnelUpstreamResume;
 
-    t->onChain         = &udpconnectorTunnelOnChain;
+    t->onDescribe      = &udpconnectorTunnelDescribe;
     t->onWorkerQuiesce = &udpconnectorTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &udpconnectorTunnelOnWorkerStop;
     t->onDestroy       = &udpconnectorTunnelDestroy;
@@ -43,7 +43,6 @@ static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("UdpConnector: failed to configure internal DomainResolver node");

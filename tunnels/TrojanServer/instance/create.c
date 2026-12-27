@@ -90,7 +90,6 @@ static bool trojanserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("TrojanServer: failed to configure internal UserController node");
@@ -426,9 +425,9 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &trojanserverTunnelOnChain;
+        t->onDescribe = &trojanserverTunnelDescribe;
     }
 
     const bool                  stream   = ts->allow_connect;

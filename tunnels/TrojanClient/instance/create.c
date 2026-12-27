@@ -19,7 +19,6 @@ static bool trojanclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("TrojanClient: failed to configure internal DomainResolver node");
@@ -36,6 +35,7 @@ static bool trojanclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
     domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, trojanclientDomainResolverPrepare, NULL);
     ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    t->onDescribe                     = trojanclientTunnelDescribe;
     return true;
 }
 
@@ -254,7 +254,6 @@ tunnel_t *trojanclientTunnelCreate(node_t *node)
     t->fnPauseD   = &trojanclientTunnelDownstreamPause;
     t->fnResumeD  = &trojanclientTunnelDownstreamResume;
 
-    t->onChain   = &trojanclientTunnelOnChain;
     t->onDestroy = &trojanclientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

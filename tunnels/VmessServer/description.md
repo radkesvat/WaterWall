@@ -130,7 +130,7 @@ they do not impose an application throughput rate.
 | `auth-pending-max-bytes` | `67108864` | Shared pending-authentication logical input-byte budget. |
 | `auth-cache-max-bytes` | `67108864` | Credential/authentication-cache storage budget in bytes. |
 | `replay-max-entries` | `262144` | Maximum live entries in each of the node's AuthID and session replay tables. |
-| `fallback-node-name` | None | Optional branch for eligible unauthenticated traffic. |
+| `fallback-node-name` | None | Optional stream branch for eligible unauthenticated traffic. |
 | `fallback-intentional-delay-ms` | `7` | Delay before fallback replay; `0` disables the intentional delay. |
 | `fallback-intentional-delay-jitter-ms` | `1` | Additional fallback delay jitter; ignored when delay is zero. |
 | `encrypted-counter-policy` | `wrap` | `wrap` or `strict`, independently applied per encrypted direction. |
@@ -337,6 +337,14 @@ The public `applications` counter still counts authenticated logical association
 and `backends` retains its UDP-destination meaning.
 
 ### Fallback and replay protection
+
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In managed mode, use a separate branch so fallback traffic bypasses the
+private UserController.
 
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,

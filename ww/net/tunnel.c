@@ -5,7 +5,6 @@
  */
 
 #include "loggers/internal_logger.h"
-#include "managers/node_manager.h"
 #include "tunnel_route_internal.h"
 
 static void invalidateBoundLayerSolution(const tunnel_t *t)
@@ -42,56 +41,6 @@ void tunnelBind(tunnel_t *from, tunnel_t *to)
 {
     tunnelBindUp(from, to);
     tunnelBindDown(from, to);
-}
-
-bool tunnelInsertBefore(tunnel_t *target, tunnel_t *inserted, tunnel_chain_t *chain)
-{
-    assert(target != NULL && inserted != NULL && chain != NULL);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return false;
-    }
-    assert(target != inserted && target->prev != NULL && target->prev != inserted);
-    assert(target->chain == NULL && inserted->chain == NULL);
-    assert(inserted->prev == NULL && inserted->next == NULL);
-    assert(! chain->finalized);
-
-    tunnelchainInsert(chain, inserted);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return false;
-    }
-
-    tunnel_t *prev = target->prev;
-    if (prev->next == target)
-    {
-        prev->next = inserted;
-    }
-    inserted->prev = prev;
-    inserted->next = target;
-    target->prev   = inserted;
-    return true;
-}
-
-// Resolves the callable upstream entry of a branch bound below `owner`.
-// A target may insert internal tunnels in front of itself while chaining, so the
-// real entry is the head bound directly below `owner`. Walk target's prev-links
-// until the tunnel whose prev is `owner` is found; a target that inserts nothing
-// returns itself. Returns NULL if target is not reachable from owner.
-tunnel_t *tunnelGetBranchEntry(tunnel_t *owner, tunnel_t *target)
-{
-    tunnel_t *entry = target;
-    for (uint16_t i = 0; i < kMaxChainLen && entry != NULL; ++i)
-    {
-        if (entry->prev == owner)
-        {
-            return entry;
-        }
-
-        entry = entry->prev;
-    }
-
-    return NULL;
 }
 
 // Default upstream initialization function
@@ -181,71 +130,6 @@ void tunnelDefaultDownstreamResume(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
     tunnelPrevDownstreamResume(self, line);
-}
-
-// Default function to handle tunnel chaining
-void tunnelDefaultOnChain(tunnel_t *t, tunnel_chain_t *tc)
-{
-    node_t *node = tunnelGetNode(t);
-
-    if (node->hash_next == 0x0)
-    {
-        tunnelchainInsert(tc, t);
-        return;
-    }
-
-    node_t *next = nodemanagerGetConfigNodeByHash(node->node_manager_config, node->hash_next);
-
-    if (next == NULL)
-    {
-        LOGF("Node Map Failure: node (\"%s\")->next (\"%s\") not found", node->name, node->next);
-        startupFailureRecord(1);
-        return;
-    }
-
-    assert(next->instance); // every node in node map is created before chaining
-
-    tunnel_t *tnext = next->instance;
-    if (tnext->prev != NULL)
-    {
-        LOGF("Node Map Failure: Node (%s) wanted to bind to (%s) which is already bounded by %s",
-             t->node->name,
-             tnext->node->name,
-             tnext->prev->node->name);
-        startupFailureRecord(1);
-        return;
-    }
-
-    tunnelBind(t, tnext);
-
-    tunnelchainInsert(tc, t);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return;
-    }
-
-    if (tnext->chain != NULL)
-    {
-        // this can happen when something like bridge node is present in the chain
-        tunnelchainCombine(tnext->chain, tc);
-    }
-    else
-    {
-        tnext->onChain(tnext, tc);
-        if (UNLIKELY(startupFailurePending()))
-        {
-            return;
-        }
-    }
-}
-
-// Default function to handle tunnel indexing
-void tunnelDefaultOnIndex(tunnel_t *t, uint16_t index, uint32_t *mem_offset)
-{
-    t->chain_index   = index;
-    t->lstate_offset = *mem_offset;
-
-    *mem_offset += t->lstate_size;
 }
 
 // Default function to prepare the tunnel
@@ -371,8 +255,6 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
                               .fnPauseD         = &tunnelDefaultDownstreamPause,
                               .fnResumeU        = &tunnelDefaultUpstreamResume,
                               .fnResumeD        = &tunnelDefaultDownstreamResume,
-                              .onChain          = &tunnelDefaultOnChain,
-                              .onIndex          = &tunnelDefaultOnIndex,
                               .onPrepare        = &tunnelDefaultOnPrepare,
                               .onStart          = &tunnelDefaultOnStart,
                               .onQuiesceRequest = &tunnelDefaultOnQuiesceRequest,

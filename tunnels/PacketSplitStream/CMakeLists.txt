@@ -3,8 +3,6 @@ add_library(PacketSplitStream STATIC
                     instance/create.c
                     instance/api.c
                     instance/node.c
-                    instance/prepair.c
-                    instance/start.c
                     instance/chain.c
                     common/helpers.c
                     common/line_state.c

@@ -8,7 +8,7 @@ WW_EXPORT void         vlessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_
 WW_EXPORT tunnel_t    *vlessclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t vlessclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void vlessclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool vlessclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vlessclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vlessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

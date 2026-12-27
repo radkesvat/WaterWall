@@ -296,16 +296,9 @@ static void setupPair(pair_t *f, uint8_t protocol, bool adaptive_server, bool on
     f->sink->fnFinishU    = serviceFinish;
 
     tunnel_t *nodes[] = {f->source, f->client, f->wire, f->server, f->sink};
-    f->chain          = tunnelchainCreate(1);
-    uint32_t offset   = 0;
-    for (uint16_t i = 0; i < ARRAY_SIZE(nodes); ++i)
-    {
-        if (i)
-            tunnelBind(nodes[i - 1], nodes[i]);
-        tunnelchainInsert(f->chain, nodes[i]);
-        nodes[i]->onIndex(nodes[i], i, &offset);
-    }
-    tunnelchainFinalize(f->chain);
+    for (uint16_t i = 1; i < ARRAY_SIZE(nodes); ++i)
+        tunnelBind(nodes[i - 1], nodes[i]);
+    f->chain = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
     f->client->onPrepare(f->client);
     f->server->onPrepare(f->server);
     twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "pair geometry rejected at prepare");
@@ -367,12 +360,12 @@ static void teardown(void)
     twfRequire(! lineIsAlive(pair->parent), "worker stop left the parent alive");
     twfRequireOwnedLineReclaimed(pair->parent, "carrier");
     twfRequire(twfComponentTimers(pair->env.loop) == 0, "Mux retained a worker timer");
+    twfChainDestroy(pair->chain);
     pair->server->onDestroy(pair->server, context);
     pair->client->onDestroy(pair->client, context);
     tunnelDestroy(pair->source);
     tunnelDestroy(pair->wire);
     tunnelDestroy(pair->sink);
-    tunnelchainDestroy(pair->chain);
     for (size_t i = 0; i < ARRAY_SIZE(pair->nodes); ++i)
     {
         cJSON_Delete(pair->nodes[i].node_settings_json);

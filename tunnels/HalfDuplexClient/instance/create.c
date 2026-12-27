@@ -69,7 +69,7 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
     t->fnPayloadD      = &halfduplexclientTunnelDownstreamPayload;
     t->fnPauseD        = &halfduplexclientTunnelDownstreamPause;
     t->fnResumeD       = &halfduplexclientTunnelDownstreamResume;
-    t->onChain         = &halfduplexclientTunnelOnChain;
+    t->onDescribe      = &halfduplexclientTunnelDescribe;
     t->onWorkerQuiesce = &halfduplexclientQuiesceDrains;
     t->onWorkerStop    = &halfduplexclientStopDrains;
 

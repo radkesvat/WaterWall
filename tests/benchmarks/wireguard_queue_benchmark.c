@@ -490,15 +490,10 @@ static void benchSetup(bench_env_t *env)
     tunnel_t *path[] = {env->prev_sink, env->client, env->carrier_sink};
     env->chain       = tunnelchainCreate(kBenchWorkers);
     for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
-        tunnelchainInsert(env->chain, path[i]);
-    benchRequire(! startupFailurePending(), "benchmark chain insertion failed");
+        benchRequire(tunnelchainInsert(env->chain, path[i]), "benchmark chain insertion failed");
     node_layer_solver_status_t status;
     benchRequire(nodeLayerSolveChain(env->chain, &status), status.message);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
-        path[i]->onIndex(path[i], i, &offset);
-    tunnelchainFinalize(env->chain);
-    benchRequire(env->chain->finalized, "benchmark chain finalization failed");
+    benchRequire(tunnelchainFinalize(env->chain), "benchmark chain finalization failed");
     env->pad_left = bufferpoolGetLargeBufferPadding(env->pools[0]);
 
     benchRequire(ipaddr_aton("192.0.2.1", &env->carrier_src), "invalid carrier IP");

@@ -311,13 +311,6 @@ static inline bool nodeHasNext(node_t *node)
     return node->next != NULL;
 }
 
-typedef enum node_child_link_mode_e
-{
-    kNodeChildLinkNone = 0,
-    kNodeChildLinkOwnerNext,
-    kNodeChildLinkOwnerSelf
-} node_child_link_mode_t;
-
 static inline char *nodeMakeChildName(const node_t *node, const char *suffix)
 {
     assert(node != NULL);
@@ -332,10 +325,10 @@ static inline char *nodeMakeChildName(const node_t *node, const char *suffix)
     return stringConcat(base, suffix);
 }
 
-/* Adopt the template's owned type and create the child's name and optional next link.
+/* Adopt the template's owned type and create the child's name. Private links belong to topology description.
  * JSON, settings, and configuration references are borrowed. */
 static inline bool nodeConfigureChild(node_t *child, node_t template_node, const node_t *owner, const char *suffix,
-                                      node_child_link_mode_t link_mode, struct cJSON *settings)
+                                      struct cJSON *settings)
 {
     assert(child != NULL);
     assert(owner != NULL);
@@ -350,31 +343,8 @@ static inline bool nodeConfigureChild(node_t *child, node_t template_node, const
 
     child->hash_name = calcHashBytes(child->name, stringLength(child->name));
 
-    switch (link_mode)
-    {
-    case kNodeChildLinkOwnerNext:
-        child->next      = owner->next != NULL ? stringDuplicate(owner->next) : NULL;
-        child->hash_next = owner->hash_next;
-        break;
-    case kNodeChildLinkOwnerSelf:
-        child->next      = owner->name != NULL ? stringDuplicate(owner->name) : NULL;
-        child->hash_next = owner->hash_name;
-        break;
-    case kNodeChildLinkNone:
-    default:
-        child->next      = NULL;
-        child->hash_next = 0;
-        break;
-    }
-
-    if ((link_mode == kNodeChildLinkOwnerNext && owner->next != NULL && child->next == NULL) ||
-        (link_mode == kNodeChildLinkOwnerSelf && owner->name != NULL && child->next == NULL))
-    {
-        memoryFree(child->name);
-        child->name = NULL;
-        return false;
-    }
-
+    child->next                = NULL;
+    child->hash_next           = 0;
     child->version             = owner->version;
     child->node_json           = owner->node_json;
     child->node_settings_json  = settings;
@@ -391,6 +361,5 @@ static inline void nodeClearChild(node_t *child)
     assert(child != NULL);
     memoryFree(child->name);
     memoryFree(child->type);
-    memoryFree(child->next);
     memoryZero(child, sizeof(*child));
 }

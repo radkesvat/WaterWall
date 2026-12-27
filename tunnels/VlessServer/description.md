@@ -209,7 +209,7 @@ configuration error. The scheduled delay including jitter is capped at
   Default: `false`
 
 - `fallback-node-name` `(string)`
-  Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
+  Name of a stream branch for unauthenticated invalid probes or failed authentication.
 
   Accepted aliases:
 
@@ -423,6 +423,14 @@ Empty datagrams are valid at the [UDP layer (RFC 8085 §5)](https://datatracker.
 
 ### Fallback Behavior
 
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In database mode, use a separate branch so fallback traffic bypasses the
+private UserController.
+
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,
 unpinned destination transport uses TCP before the fallback branch's `Init`.
@@ -497,7 +505,7 @@ multiple disconnected clients; they are not global reservations.
 
 VlessServer supports ordinary and splice payloads in both directions. Splice runs only on supported Linux builds with
 `misc.splice` enabled and every node in the expanded chain capable, including UserController, connector/DomainResolver
-helpers and merged fallback branches. TLS and ordinary-only fallback nodes still block the whole chain.
+helpers and fallback branches. TLS and ordinary-only fallback nodes still block the whole chain.
 
 Request parsing reads only the required metadata into a cache of at most 278 bytes. The first Payload callback must
 contain the version and all 16 UUID bytes in its **logical** length, including bytes in a private pipe; fewer than 17

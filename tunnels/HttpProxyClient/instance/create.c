@@ -57,7 +57,6 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
                                  nodeDomainResolverGet(),
                                  node,
                                  ".domain-resolver",
-                                 kNodeChildLinkNone,
                                  ts->domain_resolver_settings))
             goto failed;
         ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
@@ -66,7 +65,7 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
         ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
         domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
         domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, hpcDomainResolverPrepare, NULL);
-        t->onChain = httpproxyclientTunnelOnChain;
+        t->onDescribe = httpproxyclientTunnelDescribe;
     }
     return t;
 failed:

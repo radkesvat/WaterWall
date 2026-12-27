@@ -91,7 +91,6 @@ static bool vmessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("VmessServer: failed to configure internal UserController node");
@@ -563,9 +562,9 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &vmessserverTunnelOnChain;
+        t->onDescribe = &vmessserverTunnelDescribe;
     }
 
     ts->replay         = vmessReplayCreate(ts->replay_max_entries);

@@ -69,7 +69,7 @@ curl --noproxy "" --proxy http://127.0.0.1:8080 --proxy-basic --proxy-user alice
 | `no-auth` | false; set true for unauthenticated access, omitting both other selectors |
 | `users` | Nonempty array of `{ "username": "...", "password": "..." }`; unlimited, untracked access (warning below) |
 | `auth-client-node-name` | Existing AuthenticationClient for tracked accounts; exclusive with users and no-auth true |
-| `fallback-node-name` | Optional name of a distinct L4 service that receives the original bytes, including credentials, on authentication failure |
+| `fallback-node-name` | Optional name of a distinct stream service that receives the original bytes, including credentials, on authentication failure |
 | `sweep-interval-ms` | 1000; tracked-mode UserController enforcement interval |
 | `max-header-bytes` | 32768; 1024–65536, per request/response header block |
 | `max-pending-bytes` | 262144; 65536–1048576, at least the header limit |
@@ -148,12 +148,16 @@ The `tests/cases/http_proxy/` fixture also demonstrates a Router-selected outbou
 
 ### Authentication fallback
 
-`fallback-node-name` selects a distinct L4 service when authentication
+`fallback-node-name` selects a distinct stream service when authentication
 fails. This includes missing credentials, an unsupported scheme, rejected
 Basic encoding, a local pair mismatch, an unavailable AuthenticationClient
 or users table, and account rejection for an unknown or mismatched user,
 disabled or expired account, exceeded limit or missing required account ID.
 The setting has no effect in `no-auth` mode.
+
+The named service and any private helper at its input must accept the
+original byte stream. A datagram-only fallback fails startup. A converter
+farther along the path can still use UDP.
 
 Malformed HTTP, duplicate authorization fields, invalid authority or
 framing, unsupported features, header limits and timeouts, internal

@@ -119,7 +119,7 @@ WW_EXPORT void         tcpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle
 WW_EXPORT tunnel_t    *tcpconnectorTunnelCreate(node_t *node);
 WW_EXPORT api_result_t tcpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void tcpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool tcpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpconnectorTunnelOnStart(tunnel_t *t);
 void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 

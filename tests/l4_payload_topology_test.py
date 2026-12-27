@@ -467,6 +467,17 @@ def proxy_cases(binary):
     proxy["settings"].update(connect=False, udp=True)
     startup(binary, config)
 
+    # The protected service accepts datagrams only. Raw fallback still carries
+    # the incoming TCP stream, even through a private resolver at the target.
+    fallback = socket_node("raw", "TcpConnector", 29847)
+    proxy["settings"]["fallback-node-name"] = "raw"
+    config.update(name="proxy-stream-fallback", nodes=[listener, proxy, datagram, fallback])
+    startup(binary, config)
+    fallback["type"] = "UdpConnector"
+    config["name"] = "proxy-incompatible-fallback"
+    startup(binary, config, conflict=("proxy.prev", "raw.prev"))
+    del proxy["settings"]["fallback-node-name"]
+
     config.update(name="proxy-dual", nodes=[listener, proxy, dual])
     proxy["settings"]["connect"] = True
     startup(binary, config)

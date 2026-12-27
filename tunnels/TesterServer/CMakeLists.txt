@@ -4,7 +4,6 @@ add_library(TesterServer STATIC
                     instance/api.c
                     instance/node.c
                     instance/prepair.c
-                    instance/start.c
                     instance/stop.c
                     common/helpers.c
                     common/line_state.c

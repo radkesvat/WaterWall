@@ -54,7 +54,11 @@ the surrounding listener, peer, and application branches described above.
 
 ### Settings
 
-- `destination` (string, required): node name for normal visitor traffic
+- `destination` (string, required): node name for normal visitor traffic.
+  Choose a visitor target distinct from the authorized `next`. At startup
+  WaterWall checks that the named node and any private helper at its input
+  accept the incoming byte stream. A converter farther along the path can
+  still use UDP.
 - `password` (string, required): shared Reality secret, `1..32` UTF-8 bytes
 - `algorithm` (non-empty string, optional): `chacha20-poly1305` (default) or `aes-gcm`
 - `method` (non-empty string, optional): alias consulted only when `algorithm` is absent

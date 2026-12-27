@@ -84,7 +84,6 @@ WW_EXPORT tunnel_t    *testerserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t testerserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void testerserverTunnelOnPrepair(tunnel_t *t);
-void testerserverTunnelOnStart(tunnel_t *t);
 void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void testerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);

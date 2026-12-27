@@ -171,11 +171,11 @@ uses `destination-domain` and `target`.
 ### How it works
 
 - The top-level `next` is the fallback upstream continuation.
-- Each route target is folded into the **same chain** during `onChain`, so it
-  gets a per-line state slot and its downstream traffic returns through the
-  router to the previous node. Sharing a chain does not make a node inside
-  another configured branch a valid target. The default branch and repeated
-  explicit targets remain valid, including their private inserted helpers.
+- At startup the topology builder puts every branch in SniffRouter's chain
+  and reserves a state slot for each tunnel. If the target has private
+  helpers before it, routing starts at the first one. Replies follow the
+  selected branch back through SniffRouter. Several routes may name the
+  same branch or the default. WaterWall rejects targets inside another branch.
 - With routes configured, SniffRouter waits for client bytes, initializes the
   selected branch and replays the buffered bytes in order.
 - SniffRouter checks for complete HTTP headers or a complete single-record
@@ -320,7 +320,7 @@ classified before the incomplete-input cutoff.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.
 Every configured route and internal helper participates in that check. A route
-containing TlsServer therefore disables splice for the entire merged chain,
+containing TlsServer therefore disables splice for the entire chain,
 including lines taking another route.
 
 ### Node Metadata

@@ -13,7 +13,7 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->fnPauseU   = &tcpconnectorTunnelUpstreamPause;
     t->fnResumeU  = &tcpconnectorTunnelUpstreamResume;
 
-    t->onChain         = &tcpconnectorTunnelOnChain;
+    t->onDescribe      = &tcpconnectorTunnelDescribe;
     t->onStart         = &tcpconnectorTunnelOnStart;
     t->onWorkerQuiesce = &tcpconnectorTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &tcpconnectorTunnelOnWorkerStop;
@@ -30,7 +30,6 @@ static bool tcpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("TcpConnector: failed to configure internal DomainResolver node");

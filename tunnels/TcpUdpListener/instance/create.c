@@ -10,14 +10,14 @@ static void tcpudplistenerConfigureCallbacks(tunnel_t *t)
     t->fnPauseD   = &tcpudplistenerTunnelDownstreamPause;
     t->fnResumeD  = &tcpudplistenerTunnelDownstreamResume;
 
-    t->onChain      = &tcpudplistenerTunnelOnChain;
+    t->onDescribe   = &tcpudplistenerTunnelDescribe;
     t->onDestroy    = &tcpudplistenerTunnelDestroy;
 }
 
 static bool tcpudplistenerConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,
                                              const char *suffix)
 {
-    if (! nodeConfigureChild(child, template_node, owner, suffix, kNodeChildLinkOwnerSelf, owner->node_settings_json))
+    if (! nodeConfigureChild(child, template_node, owner, suffix, owner->node_settings_json))
     {
         return false;
     }

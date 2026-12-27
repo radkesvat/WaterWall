@@ -100,21 +100,31 @@ static void casePartialConstruction(wid_t workers, const char *settings)
                "partial construction did not destroy every constructed helper exactly once");
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
-static void caseStartRefusal(wid_t workers, bool refuse_timer)
+static void refuseServerTimer(tunnel_t *t)
 {
-    testCaseSet("WireGuardServer partial start rollback");
+    // Closing the loop earlier also rejects packet Init or a sibling's timer post.
+    wloopBeginQuiesce(wg_fixture->env.loops[0]);
+    wireguardserverTunnelOnStart(t);
+}
+
+static void caseStartupRefusal(wid_t workers, bool refuse_timer)
+{
+    testCaseSet(refuse_timer ? "WireGuardServer timer start rollback" : "WireGuardServer packet Init prepare rollback");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, workers, "");
     if (refuse_timer)
-        wloopBeginQuiesce(f.env.loops[0]);
+        f.saved_start[wgObservedIndex(f.server)] = refuseServerTimer;
     else
         workerMessagesCloseAdmission(&f.env.workers[workers - 1]);
     twfRequire(! wwStartupSucceeded(wgServerFixtureStart(&f)), "closed worker admission did not refuse startup");
+    twfRequire(f.chain->started == refuse_timer, "startup failed in the wrong phase");
     twfRequire(f.state->timer == NULL, "failed server startup retained its timer");
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
 
-static unsigned packet_init_count[kTosMaxWorkers];
+static unsigned       packet_init_count[kTosMaxWorkers];
+static bool           producer_ran[kTosMaxWorkers];
+static TunnelStatusCb first_start;
 
 static void countPacketInit(tunnel_t *t, line_t *line)
 {
@@ -124,19 +134,46 @@ static void countPacketInit(tunnel_t *t, line_t *line)
     ++packet_init_count[wid];
 }
 
+static void observeProducer(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard     arg1;
+    discard     arg2;
+    discard     arg3;
+    const wid_t wid = ((worker_t *) worker)->wid;
+    twfRequire(packet_init_count[wid] == 1, "producer ran before packet Init");
+    producer_ran[wid] = true;
+}
+
+static void startProducer(tunnel_t *t)
+{
+    twfRequire(wg_fixture->state->timer == NULL, "server armed its timer during prepare");
+    for (wid_t wid = 0; wid < t->chain->workers_count; ++wid)
+        twfRequire(sendWorkerMessageForceQueueWithCleanup(wid, observeProducer, NULL, NULL, NULL, NULL) ==
+                       kWorkerMessageSubmitAccepted,
+                   "producer submission failed");
+    first_start(t);
+}
+
 static void casePacketInitPerWorker(wid_t workers)
 {
-    testCaseSet("WireGuardServer initializes its packet edge once on each worker");
+    testCaseSet("WireGuardServer queues each packet Init before the earliest producer");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, workers, "");
     f.state->ptc->fnInitU = countPacketInit;
+    // Model a reader posting immediately from the first onStart in storage order.
+    const unsigned first = wgObservedIndex(f.chain->tunnels.tuns[0]);
+    first_start          = f.saved_start[first];
+    f.saved_start[first] = startProducer;
     memoryZero(packet_init_count, sizeof(packet_init_count));
+    memoryZero(producer_ran, sizeof(producer_ran));
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "server startup failed");
+    twfRequire(f.state->timer != NULL, "server startup did not arm its timer");
     for (wid_t wid = 0; wid < workers; ++wid)
     {
         twfRequire(packet_init_count[wid] == 0, "packet-side Init ran before its worker queue was pumped");
         tosPumpWorker(&f.env, wid);
         twfRequire(packet_init_count[wid] == 1, "worker did not receive exactly one packet-side Init");
+        twfRequire(producer_ran[wid], "worker did not run the producer");
     }
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
@@ -625,8 +662,8 @@ int main(void)
     {
         casePartialConstruction(workers, ",\"max-pending-bytes\":0");
         casePartialConstruction(workers, ",\"sweep-interval-ms\":0");
-        caseStartRefusal(workers, false);
-        caseStartRefusal(workers, true);
+        caseStartupRefusal(workers, false);
+        caseStartupRefusal(workers, true);
         casePacketInitPerWorker(workers);
         caseQueuedShutdown(workers, false);
         caseQueuedShutdown(workers, true);

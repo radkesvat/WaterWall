@@ -21,8 +21,8 @@
  *   - if no rule matches, the connection continues to the node's top-level
  *     "next" (the default route).
  *
- * Rule targets are folded into the same chain during onChain so they get per-line
- * state slots and so their downstream traffic returns through us. Without root
+ * The topology builder resolves each rule to its branch entry and includes
+ * all targets in this chain. Replies follow the selected branch. Without root
  * domain sniffing, Init evaluates the ordered metadata-only rule prefix and can
  * commit before later payload-dependent rules. An eligible protocol/attribute
  * rule or configured domain sniffing defers classification to payload, whose
@@ -142,7 +142,7 @@ void routerLinestateDestroy(line_t *l, router_lstate_t *ls);
 void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match_t match);
 
 // --- instance lifecycle ---
-void routerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool routerTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 // --- upstream callbacks ---
 void routerTunnelUpstreamInit(tunnel_t *t, line_t *l);

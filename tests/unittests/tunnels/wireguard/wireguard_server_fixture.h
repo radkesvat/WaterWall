@@ -46,7 +46,7 @@ typedef struct wg_server_fixture_s
     TunnelWorkerLifecycleCb        saved_quiesce[kWgFixtureTunnels], saved_drain[kWgFixtureTunnels];
     TunnelStatusCb                 saved_prepare[kWgFixtureTunnels], saved_start[kWgFixtureTunnels];
     unsigned                       stages[kWgFixtureTunnels][kWgFixtureStages];
-    bool                           started, start_succeeded, client_initialized, quiesced;
+    bool                           client_initialized, quiesced;
 } wg_server_fixture_t;
 
 static wg_server_fixture_t *wg_fixture;
@@ -305,9 +305,21 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
 {
     wgServerFixtureBase(f, workers);
     twfRequire(wgServerFixtureConstruct(f, extra_settings) != NULL, "server construction failed");
-    f->adapter_node.type = stringDuplicate("FixtureUdpIngress");
+    f->adapter_node = (node_t) {.type                  = stringDuplicate("FixtureUdpIngress"),
+                                .next                  = stringDuplicate(f->server_node.name),
+                                .hash_next             = f->server_node.hash_name,
+                                .flags                 = kNodeFlagChainHead,
+                                .layer_group           = kNodeLayer4,
+                                .layer_group_prev_node = kNodeLayerNone,
+                                .layer_group_next_node = kNodeLayer4Datagram,
+                                .can_have_next         = true};
     wgNameNode(&f->adapter_node, "adapter", &f->config);
-    f->sink_node.type = stringDuplicate("FixtureSink");
+    f->sink_node = (node_t) {.type                  = stringDuplicate("FixtureSink"),
+                             .flags                 = kNodeFlagChainEnd,
+                             .layer_group           = kNodeLayer4,
+                             .layer_group_prev_node = kNodeLayer4,
+                             .layer_group_next_node = kNodeLayerNone,
+                             .can_have_prev         = true};
     wgNameNode(&f->sink_node, "sink", &f->config);
     f->adapter                   = tunnelCreate(&f->adapter_node, 0, 0);
     f->sink                      = tunnelCreate(&f->sink_node, 0, 0);
@@ -319,17 +331,20 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
     f->sink->fnInitU             = wgSinkInit;
     f->sink->fnPayloadU          = wgSinkPayload;
     f->sink->fnFinishU           = wgSinkFinish;
-    f->chain                     = tunnelchainCreate(workers);
+    tunnel_t            *roots[] = {f->sink, f->server, f->adapter};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    tunnelchainInsert(f->chain, f->adapter);
-    f->server->onChain(f->server, f->chain);
-    tunnelBind(f->adapter, f->server);
-    uint32_t offset = 0;
-    for (unsigned i = 0; i < f->chain->tunnels.len; ++i)
-        f->chain->tunnels.tuns[i]->onIndex(f->chain->tunnels.tuns[i], (uint16_t) i, &offset);
-    f->chain->contains_packet_node = true;
-    tunnelchainFinalize(f->chain);
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), workers, chains, &count) && count == 1,
+               "pipeline assembly failed");
+    f->chain = chains[0];
+    twfRequire(f->chain->contains_packet_node && f->chain->tunnels.len == kWgFixtureTunnels &&
+                   f->adapter->next == f->server && f->server->next == f->state->ptc &&
+                   f->state->ptc->next == f->state->binder && f->state->binder->next == f->state->controller &&
+                   f->state->controller->next == f->sink,
+               "connection pipeline did not resolve through its private helpers");
+    twfRequire(tunnelchainFinalize(f->chain), "pipeline finalization failed");
     twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain construction failed");
     twfRequire(vec_chains_t_push(&f->config.chains, f->chain) != NULL, "chain publication failed");
     wgObserve(f);
@@ -353,10 +368,19 @@ static ww_startup_result_t wgServerFixtureStart(wg_server_fixture_t *f)
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     prepareTunnels(&f->config);
-    if (! startupFailurePending())
+    const bool prepared = ! startupFailurePending();
+    if (prepared)
         startTunnels(&f->config);
-    f->started         = true;
-    f->start_succeeded = ! startupFailurePending();
+    const bool started = ! startupFailurePending();
+    // Both injected failures occur at the server. An interrupted pass must
+    // visit exactly the storage-order prefix through that instance.
+    for (unsigned i = 0; i < kWgFixtureTunnels; ++i)
+    {
+        const bool through_server = f->observed[i]->chain_index <= f->server->chain_index;
+        twfRequire(f->stages[i][6] == (prepared || through_server) &&
+                       f->stages[i][7] == (prepared && (started || through_server)),
+                   "central startup skipped, repeated or continued a stage after refusal");
+    }
     return wwStartupContextEnd(&startup);
 }
 static void wgServerFixturePump(wg_server_fixture_t *f)
@@ -519,8 +543,6 @@ static void wgServerFixtureClose(wg_server_fixture_t *f, const ww_lifecycle_cont
             twfRequire(f->stages[i][0] == 1 && f->stages[i][1] == f->env.count && f->stages[i][2] == 1 &&
                            f->stages[i][3] == f->env.count && f->stages[i][4] == 1 && f->stages[i][5] == 1,
                        "central lifecycle skipped or duplicated an inserted helper stage");
-            twfRequire(f->stages[i][6] == 1 && f->stages[i][7] <= 1 && (! f->start_succeeded || f->stages[i][7] == 1),
-                       "central startup skipped or duplicated an inserted helper stage");
         }
         tunnelchainDestroy(f->chain);
     }

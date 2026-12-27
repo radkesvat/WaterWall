@@ -292,6 +292,8 @@ int main(void)
                     (dns_entries[i] == NULL ? ts->dns_next == NULL
                                             : ts->dns_next != NULL && strcmp(ts->dns_next, dns_entries[i]) == 0),
                 "omitted, same-next, or override DNS egress was not preserved");
+        require((ts->dns_head != NULL) == (ts->dns_next != NULL && strcmp(ts->dns_next, "app-out") != 0),
+                "only a distinct DNS branch should allocate a private head");
         require(strcmp(chain->node->next, "app-out") == 0, "DNS configuration changed the application next");
         require(strcmp(ts->dns_options.servers_csv, "127.0.0.1:5353,2001:db8::53,[::1]:5353") == 0,
                 "server endpoint ports or order changed");

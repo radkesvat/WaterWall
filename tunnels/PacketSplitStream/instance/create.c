@@ -24,9 +24,7 @@ tunnel_t *packetsplitstreamTunnelCreate(node_t *node)
     t->fnPauseD  = &packetsplitstreamTunnelDownstreamPause;
     t->fnResumeD = &packetsplitstreamTunnelDownstreamResume;
 
-    t->onChain   = &packetsplitstreamTunnelOnChain;
-    t->onPrepare = &packetsplitstreamTunnelOnPrepair;
-    t->onStart   = &packetsplitstreamTunnelOnStart;
+    t->onDescribe = &packetsplitstreamTunnelDescribe;
 
     if (nodeHasNext(node))
     {

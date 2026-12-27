@@ -3,6 +3,10 @@
 
 WW_EXPORT node_t nodeUserControllerGet(void);
 
+/* Insert the private controller only on the server's ordinary output.
+ * The server declares any unauthenticated fallback separately. */
+WW_EXPORT WW_MUST_USE bool usercontrollerDescribeOutput(topology_t *graph, tunnel_t *owner, tunnel_t *controller);
+
 typedef enum usercontroller_payload_mode_e
 {
     kUserControllerPayloadStream = 1,

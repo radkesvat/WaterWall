@@ -9,7 +9,7 @@ WW_EXPORT tunnel_t    *vlessserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t vlessserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void vlessserverTunnelOnPrepair(tunnel_t *t);
-void vlessserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool vlessserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vlessserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vlessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

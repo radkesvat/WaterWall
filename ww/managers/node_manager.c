@@ -83,8 +83,6 @@ static const char *findMissingTunnelCallback(const tunnel_t *tunnel)
     RETURN_MISSING_TUNNEL_CALLBACK(fnPauseD)
     RETURN_MISSING_TUNNEL_CALLBACK(fnResumeU)
     RETURN_MISSING_TUNNEL_CALLBACK(fnResumeD)
-    RETURN_MISSING_TUNNEL_CALLBACK(onChain)
-    RETURN_MISSING_TUNNEL_CALLBACK(onIndex)
     RETURN_MISSING_TUNNEL_CALLBACK(onPrepare)
     RETURN_MISSING_TUNNEL_CALLBACK(onStart)
     RETURN_MISSING_TUNNEL_CALLBACK(onQuiesceRequest)
@@ -172,218 +170,28 @@ static int createTunnelInstances(node_manager_config_t *cfg, tunnel_t **t_array,
     return index;
 }
 
-/**
- * @brief Assign chain objects to tunnel instances that are not chained yet.
- *
- * @param t_array Tunnel instance array.
- * @param tunnels_count Number of tunnel instances.
- */
-static void assignChainsToTunnels(tunnel_t **t_array, int tunnels_count)
+static bool buildTunnelChains(node_manager_config_t *cfg, tunnel_t **t_array, int tunnels_count)
 {
-    for (int i = 0; i < tunnels_count; i++)
+    // At most one group per configured root. Keep the entire ownership list
+    // through finalization and rollback, including any unfinalized groups.
+    assert(vec_chains_t_size(&cfg->chains) == 0);
+    if (! vec_chains_t_reserve(&cfg->chains, tunnels_count))
     {
-        tunnel_t *tunnel = t_array[i];
-        if (tunnel->chain == NULL)
-        {
-            tunnel_chain_t *tc = tunnelchainCreate(getWorkersCount());
-            tunnel->onChain(tunnel, tc);
-            if (UNLIKELY(startupFailurePending()))
-            {
-                return;
-            }
-        }
+        LOGF("NodeManager: cannot reserve chain registry");
+        startupFailureRecord(1);
+        return false;
     }
-}
+    size_t count = 0;
+    if (! topologyBuild(t_array, (size_t) tunnels_count, getWorkersCount(), cfg->chains.data, &count))
+        return false;
+    cfg->chains.size = (isize_t) count;
 
-/**
- * @brief Finalize chains, store them, and compute per-tunnel line offsets.
- *
- * @param cfg Node manager config.
- * @param t_array Tunnel instance array.
- * @param tunnels_count Number of tunnel instances.
- */
-static void finalizeTunnelChains(node_manager_config_t *cfg, tunnel_t **t_array, int tunnels_count)
-{
-    for (int i = 0; i < tunnels_count; i++)
+    c_foreach(chain, vec_chains_t, cfg->chains)
     {
-        tunnel_t       *tunnel = t_array[i];
-        tunnel_chain_t *chain  = tunnelGetChain(tunnel);
-        if (chain == NULL)
-        {
-            continue;
-        }
-
-        if (tunnelchainIsFinalized(chain) == false)
-        {
-            /*
-             * Validation has already driven solve/onSolvedTopology to a fixed
-             * point. Indexing is a one-shot layout phase over immutable
-             * topology; onIndex callbacks may consume the final layer cache.
-             */
-            if (UNLIKELY(! chain->layer_solution_ready))
-            {
-                LOGF("NodeManager: tunnel chain has not been validated/solved before finalization");
-                startupFailureRecord(1);
-                return;
-            }
-
-            uint32_t mem_offset = 0;
-            for (uint16_t index = 0; index < chain->tunnels.len; ++index)
-            {
-                tunnel_t *tunnel_in_chain = chain->tunnels.tuns[index];
-                if (UNLIKELY(tunnel_in_chain->lstate_size > UINT32_MAX - mem_offset))
-                {
-                    LOGF("NodeManager: total line-state size overflow while indexing chain");
-                    startupFailureRecord(1);
-                    return;
-                }
-
-                uint32_t expected_offset = mem_offset + tunnel_in_chain->lstate_size;
-                tunnel_in_chain->onIndex(tunnel_in_chain, index, &mem_offset);
-                if (UNLIKELY(tunnel_in_chain->chain_index != index || mem_offset != expected_offset))
-                {
-                    LOGF("NodeManager: invalid slot index or line-state offset after indexing node (\"%s\")",
-                         configPolicyDiagnostic(tunnel_in_chain->node->name));
-                    startupFailureRecord(1);
-                    return;
-                }
-            }
-            if (UNLIKELY(mem_offset != chain->sum_line_state_size))
-            {
-                LOGF("NodeManager: indexed line-state size does not match chain total");
-                startupFailureRecord(1);
-                return;
-            }
-
-            tunnelchainFinalize(chain);
-            if (UNLIKELY(vec_chains_t_push(&cfg->chains, chain) == NULL))
-            {
-                LOGF("NodeManager: failed to publish finalized tunnel chain");
-                startupFailureRecord(1);
-                return;
-            }
-        }
+        if (! tunnelchainFinalize(*chain.ref))
+            return false;
     }
-}
-
-/**
- * @brief Validate resulting tunnel topology, capability constraints, and layer groups.
- *
- * @param t_array Tunnel instance array.
- * @param tunnels_count Number of tunnel instances.
- */
-static void validateTunnelChains(tunnel_t **t_array, int tunnels_count)
-{
-    tunnel_chain_t *unique_chains[kMaxNodesPerConfig] = {0};
-    int             unique_chain_count                = 0;
-
-    for (int i = 0; i < tunnels_count; i++)
-    {
-        tunnel_t *t = t_array[i];
-        assert(t != NULL && t->node != NULL);
-
-        if (t->chain == NULL)
-        {
-            LOGF("NodeManager: node startup failure: node (\"%s\") is not in an assembled chain",
-                 configPolicyDiagnostic(t->node->name));
-            startupFailureRecord(1);
-            return;
-        }
-
-        tunnel_chain_t *c     = t->chain;
-        bool            found = false;
-        for (int j = 0; j < unique_chain_count; j++)
-        {
-            if (unique_chains[j] == c)
-            {
-                found = true;
-                break;
-            }
-        }
-        if (! found)
-        {
-            assert(unique_chain_count < kMaxNodesPerConfig);
-            unique_chains[unique_chain_count++] = c;
-        }
-    }
-
-    for (int j = 0; j < unique_chain_count; j++)
-    {
-        tunnel_chain_t *chain = unique_chains[j];
-
-        /*
-         * A layer-dependent hook may materialize private tunnels, invalidating
-         * the current edge solution. Re-solve after each reported mutation so
-         * no later hook observes stale domains. Indexing begins only after this
-         * phase reaches a fixed point.
-         */
-        for (uint16_t topology_changes = 0;;)
-        {
-            node_layer_solver_status_t status = {0};
-            if (! nodeLayerSolveChain(chain, &status))
-            {
-                LOGF("NodeManager: node startup failure: %s", configPolicyDiagnostic(status.message));
-                startupFailureRecord(1);
-                return;
-            }
-
-            bool topology_changed = false;
-            for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-            {
-                tunnel_t *tunnel = chain->tunnels.tuns[i];
-                assert(tunnel != NULL);
-
-                if (tunnel->onSolvedTopology != NULL && tunnel->onSolvedTopology(tunnel, chain))
-                {
-                    topology_changed = true;
-                    break;
-                }
-                if (UNLIKELY(startupFailurePending()))
-                {
-                    return;
-                }
-            }
-
-            if (! topology_changed)
-            {
-                break;
-            }
-            if (UNLIKELY(startupFailurePending()))
-            {
-                return;
-            }
-
-            topology_changes++;
-            if (topology_changes >= kMaxChainLen)
-            {
-                LOGF("NodeManager: solved-topology expansion did not converge");
-                startupFailureRecord(1);
-                return;
-            }
-        }
-    }
-}
-
-static void validateConfiguredL4Links(node_manager_config_t *cfg, tunnel_t **t_array, int tunnels_count)
-{
-    /* Use configured neighbors even if onChain inserted a private resolver. */
-    for (int i = 0; i < tunnels_count; ++i)
-    {
-        const tunnel_t *from = t_array[i];
-        if (from->node->hash_next == 0)
-        {
-            continue;
-        }
-        const node_t *target = nodemanagerGetConfigNodeByHash(cfg, from->node->hash_next);
-        assert(target != NULL && target->instance != NULL);
-        node_layer_solver_status_t status = {0};
-        if (! nodeLayerValidateL4Link(from, target->instance, &status))
-        {
-            LOGF("NodeManager: node startup failure: %s", status.message);
-            startupFailureRecord(1);
-            return;
-        }
-    }
+    return true;
 }
 
 /* Startup and owner teardown can invoke a hook without a loop callback
@@ -582,26 +390,8 @@ static void buildNodes(node_manager_config_t *cfg)
         return;
     }
 
-    assignChainsToTunnels(t_array, tunnels_count);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return;
-    }
-    validateTunnelChains(t_array, tunnels_count);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return;
-    }
-    validateConfiguredL4Links(cfg, t_array, tunnels_count);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return;
-    }
-    finalizeTunnelChains(cfg, t_array, tunnels_count);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        return;
-    }
+    if (! buildTunnelChains(cfg, t_array, tunnels_count))
+        startupFailureRecord(1);
 }
 
 static void validateConfiguredPaths(node_manager_config_t *cfg)
@@ -1138,10 +928,9 @@ static node_manager_config_t *createNodeManagerConfig(config_file_t *config_file
     cfg->chains         = vec_chains_t_init();
     cfg->node_map_phase = kNodeMapPhaseCollecting;
 
-    if (! map_node_t_reserve(&cfg->node_map, kMaxNodesPerConfig) ||
-        ! vec_chains_t_reserve(&cfg->chains, kMaxNodesPerConfig))
+    if (! map_node_t_reserve(&cfg->node_map, kMaxNodesPerConfig))
     {
-        LOGF("NodeManager: failed to reserve fixed config registries for %d nodes", kMaxNodesPerConfig);
+        LOGF("NodeManager: failed to reserve configuration map for %d nodes", kMaxNodesPerConfig);
         map_node_t_drop(&cfg->node_map);
         vec_chains_t_drop(&cfg->chains);
         memoryFree(cfg);
@@ -1239,6 +1028,8 @@ void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context)
         c_foreach(chain, vec_chains_t, cfg->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
+            if (! tunnel_chain->finalized)
+                continue;
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
@@ -1268,6 +1059,8 @@ void nodemanagerQuiesceWait(const ww_lifecycle_context_t *context)
         c_foreach(chain, vec_chains_t, cfg->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
+            if (! tunnel_chain->finalized)
+                continue;
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
@@ -1299,6 +1092,8 @@ void nodemanagerStop(const ww_lifecycle_context_t *context)
         c_foreach(chain, vec_chains_t, cfg->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
+            if (! tunnel_chain->finalized)
+                continue;
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
@@ -1329,6 +1124,8 @@ void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
         c_foreach(chain, vec_chains_t, cfg->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
+            if (! tunnel_chain->finalized)
+                continue;
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
                 tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
@@ -1368,7 +1165,8 @@ void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *con
         c_foreach(chain, vec_chains_t, cfg->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
-            assert(tunnel_chain != NULL);
+            if (! tunnel_chain->finalized)
+                continue;
 
             for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
             {
@@ -1430,55 +1228,15 @@ void nodemanagerDestroyNode(node_t *node)
 
 void nodemanagerDestroyConfig(node_manager_config_t *cfg)
 {
-    /*
-     * Layer/topology validation intentionally runs before chain finalization and
-     * publication. A startup failure in that interval still leaves assembled
-     * chains owned through their configured tunnel instances, so collect those
-     * pointers before onDestroy() invalidates the instances. Published chains
-     * are included first and deduplicated against the same instance pointers.
-     */
-    tunnel_chain_t *owned_chains[kMaxNodesPerConfig] = {0};
-    int             owned_chain_count                = 0;
-
-    c_foreach(chain, vec_chains_t, cfg->chains)
-    {
-        owned_chains[owned_chain_count++] = *chain.ref;
-    }
-
-    c_foreach(node_key_pair, map_node_t, cfg->node_map)
-    {
-        node_t         *node  = node_key_pair.ref->second;
-        tunnel_chain_t *chain = node->instance != NULL ? node->instance->chain : NULL;
-        if (chain == NULL)
-        {
-            continue;
-        }
-
-        bool already_owned = false;
-        for (int i = 0; i < owned_chain_count; ++i)
-        {
-            if (owned_chains[i] == chain)
-            {
-                already_owned = true;
-                break;
-            }
-        }
-        if (! already_owned)
-        {
-            assert(owned_chain_count < kMaxNodesPerConfig);
-            owned_chains[owned_chain_count++] = chain;
-        }
-    }
-
     c_foreach(node_key_pair, map_node_t, cfg->node_map)
     {
         node_t *node = (node_key_pair.ref)->second;
         nodemanagerDestroyNode(node);
     }
 
-    for (int i = 0; i < owned_chain_count; ++i)
+    c_foreach(chain, vec_chains_t, cfg->chains)
     {
-        tunnelchainDestroy(owned_chains[i]);
+        tunnelchainDestroy(*chain.ref);
     }
 
     map_node_t_drop(&cfg->node_map);

@@ -588,7 +588,7 @@ WW_EXPORT void         ipmanipulatorDestroy(tunnel_t *t, const ww_lifecycle_cont
 WW_EXPORT tunnel_t    *ipmanipulatorCreate(node_t *node);
 WW_EXPORT api_result_t ipmanipulatorApi(tunnel_t *instance, sbuf_t *message);
 
-void ipmanipulatorOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool ipmanipulatorDescribe(tunnel_t *t, topology_t *graph);
 void ipmanipulatorOnPrepair(tunnel_t *t);
 void ipmanipulatorOnStart(tunnel_t *t);
 void ipmanipulatorOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);

@@ -12,6 +12,9 @@
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
 
+typedef trojanserver_tstate_t proxy_server_state_t;
+#include "fixtures/protocols/proxy_server_topology.h"
+
 static test_splice_inventory_hold_t held_pipes;
 
 static bool     count_domain_allocations;
@@ -23,15 +26,6 @@ void           *__wrap_memoryAllocate(size_t size)
     if (size == UINT8_MAX + 1U && count_domain_allocations)
         ++domain_allocations;
     return __real_memoryAllocate(size);
-}
-
-/* Only the controller chain case resolves a configured outbound node. */
-static node_t outbound;
-node_t       *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
-node_t       *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
-{
-    twfRequire(config == NULL && hash == outbound.hash_name, "unexpected configured node lookup");
-    return &outbound;
 }
 
 static unsigned              auth_calls;
@@ -764,38 +758,6 @@ static void testLocalUsers(void)
                        "local lookup lost password or username");
         end();
     }
-}
-
-static void testControllerChainRefusal(void)
-{
-    twfSetCase("failed server insertion must not bind the controller's outbound node");
-    twfWorkerEnvSetup(&f.env, 8192, 320);
-    ww_startup_context_t startup = {0};
-    wwStartupContextBegin(&startup);
-    outbound                  = (node_t) {.type = (char *) "TestOutbound", .hash_name = 1};
-    node_t server_node        = nodeTrojanServerGet();
-    server_node.hash_next     = outbound.hash_name;
-    node_t    controller_node = {.type = (char *) "UserController", .hash_next = outbound.hash_name};
-    tunnel_t *server          = tunnelCreate(&server_node, kTunnelStateSize, kLineStateSize);
-    tunnel_t *controller      = tunnelCreate(&controller_node, 0, 0);
-    outbound.instance         = tunnelCreate(&outbound, 0, 0);
-    twfRequire(server != NULL && controller != NULL && outbound.instance != NULL, "chain fixture creation failed");
-    trojanserver_tstate_t *ts  = tunnelGetState(server);
-    ts->user_controller_tunnel = controller;
-    tunnel_chain_t *chain      = tunnelchainCreate(0);
-    chain->tunnels.len         = kMaxChainLen;
-    trojanserverTunnelOnChain(server, chain);
-    twfRequire(! wwStartupSucceeded(wwStartupContextEnd(&startup)) && server->chain == NULL,
-               "full chain accepted TrojanServer");
-    twfRequire(controller->next == NULL && outbound.instance->prev == NULL,
-               "controller bound outbound node after server insertion failure");
-    tunnelchainDestroy(chain);
-    tunnelDestroy(server);
-    tunnelDestroy(controller);
-    tunnelDestroy(outbound.instance);
-    outbound = (node_t) {0};
-    memoryFree(server_node.type);
-    twfWorkerEnvTeardown(&f.env);
 }
 
 static void onStackedUdpInit(tunnel_t *t, line_t *l)
@@ -2158,7 +2120,7 @@ int main(void)
     twfRequire(wCryptoSHA224(&hash, (const unsigned char *) "test", 4) == kWCryptoOk, "hash failed");
     asciiHexEncodeBytesLower(hash.bytes, SHA224_DIGEST_SIZE, hash_hex);
     testServerSettings();
-    testControllerChainRefusal();
+    testProxyServerTopology(nodeTrojanServerGet(), trojanserverTunnelDescribe);
     testLocalUsers();
     testNoAuth();
     testUdpSourceIdentity();

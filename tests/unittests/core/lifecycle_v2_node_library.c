@@ -121,19 +121,6 @@ static void fixturePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
     discard payload;
 }
 
-static void fixtureChain(tunnel_t *t, tunnel_chain_t *chain)
-{
-    discard t;
-    discard chain;
-}
-
-static void fixtureIndex(tunnel_t *t, uint16_t index, uint32_t *offset)
-{
-    t->chain_index   = index;
-    t->lstate_offset = *offset;
-    *offset += t->lstate_size;
-}
-
 static void fixtureStatus(tunnel_t *t)
 {
     discard t;
@@ -210,8 +197,6 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnPauseD         = fixtureFlow;
     t->fnResumeU        = fixtureFlow;
     t->fnResumeD        = fixtureFlow;
-    t->onChain          = fixtureChain;
-    t->onIndex          = fixtureIndex;
     t->onPrepare        = fixtureStatus;
     t->onStart          = fixtureStatus;
     t->onQuiesceRequest = fixtureQuiesceRequest;

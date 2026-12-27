@@ -134,19 +134,6 @@ static void tunnelWorkerLifecycle(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     discard context;
 }
 
-static void tunnelChain(tunnel_t *t, tunnel_chain_t *chain)
-{
-    discard t;
-    discard chain;
-}
-
-static void tunnelIndex(tunnel_t *t, uint16_t index, uint32_t *offset)
-{
-    discard t;
-    discard index;
-    discard offset;
-}
-
 static tunnel_t completeTunnel(void)
 {
     return (tunnel_t) {
@@ -162,8 +149,6 @@ static tunnel_t completeTunnel(void)
         .fnPauseD         = tunnelFlow,
         .fnResumeU        = tunnelFlow,
         .fnResumeD        = tunnelFlow,
-        .onChain          = tunnelChain,
-        .onIndex          = tunnelIndex,
         .onPrepare        = tunnelStatus,
         .onStart          = tunnelStatus,
         .onQuiesceRequest = tunnelLifecycle,
@@ -200,8 +185,6 @@ static void verifyTotalCallbackChecker(void)
     REQUIRE_MISSING_CALLBACK(fnPauseD);
     REQUIRE_MISSING_CALLBACK(fnResumeU);
     REQUIRE_MISSING_CALLBACK(fnResumeD);
-    REQUIRE_MISSING_CALLBACK(onChain);
-    REQUIRE_MISSING_CALLBACK(onIndex);
     REQUIRE_MISSING_CALLBACK(onPrepare);
     REQUIRE_MISSING_CALLBACK(onStart);
     REQUIRE_MISSING_CALLBACK(onQuiesceRequest);
@@ -214,13 +197,15 @@ static void verifyTotalCallbackChecker(void)
 #undef REQUIRE_MISSING_CALLBACK
 }
 
-static node_manager_config_t *addConfig(node_manager_t *manager, tunnel_t *tunnel)
+static node_manager_config_t *addConfig(node_manager_t *manager, tunnel_t *tunnel, bool finalized)
 {
     tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
     require(chain != NULL, "failed to allocate a synthetic chain");
     chain->tunnels.len     = 1;
     chain->tunnels.tuns[0] = tunnel;
     chain->workers_count   = 1;
+    chain->finalized       = finalized;
+    tunnel->chain          = chain;
 
     node_manager_config_t *cfg = memoryAllocateZero(sizeof(*cfg));
     require(cfg != NULL, "failed to allocate a synthetic config");
@@ -257,8 +242,11 @@ int main(void)
 
     node_manager_t *manager = nodemanagerCreate();
     require(manager != NULL, "failed to create the node manager");
-    node_manager_config_t *first_cfg  = addConfig(manager, &first);
-    node_manager_config_t *second_cfg = addConfig(manager, &second);
+    // A chain awaiting validation belongs to the config but cannot participate in shutdown hooks.
+    tunnel_t               pending     = first;
+    node_manager_config_t *first_cfg   = addConfig(manager, &first, true);
+    node_manager_config_t *pending_cfg = addConfig(manager, &pending, false);
+    node_manager_config_t *second_cfg  = addConfig(manager, &second, true);
 
     GSTATE.workers_count = 1;
     testWorkerRegistryInstall(&g_test_worker_registry);
@@ -286,6 +274,7 @@ int main(void)
     require(! phase_order_failed, "node lifecycle stages ran out of order or on the wrong worker");
 
     dropConfig(first_cfg);
+    dropConfig(pending_cfg);
     dropConfig(second_cfg);
     vec_configs_t_drop(&manager->configs);
     memoryFree(manager);

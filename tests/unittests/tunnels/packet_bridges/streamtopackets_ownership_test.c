@@ -26,6 +26,7 @@
  * return write and a stale-generation drop are all reachable the way the runtime
  * reaches them.
  */
+#include "StreamToPackets/interface.h"
 #include "StreamToPackets/structure.h"
 
 #include "devices/device_flow_hash.h"
@@ -48,6 +49,7 @@ typedef struct ownership_fixture_s
 {
     tos_worker_env_t env;
     twf_trace_t      trace;
+    node_t           node;
     tunnel_t        *s2p;
     tunnel_t        *prev;
     tunnel_t        *next;
@@ -246,7 +248,8 @@ static void fixtureSetup(void)
 
     tosWorkerEnvSetup(&g_fixture.env, kTestWorkers, kTestLargeBufferSize, kTestSmallBufferSize);
 
-    g_fixture.s2p = tunnelCreate(NULL, sizeof(streamtopackets_tstate_t), sizeof(streamtopackets_lstate_t));
+    g_fixture.node = nodeStreamToPacketsGet();
+    g_fixture.s2p  = g_fixture.node.createHandle(&g_fixture.node);
     twfRequire(g_fixture.s2p != NULL, "failed to create the StreamToPackets tunnel");
 
     g_fixture.prev = twfCreatePrevTunnel(&g_fixture.trace);
@@ -254,23 +257,11 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.prev, g_fixture.s2p);
     tunnelBind(g_fixture.s2p, g_fixture.next);
 
-    g_fixture.s2p->fnInitU     = streamtopacketsTunnelUpstreamInit;
-    g_fixture.s2p->onLineCleanup = streamtopacketsRetireLine;
-    g_fixture.s2p->fnFinishU   = streamtopacketsTunnelUpstreamFinish;
-    g_fixture.s2p->fnPayloadU  = streamtopacketsTunnelUpstreamPayload;
-    g_fixture.s2p->fnPauseU    = streamtopacketsTunnelUpstreamPause;
-    g_fixture.s2p->fnResumeU   = streamtopacketsTunnelUpstreamResume;
-    g_fixture.s2p->fnPayloadD  = streamtopacketsTunnelDownstreamPayload;
-    g_fixture.s2p->fnFinishD   = streamtopacketsTunnelDownstreamFinish;
     g_fixture.next->fnPayloadU = recordNextPayload;
     g_fixture.prev->fnPayloadD = recordPrevPayload;
     g_fixture.prev->fnFinishD  = recordPrevFinish;
     g_fixture.prev->fnEstD     = recordPrevEst;
 
-    streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
-    ts->packet_validation_level  = kStreamToPacketsPacketValidationNone;
-    ts->sensitive_mode           = false;
-    twfRequire(streamtopacketsOwnershipInitialize(ts), "failed to initialize stream registry");
     tunnel_t *path[] = {g_fixture.prev, g_fixture.s2p, g_fixture.next};
     g_fixture.chain  = twfChainCreateForWorkers(path, 3, true, kTestWorkers);
 }
@@ -281,9 +272,10 @@ static void streamToPacketsStartupRefusal(uint32_t failure_position)
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     g_force_queue_fail_at = (int32_t) failure_position;
-    streamtopacketsTunnelOnStart(g_fixture.s2p);
+    g_fixture.s2p->onPrepare(g_fixture.s2p);
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
     twfRequire(! wwStartupSucceeded(result), "StreamToPackets did not propagate the startup admission failure");
+    twfRequireEqualU32(g_force_queue_attempts, failure_position + 1U, "preparation continued after a refused Init");
     twfRequireEqualU32((uint32_t) result.exit_code, 1, "StreamToPackets propagated the wrong startup status");
     fixtureTeardown();
 }
@@ -310,11 +302,13 @@ static void caseStartupAdmissionIsCheckedForEveryWorker(void)
     fixtureSetup();
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    streamtopacketsTunnelOnStart(g_fixture.s2p);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-    twfRequire(wwStartupSucceeded(result), "StreamToPackets reported failure after admitting every packet Init");
+    g_fixture.s2p->onPrepare(g_fixture.s2p);
+    twfRequire(! startupFailurePending(), "StreamToPackets reported failure after admitting every packet Init");
     twfRequireEqualU32(
         g_force_queue_attempts, kTestWorkers, "StreamToPackets did not admit exactly one packet Init per worker");
+    g_fixture.s2p->onStart(g_fixture.s2p);
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "StreamToPackets failed during startup");
+    twfRequireEqualU32(g_force_queue_attempts, kTestWorkers, "starting producers duplicated packet Init");
     twfRequireEqualU32(g_fixture.trace.next_init, 0, "StreamToPackets ran a queued packet Init during startup");
     pumpAllWorkers();
     twfRequireEqualU32(
@@ -335,11 +329,11 @@ static void fixtureTeardown(void)
                "the bridge retained normal carriers");
     if (g_fixture.s2p != NULL)
     {
-        streamtopacketsOwnershipDestroy(g_fixture.s2p);
-        tunnelDestroy(g_fixture.s2p);
+        g_fixture.s2p->onDestroy(g_fixture.s2p, wwLifecycleProcessShutdown());
         g_fixture.s2p = NULL;
     }
 
+    memoryFree(g_fixture.node.type);
     tunnelchainDestroy(g_fixture.chain);
     tunnelDestroy(g_fixture.next);
     tunnelDestroy(g_fixture.prev);

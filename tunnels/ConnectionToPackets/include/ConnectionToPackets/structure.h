@@ -465,9 +465,9 @@ enum
 WW_EXPORT void      ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t *ctpTunnelCreate(node_t *node);
 
-void ctpTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool ctpTunnelDescribe(tunnel_t *t, topology_t *graph);
+void ctpTunnelOnPrepair(tunnel_t *t);
 void ctpTunnelOnStart(tunnel_t *t);
-void ctpQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3);
 void ctpTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);

@@ -42,6 +42,7 @@ static unsigned          received[2][2], established[2], routed_other[2];
 static atomic_bool       finished[2];
 static uint16_t          local_ports[2][2];
 static uint16_t          ports[2], expected_local[2];
+static bool              packet_initialized[2];
 static bool              reserve_bytes[2];
 static unsigned          reserved_count[2];
 static unsigned          udp_length_received[2];
@@ -246,6 +247,13 @@ static void absorb(tunnel_t *t, line_t *l)
     (void) t;
     (void) l;
 }
+static void wireInit(tunnel_t *t, line_t *l)
+{
+    const wid_t wid = lineGetWID(l);
+    CHECK(t == wire && lineIsOnCurrentWorker(l) && l == tunnelchainGetWorkerPacketLine(chain, wid));
+    CHECK(! packet_initialized[wid]);
+    packet_initialized[wid] = true;
+}
 static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     CHECK(wwLwipEngineCurrent() == NULL);
@@ -352,6 +360,7 @@ static void setup(void *worker_ptr, void *a, void *b, void *c)
     (void) c;
     wid_t         wid  = ((worker_t *) worker_ptr)->wid;
     ctp_tstate_t *ts   = tunnelGetState(ctp);
+    CHECK(packet_initialized[wid]);
     reserve_bytes[wid] = ctpDrainBudgetReserve(ts, kCtpMaxDrainBytesTotal / 2 + 1);
     rendezvous();
     CHECK(reserve_bytes[0] != reserve_bytes[1]);
@@ -424,7 +433,7 @@ int main(void)
     source->fnFinishD  = sourceFinish;
     source->fnPauseD   = absorb;
     source->fnResumeD  = absorb;
-    wire->fnInitU      = absorb;
+    wire->fnInitU      = wireInit;
     wire->fnPayloadU   = wireUp;
     wire->fnPayloadD   = wireDown;
     echo->fnInitU      = echoInit;
@@ -437,10 +446,18 @@ int main(void)
     tunnelBind(ptc, echo);
     tunnel_t *nodes[] = {source, resolver, ctp, wire, ptc, echo};
     chain             = twfChainCreateForWorkers(nodes, 6, true, 2);
+    // A producer can be earlier than CTP in the start traversal. Its first
+    // worker message must still follow CTP's packet Init on that worker.
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    ctp->onPrepare(ctp);
+    CHECK(! startupFailurePending());
+    CHECK(quiescenceGateIsClosedAndQuiesced(&((ctp_tstate_t *) tunnelGetState(ctp))->next_gate));
     ptc->onStart(ptc);
-    ctp->onStart(ctp);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(sendWorkerMessageForceQueueWithCleanup(i, setup, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted);
+    ctp->onStart(ctp);
+    CHECK(wwStartupSucceeded(wwStartupContextEnd(&startup)));
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
     ctp->onQuiesceRequest(ctp, wwLifecycleProcessShutdown());

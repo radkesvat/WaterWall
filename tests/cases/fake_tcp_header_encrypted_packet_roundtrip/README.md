@@ -9,8 +9,8 @@
 Matching fixture passwords insert both private packet encryption helpers.
 The tester verifies complete UDP packets in both directions. The largest
 1,439-byte native packet reaches the 1,500-byte carrier limit with no TCP
-options. This exercises private chain construction without a raw socket
-or a network device.
+options. This exercises placement of both helpers in the same chain without
+a raw socket or a network device.
 
 ## [Tester roundtrip](../../README.md#runner-verdicts)
 

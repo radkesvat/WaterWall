@@ -18,7 +18,6 @@ static bool socks5clientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("Socks5Client: failed to configure internal DomainResolver node");
@@ -35,6 +34,7 @@ static bool socks5clientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
     domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, socks5clientDomainResolverPrepare, NULL);
     ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    t->onDescribe                     = socks5clientTunnelDescribe;
     return true;
 }
 
@@ -230,7 +230,6 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     t->fnPauseD   = &socks5clientTunnelDownstreamPause;
     t->fnResumeD  = &socks5clientTunnelDownstreamResume;
 
-    t->onChain = &socks5clientTunnelOnChain;
 
     t->onLineCleanup = socks5clientCleanup;
     t->onDestroy = &socks5clientTunnelDestroy;

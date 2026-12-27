@@ -482,8 +482,8 @@ only admits fresh input.
   release from the state each stage published rather than from how far construction got, so a flow-registry sweep is a
   no-op until the registry exists - the registry owns `flows_lock`, and locking one that was never created, or one its
   own rollback already destroyed, is undefined behavior rather than a recoverable error.
-- Because the chain may start with a layer-4 adapter, the packet side is initialized from `onStart()` with one queued
-  task per worker rather than by the node manager's layer-3 head initialization.
+- `onPrepare()` queues one packet-side Init per worker before any reader starts.
+  `onStart()` opens the callback gates. The workers deliver Init when their loops start.
 - A gracefully closed TCP flow leaves a tombstone in the flow registry so late FIN/ACK traffic still reaches the right
   worker and netif. It is a routing grace period of `2 * TCP_MSL`, not a model of the PCB's lifetime. The node-owned
   closer uses TX-only `tcp_shutdown(pcb, 0, 1)` and tracks the PCB through `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSING`, or

@@ -31,7 +31,7 @@ WW_EXPORT void         tcpudpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecy
 WW_EXPORT tunnel_t    *tcpudpconnectorTunnelCreate(node_t *node);
 WW_EXPORT api_result_t tcpudpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void tcpudpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool tcpudpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
 
 tunnel_t *tcpudpconnectorSelectUpstreamTunnel(tunnel_t *t, line_t *l);

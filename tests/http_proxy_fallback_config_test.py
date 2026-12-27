@@ -18,7 +18,7 @@ from wwtest.run_directory import RunDirectory
 from wwtest.startup import check_startup
 
 
-def run(binary, name, config, valid, duplicate=False):
+def run(binary, name, config, valid, duplicate=False, error="HttpProxyServer:"):
     with RunDirectory(prefix="hps-fallback-") as directory:
         (directory / "core.json").write_text(json.dumps(core_config()))
         text = json.dumps(config)
@@ -27,7 +27,7 @@ def run(binary, name, config, valid, duplicate=False):
                                 '"fallback-node-name": "fallback", "fallback-node-name": "fallback"')
         (directory / "config.json").write_text(text)
         check_startup([binary], directory, name, timeout=10, shutdown_timeout=5,
-                      error=None if valid else "HttpProxyServer:")
+                      error=None if valid else error)
 
 
 def main():
@@ -53,10 +53,10 @@ def main():
     run(binary, "inert no-auth", config, True)
     config = copy.deepcopy(base)
     config["nodes"][3] = {"name": "fallback", "type": "HttpProxyServer", "settings": {"no-auth": True}, "next": "proxy"}
-    run(binary, "cycle", config, False)
+    run(binary, "cycle", config, False, error="Topology:")
     config = copy.deepcopy(base)
     config["nodes"].append({"name": "other-listener", "type": "TcpListener", "settings": {"address": "127.0.0.1", "port": 29902}, "next": "fallback"})
-    run(binary, "conflicting previous", config, False)
+    run(binary, "conflicting previous", config, False, error="Topology:")
     config = copy.deepcopy(base)
     del config["nodes"][1]["next"]
     run(binary, "missing protected next", config, False)

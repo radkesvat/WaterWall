@@ -13,6 +13,9 @@
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
 
+typedef vlessserver_tstate_t proxy_server_state_t;
+#include "fixtures/protocols/proxy_server_topology.h"
+
 static test_splice_inventory_hold_t held_pipes;
 
 static unsigned auth_calls;
@@ -1792,6 +1795,7 @@ int main(void)
     twfSetCase("VLESS segmented credential warnings are limited per instance");
     checkAuthWarnings("segmented UUID", beginWarningInstance, checkSegmentWarning, end);
     testServerSettings();
+    testProxyServerTopology(nodeVlessServerGet(), vlessserverTunnelDescribe);
     testLocalUsers();
     testUdpSourceIdentity();
     testUdpPressureRelease();

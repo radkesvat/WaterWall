@@ -32,8 +32,8 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
     t->fnPauseD   = &domainresolverTunnelDownstreamPause;
     t->fnResumeD  = &domainresolverTunnelDownstreamResume;
 
-    t->onChain         = &domainresolverTunnelOnChain;
-    t->onIndex         = &domainresolverTunnelOnIndex;
+    t->onDescribe         = domainresolverTunnelDescribe;
+    t->onValidateTopology = domainresolverTunnelValidateTopology;
     t->onWorkerQuiesce = &domainresolverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &domainresolverTunnelOnWorkerStop;
     t->onDestroy       = &domainresolverTunnelDestroy;

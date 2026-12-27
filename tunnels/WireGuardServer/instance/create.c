@@ -126,7 +126,6 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnResumeU        = wireguardserverTunnelUpstreamResume;
     t->fnPauseD         = absorb;
     t->fnResumeD        = absorb;
-    t->onChain          = wireguardserverTunnelOnChain;
     t->onPrepare        = wireguardserverTunnelOnPrepare;
     t->onStart          = wireguardserverTunnelOnStart;
     t->onQuiesceRequest = wireguardserverTunnelOnQuiesceRequest;
@@ -168,6 +167,8 @@ tunnel_t *wireguardserverTunnelCreate(node_t *node)
     if (! configured)
         goto fail;
 
+    if (state->connection)
+        t->onDescribe = wireguardserverTunnelDescribe;
     configureTunnelCallbacks(t);
     return t;
 fail:

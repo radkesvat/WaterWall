@@ -739,17 +739,14 @@ With DNS resolution enabled, an internal `DomainResolver` runs before step 1
 and hands the line to Router only after the destination is usable — see
 [Resolving domains before routing](#resolving-domains-before-routing).
 
-Consequences worth knowing:
-
-- **A `target` is a real branch, not a fire-and-forget address.** Each target
-  node is **folded into the same chain** during `onChain` (exactly like
-  [`SniffRouter`](../SniffRouter/description.md) routes), so it gets a per-line
-  state slot and its **downstream** traffic flows back **through** the `Router`
-  to the previous node. Being in the same chain does not make an arbitrary node
-  inside another configured branch a valid target. Router can reuse its default
-  branch and explicitly bound rule targets, including their private helpers.
-- **`next` is the default route, not "rule 0".** It is a normal upstream
-  continuation used when no rule matches (or when no rules are configured).
+- **Each `target` names a branch.** At startup the topology builder puts
+  every branch in Router's chain and reserves a state slot for each tunnel.
+  If the target has private helpers before it, routing starts at the first
+  one. Replies follow the selected branch back through Router. Several
+  rules may name the same branch or the default. WaterWall rejects targets
+  inside another branch.
+- **`next` is the default route.** Router uses it when no rule matches or
+  when no rules are configured.
 - **The decision is made once per connection.** Later payloads are forwarded to
   the selected branch without being reclassified.
 - **Payload-dependent routing needs client bytes first.** Put a conclusive

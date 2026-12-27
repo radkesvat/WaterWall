@@ -28,7 +28,6 @@ static bool routerCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("Router: failed to configure internal DomainResolver node");
@@ -59,7 +58,7 @@ tunnel_t *routerTunnelCreate(node_t *node)
     t->fnPayloadU = &routerTunnelUpstreamPayload;
     t->fnPauseU   = &routerTunnelUpstreamPause;
     t->fnResumeU     = &routerTunnelUpstreamResume;
-    t->onChain    = &routerTunnelOnChain;
+    t->onDescribe    = &routerTunnelDescribe;
     t->onDestroy  = &routerTunnelDestroy;
 
     if (! nodeHasNext(node))

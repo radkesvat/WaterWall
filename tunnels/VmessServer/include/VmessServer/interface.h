@@ -9,7 +9,7 @@ WW_EXPORT tunnel_t    *vmessserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t vmessserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void vmessserverTunnelOnPrepair(tunnel_t *t);
-void vmessserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool vmessserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vmessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

@@ -71,7 +71,7 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
     t->fnPauseD      = &halfduplexserverTunnelDownstreamPause;
     t->fnResumeD     = &halfduplexserverTunnelDownstreamResume;
 
-    t->onChain   = &halfduplexserverTunnelOnChain;
+    t->onDescribe = &halfduplexserverTunnelDescribe;
     t->onDestroy = &halfduplexserverTunnelDestroy;
 
     ts->upload_line_map   = hmap_cons_t_init();

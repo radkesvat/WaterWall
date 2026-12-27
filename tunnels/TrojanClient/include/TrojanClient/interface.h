@@ -8,7 +8,7 @@ WW_EXPORT void         trojanclientTunnelDestroy(tunnel_t *t, const ww_lifecycle
 WW_EXPORT tunnel_t    *trojanclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t trojanclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void trojanclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool trojanclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void trojanclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void trojanclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

@@ -258,4 +258,4 @@ or private-pipe representation in FIFO order. Closing during destination Init se
 retained application bytes exactly once. Both reverse nodes support eligible
 splice chains; keep the direct Bridge -> ReverseClient adjacency.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.

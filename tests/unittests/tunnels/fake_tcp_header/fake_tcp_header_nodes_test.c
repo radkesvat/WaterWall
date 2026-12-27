@@ -564,10 +564,8 @@ static const char *encryption_expected_type;
 static unsigned    encryption_lookups, encryption_creates, encryption_live, encryption_destroys;
 static cJSON      *encryption_owned_settings;
 static size_t      encryption_password_length;
-static node_t     *encryption_configured_next;
 
 node_t  __wrap_nodelibraryLoadByTypeName(const char *name);
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
 void    __real_cJSON_Delete(cJSON *item);
 void    __wrap_cJSON_Delete(cJSON *item);
 
@@ -636,14 +634,6 @@ node_t __wrap_nodelibraryLoadByTypeName(const char *name)
                      .can_have_next         = true};
 }
 
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
-{
-    discard config;
-    require(encryption_configured_next != NULL && hash == encryption_configured_next->hash_name,
-            "private helper lost the configured next link");
-    return encryption_configured_next;
-}
-
 static faketcpheader_encryption_t *nodeEncryption(const node_case_t *c, tunnel_t *t)
 {
     return c->get == nodeFakeTcpHeaderClientGet ? &((faketcpheaderclient_tstate_t *) tunnelGetState(t))->encryption
@@ -681,6 +671,7 @@ static void testEncryptionHelper(const node_case_t *c)
     {
         node_t owner             = c->get();
         owner.name               = (char *) "fake";
+        owner.hash_name          = 16;
         owner.next               = (char *) "next";
         owner.hash_next          = 17;
         owner.node_settings_json = cJSON_Parse("{\"password\":\"private test secret\"}");
@@ -692,39 +683,45 @@ static void testEncryptionHelper(const node_case_t *c)
                     child->settings != owner.node_settings_json && child->node.node_settings_json == child->settings &&
                     stringCompare(child->node.name, "fake.encryption") == 0,
                 "private child metadata or settings ownership is wrong");
-        require(client ? child->node.hash_next == owner.hash_next && stringCompare(child->node.next, owner.next) == 0
-                       : child->node.hash_next == 0 && child->node.next == NULL,
-                "private child copied the wrong traversal link");
+        require(child->node.hash_next == 0 && child->node.next == NULL, "private child copied a configured edge");
         cJSON_Delete(owner.node_settings_json);
         owner.node_settings_json = NULL;
         require(stringCompare(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(child->settings, "password")),
                               "private test secret") == 0,
                 "private settings borrowed the parent's password");
 
-        node_t  previous_node   = {.type = (char *) (client ? "Previous" : carrier_neighbors[i])};
-        node_t  next_node       = {.type = (char *) (client ? carrier_neighbors[i] : "Next"), .hash_name = 17};
+        node_t  previous_node               = {.type                  = (char *) (client ? "Previous" : carrier_neighbors[i]),
+                                               .hash_next             = owner.hash_name,
+                                               .flags                 = kNodeFlagChainHead,
+                                               .layer_group           = kNodeLayer3,
+                                               .layer_group_prev_node = kNodeLayerNone,
+                                               .layer_group_next_node = kNodeLayer3,
+                                               .can_have_next         = true};
+        node_t  next_node                   = {.type                  = (char *) (client ? carrier_neighbors[i] : "Next"),
+                                               .hash_name             = owner.hash_next,
+                                               .flags                 = kNodeFlagChainEnd,
+                                               .layer_group           = kNodeLayer3,
+                                               .layer_group_prev_node = kNodeLayer3,
+                                               .layer_group_next_node = kNodeLayerNone,
+                                               .can_have_prev         = true};
         node_t *carrier_node    = client ? &next_node : &previous_node;
         carrier_node->hash_type = calcHashBytes(carrier_node->type, stringLength(carrier_node->type));
         carrier_node->required_padding_left = i == 0 ? 0 : 24;
         tunnel_t *previous                  = tunnelCreate(&previous_node, 0, 0);
         tunnel_t *next                      = tunnelCreate(&next_node, 0, 0);
         require(previous != NULL && next != NULL, "encryption chain neighbor construction");
-        next_node.instance           = next;
-        encryption_configured_next   = &next_node;
+        previous_node.instance = previous;
+        owner.instance         = t;
+        next_node.instance     = next;
+        // Visit the server before its predecessor. Its private inlet needs no prior binding.
+        tunnel_t            *roots[] = {t, next, previous};
+        tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+        size_t               count;
         ww_startup_context_t startup = {0};
         wwStartupContextBegin(&startup);
-        if (! client && i == 0)
-        {
-            tunnel_chain_t *deferred = tunnelchainCreate(1);
-            t->onChain(t, deferred); /* The server releases an empty chain until its predecessor is bound. */
-            require(! startupFailurePending() && t->chain == NULL && child->tunnel->chain == NULL && t->prev == NULL &&
-                        child->tunnel->prev == NULL,
-                    "server helper failed to defer until its predecessor exists");
-        }
-        tunnelBind(previous, t);
-        tunnel_chain_t *chain = tunnelchainCreate(1);
-        tunnelchainInsert(chain, previous);
-        t->onChain(t, chain);
+        require(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1, "helper assembly failed");
+        tunnel_chain_t *chain = chains[0];
+        require(chain->contains_packet_node, "private helper changed the packet layer");
         const bool      succeeded = wwStartupSucceeded(wwStartupContextEnd(&startup));
         tunnel_t *const ordered[] = {previous, client ? t : child->tunnel, client ? child->tunnel : t, next};
         require(succeeded && chain->tunnels.len == ARRAY_SIZE(ordered) &&
@@ -732,12 +729,13 @@ static void testEncryptionHelper(const node_case_t *c)
                 "password helper or configured neighbor is missing from the chain or padding");
         for (size_t j = 0; j < ARRAY_SIZE(ordered); ++j)
         {
-            require(chain->tunnels.tuns[j] == ordered[j], "private helper or configured node is out of order");
+            require(ordered[j]->chain == chain && ordered[j]->chain_index < chain->tunnels.len &&
+                        chain->tunnels.tuns[ordered[j]->chain_index] == ordered[j],
+                    "private helper or configured node lost its slot");
             if (j != 0)
                 require(ordered[j - 1]->next == ordered[j] && ordered[j]->prev == ordered[j - 1],
                         "private helper or configured neighbor lost its upstream or downstream link");
         }
-        require(tunnelGetBranchEntry(previous, t) == ordered[1], "encryption helper changed the callable branch entry");
         t->onDestroy(t, wwLifecycleStartupRollback());
         require(encryption_live == 0 && encryption_owned_settings == NULL,
                 "parent destruction leaked its child or settings");
@@ -745,7 +743,6 @@ static void testEncryptionHelper(const node_case_t *c)
         tunnelDestroy(next);
         tunnelchainDestroy(chain);
         memoryFree(owner.type);
-        encryption_configured_next = NULL;
     }
     require(encryption_destroys == ARRAY_SIZE(carrier_neighbors), "private helper destruction was missing or repeated");
     encryption_module_available = false;

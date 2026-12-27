@@ -243,17 +243,10 @@ int main(void)
     source->fnPayloadD        = previousPayload;
     wire->fnPayloadU          = wireUp;
     wire->fnPayloadD          = wireDown;
-    tunnel_t       *tunnels[] = {source, client, wire, server, api};
-    tunnel_chain_t *chain     = tunnelchainCreate(1);
-    uint32_t        offset    = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        if (i > 0)
-            tunnelBind(tunnels[i - 1], tunnels[i]);
-        tunnelchainInsert(chain, tunnels[i]);
-        tunnels[i]->onIndex(tunnels[i], (uint16_t) i, &offset);
-    }
-    tunnelchainFinalize(chain);
+    tunnel_t *tunnels[]       = {source, client, wire, server, api};
+    for (size_t i = 1; i < ARRAY_SIZE(tunnels); ++i)
+        tunnelBind(tunnels[i - 1], tunnels[i]);
+    tunnel_chain_t *chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
     apiserverOnPrepair(api);
     nodeApiFreeze();
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
@@ -315,9 +308,9 @@ int main(void)
     nodeApiDomainGetUsage(state->domain, &bytes_used, &jobs);
     require(bytes_used == 0 && jobs == 0 && atomic_load(&state->session_count) == 0,
             "Reliable API stream leaked sessions/jobs/reservations");
+    twfChainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
         tunnels[i]->onDestroy(tunnels[i], context);
-    tunnelchainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
         cJSON_Delete(nodes[i].node_settings_json);

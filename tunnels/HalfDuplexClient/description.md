@@ -74,8 +74,14 @@ non-string or unknown name rejects startup. Both names may identify the same nod
 that branch is attached once. Self-references, cyclic paths, incompatible layers
 and branches already bound to another predecessor are rejected.
 
-Each path must accept a normal layer-4 line. The download path receives upstream
-Init and its pairing intro too; its name describes the application data direction.
+Both `upload` and `download` must accept a byte stream. WaterWall checks
+each named node and any private helper at its input during startup.
+Naming `UdpConnector` directly fails this check. A path such as
+`KcpClient → UdpConnector` works because KcpClient accepts a stream
+and carries it over UDP.
+
+The download path also receives upstream Init and its pairing intro. Its
+name describes the application data direction.
 Both paths must ultimately reach one `HalfDuplexServer` pairing group: either the
 same instance or servers joined through `settings.pair`. The user is responsible
 for arranging that remote topology; this node cannot validate it.

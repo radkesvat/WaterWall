@@ -19,7 +19,6 @@ static bool vlessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".domain-resolver",
-                             kNodeChildLinkNone,
                              ts->domain_resolver_settings))
     {
         LOGF("VlessClient: failed to configure internal DomainResolver node");
@@ -36,6 +35,7 @@ static bool vlessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
     domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, vlessclientDomainResolverPrepare, NULL);
     ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    t->onDescribe                     = vlessclientTunnelDescribe;
     return true;
 }
 
@@ -214,7 +214,6 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
     t->fnPauseD   = &vlessclientTunnelDownstreamPause;
     t->fnResumeD  = &vlessclientTunnelDownstreamResume;
 
-    t->onChain   = &vlessclientTunnelOnChain;
     t->onDestroy = &vlessclientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

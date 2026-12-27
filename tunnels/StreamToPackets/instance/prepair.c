@@ -2,14 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3)
+static void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3)
 {
-    discard worker;
-    discard arg2;
-    discard arg3;
+    const worker_t *owner = worker;
+    discard         arg2;
+    discard         arg3;
 
     tunnel_t *t = arg1;
-    line_t   *l = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
+    line_t   *l = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), owner->wid);
 
     if (UNLIKELY(! lineCallWithRef(l, tunnelNextUpstreamInit, t)))
     {
@@ -18,11 +18,9 @@ void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, 
     }
 }
 
-void streamtopacketsTunnelOnStart(tunnel_t *t)
+void streamtopacketsTunnelOnPrepair(tunnel_t *t)
 {
-    // Queue the packet-line bootstrap onto each worker so packet-side tunnels see it after startup,
-    // rather than re-entering their init paths inline during node-manager startup.
-
+    // Admit every Init before any reader's onStart can enqueue packets.
     for (wid_t wi = 0; wi < getWorkersCount(); wi++)
     {
         if (UNLIKELY(

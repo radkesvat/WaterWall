@@ -11,6 +11,7 @@
 #include "line_types.h"
 #include "loggers/log_rate_limiter.h"
 #include "shiftbuffer.h"
+#include "topology.h"
 #include "tunnel_admission.h"
 #include "tunnel_feedback.h"
 #include "wlibc.h"
@@ -57,24 +58,10 @@ enum
 typedef void (*TunnelStatusCb)(tunnel_t *);
 typedef void (*TunnelLifecycleCb)(tunnel_t *, const ww_lifecycle_context_t *context);
 typedef void (*TunnelWorkerLifecycleCb)(tunnel_t *, wid_t wid, const ww_lifecycle_context_t *context);
-typedef void (*TunnelChainFn)(tunnel_t *, tunnel_chain_t *chain);
-/*
- * onIndex runs once after layer resolution and topology expansion have reached
- * a fixed point. The chain topology and its solved edge domains are final by
- * then; implementations may consume them, but must not mutate the chain.
- * Record the supplied index unchanged, including for a zero-byte reservation.
- */
-typedef void (*TunnelIndexFn)(tunnel_t *, uint16_t index, uint32_t *mem_offset);
-/*
- * Runs after each successful layer solve and before indexing. The callback sees
- * the current solved topology snapshot, which is not necessarily final. It may
- * derive state from that snapshot and may materialize private topology. Return
- * true if and only if topology changed; that immediately invalidates the
- * snapshot and makes NodeManager solve again. Callbacks must tolerate repeated
- * calls. The topology is final only after every callback in a complete pass
- * reports no change.
- */
-typedef bool (*TunnelSolvedTopologyFn)(tunnel_t *, tunnel_chain_t *chain);
+/* Optional startup hooks. Describe only this instance's special connections.
+ * Validation sees the final solved and indexed topology and cannot change it. */
+typedef bool (*TunnelDescribeFn)(tunnel_t *, topology_t *);
+typedef bool (*TunnelValidateTopologyFn)(const tunnel_t *);
 /* On a normal line Init travels upstream and Est travels downstream.
  * Only worker packet lines can use the other two lifecycle directions. */
 typedef enum tunnel_flow_kind_e
@@ -140,6 +127,7 @@ struct tunnel_s
     uint32_t        lstate_size;
     uint32_t        lstate_offset;
     uint16_t        chain_index;
+    bool            is_pipe_wrapper;
 
     // Take ownership of an upstream payload buffer; onward delivery goes toward next.
     TunnelFlowRoutinePayload fnPayloadU;
@@ -168,15 +156,11 @@ struct tunnel_s
     // Handle a downstream establishment notification; onward notification goes toward prev.
     TunnelFlowRoutineEst fnEstD;
 
-    // Bind neighbours and insert the tunnel into a chain during topology construction.
-    TunnelChainFn onChain;
-    // Optional. Return true after changing topology to request another solve before indexing.
-    TunnelSolvedTopologyFn onSolvedTopology;
-    // Assign the chain index and per-line state offset once topology and layer resolution are final.
-    TunnelIndexFn onIndex;
-    // Prepare chain-dependent resources before onStart begins normal operation.
+    TunnelDescribeFn         onDescribe;
+    TunnelValidateTopologyFn onValidateTopology;
+    // Prepare chain-dependent resources and queue required packet initialization.
     TunnelStatusCb onPrepare;
-    // Start normal operation, such as listening, connecting, or bootstrapping packet lines.
+    // Activate producers after preparation has succeeded for every configuration.
     TunnelStatusCb onStart;
     // Main thread: close admission and request producer stop without blocking; preserve resources needed for drain.
     TunnelLifecycleCb onQuiesceRequest;
@@ -233,6 +217,8 @@ static inline void tunnelSetState(tunnel_t *self, void *state)
     memoryCopy(&(self->state[0]), state, self->tstate_size);
 }
 
+/* Low-level binding for hand-built fixtures. Production tunnels declare
+ * connections using topology.h during onDescribe. */
 /**
  * @brief Binds two tunnels together (from <-> to).
  *
@@ -256,46 +242,6 @@ void tunnelBindDown(tunnel_t *from, tunnel_t *to);
  * @param to Pointer to the destination tunnel.
  */
 void tunnelBindUp(tunnel_t *from, tunnel_t *to);
-
-/**
- * Register and link a private predecessor during onChain construction.
- *
- * target must be unchained and already have a previous tunnel. inserted must be
- * distinct, unbound and unchained; chain must be mutable. The caller validates
- * node-specific settings before calling. A pending startup failure returns false
- * without changing the topology.
- *
- * Registers inserted before changing links. On insertion failure, records startup
- * failure and returns false with links unchanged. On success, replaces prev->next
- * only when it points to target, preserving an owner's separate main branch.
- * target remains unregistered; its insertion and onward traversal belong to the
- * caller. No allocation, destruction or callbacks occur here.
- */
-bool tunnelInsertBefore(tunnel_t *target, tunnel_t *inserted, tunnel_chain_t *chain);
-
-/**
- * @brief Resolves the callable upstream entry of a branch bound below @p owner.
- *
- * When a tunnel binds another node below itself (a fallback, route target,
- * destination, or helper branch) and later drives it directly through
- * tunnelUpstream*() / tunnelDownstream*(), it must call the branch *entry*, not
- * the raw node instance it was given. A target may insert internal tunnels in
- * front of itself while chaining (for example a connector's domain-setup +
- * DomainResolver pair), in which case the real entry is the head that ends up
- * bound directly below @p owner.
- *
- * This walks @p target's prev-links until it reaches the tunnel whose prev is
- * @p owner. For a target that inserts nothing, @p target itself is returned.
- *
- * Must be called only after @p target has been chained (so any internal tunnels
- * are already inserted and prev-linked back toward @p owner).
- *
- * @param owner  The tunnel that bound @p target below itself.
- * @param target The raw bound node instance.
- * @return The branch entry tunnel, or NULL if @p target is not reachable from
- *         @p owner.
- */
-tunnel_t *tunnelGetBranchEntry(tunnel_t *owner, tunnel_t *target);
 
 /**
  * @brief Default upstream initialization function.
@@ -396,27 +342,6 @@ void tunnelDefaultDownstreamPause(tunnel_t *self, line_t *line);
 void tunnelDefaultDownstreamResume(tunnel_t *self, line_t *line);
 
 /**
- * @brief Default function to handle tunnel chaining.
- *
- * This call, and any nested onChain callback, may merge @p tc into an already-built
- * downstream chain and destroy @p tc. A custom onChain implementation that continues
- * afterward must reacquire the active chain with tunnelGetChain(t) before reusing it.
- *
- * @param t Pointer to the tunnel.
- * @param tc Pointer to the tunnel chain.
- */
-void tunnelDefaultOnChain(tunnel_t *t, tunnel_chain_t *tc);
-
-/**
- * @brief Default function to handle tunnel indexing.
- *
- * @param arr Pointer to the tunnel array.
- * @param index index.
- * @param mem_offset Pointer to the memory offset.
- */
-void tunnelDefaultOnIndex(tunnel_t *t, uint16_t index, uint32_t *mem_offset);
-
-/**
  * @brief Default function to prepare the tunnel.
  *
  * @param t Pointer to the tunnel.
@@ -464,6 +389,11 @@ void tunnelOwnedChildDestroy(tunnel_t *child);
 static void *tunnelGetState(tunnel_t *self)
 {
     return &(self->state[0]);
+}
+
+static inline const void *tunnelGetConstState(const tunnel_t *self)
+{
+    return self->state;
 }
 
 /**

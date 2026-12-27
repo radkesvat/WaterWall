@@ -59,7 +59,6 @@ typedef struct domainresolver_tstate_s
     domainresolver_pending_logs_t        *pending_logs; /* Indexed only by the line's owner worker. */
     unsigned                              dns_workers_count;
     bool                                  resolve;
-    bool                                  dns_attached;
     bool                                  verbose;
     bool                                  use_line_strategy;
     bool                                  allow_missing_destination;
@@ -162,8 +161,9 @@ void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l);
 
 bool      domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
 tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head);
-void      domainresolverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
-void      domainresolverTunnelOnIndex(tunnel_t *t, uint16_t index, uint32_t *mem_offset);
+tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner);
+bool      domainresolverTunnelDescribe(tunnel_t *t, topology_t *graph);
+bool      domainresolverTunnelValidateTopology(const tunnel_t *t);
 void      domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void domainresolverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void domainresolverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);

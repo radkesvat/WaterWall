@@ -1106,6 +1106,11 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
     *ts = saved;
 }
 
+static bool describeApplication(tunnel_t *application, topology_t *graph)
+{
+    return domainresolverDescribeEmbedded(graph, resolver, application, NULL);
+}
+
 static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *options)
 {
     twfSetCase("dedicated DNS branch has its own creator and keeps socket state in the resolver slot");
@@ -1120,13 +1125,23 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
     tunnel_t *source      = tunnelCreate(&source_node, 0, 0);
     twfRequire(source != NULL, "failed to create lookup source");
     source->fnPauseD = source->fnResumeD = ignoreNotification;
-    tunnelBind(source, resolver);
-    tunnel_chain_t *chain = tunnelchainCreate(1);
-    tunnelchainInsert(chain, source);
-    tunnelchainInsert(chain, resolver);
-    tunnelchainInsert(chain, application);
+    // The shared fixture retired both instances. Reassemble them with the
+    // application declaring its resolver and a separate controlled DNS transport.
+    resolver->next              = NULL;
+    application->prev           = NULL;
+    application->onDescribe     = describeApplication;
+    application->node->instance = application;
+    application->node->name     = (char *) "application";
+    source_node.instance        = source;
+    source_node.name            = (char *) "source";
+    source_node.next            = application->node->name;
+    source_node.hash_name       = calcHashBytes(source_node.name, stringLength(source_node.name));
+    source_node.hash_next       = application->node->hash_name =
+        calcHashBytes(source_node.next, stringLength(source_node.next));
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
     ts->mode                    = kDomainResolverModeDirect;
+    ts->dns_head                = domainresolverCreateDnsHead(resolver);
+    twfRequire(ts->dns_head != NULL, "failed to create the DNS branch head");
     ts->dns_connector_node      = (node_t) {.type                  = stringDuplicate("FixtureDnsEgress"),
                                             .flags                 = kNodeFlagChainEnd,
                                             .layer_group           = kNodeLayer4,
@@ -1139,23 +1154,21 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
     installEgress(ts->dns_connector);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    twfRequire(domainresolverTunnelAttachEmbedded(resolver, application, NULL) && ts->dns_head != NULL &&
-                   ts->dns_egress == ts->dns_connector && ts->dns_egress->prev == ts->dns_head &&
-                   resolver->next == application,
+    tunnel_t       *roots[] = {application, source};
+    tunnel_chain_t *chains[ARRAY_SIZE(roots)];
+    size_t          count = 0;
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
+               "DNS branch graph assembly failed");
+    tunnel_chain_t *chain = chains[0];
+    twfRequire(ts->dns_egress == ts->dns_connector && ts->dns_egress->prev == ts->dns_head &&
+                   source->next == resolver && resolver->next == application,
                "private DNS branch replaced the application path");
     twfRequire(chain == tunnelGetChain(resolver) && chain->tunnels.len == 5,
                "DNS head and egress were not inserted into the application chain");
-    node_layer_solver_status_t status = {0};
-    twfRequire(nodeLayerSolveChain(chain, &status), status.message);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-    {
-        tunnel_t *t = chain->tunnels.tuns[i];
-        t->onIndex(t, i, &offset);
-    }
-    twfRequire(offset == resolver->lstate_size && offset == chain->sum_line_state_size,
+    twfRequire(chain->layer_solution_ready, "DNS branch failed layer validation");
+    twfRequire(chain->sum_line_state_size == resolver->lstate_size,
                "fixture DNS branch unexpectedly requires additional storage");
-    tunnelchainFinalize(chain);
+    twfRequire(tunnelchainFinalize(chain), "DNS branch failed finalization");
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
     twfRequire(chain->finalized && wwStartupSucceeded(result), "DNS branch failed startup");
     testEarlyTcpQuery(ts->dns_egress, options, true);

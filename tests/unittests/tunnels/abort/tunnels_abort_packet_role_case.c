@@ -80,17 +80,13 @@ line_t *tunnelsAbortPacketLine(tunnel_t *target, tunnel_t *branch)
     }
     tunnel_t       *path[] = {prev, target, next, branch};
     tunnel_chain_t *chain  = tunnelchainCreate(1);
-    uint32_t        offset = 0;
     for (uint16_t i = 0; i < (branch == NULL ? 3 : 4); ++i)
     {
-        tunnelchainInsert(chain, path[i]);
-        if (path[i]->chain != chain)
+        if (! tunnelchainInsert(chain, path[i]))
             return NULL;
-        path[i]->onIndex(path[i], i, &offset);
     }
     chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
-    if (! tunnelchainIsFinalized(chain))
+    if (! tunnelchainFinalize(chain))
         return NULL;
     return tunnelchainGetWorkerPacketLine(chain, 0);
 }

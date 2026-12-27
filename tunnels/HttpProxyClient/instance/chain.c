@@ -2,8 +2,8 @@
 
 #include "DomainResolver/interface.h"
 
-void httpproxyclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
+bool httpproxyclientTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     hpc_tstate_t *ts = tunnelGetState(t);
-    domainresolverTunnelChainOwner(t, chain, ts->domain_resolver_tunnel, NULL);
+    return domainresolverDescribeEmbedded(graph, ts->domain_resolver_tunnel, t, NULL);
 }

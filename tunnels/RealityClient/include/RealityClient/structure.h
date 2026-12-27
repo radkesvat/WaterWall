@@ -66,7 +66,7 @@ WW_EXPORT void         realityclientTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *realityclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t realityclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void realityclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool realityclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void realityclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

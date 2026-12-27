@@ -44,7 +44,6 @@ typedef struct pipetunnel_line_state_s
 
 typedef struct pipetunnel_state_s
 {
-    /* Kept first so the wrapper's historical child lookup remains trivial. */
     tunnel_t    *child;
     pipe_pair_t *pairs;
     wmutex_t     pairs_lock;
@@ -1007,14 +1006,15 @@ static void pipetunnelDefaultDownstreamResume(tunnel_t *t, line_t *line)
     pipeReceivePressure(&pair->up, false);
 }
 
-static void pipetunnelDefaultOnChain(tunnel_t *t, tunnel_chain_t *tc)
+tunnel_t *pipetunnelGetChild(tunnel_t *wrapper)
 {
-    tunnel_t *child = pipeTunnelState(t)->child;
-    tunnelchainInsert(tc, t);
-    if (UNLIKELY(tunnelGetChain(t) != tc))
-        return;
-    tunnelBind(t, child);
-    child->onChain(child, tc);
+    assert(wrapper != NULL && wrapper->is_pipe_wrapper);
+    return pipeTunnelState(wrapper)->child;
+}
+
+static bool pipetunnelDescribe(tunnel_t *t, topology_t *graph)
+{
+    return topologyAfter(graph, t, pipetunnelGetChild(t));
 }
 
 static void pipetunnelDefaultOnStart(tunnel_t *t)
@@ -1162,7 +1162,8 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     pt->fnResumeU        = &pipetunnelDefaultUpstreamResume;
     pt->fnResumeD        = &pipetunnelDefaultDownstreamResume;
     pt->onLineCleanup    = &pipeCleanup;
-    pt->onChain          = &pipetunnelDefaultOnChain;
+    pt->is_pipe_wrapper  = true;
+    pt->onDescribe       = &pipetunnelDescribe;
     pt->onStart          = &pipetunnelDefaultOnStart;
     pt->onQuiesceRequest = &pipetunnelDefaultOnQuiesceRequest;
     pt->onStop           = &pipetunnelDefaultOnStop;
@@ -1205,7 +1206,7 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     tunnel_t *wrapper = getParentTunnel(child);
-    if (wrapper == NULL || wrapper->onChain != pipetunnelDefaultOnChain)
+    if (wrapper == NULL || ! wrapper->is_pipe_wrapper)
         return false;
     const pipetunnel_line_state_t *state = lineGetState(line, wrapper);
     return state->role == kPipeLineOwned;
@@ -1216,7 +1217,7 @@ bool pipeCanReply(tunnel_t *child, line_t *line)
     if (! lineCanStartWork(line, child) || ! tunnelCanSend(child, line, false))
         return false;
     tunnel_t *wrapper = getParentTunnel(child);
-    if (! wrapper || wrapper->onChain != pipetunnelDefaultOnChain)
+    if (! wrapper || ! wrapper->is_pipe_wrapper)
         return true;
     const pipe_pair_t *pair = pipeLinePair(wrapper, line);
     if (! pair)

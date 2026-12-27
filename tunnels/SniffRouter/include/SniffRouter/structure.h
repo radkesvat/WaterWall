@@ -93,7 +93,7 @@ void                sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reas
 void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
-void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool sniffrouterTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 // A NULL target selects next. Detaches pending input before calling the branch.
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);

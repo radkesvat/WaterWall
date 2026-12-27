@@ -37,20 +37,13 @@ static void testLargeOffsets(void)
         tunnels[i] = tunnelCreate(&node, 0, kLineStateSize);
         require(tunnels[i] != NULL, "failed to create test tunnel");
         require(tunnels[i]->lstate_size == kLineStateSize, "unexpected aligned line-state size");
-        tunnelchainInsert(chain, tunnels[i]);
-    }
-
-    uint32_t mem_offset = 0;
-    for (uint16_t i = 0; i < kTunnelCount; ++i)
-    {
-        tunnels[i]->onIndex(tunnels[i], i, &mem_offset);
+        require(tunnelchainInsert(chain, tunnels[i]), "failed to insert test tunnel");
     }
 
     require(tunnels[18]->lstate_offset == 66816U, "19th line-state offset wrapped below 64 KiB");
     require(tunnels[255]->chain_index == 255 && tunnels[255]->lstate_offset == 946560U,
             "high-index line-state slot was truncated or wrapped");
-    require(mem_offset == kTunnelCount * kLineStateSize, "indexed line-state total is incorrect");
-    require(mem_offset == chain->sum_line_state_size, "indexed and accumulated line-state totals differ");
+    require(chain->sum_line_state_size == kTunnelCount * kLineStateSize, "indexed line-state total is incorrect");
 
     tunnelchainDestroy(chain);
     for (uint16_t i = 0; i < kTunnelCount; ++i)
@@ -170,18 +163,16 @@ static void testDenseSlots(void)
         require(tunnels[i] != NULL, "failed to create dense tunnel");
         require(tunnels[i]->tstate_size == kCpuLineCacheSize, "tunnel-wide alignment changed");
         require(tunnels[i]->lstate_size == reserved[i], "line-state reservation is not dense");
-        tunnelchainInsert(chain, tunnels[i]);
-        const uint32_t expected_offset = offset;
-        tunnels[i]->onIndex(tunnels[i], i, &offset);
-        require(tunnels[i]->chain_index == i && tunnels[i]->lstate_offset == expected_offset &&
-                    offset == expected_offset + reserved[i],
+        require(tunnelchainInsert(chain, tunnels[i]), "failed to insert dense tunnel");
+        require(tunnels[i]->chain_index == i && tunnels[i]->lstate_offset == offset,
                 "dense line-state indexing truncated or overlapped a slot");
+        offset += reserved[i];
     }
     require(offset == chain->sum_line_state_size, "dense indexed and reserved totals differ");
     require(tunnels[255]->lstate_size != 0 && tunnels[255]->lstate_offset > tunnels[192]->lstate_offset,
             "fixture did not reserve distinct nonzero high-index line state");
 
-    tunnelchainFinalize(chain);
+    require(tunnelchainFinalize(chain), "dense chain failed to finalize");
     require(chain->finalized && chain->tunnels.len == kMaxChainLen, "dense chain lost a slot at finalization");
     const size_t state_at = lineStateOffset(chain->tunnels.len);
     uint32_t item_size;

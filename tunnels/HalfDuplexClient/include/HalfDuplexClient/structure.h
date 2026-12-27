@@ -69,7 +69,7 @@ enum
 WW_EXPORT tunnel_t    *halfduplexclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t halfduplexclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void halfduplexclientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool halfduplexclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);

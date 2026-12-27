@@ -86,14 +86,6 @@ int __wrap_WW_BSSL_SSL_CTX_add_cert_compression_alg(SSL_CTX *ctx, uint16_t id, s
     return __real_WW_BSSL_SSL_CTX_add_cert_compression_alg(ctx, id, compress, decompress);
 }
 
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
-{
-    discard config;
-    twfRequire(hash == backend_node.hash_name, "helper lost the configured next link");
-    return &backend_node;
-}
-
 static void childDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     twfRequire(child_count == 1, "child destroyed twice");
@@ -125,6 +117,7 @@ static tunnel_t *create(const char *settings)
 {
     tls_node                    = nodeTlsClientGet();
     tls_node.name               = (char *) "tls";
+    tls_node.hash_name          = 16;
     tls_node.next               = (char *) "out";
     tls_node.hash_next          = 17;
     tls_node.node_settings_json = cJSON_Parse(settings);
@@ -219,12 +212,9 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelPrevDownstreamEst(backend, l);
     }
 }
-static void insertTransportHelper(tunnel_t *t, tunnel_chain_t *tc)
+static bool describeTransport(tunnel_t *t, topology_t *graph)
 {
-    tunnelBind(t->prev, transport_helper);
-    tunnelBind(transport_helper, t);
-    tunnelchainInsert(tc, transport_helper);
-    tunnelchainInsert(tc, t);
+    return topologyBefore(graph, t, transport_helper);
 }
 static void openLine(const char *settings)
 {
@@ -234,11 +224,29 @@ static void openLine(const char *settings)
     twfRequire(tls != NULL, "valid fragment settings rejected");
     tlsclient_tstate_t *ts = tunnelGetState(tls);
     twfRequire(ts->fragment_tunnel != NULL, "fragment helper missing");
-    backend_node = (node_t) {
-        .name = (char *) "out", .type = (char *) "backend", .hash_name = 17, .flags = kNodeFlagSupportsSplice};
-    helper_node =
-        (node_t) {.type = (char *) "transport-helper", .flags = kNodeFlagSupportsSplice, .required_padding_left = 64};
-    static node_t source = {.type = (char *) "Source", .flags = kNodeFlagSupportsSplice};
+    backend_node         = (node_t) {.name                  = (char *) "out",
+                                     .type                  = (char *) "backend",
+                                     .hash_name             = tls_node.hash_next,
+                                     .flags                 = kNodeFlagChainEnd | kNodeFlagSupportsSplice,
+                                     .layer_group           = kNodeLayer4,
+                                     .layer_group_prev_node = kNodeLayer4Stream,
+                                     .layer_group_next_node = kNodeLayerNone,
+                                     .can_have_prev         = true};
+    helper_node          = (node_t) {.type                  = (char *) "transport-helper",
+                                     .flags                 = kNodeFlagSupportsSplice,
+                                     .required_padding_left = 64,
+                                     .layer_group           = kNodeLayer4,
+                                     .layer_group_prev_node = kNodeLayer4Stream,
+                                     .layer_group_next_node = kNodeLayer4Stream,
+                                     .can_have_prev         = true,
+                                     .can_have_next         = true};
+    static node_t source = {.type                  = (char *) "Source",
+                            .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
+                            .layer_group           = kNodeLayer4,
+                            .layer_group_prev_node = kNodeLayerNone,
+                            .layer_group_next_node = kNodeLayer4Stream,
+                            .can_have_next         = true};
+    source.hash_next     = tls_node.hash_name;
     previous             = tunnelCreate(&source, 0, 0);
     twfRequire(previous != NULL, "source constructor failed");
     previous->fnFinishD   = previousFinish;
@@ -248,27 +256,26 @@ static void openLine(const char *settings)
     backend               = tunnelCreate(&backend_node, 0, 0);
     twfRequire(backend != NULL, "backend constructor failed");
     backend_node.instance = backend;
-    backend->onChain      = insertTransportHelper;
+    backend->onDescribe   = describeTransport;
     backend->fnInitU      = nextInit;
     backend->fnPayloadU   = nextPayload;
     backend->fnFinishU    = nextFinish;
     transport_helper      = tunnelCreate(&helper_node, 0, 0);
     twfRequire(transport_helper != NULL, "transport helper constructor failed");
-    tunnelBind(previous, tls);
-    chain                        = tunnelchainCreate(1);
+    tls_node.instance            = tls;
+    source.instance              = previous;
+    tunnel_t            *roots[] = {backend, tls, previous};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    tls->onChain(tls, chain);
-    twfRequire(! startupFailurePending() && chain->tunnels.len == 4, "expanded chain construction");
-    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain startup failed");
-    twfRequire(tls->next == ts->fragment_tunnel && tls->next->next == transport_helper &&
-                   transport_helper->next == backend && tunnelGetBranchEntry(previous, tls) == tls,
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1, "expanded chain construction");
+    chain = chains[0];
+    twfRequire(chain->tunnels.len == 5 && previous->next == tls && tls->next == ts->fragment_tunnel &&
+                   tls->next->next == transport_helper && transport_helper->next == backend,
                "fragment or branch entry order");
-    tunnelchainInsert(chain, previous);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onIndex(chain->tunnels.tuns[i], i, &offset);
-    tunnelchainFinalize(chain);
+    twfRequire(tunnelchainFinalize(chain), "chain finalization failed");
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain startup failed");
     twfRequire(! chain->supports_splice && chain->sum_padding_left == 64, "TLS splice block/padding changed");
     line = twfObservedLine(previous);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
@@ -317,7 +324,7 @@ int main(void)
     }
     stringNPrintf(json, sizeof(json), "%s}", prefix);
     tls = create(json);
-    twfRequire(tls != NULL && tls->onChain == tunnelDefaultOnChain &&
+    twfRequire(tls != NULL && tls->onDescribe == NULL &&
                    ((tlsclient_tstate_t *) tunnelGetState(tls))->fragment_tunnel == NULL,
                "omission changed topology");
     destroy(tls);

@@ -283,13 +283,8 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     }
     tunnelBind(prev, tunnel);
     tunnelchainInsert(chain, tunnel);
-    uint32_t offset = 0;
-    tunnelDefaultOnIndex(&owner, 0, &offset);
-    for (uint16_t i = 1; i < chain->tunnels.len; ++i)
-    {
-        tunnel_t *slot = chain->tunnels.tuns[i];
-        slot->onIndex(slot, i, &offset);
-    }
+    require(tunnel->chain_index == ARRAY_SIZE(relays) + 1 && tunnel->lstate_offset == owner.lstate_size,
+            "host did not assign the external terminal its own slot after the stateless relays");
     chain->contains_packet_node = true;
     tunnelchainFinalize(chain);
     const wid_t saved_workers       = GSTATE.workers_count;

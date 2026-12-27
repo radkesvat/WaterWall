@@ -154,7 +154,6 @@ static bool socks5serverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("Socks5Server: failed to configure internal UserController node");
@@ -200,7 +199,6 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     t->fnResumeD  = &socks5serverTunnelDownstreamResume;
 
     t->onPrepare = &socks5serverTunnelOnPrepare;
-    t->onChain   = &socks5serverTunnelOnChain;
 
     t->onLineCleanup = socks5serverCleanup;
     t->onDestroy = &socks5serverTunnelDestroy;
@@ -247,6 +245,7 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     node->layer_group_next_node = logical_side;
     if (ts->user_controller_tunnel != NULL)
     {
+        t->onDescribe                                  = socks5serverTunnelDescribe;
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }

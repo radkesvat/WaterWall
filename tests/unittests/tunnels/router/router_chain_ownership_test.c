@@ -1,436 +1,322 @@
 /*
- * Covers: router chain ownership.
- * Cases: replacement-chain ownership, duplicate direct/helper targets, configured-default
- * targets with helpers, and rejection of targets owned by nested/configured branches.
+ * Both selectors must resolve a target to the same entry in every declaration
+ * order. Exercise the real description callbacks with pre-parsed rule tables.
  * CTest: waterwall.router_chain_ownership_unit
  */
 #include "Router/structure.h"
-#include "loggers/network_logger.h"
-
+#include "SniffRouter/structure.h"
+#include "loggers/internal_logger.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
-#include "SniffRouter/structure.h"
 
-static tunnel_chain_t *replacement_chain;
-static tunnel_t       *target_helpers[2];
-
-static node_t testNode(const char *name, const char *type)
+static node_t testNode(const char *name, enum node_flags flags)
 {
     return (node_t) {
-        .name        = (char *) name,
-        .type        = (char *) type,
-        .hash_name   = calcHashBytes(name, stringLength(name)),
-        .layer_group = kNodeLayer4,
+        .name                  = (char *) name,
+        .type                  = (char *) "TestTunnel",
+        .hash_name             = calcHashBytes(name, stringLength(name)),
+        .flags                 = flags,
+        .layer_group           = kNodeLayer4,
+        .layer_group_prev_node = flags == kNodeFlagChainHead ? kNodeLayerNone : kNodeLayer4,
+        .layer_group_next_node = flags == kNodeFlagChainEnd ? kNodeLayerNone : kNodeLayer4,
+        .can_have_prev         = flags != kNodeFlagChainHead,
+        .can_have_next         = flags != kNodeFlagChainEnd,
     };
 }
 
-static tunnel_t *testTunnelCreate(node_t *node)
+static void setNext(node_t *node, const node_t *next)
 {
-    tunnel_t *t = tunnelCreate(node, 0, 0);
-    require(t != NULL, "failed to create test tunnel");
-    node->instance = t;
-    return t;
+    node->next      = next->name;
+    node->hash_next = next->hash_name;
 }
 
-/* These fixtures build the rule paths directly. Supply the default branch
- * that the production Router and SniffRouter constructors require. */
-static tunnel_t *bindDefaultBranch(tunnel_t *router, tunnel_chain_t *chain, node_t *node)
+static tunnel_t *makeTunnel(node_t *node, size_t state_size)
 {
-    tunnel_t *fallback = testTunnelCreate(node);
-    tunnelBind(router, fallback);
-    tunnelchainInsert(chain, fallback);
-    return fallback;
+    node->instance = tunnelCreate(node, state_size, 0);
+    require(node->instance != NULL, "failed to create test tunnel");
+    return node->instance;
 }
 
-static void replaceCurrentChainOnChain(tunnel_t *t, tunnel_chain_t *chain)
+typedef struct
 {
-    require(replacement_chain != NULL, "replacement chain was not installed");
+    router_rule_t       rules[5];
+    sniffrouter_route_t routes[5];
+} test_routes_t;
 
-    tunnelchainInsert(chain, t);
-    tunnelchainCombine(replacement_chain, chain);
-}
-
-static void testSniffRouterRefreshesChainBetweenRoutes(void)
+static tunnel_t *makeSelector(node_t *node, bool sniff, test_routes_t *table, node_t *const *targets, uint32_t count)
 {
-    node_t router_node      = testNode("sniff-router", "SniffRouter");
-    node_t replacement_node = testNode("sniff-replacement", "TestTunnel");
-    node_t replacing_node   = testNode("sniff-replacing-route", "TestTunnel");
-    node_t following_node   = testNode("sniff-following-route", "TestTunnel");
-    node_t default_node     = testNode("sniff-default", "TestTunnel");
-
-    tunnel_t *router      = tunnelCreate(&router_node, sizeof(sniffrouter_tstate_t), 0);
-    tunnel_t *replacement = testTunnelCreate(&replacement_node);
-    tunnel_t *replacing   = testTunnelCreate(&replacing_node);
-    tunnel_t *following   = testTunnelCreate(&following_node);
-    require(router != NULL, "failed to create SniffRouter test tunnel");
-    router_node.instance = router;
-    replacing->onChain   = replaceCurrentChainOnChain;
-
-    sniffrouter_route_t routes[2] = {
-        {.node = &replacing_node},
-        {.node = &following_node},
-    };
-    sniffrouter_tstate_t *state = tunnelGetState(router);
-    state->routes               = routes;
-    state->routes_count         = 2;
-
-    replacement_chain = tunnelchainCreate(0);
-    tunnelchainInsert(replacement_chain, replacement);
-
-    tunnel_chain_t *following_chain = tunnelchainCreate(0);
-    tunnelchainInsert(following_chain, following);
-
-    tunnel_chain_t      *initial_chain = tunnelchainCreate(0);
-    tunnel_t            *fallback      = bindDefaultBranch(router, initial_chain, &default_node);
-    ww_startup_context_t startup       = {0};
-    wwStartupContextBegin(&startup);
-    sniffrouterTunnelOnChain(router, initial_chain);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(wwStartupSucceeded(result), "SniffRouter chain construction unexpectedly failed startup");
-    require(tunnelGetChain(router) == replacement_chain, "SniffRouter did not retain the replacement chain");
-    require(replacement_chain->tunnels.len == 5 && fallback->chain == replacement_chain,
-            "SniffRouter did not combine the default and both route branches");
-    require(routes[0].tunnel == replacing, "SniffRouter lost the replacing route entry");
-    require(routes[1].tunnel == following, "SniffRouter lost the following route entry");
-
-    tunnelchainDestroy(replacement_chain);
-    replacement_chain = NULL;
-    tunnelDestroy(fallback);
-    tunnelDestroy(following);
-    tunnelDestroy(replacing);
-    tunnelDestroy(replacement);
-    tunnelDestroy(router);
-}
-
-static void testRouterRefreshesChainBetweenRules(void)
-{
-    node_t router_node      = testNode("router", "Router");
-    node_t replacement_node = testNode("router-replacement", "TestTunnel");
-    node_t replacing_node   = testNode("router-replacing-rule", "TestTunnel");
-    node_t following_node   = testNode("router-following-rule", "TestTunnel");
-    node_t default_node     = testNode("router-default", "TestTunnel");
-
-    tunnel_t *router      = tunnelCreate(&router_node, sizeof(router_tstate_t), 0);
-    tunnel_t *replacement = testTunnelCreate(&replacement_node);
-    tunnel_t *replacing   = testTunnelCreate(&replacing_node);
-    tunnel_t *following   = testTunnelCreate(&following_node);
-    require(router != NULL, "failed to create Router test tunnel");
-    router_node.instance = router;
-    replacing->onChain   = replaceCurrentChainOnChain;
-
-    router_rule_t rules[2] = {
-        {.target_node = &replacing_node},
-        {.target_node = &following_node},
-    };
-    router_tstate_t *state = tunnelGetState(router);
-    state->rules           = rules;
-    state->rules_count     = 2;
-
-    replacement_chain = tunnelchainCreate(0);
-    tunnelchainInsert(replacement_chain, replacement);
-
-    tunnel_chain_t *following_chain = tunnelchainCreate(0);
-    tunnelchainInsert(following_chain, following);
-
-    tunnel_chain_t      *initial_chain = tunnelchainCreate(0);
-    tunnel_t            *fallback      = bindDefaultBranch(router, initial_chain, &default_node);
-    ww_startup_context_t startup       = {0};
-    wwStartupContextBegin(&startup);
-    routerTunnelOnChain(router, initial_chain);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(wwStartupSucceeded(result), "Router chain construction unexpectedly failed startup");
-    require(tunnelGetChain(router) == replacement_chain, "Router did not retain the replacement chain");
-    require(replacement_chain->tunnels.len == 5 && fallback->chain == replacement_chain,
-            "Router did not combine the default and both rule branches");
-    require(rules[0].target_tunnel == replacing, "Router lost the replacing rule entry");
-    require(rules[1].target_tunnel == following, "Router lost the following rule entry");
-
-    tunnelchainDestroy(replacement_chain);
-    replacement_chain = NULL;
-    tunnelDestroy(fallback);
-    tunnelDestroy(following);
-    tunnelDestroy(replacing);
-    tunnelDestroy(replacement);
-    tunnelDestroy(router);
-}
-
-static void insertTargetHelpersOnChain(tunnel_t *t, tunnel_chain_t *chain)
-{
-    for (size_t i = 0; i < sizeof(target_helpers) / sizeof(target_helpers[0]); ++i)
+    require(count <= ARRAY_SIZE(table->rules) && count <= ARRAY_SIZE(table->routes), "too many test targets");
+    if (sniff)
     {
-        if (! tunnelInsertBefore(t, target_helpers[i], chain))
+        node->type                   = (char *) "SniffRouter";
+        tunnel_t             *router = makeTunnel(node, sizeof(sniffrouter_tstate_t));
+        sniffrouter_tstate_t *ts     = tunnelGetState(router);
+        for (uint32_t i = 0; i < count; ++i)
+            table->routes[i].node = targets[i];
+        ts->routes         = table->routes;
+        ts->routes_count   = count;
+        router->onDescribe = sniffrouterTunnelDescribe;
+        return router;
+    }
+
+    node->type              = (char *) "Router";
+    tunnel_t        *router = makeTunnel(node, sizeof(router_tstate_t));
+    router_tstate_t *ts     = tunnelGetState(router);
+    for (uint32_t i = 0; i < count; ++i)
+        table->rules[i].target_node = targets[i];
+    ts->rules          = table->rules;
+    ts->rules_count    = count;
+    router->onDescribe = routerTunnelDescribe;
+    return router;
+}
+
+typedef struct
+{
+    tunnel_t *helper;
+    unsigned  visits;
+} test_inlet_t;
+
+static bool describeInlet(tunnel_t *t, topology_t *graph)
+{
+    test_inlet_t *inlet = tunnelGetState(t);
+    ++inlet->visits;
+    return topologyBefore(graph, t, inlet->helper);
+}
+
+static test_inlet_t *addInlet(tunnel_t *t, tunnel_t *helper)
+{
+    test_inlet_t *inlet = tunnelGetState(t);
+    inlet->helper       = helper;
+    t->onDescribe       = describeInlet;
+    return inlet;
+}
+
+/* Place two private predecessors on either the default or the first
+ * alternative. The other route tests repeated targets without helpers. */
+static void testRoutes(bool sniff, bool default_helpers, bool reverse)
+{
+    testCaseSet(sniff ? "SniffRouter routes" : "Router rules");
+    node_t source   = testNode("source", kNodeFlagChainHead);
+    node_t selector = testNode("selector", kNodeFlagNone);
+    node_t fallback = testNode("fallback", kNodeFlagChainEnd);
+    node_t first    = testNode("first", kNodeFlagNone);
+    node_t tail     = testNode("tail", kNodeFlagChainEnd);
+    node_t second   = testNode("second", kNodeFlagChainEnd);
+    node_t prepare  = testNode("prepare", kNodeFlagNone);
+    node_t resolve  = testNode("resolve", kNodeFlagNone);
+    setNext(&source, &selector);
+    setNext(&selector, &fallback);
+    setNext(&first, &tail);
+
+    node_t       *targets[] = {&first, &fallback, &first, &second, &fallback};
+    test_routes_t table     = {0};
+    tunnel_t     *router    = makeSelector(&selector, sniff, &table, targets, ARRAY_SIZE(targets));
+    tunnel_t     *roots[]   = {
+        makeTunnel(&source, 0),
+        router,
+        makeTunnel(&fallback, sizeof(test_inlet_t)),
+        makeTunnel(&first, sizeof(test_inlet_t)),
+        makeTunnel(&tail, 0),
+        makeTunnel(&second, 0),
+    };
+    if (reverse)
+    {
+        for (size_t i = 0; i < ARRAY_SIZE(roots) / 2; ++i)
         {
-            return;
+            tunnel_t *tmp                    = roots[i];
+            roots[i]                         = roots[ARRAY_SIZE(roots) - i - 1];
+            roots[ARRAY_SIZE(roots) - i - 1] = tmp;
         }
     }
-    tunnelDefaultOnChain(t, chain);
-}
 
-#if WW_ROUTER_LOOKUP_WRAP_TEST
-static node_t *configured_nodes[2];
-
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
-{
-    require(config == NULL, "unexpected node-manager config");
-    for (size_t i = 0; i < sizeof(configured_nodes) / sizeof(configured_nodes[0]); ++i)
-    {
-        if (configured_nodes[i] != NULL && configured_nodes[i]->hash_name == hash)
-        {
-            return configured_nodes[i];
-        }
-    }
-    require(false, "unexpected configured-node lookup");
-    return NULL;
-}
-#endif
-
-static void testRepeatedTarget(bool sniffrouter, bool with_helpers, bool default_target)
-{
-    testCaseSet(sniffrouter ? "SniffRouter target reuse" : "Router target reuse");
-    node_t router_node     = testNode("router", sniffrouter ? "SniffRouter" : "Router");
-    node_t target_node     = testNode("target", "TestTunnel");
-    node_t default_node    = testNode("default", "TestTunnel");
-    node_t helper_nodes[2] = {
-        testNode("target.prepare", "TestTunnel"),
-        testNode("target.resolve", "TestTunnel"),
-    };
-    tunnel_t *router =
-        tunnelCreate(&router_node, sniffrouter ? sizeof(sniffrouter_tstate_t) : sizeof(router_tstate_t), 0);
-    tunnel_t *target = testTunnelCreate(&target_node);
-    require(router != NULL, "failed to create Router");
-    if (with_helpers)
-    {
-        for (size_t i = 0; i < sizeof(target_helpers) / sizeof(target_helpers[0]); ++i)
-        {
-            target_helpers[i] = testTunnelCreate(&helper_nodes[i]);
-        }
-        target->onChain = insertTargetHelpersOnChain;
-    }
-    if (default_target)
-    {
-#if WW_ROUTER_LOOKUP_WRAP_TEST
-        router_node.next      = target_node.name;
-        router_node.hash_next = target_node.hash_name;
-        configured_nodes[0]   = &target_node;
-#else
-        require(false, "default-target fixture requires node lookup wrapping");
-#endif
-    }
-    router_rule_t rules[2] = {
-        {.target_node = &target_node},
-        {.target_node = &target_node},
-    };
-    sniffrouter_route_t routes[2] = {
-        {.node = &target_node},
-        {.node = &target_node},
-    };
-    if (sniffrouter)
-    {
-        sniffrouter_tstate_t *state = tunnelGetState(router);
-        state->routes               = routes;
-        state->routes_count         = 2;
-        router->onChain             = sniffrouterTunnelOnChain;
-    }
-    else
-    {
-        router_tstate_t *state = tunnelGetState(router);
-        state->rules           = rules;
-        state->rules_count     = 2;
-        router->onChain        = routerTunnelOnChain;
-    }
-
-    tunnel_chain_t      *chain   = tunnelchainCreate(0);
-    tunnel_t            *fallback = default_target ? NULL : bindDefaultBranch(router, chain, &default_node);
+    tunnel_t            *wrapped = default_helpers ? fallback.instance : first.instance;
+    test_inlet_t        *inner   = addInlet(wrapped, makeTunnel(&resolve, sizeof(test_inlet_t)));
+    test_inlet_t        *outer   = addInlet(resolve.instance, makeTunnel(&prepare, 0));
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    router->onChain(router, chain);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
+    require(topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count), "failed to assemble router graph");
+    require(count == 1 && chains[0]->tunnels.len == ARRAY_SIZE(roots) + 2, "branches did not share one layout");
+    require(chains[0]->layer_solution_ready && ! chains[0]->finalized, "expected solved routes before pool setup");
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "startup failed for valid targets");
 
-    require(wwStartupSucceeded(result), "Router rejected its own branch target");
-    tunnel_t *entry = with_helpers ? target_helpers[0] : target;
-    require(sniffrouter ? routes[0].tunnel == entry && routes[1].tunnel == entry
-                        : rules[0].target_tunnel == entry && rules[1].target_tunnel == entry,
-            "router did not retain the same callable entry for repeated targets");
-    require(entry->prev == router, "target entry lost its Router predecessor");
-    const size_t expected_count = 2U + (with_helpers ? 2U : 0U) + (default_target ? 0U : 1U);
-    require(chain->tunnels.len == expected_count, "Router inserted a repeated target twice");
-    if (default_target)
+    require(inner->visits == 1 && outer->visits == 1, "repeated target caused repeated descriptions");
+    require(source.instance->next == router && router->prev == source.instance, "lost router inlet");
+    require(router->next == (default_helpers ? prepare.instance : fallback.instance), "default route changed");
+    require(prepare.instance->prev == router && prepare.instance->next == resolve.instance &&
+                resolve.instance->prev == prepare.instance && resolve.instance->next == wrapped &&
+                wrapped->prev == resolve.instance,
+            "lost private predecessor");
+    require(first.instance->next == tail.instance && tail.instance->prev == first.instance, "lost branch continuation");
+    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i)
     {
-        require(router->next == entry, "default target did not retain its inserted helpers");
+        tunnel_t *entry  = sniff ? table.routes[i].tunnel : table.rules[i].target_tunnel;
+        tunnel_t *target = targets[i]->instance;
+        require(entry == (target == wrapped ? prepare.instance : target) && entry->prev == router,
+                "selected entry skipped a private helper or lost its selector");
     }
-    else
+    for (uint16_t i = 0; i < chains[0]->tunnels.len; ++i)
     {
-        require(router->next == fallback, "alternate target changed the default link");
+        tunnel_t *member = chains[0]->tunnels.tuns[i];
+        require(member->chain == chains[0] && member->chain_index == i, "missing or duplicated chain slot");
     }
 
-    tunnelchainDestroy(chain);
-    if (fallback != NULL)
-        tunnelDestroy(fallback);
-    if (with_helpers)
-    {
-        for (size_t i = 0; i < sizeof(target_helpers) / sizeof(target_helpers[0]); ++i)
-        {
-            tunnelDestroy(target_helpers[i]);
-            target_helpers[i] = NULL;
-        }
-    }
-#if WW_ROUTER_LOOKUP_WRAP_TEST
-    configured_nodes[0] = NULL;
-#endif
-    tunnelDestroy(target);
-    tunnelDestroy(router);
+    tunnelchainDestroy(chains[0]);
+    tunnelDestroy(prepare.instance);
+    tunnelDestroy(resolve.instance);
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        tunnelDestroy(roots[i]);
 }
 
-static void testRejectsNestedTarget(bool sniffrouter)
+/* The outer router can name its default (the nested router) but cannot
+ * also claim either the nested router's default or its named branch. */
+static void testConflict(bool sniff, bool named, bool reverse)
 {
-    testCaseSet(sniffrouter ? "SniffRouter rejects another Router's target" : "Router rejects another Router's target");
-    node_t    router_node = testNode("router", sniffrouter ? "SniffRouter" : "Router");
-    node_t    nested_node = testNode("nested", "Router");
-    node_t    target_node = testNode("target", "TestTunnel");
-    node_t    later_node  = testNode("later", "TestTunnel");
-    node_t    outer_default_node = testNode("outer-default", "TestTunnel");
-    node_t    inner_default_node = testNode("inner-default", "TestTunnel");
-    tunnel_t *router =
-        tunnelCreate(&router_node, sniffrouter ? sizeof(sniffrouter_tstate_t) : sizeof(router_tstate_t), 0);
-    tunnel_t *nested = tunnelCreate(&nested_node, sizeof(router_tstate_t), 0);
-    tunnel_t *target = testTunnelCreate(&target_node);
-    tunnel_t *later  = testTunnelCreate(&later_node);
-    require(router != NULL && nested != NULL, "failed to create Routers");
-    nested_node.instance = nested;
-    nested->onChain      = routerTunnelOnChain;
+    testCaseSet(sniff ? "SniffRouter conflicting target" : "Router conflicting target");
+    node_t source   = testNode("source", kNodeFlagChainHead);
+    node_t selector = testNode("selector", kNodeFlagNone);
+    node_t nested   = testNode("nested", kNodeFlagNone);
+    node_t fallback = testNode("fallback", kNodeFlagChainEnd);
+    node_t branch   = testNode("branch", kNodeFlagChainEnd);
+    node_t later    = testNode("later", kNodeFlagChainEnd);
+    setNext(&source, &selector);
+    setNext(&selector, &nested);
+    setNext(&nested, &fallback);
 
-    router_rule_t rules[3] = {
-        {.target_node = &nested_node},
-        {.target_node = &target_node},
-        {.target_node = &later_node},
+    node_t       *targets[]       = {&nested, named ? &branch : &fallback, &later};
+    node_t       *inner_targets[] = {&branch};
+    test_routes_t outer = {0}, inner = {0};
+    tunnel_t     *a       = makeSelector(&selector, sniff, &outer, targets, ARRAY_SIZE(targets));
+    tunnel_t     *b       = makeSelector(&nested, false, &inner, inner_targets, ARRAY_SIZE(inner_targets));
+    tunnel_t     *roots[] = {
+        makeTunnel(&source, 0),
+        reverse ? b : a,
+        reverse ? a : b,
+        makeTunnel(&fallback, 0),
+        makeTunnel(&branch, 0),
+        makeTunnel(&later, 0),
     };
-    sniffrouter_route_t routes[3] = {
-        {.node = &nested_node},
-        {.node = &target_node},
-        {.node = &later_node},
-    };
-    if (sniffrouter)
-    {
-        sniffrouter_tstate_t *state = tunnelGetState(router);
-        state->routes               = routes;
-        state->routes_count         = 3;
-        router->onChain             = sniffrouterTunnelOnChain;
-    }
-    else
-    {
-        router_tstate_t *state = tunnelGetState(router);
-        state->rules           = rules;
-        state->rules_count     = 3;
-        router->onChain        = routerTunnelOnChain;
-    }
-    router_rule_t    nested_rule  = {.target_node = &target_node};
-    router_tstate_t *nested_state = tunnelGetState(nested);
-    nested_state->rules           = &nested_rule;
-    nested_state->rules_count     = 1;
 
-    tunnel_chain_t      *chain   = tunnelchainCreate(0);
-    tunnel_t            *outer_default = bindDefaultBranch(router, chain, &outer_default_node);
-    tunnel_t            *inner_default = bindDefaultBranch(nested, chain, &inner_default_node);
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    router->onChain(router, chain);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(! wwStartupSucceeded(result), "Router accepted a target belonging to another Router");
-    require((sniffrouter ? routes[0].tunnel : rules[0].target_tunnel) == nested && nested_rule.target_tunnel == target,
-            "Router rejected or changed a valid nested branch");
-    require((sniffrouter ? routes[1].tunnel : rules[1].target_tunnel) == NULL,
-            "router published an incompatible target");
-    require(target->prev == nested, "rejected rule changed the target's predecessor");
-    require(later->chain == NULL && later->prev == NULL &&
-                (sniffrouter ? routes[2].tunnel : rules[2].target_tunnel) == NULL,
-            "router continued binding targets after a rejected route");
-
-    tunnelchainDestroy(chain);
-    tunnelDestroy(outer_default);
-    tunnelDestroy(inner_default);
-    tunnelDestroy(later);
-    tunnelDestroy(target);
-    tunnelDestroy(nested);
-    tunnelDestroy(router);
+    require(! topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count), "accepted another selector's target");
+    require(! wwStartupSucceeded(wwStartupContextEnd(&startup)) && count == 0, "published an invalid chain");
+    require(inner.rules[0].target_tunnel == NULL, "published a nested entry on failure");
+    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i)
+        require((sniff ? outer.routes[i].tunnel : outer.rules[i].target_tunnel) == NULL,
+                "published a route on failure");
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+    {
+        require(roots[i]->chain == NULL && roots[i]->prev == NULL && roots[i]->next == NULL,
+                "conflicting declarations left partial links");
+        tunnelDestroy(roots[i]);
+    }
 }
 
-#if WW_ROUTER_LOOKUP_WRAP_TEST
-static void testRejectsDefaultDescendant(bool sniffrouter)
+/* A selector cannot feed normal-line traffic to a packet-only inlet.
+ * The configured target is L4, but the helper it publishes accepts L3. */
+static void testIncompatibleEntry(bool sniff)
 {
-    testCaseSet(sniffrouter ? "SniffRouter rejects a default descendant" : "Router rejects a default descendant");
-    node_t router_node    = testNode("router", sniffrouter ? "SniffRouter" : "Router");
-    node_t middle_node    = testNode("middle", "TestTunnel");
-    node_t target_node    = testNode("target", "TestTunnel");
-    router_node.next      = middle_node.name;
-    router_node.hash_next = middle_node.hash_name;
-    middle_node.next      = target_node.name;
-    middle_node.hash_next = target_node.hash_name;
-    configured_nodes[0]   = &middle_node;
-    configured_nodes[1]   = &target_node;
-    tunnel_t *router =
-        tunnelCreate(&router_node, sniffrouter ? sizeof(sniffrouter_tstate_t) : sizeof(router_tstate_t), 0);
-    tunnel_t *middle = testTunnelCreate(&middle_node);
-    tunnel_t *target = testTunnelCreate(&target_node);
-    require(router != NULL, "failed to create Router");
-    router_rule_t       rule  = {.target_node = &target_node};
-    sniffrouter_route_t route = {.node = &target_node};
-    if (sniffrouter)
-    {
-        sniffrouter_tstate_t *state = tunnelGetState(router);
-        state->routes               = &route;
-        state->routes_count         = 1;
-        router->onChain             = sniffrouterTunnelOnChain;
-    }
-    else
-    {
-        router_tstate_t *state = tunnelGetState(router);
-        state->rules           = &rule;
-        state->rules_count     = 1;
-        router->onChain        = routerTunnelOnChain;
-    }
+    testCaseSet("reject packet-only inlet on a normal route");
+    node_t source               = testNode("source", kNodeFlagChainHead);
+    node_t selector             = testNode("selector", kNodeFlagNone);
+    node_t fallback             = testNode("default", kNodeFlagChainEnd);
+    node_t alternate            = testNode("alternate", kNodeFlagChainEnd);
+    node_t inlet                = testNode("packet-to-stream", kNodeFlagNone);
+    inlet.layer_group           = kNodeLayerAnything;
+    inlet.layer_group_prev_node = kNodeLayer3;
+    setNext(&source, &selector);
+    setNext(&selector, &fallback);
+    node_t       *target  = &alternate;
+    test_routes_t table   = {0};
+    tunnel_t     *roots[] = {
+        makeTunnel(&source, 0),
+        makeSelector(&selector, sniff, &table, &target, 1),
+        makeTunnel(&fallback, 0),
+        makeTunnel(&alternate, sizeof(test_inlet_t)),
+    };
+    addInlet(alternate.instance, makeTunnel(&inlet, 0));
 
-    tunnel_chain_t      *chain   = tunnelchainCreate(0);
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    router->onChain(router, chain);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(! wwStartupSucceeded(result), "Router accepted a target below another configured node");
-    require((sniffrouter ? route.tunnel : rule.target_tunnel) == NULL, "router published an incompatible target");
-    require(router->next == middle && target->prev == middle, "rejected rule rewired the default branch");
-
-    configured_nodes[0] = configured_nodes[1] = NULL;
-    tunnelchainDestroy(chain);
-    tunnelDestroy(target);
-    tunnelDestroy(middle);
-    tunnelDestroy(router);
+    require(! topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count),
+            "accepted packet-only entry from a normal router");
+    require(! wwStartupSucceeded(wwStartupContextEnd(&startup)) && count == 0, "published an incompatible chain");
+    require((sniff ? table.routes[0].tunnel : table.rules[0].target_tunnel) == NULL,
+            "published a route before validating the entry");
+    require(! inlet.instance->chain && ! inlet.instance->prev && ! inlet.instance->next,
+            "incompatible branch retained a private helper");
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        require(! roots[i]->chain && ! roots[i]->prev && ! roots[i]->next, "incompatible branch left partial links");
+    tunnelDestroy(inlet.instance);
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        tunnelDestroy(roots[i]);
 }
-#endif
+
+/* Every configured next path ends at a sink. Only the two named
+ * alternatives form a cycle, outside the ordinary source's path. */
+static void testMutualRoutes(void)
+{
+    testCaseSet("cycle between Router and SniffRouter rules");
+    node_t source    = testNode("source", kNodeFlagChainHead);
+    node_t sink      = testNode("sink", kNodeFlagChainEnd);
+    node_t a         = testNode("a", kNodeFlagNone);
+    node_t b         = testNode("b", kNodeFlagNone);
+    node_t default_a = testNode("default-a", kNodeFlagChainEnd);
+    node_t default_b = testNode("default-b", kNodeFlagChainEnd);
+    setNext(&source, &sink);
+    setNext(&a, &default_a);
+    setNext(&b, &default_b);
+
+    test_routes_t first = {0}, second = {0};
+    node_t       *first_target  = &b;
+    node_t       *second_target = &a;
+    tunnel_t     *roots[]       = {
+        makeTunnel(&source, 0),
+        makeTunnel(&sink, 0),
+        makeSelector(&a, false, &first, &first_target, 1),
+        makeSelector(&b, true, &second, &second_target, 1),
+        makeTunnel(&default_a, 0),
+        makeTunnel(&default_b, 0),
+    };
+
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count   = 0;
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    require(! topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count), "accepted a cycle between named branches");
+    require(! wwStartupSucceeded(wwStartupContextEnd(&startup)) && count == 0, "published an incomplete graph");
+    require(first.rules[0].target_tunnel == NULL && second.routes[0].tunnel == NULL, "published a cyclic route");
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+    {
+        require(roots[i]->chain == NULL, "cyclic configuration published a chain");
+        tunnelDestroy(roots[i]);
+    }
+}
 
 int main(void)
 {
-    testCaseSet("router_chain_ownership_test");
     logger_t *logger = loggerCreate();
-    require(logger != NULL, "failed to create network logger");
-    setNetworkLogger(logger);
-    testSniffRouterRefreshesChainBetweenRoutes();
-    testRouterRefreshesChainBetweenRules();
-    for (unsigned sniffrouter = 0; sniffrouter < 2; ++sniffrouter)
+    require(logger != NULL, "failed to create internal logger");
+    setInternalLogger(logger);
+    for (unsigned sniff = 0; sniff < 2; ++sniff)
     {
-        testRepeatedTarget(sniffrouter != 0, false, false);
-        testRepeatedTarget(sniffrouter != 0, true, false);
-        testRejectsNestedTarget(sniffrouter != 0);
-#if WW_ROUTER_LOOKUP_WRAP_TEST
-        testRepeatedTarget(sniffrouter != 0, false, true);
-        testRepeatedTarget(sniffrouter != 0, true, true);
-        testRejectsDefaultDescendant(sniffrouter != 0);
-#endif
+        testIncompatibleEntry(sniff);
+        for (unsigned reverse = 0; reverse < 2; ++reverse)
+        {
+            testRoutes(sniff, false, reverse);
+            testRoutes(sniff, true, reverse);
+            testConflict(sniff, false, reverse);
+            testConflict(sniff, true, reverse);
+        }
     }
-    networkloggerDestroy();
+    testMutualRoutes();
+    internaloggerDestroy();
     return 0;
 }

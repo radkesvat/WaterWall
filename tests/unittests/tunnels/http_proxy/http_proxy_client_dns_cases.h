@@ -104,7 +104,7 @@ static void        dnsOpen(unsigned strategy, bool dynamic_address, bool dynamic
 }
 static void dnsStart(void)
 {
-    require(entry == tunnelGetBranchEntry(prev, proxy), "exported entry");
+    require(entry == prev->next && (entry == proxy || entry->next == proxy), "exported entry");
     tunnelUpstreamInit(entry, line);
 }
 static void dnsStartWithUpload(void *userdata)
