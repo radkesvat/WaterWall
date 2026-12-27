@@ -36,44 +36,26 @@ static void detachedUploadExpired(close_drain_t *drain)
     cancelDetachedUpload(container_of(ls, halfduplexserver_detached_upload_t, entry), "detached upload timed out");
 }
 
-static void halfduplexserverDiscardWaitingUpload(tunnel_t *t, line_t *line)
-{
-    halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
-    halfduplexserver_lstate_t *ls = lineGetState(line, t);
-    mutexLock(&ts->pending_line_maps_mutex);
-    hmap_cons_t_erase_at(&ts->upload_line_map, waitingUpload(ts, ls));
-    mutexUnlock(&ts->pending_line_maps_mutex);
-    lineReuseBuffer(line, ls->buffering);
-    ls->buffering = NULL;
-    halfduplexserverLinestateDestroy(ls);
-}
-
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
 {
-    const uint64_t             deadline = getHRTimeUs() / 1000U + kCloseDrainTimeoutMs;
+    const uint64_t             deadline = tunnelFinishTimeMS(t, line) + kCloseDrainTimeoutMs;
     tunnel_t                  *owner    = halfduplexserverOwner(t);
     halfduplexserver_tstate_t *ts       = tunnelGetState(owner);
     halfduplexserver_lstate_t *ls       = lineGetState(line, t);
     const wid_t                wid      = lineGetWID(line);
     wloop_t                   *loop     = getWorkerLoop(wid);
-    if (line->aborting || wloopIsQuiescing(loop))
-    {
-        halfduplexserverDiscardWaitingUpload(t, line);
+    if (wloopIsQuiescing(loop))
         return;
-    }
     const size_t               charge   = sbufGetQueueCharge(ls->buffering);
     mutexLock(&ts->pending_line_maps_mutex);
     hmap_cons_t_iter it = waitingUpload(ts, ls);
     if (ts->detached_count >= kHalfDuplexServerDetachedUploads ||
         charge > kHalfDuplexServerDetachedCharge - ts->detached_charge)
     {
-        hmap_cons_t_erase_at(&ts->upload_line_map, it);
         mutexUnlock(&ts->pending_line_maps_mutex);
         LOGW("HalfDuplexServer: detached upload admission refused with %u undelivered upload bytes",
              sbufGetLength(ls->buffering) - kHLFDIntroSize);
-        lineReuseBuffer(line, ls->buffering);
-        ls->buffering = NULL;
-        halfduplexserverLinestateDestroy(ls);
+        tunnelFailLine(t, line);
         return;
     }
 
@@ -86,25 +68,41 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
                                                            .worker = wid,
                                                            .charge = charge};
     ls->buffering  = NULL;
+    ls->state                                  = kCsTransportFinishPending;
     it.ref->second = &upload->entry;
     ++ts->detached_count;
     ts->detached_charge += charge;
     closeDrainBeginAt(&upload->entry.close_drain, &ts->workers[wid].drains, detachedUploadExpired, deadline);
     mutexUnlock(&ts->pending_line_maps_mutex);
 
-    halfduplexserverLinestateDestroy(ls);
     if (! closeDrainArm(&upload->entry.close_drain, loop))
+    {
         cancelDetachedUpload(upload, "detached upload timer refused");
+        tunnelFailLine(t, line);
+    }
 }
 
-void halfduplexserverCleanup(tunnel_t *t, line_t *line)
+void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     halfduplexserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->state == kCsUploadInTable)
+    if (ls->state == kCsUploadInTable || ls->state == kCsDownloadInTable)
     {
-        halfduplexserverDiscardWaitingUpload(t, line);
-        return;
+        halfduplexserver_tstate_t *ts  = tunnelGetState(halfduplexserverOwner(t));
+        hmap_cons_t               *map = ls->state == kCsUploadInTable ? &ts->upload_line_map : &ts->download_line_map;
+        mutexLock(&ts->pending_line_maps_mutex);
+        hmap_cons_t_iter it = hmap_cons_t_find(map, ls->pair_id);
+        if (UNLIKELY(it.ref == hmap_cons_t_end(map).ref || it.ref->second != ls))
+        {
+            LOGF("HalfDuplexServer: pending transport lost its rendezvous entry");
+            abortProgramNow(1);
+        }
+        hmap_cons_t_erase_at(map, it);
+        mutexUnlock(&ts->pending_line_maps_mutex);
     }
+    else if (reason == kLineCleanupAbort && ls->main_line != NULL &&
+             (ls->state == kCsService || ls->state == kCsUploadDirect || ls->state == kCsDownloadDirect))
+        halfduplexserverCloseGroup(t, ls->main_line, line, "required member failed");
+
     if (ls->buffering != NULL)
     {
         lineReuseBuffer(line, ls->buffering);
@@ -129,7 +127,7 @@ static void finishPendingTransport(void *userdata)
 {
     halfduplexserver_lstate_t *ls   = userdata;
     line_t                    *line = ls->upload_line != NULL ? ls->upload_line : ls->download_line;
-    tunnelCloseFrom(ls->ingress_tunnel, line, halfduplexserverCleanup);
+    tunnelCloseFrom(ls->ingress_tunnel, line);
 }
 
 static void transportCloseDrain(close_drain_t *drain)
@@ -145,7 +143,7 @@ static void notifyTransport(tunnel_t *actor, tunnel_t *t, line_t *line, bool def
     assert(ls->state == kCsTransportFinishPending);
     if (! defer && t == actor)
     {
-        tunnelCloseFrom(t, line, halfduplexserverCleanup);
+        tunnelCloseFrom(t, line);
         return;
     }
     /* A secondary is a different tunnel. Its own callback must initiate
@@ -154,14 +152,14 @@ static void notifyTransport(tunnel_t *actor, tunnel_t *t, line_t *line, bool def
     closeDrainBegin(&ls->close_drain, &ts->workers[lineGetWID(line)].drains, transportCloseDrain);
     if (! wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingTransport, ls) && t == actor &&
         allow_fallback)
-        tunnelCloseFrom(t, line, halfduplexserverCleanup);
+        tunnelCloseFrom(t, line);
     /* Otherwise Stop still owns the entry. Independent Finish cancels it. */
 }
 
 static void finishPendingService(void *userdata)
 {
     halfduplexserver_lstate_t *ls = userdata;
-    tunnelCloseFrom(ls->ingress_tunnel, ls->main_line, halfduplexserverCleanup);
+    tunnelCloseFrom(ls->ingress_tunnel, ls->main_line);
 }
 
 /* Close admission on all three lines before notifying the first neighbor.
@@ -200,25 +198,35 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
     closeDrainEnd(&ls->close_drain);
 
-    if (finished != NULL)
-        halfduplexserverCleanup(actor, finished);
     if (! service_finished)
     {
-        if (owner == actor)
-            tunnelCloseFrom(owner, main, halfduplexserverCleanup);
+        if (reason != NULL)
+            tunnelFailLine(owner, main);
+        else if (owner == actor)
+            tunnelCloseFrom(owner, main);
         else
             discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingService, ls);
     }
     if (download != NULL)
     {
         if (download != finished)
-            notifyTransport(actor, down, download, ! service_finished, false);
+        {
+            if (reason != NULL)
+                tunnelFailLine(down, download);
+            else
+                notifyTransport(actor, down, download, ! service_finished, false);
+        }
         lineUnref(download);
     }
     if (upload != NULL)
     {
         if (upload != finished)
-            notifyTransport(actor, up, upload, finished != NULL, service_finished);
+        {
+            if (reason != NULL)
+                tunnelFailLine(up, upload);
+            else
+                notifyTransport(actor, up, upload, finished != NULL, service_finished);
+        }
         lineUnref(upload);
     }
 }
@@ -233,10 +241,7 @@ void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadl
 {
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
     /* Active and detached services share the owner's line inventory. */
-    if (deadline_ms == 0)
-        closeDrainBegin(&ls->close_drain, NULL, serviceCloseExpired);
-    else
-        closeDrainBeginAt(&ls->close_drain, NULL, serviceCloseExpired, deadline_ms);
+    closeDrainBeginAt(&ls->close_drain, NULL, serviceCloseExpired, deadline_ms);
 }
 
 void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

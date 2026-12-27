@@ -10,16 +10,15 @@ static inline bool tunnelStreamNeedsSplit(const sbuf_t *buf)
     return sbufGetLength(buf) - prefix > kTunnelPayloadHandoffBytes;
 }
 
-/* For an independent TCP producer after permission, feedback and previous
- * delivery have settled. The destination's direction is empty. Keep a
- * fitting buffer intact, including a splice prefix preceding a full body.
- * Otherwise take a padded prefix and retain the suffix in source. */
-WW_MUST_USE static inline sbuf_t *tunnelTakeStreamPiece(line_t *line, bool upstream, sbuf_t **source)
+/* Bound the producer's handoff independently of current queue occupancy.
+ * Preserve a fitting splice prefix and body. Compact a small payload on
+ * oversized storage so it cannot consume a large share of a queue by itself.
+ * Only submission decides whether the destination can admit this piece. */
+WW_MUST_USE static inline sbuf_t *tunnelTakeStreamPiece(line_t *line, sbuf_t **source)
 {
-    assert(! tunnelPayloadPending(line, upstream));
     sbuf_t      *buf    = *source;
     const size_t length = sbufGetLength(buf);
-    if (! tunnelStreamNeedsSplit(buf) && tunnelPayloadFitsQueue(line, upstream, buf))
+    if (! tunnelStreamNeedsSplit(buf) && sbufGetQueueCharge(buf) <= 2U * kTunnelPayloadHandoffBytes)
     {
         *source = NULL;
         return buf;
@@ -39,10 +38,10 @@ WW_MUST_USE static inline sbuf_t *tunnelTakeStreamPiece(line_t *line, bool upstr
 
 /* Pop before changing length. Reinsertion uses the released slot and at
  * most the original charge. Neither operation invokes a callback. */
-WW_MUST_USE static inline sbuf_t *tunnelPopStreamPiece(line_t *line, bool upstream, buffer_queue_t *queue)
+WW_MUST_USE static inline sbuf_t *tunnelPopStreamPiece(line_t *line, buffer_queue_t *queue)
 {
     sbuf_t *buf   = bufferqueuePopFront(queue);
-    sbuf_t *piece = tunnelTakeStreamPiece(line, upstream, &buf);
+    sbuf_t *piece = tunnelTakeStreamPiece(line, &buf);
     if (buf != NULL)
         bufferqueuePushFront(queue, buf);
     return piece;

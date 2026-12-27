@@ -54,7 +54,13 @@ The limits apply on demand. A single carrier input buffer can contain up to 1 Mi
 
 The transmit budget covers plaintext, startup and encoded data together. The receive budget covers carrier input and decoded output together. The parser separately bounds RTMP reassembly to three chunk streams. A protocol error, a limit refusal, an expired deadline, or loss of the carrier ends the stream. A new transport connection starts a new session.
 
-An orderly RTMP close or carrier `Finish` delivers already-decoded bytes to the live application before closing it, including when EOF arrives in the same read as the final data. An application-side `Finish` cancels any unsent application bytes and ends the stream in both directions. Applications that need a final reply must receive it while the stream is open.
+An orderly RTMP close or carrier `Finish` delivers complete messages to the live application before closing it, including when EOF arrives in the same read as the final data. An incomplete application message at EOF aborts the line.
+
+Application-side `Finish` stops replies to that application. RTMP keeps reading acknowledgements so accepted writes can drain, including writes still queued in WaterWall. Applications that need a final reply must receive it while the stream is open. See [RTMP pressure and terminal output](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/protocols/rtmp#terminal-output).
+
+The setup and send-stall deadlines still apply while the carrier is open, including after application EOF.
+Once the carrier reaches orderly read EOF, an earlier write may still be queued for the adapter or draining there.
+The original line deadline and transport errors can interrupt that drain. The RTMP timers cannot.
 
 On direct TCP chains, RTMP pauses application reads while it retains unsent bytes, allowing ordinary source EOF to follow handoff to the next node on the carrier side. Each carrier node handles its accepted output during `Finish`. In an RTMPS chain, TLS handles pending ciphertext and the TCP adapter hands accepted writes to WIO. On Linux, eligible sockets linger by default under the TCP adapter close policy. A transport error or peer reset can interrupt final delivery.
 

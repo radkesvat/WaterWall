@@ -506,13 +506,15 @@ multiple disconnected clients; they are not global reservations.
 
 ### Internal Lines And Lifecycle
 
-The server forwards received Finish in the same direction along the
+WaterWall forwards orderly Finish in the same direction along the
 selected TCP or fallback path. The previous adapter owns the client
 stream. On UDP client closure, the server detaches the entire backend
 map before requesting closure of each line. On orderly client Finish,
 each live backend can still receive datagrams submitted before closure.
-No replies go to the detached client. Protocol rejection or forced cleanup
-cancels the batch. Each backend releases its own resources when it retires.
+No replies go to the detached client. Discard the unread carrier suffix.
+Protocol rejection or Abort cancels every pending datagram, including
+those already parked at a receiver. Each backend releases its own
+resources when it retires.
 
 ### Buffer And Padding Notes
 
@@ -540,8 +542,9 @@ handles are recorded before main branch Init.
 TCP bodies remain opaque after the request. The worker delivers later
 input after the initial body. The server submits
 valid input after Init without waiting for Est or Resume. It remembers
-the latest Pause or Resume before branch selection. On initialized TCP
-and fallback paths it relays every notification, including repeats.
+the latest Pause or Resume before branch selection. On an initialized TCP
+path it relays every notification, including repeats. Delayed fallback
+can hold the source while the selected branch is blocked.
 After passing on the pending pressure and draining earlier input on
 normal TCP, the server releases its protocol state. It stays attached
 to forward events transparently until Finish. Published credentials
@@ -551,11 +554,11 @@ The server submits Init to the selected fallback branch before replaying
 the inspected prefix and untouched input tail exactly once, ahead of
 newer input. At zero delay, the server submits the saved bytes in one
 batch. The worker delivers input submitted during Init or Pause separately
-afterward. The delay and jitter apply only to payloads. A delayed
-batch uses one buffer and one Payload callback. Mixed or pipe-backed
-assembly uses exact movement and can fall back to ordinary storage under
-pipe pressure. Due batches and the final batch on source Finish need no
-Resume. A branch still inside Init discards the pending replay.
+afterward. The delay and jitter apply only to payloads. Delayed
+replay waits for branch permission and submits up to 1 MiB per handoff.
+Mixed or pipe-backed assembly uses exact movement with ordinary fallback.
+An orderly source Finish can submit one final batch to an initialized
+branch without waiting for Resume.
 
 Fallback can submit a local reply without Est and immediately follow it
 with Finish. These reverse callbacks queue in order. Even after Pause
@@ -571,16 +574,23 @@ before submitting Init, current receiver pressure and the first body.
 Each paused backend contributes once to stopping new input from the
 carrier. The source resumes when all contributions clear. Client
 pressure on replies reaches every backend, including later additions.
-The decoder submits up to 64 datagrams per pass, preserving FIFO even
-after Pause. The bounded reader holds the remaining wire bytes until
-earlier deliveries settle. Later input follows the unread suffix.
+The decoder handles at most 64 datagrams per pass and yields between
+frames after 1 MiB. The bounded reader holds the remaining wire bytes
+ahead of later input. Across all reads, up to 64 datagrams can await
+their backend creator. Taking or canceling one frees room for any
+destination. Each receiver then uses its own line's queue budget.
 
-The first backend Est maps once to the client association. Framed
-replies may precede Est or follow Pause. Each receiver enforces its
-own capacity. If the selected backend closes before or during a current
-datagram delivery, including during Init or a pressure notification,
-the carrier closes. Independent backend loss removes only that destination.
-A later datagram can create a replacement.
+Order is preserved **per destination**. For example, after `X1, X2, Y1`
+in one read, Y can receive `Y1` before X receives `X2`. X still receives
+its own datagrams in order. A blocked X leaves Y runnable. The first
+backend Est maps once to the client association. Framed replies may
+precede Est or follow Pause.
+
+A failed Init, loss during pressure or delivery, and backend queue
+overflow remove only that destination. The carrier and other backends
+remain available. Drop whole datagrams for a closing backend without
+retrying them. A later datagram can create a replacement after removal.
+Malformed framing or an exhausted carrier input limit closes the carrier.
 
 | Retained work | Fixed limit |
 | --- | --- |

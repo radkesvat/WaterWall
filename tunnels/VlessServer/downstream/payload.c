@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -16,10 +17,10 @@ void vlessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         line_t *client_l = ls->client_line;
 
-        if (UNLIKELY(client_l == NULL || ! lineCanStartWork(client_l, t)))
+        if (UNLIKELY(client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t)))
         {
             lineReuseBuffer(l, buf);
-            vlessserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
             return;
         }
 

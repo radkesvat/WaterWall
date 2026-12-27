@@ -82,6 +82,9 @@ typedef struct vlessserver_lstate_s
     bool pending_receiver_pause : 1; // Pause owed to this branch when Init returns.
     /* Client-side upstream permission: current backend contribution and emitted hold. */
     bool udp_backend_paused : 1;
+    bool                   waiting_for_remote : 1;
+    bool                   orderly_finish : 1;
+    tunnel_feedback_wait_t remote_ready;
     bool udp_source_pause_sent : 1;
 } vlessserver_lstate_t;
 

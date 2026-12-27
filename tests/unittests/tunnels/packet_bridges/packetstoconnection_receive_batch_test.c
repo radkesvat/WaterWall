@@ -132,7 +132,7 @@ static void runTask(void)
     twfRequire(wwLwipEngineCurrent() == NULL, "receive delivery reentered the active stack");
     const queued_task_t task = tasks[0];
     memmove(tasks, tasks + 1, --task_count * sizeof(tasks[0]));
-    if (lineCanStartWork(task.line, task.tunnel))
+    if (tunnelDispatchAdmitCallback(task.line, task.tunnel))
     {
         if (task.buffer != NULL)
             task.buffered_callback(task.tunnel, task.line, task.buffer);
@@ -244,7 +244,7 @@ static void onInit(tunnel_t *t, line_t *l)
         submit(31);
     }
     if (fixture->close_on_init)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -274,7 +274,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (fixture->pause_on_payload)
         tunnelPrevDownstreamPause(t, l);
     if (fixture->close_on_payload)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void onWritePause(tunnel_t *t, line_t *l)
@@ -310,6 +310,7 @@ static void setup(fixture_t *f)
     f->next->fnFinishU  = onFinish;
     tunnelBind(f->ptc, f->next);
     f->ptc->fnPayloadD      = ptcTunnelDownstreamPayload;
+    f->ptc->onLineCleanup   = ptcCleanupLine;
     f->ptc->fnFinishD       = ptcTunnelDownstreamFinish;
     f->ptc->fnPauseD        = ptcTunnelDownstreamPause;
     f->ptc->fnResumeD       = ptcTunnelDownstreamResume;
@@ -552,6 +553,7 @@ static void caseReentryAndFin(void)
     twfSetCase("PTC detaches before reentrant Init and preserves receive-before-FIN FIFO");
     fixture_t f;
     setup(&f);
+    enableCreditOutput(&f);
     f.inject_on_init = true;
     submit(1460);
     runTask();
@@ -559,6 +561,7 @@ static void caseReentryAndFin(void)
     ptc_lstate_t     *ls = lineGetState(f.line, f.ptc);
     ww_lwip_engine_t *previous;
     twfRequire(wwLwipEngineEnter(f.engine, &previous), "FIN fixture engine entry failed");
+    ls->tcp_pcb->state = CLOSE_WAIT;
     twfRequire(lwipThreadPtcTcpRecvCallback(ls, ls->tcp_pcb, NULL, ERR_OK) == ERR_OK, "FIN callback failed");
     wwLwipEngineLeave(f.engine, previous);
     twfRequireEqualU32(task_count, 2, "FIN did not follow queued receive data");
@@ -582,9 +585,10 @@ static void deliverAndClose(wevent_t *event)
 
 static void caseWindowAndFin(bool blocked)
 {
-    twfSetCase("PTC delivers ready receive pieces before peer FIN and cancels blocked data");
+    twfSetCase("PTC preserves the entire deferred receive window ahead of peer FIN");
     fixture_t f;
     setup(&f);
+    enableCreditOutput(&f);
     ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
     twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
     if (blocked)
@@ -593,14 +597,21 @@ static void caseWindowAndFin(bool blocked)
         submit(8192);
     ww_lwip_engine_t *previous;
     twfRequire(wwLwipEngineEnter(f.engine, &previous), "FIN fixture engine entry failed");
+    ls->tcp_pcb->state = CLOSE_WAIT;
     twfRequire(lwipThreadPtcTcpRecvCallback(ls, ls->tcp_pcb, NULL, ERR_OK) == ERR_OK, "FIN callback failed");
     wwLwipEngineLeave(f.engine, previous);
     twfRequireEqualU32(task_count, 2, "FIN did not follow receive data");
-    if (blocked)
-        f.submitted = 0; // No service handoff can finish before the line closes.
     wevent_t wake = {.cb = deliverAndClose};
     lineRef(f.line);
     twfRequire(wloopPostEvent(f.env.loop, &wake), "receive and FIN wake submission failed");
+    discard wloopProcessEvents(f.env.loop, 0);
+    if (blocked)
+    {
+        twfRequire(! f.delivered && ! f.finishes && lineIsAlive(f.line) &&
+                       lineQueuedCost(f.line, true).bytes == f.submitted && f.line->close_item,
+                   "peer FIN overtook a blocked receive or lost the required suffix");
+        tunnelUnblockUpstreamPayload(f.next, f.line);
+    }
     for (unsigned i = 0; i < 4 && lineIsAlive(f.line); ++i)
         discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.delivered == f.submitted,
@@ -612,7 +623,7 @@ static void caseWindowAndFin(bool blocked)
 
 static void caseDetachedReceiveCredit(bool paused, bool retry_first)
 {
-    twfSetCase(retry_first ? "PTC stale write retry leaves accepted input ahead of reset close"
+    twfSetCase(retry_first ? "PTC reset cancels the queued write retry and receive"
                            : "PTC reset settles queued receive credit without scheduling another close");
     fixture_t f;
     setup(&f);
@@ -647,23 +658,12 @@ static void caseDetachedReceiveCredit(bool paused, bool retry_first)
     twfRequire(wwLwipEngineEnter(f.engine, &previous), "reset fixture engine entry failed");
     tcp_abort(ls->tcp_pcb);
     wwLwipEngineLeave(f.engine, previous);
-    twfRequire(ls->tcp_pcb == NULL, "connection error did not detach its PCB");
-    if (retry_first)
-    {
-        twfRequireEqualU32(task_count, 3, "expected retry, delivery and close in that order");
+    twfRequire(! lineIsAlive(f.line) && ! f.finishes, "a reset was reported as an ordinary Finish");
+    twfRequireEqualU32(task_count, paused ? 0 : retry_first ? 2 : 1, "a terminal callback left an extra close task");
+    while (task_count)
         runTask();
-        twfRequire(lineCanStartWork(f.line, f.ptc) && ! ls->write_retry_queued && f.finishes == 0,
-                   "stale retry retired the line before receive delivery");
-    }
-    if (paused)
-        tunnelPrevDownstreamResume(f.next, f.line);
-    else
-        runTask();
-    twfRequire(f.delivered == f.submitted && ls->rx_uncredited == 0 && ls->read_paused_len == 0,
-               "detached receive credit did not settle");
-    twfRequireEqualU32(task_count, 1, "ordinary PCB detach scheduled a redundant invariant-failure close");
-    runTask();
-    twfRequire(! lineIsAlive(f.line) && f.finishes == 1, "reset close did not retire its owned line once");
+    twfRequire(f.delivered == (paused ? f.submitted : 0), "a stale receive ran after Abort");
+    twfRequireLineStateZeroed(f.line, f.ptc, "reset left an attached PCB or receive debt");
     lineUnref(f.line);
     f.line = NULL;
     teardown(&f);

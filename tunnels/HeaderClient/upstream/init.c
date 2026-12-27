@@ -13,7 +13,7 @@ void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (incoming == 0)
     {
         tunnelLogTransportRefusal(t, dest, allowed);
-        tunnelCloseFrom(t, l, headerclientLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
 
@@ -27,7 +27,7 @@ void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         {
             tunnelLogTransportRequirement(
                 t, source, "an exact TCP or UDP source for settings.data=src_context->protocol");
-            tunnelCloseFrom(t, l, headerclientLinestateDestroy);
+            tunnelCloseFrom(t, l);
             return;
         }
         headerclient_lstate_t *ls = lineGetState(l, t);
@@ -46,7 +46,7 @@ void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         if (mark == NULL)
         {
             LOGW("HeaderClient: line has no mark. Set settings.mark or mark the line before HeaderClient");
-            tunnelCloseFrom(t, l, headerclientLinestateDestroy);
+            tunnelCloseFrom(t, l);
             return;
         }
         headerclient_lstate_t *ls = lineGetState(l, t);

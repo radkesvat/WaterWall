@@ -145,7 +145,7 @@ static void testPendingOnCarrierLoss(server_t *state, line_t *line, buffer_pool_
     wireguardserverSendHeldInner(state, pending, binding->epoch, original_since);
     twfRequire(binding->pending == pending && binding->pending_since == original_since,
                "losing the key during release restarted the packet's retention deadline");
-    tunnelCloseFrom(state->tunnel->prev, line, NULL);
+    tunnelCloseFrom(state->tunnel->prev, line);
     peer->last_initiation_tx -= (REKEY_TIMEOUT + 1) * 1000U;
     wireguardserverTick(&timer);
     twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
@@ -306,6 +306,7 @@ int main(void)
     tunnel_t *server   = tunnelCreate(NULL, sizeof(server_t), sizeof(server_line_t));
     server->fnInitU    = wireguardserverTunnelUpstreamInit;
     server->fnFinishU  = wireguardserverTunnelUpstreamFinish;
+    server->onLineCleanup = wireguardserverDetachIngress;
     server->fnPayloadU = wireguardserverTunnelUpstreamPayload;
     tunnelBind(owner, server);
     tunnel_t       *path[]      = {owner, server};
@@ -402,7 +403,7 @@ int main(void)
     exchange(server, lines[1], &client);
     testPendingOnCarrierLoss(state, lines[1], environment.pool, &client);
     wireguardserverClearBinding(state, state->binding_head);
-    tunnelCloseFrom(owner, lines[0], NULL);
+    tunnelCloseFrom(owner, lines[0]);
     for (unsigned i = 0; i < 2; ++i)
     {
         twfReleaseObservedLine(lines[i]);

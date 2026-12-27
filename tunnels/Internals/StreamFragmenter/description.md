@@ -135,7 +135,7 @@ and forwards the original wire bytes in order. The assembly deadline starts on
 the first eligible non-empty arrival and includes time waiting for Est. Its timer
 may run before Est or during advisory Pause; expiry makes the original bytes
 ready, subject only to the startup wait and older FIFO work. A completed rewrite
-cannot later time out. Finish discards incomplete input without a timeout replay.
+cannot later time out. Source Finish makes an incomplete prefix ready unchanged.
 This option neither locates SNI automatically nor applies independent TLS and
 TCP cut profiles.
 
@@ -151,16 +151,15 @@ Set `wait-for-est: false` to allow scheduling and upstream delivery before Est.
 
 The first downstream Est starts the timed eligibility window. The node
 forwards it immediately and keeps the startup gate closed during that
-notification. If callbacks are pending, the first slice waits for them.
-A source closing during Est can therefore cancel the queued job before
-any bytes leave the fragmenter. Duplicate Est notifications still forward
+notification. A source close during Est preserves queued output.
+Duplicate Est notifications still forward
 without restarting eligibility or delays. An existing delay can expire
 during a consumer Pause. Resume keeps that deadline.
 
 This can keep configured delays from being consumed while a following TCP
-transport connects. It requires a genuine downstream Est to release input; no
-Est is synthesized and no separate startup timeout is added. Finish before Est
-discards the FIFO. Further downstream buffering can still combine deliveries,
+transport connects. Enable the wait only when the transport can establish
+without those bytes. Source Finish before Est preserves accepted jobs until
+Est, receiver loss or the line's closing deadline. Further downstream buffering can still combine deliveries,
 so this setting does not guarantee packet boundaries or spacing on the wire.
 
 ## Implementation details
@@ -201,20 +200,17 @@ Capacity charge uses WaterWall's buffer-budget accounting, including empty
 buffers and retained ordinary allocation capacity. It is not an RSS or physical
 kernel-pipe-memory limit. Job metadata is bounded by the job count. Fragment
 extraction additionally uses one transient output buffer before transferring it
-to the next node. The local hold clears automatically at the low watermarks.
-The source stays paused while either this hold or the latest downstream Pause
-remains active; neither reason releases the other. Downstream notifications,
-including repeats, forward while the local hold is clear. Once local shaping
-retires, a received Pause stays in effect through transparent forwarding.
+to the next node. At either high watermark the node blocks its input
+before pausing the source. It opens the input at both low watermarks.
+An ordered release waits for already queued input and checks the receiver's
+pressure. Reaching the high watermark during replay keeps the same Pause.
 
-Admission overflow or recoverable job/timer setup refusal closes this connection
-in both directions. It never drops arbitrary TCP bytes while leaving the
-connection open. When the source finishes, the fragmenter submits any
-already due prefix to a writable receiver. It cancels remaining work
-without waiting for a delay, Resume or Est. Finish from the receiver
-discards pending upstream output. Both paths cancel timers and wakes
-and forward Finish only away from its sender. The node borrows its normal line. The source owns shutdown
-drain and the dispatcher releases the line after all participants retire.
+After clean source close, accepted jobs keep their order and any remaining
+delay. A blocked receiver can reopen even without a Resume signal. Once the
+last bytes have been submitted, WaterWall forwards Finish. A departed
+receiver no longer needs those uploads. Admission overflow, timer refusal
+or expiry of the line's closing deadline aborts the line. Cleanup releases
+the timer, pending wakes, buffers and reservations once.
 
 ### Buffers and splice
 
@@ -228,9 +224,8 @@ the same range helpers; later opaque splice wrappers can pass through unchanged.
 No generic byte accessor reads pipe metadata as payload.
 
 Only one timer is published per line, for either assembly or fragment delay.
-When a write leaves queued callbacks, a worker wake lets feedback reach the
-node before it starts a later delay or releases the local hold. This also
-covers a Pause triggered by the final write. Quiescence detaches timers
+A separate writer wake waits for receiver availability and pressure
+returning along the output path. Quiescence detaches timers
 and wakes before owner drain releases the retained buffers and timer handles.
 
 ### Acknowledgements

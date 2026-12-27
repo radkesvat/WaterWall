@@ -57,10 +57,23 @@ void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (! reverseserverRetainPayload(t, line, buf))
         return;
     if (opening)
+    {
+        if (! pipeCanReply(t, line))
+        {
+            reverseserverCloseLine(t, line);
+            return;
+        }
         reverseserverEnterWaiting(&worker_state->reverse_links, state);
+    }
     assert(state->phase == kReverseHalfWaiting);
     reverseserverReconcileSource(t, line);
     reverseserverMatchReverse(t, line);
     if (opening && state->migrated)
-        reverseserverCompleteTransfer(t, lineGetWID(line));
+    {
+        // Keep this companion's claim while an earlier user close delays selection.
+        if (state->phase == kReverseHalfWaiting && wloopDeferPending(&worker_state->retry_match))
+            ++worker_state->deferred_transfers;
+        else
+            reverseserverCompleteTransfer(t, lineGetWID(line));
+    }
 }

@@ -1,0 +1,185 @@
+/*
+ * Covers: Trojan UDP destination ordering, retirement, cancellation and carrier close.
+ * Setup: Included by trojanserver_splice_test.c with its real parser and backend capture.
+ * CTest: Shared header; see the including suite for execution.
+ */
+static void dropSecondDestination(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    capture(t, line, buf);
+    if (line == f.remotes[1])
+        tunnelCloseFrom(t, line);
+}
+
+static void twoDestinations(void)
+{
+    begin(false, false, 128);
+    startUdp();
+    datagram(1001, "x", 1, true);
+    datagram(1002, "y", 1, true);
+    twfRequire(f.remote_count == 2 && f.inits == 2 && f.calls_up == 2 && f.ests == 1, "two live UDP destinations");
+    f.up_len = f.calls_up = 0;
+}
+
+static void testDestinationRotation(void)
+{
+    twfSetCase("a blocked or lost backend cannot strand a different UDP destination");
+    uint8_t  wire[64];
+    uint32_t length = frame(wire, 0, 1001, "1", 1);
+    length += frame(wire + length, 0, 1001, "2", 1);
+    length += frame(wire + length, 0, 1002, "a", 1);
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        twoDestinations();
+        line_t *x = f.remotes[0];
+        if (mode == 1)
+            tunnelBlockUpstreamPayload(f.next, x);
+        if (mode == 2)
+            f.next->fnPayloadU = dropSecondDestination;
+        tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire, length, true, 320));
+        const trojanserver_lstate_t *carrier = lineGetState(f.line, f.t);
+        if (mode == 1)
+        {
+            twfRequire(f.calls_up == 1 && f.ports[0] == 1002 && f.up[0] == 'a' && ! carrier->pending_udp &&
+                           lineQueuedPayloadCount(x, true) == 2 && ! lineRunnableEventCount(x),
+                       "blocked X held Y or its own creator capacity");
+            tunnelUnblockUpstreamPayload(f.next, x);
+        }
+        drainWorker();
+        twfRequire(f.calls_up == 3 && f.up_len == 3 && f.ports[mode == 1 ? 1 : 0] == 1001 &&
+                       f.ports[mode == 1 ? 0 : 1] == 1002 && f.ports[2] == 1001 &&
+                       memoryEqual(f.up, mode == 1 ? "a12" : "1a2", 3),
+                   "rotation lost datagram boundaries or order within X");
+        twfRequire(lineIsAlive(f.line) && lineIsAlive(x) && lineIsAlive(f.remotes[1]) == (mode != 2) && ! f.finishes &&
+                       ! carrier->pending_udp,
+                   "Y loss escaped its own destination");
+        end();
+    }
+}
+
+static void retireBeforeLookup(tunnel_t *t, line_t *line)
+{
+    tunnelPrevDownstreamPayload(t, line, bytes("old", 3, true, 320));
+    tunnelPrevDownstreamEst(t, line);
+    tunnelCloseFrom(t, line);
+    /* The carrier runs before the old Finish reaches the creator. */
+    datagram(1001, "stale", 5, true);
+    datagram(1002, "Y", 1, true);
+}
+
+static void testRetiringDestination(void)
+{
+    twfSetCase("sealed map entries do not accept new handoffs or replace their old datagrams");
+    twoDestinations();
+    line_t *x         = f.remotes[0];
+    f.next->fnResumeU = retireBeforeLookup;
+    tunnelUpstreamResume(f.next, x);
+    f.next->fnResumeU = onResume;
+    drainWorker();
+    twfRequire(! lineIsAlive(x) && f.calls_up == 1 && f.up[0] == 'Y' && f.ports[0] == 1002 && f.remote_count == 2 &&
+                   f.calls_down == 1 && f.down_len == 14 && memoryEqual(f.down + 11, "old", 3),
+               "sealed destination was reused or old input reached a replacement");
+    datagram(1001, "N", 1, true);
+    twfRequire(f.remote_count == 3 && f.calls_up == 2 && f.ports[1] == 1001 && f.up[1] == 'N' &&
+                   lineIsAlive(f.remotes[2]),
+               "retired destination could not be recreated");
+    end();
+
+    twfSetCase("backend refusal releases only the departing pressure contribution");
+    twoDestinations();
+    x         = f.remotes[0];
+    line_t *y = f.remotes[1];
+    tunnelPrevDownstreamPause(f.next, x);
+    tunnelPrevDownstreamPause(f.next, x);
+    tunnelPrevDownstreamPause(f.next, y);
+    const trojanserver_lstate_t *carrier = lineGetState(f.line, f.t);
+    twfRequire(f.pauses == 1 && carrier->paused_remotes == 2, "pressure holds were counted twice");
+    /* Refuse the next creator handoff locally on X with no free charge. */
+    buffer_budget_t shared;
+    bufferbudgetInit(&shared, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    twfRequire(lineTryRebindBudget(f.t, x, true, &shared, 0), "zero backend queue allowance");
+    datagram(1001, "X", 1, false);
+    drainWorker();
+    twfRequire(! lineIsAlive(x) && x->aborting && f.branch_aborts == 1 && ! lineQueuedCost(x, true).charge &&
+                   lineIsAlive(f.line) && ! carrier->pending_udp && carrier->paused_remotes == 1 && ! f.resumes &&
+                   ! f.calls_up,
+               "X overflow leaked a hold or closed the association");
+    datagram(1002, "Y", 1, false);
+    twfRequire(f.calls_up == 1 && f.up[0] == 'Y', "backend overflow stranded valid work");
+    tunnelCloseFrom(f.next, y);
+    drainWorker();
+    twfRequire(! carrier->paused_remotes && f.resumes == 1 && lineIsAlive(f.line),
+               "last backend pressure hold did not release its source exactly once");
+    end();
+    bufferbudgetAssertEmpty(&shared);
+}
+
+static void testCreatorCapacity(void)
+{
+    twfSetCase("the first creator release or cancellation wakes a carrier at its handoff cap");
+    uint8_t  wire[12 * (kTrojanUdpBurst + 1)];
+    uint32_t length = 0;
+    for (unsigned i = 0; i < kTrojanUdpBurst; ++i)
+        length += frame(wire + length, 0, 1001, "X", 1);
+    length += frame(wire + length, 0, 1002, "Y", 1);
+    for (unsigned cancel = 0; cancel < 2; ++cancel)
+    {
+        twoDestinations();
+        line_t *x = f.remotes[0];
+        tunnelBlockUpstreamPayload(f.t, x);
+        tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire, length, false, 320));
+        const trojanserver_lstate_t *carrier = lineGetState(f.line, f.t);
+        twfRequire(carrier->pending_udp == kTrojanUdpBurst && carrier->waiting_for_creator &&
+                       ! tunnelFeedbackPending(&carrier->input_ready) && ! lineRunnableEventCount(x) &&
+                       bufferreaderLength(&carrier->reader) == 12 && ! f.calls_up,
+                   "creator cap dropped the suffix, polled or counted beyond 64");
+        if (cancel)
+            tunnelFailLine(f.t, x);
+        else
+            tunnelUnblockUpstreamPayload(f.t, x);
+        drainWorker();
+        twfRequire(lineIsAlive(f.line) && ! carrier->pending_udp && ! carrier->waiting_for_creator &&
+                       ! bufferreaderLength(&carrier->reader) && f.calls_up == (cancel ? 1 : kTrojanUdpBurst + 1) &&
+                       f.ports[f.calls_up - 1] == 1002 && f.up[f.up_len - 1] == 'Y',
+                   "released creator capacity failed to wake the charged suffix");
+        end();
+    }
+}
+
+static void testParkedBackendClose(void)
+{
+    twfSetCase("orderly carrier close preserves forwarded datagrams while malformed input and Abort cancel them");
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        twoDestinations();
+        line_t *x = f.remotes[0];
+        tunnelBlockUpstreamPayload(f.next, x);
+        datagram(1001, "X", 1, true);
+        const trojanserver_lstate_t *carrier = lineGetState(f.line, f.t);
+        twfRequire(! carrier->pending_udp && lineQueuedPayloadCount(x, true) == 1 && ! f.calls_up,
+                   "datagram was not parked at its receiver");
+        if (! mode)
+            tunnelCloseFrom(f.prev, f.line);
+        else if (mode == 1)
+            datagram(0, "!", 1, true);
+        else
+            tunnelFailLine(f.prev, f.line);
+        drainWorker();
+        twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(f.remotes[1]) && ! f.calls_up,
+                   "carrier closure did not settle independent backend work");
+        if (! mode)
+        {
+            twfRequire(lineIsAlive(x) && f.branch_finishes == 1 && ! lineRunnableEventCount(x),
+                       "orderly retirement dropped a previously assigned datagram");
+            tunnelUnblockUpstreamPayload(f.next, x);
+            drainWorker();
+            twfRequire(f.calls_up == 1 && f.up[0] == 'X' && f.branch_finishes == 2 && ! f.branch_aborts,
+                       "last assigned datagram did not precede backend Finish");
+        }
+        else
+            twfRequire(f.branch_aborts == 2 && ! f.branch_finishes && ! f.calls_up,
+                       "protocol failure allowed an ordered endpoint close");
+        twfRequire(! lineIsAlive(x) && f.branch_cleanups == 2 && ! lineQueuedCost(x, true).charge,
+                   "backend cleanup did not release every slot and record once");
+        end();
+    }
+}

@@ -2,53 +2,47 @@
 
 #include "loggers/network_logger.h"
 
-void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
+/* Only the drained parser can distinguish a short body from a final
+ * slice that was still waiting for the application at wire EOF. */
+void httpclientFinishInput(httpclient_lstate_t *ls)
 {
-    httpclient_lstate_t *ls = lineGetState(l, t);
-    httpclient_tstate_t *ts = tunnelGetState(t);
+    tunnel_t                  *t  = ls->tunnel;
+    line_t                    *l  = ls->line;
+    const httpclient_tstate_t *ts = tunnelGetState(t);
+    assert(! httpReceiveHasInput(&ls->receive));
 
-    if (ls->line_role == kHttpClientLineCarrier)
+    if ((ls->h1_body_mode == kHttpClientH1BodyContentLen && ls->h1_body_remaining != 0) ||
+        (ls->h1_body_mode == kHttpClientH1BodyChunked && ! ls->response_complete))
     {
-        httpclientCarrierFinish(t, l);
+        LOGE("HttpClient: response stream ended before the HTTP body was complete");
+        tunnelFailLine(t, l);
         return;
     }
 
-    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
+    if (ls->line_role == kHttpClientLineCarrier)
+        httpclientCarrierFinish(t, l);
+    else if (ls->split_role == kHttpClientSplitRoleDownload)
+        httpclientSplitDownstreamFinish(t, l);
+    else if (! ts->websocket_enabled && ((ls->runtime_proto == kHttpClientRuntimeHttp1 && ! ls->h1_headers_parsed) ||
+                                         (ls->runtime_proto == kHttpClientRuntimeHttp2 && ! ls->response_complete)))
+        LOGE("HttpClient: response stream ended before the HTTP body was complete");
+
+    if (tunnelFinishIsDeferred(t, l))
+        tunnelCompleteFinish(t, l);
+}
+
+void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
+{
+    httpclient_lstate_t *ls = lineGetState(l, t);
+    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_retiring)
     {
         httpclientSplitDownstreamFinish(t, l);
         return;
     }
 
-    if (! ts->websocket_enabled)
-    {
-        bool truncated = false;
-
-        if (ls->runtime_proto == kHttpClientRuntimeHttp1)
-        {
-            if (! ls->h1_headers_parsed)
-            {
-                truncated = true;
-            }
-            else if (ls->h1_body_mode == kHttpClientH1BodyContentLen && ls->h1_body_remaining != 0)
-            {
-                truncated = true;
-            }
-            else if (ls->h1_body_mode == kHttpClientH1BodyChunked && ! ls->response_complete)
-            {
-                truncated = true;
-            }
-        }
-        else if (ls->runtime_proto == kHttpClientRuntimeHttp2 && ! ls->response_complete)
-        {
-            truncated = true;
-        }
-
-        if (truncated)
-        {
-            LOGE("HttpClient: response stream ended before the HTTP body was complete");
-        }
-    }
-
-    httpclientLinestateDestroy(ls);
-    tunnelPrevDownstreamFinish(t, l);
+    ls->next_finished = true;
+    if (httpReceiveHasInput(&ls->receive))
+        tunnelDeferFinish(t, l);
+    else
+        httpclientFinishInput(ls);
 }

@@ -149,8 +149,9 @@ struct vmessserver_lstate_s
     bool                                  next_finished;
     /* The independent wire drain may outlive its detached TCP service. */
     tunnel_feedback_wait_t      input_ready;
-    wloop_deferred_t            input_wake, response_wake, permission_wake;
-    tunnel_feedback_wait_t      branch_feedback;
+    wloop_deferred_t            input_wake;
+    line_t                     *waiting_for_remote; // Exact sealed member blocking an unread record.
+    tunnel_feedback_wait_t      member_ready, response_wake, permission_wake;
     size_t                      unauth_bytes;
     uint16_t                    request_length;
     vmess_record_reader_t       record_reader;
@@ -177,7 +178,7 @@ struct vmessserver_lstate_s
     uint16_t        header_filled;
     buffer_budget_t upstream_budget;
     buffer_budget_t response_budget;
-    /* Response-header/reentry ordering only; direct ready replies are forwarded. */
+    /* Packetaddr replies include the sender envelope and outlive their backend. */
     buffer_queue_t          pending_down;
     fallback_replay_t       fallback;
     user_handle_t           user_handle;
@@ -191,6 +192,10 @@ struct vmessserver_lstate_s
     bool transport_est_sent : 1;
     /* Startup receiver-pressure replay and UDP producer control only. */
     bool response_paused : 1;
+    /* The shared packetaddr FIFO can accept input again while individual
+     * destinations still wait for their own parked replies to drain. */
+    bool replies_throttled : 1;
+    bool reply_resume_due : 1;
     /* Client-side upstream permission: current backend contribution and emitted hold. */
     bool udp_backend_paused : 1;
     bool udp_source_pause_sent : 1;
@@ -201,7 +206,7 @@ enum
     kTunnelStateSize = sizeof(vmessserver_tstate_t),
     kLineStateSize   = sizeof(vmessserver_lstate_t),
 
-    kVmessServerBurst            = 64, // Cross-line records per input turn.
+    kVmessServerBurst            = 64, // Records per input or packetaddr reply turn.
     kVmessServerMaxUnauthBytes   = 64 * 1024,
     kVmessServerMaxPendingBytes  = 2 * 1024 * 1024,
     kVmessServerMaxPendingCharge = 8 * 1024 * 1024,

@@ -61,7 +61,7 @@ static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
 /* A queued peer Init still needs its prepared state. Break both links before
  * requesting peer cleanup, leaving its slot intact until its own dispatch.
  * An earlier received Finish can take over that cleanup. */
-void vmessclientCleanup(tunnel_t *t, line_t *l)
+void vmessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     line_t *peer             = ls->kind == kVmessClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
@@ -71,7 +71,10 @@ void vmessclientCleanup(tunnel_t *t, line_t *l)
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kVmessClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;
-        tunnelCloseFrom(t, peer, vmessclientCleanup);
+        if (reason == kLineCleanupAbort)
+            tunnelFailLine(t, peer);
+        else
+            tunnelCloseFrom(t, peer);
     }
     vmessclientLinestateDestroy(ls);
 }
@@ -79,7 +82,6 @@ void vmessclientCleanup(tunnel_t *t, line_t *l)
 void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t origin)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    const bool            direct = ls->kind == kVmessClientLineKindDirect;
     assert(ls->kind != kVmessClientLineKindUdpCarrier || origin != kVmessClientCloseFromPrev);
     assert(ls->kind != kVmessClientLineKindUdpApplication || origin != kVmessClientCloseFromNext);
 
@@ -96,7 +98,7 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
             vmessclient_lstate_t *application = lineGetState(carrier->application_line, t);
             application->phase                = kVmessClientPhaseClosed;
         }
-        if (origin != kVmessClientCloseFromNext)
+        if (origin != kVmessClientCloseFromNext && tunnelCanSend(t, wire, true))
         {
             sbuf_t *final = termination(wire, carrier);
             if (final != NULL)
@@ -105,17 +107,5 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     }
 
     if (origin == kVmessClientCloseInternal)
-    {
-        /* The timer or parser wake hands off its final record before
-         * reverse Finish can enter the carrier. */
-        tunnelCloseFrom(t, l, vmessclientCleanup);
-        return;
-    }
-    vmessclientCleanup(t, l);
-    if (! direct)
-        return;
-    if (origin == kVmessClientCloseFromPrev)
-        tunnelNextUpstreamFinish(t, l);
-    else
-        tunnelPrevDownstreamFinish(t, l);
+        tunnelCloseFrom(t, l);
 }

@@ -6,7 +6,6 @@ add_library(ObfuscatorServer STATIC
     common/stream.c
     upstream/init.c
     upstream/fin.c
-    downstream/fin.c
     upstream/payload.c
     downstream/payload.c
 )

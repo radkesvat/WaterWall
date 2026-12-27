@@ -646,7 +646,7 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             ls->ip_key_valid = softiplimiterBuildIpKey(l, &ls->ip_key);
             softiplimiterLogRejected(t, l, ls, "malformed or unsupported early identity", NULL);
-            tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
+            tunnelCloseFrom(t, l);
             return;
         }
     }
@@ -657,7 +657,7 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (UNLIKELY(! softiplimiterAdmitLine(t, l, ls, softiplimiterNowMs(), &result)))
         {
             softiplimiterLogRejected(t, l, ls, softiplimiterTableReasonName(result.reason), &result);
-            tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
+            tunnelCloseFrom(t, l);
             return;
         }
     }

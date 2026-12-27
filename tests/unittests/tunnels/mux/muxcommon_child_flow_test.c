@@ -104,15 +104,16 @@ static void testEffectiveState(void)
     {
         mux_hold_list_t  list  = {0};
         mux_child_flow_t child = {
-            .peer_flow_paused = true, .source_pause_notified = notified != 0, .source_starting = true};
+            .peer_flow_paused = true, .source_pause_notified = notified != 0, .capacity_paused = true};
         muxHoldAdd(&list, &child);
-        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && child.source_starting,
+        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && child.capacity_paused,
                 "adding a local hold changed an independent flow field");
+        child.capacity_paused  = false;
         child.peer_flow_paused = false;
         require(muxChildSourcePaused(&child, true), "peer Resume bypassed a local hold");
         child.peer_flow_paused = true;
         muxHoldRemove(&list, &child);
-        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && child.source_starting,
+        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && ! child.capacity_paused,
                 "removing a local hold changed an independent flow field");
         require(muxChildSourcePaused(&child, true), "local release bypassed peer pressure");
         child.peer_flow_paused = false;
@@ -152,7 +153,6 @@ typedef struct notification_probe_s
     unsigned          pauses;
     unsigned          resumes;
     bool              reverse_transition;
-    bool              deferred;
     bool              retire;
 } notification_probe_t;
 
@@ -172,9 +172,15 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
                 upstream == (probe->orientation == kMuxChildrenTowardNext),
             "source notification used the wrong neighbor or direction");
     require(child == probe->child && lineIsAlive(child), "source notification changed or destroyed the child");
-    require(atomicLoadU32Relaxed(&child->allocation_refs) == (probe->deferred ? 3U : 2U),
+    if (child->close_item)
+    {
+        require(! pause && probe->retire && probe->pauses == probe->resumes + 1,
+                "retirement did not withdraw a pending Pause");
+        ++probe->resumes;
+        return;
+    }
+    require(atomicLoadU32Relaxed(&child->allocation_refs) == (child->servicing ? 3U : 2U),
             "unexpected child reference count during notification");
-    probe->deferred = false;
     require(probe->flow.source_pause_notified == pause, "notification latch was not published before dispatch");
     if (pause)
         ++probe->pauses;
@@ -188,7 +194,6 @@ static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upst
         syncProbe(true, false);
         require(probe->pauses + probe->resumes == notifications && lineRunnableEventCount(child) == 1,
                 "second notification entered the busy source");
-        probe->deferred = true;
     }
     if (probe->retire)
         probe->flow = (mux_child_flow_t) {0}; // A borrowed line can outlive this tunnel's retired state.
@@ -257,39 +262,35 @@ static void testNotifications(void)
         syncProbe(true, false);
         require(p.pauses == 2 && p.resumes == 2, "open/close transitions lost or duplicated a notification");
 
-        p.flow.source_starting  = true;
+        p.flow.capacity_paused = true;
+        syncProbe(true, false);
         p.flow.peer_flow_paused = true;
+        p.flow.capacity_paused  = false;
         syncProbe(true, false);
-        require(! p.flow.source_pause_notified, "startup changed the notification latch");
+        require(p.pauses == 3 && p.resumes == 2, "ending a capacity wait bypassed peer pressure");
         p.flow.peer_flow_paused = false;
-        p.flow.source_starting  = false;
         syncProbe(true, false);
-        require(p.pauses == 2 && p.resumes == 2, "startup emitted an obsolete transition");
         p.flow.peer_flow_paused = true;
         syncProbe(true, true);
         require(! p.flow.source_pause_notified, "quiescence changed the notification latch");
         syncProbe(true, false);
         p.flow.peer_flow_paused = false;
-        p.flow.source_starting  = true;
-        syncProbe(true, false);
-        require(p.flow.source_pause_notified, "startup released an emitted Pause");
-        p.flow.source_starting = false;
         syncProbe(true, true);
-        require(p.flow.source_pause_notified && p.pauses == 3 && p.resumes == 2, "quiescence resumed a producer");
+        require(p.flow.source_pause_notified && p.pauses == 4 && p.resumes == 3, "quiescence resumed a producer");
         syncProbe(true, false);
-        require(p.resumes == 3, "suppression completion did not reconcile current pressure");
+        require(p.resumes == 4, "suppression completion did not reconcile current pressure");
 
         p.flow.peer_flow_paused = true;
         p.reverse_transition    = true;
         syncProbe(true, false);
-        require(! p.flow.source_pause_notified && p.pauses == 4 && p.resumes == 4,
+        require(! p.flow.source_pause_notified && p.pauses == 5 && p.resumes == 5,
                 "Pause overwrote the deferred Resume");
         p.flow.peer_flow_paused = true;
         syncProbe(true, false);
         p.flow.peer_flow_paused = false;
         p.reverse_transition    = true;
         syncProbe(true, false);
-        require(p.flow.source_pause_notified && p.pauses == 6 && p.resumes == 5, "Resume overwrote the deferred Pause");
+        require(p.flow.source_pause_notified && p.pauses == 7 && p.resumes == 6, "Resume overwrote the deferred Pause");
 
         p.flow.peer_flow_paused = false;
         syncProbe(true, false);
@@ -298,7 +299,7 @@ static void testNotifications(void)
         syncProbe(true, false);
         require(! p.flow.peer_flow_paused && ! p.flow.source_pause_notified,
                 "notification wrote flow state after callback retirement");
-        tunnelCloseFrom(prev, child, NULL);
+        tunnelCloseFrom(prev, child);
         twfReleaseObservedLine(child);
         twfChainDestroy(chain);
         tunnelDestroy(next);

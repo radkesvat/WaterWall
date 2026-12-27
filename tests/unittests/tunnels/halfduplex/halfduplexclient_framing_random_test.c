@@ -86,8 +86,12 @@ static void captureFramedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
     const size_t length = sbufGetLength(buf);
     if (is_upload)
     {
+        twfRequire(pair->download_length == kHLFDIntroSize, "upload overtook its download introduction");
+#ifndef DEBUG
+        // Debug replaces every ordinary buffer inserted into the startup FIFO.
         if (pair->expected_upload != NULL)
             twfRequire(buf == pair->expected_upload, "ordinary first payload was unnecessarily copied");
+#endif
         twfRequire(length <= sizeof(pair->upload_frame), "upload frame exceeded the capture buffer");
         memoryCopy(pair->upload_frame, sbufGetRawPtr(buf), length);
         pair->upload_length = length;
@@ -146,6 +150,7 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
     fixture->next->fnFinishU           = absorbEvent;
     fixture->download_next->fnFinishU  = absorbEvent;
     fixture->prev->fnFinishD           = absorbEvent;
+    fixture->prev->fnPauseD = fixture->prev->fnResumeD = absorbEvent;
     tunnel_t *path[]                   = {fixture->prev, fixture->halfduplex, fixture->download_next, fixture->next};
     fixture->chain                     = twfChainCreate(path, split_paths ? 4 : 3, false);
 
@@ -158,7 +163,7 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
 
 static void destroyPair(client_framing_fixture_t *fixture, client_pair_t *pair)
 {
-    tunnelCloseFrom(fixture->download_next, pair->download_line, NULL);
+    tunnelCloseFrom(fixture->download_next, pair->download_line);
     twfReleaseObservedLine(pair->download_line);
     twfReleaseObservedLine(pair->upload_line);
     twfReleaseObservedLine(pair->main_line);

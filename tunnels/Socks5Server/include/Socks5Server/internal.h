@@ -15,16 +15,11 @@ enum
 void socks5serverLinestateInitialize(socks5server_lstate_t *ls, tunnel_t *t, line_t *l, socks5server_line_kind_t kind);
 void socks5serverLinestateDestroy(socks5server_lstate_t *ls);
 
-void socks5serverCleanup(tunnel_t *t, line_t *line);
+void socks5serverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts);
 bool                        socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
-bool socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
-void socks5serverCloseControlLineFromUpstream(tunnel_t *t, line_t *l);
-void socks5serverCloseControlLineFromDownstream(tunnel_t *t, line_t *l);
-void socks5serverCloseControlLineBidirectional(tunnel_t *t, line_t *l);
-void socks5serverCloseUdpClientLineFromUpstream(tunnel_t *t, line_t *client_l);
-void socks5serverCloseUdpClientLine(tunnel_t *t, line_t *client_l);
+bool                        socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
 void socks5serverCloseUdpRemoteLine(tunnel_t *t, line_t *remote_l);
 void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf);
 socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t *t, wid_t wid, uint64_t generation);
@@ -47,7 +42,5 @@ socks_address_result_t socks5serverParseAddressBytes(const uint8_t *buf, size_t 
 void                   socks5serverLogAuthRejected(tunnel_t *t, line_t *l, uint8_t username_len, const char *reason);
 bool socks5serverAuthenticateAndPublish(tunnel_t *t, line_t *l, const uint8_t *username, uint8_t username_len,
                                         const uint8_t *password, uint8_t password_len, user_handle_t *user_handle_out);
-bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handle_t *user_handle,
-                                        const address_context_t *udp_peer_hint, uint16_t *assigned_port_out);
-void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_origin_t origin, int reply_code,
-                                  sbuf_t *final_reply);
+bool                   socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handle_t *user_handle,
+                                                          const address_context_t *udp_peer_hint, uint16_t *assigned_port_out);

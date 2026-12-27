@@ -16,7 +16,7 @@ void blackholeTunnelUpstreamInit(tunnel_t *t, line_t *l)
         if (tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
             tunnelPrevDownstreamFinish(t, l);
         else
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
         return;
     }
 

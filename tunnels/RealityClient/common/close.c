@@ -1,7 +1,8 @@
 #include "structure.h"
 
-void realityclientCleanup(tunnel_t *t, line_t *l)
+void realityclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard reason;
     realityclientLinestateDestroy(lineGetState(l, t));
 }
 
@@ -14,7 +15,7 @@ void realityclientCloseLineBidirectional(tunnel_t *t, line_t *l)
     /* The private TLS ready callback is still executing on the TLS slot.
      * Report rejection there and let TLS initiate its own close. */
     if (! ls->preparing_takeover)
-        tunnelCloseFrom(t, l, realityclientCleanup);
+        tunnelCloseFrom(t, l);
 }
 
 void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
@@ -38,7 +39,7 @@ void realityclientFailAuthenticated(tunnel_t *t, line_t *l)
 
     if (frame != NULL)
         tunnelNextUpstreamPayload(t, l, frame);
-    tunnelCloseFrom(t, l, realityclientCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 void realityclientHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert)

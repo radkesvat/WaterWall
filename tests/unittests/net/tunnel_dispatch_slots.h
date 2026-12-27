@@ -8,16 +8,15 @@ static tunnel_t *busy;
 
 static void submitToAncestor(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard t;
     twfRecord(&events, '(');
     if (consume(l, buf) == 'x')
     {
         if (checked_ancestor)
         {
+            // C can reply to its busy neighbor in the opposite direction.
             bool                    admitted = false;
-            tunnel_t               *sender   = slot_upstream ? path[kA] : path[kE];
             tunnel_payload_result_t result =
-                tunnelSubmitPayload(sender, l, slot_upstream, payload(l, 'y'), &admitted, NULL);
+                tunnelSubmitPayload(t, l, ! slot_upstream, payload(l, 'y'), &admitted, NULL);
             twfRequire(admitted && result == kTunnelPayloadQueued, "busy selected neighbor was not admitted to FIFO");
         }
         else if (slot_upstream)
@@ -52,6 +51,8 @@ static void visitSlot(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelPrevDownstreamPayload(t, l, buf);
             tunnelPrevDownstreamPayload(t, l, payload(l, 'z'));
         }
+        twfRequire(tunnelReceiverPayloadPending(t, l, slot_upstream != checked_ancestor),
+                   "the busy receiver lost its queued input");
     }
     else
         discard consume(l, buf);
@@ -68,10 +69,9 @@ static void caseBusyAncestor(twf_worker_env_t *env)
         self_pause           = (mode & 2) != 0;
         checked_ancestor     = (mode & 4) != 0;
         busy                 = slot_upstream ? path[kB] : path[kD];
-        path[kB]->fnPayloadU = visitSlot;
-        path[kB]->fnPauseU   = recordPause;
-        path[kD]->fnPayloadD = visitSlot;
-        path[kD]->fnPauseD   = recordPause;
+        busy->fnPayloadU = busy->fnPayloadD = visitSlot;
+        path[kB]->fnPauseU                  = recordPause;
+        path[kD]->fnPauseD                  = recordPause;
         path[kC]->fnPayloadU = submitToAncestor;
         path[kC]->fnPayloadD = submitToAncestor;
         line_t *l            = createLine(path[kA]);
@@ -90,7 +90,9 @@ static void caseBusyAncestor(twf_worker_env_t *env)
         checkDeath(l);
     }
     path[kB]->fnPayloadU = observeUp;
+    path[kB]->fnPayloadD = payloadDown;
     path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kD]->fnPayloadD = payloadDown;
     path[kD]->fnPauseD   = tunnelDefaultDownstreamPause;
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
@@ -158,7 +160,7 @@ static void duringInit(tunnel_t *t, line_t *l)
 {
     twfRecord(&events, '[');
     attach(t, l);
-    tunnelNextUpstreamInit(path[kA], l);
+    tunnelUpstreamInit(t, l);
     tunnelUpstreamPayload(t, l, payload(l, 'i'));
     tunnelUpstreamPause(t, l);
     tunnelUpstreamResume(t, l);
@@ -209,6 +211,91 @@ static void caseBusyLifecycle(void)
     checkDeath(l);
 }
 
+static void selectQueuedPort(routing_context_t *queued, const routing_context_t *live)
+{
+    queued->local_listener_port = live->local_listener_port;
+}
+
+static void greetDuringInit(tunnel_t *t, line_t *l)
+{
+    initUp(t, l);
+    address_context_t *dest     = lineGetDestinationAddressContext(l);
+    const bool         datagram = addresscontextGetTransportOffer(dest) == kAddressContextTransportUdp;
+    tunnelPrevDownstreamPayload(t, l, payload(l, datagram ? 'g' : 's'));
+    // The live route already names a stream when the next datagram reaches B.
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+}
+
+static void openDatagramBranch(tunnel_t *t, line_t *l)
+{
+    attach(t, l);
+    twfRecord(&events, '[');
+    tunnelSnapshotPayloadRoute(t, l, selectQueuedPort);
+    routing_context_t *route = lineGetRoutingContext(l);
+    route->peer_source_port  = 101;
+    tunnelNextUpstreamInit(t, l);
+    twfRequire(tunnelReceiverPayloadPending(t, l, false) && ! tunnelReceiverPayloadPending(t, l, true),
+               "the greeting must wait only on the downstream input");
+    route->peer_source_port = 202;
+    tunnelUpstreamPayload(t, l, payload(l, 'x'));
+    twfRequire(tunnelReceiverPayloadPending(t, l, true), "the upload entered the busy slot");
+    route->peer_source_port    = 303;
+    route->local_listener_port = 404;
+    twfRecord(&events, ']');
+}
+
+static void submitFromDecision(void *userdata)
+{
+    line_t *l = userdata;
+    // A protected callback has no flow direction for a route override.
+    tunnelSnapshotPayloadRoute(path[kB], l, selectQueuedPort);
+    tunnelDownstreamPayload(path[kB], l, payload(l, 'd'));
+    lineGetRoutingContext(l)->peer_source_port = 505;
+    twfRecord(&events, '|');
+}
+
+static void checkQueuedRoute(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard                  t;
+    const char               byte  = consume(l, buf);
+    const routing_context_t *route = lineGetRoutingContext(l);
+    if (byte == 'd')
+        twfRequire(route->peer_source_port == 505, "a decision supplied a flow snapshot");
+    if (byte == 'g')
+        twfRequire(route->peer_source_port == 101 && ! route->local_listener_port,
+                   "the greeting lost its datagram route or inherited the upload selection");
+    if (byte == 's')
+        twfRequire(route->peer_source_port == 303, "a stream reply inherited the upload's snapshot request");
+    if (byte == 'x')
+        twfRequire(route->peer_source_port == 202 && route->local_listener_port == 404,
+                   "the upload lost its saved route or branch selection");
+}
+
+static void caseDirectionalRoutes(uint8_t protocol)
+{
+    twfSetCase("only input queued in the active flow direction inherits route selection");
+    events               = (twf_trace_t) {0};
+    path[kB]->fnInitU    = openDatagramBranch;
+    path[kC]->fnInitU    = greetDuringInit;
+    path[kB]->fnPayloadU = path[kB]->fnPayloadD = checkQueuedRoute;
+    line_t *l                                   = createLine(path[kA]);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), protocol);
+    tunnelNextUpstreamInit(path[kA], l);
+    twfRequireEqualText(
+        events.seq, protocol == IP_PROTO_UDP ? "[]gx" : "[]sx", "greeting or upload reentered Init or changed order");
+    twfRequire(lineGetRoutingContext(l)->peer_source_port == 303, "delivery changed the live route");
+    events                      = (twf_trace_t) {0};
+    tunnel_feedback_wait_t wait = {0};
+    twfRequire(tunnelDecide(path[kB], l, false, kTunnelDecisionReady, false, &wait, submitFromDecision, l),
+               "failed to schedule the owner decision");
+    twfRequireEqualText(events.seq, "|d", "a downstream payload reentered the owner decision");
+    closeHere(path[kA], l);
+    checkDeath(l);
+    path[kB]->fnInitU = path[kC]->fnInitU = initUp;
+    path[kB]->fnPayloadU                  = observeUp;
+    path[kB]->fnPayloadD                  = payloadDown;
+}
+
 static void twoReceivers(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const char byte  = consume(l, buf);
@@ -235,8 +322,9 @@ static void behindBacklog(tunnel_t *t, line_t *l, sbuf_t *buf)
     const char byte = consume(l, buf);
     if (byte == 'x')
     {
-        twfRequire(tunnelSubmitPayload(path[kA], l, true, payload(l, 'b'), NULL, NULL) == kTunnelPayloadQueued &&
-                       lineRunnableEventCount(l) == 2 && lineCanStartWork(l, t),
+        twfRequire(tunnelReceiverPayloadPending(t, l, true), "missing the older upload");
+        tunnelUpstreamPayload(t, l, payload(l, 'b'));
+        twfRequire(lineRunnableEventCount(l) == 2 && lineCanStartWork(l, t),
                    "a busy submission lost its place behind earlier input");
         twfRecord(&events, ']');
     }
@@ -280,7 +368,8 @@ static void waitBehindTurn(tunnel_t *t, line_t *l, sbuf_t *buf)
     sbufSetLength(empty, 0);
     tunnelUpstreamPayload(t, l, empty);
     tunnelUpstreamPayload(t, l, payload(l, 'b'));
-    tunnelMakeTransparent(t, l, recordCleanup);
+    markCleanup(t, l);
+    tunnelMakeTransparent(t, l);
 }
 
 static void fromTransparent(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -293,8 +382,10 @@ static void fromTransparent(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
     }
     else if (consume(l, buf) == 'a')
-        twfRequire(tunnelSubmitPayload(path[kA], l, true, payload(l, 'c'), NULL, NULL) == kTunnelPayloadQueued,
-                   "transparent replay did not queue behind its siblings");
+    {
+        tunnelUpstreamPayload(path[kB], l, payload(l, 'c'));
+        twfRequire(lineQueuedPayloadCount(l, true) == 3, "the transparent receiver lost a queued sibling");
+    }
 }
 
 static void caseTransparentReplay(twf_worker_env_t *env)
@@ -311,12 +402,13 @@ static void caseTransparentReplay(twf_worker_env_t *env)
     tunnelNextUpstreamInit(path[kA], other_line);
     tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
     tunnelNextUpstreamPayload(path[kA], other_line, payload(other_line, 'y'));
-    twfRequire(pause_count == kTunnelDispatchQuantum && twfWorkerRunnableCount(env) == 6 &&
+    twfRequire(pause_count == kTunnelDispatchQuantum && twfWorkerRunnableCount(env) == 2 &&
+                   lineRunnableEventCount(outer_line) == 3 && lineRunnableEventCount(other_line) == 3 &&
                    wloopDeferPending(&env->worker.dispatch.wake),
                "lost a waiting entry or wake");
     twfRequireEqualText(events.seq, "xkyk", "a replay ran inside the opening call");
     discard wloopProcessEvents(env->loop, 0);
-    twfRequireEqualText(events.seq, "xkyka0ba0bcc", "replay revived a protocol, lost a sibling or repeated cleanup");
+    twfRequireEqualText(events.seq, "xkykaa00bbcc", "replay revived a protocol, lost a sibling or repeated cleanup");
     closeHere(path[kA], outer_line);
     closeHere(path[kA], other_line);
     checkDeath(outer_line);
@@ -329,9 +421,8 @@ static void caseTransparentReplay(twf_worker_env_t *env)
 
 static void pendingGrant(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard t;
-    twfRequire(checkedInput(path[kA], l, true, buf) == kTunnelPayloadQueued && admission.marker &&
-                   ! admission.commits && ! admission.settlements,
+    twfRequire(checkedInput(t, l, false, buf) == kTunnelPayloadQueued && admission.marker && ! admission.commits &&
+                   ! admission.settlements,
                "busy grant did not remain cancelable");
 }
 
@@ -340,9 +431,9 @@ static line_t *grantBeforeDrain(void)
     admission = (admission_trace_t) {0};
     line_t *l = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], l);
-    path[kB]->fnPayloadU = pendingGrant;
+    path[kC]->fnPayloadU = pendingGrant;
     tunnelNextUpstreamPayload(path[kA], l, payload(l, '!'));
-    path[kB]->fnPayloadU = observeUp;
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     twfRequire(lineRunnableEventCount(l) == 1, "grant did not wait for the pending wake");
     return l;
 }

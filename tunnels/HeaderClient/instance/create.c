@@ -26,8 +26,7 @@ tunnel_t *headerclientTunnelCreate(node_t *node)
     t->fnPayloadU = &headerclientTunnelUpstreamPayload;
     if (snapshot_header)
     {
-        t->fnFinishU = &headerclientTunnelUpstreamFinish;
-        t->fnFinishD = &headerclientTunnelDownstreamFinish;
+        t->onLineCleanup = headerclientCleanup;
     }
 
     *(headerclient_tstate_t *) tunnelGetState(t) = settings;

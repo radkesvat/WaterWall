@@ -1,7 +1,7 @@
 /*
  * Covers: muxserver vless fallback finish; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Cases: caseCloseChildKeepsParent, caseParentLossSweepsChild
+ * Cases: caseCloseChildKeepsParent, caseParentLossSweepsChild, caseBlockedFallback
  * CTest: waterwall.muxserver_vless_fallback_finish_unit
  */
 #define kTunnelStateSize kMuxServerTestTunnelStateSize
@@ -74,14 +74,14 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
 
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->vless);
+    configureMux(fixture);
     muxserverTestBind(fixture->mux);
     fixture->vless->fnInitU    = vlessserverTunnelUpstreamInit;
+    fixture->vless->onLineCleanup = vlessserverCleanup;
     fixture->vless->fnPayloadU = vlessserverTunnelUpstreamPayload;
-    fixture->vless->fnFinishU  = vlessserverTunnelUpstreamFinish;
-    configureMux(fixture);
+    fixture->vless->fnFinishU     = vlessserverTunnelUpstreamFinish;
 
-    fixture->fallback.node                    = fixture->vless;
-    fixture->fallback.require_node_state_zero = requireVlessStateZero;
+    fixture->fallback.node = fixture->vless;
     fallbackFinishCreateBranch(&fixture->fallback);
     tunnelBindDown(fixture->vless, fixture->fallback.fallback);
 
@@ -135,10 +135,11 @@ static void requireChildResourcesReleased(muxserver_vless_fixture_t *fixture)
 static void fixtureTeardown(muxserver_vless_fixture_t *fixture)
 {
     if (lineCanStartWork(fixture->parent, fixture->prev))
-        tunnelCloseFrom(fixture->prev, fixture->parent, NULL);
+        tunnelCloseFrom(fixture->prev, fixture->parent);
     muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     twfRequire(fixture->fallback.finish_calls == 1 && fixture->fallback.payload_calls == 1,
                "a late replay task duplicated a completed fallback");
+    requireVlessStateZero(&fixture->fallback, fixture->child);
     twfReleaseObservedLine(fixture->child);
     twfReleaseObservedLine(fixture->parent);
     twfRequireNoLeakedBuffers();
@@ -159,8 +160,7 @@ static void caseCloseChildKeepsParent(void)
     queueFallbackFifo(&fixture);
 
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent, fixture.mux);
-    muxserver_lstate_t *child_ls  = lineGetState(fixture.child, fixture.mux);
-    muxserverCloseChildKeepParent(fixture.mux, fixture.parent, parent_ls, child_ls, true);
+    tunnelCloseFrom(fixture.mux, fixture.child);
 
     twfRequire(! lineIsAlive(fixture.child), "MuxServer returned with its owned child line alive");
     twfRequireLineStateZeroed(fixture.child, fixture.mux, "MuxServer child state survived close");
@@ -186,7 +186,7 @@ static void caseParentLossSweepsChild(void)
     fixtureSetup(&fixture);
     queueFallbackFifo(&fixture);
 
-    tunnelCloseFrom(fixture.prev, fixture.parent, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.parent);
 
     twfRequire(! lineIsAlive(fixture.child), "parent-loss sweep returned with its owned child line alive");
     twfRequireLineStateZeroed(fixture.child, fixture.mux, "parent-loss sweep retained MuxServer child state");
@@ -203,10 +203,55 @@ static void caseParentLossSweepsChild(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseBlockedFallback(bool lose_parent)
+{
+    twfSetCase(lose_parent ? "MuxServer carrier loss preserves a gated VLESS fallback batch"
+                           : "MuxServer peer Close preserves a gated VLESS fallback batch");
+    muxserver_vless_fixture_t fixture;
+    fixtureSetup(&fixture);
+    queueFallbackFifo(&fixture);
+    tunnel_t *branch = fixture.fallback.fallback;
+    line_t   *child  = fixture.child;
+    tunnelBlockUpstreamPayload(branch, child);
+    if (lose_parent)
+        tunnelCloseFrom(fixture.prev, fixture.parent);
+    else
+    {
+        sbuf_t *close_frame = muxControlFrame(fixture.mux, fixture.parent, kTestChildCid, kMuxFlagClose, false);
+        tunnelNextUpstreamPayload(fixture.prev, fixture.parent, close_frame);
+    }
+    muxTestSettle();
+    const buffer_budget_cost_t usage = lineQueuedCost(child, true);
+    twfRequire(lineIsAlive(fixture.parent) != lose_parent && ! fixture.trace.prev_payload &&
+                   ! fixture.trace.prev_finish && lineIsAlive(child) && child->close_item &&
+                   ! lineTunnelIsAttached(child, fixture.mux) && ! lineTunnelIsAttached(child, fixture.vless) &&
+                   linePayloadParked(child, true) && tunnelReceiverPayloadPending(branch, child, true) &&
+                   usage.bytes == strlen("first-second") && usage.charge > usage.bytes &&
+                   lineQueuedPayloadCount(child, true) == 1 && ! tunnelDispatchHasRunnableEntries(child),
+               "Mux or VLESS lost the parked terminal transcript or reflected Close");
+    /* The fallback worker task still holds the live allocation. Its VLESS
+     * slot is gone, so the task must cancel without consuming the batch. */
+    fallbackFinishDriveDelayedTask();
+    twfRequire(! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls &&
+                   lineQueuedCost(child, true).charge == usage.charge,
+               "late fallback timer reentered the retired VLESS slot");
+    tunnelUnblockUpstreamPayload(branch, child);
+    muxTestSettle();
+    twfRequire(! lineIsAlive(child) && ! child->aborting && ! lineQueuedCost(child, true).charge &&
+                   fixture.fallback.payload_calls == 1 && fixture.fallback.finish_calls == 1 &&
+                   ! fixture.trace.prev_payload && ! fixture.trace.prev_finish,
+               "fallback did not finish once after unblocking");
+    twfRequireEqualText((const char *) fixture.fallback.received, "first-second", "reordered terminal transcript");
+    requireChildResourcesReleased(&fixture);
+    fixtureTeardown(&fixture);
+}
+
 int main(void)
 {
     caseCloseChildKeepsParent();
     caseParentLossSweepsChild();
+    caseBlockedFallback(false);
+    caseBlockedFallback(true);
 
     printf("muxserver_vless_fallback_finish_test: all cases passed\n");
     return 0;

@@ -208,7 +208,7 @@ static void capture(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 #endif
     if (close_output)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 #ifdef TEST_FISHER_SERVER
@@ -297,7 +297,7 @@ static void teardown(void)
     fail_queue = false;
 #endif
     if (lineIsAlive(main_line))
-        tunnelCloseFrom(prev, main_line, NULL);
+        tunnelCloseFrom(prev, main_line);
 #ifndef TEST_FISHER_SERVER
     for (unsigned i = 0; i < ARRAY_SIZE(children); ++i)
         twfReleaseObservedLine(children[i]);
@@ -405,7 +405,16 @@ static void testLimitsAndClose(void)
         memset(data + 5, 'A', length - 5);
         handshake(input(data, 4, false));
         handshake(input(data + 4, length - 4, false));
+#ifdef TEST_FISHER_SERVER
         twfRequire(lineIsAlive(main_line) == (extra <= 0), "coalesced body boundary changed");
+#else
+        twfRequire(lineIsAlive(main_line) && lineIsAlive(children[0]) == (extra <= 0) &&
+                       lengths[1] == (extra <= 0 ? length - 5U : 0U),
+                   "coalesced body boundary changed or failed the entire race");
+        if (extra > 0)
+            twfRequire(lineIsAlive(children[1]) && lineIsAlive(children[2]) && ! finishes[0],
+                       "over-limit reply closed a sibling or emitted Finish");
+#endif
         if (extra <= 0)
             checkRetired();
         memoryFree(data);
@@ -415,7 +424,15 @@ static void testLimitsAndClose(void)
     setup();
     handshake(input("FI", 2, WW_HAVE_SPLICE));
     handshake(input("XXX", 3, WW_HAVE_SPLICE));
-    twfRequire(! lineIsAlive(main_line), "invalid probe survived");
+#ifdef TEST_FISHER_SERVER
+    twfRequire(! lineIsAlive(main_line), "server accepted an invalid probe");
+#else
+    twfRequire(lineIsAlive(main_line) && ! lineIsAlive(children[0]) && lineIsAlive(children[1]) &&
+                   lineIsAlive(children[2]) && ! finishes[0] && ! calls[1],
+               "malformed reply failed a sibling, forwarded invalid data or completed normally");
+    tunnelPrevDownstreamPayload(next, children[1], input("FISH!", 5, WW_HAVE_SPLICE));
+    twfRequire(lineIsAlive(main_line) && ! lineIsAlive(children[2]), "a valid sibling could no longer win");
+#endif
     teardown();
 #ifdef TEST_FISHER_SERVER
     twfSetCase("queued input crosses transparent handoff without entering the handshake buffer");
@@ -438,8 +455,8 @@ static void testLimitsAndClose(void)
     twfSetCase("oversize cross-line delivery retires the winner and its main line");
     setup();
     handshake(input(MARKER, 5, false));
-    sbuf_t *large = bufferpoolGetBestFit(env.pool, MAX_PENDING + 1, 128);
-    sbufSetLength(large, MAX_PENDING + 1);
+    sbuf_t *large = bufferpoolGetBestFit(env.pool, MAX_CHARGE, 128);
+    sbufSetLength(large, 1);
     upstream(large);
     twfRequire(! lineIsAlive(main_line) && ! lineIsAlive(children[0]) && ! calls[0],
                "overflow reached a receiver or left part of the pair alive");
@@ -458,7 +475,18 @@ static void testLimitsAndClose(void)
     upstream(pending);
     twfRequire(lineIsAlive(main_line), "exact pending charge allowance rejected");
     upstream(input("X", 1, false));
-    twfRequire(! lineIsAlive(main_line), "pending charge overflow survived");
+    twfRequire(lineIsAlive(main_line) && tunnelReceiverPayloadPending(node, main_line, true),
+               "late upload bypassed the full private queue");
+    handshake(input(MARKER, 5, false));
+    for (unsigned i = 0; i < 4; ++i)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(lengths[0] == 2 && memcmp(output[0], "QX", 2) == 0, "parked byte displaced accepted input");
+    teardown();
+    setup();
+    pending = twfTrackAcquired(sbufCreateWithPadding(MAX_CHARGE - 64, 64));
+    sbufSetLength(pending, 1);
+    upstream(pending);
+    twfRequire(! lineIsAlive(main_line) && ! finishes[1], "oversized first charge completed normally");
     teardown();
 #endif
     for (unsigned direction = 0; direction < 2; ++direction)

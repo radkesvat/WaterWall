@@ -13,7 +13,7 @@ void ctpTunnelUpstreamResume(tunnel_t *t, line_t *l)
 
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->tunnel == NULL || ! ls->read_paused)
+    if (! ls->read_paused)
     {
         return;
     }

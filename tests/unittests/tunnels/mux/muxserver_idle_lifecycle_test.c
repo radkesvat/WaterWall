@@ -32,6 +32,7 @@ typedef struct muxserver_idle_fixture_s
     uint8_t          capture[8U * kMuxFrameLength];
     mux_cid_t        reentrant_cid;
     uintptr_t        expired_address;
+    unsigned         aborts;
     bool             reenter_on_close;
 } muxserver_idle_fixture_t;
 
@@ -86,9 +87,17 @@ static void closeIdleParent(muxserver_idle_fixture_t *fixture)
     if (fixture->parent_l == NULL)
         return;
     if (lineCanStartWork(fixture->parent_l, fixture->prev))
-        tunnelCloseFrom(fixture->prev, fixture->parent_l, NULL);
+        tunnelCloseFrom(fixture->prev, fixture->parent_l);
     twfReleaseObservedLine(fixture->parent_l);
     fixture->parent_l = NULL;
+}
+
+static void serviceCleanup(tunnel_t *next, line_t *line, line_cleanup_reason_t reason)
+{
+    discard line;
+    twfRequire(g_idle_fixture->next == next, "cleanup ran on the wrong service");
+    if (reason == kLineCleanupAbort)
+        ++g_idle_fixture->aborts;
 }
 
 static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
@@ -125,6 +134,7 @@ static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
+    fixture->next->onLineCleanup = serviceCleanup;
     muxserverTestBind(fixture->mux);
     fixture->chain = twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->mux, fixture->next}, 3, false);
     startIdleParent(fixture);
@@ -222,9 +232,10 @@ static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool two_opens)
     wloopBeginQuiesce(fixture.env.loop);
     muxserverTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     requireOpenInventory(&fixture, 0);
-    twfRequire(ts->worker_states[0].child_idle_table == NULL && wloopNTimers(fixture.env.loop) == 0,
+    twfRequire(ts->worker_states[0].child_idle_table == NULL && twfComponentTimers(fixture.env.loop) == 0,
                "owner Stop left an armed child table after closure");
-    twfRequireEqualU32(fixture.trace.next_finish, live_children, "owner Stop lost or duplicated child Finish");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "owner Stop reported successful child Finish");
+    twfRequireEqualU32(fixture.aborts, live_children, "owner Stop lost or duplicated child Abort");
     lineUnref(parent);
     idleFixtureTeardown(&fixture);
 }
@@ -298,6 +309,7 @@ static void caseDrainCallbackSkipsSecondRemoval(void)
     sendFrame(&fixture, 303, kMuxFlagOpen, 0, 0);
     muxserver_tstate_t *ts    = tunnelGetState(fixture.mux);
     local_idle_table_t *table = ts->worker_states[0].child_idle_table;
+    muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
     localidletableDrainItems(table);
     twfRequireEqualU32(fixture.trace.prev_payload, 0, "idle drain manufactured a Close frame");
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
@@ -306,6 +318,69 @@ static void caseDrainCallbackSkipsSecondRemoval(void)
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "idle drain retained its reservation");
     idleFixtureTeardown(&fixture);
+}
+
+static void casePartialBodyIdle(bool streaming, bool expire)
+{
+    twfSetCase("revisiting a partial service body cannot count the same bytes as fresh activity");
+    muxserver_idle_fixture_t f;
+    idleFixtureSetup(&f);
+    sendFrame(&f, 501, kMuxFlagOpen, 0, 0);
+    muxserver_lstate_t *child = findChild(&f, 501);
+    local_idle_table_t *table = child->child_idle_item->table;
+    if (streaming)
+    {
+        sendFrame(&f, 501, kMuxFlagData, 1, 'a');
+        tunnelBlockUpstreamPayload(f.next, child->l);
+    }
+    sbuf_t *prefix = bufferpoolGetSmallBuffer(f.env.pool);
+    sbufSetLength(prefix, kMuxFrameLength + 1);
+    writeFrameHeader(sbufGetMutablePtr(prefix), 2, kMuxFlagData, 501);
+    sbufGetMutablePtr(prefix)[kMuxFrameLength] = 'x';
+    tunnelNextUpstreamPayload(f.prev, f.parent_l, prefix);
+    muxTestSettle();
+    const uint64_t deadline = localidletableTestGetDeadline(child->child_idle_item);
+    twfRequire(child->child_has_payload_activity && f.trace.next_payload == (unsigned) streaming,
+               "a retained service prefix needs an active timer and cannot be delivered yet");
+    localidletableTestSetNowMS(table, deadline - 1U);
+    if (! streaming)
+        tunnelBlockUpstreamPayload(f.next, child->l);
+    muxTestSettle();
+    tunnelUnblockUpstreamPayload(f.next, child->l);
+    muxTestSettle();
+    twfRequire(localidletableTestGetDeadline(child->child_idle_item) == deadline &&
+                   f.trace.next_payload == (streaming ? 2U : 0U),
+               "a gate change refreshed idle, withheld a ready prefix or split a first frame");
+    if (expire)
+    {
+        line_t *service = child->l;
+        lineRef(service);
+        localidletableTestSetNowMS(table, deadline);
+        localidletableTestRunExpiry(table);
+        muxTestSettle();
+        twfRequire(! lineIsAlive(service) && service->aborting && ! f.trace.next_finish && f.trace.prev_payload == 1 &&
+                       findChild(&f, 501) == NULL && lineCanStartWork(f.parent_l, f.mux),
+                   "idle expiry during Data reported a successful ending or lost the carrier");
+        twfReleaseObservedLine(service);
+    }
+    sbuf_t *tail = bufferpoolGetSmallBuffer(f.env.pool);
+    sbufSetLength(tail, 1);
+    sbufWriteUI8(tail, 'y');
+    tunnelNextUpstreamPayload(f.prev, f.parent_l, tail);
+    muxTestSettle();
+    if (expire)
+    {
+        sendFrame(&f, 502, kMuxFlagOpen, 0, 0);
+        sendFrame(&f, 502, kMuxFlagData, 1, 'z');
+        twfRequire(findChild(&f, 502) != NULL && f.trace.next_payload == (streaming ? 3U : 1U) &&
+                       f.trace.next_payload_bytes == (streaming ? 3U : 1U),
+                   "the parser replayed the expired suffix or lost the next child's frame");
+    }
+    else
+        twfRequire(localidletableTestGetDeadline(child->child_idle_item) > deadline &&
+                       f.trace.next_payload == (streaming ? 3U : 1U) && f.trace.next_payload_bytes == 2U + streaming,
+                   "an actual suffix failed to refresh idle or deliver the complete frame");
+    idleFixtureTeardown(&f);
 }
 
 static void caseIdleActivityAndSiblingIsolation(void)
@@ -394,7 +469,9 @@ static void caseDetachedActualIdleExpirySendsNoParentClose(void)
     idleFixtureSetup(&fixture);
     sendFrame(&fixture, 601, kMuxFlagOpen, 0, 0);
     muxserver_lstate_t *child_ls = findChild(&fixture, 601);
-    child_ls->paused             = true;
+    line_t             *service  = child_ls->l;
+    lineRef(service);
+    tunnelBlockUpstreamPayload(fixture.next, service);
     sendFrame(&fixture, 601, kMuxFlagData, 1, 0x61);
     muxserver_tstate_t *ts       = tunnelGetState(fixture.mux);
     local_idle_table_t *table    = ts->worker_states[0].child_idle_table;
@@ -402,19 +479,21 @@ static void caseDetachedActualIdleExpirySendsNoParentClose(void)
 
     closeIdleParent(&fixture);
     twfRequireEqualU32(
-        ts->worker_states[0].detached_registry.count, 1, "parent loss did not retain the live detached child");
+        ts->worker_states[0].reactive.blocked_count, 1, "parent loss did not retain the live detached child");
     const uint32_t parent_payloads = fixture.trace.prev_payload;
 
     localidletableTestSetNowMS(table, deadline);
     localidletableTestRunExpiry(table);
     twfRequireEqualU32(
-        ts->worker_states[0].detached_registry.count, 0, "detached idle expiry retained the child inventory");
+        ts->worker_states[0].reactive.detached_count, 0, "detached idle expiry retained the child inventory");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        0,
                        "detached idle expiry retained the aggregate reservation");
     twfRequireEqualU32(
         fixture.trace.prev_payload, parent_payloads, "detached idle expiry emitted Close toward a missing parent");
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "detached idle expiry did not finish its still-live next side");
+    twfRequire(! fixture.trace.next_finish && fixture.aborts == 1 && ! lineIsAlive(service),
+               "idle expiry reported successful delivery of blocked Data");
+    twfRequireOwnedLineReclaimed(service, "detached expiry");
     idleFixtureTeardown(&fixture);
 }
 
@@ -476,13 +555,14 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
     twfRequireEqualU32(fixture.trace.len, 0, "quiesced payload emitted MUX callbacks");
     twfRequire(! child->child_has_payload_activity && ! child->child_flow.peer_flow_paused && child->paused == paused,
                "quiesced payload refreshed idle or flow-control state");
-    twfRequire(bufferqueueGetCharge(&child->pending_child_data) == 0 &&
-                   bufferbudgetGetUsage(&child->parent->parent_state->child_queue_budget).charge == 0 &&
-                   bufferqueueGetEntryCount(&child->pending_child_data) == 0,
+    twfRequire(lineQueuedCost(child->l, true).charge == 0 &&
+                   muxChildQueueUsage(child->parent->parent_state).charge == 0 &&
+                   lineQueuedPayloadCount(child->l, true) == 0,
                "quiesced payload retained child buffers or charge");
     twfRequire(child->parent->children_count == 1 && splicestreamLength(child->parent->parent_state->read_stream) == 0,
                "quiesced payload admitted another child or retained input bytes");
-    twfRequireNoLeakedBuffers();
+    twfRequire(lineQueuedPayloadCount(child->l, false) == ! parent_input,
+               "final writer did not stay in WW until owner cleanup");
     idleFixtureTeardown(&fixture);
 }
 
@@ -491,13 +571,12 @@ static bool    g_shutdown_parent;
 
 static void shutdownParent(tunnel_t *prev, line_t *parent)
 {
-    tunnelCloseFrom(prev, parent, NULL);
+    tunnelCloseFrom(prev, parent);
 }
 
-static void shutdownChildFinish(tunnel_t *t, line_t *child_l)
+static void shutdownChildCleanup(tunnel_t *t, line_t *child_l, line_cleanup_reason_t reason)
 {
-    twfNextFinish(t, child_l);
-    twfRequireLineStateZeroed(child_l, g_idle_fixture->mux, "child Finish observed live MUX state");
+    serviceCleanup(t, child_l, reason);
     if (g_shutdown_parent)
     {
         g_shutdown_parent = false;
@@ -510,7 +589,7 @@ static void shutdownChildFinish(tunnel_t *t, line_t *child_l)
         g_shutdown_sibling = NULL;
         if (sibling != child_l && lineIsAlive(sibling))
         {
-            tunnelCloseFrom(t, sibling, NULL);
+            tunnelCloseFrom(t, sibling);
         }
     }
 }
@@ -528,7 +607,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         muxserver_lstate_t *child = findChild(&fixture, 700 + i);
         children[i]               = child->l;
         lineRef(children[i]);
-        child->paused = true;
+        tunnelBlockUpstreamPayload(fixture.next, child->l);
         if (i != 1)
         {
             sendFrame(&fixture, 700 + i, kMuxFlagData, i == 2 ? 0 : 1, 0x71);
@@ -539,9 +618,9 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
             startIdleParent(&fixture);
         }
     }
-    twfRequireEqualU32(ts->worker_states[0].detached_registry.count, 1, "mixed fixture lost detached child");
+    twfRequireEqualU32(ts->worker_states[0].reactive.blocked_count, 1, "mixed fixture lost detached child");
     memoryZero(&fixture.trace, sizeof(fixture.trace));
-    fixture.next->fnFinishU = shutdownChildFinish;
+    fixture.next->onLineCleanup = shutdownChildCleanup;
     fixture.prev->fnPauseD = shutdownParent;
     muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
     tunnelPrevDownstreamResume(fixture.next, children[0]);
@@ -552,7 +631,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     }
     if (order == 2)
     {
-        tunnelCloseFrom(fixture.next, children[2], NULL);
+        tunnelCloseFrom(fixture.next, children[2]);
     }
     if (reentrant == 1)
     {
@@ -571,6 +650,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     twfRequire(ts->worker_states[0].detached_registry.head == NULL &&
                    bufferbudgetGetUsage(&ts->worker_states[0].detached_registry.queue_budget).charge == 0,
                "worker drain retained detached accounting");
+    twfRequire(! g_shutdown_sibling, "sibling shutdown cleanup did not run");
     if (reentrant == 2)
     {
         twfRequire(! lineIsAlive(fixture.parent_l), "owner did not close the carrier");
@@ -581,14 +661,13 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         muxserver_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
         twfRequire(lineIsAlive(fixture.parent_l) && parent->l == fixture.parent_l,
                    "MUX destroyed borrowed parent or its state before owner Finish");
-        twfRequire(parent->children_count == 0 &&
-                       bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == 0 &&
+        twfRequire(parent->children_count == 0 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
                        mux_child_map_t_size(&parent->parent_state->child_map) == 0,
                    "worker drain retained parent membership or charge");
     }
-    twfRequireEqualU32(fixture.trace.next_finish,
-                       (order == 2 || reentrant == 1) ? 3 : 4,
-                       "shutdown reflected or repeated child Finish");
+    muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "shutdown reported a successful child Finish");
+    twfRequireEqualU32(fixture.aborts, order == 2 ? 3 : 4, "shutdown lost or repeated child Abort");
     for (uint32_t i = 0; i < fixture.trace.len; ++i)
     {
         twfRequire(fixture.trace.seq[i] == 'F', "shutdown emitted payload/control/flow or reflected parent Finish");
@@ -633,9 +712,10 @@ static void caseWorkerDrainIsLocal(void)
     tunnel_t *prev = twfCreatePrevTunnel(&trace);
     tunnelBind(prev, mux);
     tunnelBind(mux, next);
-    muxserverTestBind(mux);
     muxserver_tstate_t *ts            = tunnelGetState(mux);
     ts->workers_count                 = 2;
+    ts->limits                        = muxGetDefaultLimits(kRamProfileM1Memory, false);
+    muxserverTestBind(mux);
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
         bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
@@ -660,8 +740,8 @@ static void caseWorkerDrainIsLocal(void)
         twfRequire(muxserverTryReserveLiveChildSlot(ts, 2), "failed to reserve multi-worker child");
         child->child_slot_reserved = true;
         twfRequire(muxserverEnsureChildIdleTable(mux, child->l), "failed to create the worker's child idle table");
-        muxserverArmChildIdle(mux, child);
-        muxJoinConnection(parent, child);
+        twfRequire(muxserverArmChildIdle(mux, child), "failed to register child idle timeout");
+        twfRequire(muxJoinConnection(parent, child), "failed to attach the child receive direction");
         tunnelNextUpstreamInit(mux, children[wid]);
     }
     testWorkerBindWID(0);
@@ -676,8 +756,10 @@ static void caseWorkerDrainIsLocal(void)
         muxserverTunnelOnWorkerStop(mux, wid, wwLifecycleProcessShutdown());
         twfRequire(! lineIsAlive(children[wid]), "worker drain retained a child");
         twfReleaseObservedLine(children[wid]);
-        tunnelCloseFrom(prev, parents[wid], NULL);
+        tunnelCloseFrom(prev, parents[wid]);
         twfReleaseObservedLine(parents[wid]);
+        tunnelDispatchQuiesce(&workers[wid]);
+        tunnelDispatchDrain(&workers[wid]);
     }
     testWorkerBindWID(0);
     twfChainDestroy(chain);
@@ -716,6 +798,10 @@ int main(void)
     caseShutdownFullInventory(2, false);
     caseNaturalExpiryDetachesBeforeAddressReuse();
     caseDrainCallbackSkipsSecondRemoval();
+    casePartialBodyIdle(false, false);
+    casePartialBodyIdle(true, false);
+    casePartialBodyIdle(false, true);
+    casePartialBodyIdle(true, true);
     caseIdleActivityAndSiblingIsolation();
     caseOutgoingDataIndependentlyPromotes();
     caseDetachedActualIdleExpirySendsNoParentClose();

@@ -67,7 +67,10 @@ if(TARGET UdpListener)
   target_link_options(udplistener_dynamic_endpoint_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
   if(LINUX)
     target_link_options(udplistener_dynamic_endpoint_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer"
-      "-Wl,--wrap=udppayloadDestroy")
+      "-Wl,--wrap=udppayloadDestroy" "-Wl,--wrap=boundUdpSocketCreate")
+    waterwall_register_native_test(waterwall.udplistener_activity_unit
+      udplistener_dynamic_endpoint_test "unit;tunnels;udplistener;udp;activity;lifetime;tsan"
+      ARGUMENTS --activity AGGREGATE waterwall_unit_tests)
   endif()
   target_link_libraries(udplistener_dynamic_endpoint_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
@@ -85,7 +88,11 @@ if(TARGET UdpConnector)
   target_link_options(udpconnector_socket_pool_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
   if(LINUX)
     target_link_options(udpconnector_socket_pool_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer" "-Wl,--wrap=wtimerAdd")
-    target_link_options(udpconnector_socket_pool_test PRIVATE "-Wl,--wrap=wioWriteDatagram")
+    target_link_options(udpconnector_socket_pool_test PRIVATE "-Wl,--wrap=wioWriteDatagramChecked"
+      "-Wl,--wrap=socket" "-Wl,--wrap=bind" "-Wl,--wrap=wioGet")
+    waterwall_register_native_test(waterwall.udpconnector_activity_unit
+      udpconnector_socket_pool_test "unit;tunnels;udpconnector;udp;activity;lifetime;tsan"
+      ARGUMENTS --activity AGGREGATE waterwall_unit_tests)
   endif()
   target_link_libraries(udpconnector_socket_pool_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(

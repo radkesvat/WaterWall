@@ -156,7 +156,7 @@ static bool validateResponseMethod(const httpclient_tstate_t *ts)
         return false;
     }
     /* Direct HTTP/2 and h2c both send :path and :scheme, which ordinary CONNECT forbids. */
-    if (method == kHttpConnect && httpclientUsesOwnedCarrier(ts))
+    if (method == kHttpConnect && httpclientUsesHttp2(ts))
     {
         LOGF("JSON Error: HttpClient->settings->method cannot be CONNECT for HTTP/2 body transport. "
              "Use POST or set http-version to 1");
@@ -276,8 +276,8 @@ bool httpclientParseSettings(httpclient_tstate_t *ts, const cJSON *settings)
 
     if (! httpParseVersion(settings, "HttpClient", kHttpVersionModeHttp2, &ts->version_mode) ||
         ! httpParseHttp1Mode(settings, "HttpClient", &ts->h1_transport_mode) ||
-        ! httpParseDrainTimeout(settings, "HttpClient", &ts->close_drain_timeout_ms) ||
-        ! parseRequiredFields(ts, settings) || ! parseAuthority(ts, settings) ||
+        ! httpCheckCloseSettings(settings, "HttpClient") || ! parseRequiredFields(ts, settings) ||
+        ! parseAuthority(ts, settings) ||
         ! h2ParseLimits(
             settings, "HttpClient", &ts->h2_limits, kHttpClientHttp2StreamWindow, kHttpClientHttp2ConnectionWindow))
     {

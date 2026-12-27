@@ -270,11 +270,13 @@ See [DomainResolver](../../WaterWall-Docs/docs/02-noderefs/DomainResolver.mdx) f
   UDP adapter when direct packet-line routing semantics are required.
 - Downstream `est` is triggered after the local UDP path is ready.
 
-Queue admission publishes the buffer, accounting and Pause latch before notifying
-the producer, preserving FIFO under reentrant callbacks. Retention has separate
-16 MiB ceilings for logical bytes and buffer-capacity charge (including sbuf,
-padding and alignment); equality is accepted. Pressure starts when either measure
-reaches 1 KiB. Empty queued buffers consume capacity charge.
+At 1 KiB of retained payload or charge, the connector blocks its input
+before sending Pause. Later datagrams wait in WaterWall with their own
+routes. When the DNS queues empty, reopen input for replay. Resume the
+producer only on an open edge after the earlier input settles. A new
+lookup can renew the hold. The private queues accept an exact fit at
+16 MiB of payload and 16 MiB of storage charge, including padding and
+alignment. Even an empty buffer consumes charge.
 All packet-destination DNS queues on a line share this budget. The embedded
 resolver owns application payload queued during initialization. Overflow finishes
 only that association; other associations sharing its socket remain usable. Datagram socket writes retain the existing send/drop policy
@@ -388,8 +390,12 @@ If a datagram arrives while reads are paused:
 
 #### Idle timeout behavior
 
-Continuing traffic extends the idle deadline. On expiry the connector
-initiates close on its own slot. The previous node receives Finish.
+Each association starts with a 30-second timeout. A complete accepted
+reply or successful send extends it to 300 seconds from activity. A
+valid empty datagram counts. A paused receive, a failed socket send or
+a datagram waiting for DNS cannot refresh it. Expiry closes that line
+and can abort a blocked exchange. Other peers on the shared socket
+retain their own deadlines.
 If worker shutdown prevents registration of the first idle entry, the
 line closes before acquiring a socket binding.
 

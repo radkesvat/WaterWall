@@ -143,7 +143,7 @@ from 0 through 65,535 bytes. The outbound datagram limit is 65,505 bytes.
 
 Retained buffer charge is capped at 4 MiB, with beneficial compaction attempted after complete frames drain.
 The worker queues later input in order and transfers each buffer to the decoder
-on its turn. The decoder requests closure if it cannot retain the incomplete frame. The parser never discards arbitrary stream bytes to continue.
+on its turn. The decoder aborts the line if it cannot retain an incomplete frame. The parser never discards arbitrary stream bytes to continue.
 
 #### Lifecycle behavior
 
@@ -152,8 +152,9 @@ offer closes the line before the next hop opens. On acceptance the node
 initializes its framing state, publishes UDP and forwards `Init`. Data can flow
 before `Est`. The node forwards `Est`, `Pause` and `Resume`, including repeats.
 
-When either side sends Finish, the node destroys its own framing state and forwards Finish away from the
-sender. It borrows the normal line and does not call `lineReleaseUnregistered()`.
+The node borrows its normal line. An upstream `Finish` with a partial
+header or datagram aborts that line. WaterWall propagates clean `Finish`
+in the incoming direction. Registered cleanup releases framing state once.
 
 ### Splice Support
 

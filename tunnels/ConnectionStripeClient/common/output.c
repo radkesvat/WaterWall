@@ -10,14 +10,14 @@ static void connectionstripeclientEstablishBorrowed(tunnel_t *t, line_t *line)
     tunnelPrevDownstreamEst(t, line);
 }
 
-static void connectionstripeclientSendTransport(tunnel_t *t, line_t *line, sbuf_t *buf)
+static bool connectionstripeclientSendTransport(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    tunnelNextUpstreamPayload(t, line, buf);
+    return tunnelSubmitPayload(t, line, true, buf, NULL, NULL) != kTunnelPayloadRefused;
 }
 
-static void connectionstripeclientSendApplication(tunnel_t *t, line_t *line, sbuf_t *buf)
+static bool connectionstripeclientSendApplication(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    tunnelPrevDownstreamPayload(t, line, buf);
+    return tunnelSubmitPayload(t, line, false, buf, NULL, NULL) != kTunnelPayloadRefused;
 }
 
 static void connectionstripeclientPauseApplication(tunnel_t *t, line_t *line)

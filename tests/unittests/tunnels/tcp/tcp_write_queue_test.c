@@ -21,8 +21,16 @@ static unsigned         closes;
 static size_t           first_send;
 
 int     __wrap_connect(int fd, const struct sockaddr *address, socklen_t address_len);
-ssize_t __real_send(int fd, const void *buf, size_t length, int flags);
+int     __wrap_getpeername(int fd, struct sockaddr *peer_addr, socklen_t *length);
 ssize_t __wrap_send(int fd, const void *buf, size_t length, int flags);
+
+int __wrap_getpeername(int fd, struct sockaddr *peer_addr, socklen_t *length)
+{
+    twfRequire(fd == connecting_fd && *length >= sizeof(sa_family_t), "unexpected peer query");
+    peer_addr->sa_family = AF_UNIX;
+    *length              = sizeof(sa_family_t);
+    return 0;
+}
 
 int __wrap_connect(int fd, const struct sockaddr *address, socklen_t address_len)
 {
@@ -44,18 +52,15 @@ ssize_t __wrap_send(int fd, const void *buf, size_t length, int flags)
         length     = min(length, first_send);
         first_send = 0;
     }
-    return __real_send(fd, buf, length, flags);
+    discard flags;
+    twfRequire(fd == connecting_fd, "unexpected FIFO descriptor");
+    return write(fd, buf, length);
 }
 
 static void connected(wio_t *io)
 {
     twfRequire(wioIsConnected(io) && io->connect_timer == NULL && connects++ == 0,
                "WIO did not publish connect once or retained the dial deadline");
-}
-
-static void complete(wio_t *io)
-{
-    discard io;
 }
 
 static void closed(wio_t *io)
@@ -118,7 +123,7 @@ static void testConnectOutput(bool immediate_success, bool cancel)
     sbufSetLength(a, 1);
     sbufWrite(a, "A", 1);
     const size_t a_charge = sbufGetQueueCharge(a);
-    twfRequire(wioTryWriteTcp(io, a) == 0 && ! tcpAdapterPauseWrite(io, false, complete),
+    twfRequire(wioTryWriteTcp(io, a) == 0 && ! tcpAdapterWriteNeedsBlock(io, false),
                "one pooled byte was sent or paused while connecting");
 #if WW_HAVE_SPLICE
     sbuf_t *b = bufferpoolGetSpliceBuffer(env.pool);
@@ -154,18 +159,18 @@ static void testThresholds(void)
     wio_t       *io     = openSocket(false);
     sbuf_t      *a      = makeBuffer(3000, 3000, 'A');
     const size_t charge = sbufGetQueueCharge(a);
-    twfRequire(wioTryWriteTcp(io, a) == 0 && ! tcpAdapterPauseWrite(io, false, complete),
+    twfRequire(wioTryWriteTcp(io, a) == 0 && ! tcpAdapterWriteNeedsBlock(io, false),
                "sub-threshold connecting write triggered Pause");
     first_send = 1000;
     discard wloopProcessEvents(env.loop, 0);
     requireUsage(io, 2000, charge, 1);
-    twfRequire(wioTryWriteTcp(io, makeBuffer(2095, 2095, 'B')) == 0 && ! tcpAdapterPauseWrite(io, false, complete),
+    twfRequire(wioTryWriteTcp(io, makeBuffer(2095, 2095, 'B')) == 0 && ! tcpAdapterWriteNeedsBlock(io, false),
                "watermark counted already-written bytes");
-    twfRequire(wioTryWriteTcp(io, makeBuffer(1, 1, 'C')) == 0 && tcpAdapterPauseWrite(io, false, complete) &&
-                   ! tcpAdapterPauseWrite(io, false, complete) && ! tcpAdapterResumeWrite(io),
+    twfRequire(wioTryWriteTcp(io, makeBuffer(1, 1, 'C')) == 0 && tcpAdapterWriteNeedsBlock(io, false) &&
+                   ! wioCheckWriteComplete(io),
                "write pressure missed the exact watermark or released prematurely");
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(tcpAdapterResumeWrite(io) && ! tcpAdapterResumeWrite(io), "expected exactly one Resume");
+    twfRequire(! tcpAdapterWriteNeedsBlock(io, false), "empty socket still requests pressure");
     char wire[5096];
     twfRequire(recv(peer, wire, sizeof(wire), MSG_DONTWAIT) == sizeof(wire) && wire[2999] == 'A' && wire[3000] == 'B' &&
                    wire[5095] == 'C',
@@ -176,13 +181,13 @@ static void testThresholds(void)
     io                  = openSocket(false);
     sbuf_t      *b      = makeBuffer(1, 1, 'B');
     const size_t a_size = kTcpWritePauseCharge - sbufGetQueueCharge(b) - sizeof(sbuf_t) - kSbufAllocationAlignment;
-    twfRequire(wioTryWriteTcp(io, makeBuffer(a_size, 1, 'A')) == 0 && ! tcpAdapterPauseWrite(io, false, complete),
+    twfRequire(wioTryWriteTcp(io, makeBuffer(a_size, 1, 'A')) == 0 && ! tcpAdapterWriteNeedsBlock(io, false),
                "capacity below the watermark triggered Pause");
-    twfRequire(wioTryWriteTcp(io, b) == 0 && tcpAdapterPauseWrite(io, false, complete),
+    twfRequire(wioTryWriteTcp(io, b) == 0 && tcpAdapterWriteNeedsBlock(io, false),
                "capacity watermark did not trigger Pause");
     requireUsage(io, 2, kTcpWritePauseCharge, 2);
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(tcpAdapterResumeWrite(io), "capacity hold survived the last write");
+    twfRequire(! tcpAdapterWriteNeedsBlock(io, false), "capacity hold survived the last write");
     cleanup(io);
 }
 
@@ -203,6 +208,36 @@ static void testLimitAndEmpty(void)
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(wioTryWriteTcp(io, makeBuffer(MAX_WRITE_BUFSIZE, 0, 0)) == kWioWriteOverflow,
                "oversized direct empty buffer bypassed admission");
+    cleanup(io);
+}
+
+static void testActiveWriteLimit(bool overflow)
+{
+    twfSetCase("active write retains its full charge across partial sends and FIFO overflow");
+    wio_t       *io = openSocket(false);
+    discard      wloopProcessEvents(env.loop, 0);
+    sbuf_t      *first         = makeBuffer(MAX_WRITE_BUFSIZE / 2, 3, 'A');
+    const size_t active_charge = sbufGetQueueCharge(first);
+    first_send                 = 1;
+    twfRequire(wioTryWriteTcp(io, first) == 1, "failed to force a short direct write");
+    requireUsage(io, 2, active_charge, 1);
+    const size_t rest = MAX_WRITE_BUFSIZE - active_charge - sizeof(sbuf_t) - kSbufAllocationAlignment;
+    twfRequire(wioTryWriteTcp(io, makeBuffer(rest, 2, 'B')) == 0, "exact active plus queued fit was refused");
+    requireUsage(io, 4, MAX_WRITE_BUFSIZE, 2);
+    first_send = 1;
+    discard wloopProcessEvents(env.loop, 0);
+    requireUsage(io, 3, MAX_WRITE_BUFSIZE, 2);
+    if (overflow)
+    {
+        twfRequire(wioTryWriteTcp(io, makeBuffer(0, 0, 0)) == kWioWriteOverflow, "overflow accepted another entry");
+        requireUsage(io, 1, active_charge, 1);
+    }
+    discard      wloopProcessEvents(env.loop, 0);
+    char         wire[5];
+    const size_t expected = overflow ? 3 : 5;
+    twfRequire(recv(peer, wire, sizeof(wire), MSG_DONTWAIT) == (ssize_t) expected &&
+                   memoryEqual(wire, "AAABB", expected),
+               "partial sends changed the surviving output");
     cleanup(io);
 }
 
@@ -273,6 +308,8 @@ int main(void)
     }
     testThresholds();
     testLimitAndEmpty();
+    testActiveWriteLimit(false);
+    testActiveWriteLimit(true);
     testWrappedGrowth();
     testBoundedConnectDrain(false);
     testBoundedConnectDrain(true);

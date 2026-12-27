@@ -7,21 +7,24 @@ void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
     connectionfisherclient_lstate_t *ls = lineGetState(l, t);
 
     assert(ls->role == kConnectionFisherClientRoleMain);
-    if (ls->link == NULL)
+    if (ls->open_child_count == 0)
     {
-        /* Earlier input can reach the main after the winner detached. */
+        /* A competing loss has withdrawn the last candidate. */
         lineReuseBuffer(l, buf);
         return;
     }
     if (ls->selected_child != NULL && ! ls->pause_sent_to_prev)
     {
-        tunnelNextUpstreamPayload(t, ls->selected_child, buf);
+        if (tunnelSubmitPayload(t, ls->selected_child, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+            tunnelFailLine(t, l);
         return;
     }
 
     if (UNLIKELY(sbufGetLength(buf) == 0))
     {
         lineReuseBuffer(l, buf);
+        if (ls->selected_child != NULL)
+            connectionfisherclientScheduleUploadDrain(lineGetState(ls->selected_child, t));
         return;
     }
     if (UNLIKELY(sbufGetLength(buf) > kConnectionFisherMaxPendingUpBytes - bufferqueueGetLength(&ls->pending_up) ||
@@ -48,7 +51,7 @@ void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
              incoming_charge,
              (unsigned) kConnectionFisherMaxPendingCharge);
         lineReuseBuffer(l, buf);
-        connectionfisherclientCloseMainLine(t, l);
+        tunnelFailLine(t, l);
         return;
     }
     connectionfisherclientPauseMain(t, l);

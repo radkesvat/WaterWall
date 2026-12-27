@@ -21,7 +21,6 @@ add_library(VmessServer STATIC
     upstream/pause.c
     upstream/resume.c
     downstream/est.c
-    downstream/fin.c
     downstream/payload.c
     downstream/pause.c
     downstream/resume.c

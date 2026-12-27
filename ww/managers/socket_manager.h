@@ -230,5 +230,15 @@ void socketManagerBuildRedirectCommand(char *out, size_t out_len, const char *to
  */
 void postUdpWrite(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr);
 
-// Reply from the line's local address on the original listener socket.
-void postUdpWriteFrom(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr, sockaddr_u local_addr);
+// An optional receipt for a complete datagram. The socket owner pins the
+// exact allocation during handoff. Only a live origin slot receives success,
+// on its worker, with the original send time. Refusal and loss settle silently.
+typedef struct udp_write_receipt_s
+{
+    tunnel_t *owner;
+    line_t   *line;
+    void (*sent)(tunnel_t *owner, line_t *line, uint64_t sent_ms);
+} udp_write_receipt_t;
+
+void postUdpWriteFrom(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr, sockaddr_u local_addr,
+                      udp_write_receipt_t receipt);

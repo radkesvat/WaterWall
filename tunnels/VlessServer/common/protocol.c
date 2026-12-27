@@ -67,13 +67,13 @@ static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_cont
     if (! bufferreaderMoveToQueue(&ls->reader, &ls->pending_up, false) ||
         ! bufferqueueTryAttachBudget(&ls->pending_up, &ls->upstream_budget))
     {
-        vlessserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     /* TCP selection and its retained tail belong to the same input frame. */
     ls->phase = kVlessServerPhaseTcp;
     tunnelNextUpstreamInit(t, l);
-    if (ls->response_paused)
+    if (ls->response_paused && tunnelCanSend(t, l, false))
         tunnelNextUpstreamPause(t, l);
     sbuf_t *out;
     while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
@@ -133,6 +133,6 @@ bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_
     return ok;
 
 malformed:
-    vlessserverCloseLineBidirectional(t, l);
+    tunnelCloseFrom(t, l);
     return false;
 }

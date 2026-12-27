@@ -8,6 +8,12 @@ if(TARGET ww)
   add_waterwall_unit_test(waterwall.restricted_config_unit restricted_config_test "unit;configuration;security;portable")
 endif()
 
+# Exercise the standalone launcher parser and the runtime against the
+# same input. The two builds intentionally have different profile values.
+add_library(core_configuration_preflight OBJECT EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/core/core_settings.c)
+target_include_directories(core_configuration_preflight PRIVATE ${CMAKE_SOURCE_DIR}/ww ${CMAKE_SOURCE_DIR}/ww/vendor/cjson)
+target_compile_definitions(core_configuration_preflight PRIVATE WATERWALL_CORE_SETTINGS_PREFLIGHT=1 CJSON_HIDE_SYMBOLS)
+
 waterwall_add_native_executable(core_configuration_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/core/core_configuration_test.c
   ${CMAKE_SOURCE_DIR}/core/core_settings.c
   ${CMAKE_SOURCE_DIR}/core/imported_tunnels.c
@@ -15,7 +21,7 @@ waterwall_add_native_executable(core_configuration_test SUPPORT SOURCES ${WATERW
   ${CMAKE_SOURCE_DIR}/core/os_helpers.c
   ${CMAKE_SOURCE_DIR}/core/startup_options.c)
 target_include_directories(core_configuration_test PRIVATE ${CMAKE_SOURCE_DIR}/core)
-target_link_libraries(core_configuration_test PRIVATE ww)
+target_link_libraries(core_configuration_test PRIVATE core_configuration_preflight ww)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(core_configuration_test PRIVATE "LINKER:--wrap=get_nprocs" "LINKER:--wrap=sysconf")
 endif()

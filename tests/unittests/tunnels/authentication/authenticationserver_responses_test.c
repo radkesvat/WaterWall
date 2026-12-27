@@ -3,6 +3,7 @@
 #include "../../../../tunnels/Internals/AuthenticationCommon/stream.h"
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/structure.h"
+#include "fixtures/controlled_clock.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
@@ -218,7 +219,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     {
         close_once = false;
         ++closes;
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
     --depth;
 }
@@ -239,7 +240,7 @@ static authenticationserver_lstate_t *setupPath(tunnel_t *middle)
     server->fnPayloadU = authenticationserverTunnelUpstreamPayload;
     server->fnPauseU   = authenticationserverTunnelUpstreamPause;
     server->fnResumeU  = authenticationserverTunnelUpstreamResume;
-    server->fnFinishU  = authenticationserverTunnelUpstreamFinish;
+    server->onLineCleanup = authenticationserverReleaseLine;
     server->fnInitU    = authenticationserverTunnelUpstreamInit;
     owner->fnEstD      = ready;
     if (middle)
@@ -272,7 +273,7 @@ static authenticationserver_lstate_t *setup(void)
 static void teardown(void)
 {
     if (lineIsAlive(line))
-        tunnelCloseFrom(owner, line, NULL);
+        tunnelCloseFrom(owner, line);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     authenticationserver_tstate_t *ts = tunnelGetState(server);
@@ -574,16 +575,63 @@ static void testResumeWake(bool refuse)
     tunnelNextUpstreamResume(owner, line);
     if (refuse)
     {
-        twfRequire(! lineIsAlive(line) && callbacks == 0 && closes == 1, "refused response wake left an open endpoint");
+        twfRequire(! wloopDeferPending(&ls->response_wake), "Resume scheduled a response during quiescence");
+        tunnelDispatchQuiesce(&env.worker);
+        tunnelFailLine(owner, line);
+        tunnelDispatchDrain(&env.worker);
+        twfRequire(! lineIsAlive(line) && line->aborting && callbacks == 0 && closes == 0,
+                   "refused response wake left an open endpoint");
     }
     else
     {
         twfRequire(wloopDeferPending(&ls->response_wake), "Resume did not defer the queued reply");
-        tunnelCloseFrom(owner, line, NULL);
+        tunnelCloseFrom(owner, line);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(! lineIsAlive(line) && callbacks == 0 && closes == 0, "Finish did not cancel the response wake");
     }
     teardown();
+}
+
+static void expireBeforeResponse(void *context)
+{
+    line_t *closing = context;
+    twfSetTimeMS(closing->close_deadline_ms);
+}
+
+static void testExpiredResponseWake(void)
+{
+    twfSetTimeMS(twfRealTimeMS());
+    /* Closing the sender withdraws its Pause. Park the owner's Finish
+     * at a transport that still owns independent pressure on the server. */
+    tunnel_t *transport = tunnelCreate(NULL, 0, 0);
+    twfRequire(transport != NULL, "could not construct paused response transport");
+    authenticationserver_lstate_t *ls = setupPath(transport);
+    tunnelBlockDownstreamPayload(transport, line);
+    tunnelNextUpstreamPause(transport, line);
+    request(1);
+    tunnelBlockUpstreamPayload(transport, line);
+    request(2);
+    /* Advance after the timer sweep. Renewed Pause means the response
+     * wake would otherwise return without any dispatch submission. */
+    wloop_deferred_t expire = {0};
+    twfRequire(wloopDefer(env.loop, &expire, expireBeforeResponse, line), "could not queue clock change");
+    tunnelUnblockDownstreamPayload(transport, line);
+    tunnelNextUpstreamResume(transport, line);
+    twfRequire(wloopDeferPending(&ls->response_wake), "Resume did not defer the queued reply");
+    tunnelBlockDownstreamPayload(transport, line);
+    tunnelNextUpstreamPause(transport, line);
+    tunnelCloseFrom(owner, line);
+    twfRequire(line->close_item && tunnelReceiverPayloadPending(transport, line, true),
+               "expected Finish behind blocked transport input");
+    twfRequire(lineCanStartWork(line, server) && ls->response_paused && ls->reserved_charge &&
+                   wloopDeferPending(&ls->response_wake),
+               "transport did not retain the paused response wake");
+    discard wloopProcessEvents(env.loop, 0);
+    twfRequire(line->aborting && ! lineIsAlive(line) && ! callbacks && ! closes,
+               "late response wake retained the paused endpoint");
+    teardown();
+    tunnelDestroy(transport);
+    twfSetTimeMS(0);
 }
 
 static void testBlockedOutput(void)
@@ -600,6 +648,33 @@ static void testBlockedOutput(void)
     drainOutput();
     twfRequire(callbacks == 2 && ! ls->reserved_charge && ! tunnelFeedbackPending(&ls->response_delivery),
                "delivery did not settle the ordered responses");
+    teardown();
+}
+
+static void blockAfterFirstChunk(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    output(t, l, buf);
+    if (callbacks == 1)
+        tunnelBlockDownstreamPayload(t, l);
+}
+
+static void testBlockedResponseSuffix(void)
+{
+    authenticationserver_lstate_t *ls = setup();
+    owner->fnPayloadD                 = blockAfterFirstChunk;
+    const size_t length               = kAuthenticationServerOutputChunkSize + 3;
+    sbuf_t      *response             = bufferpoolGetBestFit(env.pool, length, 64);
+    memorySet(sbufAppendSpaceInPlace(response, length), 'x', length);
+    twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "queue response for a silent writer");
+    twfRequire(authenticationserverFlushResponses(server, line, ls) && callbacks == 1 && ls->active_response &&
+                   sbufGetLength(ls->active_response) == 3 && ! lineQueuedCost(line, false).charge &&
+                   ! wloopDeferPending(&ls->response_wake) && tunnelFeedbackPending(&ls->response_delivery),
+               "the writer lost its private suffix or polled a closed gate");
+    tunnelUnblockDownstreamPayload(owner, line);
+    drainOutput();
+    twfRequire(callbacks == 2 && received_length == length && ! tunnelFeedbackPending(&ls->response_delivery),
+               "silent Unblock did not deliver the response suffix");
+    bufferbudgetAssertEmpty(&ls->response_budget);
     teardown();
 }
 
@@ -644,17 +719,12 @@ static void testMaximumAndReentry(bool paused, bool finish)
     teardown();
 }
 
-static void ignorePause(tunnel_t *t, line_t *l)
+static void closeBehindEst(tunnel_t *t, line_t *l)
 {
-    discard t;
-    discard l;
-}
-
-static void closeBehindPauses(tunnel_t *t, line_t *l)
-{
+    /* Pending pressure is withdrawn on seal. Est remains ordered. */
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownstreamPause(t, l);
-    tunnelCloseFrom(t, l, NULL);
+        tunnelPrevDownstreamEst(t, l);
+    tunnelCloseFrom(t, l);
 }
 
 static void closeEndpointDuringResponse(tunnel_t *transport, line_t *l, sbuf_t *buf)
@@ -669,9 +739,8 @@ static void testEndpointRetiresBeforeOwnerFinish(void)
     tunnel_t *transport = tunnelCreate(NULL, 0, 0);
     twfRequire(transport != NULL, "could not construct borrowed response transport");
     transport->fnPayloadD = closeEndpointDuringResponse;
-    transport->fnPauseU               = closeBehindPauses;
+    transport->fnPauseU               = closeBehindEst;
     authenticationserver_lstate_t *ls = setupPath(transport);
-    owner->fnPauseD                   = ignorePause;
 
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -1373,7 +1442,9 @@ int main(void)
     testMaximumAndReentry(false, true);
     testResumeWake(true);
     testResumeWake(false);
+    testExpiredResponseWake();
     testBlockedOutput();
+    testBlockedResponseSuffix();
     testEndpointRetiresBeforeOwnerFinish();
     testPreauthBounds();
     testFrameCount();

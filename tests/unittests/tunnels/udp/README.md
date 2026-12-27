@@ -7,15 +7,23 @@ collision, worker/instance isolation, late replies, retirement and packet-mode
 multi-destination ownership. The source lists the exact CTest selection.
 
 The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
-can leave a real FIFO suffix across the next custom-event wake. Receive two
+can leave a known number of runnable lines across the next custom-event wake. Receive two
 datagrams before Est feedback, then change the live route. Check the original
 route and sender for each delivered datagram, or complete disposal on Pause,
 Finish or socket loss. Pause followed by Resume must still discard earlier
 input. A DNS completion must preserve its own pressure if a queued datagram
 opens another lookup. A terminal write detaches every binding on the shared
-socket before returning. The failed line queues Finish and its siblings
-have pending cleanup. Both UDP fixtures check that the descriptor slot
+socket before returning. Abort a blocked line with no remaining writer.
+Other lines can close in order. Both UDP fixtures check that the descriptor slot
 is empty and the unreferenced WIO has returned to the pool at that point.
+
+The `udpconnector_activity_unit`, `udplistener_activity_unit` and
+`domainresolver_udp_local_routes_unit` cases select
+[local datagram pairs](../../../support/c/fixtures/protocols/udp_local_socket.h).
+They drive controlled send results and delivery turns without opening an
+Internet socket. Check expiry per logical peer, including empty datagrams,
+late or canceled send receipts and a dynamic endpoint accepting its next
+peer line after expiry. Use the network fixtures for real binding and routing.
 
 Use the real [managed line fixture](../../../support/c/fixtures/managed_lines.h)
 for flow. The source publishes a normal line and observes it through close.
@@ -27,8 +35,9 @@ process's splice inventory.
 The [listener fixture](udplistener_dynamic_endpoint_test.c) wraps the return
 of a stack-backed filtered input to check that the first refused packet
 settles once. Its dynamic cases close a generation handle from an active
-consumer callback and exercise delivery, cancellation, refusal and a
-competing Finish. The [Mux drain test](udplistener_mux_shutdown_order_test.c)
+consumer Init or scoped decision on that same peer line and exercise
+delivery, cancellation, refusal and a competing Finish.
+The [Mux drain test](udplistener_mux_shutdown_order_test.c)
 substitutes the TCP destination offer of the framing stage. Mux creates its
 own parent, and the source and parent retire independently.
 

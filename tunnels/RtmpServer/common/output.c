@@ -25,8 +25,6 @@ static void rtmpserverSetCarrierPressure(tunnel_t *t, line_t *l, bool paused)
 }
 
 const rtmp_output_t rtmpserverOutput = {
-    .wire_payload         = tunnelPrevDownstreamPayload,
-    .application_payload  = tunnelNextUpstreamPayload,
     .carrier_pressure     = rtmpserverSetCarrierPressure,
     .application_pressure = rtmpserverSetApplicationPressure,
 };

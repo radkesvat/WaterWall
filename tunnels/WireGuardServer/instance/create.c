@@ -113,6 +113,7 @@ static bool configurePacketMode(server_t *state, const cJSON *settings)
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
+    t->onLineCleanup    = wireguardserverDetachIngress;
     t->fnInitU          = wireguardserverTunnelUpstreamInit;
     t->fnInitD          = absorb;
     t->fnEstU           = absorb;

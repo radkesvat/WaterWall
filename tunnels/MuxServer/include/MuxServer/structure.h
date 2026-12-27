@@ -19,13 +19,13 @@ typedef struct muxserver_detached_registry_s
 
 typedef struct muxserver_worker_state_s
 {
+    mux_reactive_worker_t         reactive;
     mux_credit_worker_t           credit;
     muxserver_detached_registry_t detached_registry;
     buffer_budget_t               pending_close_budget;
     mux_deferred_closes_t         deferred_closes;
     uint64_t                      pressure_generation;
     local_idle_table_t           *child_idle_table;
-    unsigned                      close_depth;
 } muxserver_worker_state_t;
 
 static inline bool muxserverAdmissionClosedOnWorker(const muxserver_worker_state_t *worker)
@@ -102,6 +102,7 @@ void muxserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
+void muxserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
@@ -126,33 +127,10 @@ bool                         muxserverTryReserveLiveChildSlot(muxserver_tstate_t
 void                         muxserverReleaseLiveChildSlot(muxserver_tstate_t *ts);
 bool                         muxserverConsumeRejectedOpenToken(muxserver_lstate_t *parent_ls, uint64_t now_ms);
 bool                         muxserverEnsureChildIdleTable(tunnel_t *t, line_t *l);
-void                         muxserverArmChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
+WW_MUST_USE bool             muxserverArmChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 
-/**
- * Retire one child of a still-live parent connection. Reactive submits Close to parent output.
- * Credit retains the session until it settles the queued data and terminal controls.
- *
- * MuxServer creates its child lines, so it is also the node that destroys them.
- *
- * @param notify_child_next send Finish to the child's next side. Must be false when this close is the reaction to
- *                          a Finish received from that same side.
- *
- * The parent may be dead afterwards. A caller that continues must hold its own parent reference and
- * recheck parent life/state. A received Finish always destroys the owned child before returning.
- * A nested local close stages the unlinked child for Finish and destruction after the active close returns.
- */
-void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
-                                   muxserver_lstate_t *child_ls, bool notify_child_next);
-bool muxserverDeferChildDelivery(tunnel_t *t, muxserver_lstate_t *child);
-void muxserverDeliverChildData(tunnel_t *t, muxserver_lstate_t *child);
-void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);
-bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child_ls);
-void muxserverFinalizeDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls);
-void muxserverAbortDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls, bool notify_child_next);
+void                           muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);
 void muxserverHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_prev);
 muxserver_detached_registry_t *muxserverGetDetachedRegistry(tunnel_t *t, line_t *child_l);
 muxserver_worker_state_t      *muxserverGetWorkerState(tunnel_t *t, line_t *line);
-
-/* Complete deferred producer permission after Init/Est; caller holds the child. */
-void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l);

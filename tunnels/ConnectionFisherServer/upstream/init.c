@@ -8,7 +8,7 @@ void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);

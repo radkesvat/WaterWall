@@ -5,8 +5,8 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * the current external node agrees on state layout and uses host dispatch, cleanup and packet bypass.
- * Lifecycle stages run in order.
+ * the current external node agrees on state layout and admission. The host delivers normal
+ * Finish, normal and abort cleanup, packet events and ordered lifecycle stages.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -239,17 +239,6 @@ static void driveWorkerStage(worker_stage_driver_t *driver, unsigned int command
     condmutexUnlock(&driver->condition_mutex);
 }
 
-static void observeForward(tunnel_t *t, line_t *line)
-{
-    discard t;
-    line->watch_eof_while_paused = true;
-}
-
-static void observeInit(tunnel_t *t, line_t *line)
-{
-    require(lineCanStartWork(line, t), "external relay skipped its neighbor's Init");
-}
-
 static void verifyExternalNodeAbiV3(const char *path, const char *directory)
 {
     const char *type = "LifecycleV2Fixture";
@@ -277,31 +266,30 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     get_snapshot(&snapshot);
     require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state),
             "external node and host disagree on tunnel state offset");
-    tunnel_t owner    = {.node = &node, .lstate_size = kCpuLineCacheSize};
-    tunnel_t observer = {
-        .node = &node, .fnPauseU = observeForward, .fnInitU = observeInit, .fnFinishU = observeForward};
+    tunnel_t        owner = {.node = &node, .lstate_size = kCpuLineCacheSize};
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelchainInsert(chain, &owner);
-    tunnelchainInsert(chain, tunnel);
-    tunnelchainInsert(chain, &observer);
-    tunnelBind(&owner, tunnel);
-    tunnelBind(tunnel, &observer);
-    /* Reserve enough stateless successors to push the protocol area
-     * beyond sizeof(line_t). The observer stops this particular path. */
-    tunnel_t *unused[kCpuLineCacheSize / sizeof(void *)];
-    for (size_t i = 0; i < ARRAY_SIZE(unused); ++i)
+    // Owner -> stateless host relays -> external terminal. Enough slots
+    // put the protocol area beyond sizeof(line_t) even with tail padding.
+    tunnel_t *relays[kCpuLineCacheSize / sizeof(void *)];
+    tunnel_t *prev = &owner;
+    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
     {
-        unused[i] = tunnelCreate(&node, 0, 0);
-        require(unused[i] != NULL, "failed to create an unselected slot");
-        tunnelBind(i == 0 ? &observer : unused[i - 1], unused[i]);
-        tunnelchainInsert(chain, unused[i]);
+        relays[i] = tunnelCreate(&node, 0, 0);
+        require(relays[i] != NULL, "failed to create a host relay");
+        tunnelBind(prev, relays[i]);
+        tunnelchainInsert(chain, relays[i]);
+        prev = relays[i];
     }
+    tunnelBind(prev, tunnel);
+    tunnelchainInsert(chain, tunnel);
     uint32_t offset = 0;
     tunnelDefaultOnIndex(&owner, 0, &offset);
-    tunnel->onIndex(tunnel, 1, &offset);
-    tunnelDefaultOnIndex(&observer, 2, &offset);
-    for (uint16_t i = 3; i < chain->tunnels.len; ++i)
-        tunnelDefaultOnIndex(chain->tunnels.tuns[i], i, &offset);
+    for (uint16_t i = 1; i < chain->tunnels.len; ++i)
+    {
+        tunnel_t *slot = chain->tunnels.tuns[i];
+        slot->onIndex(slot, i, &offset);
+    }
     chain->contains_packet_node = true;
     tunnelchainFinalize(chain);
     const wid_t saved_workers       = GSTATE.workers_count;
@@ -311,36 +299,46 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
-    tunnelUpstreamPause(tunnel, packet);
-    require(packet->watch_eof_while_paused, "external node could not forward a flow event");
-    /* The header-only relay checks admission during host-managed cleanup.
-     * Its packet role stays independent. */
-    line_t *line = lineCreateForTunnel(&owner, 0);
-    require(is_alive(line), "external node missed the idle creator's attachment");
-    lineRef(line);
-    require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
-            "taking the observer reference changed the owner or lost the creator reference");
-    tunnelNextUpstreamInit(&owner, line);
+    tunnelNextUpstreamInit(&owner, packet);
+    tunnelNextUpstreamPause(&owner, packet);
     get_snapshot(&snapshot);
-    require(line->slot_count == chain->tunnels.len && lineStateOffset(line->slot_count) > sizeof(line_t) &&
-                snapshot.line_state_offset == lineStateOffset(chain->tunnels.len) + owner.lstate_size,
-            "external node and host disagree on line state offset");
-    require(line->watch_eof_while_paused && tunnelIsTransparentForLine(tunnel, line) &&
-                lineTunnelIsAttached(line, &observer) && tunnelIsEnabledForLine(tunnel, packet),
-            "external node could not settle its protocol on one normal line");
-    line->watch_eof_while_paused = false;
-    tunnelCloseFrom(&owner, line, NULL);
-    require(line->watch_eof_while_paused && ! lineIsAlive(line) && ! is_alive(line) &&
-                atomicLoadU32Relaxed(&line->allocation_refs) == 1,
-            "external relay lost Finish or disagreed with the host about retirement and the remaining observer");
-    lineUnref(line);
-    packet->watch_eof_while_paused = false;
-    tunnelUpstreamFinish(tunnel, packet);
-    require(packet->watch_eof_while_paused && ! tunnelIsEnabledForLine(tunnel, packet) && is_alive(packet),
-            "external relay failed to bypass and forward Finish on the worker packet line");
+    require(snapshot.packet_pauses == 1, "external terminal missed packet Pause");
+    for (unsigned fail = 0; fail < 2; ++fail)
+    {
+        line_t *line = lineCreateForTunnel(&owner, 0);
+        require(is_alive(line), "external node missed the idle creator's attachment");
+        lineRef(line);
+        require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
+                "taking the observer reference changed the owner or lost the creator reference");
+        tunnelNextUpstreamInit(&owner, line);
+        get_snapshot(&snapshot);
+        require(line->slot_count == chain->tunnels.len && lineStateOffset(line->slot_count) > sizeof(line_t) &&
+                    snapshot.line_state_offset == lineStateOffset(chain->tunnels.len) + owner.lstate_size,
+                "external node and host disagree on line state offset");
+        require(snapshot.normal_inits == fail + 1 && snapshot.init_admitted && lineCanStartWork(line, tunnel),
+                "external terminal missed Init or started with admission closed");
+        if (fail)
+            tunnelFailLine(&owner, line);
+        else
+            tunnelCloseFrom(&owner, line);
+        get_snapshot(&snapshot);
+        require(snapshot.normal_finishes == 1 && snapshot.finish_retiring,
+                "external terminal expected one graceful Finish with admission closed and none on Abort");
+        require(snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == fail && snapshot.cleanup_retiring,
+                "external cleanup ran with the wrong admission, count or reason");
+        require(! lineIsAlive(line) && ! is_alive(line) && line->aborting == fail &&
+                    atomicLoadU32Relaxed(&line->allocation_refs) == 1,
+                "external node and host disagree on retirement or the remaining observer reference");
+        lineUnref(line);
+    }
+    tunnelNextUpstreamFinish(&owner, packet);
+    get_snapshot(&snapshot);
+    require(snapshot.packet_finishes == 1 && is_alive(packet) && tunnelIsEnabledForLine(tunnel, packet) &&
+                snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == 1,
+            "packet Finish missed the external terminal or retired its worker packet line");
     tunnelchainDestroy(chain);
-    for (size_t i = 0; i < ARRAY_SIZE(unused); ++i)
-        tunnelDestroy(unused[i]);
+    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
+        tunnelDestroy(relays[i]);
     tunnel->prev  = NULL;
     tunnel->next  = NULL;
     tunnel->chain = NULL;

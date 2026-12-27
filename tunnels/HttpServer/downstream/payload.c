@@ -1,28 +1,35 @@
 #include "structure.h"
 
+static void wireReady(void *userdata)
+{
+    httpserver_lstate_t *ls = userdata;
+    ls->source_paused       = false;
+    if (! httpserverRefreshSource(ls))
+        tunnelFailLine(ls->tunnel, ls->line);
+}
+
 void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    const bool           service = ls->line_role == kHttpServerLineService;
-    if (service)
-    {
-        if (ls->wire_line == NULL || ! lineCanStartWork(ls->wire_line, t))
-        {
-            lineReuseBuffer(l, buf);
-            return;
-        }
-        l  = ls->wire_line;
-        ls = lineGetState(l, t);
-    }
-
     if (ls->split_role == kHttpServerSplitRoleMain)
     {
         httpserverSplitDownstreamPayload(t, l, buf);
         return;
     }
 
-    /* The service frame queues all wire callbacks. A direct response
-     * holds its own slot until this handler returns. */
+    assert(ls->service_started);
     if (! httpserverTransportWriteResponse(t, l, ls, buf))
-        httpserverTransportCloseBothDirections(t, l, ls);
+    {
+        tunnelFailLine(t, l);
+        return;
+    }
+    /* HTTP/1 hands complete chunks or WebSocket frames to WW. A silent
+     * transport gate can hold those frames without an advisory Pause. */
+    if (ls->runtime_proto != kHttpServerRuntimeHttp2 && tunnelNeighborPayloadBlocked(t, l, false))
+    {
+        ls->source_paused = true;
+        if (! tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->source_resume, wireReady, ls) ||
+            ! httpserverRefreshSource(ls))
+            tunnelFailLine(t, l);
+    }
 }

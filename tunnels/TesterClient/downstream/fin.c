@@ -17,10 +17,9 @@ void testerclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 
     if (! ls->response_complete)
     {
-        testerclientReleaseStream(t, l);
         testerclientFail(t, l, "received finish before full response verification");
         return;
     }
     testerclientMarkWorkerComplete(t, l);
-    testerclientReleaseCompletedStream(t, l);
+    ls->close_verified = true;
 }

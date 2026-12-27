@@ -23,7 +23,7 @@ void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             lineReuseBuffer(l, buf);
             LOGW("RealityClient: failed to encrypt application payload");
-            realityclientCloseLineBidirectional(t, l);
+            tunnelFailLine(t, l);
             return;
         }
         sbufShiftRight(buf, chunk);

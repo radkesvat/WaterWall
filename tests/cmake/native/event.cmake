@@ -11,8 +11,13 @@ if(TARGET ww AND LINUX)
       ${CMAKE_SOURCE_DIR}/ww/bufio/splice_buffer.c)
   target_compile_definitions(wio_fd_no_splice_test PRIVATE WW_HAVE_SPLICE=0)
   target_link_libraries(wio_fd_no_splice_test PRIVATE ww)
-  target_link_options(wio_fd_no_splice_test PRIVATE "-Wl,--wrap=ioctl" "-Wl,--wrap=tcpSocketPeerHasWriteShutdown")
+  target_link_options(wio_fd_no_splice_test PRIVATE "-Wl,--wrap=send" "-Wl,--wrap=ioctl" "-Wl,--wrap=tcpSocketPeerHasWriteShutdown")
   add_waterwall_unit_test(waterwall.wio_fd_no_splice_unit wio_fd_no_splice_test "unit;event;fd;lifetime")
+  foreach(wio_variant IN ITEMS wio_fd wio_fd_no_splice)
+    waterwall_register_native_test(waterwall.${wio_variant}_read_eof_unit
+      ${wio_variant}_test "unit;event;fd;ordered-eof;lifetime"
+      ARGUMENTS --read-eof AGGREGATE waterwall_unit_tests)
+  endforeach()
 
   waterwall_add_native_executable(select_fd_range_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/event/select_fd_range_test.c
     ${CMAKE_SOURCE_DIR}/ww/event/select.c)

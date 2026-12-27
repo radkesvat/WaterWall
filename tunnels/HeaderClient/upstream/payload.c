@@ -154,12 +154,12 @@ void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         LOGE("HeaderClient: could not build or prepend configured header");
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, headerclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     }
 
     sbufShiftLeft(buf, header_len);
     sbufWrite(buf, header, header_len);
     tunnelNextUpstreamPayload(t, l, buf);
-    tunnelMakeTransparent(t, l, headerclientLinestateDestroy);
+    tunnelMakeTransparent(t, l);
 }

@@ -5,7 +5,6 @@ add_library(ObfuscatorClient STATIC
     common/line_state.c
     common/stream.c
     upstream/init.c
-    upstream/fin.c
     downstream/fin.c
     upstream/payload.c
     downstream/payload.c

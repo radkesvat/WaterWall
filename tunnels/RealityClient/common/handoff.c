@@ -105,7 +105,7 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
     ls->phase = kRealityClientPhaseRealityActive;
     if (! realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffConfirm))
         return false;
-    if (! tunnelStartupOpen(&ls->startup, NULL))
+    if (! realityclientReleaseApplication(t, l, ls))
     {
         realityclientCloseLineBidirectional(t, l);
         return false;

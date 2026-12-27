@@ -330,14 +330,14 @@ In packet mode:
 #### Finish behavior
 
 A local verification or scheduling failure closes the normal stream.
+An `Abort` during the exchange fails the test and cancels any pending
+response, even if the peer never sends `Finish`.
 On a packet line it stops response production and leaves cleanup to worker Stop.
 
-In stream mode, normal success does not require `TesterServer` to send any `Finish` back toward the previous tunnel.
-If an upstream `Finish` does arrive after full request verification and after the full response sequence has already been
-sent, `TesterServer` only destroys its own per-line state locally.
-
-If upstream `Finish` arrives too early, it is treated as a failure. In packet mode, upstream `Finish` is treated as a
-bug because packet lines are shared worker state, not per-connection lines.
+After a successful stream exchange, an upstream `Finish` releases local
+state. The receiver can close during the final response callback.
+An earlier `Finish` fails the test. On a shared packet line, `Finish`
+is always a runtime error.
 
 ### Node Metadata
 

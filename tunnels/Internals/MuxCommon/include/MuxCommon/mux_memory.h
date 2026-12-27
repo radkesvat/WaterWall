@@ -13,6 +13,7 @@ typedef struct mux_memory_budget_s
 } mux_memory_budget_t;
 
 void     muxMemoryBudgetInit(mux_memory_budget_t *budget, uint64_t limit, uint32_t receive_limit, uint32_t write_limit);
+bool     muxMemoryAcquire(mux_memory_budget_t *budget, uint64_t charge);
 bool     muxMemoryReserveParent(mux_memory_budget_t *budget, const node_t *node);
 uint64_t muxMemoryInitParent(const mux_memory_budget_t *budget, buffer_budget_t *queues, uint32_t receive_limit,
                              bool credit);

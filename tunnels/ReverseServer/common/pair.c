@@ -1,11 +1,12 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
 /* A paired line can survive an independent Finish as a drain. Both exact
  * slots must still identify this pair before any further paired delivery. */
 static bool pairIsActive(tunnel_t *t, line_t *user_line, line_t *reverse_line)
 {
-    if (! lineCanStartWork(user_line, t) || ! lineCanStartWork(reverse_line, t))
+    if (! tunnelDispatchAdmitCallback(user_line, t) || ! tunnelDispatchAdmitCallback(reverse_line, t))
         return false;
     const reverseserver_lstate_t *user  = lineGetState(user_line, t);
     const reverseserver_lstate_t *spare = lineGetState(reverse_line, t);
@@ -96,7 +97,7 @@ static void replayPair(void *userdata)
             user->prefer_download          = send_upload;
             reverseserver_lstate_t *source = send_upload ? user : spare;
             line_t                 *target = send_upload ? reverse_line : user_line;
-            sbuf_t                 *buf    = tunnelPopStreamPiece(target, false, &source->pending);
+            sbuf_t                 *buf    = tunnelPopStreamPiece(target, &source->pending);
             bytes += sbufGetLength(buf);
             tunnelPrevDownstreamPayload(t, target, buf);
             continue;
@@ -145,6 +146,13 @@ void reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     reverseserver_lstate_t *other  = lineGetState(target, t);
     if (ls->replaying || other->output_paused || bufferqueueGetEntryCount(&ls->pending) != 0)
     {
+        // A late reply can overflow this FIFO before the reader's Finish
+        // transfers the opposite queue to its surviving destination.
+        if (tunnelOutputSealed(t, target, false))
+        {
+            lineReuseBuffer(line, buf);
+            return;
+        }
         if (reverseserverRetainPayload(t, line, buf) && ! other->output_paused &&
             ! tunnelFeedbackPending(&other->delivery))
             reverseserverDrainPair(t, ls->user_line);

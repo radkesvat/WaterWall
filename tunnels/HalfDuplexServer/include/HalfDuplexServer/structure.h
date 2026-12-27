@@ -179,7 +179,7 @@ static inline uint64_t halfduplexserverWaitingLimit(line_t *line)
     return (uint64_t) kMaxBuffering * max(UINT64_C(1), (basis + 32767) / 32768);
 }
 
-void halfduplexserverCleanup(tunnel_t *t, line_t *line);
+void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void halfduplexserverRegisterService(tunnel_t *t, line_t *main);
 void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main);
 void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished, const char *reason);

@@ -19,12 +19,11 @@
 bool authenticationclientHandleResponseFrame(tunnel_t *, line_t *, uint8_t, uint32_t, const uint8_t *, uint32_t,
                                              uint64_t, uint64_t, uint64_t);
 bool authenticationclientPendingAppend(authenticationclient_tstate_t *, uint32_t, uint8_t, uint64_t);
-void __wrap_authenticationclientRecoverControlLine(tunnel_t *, line_t *, bool);
+void __wrap_authenticationclientCloseControlLine(tunnel_t *, line_t *);
 void __wrap_authenticationclientResumeSync(tunnel_t *);
-void __wrap_authenticationclientRecoverControlLine(tunnel_t *t, line_t *line, bool finish)
+void __wrap_authenticationclientCloseControlLine(tunnel_t *t, line_t *line)
 {
     discard t;
-    discard finish;
     twfRequire(line == NULL, "fixture unexpectedly owns a control line");
 }
 void __wrap_authenticationclientResumeSync(tunnel_t *t)
@@ -157,8 +156,9 @@ node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, con
     discard name;
     return &authentication_node;
 }
-static void fixtureOwnedFinish(tunnel_t *owner, line_t *line)
+static void fixtureOwnedCleanup(tunnel_t *owner, line_t *line, line_cleanup_reason_t reason)
 {
+    discard reason;
     lineZeroState(lineGetState(line, owner), sizeof(ptc_lstate_t));
 }
 static void fixtureOpened(tunnel_t *sink, line_t *line)
@@ -176,7 +176,7 @@ static void fixtureFinished(tunnel_t *sink, line_t *line)
 }
 static void closeFixtureLine(tunnel_t *owner, line_t *line)
 {
-    tunnelCloseFrom(owner, line, fixtureOwnedFinish);
+    tunnelCloseFrom(owner, line);
     twfReleaseObservedLine(line);
 }
 static line_t *prepareFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
@@ -258,7 +258,7 @@ int main(void)
                                                             .output        = proofOutput}),
                "engine setup failed");
     state->ptc                                   = tunnelCreate(NULL, 0, sizeof(ptc_lstate_t));
-    state->ptc->fnFinishD                        = fixtureOwnedFinish;
+    state->ptc->onLineCleanup                    = fixtureOwnedCleanup;
     state->binder                                = tunnelCreate(NULL, sizeof(server_t *), 0);
     *(server_t **) tunnelGetState(state->binder) = state;
     state->binder->fnInitU                       = wireguardserverBindingInit;
@@ -375,7 +375,7 @@ int main(void)
     {
         line_t *outer           = proofs[i].ingress->line;
         proofs[i].ingress->line = NULL;
-        tunnelCloseFrom(adapter, outer, NULL);
+        tunnelCloseFrom(adapter, outer);
         twfReleaseObservedLine(outer);
     }
     wireguardserverClearBinding(state, first_binding);

@@ -427,6 +427,11 @@ WW_EXPORT uint64_t wioGetLastWriteTime(wio_t *io); // ms
 WW_EXPORT void wioSetCallBackAccept(wio_t *io, waccept_cb accept_cb);
 WW_EXPORT void wioSetCallBackConnect(wio_t *io, wconnect_cb connect_cb);
 WW_EXPORT void wioSetCallBackRead(wio_t *io, wread_cb read_cb);
+// A successful stream EOF stops reads and consumes this callback with the
+// socket still open. The callback owns close and may release the socket.
+// Clearing it before an independent flush preserves accepted output even
+// when peer write shutdown is confirmed. A new WIO starts without this policy.
+WW_EXPORT void wioSetCallBackReadEOF(wio_t *io, wio_cb read_eof_cb);
 WW_EXPORT void wioSetCallBackWrite(wio_t *io, wwrite_cb write_cb);
 // One close owner. Consume its registration and call it synchronously under
 // control authority with I/O disabled and the descriptor still reserved.
@@ -492,7 +497,8 @@ WW_EXPORT int wioReadOnce(wio_t *io);
 enum
 {
     kWioWriteTerminal = -2,
-    kWioWriteOverflow = -3
+    kWioWriteOverflow = -3,
+    kWioWriteDropped  = -4
 };
 
 // During normal operation, WIO access, writes, close and associated callbacks belong to its
@@ -517,9 +523,7 @@ WW_EXPORT int wioWrite(wio_t *io, sbuf_t *buf);
 
 // TCP adapter admission. Consumes the buffer on all results. While connecting,
 // output waits for successful connect notification. On kWioWriteOverflow the
-// queued suffix is canceled. Clear adapter callbacks and userdata, then call
-// wioCloseAfterDrain() with the WIO still attached to its loop. Only an
-// established socket's current write may still drain under the close deadline.
+// queued suffix is canceled. The adapter must fail a stream that lost bytes.
 WW_MUST_USE WW_EXPORT int wioTryWriteTcp(wio_t *io, sbuf_t *buf);
 
 // Same ownership, callback and return contracts as wioWrite. Set more_after only
@@ -555,10 +559,18 @@ WW_EXPORT int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after);
 WW_EXPORT int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr);
 // Same send and ownership contract, with an optional local UDP source address. The socket supplies the port.
 WW_EXPORT int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr);
+// Same ownership as wioWriteDatagramFrom(). Report transient loss as
+// kWioWriteDropped, so a successful empty datagram can count as activity.
+WW_MUST_USE WW_EXPORT int wioWriteDatagramChecked(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr,
+                                                  const sockaddr_u *local_addr);
 
 // Stop I/O, discard pending writes, notify once and release the descriptor
 // before returning. Do not access io afterwards, even from the enclosing callback.
 WW_EXPORT int wioClose(wio_t *io);
+// Arm an independent flush of pending TCP output without calling out. On
+// success detach owner callbacks and userdata before returning to the loop.
+// On refusal the live owner retains the socket and its output.
+WW_MUST_USE WW_EXPORT bool wioTryStartCloseDrain(wio_t *io);
 // Drain healthy established TCP output under one fixed deadline, then close.
 // May close immediately. Keep any attached owner valid through notification.
 WW_EXPORT void wioCloseAfterDrain(wio_t *io);

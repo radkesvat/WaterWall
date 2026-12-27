@@ -43,7 +43,7 @@ void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle
         {
             line_t *packet = tunnelchainGetWorkerPacketLine(chain, wid);
             if (usercontrollerGetLineState(t, packet)->phase == kUserControllerOpen)
-                usercontrollerLinestateDestroy(t, packet);
+                usercontrollerLinestateDestroy(t, packet, kLineCleanupNormal);
         }
     }
 }

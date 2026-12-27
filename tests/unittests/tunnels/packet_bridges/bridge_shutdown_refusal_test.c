@@ -160,17 +160,22 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         require(state->terminal_lines[wid] == NULL && ctp_flow_map_t_size(&state->flows) == 0,
                 "CTP owner drain retained terminal or flow registration");
-        require(lineIsAlive(normal_line) && ls->tunnel == bridge && ls->tcp_pcb == NULL,
-                "CTP owner drain did not preserve source-owned normal line state");
-        require(bufferqueueGetLength(&ls->pending_queue) == (udp_init_scenario ? 0 : 19),
-                "CTP released source-owned pending lifetime early");
-        tunnelCloseFrom(source, normal_line, NULL);
+        if (refuse_submission && ! udp_init_scenario)
+            require(! lineIsAlive(normal_line), "refusal discarded required bytes without aborting the stream");
+        else
+        {
+            require(lineIsAlive(normal_line) && ls->tunnel == bridge && ls->tcp_pcb == NULL,
+                    "CTP owner drain did not preserve source-owned normal line state");
+            require(bufferqueueGetLength(&ls->pending_queue) == (udp_init_scenario ? 0 : 19),
+                    "CTP released source-owned pending lifetime early");
+            tunnelFailLine(source, normal_line);
+        }
         require(neighbor_finishes == 0, "CTP reflected a Finish during source settlement");
         require(state->active_lines[wid] == NULL, "source Finish retained CTP inventory");
 #else
         ptc_tstate_t *state = tunnelGetState(bridge);
         require(state->owned_lines[wid] == NULL, "PTC owner drain retained its normal line");
-        require(neighbor_finishes == 1, "PTC owner drain did not send exactly one Finish");
+        require(neighbor_finishes == 0, "PTC owner drain reported an ordinary Finish after Stop");
 #endif
         ww_lwip_engine_t *engine = owner_engine, *previous;
         require(engine != NULL && wwLwipEngineEnter(engine, &previous), "drain owner engine unavailable");
@@ -325,6 +330,7 @@ static void setupBridge(void)
 #if TEST_CONNECTION_TO_PACKETS
     bridge = tunnelCreate(NULL, sizeof(ctp_tstate_t), sizeof(ctp_lstate_t));
     require(bridge != NULL, "CTP fixture construction failed");
+    bridge->onLineCleanup = ctpCleanupLine;
     bridge->fnFinishU   = ctpTunnelUpstreamFinish;
     bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpstreamInit : initFixtureTcp;
     ctp_tstate_t *state = tunnelGetState(bridge);

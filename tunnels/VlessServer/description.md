@@ -223,7 +223,7 @@ configuration error. The scheduled delay including jitter is capped at
   The server submits `Init` to the fallback branch before replay. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly an invalid probe is handed to fallback.
   Set to `0` to disable the intentional delay. The server then submits the saved bytes first and forwards
-  later input in order without waiting for Resume.
+  later input in order as branch permission allows.
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -434,8 +434,9 @@ fallback branch with the original buffered bytes preserved. `VlessServer` does n
 doing this.
 
 The server submits `Init` to the fallback branch before replay. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, the server submits the saved bytes in one batch after branch Init. The worker delivers
-input submitted during Init or Pause separately afterward. The server can batch these later bytes for the next turn when the branch is ready. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
+and jitter. At delay zero, the server submits the saved bytes in one batch after branch Init. Input queued during that handoff
+follows in order. The server forwards it on delivery unless an earlier send or local batch is still pending.
+The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
 Before refusing ordinary input on charge pressure, it coalesces the batch into best-fit
 storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from fallback
 are not intentionally delayed.
@@ -523,9 +524,10 @@ limits, not RSS/kernel-pipe-memory limits or size limits on an already-ready syn
 The UDP decoder submits up to 64 datagrams per pass. It preserves any
 unread wire suffix in the bounded reader. Later input follows that suffix.
 The same worker continues an admitted batch after earlier deliveries
-settle, even under Pause. If a backend closes, the next unread datagram
-can create another backend for the fixed target. Already submitted
-datagrams stay with their original backend.
+settle, even under Pause. While an old backend's final reply and Finish
+are pending, keep the next frame in the reader. After removal, that
+unassigned frame can create a replacement for the fixed target.
+Assigned datagrams stay with their original backend.
 
 Before yielding, waiting for more bytes or storing input while a wakeup is pending,
 the decoder compacts retained UDP input if its charge exceeds 8 MiB,
@@ -534,9 +536,10 @@ limit. A valid datagram may span any number of fragments.
 
 ### Finish Behavior
 
-The server cleans up its own state before forwarding Finish in the
-received direction along the selected TCP or fallback path. On UDP,
-client closure detaches and closes the backend. If the backend finishes
+WaterWall forwards orderly Finish along the selected TCP or fallback
+path and runs the registered cleanup once. On UDP, client closure
+detaches the backend. Orderly closure preserves assigned datagrams.
+Protocol rejection or Abort cancels them. If the backend finishes
 first, the client can send another datagram to create a replacement
 without receiving a second Est.
 

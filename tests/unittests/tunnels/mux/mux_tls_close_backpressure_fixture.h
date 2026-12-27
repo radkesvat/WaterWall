@@ -38,6 +38,7 @@ typedef struct mxb_environment_s
 {
     uint8_t                     saved_flag_initialized;
     uint32_t                    saved_workers_count;
+    uint32_t                    saved_timeout;
     worker_t                   *saved_workers;
     buffer_pool_t             **saved_buffer_pools;
     threadsafe_generic_pool_t **saved_wios_pools;
@@ -61,13 +62,13 @@ typedef struct mxb_fixture_s
 {
     mxb_environment_t env;
     tunnel_t         *mux;
-    tunnel_t         *tls;
-    tunnel_t         *observer;
+    tunnel_t          *tls;
     tunnel_t         *wire;
     tunnel_t         *parent_peer;
     line_t           *parent;
     line_t           *child;
-    void             *tls_private;
+    struct tls_peer_s *peer;
+    bool               negotiated;
 
     uint8_t *decrypted;
     size_t   decrypted_length;
@@ -82,6 +83,7 @@ typedef struct mxb_fixture_s
     uint32_t wire_finish_calls;
     uint32_t child_owner_finish_calls;
     uint32_t parent_control_payloads;
+    unsigned wire_pauses, wire_resumes;
 
     bool            credit;
     bool            client;
@@ -89,13 +91,15 @@ typedef struct mxb_fixture_s
     bool            saw_done;
     uint64_t        released;
     tunnel_chain_t *chain;
-    node_t          mux_node;
-    void (*start_tls)(struct mxb_fixture_s *);
 } mxb_fixture_t;
 
 #define mxbRequire(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
-void    mxbStart(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *));
+void    mxbStart(mxb_fixture_t *fixture);
+void    mxbTlsCreate(mxb_fixture_t *fixture, bool outbound, tunnel_t *(*create)(node_t *) );
+void    mxbTlsDestroy(mxb_fixture_t *fixture);
 void    mxbRunContinuations(void);
+void    mxbReleaseTlsRecords(mxb_fixture_t *fixture);
+void    mxbObservePlaintext(tunnel_t *tls, line_t *child, const sbuf_t *buf);
 void    mxbObserveParent(mxb_fixture_t *fixture, line_t *parent, sbuf_t *buf);
 void    mxbFinishCredit(mxb_fixture_t *fixture);
 void    mxbSetupEnvironment(mxb_fixture_t *fixture);
@@ -135,19 +139,13 @@ bool     mxbMuxServerDetachedHeadIsChild(const mxb_fixture_t *fixture);
 void     mxbMuxServerDestroy(mxb_fixture_t *fixture);
 
 void   mxbTlsServerCreate(mxb_fixture_t *fixture);
-void   mxbTlsServerInitializeLine(mxb_fixture_t *fixture);
 void   mxbTlsServerPauseWire(mxb_fixture_t *fixture);
 void   mxbTlsServerResumeWire(mxb_fixture_t *fixture);
-bool   mxbTlsServerForceReadyOutput(mxb_fixture_t *fixture);
 size_t mxbTlsServerShapedBytes(const mxb_fixture_t *fixture);
 bool   mxbTlsServerProducerPaused(const mxb_fixture_t *fixture);
-void   mxbTlsServerDestroy(mxb_fixture_t *fixture);
 
 void   mxbTlsClientCreate(mxb_fixture_t *fixture);
-void   mxbTlsClientInitializeLine(mxb_fixture_t *fixture);
 void   mxbTlsClientPauseWire(mxb_fixture_t *fixture);
 void   mxbTlsClientResumeWire(mxb_fixture_t *fixture);
-bool   mxbTlsClientForceReadyOutput(mxb_fixture_t *fixture);
 size_t mxbTlsClientShapedBytes(const mxb_fixture_t *fixture);
 bool   mxbTlsClientProducerPaused(const mxb_fixture_t *fixture);
-void   mxbTlsClientDestroy(mxb_fixture_t *fixture);

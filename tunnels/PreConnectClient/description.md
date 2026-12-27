@@ -1,5 +1,5 @@
 <!--
-Documentation version: 2
+Documentation version: 3
 Sync note: Any change to this file must also be applied to WaterWall-Docs/docs/02-noderefs/PreConnectClient.mdx and WaterWall-Docs/i18n/fa/docusaurus-plugin-content-docs/current/02-noderefs/PreConnectClient.mdx, and all files must keep the same documentation version.
 -->
 
@@ -64,16 +64,19 @@ This preserves the connector's fallback close policy.
   immediately reports `Est`.
 - **Take or open, never wait.** A line takes the oldest eligible ready spare.
   Expired spares are retired even before the next timer sweep. A spare with
-  pending callbacks is skipped until those callbacks settle. On a miss, the
+  pending callbacks is skipped until those callbacks settle. A spare whose
+  write side has closed cannot be taken, even while earlier input delays
+  its `Finish`. The client tries the next eligible spare. On a miss, the
   client opens the application line directly, then switches to transparent
   forwarding.
 - **Refill.** The pool is topped up after every take, close and miss, toward
   `ready + opening = minimum-unused` per worker. Healthy refill permits at
   most four queued or connecting background opens per worker, replenishing
-  that window as they settle. After an unused spare is
-  lost to the far side, never reaches `Est`, or exceeds its held-data budget,
-  the retry delay starts at 0.5 s and doubles per failed spare up to 30 s
-  before ±25% jitter. During recovery, already-connecting spares settle
+  that window as they settle. All four can start before a rejection arrives.
+  A spare that loses its write path, misses `Est` or exceeds its held-data
+  budget counts as a failure while unused. The retry delay starts at 0.5 s
+  and doubles per failed spare up to 30 s before ±25% jitter. Four failures
+  together yield one retry after 3–5 s. During recovery, already-connecting spares settle
   normally, queued healthy opens are retired, and each worker has at most
   one delayed trial or one trial waiting for `Est`. Extra refill requests
   neither duplicate nor restart the deadline. Only a completed take or normal
@@ -105,14 +108,17 @@ During application `Init` the client reports `Est` and any held `Pause`.
 If the spare has server-first data, the client pauses carrier reads while
 delivering that data to the application. New input waits behind the held
 bytes. Application pressure can stop delivery between pieces. Carrier reads
-resume only after delivery and pressure feedback settle. An owner close
-can cancel the remaining data without undoing a completed take.
+resume only after delivery and pressure feedback settle. If the carrier
+finishes first, the application can still resume to collect the held suffix
+before closing. Application close can discard bytes addressed to it without
+undoing a completed take.
 
-On `Finish`, the client unlinks both lines and removes the spare from its
-worker’s inventory before notifying the other side. Earlier deliveries may
-already be queued on the detached line. Those deliveries release their
-buffers without using the old association. Worker Stop settles all spares,
-including active pairs, after refill admission closes.
+At retirement, the client unlinks both lines and removes the spare from its
+worker’s inventory before requesting closure of the other line. If a
+spare is withdrawn or the application closes, the client cancels queued
+carrier replies that have no recipient. A blocked reply cannot delay
+retirement. Accepted uploads keep their place. Worker Stop settles all
+spares, including active pairs, after refill admission closes.
 
 ## Settings
 

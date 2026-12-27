@@ -1,3 +1,4 @@
+#include "net/tunnel_dispatch.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -77,6 +78,8 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     {
         if (! input->paused)
             return;
+        if (tunnelInputBlocked(t, l, false))
+            tunnelUnblockDownstreamPayload(t, l);
         // A final packet can queue another read on this carrier.
         if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
         {
@@ -91,6 +94,10 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
         return;
     }
+    // The carrier queue owns ordinary reads. A nonempty packet context
+    // needs a separate snapshot per read in the bounded parser FIFO.
+    if (input->draining && ! lineHasPacketRoute(packet_line) && ! tunnelInputBlocked(t, l, false))
+        tunnelBlockDownstreamPayload(t, l);
     if (! input->paused)
     {
         input->paused = true;
@@ -105,7 +112,7 @@ static void packetstostreamContinueInput(void *userdata)
     line_t                   *l           = input->carrier;
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
-    if (! lineCanStartWork(l, t) || ls->line != l)
+    if (! tunnelDispatchAdmitCallback(l, t) || ls->line != l)
         return;
 
     // The deferred callback owns this turn. A packet-side reversal waits

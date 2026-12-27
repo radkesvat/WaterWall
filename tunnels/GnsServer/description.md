@@ -213,6 +213,13 @@ when efficient batching matters more than isolated write latency.
   bytes, including one to three framing bytes per message. That gives
   1,600,000 bytes at `send-mtu=228` and 19,200,000 at `send-mtu=1328` or
   higher. The budget limits memory independently of the packet count.
+- Local send pressure stops new stream input at this node. WaterWall queues
+  in-flight writes until the local hold clears. Datagram processing can
+  continue to receive acknowledgements. If the application closes while a
+  write is queued, its read hold can clear before that write drains.
+  A paused reader keeps its pending replies. Once the reader closes,
+  the node discards obsolete replies so later acknowledgements can
+  release the final write.
 - `GnsServer` pauses the next node when outstanding bytes exceed
   `send-buffer-limit` or outstanding messages reach 4,096. This includes
   queued data and data awaiting acknowledgement. It releases that hold once
@@ -240,8 +247,8 @@ when efficient batching matters more than isolated write latency.
 - On a full Finish from the next node, `GnsServer` detaches its service
   line and releases that line's hold on carrier reads. The separate
   carrier can then receive acknowledgements for bytes already accepted by
-  GNS. The previous node receives Finish on the carrier up to one second after
-  native close, within the original close-drain deadline. This gives the close
+  GNS. The carrier can stay open up to one second after native close,
+  within the original close-drain deadline. This gives the close
   notice and answers to late packets time to pass. Incoming application bytes
   are discarded after Finish.
 - If delivery remains unconfirmed at `close-drain-timeout-ms`, the node
@@ -249,18 +256,23 @@ when efficient batching matters more than isolated write latency.
   and acknowledgements when setting this deadline. At `send-rate=1024`,
   64 KiB of data alone takes about 64 seconds, longer than the default
   30-second deadline.
-- When the peer closes, ready bytes preceding the close are delivered
-  first. The next node then receives Finish, and the previous node receives
-  Finish on the carrier. Bytes that were still unsent locally are discarded; GNS
-  has no half-close.
-- When the previous node finishes the carrier, `GnsServer` detaches the
-  borrowed carrier immediately. During normal operation it delivers any
-  complete messages already available to the attached service in order before
-  sending Finish to the next node.
+- When the peer closes, GNS discards bytes still unsent locally.
+  GNS has no half-close. The node requests closure of the carrier if it
+  is still attached. On orderly peer close, `GnsServer` submits
+  complete messages and contiguous stream data to the attached service
+  in order.
+- An ordinary carrier `Finish` from the previous node stops the outgoing
+  drain. The node sends and receives no new datagrams.
+  If the service remains open, GNS can defer `Finish` to deliver
+  complete messages and contiguous stream data in order.
+  Delivery beyond a gap is not guaranteed.
+- If the receiver pauses or blocks, delivery can continue after Resume or
+  Unblock until WaterWall's line close deadline. Bytes already handed to
+  WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
+  final pass. If the session ends while it still holds decoded bytes
+  owed to the service, WaterWall aborts the stream.
 - A carrier on which no GNS connection is accepted within `timeout-initial-ms`
   is finished. No stream line is created for it.
-- At peer or carrier close, the node discards messages that still cannot
-  be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ## Troubleshooting

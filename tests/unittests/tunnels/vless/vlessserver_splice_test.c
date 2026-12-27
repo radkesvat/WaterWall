@@ -44,7 +44,7 @@ typedef struct fixture_s
     node_t           metadata;
     tunnel_t        *t, *prev, *next, *fallback;
     line_t          *line, *remotes[16];
-    unsigned         remote_count, inits, ests, finishes, branch_finishes, fallback_inits;
+    unsigned         remote_count, inits, ests, finishes, branch_finishes, fallback_inits, branch_aborts;
     unsigned         calls_up, calls_down, calls_fallback, pauses, resumes;
     unsigned         action, boundary;
     sbuf_t          *nested;
@@ -131,7 +131,7 @@ static void requireUdpRetention(void)
  * The resolved signal enters its mock callback on the application line. */
 static void loseEndpoint(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void drainWorker(void)
@@ -184,12 +184,12 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
     if (action == 7)
     {
         if (self == f.prev)
-            tunnelCloseFrom(self, f.line, NULL);
+            tunnelCloseFrom(self, f.line);
         else
             tunnelUpstreamPause(f.prev, f.line);
     }
     if (action == 8)
-        tunnelCloseFrom(self, l, NULL);
+        tunnelCloseFrom(self, l);
     if (action == 9 && f.remote_count > 1)
     {
         line_t *target = f.remotes[1];
@@ -230,7 +230,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         twfRequire(lineCanStartWork(l, f.t) && f.calls_down == 0 && lineRunnableEventCount(l) >= f.admission_entries,
                    "response ordering refused exact input or ran inside Est");
         tunnelDownstreamPayload(f.t, l, bytes(data, f.admission_bytes == 0 ? 0 : 1, false, 320));
-        twfRequire(lineCanStartWork(l, f.t) == (f.admission_bytes < kVlessServerMaxPendingBytes) && ! f.calls_down,
+        twfRequire(lineCanStartWork(l, f.t) && ! f.calls_down,
                    "an additional response interrupted Est or exceeded the shared allowance");
         memoryFree(data);
     }
@@ -310,6 +310,13 @@ static void ownerFinish(tunnel_t *t, line_t *l)
     ++f.finishes;
     twfRequire(l == f.line, "server finished client side on backend line");
 }
+static void branchCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
+{
+    discard t;
+    discard l;
+    f.branch_aborts += reason == kLineCleanupAbort;
+}
+
 static void branchFinish(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -343,7 +350,7 @@ static void onResume(tunnel_t *t, line_t *l)
         ++f.source_resumes;
         if (f.close_on_resume)
         {
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
             return;
         }
         if (f.resume_input)
@@ -448,6 +455,7 @@ static void beginWithSettings(bool fallback, bool database, uint32_t pool, const
     f.prev->fnFinishD                                                = ownerFinish;
     f.next->fnInitU = f.fallback->fnInitU = onInit;
     f.next->fnFinishU = f.fallback->fnFinishU = branchFinish;
+    f.next->onLineCleanup = f.fallback->onLineCleanup = branchCleanup;
     f.prev->fnEstD                      = onEst;
     f.prev->fnPauseD = f.next->fnPauseU = f.fallback->fnPauseU = onPause;
     f.prev->fnResumeD = f.next->fnResumeU = f.fallback->fnResumeU = onResume;
@@ -477,7 +485,7 @@ static void end(void)
     f.action = 0;
     if (lineIsAlive(f.line))
     {
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     if (g_fallback_finish_task.pending)
         fallbackFinishDriveDelayedTask();
@@ -533,12 +541,12 @@ static void testUdpSourceIdentity(void)
         startUdp();
         datagram(0, "A", 1, true);
         twfRequire(f.remote_count == 1 && f.calls_up == 1, "first UDP backend was not created");
-        tunnelCloseFrom(f.next, f.remotes[0], NULL);
+        tunnelCloseFrom(f.next, f.remotes[0]);
         twfRequire(! lineIsAlive(f.remotes[0]) && lineIsAlive(f.line),
                    "backend Finish leaked its line or destroyed the borrowed client");
         datagram(0, "B", 1, true);
         twfRequire(f.remote_count == 2 && f.calls_up == 2, "UDP backend was not recreated");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
         twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(f.remotes[1]) && f.finishes == 0,
                    "client Finish reflected or left the backend attached");
         end();
@@ -553,7 +561,7 @@ static void testUdpPressureRelease(void)
     datagram(443, "A", 1, true);
     tunnelDownstreamPause(f.t, f.remotes[0]);
     twfRequire(f.source_paused, "backend did not stop the source");
-    tunnelCloseFrom(f.next, f.remotes[0], NULL);
+    tunnelCloseFrom(f.next, f.remotes[0]);
     twfRequire(! f.source_paused && f.source_resumes == 1, "removed backend stranded the paused source");
     if (! f.source_paused)
         datagram(443, "B", 1, true);
@@ -566,7 +574,7 @@ static void testUdpPressureRelease(void)
     tunnelDownstreamResume(f.t, f.remotes[1]);
     tunnelDownstreamResume(f.t, f.remotes[1]);
     twfRequire(f.source_pauses == 2 && f.source_resumes == 2, "duplicate signals created extra holds/releases");
-    tunnelCloseFrom(f.next, f.remotes[1], NULL);
+    tunnelCloseFrom(f.next, f.remotes[1]);
     twfRequire(f.source_resumes == 2, "unpaused close emitted Resume");
     end();
 
@@ -582,7 +590,7 @@ static void testUdpPressureRelease(void)
         f.close_on_resume   = mode == 0;
         f.resume_input      = mode != 0;
         f.pause_replacement = mode == 2;
-        tunnelCloseFrom(f.next, f.remotes[0], NULL);
+        tunnelCloseFrom(f.next, f.remotes[0]);
         twfRequire(f.source_resumes == 1 && ! lineIsAlive(f.remotes[0]), "old backend pressure was not settled");
         if (mode == 0)
             twfRequire(! lineIsAlive(f.line) && f.remote_count == 1, "Resume closure restarted the association");
@@ -606,7 +614,7 @@ static void testUdpPressureRelease(void)
     wloopRequestQuiesce(f.env.loop);
     twfRequire(! wloopIsQuiescing(f.env.loop), "request prematurely closed the owner's phase");
     f.resume_input = true;
-    tunnelCloseFrom(f.next, f.remotes[0], NULL);
+    tunnelCloseFrom(f.next, f.remotes[0]);
     twfRequire(f.source_resumes == 1 && ! f.source_paused && lineIsAlive(f.line) && f.remote_count == 2 &&
                    f.calls_up == 2 && f.up_len == 2 && memoryEqual(f.up, "AB", 2),
                "request suppressed final-turn Resume or its reentrant payload");
@@ -623,12 +631,12 @@ static void testUdpPressureRelease(void)
         {
             wloopCloseNormalAdmission(f.env.loop);
             wloopQuiesceNormalWork(f.env.loop);
-            tunnelCloseFrom(f.next, f.remotes[0], NULL);
+            tunnelCloseFrom(f.next, f.remotes[0]);
             twfRequire(lineIsAlive(f.line), "shutdown backend close destroyed borrowed client");
         }
         else
         {
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
         }
         twfRequire(f.source_resumes == 0 && ! lineIsAlive(f.remotes[0]), "teardown restarted source work");
         end();
@@ -774,7 +782,7 @@ static void testResponseOrdering(void)
         if (udp)
             n += frame(wire + n, "A", 1);
         tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, false, 320));
-        tunnelCloseFrom(f.next, udp ? f.remotes[0] : f.line, NULL);
+        tunnelCloseFrom(f.next, udp ? f.remotes[0] : f.line);
         twfRequire(f.ests == 1 && f.calls_down == 0, "backend Finish sent a header without a reply");
         end();
         twfRequire(f.calls_down == 0, "source Finish flushed a standalone response header");
@@ -874,7 +882,7 @@ static void localFallbackReplyAndFinish(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     capture(t, l, buf);
     tunnelDownstreamPayload(f.t, l, bytes("response", 8, local_reply_pipe, 320));
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void testFallbackLocalReplies(void)
@@ -1098,7 +1106,7 @@ static void checkSegmentWarning(void)
     twfRequire(lineIsAlive(line) && f.inits == 0 && f.replay_len == before + sizeof(data) - 1 &&
                    memoryEqual(f.replay + before, data, sizeof(data) - 1),
                "warning suppression changed the fallback transcript");
-    tunnelCloseFrom(f.prev, line, NULL);
+    tunnelCloseFrom(f.prev, line);
     twfRequireLineStateZeroed(line, f.t, "fallback retained line state");
     twfReleaseObservedLine(line);
 }
@@ -1285,7 +1293,7 @@ static void testUdp(void)
     twfRequire(f.down_len == before && lineIsAlive(f.remotes[0]), "oversized local reply changed drop policy");
     tunnelDownstreamPayload(f.t, f.remotes[0], bytes(body, 65535, false, 0));
     twfRequire(f.down_len == before + 65537, "maximum reply rejected");
-    tunnelCloseFrom(f.next, f.remotes[0], NULL);
+    tunnelCloseFrom(f.next, f.remotes[0]);
     datagram(443, "D", 1, true);
     twfRequire(f.remote_count == 2 && f.ests == 1 && f.up[3] == 'D', "backend replacement lost Est latch or data");
     tunnelUpstreamPayload(f.t, f.line, bytes("\0\0", 2, true, 320));
@@ -1332,7 +1340,7 @@ static void testUdpEmptyFrames(void)
                        bufferreaderEntryCount(&ls->reader) == 0 && bufferqueueGetEntryCount(&ls->pending_up) == 0,
                    "empty frames retained parser bytes or buffers");
 
-        tunnelCloseFrom(f.next, f.remotes[0], NULL);
+        tunnelCloseFrom(f.next, f.remotes[0]);
         tunnelUpstreamPayload(f.t, f.line, bytes("\0\0", 2, mode != 0, 320));
         twfRequire(lineIsAlive(f.line) && f.remote_count == 2 && f.calls_up == 9 && f.up_len == 2,
                    "empty UDP frame did not recreate its backend and deliver a datagram");
@@ -1354,7 +1362,9 @@ static void testUdpEmptyFrames(void)
         f.action = close == 2 ? 8 : close == 1 ? 7 : close == 0 ? 1 : 0;
         tunnelUpstreamPayload(f.t, f.line, bytes(batch, frames * 2, false, 320));
         const vlessserver_lstate_t *ls = lineGetState(f.line, f.t);
-        twfRequire(wloopDeferPending(&ls->input_wake), "UDP batch did not cross a worker yield");
+        twfRequire(close == 1 ? ! lineIsAlive(f.line) && ! wloopDeferPending(&ls->input_wake)
+                              : wloopDeferPending(&ls->input_wake),
+                   "UDP batch did not retain a suffix until source retirement");
         if (close == 3)
             f.action = 7;
         if (close == 4)
@@ -1362,13 +1372,16 @@ static void testUdpEmptyFrames(void)
             wloopCloseNormalAdmission(f.env.loop);
             wloopQuiesceNormalWork(f.env.loop);
             twfRequire(! wloopDeferPending(&ls->input_wake), "Stop left a runnable backend parser");
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
         }
         drainWorker();
         /* Only the first quantum was submitted when the receiver
          * closed. Backend loss permits recreation for the unread suffix,
          * while client loss cancels the rest of the batch. */
-        const unsigned expected = close == 0 ? frames : close == 2 ? 1 + frames - 64 : close == 3 ? 65 : 64;
+        const unsigned expected = close == 0   ? frames
+                                  : close == 2 ? 1 + frames - 64
+                                  : close == 3 ? 2 * kVlessUdpBurst
+                                               : kVlessUdpBurst;
         twfRequire(f.calls_up == expected && f.up_len == 0 && lineIsAlive(f.line) == (close == 0 || close == 2) &&
                        f.remote_count == (close == 2 ? 2U : 1U) && f.ests == 1,
                    "empty UDP batch ignored receiver retirement or the ordered suffix");
@@ -1577,8 +1590,9 @@ static void testLimits(void)
     const unsigned request_len = request(data, 0, false);
     tunnelUpstreamPayload(f.t, f.line, bytes(data, request_len, false, 320));
     drainWorker();
-    twfRequire(! lineIsAlive(f.line) && f.calls_down == 0 && f.branch_finishes == 1 && f.finishes == 1,
-               "reply overflow during Est did not cancel both replies and finish both sides");
+    twfRequire(lineIsAlive(f.line) && f.calls_down == 2 && f.down_len == kVlessServerMaxPendingBytes + 3 &&
+                   ! f.branch_finishes && ! f.finishes,
+               "a second valid reply was charged to the first response limit");
     end();
     begin(false, false, 128);
     startUdp();
@@ -1736,7 +1750,7 @@ static void testShutdownAdmission(void)
         twfRequire(f.inits + f.fallback_inits == 1, "late request did not exercise its selected branch");
         wloopQuiesceNormalWork(f.env.loop);
         end();
-        twfRequire(f.branch_finishes == f.inits + f.fallback_inits,
+        twfRequire(! f.branch_finishes && f.branch_aborts == f.inits + f.fallback_inits,
                    "cleanup did not settle every initialized direction exactly once");
     }
 
@@ -1758,7 +1772,7 @@ static void testShutdownAdmission(void)
     wloopCloseNormalAdmission(f.env.loop);
     datagram(1001, "B", 1, true);
     twfRequire(lineIsAlive(f.line) && f.calls_up == 2 && f.inits == 1, "shutdown suppressed an existing UDP backend");
-    tunnelCloseFrom(f.next, f.remotes[0], NULL);
+    tunnelCloseFrom(f.next, f.remotes[0]);
     twfRequire(lineIsAlive(f.line) && ! lineIsAlive(f.remotes[0]), "backend Finish lost ownership");
     datagram(1001, "C", 1, true);
     twfRequire(lineIsAlive(f.line) && f.inits == 2 && f.remote_count == 2 && f.calls_up == 3 && f.up_len == 3 &&
@@ -1766,7 +1780,8 @@ static void testShutdownAdmission(void)
                "late UDP payload did not complete its replacement backend handoff");
     wloopQuiesceNormalWork(f.env.loop);
     end();
-    twfRequire(f.branch_finishes == 1, "source Finish missed the replacement or reflected the closed backend Finish");
+    twfRequire(! f.branch_finishes && f.branch_aborts == 1,
+               "Stop missed the replacement or reflected a backend Finish");
 }
 
 int main(void)

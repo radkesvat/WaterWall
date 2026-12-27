@@ -1,30 +1,12 @@
 #include "internal.h"
 
-/* Child input maps back to the borrowed client. HTTP responses are parsed
- * below; fallback and CONNECT remain opaque in the shared flow coordinator. */
 void httpproxyserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    hps_lstate_t  *ls = lineGetState(l, t);
-    hps_session_t *s  = ls->session;
-    hps_tstate_t  *ts = tunnelGetState(t);
-    assert(ls->child);
-    if (s->child != l || ! hpsIsActive(s) || ts->workers[lineGetWID(l)].quiescing)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    hps_direction_state_t *down = &s->directions[kHpsDownstream];
-    hpsRetain(s);
-    down->receiving = true;
-    hpsAcceptPayload(s, l, buf, kHpsDownstream);
-    down->receiving = false;
-    hpsPump(s);
-    hpsRelease(s);
+    hpsReceive(lineGetState(l, t), kHpsDownstream, buf);
 }
 
 bool hpsProcessResponse(hps_session_t *s)
 {
-    hps_direction_state_t *up   = &s->directions[kHpsUpstream];
     hps_direction_state_t *down = &s->directions[kHpsDownstream];
 
     char *block = NULL;
@@ -46,17 +28,8 @@ bool hpsProcessResponse(hps_session_t *s)
         {
             s->response_header = false;
             down->body         = h.body;
-            s->close_after |= h.close || h.body.kind == kHpsBodyEof;
-            if (up->body.kind != kHpsBodyDone)
-            {
-                s->upload_stopped = true;
-                s->close_after    = true;
-                hpsDiscardBuffer(s, &up->input);
-                hpsDiscardBuffer(s, &up->output);
-                hpsDiscardBuffer(s, &up->deferred);
-                hpsDiscardBuffer(s, &up->incoming);
-                hpsClearHeader(s, kHpsUpstream);
-            }
+            /* A final response also ends an unfinished request body. */
+            hpsStopUpload(s);
         }
         if (! (s->http10 && h.status < 200) && ! hpsRewriteHeaderOutput(s, &h, kHpsDownstream))
             error = 503;

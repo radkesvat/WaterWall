@@ -112,16 +112,14 @@ WW_EXPORT tunnel_t    *softiplimiterTunnelCreate(node_t *node);
 WW_EXPORT api_result_t softiplimiterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void softiplimiterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void softiplimiterTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void softiplimiterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void softiplimiterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void softiplimiterLinestateInitialize(softiplimiter_lstate_t *ls, line_t *l);
-void softiplimiterLinestateDestroy(tunnel_t *t, line_t *l);
+void softiplimiterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 bool     softiplimiterTunnelstateInitialize(softiplimiter_tstate_t *ts);
 void     softiplimiterTunnelstateDestroy(softiplimiter_tstate_t *ts);

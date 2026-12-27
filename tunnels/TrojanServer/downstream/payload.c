@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "TrojanCommon/output.h"
 
@@ -15,7 +16,7 @@ void trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)
     {
         line_t                *client_l = ls->client_line;
-        if (UNLIKELY(! lineCanStartWork(client_l, t)))
+        if (UNLIKELY(! client_l || ! tunnelDispatchAdmitCallback(client_l, t)))
         {
             lineReuseBuffer(l, buf);
             return;
@@ -24,7 +25,7 @@ void trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (UNLIKELY(! trojanWrapUdpPayload(lineGetBufferPool(l), &buf, lineGetDestinationAddressContext(l))))
         {
             lineReuseBuffer(l, buf);
-            trojanserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
             return;
         }
         tunnelPrevDownstreamPayload(t, client_l, buf);

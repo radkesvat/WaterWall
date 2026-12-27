@@ -67,12 +67,8 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
     if (! ls->tls_committed && tlsserverPendingOutputStartsServerHello(ls))
     {
         ls->tls_committed = true;
+        /* HelloRetryRequest also commits the route. It does not admit a service. */
         bufferstreamEmpty(&ls->fallback_probe);
-
-        if (! tlsserverStartProtectedBranch(t, l, ls))
-        {
-            return kTlsServerHandshakeFatal;
-        }
     }
 
     if (failed && ! ls->tls_committed && ts->fallback_tunnel != NULL)
@@ -97,14 +93,14 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
         return kTlsServerHandshakeFatal;
     }
 
-    if (SSL_is_init_finished(ls->ssl))
+    if (! failed && SSL_is_init_finished(ls->ssl))
     {
         ls->handshake_completed = true;
         tlsserverDisarmHandshakeDeadline(ls);
         tlsserverLogHandshakeComplete(l, ls);
 
-        if (! ls->prev_paused)
-            tunnelUnblockDownstreamPayload(t, l);
+        /* The final flight precedes backend output and plaintext in this same read. */
+        tlsserverStartProtectedBranch(t, l, ls);
     }
 
     if (failed)

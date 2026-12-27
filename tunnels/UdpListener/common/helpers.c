@@ -16,7 +16,10 @@ void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
     }
 
     LOGD("UdpListener: expired 1 udp connection FD:%x ", ls->listener_fd);
-    tunnelCloseFrom(ls->tunnel, ls->line, udplistenerLinestateDestroy);
+    if (ls->line->close_deadline_ms != 0 || linePayloadParked(ls->line, true) || linePayloadParked(ls->line, false))
+        tunnelFailLine(ls->tunnel, ls->line);
+    else
+        tunnelCloseFrom(ls->tunnel, ls->line);
 }
 
 static bool udpEndpointEquals(const sockaddr_u *left, const sockaddr_u *right)
@@ -82,8 +85,6 @@ static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
                  sbufGetLength(data->buf));
             return NULL;
         }
-        // Expiry removes the key before close. A received Finish removes it during cleanup.
-        localidletableKeepIdleItemForAtleast(table, idle, kUdpKeepExpireTime);
         return existing;
     }
 
@@ -102,7 +103,8 @@ static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
     idle->userdata  = ls;
     ls->idle_handle = idle;
 
-    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ls->idle_handle == NULL || udpsockIsRetired(sock))
+    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ! lineCanStartWork(l, t) || ls->idle_handle == NULL ||
+        udpsockIsRetired(sock))
         return NULL;
     return ls;
 }
@@ -130,10 +132,19 @@ drop:
 
 void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
 {
-    if (ls->read_paused)
+    if (ls->read_paused || ! lineCanStartWork(ls->line, ls->tunnel) || ! tunnelCanSend(ls->tunnel, ls->line, true))
         lineReuseBuffer(ls->line, buf);
-    else if (! udpIngressDefer(&ls->ingress, ls->line, true, buf, deliverAfterInit, ls))
-        tunnelNextUpstreamPayload(ls->tunnel, ls->line, buf);
+    else
+        udpIngressReceive(&ls->ingress,
+                          ls->line,
+                          ls->tunnel,
+                          true,
+                          buf,
+                          ls->idle_handle,
+                          kUdpKeepExpireTime,
+                          tunnelNextUpstreamPayload,
+                          deliverAfterInit,
+                          ls);
 }
 
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev)

@@ -1,7 +1,7 @@
 /*
  * Covers: HttpClient's bounded HTTP/1 chunks and Chrome-reference HTTP/2 startup/DATA framing.
  * Setup: Production constructor and callbacks, worker-zero pools, captured next-neighbour buffers,
- *        an nghttp2 peer, borrowed application lines, and HttpClient-owned HTTP/2 carriers.
+ *        an nghttp2 peer, one-line streams and independent stay-alive sessions.
  * Checks: Exact framing/payload bytes, settings and windows, one request stream, WebSocket/h2c
  *         negotiation and Close ordering, nested-payload FIFO order, custom-upgrade handoff and refusal,
  *         readiness/provider limits, reentrant Finish, retained uploads, fixed deadlines,
@@ -51,7 +51,7 @@ typedef struct fixture_s
     size_t           wire_length, writes, peer_offset;
     bool             nested_payload, finish_first, pause_on_next_output;
     bool             h2_startup_payload;
-    bool             h2_finish_during_data, cancel_second;
+    bool             h2_finish_during_data, cancel_second, block_first;
     bool             custom_startup_reply, raw_up_reentry, raw_down_reentry, raw_down_finish;
     bool             pending_refill, expire_drain_output;
     nghttp2_session *peer;
@@ -63,9 +63,8 @@ typedef struct fixture_s
 
 static fixture_t                 *active;
 static uint64_t                   now_us;
-static unsigned                   timer_add_calls, timer_reset_calls;
-static uint32_t                   timer_reset_ms;
-static bool                       request_stop_before_timer_add, refuse_timer_reset;
+static unsigned                   timer_add_calls;
+static bool                       request_stop_before_timer_add, refuse_timer_add;
 static nghttp2_session_callbacks *published_callbacks;
 
 /* Session creation may read the published node table, but must never rewrite it.
@@ -92,17 +91,6 @@ CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_frame_send_call
 uint64_t __wrap_getHRTimeUs(void);
 uint64_t __wrap_getHRTimeUs(void)
 {
-    /* Transport callbacks on the independent carrier are queued. Advance
-     * the clock when serialization spends its first DATA credit instead. */
-    if (active && active->expire_drain_output)
-    {
-        const httpclient_lstate_t *ls = lineGetState(active->carrier, active->http);
-        if (ls->close_drain_deadline_ms && h2DataPendingBytes(&ls->h2_data) < kLargeBody)
-        {
-            now_us                      = ls->close_drain_deadline_ms * 1000;
-            active->expire_drain_output = false;
-        }
-    }
     return now_us;
 }
 
@@ -111,6 +99,8 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_ms, uint32_t repeat)
 {
     ++timer_add_calls;
+    if (refuse_timer_add)
+        return NULL;
     if (request_stop_before_timer_add)
     {
         twfRequire(! wloopIsQuiescing(loop), "timer seam must run within the active owner phase");
@@ -119,21 +109,15 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_m
     return __real_wtimerAdd(loop, callback, timeout_ms, repeat);
 }
 
-bool __real_wtimerReset(wtimer_t *, uint32_t);
-bool __wrap_wtimerReset(wtimer_t *, uint32_t);
-bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
-{
-    ++timer_reset_calls;
-    timer_reset_ms = timeout_ms;
-    return ! refuse_timer_reset && __real_wtimerReset(timer, timeout_ms);
-}
-
 static void captureInit(tunnel_t *next, line_t *line)
 {
     twfNextInit(next, line);
     active->carrier = line;
     if (line != active->line)
     {
+        const httpclient_lstate_t *app = lineGetState(active->line, active->http);
+        twfRequire(! app->in_stream.pool && ! app->pending_up.budget && ! app->events_down.q.cbuf,
+                   "stay-alive application allocated a second set of HTTP queues");
         routing_context_t *routing = lineGetRoutingContext(line);
         twfRequire(routing->src_ctx.port == 12345 && routing->dest_ctx.port == 23456 &&
                        routing->local_listener_port == 34567 && routing->peer_source_port == 45678 &&
@@ -174,7 +158,7 @@ static void captureRawDown(tunnel_t *prev, line_t *line, sbuf_t *buf)
     if (f->raw_down_finish)
     {
         f->raw_down_finish = false;
-        tunnelCloseFrom(prev, line, NULL);
+        tunnelCloseFrom(prev, line);
         return;
     }
     if (f->raw_down_reentry)
@@ -218,11 +202,19 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
     memoryCopy(f->wire + f->wire_length, sbufGetRawPtr(buf), length);
     f->wire_length += length;
     lineReuseBuffer(line, buf);
-    if (f->pending_refill)
+    if (f->expire_drain_output)
+    {
+        twfRequire(line->close_item && f->wire[3] == NGHTTP2_DATA, "expiry missed the first DATA handoff");
+        now_us                 = line->close_deadline_ms * 1000;
+        f->expire_drain_output = false;
+    }
+    else if (f->pending_refill)
     {
         f->pending_refill       = false;
         sbuf_t *refill          = chargedPayload(192, "nested!");
-        twfRequire(tunnelPayloadFitsQueue(line, true, refill), "first write kept its dispatch charge");
+        twfRequire(lineQueuedCost(line, true).charge + sbufGetQueueCharge(refill) + tunnelQueuedEventSize() <=
+                       kLineQueueLimit,
+                   "first write kept its dispatch charge");
         tunnelUpstreamPayload(f->http, f->line, refill);
         twfRequire(lineCanStartWork(line, f->http) && f->writes == 1 && tunnelPayloadPending(line, true),
                    "new input overtook the parked suffix or failed to reuse released capacity");
@@ -236,7 +228,7 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
         twfRequire(ls->h2_data.active != NULL && ls->h2_data.head != NULL,
                    "reentrant H2 close did not retain both active and pending providers");
         twfRequireEqualU32(g_twf_buffers.live_count, 2, "H2 provider payloads were released before close");
-        tunnelCloseFrom(next, line, NULL);
+        tunnelCloseFrom(next, line);
         twfRequire(! lineCanStartWork(line, next), "retired transport admitted independent work");
     }
     else if (f->custom_startup_reply)
@@ -260,7 +252,7 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
     else if (f->finish_first)
     {
         f->finish_first = false;
-        tunnelCloseFrom(next, line, NULL);
+        tunnelCloseFrom(next, line);
     }
     else if (f->h2_startup_payload)
     {
@@ -285,8 +277,8 @@ static void setupFixture(fixture_t *f, const char *json)
     active              = f;
     published_callbacks = NULL;
     now_us              = UINT64_C(1000123456);
-    timer_add_calls = timer_reset_calls = 0;
-    request_stop_before_timer_add = refuse_timer_reset = false;
+    timer_add_calls               = 0;
+    request_stop_before_timer_add = refuse_timer_add = false;
     twfWorkerEnvSetup(&f->env, 65536, 96);
     f->context_master = masterpoolCreateWithCapacity(8);
     f->contexts       = genericpoolCreateWithDefaultAllocatorAndCapacity(f->context_master, sizeof(context_t), 8);
@@ -325,6 +317,9 @@ static void setupWithStartupAction(fixture_t *f, const char *json, unsigned acti
     f->finish_first         = action == 2;
     f->custom_startup_reply = action == 3;
     tunnelNextUpstreamInit(f->prev, f->line);
+    const httpclient_tstate_t *settings = tunnelGetState(f->http);
+    twfRequire((f->carrier != f->line) == httpclientUsesOwnedCarrier(settings),
+               "HttpClient did not select the configured wire lifetime");
     twfRequire(lineIsAlive(f->line) == (action != 2), "startup callback did not preserve the expected line lifetime");
 }
 
@@ -341,9 +336,9 @@ static void resetWire(fixture_t *f)
 static void teardown(fixture_t *f)
 {
     if (lineCanStartWork(f->carrier, f->next))
-        tunnelCloseFrom(f->next, f->carrier, NULL);
+        tunnelCloseFrom(f->next, f->carrier);
     if (lineCanStartWork(f->line, f->prev))
-        tunnelCloseFrom(f->prev, f->line, NULL);
+        tunnelCloseFrom(f->prev, f->line);
     httpTestSettle(f->env.loop);
     twfReleaseObservedLine(f->line);
     if (f->carrier != f->line)
@@ -351,7 +346,7 @@ static void teardown(fixture_t *f)
     if (f->peer != NULL)
         nghttp2_session_del(f->peer);
     twfRequireNoLeakedBuffers();
-    twfRequire(wloopNTimers(f->env.loop) == 0, "HttpClient retained a drain timer");
+    twfRequire(twfComponentTimers(f->env.loop) == 0, "HttpClient retained a drain timer");
     twfChainDestroy(f->chain);
     httpclientTunnelDestroy(f->http, wwLifecycleStartupRollback());
     tunnelDestroy(f->prev);
@@ -372,17 +367,19 @@ static void caseOwnedTransportInitAfterWorkerStop(bool split)
     fixture_t f;
     setupFixture(&f,
                  split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
-                       : "{\"host\":\"unit.test\",\"http-version\":2}");
-    wloopCloseNormalAdmission(f.env.loop);
-    wloopBeginQuiesce(f.env.loop);
+                       : "{\"host\":\"unit.test\",\"http-version\":2,\"stay-alive\":true}");
+    /* Exercise component refusal while WW can still admit Init. */
     f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     tunnelNextUpstreamInit(f.prev, f.line);
     httpclient_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(! lineIsAlive(f.line) && f.carrier == NULL && f.trace.next_init == 0 && f.trace.next_finish == 0 &&
-                   f.trace.prev_finish == 1 && ts->workers[0].owned_lines == NULL,
-               "refused Init published a transport or failed to notify the application owner exactly once");
+                   f.trace.prev_finish == 1 && ! f.line->aborting && ts->workers[0].owned_lines == NULL,
+               "late Init published a transport after component Stop");
     f.carrier = f.line;
+    wloopCloseNormalAdmission(f.env.loop);
+    tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
+    tunnelDispatchDrain(getCurrentWorker());
     f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     teardown(&f);
 }
@@ -460,7 +457,7 @@ static void caseHttp1PayloadFromInit(void)
 
 static void finishDirectFromPause(tunnel_t *prev, line_t *line)
 {
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfRequire(! lineCanStartWork(line, prev), "closing source still admitted work");
 }
 
@@ -468,9 +465,13 @@ static void pauseFirstUpload(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
     capture(next, line, buf);
     if (active->writes == 1)
+    {
+        if (active->block_first)
+            tunnelBlockUpstreamPayload(next, line);
         tunnelPrevDownstreamPause(next, line);
+    }
     if (active->cancel_second && active->writes == 2)
-        tunnelCloseFrom(next, line, NULL);
+        tunnelCloseFrom(next, line);
 }
 
 static void caseFinishDuringCompleteHeader(void)
@@ -506,7 +507,8 @@ static void caseFinishDuringUpload(bool cancel)
     f.next->fnPayloadU = pauseFirstUpload;
     f.nested_payload   = true;
     tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, cancel ? kLargeBody : kH1BodyLimit + 1, true));
-    twfRequire(! lineIsAlive(f.line) && f.trace.next_finish == (cancel ? 0U : 1U) && f.trace.prev_finish == 0,
+    twfRequire(! lineIsAlive(f.line) && f.trace.next_finish == (cancel ? 0U : 1U) &&
+                   f.trace.prev_finish == (cancel ? 1U : 0U),
                "active upload Finish did not settle the wire once");
     if (cancel)
         checkChunks(&f, 2 * kH1BodyLimit, false);
@@ -536,23 +538,32 @@ static void acceptWebSocket(fixture_t *f)
 
 static void caseFinishDuringWebSocketReplay(bool resume)
 {
-    twfSetCase("HttpClient stops WebSocket replay on Pause and finishes only ready frames");
+    twfSetCase("HttpClient WebSocket Finish follows every parked application frame");
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":1,\"websocket\":true}");
     resetWire(&f);
+    f.block_first      = true;
     f.next->fnPayloadU = pauseFirstUpload;
     tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "A"));
     tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "B"));
     acceptWebSocket(&f);
     twfRequire(f.writes == 1 && (f.wire[6] ^ f.wire[2]) == 'A' && tunnelPayloadPending(f.line, true),
                "late Pause failed to block the second WebSocket upload");
-    if (resume)
+    if (! resume)
+    {
+        tunnelCloseFrom(f.prev, f.line);
+        twfRequire(lineIsAlive(f.line) && f.line->close_item && f.writes == 1 && ! f.trace.next_finish,
+                   "Finish passed the blocked WebSocket frame");
+    }
+    tunnelUnblockUpstreamPayload(f.next, f.line);
+    if (tunnelCanSend(f.next, f.line, false))
         tunnelPrevDownstreamResume(f.next, f.line);
-    tunnelCloseFrom(f.prev, f.line, NULL);
-    size_t close = resume ? 14 : 7;
-    twfRequire(f.writes == (resume ? 3U : 2U) && f.wire_length == close + 6 &&
-                   (! resume || (f.wire[13] ^ f.wire[9]) == 'B') && f.wire[close] == 0x88 && f.wire[close + 1] == 0x80,
-               "WebSocket Close passed a ready frame or sent a blocked one");
+    if (resume)
+        tunnelCloseFrom(f.prev, f.line);
+    httpTestSettle(f.env.loop);
+    twfRequire(f.writes == 3 && f.wire_length == 20 && (f.wire[13] ^ f.wire[9]) == 'B' && f.wire[14] == 0x88 &&
+                   f.wire[15] == 0x80,
+               "WebSocket Close passed or lost a parked frame");
     twfRequire(! lineIsAlive(f.line) && f.trace.next_finish == 1 && f.trace.prev_finish == 0,
                "WebSocket replay Finish did not settle the wire once");
     teardown(&f);
@@ -568,7 +579,7 @@ static void caseHttp1Chunks(uint32_t length, bool no_tail)
     twfRequire(f.writes == (length + kH1BodyLimit - 1U) / kH1BodyLimit, "wrong H1 chunk count");
     checkChunks(&f, length, false);
     resetWire(&f);
-    tunnelCloseFrom(f.prev, f.line, NULL);
+    tunnelCloseFrom(f.prev, f.line);
     twfRequire(f.writes == 1 && f.wire_length == 5 && memoryCompare(f.wire, "0\r\n\r\n", 5) == 0,
                "Finish did not emit exactly one complete terminal chunk");
     twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0,
@@ -622,12 +633,14 @@ static void casePendingLimits(unsigned mode, bool charge_limit)
     fixture_t f;
     setupPending(&f, mode);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    sbuf_t              *first =
-        charge_limit ? chargedPayload(kHttpClientPendingMaxCharge, "") : payload(&f, kHttpClientPendingMaxBytes, false);
+    const bool           parked   = ! httpclientUsesHttp2(tunnelGetState(f.http));
+    const size_t         metadata = (tunnelQueuedEventSize() + 31U) & ~(size_t) 31U;
+    sbuf_t *first  = charge_limit ? chargedPayload(kHttpClientPendingMaxCharge - (parked ? metadata : 0), "")
+                                  : payload(&f, kHttpClientPendingMaxBytes, false);
     size_t charge = sbufGetQueueCharge(first);
     tunnelUpstreamPayload(f.http, f.line, first);
     twfRequire(lineIsAlive(f.line) && ! f.writes, "exact readiness limit failed before handoff");
-    if (f.carrier == f.line)
+    if (parked)
     {
         twfRequire(tunnelReceiverPayloadPending(f.http, f.line, true) && ! tunnelDispatchHasRunnableEntries(f.line),
                    "direct startup did not park at the dispatcher");
@@ -646,8 +659,15 @@ static void casePendingLimits(unsigned mode, bool charge_limit)
                    "not-ready flush changed or uncharged the backlog");
     }
     tunnelUpstreamPayload(f.http, f.line, textPayload(&f, charge_limit ? "" : "x"));
-    twfRequire(! lineIsAlive(f.line) && f.writes == 0 && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
-               "readiness refusal did not close exactly the affected connection");
+    if (parked && ! charge_limit)
+    {
+        twfRequire(lineIsAlive(f.line) && lineQueuedCost(f.line, true).bytes == kHttpClientPendingMaxBytes + 1,
+                   "WW imposed a private protocol byte limit on parked input");
+        tunnelUpstreamPayload(f.http, f.line, chargedPayload(kLineQueueLimit, ""));
+    }
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting && f.writes == 0 && ! f.trace.prev_finish &&
+                   ! f.trace.next_finish,
+               "lost startup bytes ended as an orderly stream");
     twfRequireLineStateZeroed(f.line, f.http, "readiness refusal retained buffers or budget accounting");
     teardown(&f);
 }
@@ -660,7 +680,11 @@ static void casePendingWebSocketReplay(bool finish)
     setupPending(&f, 2);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     tunnelUpstreamPayload(f.http, f.line, chargedPayload(192, "first!"));
-    tunnelUpstreamPayload(f.http, f.line, chargedPayload(kHttpClientPendingMaxCharge - 192, "second!"));
+    tunnelUpstreamPayload(
+        f.http,
+        f.line,
+        chargedPayload(kHttpClientPendingMaxCharge - 192 - ((2 * tunnelQueuedEventSize() + 31U) & ~(size_t) 31U),
+                       "second!"));
     twfRequire(tunnelReceiverPayloadPending(f.http, f.line, true), "handshake entered the application writer");
     f.pending_refill     = ! finish;
     f.finish_first       = finish;
@@ -703,9 +727,10 @@ static void casePendingManyBuffers(void)
         tunnelUpstreamPayload(f.http, f.line, textPayload(&f, ""));
     twfRequire(lineIsAlive(f.line) && tunnelReceiverPayloadPending(f.http, f.line, true) && ! f.writes,
                "empty uploads escaped the startup block");
-    tunnelCloseFrom(f.prev, f.line, NULL);
-    twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0,
-               "readiness teardown reflected Finish toward its sender");
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(lineIsAlive(f.line) && f.line->close_item && ! f.trace.next_finish && ! f.trace.prev_finish,
+               "Finish overtook empty Payloads awaiting the Upgrade");
+    tunnelFailLine(f.next, f.line);
     twfRequireLineStateZeroed(f.line, f.http, "readiness teardown retained queue accounting");
     teardown(&f);
 }
@@ -889,10 +914,11 @@ static void caseConfiguredHeaders(void)
 
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":\"both\",\"upgrade\":false,\"websocket\":true}");
     checkStartup(&f, true);
-    twfRequire(f.line != f.carrier, "HTTP/2 WebSocket should own its carrier");
+    twfRequire(f.line == f.carrier, "one-to-one HTTP/2 WebSocket created a separate carrier");
     const httpclient_lstate_t *app = lineGetState(f.line, f.http);
-    twfRequire(app->in_stream.pool == NULL && app->pending_up.budget == NULL && app->events_down.q.cbuf == NULL,
-               "application allocated a second set of HTTP queues");
+    twfRequire(app->in_stream.pool == f.env.pool && app->pending_up.budget == &app->pending_up_budget && app->session &&
+                   app->line_role == kHttpClientLineDirect,
+               "shared HTTP/2 slot did not own its parser, provider and nghttp2 session");
     teardown(&f);
 }
 
@@ -948,7 +974,7 @@ static void caseHttp2WireProfile(void)
     twfRequire(data_bytes == kLargeBody && f.received_body == kLargeBody && data_frames == 5,
                "H2 DATA lost bytes or did not honor its cap");
     twfRequire(f.request_streams == 1 && f.end_streams == 0, "payload changed the one-stream contract");
-    tunnelCloseFrom(f.prev, f.line, NULL);
+    tunnelCloseFrom(f.prev, f.line);
     peerConsume(&f);
     twfRequire(f.end_streams == 1, "Finish did not terminate the single H2 stream");
     teardown(&f);
@@ -996,7 +1022,7 @@ static void caseHttp2FinishWithActiveAndPending(bool upstream_finish)
     {
         twfRequire(h2DataTryAppend(&ls->h2_data, payload(&f, 251, false), false),
                    "pending upload provider admission failed");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     else
     {
@@ -1043,7 +1069,7 @@ static void caseHttp2FlowControlResumes(void)
     twfRequire(ls->h2_data.active == NULL && ls->h2_data.head == NULL && ls->h2_data.tail == NULL,
                "resumed H2 output retained a completed provider");
     twfRequireNoLeakedBuffers();
-    tunnelCloseFrom(f.prev, f.line, NULL);
+    tunnelCloseFrom(f.prev, f.line);
     peerConsume(&f);
     twfRequire(f.end_streams == 1, "H2 terminal provider failed after flow-control recovery");
     teardown(&f);
@@ -1109,9 +1135,9 @@ static void caseCustomUpgradeSlices(void)
             twfRequire(bytes[i] == 'A', "raw response lost the first slice");
         twfRequireLineStateZeroed(f.line, f.http, "upgrade retained protocol storage");
         if (step > 0)
-            twfRequire(! lineIsAlive(f.line) && f.trace.capture_len == initial && ! f.writes &&
-                           f.trace.prev_finish == 1 && f.trace.next_finish == 1,
-                       "accepted oversized raw suffix or leaked later input");
+            twfRequire(! lineIsAlive(f.line) && f.line->aborting && f.trace.capture_len == initial && ! f.writes &&
+                           ! f.trace.prev_finish && ! f.trace.next_finish,
+                       "an oversized raw suffix leaked later input or allowed an orderly ending");
         else
             twfRequire(tunnelIsTransparentForLine(f.http, f.line) && f.trace.capture_len == initial + 5 &&
                            memoryCompare(bytes + initial, "Btail", 5) == 0 && f.wire_length == 2 &&
@@ -1155,8 +1181,11 @@ static void caseCustomUpgrade(unsigned action)
                    "custom upgrade turned transparent before the complete response header");
         tunnelDownstreamPayload(f.http, f.line, textPayload(&f, "\r\nserver"));
     }
-    if (action == 0)
+    if (action == 0 || action == 2)
     {
+        if (action == 2)
+            twfRequire(f.line->close_item && ! lineCanStartWork(f.line, f.prev),
+                       "source Finish did not park behind accepted raw bytes");
         twfRequire(! f.writes && tunnelReceiverPayloadPending(f.http, f.line, true),
                    "raw replay ignored the transport hold");
         tunnelDownstreamResume(f.http, f.line);
@@ -1165,9 +1194,9 @@ static void caseCustomUpgrade(unsigned action)
     twfRequire(lineIsAlive(f.line) == (action != 2), "custom upgrade changed the owner lifetime");
     if (action == 2)
     {
-        twfRequire(! lineCanStartWork(f.line, f.http) && f.writes == 0 && f.trace.next_finish == 1 &&
-                       f.trace.prev_finish == 0,
-                   "custom upgrade turned transparent or sent payload/Finish after reentrant Finish");
+        twfRequire(! lineCanStartWork(f.line, f.http) && f.writes == 2 && f.wire_length == 4 &&
+                       memoryEqual(f.wire, "ABCD", 4) && f.trace.next_finish == 1 && f.trace.prev_finish == 0,
+                   "raw Upgrade lost input or reflected Finish on a sealed source");
     }
     else
     {
@@ -1197,7 +1226,7 @@ static void caseCustomUpgrade(unsigned action)
         twfRequire(strcmp(f.trace.seq, "URureURure") == 0, "transparent custom upgrade lost repeated notifications");
         tunnelUpstreamPayload(f.http, f.line, textPayload(&f, "Z"));
         twfRequire(f.wire[f.wire_length - 1] == 'Z', "transparent custom upgrade changed later payload");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
         twfRequire(f.trace.next_finish == 1 && f.trace.prev_finish == 0, "transparent custom upgrade lost Finish");
         twfRequireLineStateZeroed(f.line, f.http, "transparent callbacks revived custom upgrade state");
     }
@@ -1213,23 +1242,38 @@ static void advanceClock(fixture_t *f, uint64_t time_us)
 
 static void finishApplication(fixture_t *f)
 {
-    twfRequire(f->carrier != f->line, "HTTP/2 Init reused the borrowed application line for its carrier");
-    tunnelCloseFrom(f->prev, f->line, NULL);
-    twfRequire(! lineIsAlive(f->line), "application owner retained a closed line");
-    twfRequireLineStateZeroed(f->line, f->http, "application Finish retained HTTP state on the borrowed line");
+    tunnelCloseFrom(f->prev, f->line);
+    twfRequire(! lineCanStartWork(f->line, f->prev), "the application owner did not retire");
+    if (f->carrier != f->line)
+    {
+        twfRequire(! lineIsAlive(f->line), "stay-alive retained its borrowed application");
+        twfRequireLineStateZeroed(f->line, f->http, "detachment retained application state");
+    }
+    else if (lineIsAlive(f->line))
+        twfRequire(tunnelFinishIsDeferred(f->http, f->line) && f->line->close_item &&
+                       ! ((httpclient_tstate_t *) tunnelGetState(f->http))->workers[0].owned_lines &&
+                       twfComponentTimers(f->env.loop) == 0,
+                   "HTTP drain did not share WW's closing entry");
     twfRequire(f->trace.prev_finish == 0, "application Finish reflected toward its sender");
 }
 
-static void setupBlockedUpload(fixture_t *f)
+static void setupBlockedUploadMode(fixture_t *f, bool stay_alive)
 {
-    setup(f, "{\"host\":\"unit.test\",\"http-version\":2,\"close-drain-timeout-ms\":1000}");
+    setup(f,
+          stay_alive ? "{\"host\":\"unit.test\",\"http-version\":2,\"stay-alive\":true}"
+                     : "{\"host\":\"unit.test\",\"http-version\":2}");
     createPeerWithWindow(f, 0, true);
     resetWire(f);
     tunnelUpstreamPayload(f->http, f->line, payload(f, kLargeBody, false));
     httpclient_lstate_t *ls = lineGetState(f->carrier, f->http);
     twfRequire(h2DataPendingBytes(&ls->h2_data) == kLargeBody && f->writes == 0,
                "zero peer window did not retain the complete upload");
-    twfRequire(wloopNTimers(f->env.loop) == 0, "HttpClient armed close timeout before application Finish");
+    twfRequire(twfComponentTimers(f->env.loop) == 0, "HttpClient armed close timeout before application Finish");
+}
+
+static void setupBlockedUpload(fixture_t *f)
+{
+    setupBlockedUploadMode(f, false);
 }
 
 static void requireCarrierClosed(fixture_t *f, unsigned next_finish)
@@ -1240,7 +1284,7 @@ static void requireCarrierClosed(fixture_t *f, unsigned next_finish)
     twfRequireLineStateZeroed(f->carrier, f->http, "carrier close retained protocol state");
     twfRequireEqualU32(twfLineRefCount(f->carrier), 1, "carrier close leaked a line reference");
     twfRequireEqualU32(f->trace.next_finish, next_finish, "carrier close used the wrong Finish direction/count");
-    twfRequire(wloopNTimers(f->env.loop) == 0, "carrier close retained a drain timer");
+    twfRequire(twfComponentTimers(f->env.loop) == 0, "carrier close retained a drain timer");
     twfRequireNoLeakedBuffers();
 }
 
@@ -1283,13 +1327,13 @@ static void caseHttp2AlreadyExhaustedWindow(uint32_t body, bool connection)
 
 static void caseHttp2FinishDrainsAfterApplicationDies(void)
 {
-    twfSetCase("HttpClient retains blocked upload on its owned carrier after application Finish");
+    twfSetCase("HttpClient retains a blocked upload on the same line after application Finish");
     fixture_t f;
     setupBlockedUpload(&f);
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(lineIsAlive(f.carrier) && ls->session != NULL && h2DataPendingBytes(&ls->h2_data) == kLargeBody &&
-                   ls->close_drain_timer != NULL && f.trace.next_finish == 0,
+                   f.line->close_item != NULL && f.trace.next_finish == 0,
                "application Finish discarded flow-controlled upload data");
 
     peerStartResponse(&f, false);
@@ -1307,19 +1351,29 @@ static void caseHttp2FinishDrainsAfterApplicationDies(void)
     teardown(&f);
 }
 
-static void caseHttp2DrainDeadline(bool progress)
+static void caseHttp2DrainDeadline(uint32_t timeout_ms, bool complete, bool before_sweep)
 {
-    twfSetCase(progress ? "HttpClient upload progress does not extend the first drain deadline"
-                        : "HttpClient blocked upload expires without incoming traffic");
+    twfSetCase("HttpClient wire credit observes the first WW closing deadline");
     fixture_t f;
     setupBlockedUpload(&f);
+    GSTATE.line_close_timeout_ms = timeout_ms;
     finishApplication(&f);
-    httpclient_lstate_t *ls       = lineGetState(f.carrier, f.http);
-    const uint64_t       deadline = ls->close_drain_deadline_ms;
-    wtimer_t *const      timer    = ls->close_drain_timer;
-    twfRequire(deadline == now_us / 1000 + 1000 && timer != NULL && timer_add_calls == 1,
-               "application Finish did not arm its fixed configured deadline");
-    if (progress)
+    httpclient_lstate_t     *ls       = lineGetState(f.line, f.http);
+    const uint64_t           deadline = f.line->close_deadline_ms;
+    const local_idle_item_t *item     = f.line->close_item;
+    twfRequire(deadline == now_us / 1000 + timeout_ms && item != NULL && timer_add_calls == 1,
+               "application Finish did not arm exactly one WW closing deadline");
+    if (complete)
+    {
+        advanceClock(&f, now_us + UINT64_C(45000000));
+        twfRequire(nghttp2_submit_window_update(f.peer, NGHTTP2_FLAG_NONE, 1, kLargeBody) == 0,
+                   "delayed upload credit submission failed");
+        peerPump(&f);
+        twfRequire(f.end_streams == 1 && f.received_body == kLargeBody,
+                   "the default line deadline discarded a legal 45 s upload");
+        requireCarrierClosed(&f, 1);
+    }
+    else
     {
         for (unsigned i = 0; i < 3; ++i)
         {
@@ -1328,14 +1382,21 @@ static void caseHttp2DrainDeadline(bool progress)
                        "partial upload window submission failed");
             peerPump(&f);
             twfRequire(h2DataPendingBytes(&ls->h2_data) == kLargeBody - 7 * (i + 1) &&
-                           ls->close_drain_deadline_ms == deadline && ls->close_drain_timer == timer &&
-                           timer_add_calls == 1 && timer_reset_calls == 0,
-                       "upload progress failed or changed the original close deadline");
+                           f.line->close_deadline_ms == deadline && f.line->close_item == item &&
+                           twfComponentTimers(f.env.loop) == 0,
+                       "progress changed the WW deadline");
         }
+        if (before_sweep)
+        {
+            now_us                 = deadline * 1000;
+            const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 2, 0, 0};
+            feedWire(&f, credit, sizeof(credit));
+            twfRequire(! lineIsAlive(f.line) && f.writes == 3, "late credit entered before the WW sweep");
+        }
+        advanceClock(&f, deadline * 1000 + 1000);
+        twfRequire(! f.end_streams && f.line->aborting, "timed-out upload emitted END_STREAM");
+        requireCarrierClosed(&f, 0);
     }
-    advanceClock(&f, deadline * 1000 + 1000);
-    twfRequire(f.end_streams == 0, "timed-out upload emitted END_STREAM");
-    requireCarrierClosed(&f, 1);
     teardown(&f);
 }
 
@@ -1353,47 +1414,100 @@ static void caseHttp2DeadlineDuringSynchronousOutput(void)
     finishApplication(&f);
     twfRequire(f.wire_length == 9 + kH2BodyLimit && f.writes == 1,
                "final drain emitted another HTTP/2 frame after its fixed deadline");
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
-static void caseHttp2DrainTimerFailure(unsigned failure)
+static void caseHttp2ClosingAdmission(bool refuse)
 {
-    twfSetCase(failure == 0   ? "HttpClient pending stop allows the final-turn drain timer to arm"
-               : failure == 1 ? "HttpClient early timer preserves the original upload deadline"
-                              : "HttpClient early timer reset refusal closes a blocked upload");
+    twfSetCase("HttpClient depends on WW closing registration and cancels on worker drain");
     fixture_t f;
     setupBlockedUpload(&f);
-    request_stop_before_timer_add = failure == 0;
+    request_stop_before_timer_add = ! refuse;
+    refuse_timer_add              = refuse;
     finishApplication(&f);
-    if (failure != 0)
+    if (! refuse)
     {
-        httpclient_lstate_t *ls       = lineGetState(f.carrier, f.http);
-        const uint64_t       deadline = ls->close_drain_deadline_ms;
-        twfRequire(ls->close_drain_timer != NULL && ls->close_drain_timer->next_timeout < deadline * 1000,
-                   "fixture did not exercise early timer rounding");
-        refuse_timer_reset = failure == 2;
-        advanceClock(&f, ls->close_drain_timer->next_timeout + 1);
-        twfRequire(timer_reset_calls == 1, "early drain wakeup did not rearm remaining time");
-        if (failure == 1)
-        {
-            twfRequire(lineIsAlive(f.carrier) && ls->close_drain_deadline_ms == deadline &&
-                           timer_reset_ms == deadline - now_us / 1000,
-                       "early timer moved the fixed deadline or closed prematurely");
-            advanceClock(&f, deadline * 1000 + 1000);
-        }
-    }
-    if (failure == 0)
-    {
-        httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-        twfRequire(timer_add_calls == 1 && f.trace.prev_finish == 0 && lineIsAlive(f.carrier) &&
-                       ls->close_drain_timer != NULL && wloopQuiesceRequested(f.env.loop) &&
-                       ! wloopIsQuiescing(f.env.loop),
-                   "pending stop request interrupted publication of the final-turn drain timer");
+        twfRequire(timer_add_calls == 1 && ! f.trace.prev_finish && lineIsAlive(f.line) && f.line->close_item &&
+                       wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+                   "a stop request interrupted an admitted close");
+        tunnelDispatchQuiesce(getCurrentWorker());
         wloopQuiesceNormalWork(f.env.loop);
+        tunnelDispatchDrain(getCurrentWorker());
         f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     }
-    requireCarrierClosed(&f, 1);
+    twfRequire(f.line->aborting && ! f.end_streams, "failed closing registration sent a stream ending");
+    requireCarrierClosed(&f, 0);
+    teardown(&f);
+}
+
+static void checkRetainedCarrierPing(fixture_t *f)
+{
+    resetWire(f);
+    const uint8_t ping[] = {0, 0, 8, NGHTTP2_PING, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    feedWire(f, ping, sizeof(ping));
+    twfRequire(f->wire_length == sizeof(ping) && f->wire[3] == NGHTTP2_PING && f->wire[4] == NGHTTP2_FLAG_ACK &&
+                   memoryEqual(f->wire + 9, ping + 9, 8),
+               "healthy stay-alive carrier stopped responding");
+}
+
+static void caseDetachedUploadDeadline(uint32_t core_ms, bool complete)
+{
+    twfSetCase("A detached HTTP/2 session keeps the independent upload deadline");
+    fixture_t f;
+    setupBlockedUploadMode(&f, true);
+    GSTATE.line_close_timeout_ms = core_ms;
+    const uint64_t start         = now_us / 1000;
+    finishApplication(&f);
+    httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+    twfRequire(f.line != f.carrier && ! f.carrier->close_item && ! ls->application_line &&
+                   ls->detached_upload.deadline_ms == start + 30000 && twfComponentTimers(f.env.loop) == 1,
+               "application deadline leaked into the retained HTTP/2 carrier");
+    advanceClock(&f, (start + 10000) * 1000);
+    twfRequire(nghttp2_submit_window_update(f.peer, NGHTTP2_FLAG_NONE, 1, complete ? kLargeBody : 7) == 0,
+               "independent upload credit submission failed");
+    peerPump(&f);
+    if (complete)
+    {
+        twfRequire(f.received_body == kLargeBody && f.end_streams == 1 && ! ls->detached_upload.timer &&
+                       ! f.carrier->close_item && twfComponentTimers(f.env.loop) == 0,
+                   "successful upload retained close work");
+        advanceClock(&f, (start + 610000) * 1000);
+        checkRetainedCarrierPing(&f);
+        tunnelCloseFrom(f.next, f.carrier);
+    }
+    else
+    {
+        twfRequire(f.received_body == 7 && ls->detached_upload.deadline_ms == start + 30000,
+                   "partial upload did not preserve the independent deadline");
+        now_us                 = (start + 30000) * 1000;
+        const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 2, 0, 0};
+        feedWire(&f, credit, sizeof(credit));
+        twfRequire(f.writes == 1 && ! f.end_streams && f.carrier->aborting,
+                   "late independent credit emitted a frame before timer dispatch");
+    }
+    requireCarrierClosed(&f, 0);
+    teardown(&f);
+}
+
+static void caseDetachedH2cLateAcceptance(void)
+{
+    twfSetCase("a late h2c switch cannot send a preface after the detached upload deadline");
+    fixture_t f;
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":\"both\",\"upgrade\":true,\"stay-alive\":true}");
+    resetWire(&f);
+    tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "upload"));
+    finishApplication(&f);
+    const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+    twfRequire(f.line != f.carrier && ls->detached_upload.timer && ! f.carrier->close_item,
+               "pending h2c upgrade lost its independent deadline");
+    now_us = ls->detached_upload.deadline_ms * 1000;
+    tunnelPrevDownstreamPayload(
+        f.next,
+        f.carrier,
+        textPayload(&f, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"));
+    twfRequire(f.carrier->aborting && ! f.writes, "expired h2c upgrade emitted output");
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
@@ -1403,9 +1517,55 @@ static void caseHttp2CarrierFinishDuringDrain(void)
     fixture_t f;
     setupBlockedUpload(&f);
     finishApplication(&f);
-    tunnelCloseFrom(f.next, f.carrier, NULL);
+    tunnelCloseFrom(f.next, f.carrier);
     requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "carrier Finish reflected toward the closed application");
+    teardown(&f);
+}
+
+static void caseHttp2LinkedUploadDeadline(void)
+{
+    twfSetCase("a stay-alive carrier receives credit while application Finish waits behind input");
+    fixture_t f;
+    setupBlockedUploadMode(&f, true);
+    tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, kH2DataPauseBytes, false));
+    tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, 1, false));
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(f.line->close_item && ! f.carrier->close_item && lineQueuedPayloadCount(f.line, true) == 1 &&
+                   ! lineRunnableEventCount(f.line) && ! f.writes,
+               "window exhaustion did not keep the application linked");
+    const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, 7};
+    now_us                 = f.line->close_deadline_ms * 1000 - 1;
+    feedWire(&f, credit, sizeof(credit));
+    twfRequire(f.writes == 1 && f.wire_length == 9 + 7, "the carrier lost credit before the deadline");
+    tunnelPrevDownstreamPause(f.next, f.carrier);
+    feedWire(&f, credit, sizeof(credit));
+    wloopEnterOperation();
+    tunnelPrevDownstreamResume(f.next, f.carrier);
+    const httpclient_lstate_t *wire = lineGetState(f.carrier, f.http);
+    twfRequire(f.writes == 1 && tunnelFeedbackPending(&wire->h2_output.wake),
+               "transport Resume did not schedule the carrier writer");
+    ++now_us;
+    wloopLeaveOperation(f.env.loop);
+    twfRequire(f.writes == 1 && f.line->aborting && f.carrier->aborting && ! lineIsAlive(f.line),
+               "the carrier spent credit after its linked application's deadline");
+    requireCarrierClosed(&f, 0);
+    teardown(&f);
+}
+
+static void caseHttp2CarrierEndsWithParkedUpload(void)
+{
+    twfSetCase("a departing stay-alive carrier releases its parked application upload");
+    fixture_t f;
+    setupBlockedUploadMode(&f, true);
+    tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, kH2DataPauseBytes, false));
+    tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, 1, false));
+    twfRequire(tunnelInputBlocked(f.http, f.line, true) && lineQueuedPayloadCount(f.line, true) == 1,
+               "the in-flight suffix did not park on the separate application line");
+    tunnelCloseFrom(f.next, f.carrier);
+    twfRequire(! lineIsAlive(f.line) && ! f.line->backlog_count && ! f.line->close_item && f.trace.prev_finish == 1,
+               "carrier loss stranded its application input or closed the application twice");
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
@@ -1420,8 +1580,8 @@ static void caseHttp2PeerReset(bool draining)
     twfRequire(nghttp2_submit_rst_stream(f.peer, NGHTTP2_FLAG_NONE, 1, NGHTTP2_CANCEL) == 0,
                "peer reset submission failed");
     peerPump(&f);
-    requireCarrierClosed(&f, 1);
-    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == (draining ? 0U : 1U),
+    requireCarrierClosed(&f, 0);
+    twfRequire(! lineIsAlive(f.line) && ! f.trace.prev_finish && f.line->aborting,
                "peer reset reflected Finish or failed to close its active application");
     teardown(&f);
 }
@@ -1475,15 +1635,23 @@ static void caseHttp2CompletedResponseReset(bool together)
     teardown(&f);
 }
 
-static void caseHttp2ResponseEndDoesNotCancelUpload(void)
+static void caseHttp2ResponseEndDoesNotCancelUpload(bool goaway, bool stay_alive)
 {
-    twfSetCase("HttpClient ordinary response END_STREAM does not cancel an unfinished upload");
+    twfSetCase(goaway ? "HttpClient graceful GOAWAY after response END_STREAM preserves the accepted upload"
+                      : "HttpClient ordinary response END_STREAM does not cancel an unfinished upload");
     fixture_t f;
-    setupBlockedUpload(&f);
+    setupBlockedUploadMode(&f, stay_alive);
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier) && lineIsAlive(f.line) && f.trace.next_finish == 0 && f.trace.prev_finish == 0,
                "response END_STREAM was mistaken for an unusable HTTP/2 stream");
     finishApplication(&f);
+    if (goaway)
+    {
+        twfRequire(nghttp2_submit_goaway(f.peer, NGHTTP2_FLAG_NONE, 1, NGHTTP2_NO_ERROR, NULL, 0) == 0,
+                   "peer GOAWAY submission failed");
+        peerPump(&f);
+        twfRequire(lineIsAlive(f.carrier) && ! f.carrier->aborting, "graceful GOAWAY canceled the pending upload");
+    }
     twfRequire(nghttp2_submit_window_update(f.peer, NGHTTP2_FLAG_NONE, 1, kLargeBody) == 0,
                "response-ended peer could not reopen the upload window");
     peerPump(&f);
@@ -1497,15 +1665,17 @@ static void caseHttp2ShutdownCancelsDrain(bool draining)
     twfSetCase(draining ? "HttpClient owner-worker shutdown settles a quiesced upload timer and carrier"
                         : "HttpClient owner-worker shutdown closes an active application and carrier");
     fixture_t f;
-    setupBlockedUpload(&f);
+    setupBlockedUploadMode(&f, true);
     if (draining)
         finishApplication(&f);
     wloopCloseNormalAdmission(f.env.loop);
+    tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);
+    tunnelDispatchDrain(getCurrentWorker());
     f.http->onWorkerStop(f.http, 0, NULL);
-    requireCarrierClosed(&f, 1);
-    twfRequire(f.trace.prev_finish == (draining ? 0U : 1U) && ! lineIsAlive(f.line),
+    requireCarrierClosed(&f, 0);
+    twfRequire(! f.trace.prev_finish && f.line->aborting == ! draining && ! lineIsAlive(f.line),
                "shutdown reflected Finish toward a detached application or left an active application alive");
     teardown(&f);
 }
@@ -1514,15 +1684,15 @@ static void caseHttp2FinishBeforeWebSocketReady(void)
 {
     twfSetCase("HttpClient application Finish retains pre-handshake bytes until its fixed deadline");
     fixture_t f;
-    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"close-drain-timeout-ms\":40}");
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true}");
+    GSTATE.line_close_timeout_ms = 40;
     tunnelUpstreamPayload(f.http, f.line, textPayload(&f, "queued"));
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    twfRequire(lineIsAlive(f.carrier) && bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
-                   ls->close_drain_timer != NULL,
+    twfRequire(lineIsAlive(f.carrier) && bufferqueueGetEntryCount(&ls->pending_up) == 1 && f.line->close_item != NULL,
                "application Finish discarded an upload waiting for WebSocket readiness");
-    advanceClock(&f, ls->close_drain_deadline_ms * 1000 + 1000);
-    requireCarrierClosed(&f, 1);
+    advanceClock(&f, f.line->close_deadline_ms * 1000 + 1001000);
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
@@ -1535,8 +1705,8 @@ static void setupDetachedHttp2(fixture_t *f)
     twfRequire(lineIsAlive(f->carrier) && f->trace.next_finish == 0 && f->end_streams == 1,
                "stay-alive did not retain the carrier after the request END_STREAM");
     httpclient_lstate_t *ls = lineGetState(f->carrier, f->http);
-    twfRequire(ls->application_line == NULL && ls->session != NULL && ls->close_drain_timer == NULL &&
-                   ls->close_drain_deadline_ms == 0 && wloopNTimers(f->env.loop) == 0,
+    twfRequire(ls->application_line == NULL && ls->session != NULL && ls->detached_upload.timer == NULL &&
+                   ls->detached_upload.deadline_ms == 0 && twfComponentTimers(f->env.loop) == 0,
                "retained HTTP/2 session kept the application or its upload deadline");
 }
 
@@ -1548,10 +1718,12 @@ static void caseHttp2StayAliveShutdown(void)
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier), "clean response END_STREAM prematurely closed the session");
     wloopCloseNormalAdmission(f.env.loop);
+    tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);
+    tunnelDispatchDrain(getCurrentWorker());
     f.http->onWorkerStop(f.http, 0, NULL);
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "worker stop notified a detached application");
     teardown(&f);
 }
@@ -1565,7 +1737,7 @@ static void caseHttp2StayAliveReset(uint32_t error_code)
     twfRequire(nghttp2_submit_rst_stream(f.peer, NGHTTP2_FLAG_NONE, 1, error_code) == 0,
                "peer reset submission failed");
     peerPump(&f);
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "peer reset notified a detached application");
     teardown(&f);
 }
@@ -1593,9 +1765,9 @@ static void caseDeclinedUpgrade(bool custom, bool detached)
     twfRequire(lineIsAlive(f.carrier) && f.writes == 0, "an interim response settled the upgrade");
     tunnelDownstreamPayload(f.http, f.carrier, textPayload(&f, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nerr"));
     twfRequire(f.writes == 0 && f.trace.prev_payload == 0, "declined upgrade leaked request or response bytes");
-    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == (detached ? 0U : 1U),
+    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == (custom ? 1U : 0U),
                "declined upgrade left the application open or reflected Finish");
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, custom ? 1U : 0U);
     teardown(&f);
 }
 
@@ -1700,7 +1872,7 @@ static void caseWebSocketNegotiation(bool http2, bool interim, size_t length, bo
     if (mismatch)
     {
         twfRequire(! lineIsAlive(f.line) && f.writes == 0, "mismatched protocol released application bytes");
-        requireCarrierClosed(&f, 1);
+        requireCarrierClosed(&f, http2 ? 0 : 1);
     }
     else
     {
@@ -1778,6 +1950,65 @@ static void caseWebSocketCloseDuringHandshake(bool http2, bool split_slice)
     teardown(&f);
 }
 
+static void caseHttp1WebSocketOpeningEnd(unsigned messages, bool peer_close, bool eof)
+{
+    twfSetCase(! eof        ? "HTTP/1 WebSocket Close at the opening receive limit"
+               : peer_close ? "HTTP/1 WebSocket Close and wire EOF at the opening receive limit"
+                            : "HTTP/1 WebSocket wire EOF at the opening receive limit");
+    fixture_t f;
+    setupPending(&f, 2);
+    uint8_t response[512], captured[65];
+    f.prev->fnFinishD        = twfPrevFinish;
+    f.trace.capture          = captured;
+    f.trace.capture_capacity = sizeof(captured);
+    if (! eof)
+        tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "queued"));
+
+    /* Keep 101, every one-byte message and Close in a single wire slice.
+     * Only the body count can force the decoder to yield here. */
+    size_t off = webSocketUpgradeResponse(&f, response, sizeof(response), NULL);
+    for (unsigned i = 0; i < messages; ++i)
+    {
+        response[off++] = 0x82;
+        response[off++] = 1;
+        response[off++] = (uint8_t) (i + 1);
+    }
+    if (peer_close)
+    {
+        const uint8_t close[] = {0x88, 2, 0x03, 0xe8};
+        memoryCopy(response + off, close, sizeof(close));
+        off += sizeof(close);
+    }
+
+    wloopEnterOperation();
+    feedWire(&f, response, (uint32_t) off);
+    twfRequireEqualU32(f.trace.prev_payload, 64, "unexpected opening receive boundary");
+    if (eof)
+    {
+        tunnelCloseFrom(f.next, f.carrier);
+        if (messages > 64)
+            twfRequire(tunnelFinishIsDeferred(f.http, f.carrier), "wire EOF overtook the held message");
+    }
+    wloopLeaveOperation(f.env.loop);
+    httpTestSettle(f.env.loop);
+
+    twfRequire(f.trace.prev_payload == messages && f.trace.capture_len == messages, "lost or duplicated a message");
+    for (unsigned i = 0; i < messages; ++i)
+        twfRequire(captured[i] == i + 1, "opening messages arrived out of order");
+    const char *finish = strchr(f.trace.seq, 'f');
+    twfRequire(! lineIsAlive(f.line) && ! f.line->aborting && f.trace.prev_finish == 1 && finish &&
+                   ! strchr(finish, 'p'),
+               "opening did not end with one orderly application Finish");
+    if (eof)
+        twfRequire(! f.writes, "WebSocket output reached the departed wire");
+    else
+        twfRequire(f.writes == 1 && f.wire_length == 8 && f.wire[0] == 0x88 && f.wire[1] == 0x82 &&
+                       (f.wire[6] ^ f.wire[2]) == 3 && (f.wire[7] ^ f.wire[3]) == 0xe8,
+                   "expected only a masked WebSocket Close echoing status 1000");
+    requireCarrierClosed(&f, ! eof);
+    teardown(&f);
+}
+
 static void caseWebSocketFinishDuringOpening(unsigned messages, bool peer_close)
 {
     twfSetCase(peer_close ? "Application Finish during CONNECT preserves the peer Close status"
@@ -1821,7 +2052,7 @@ static void caseWebSocketFinishDuringOpening(unsigned messages, bool peer_close)
 
 static void caseWebSocketUploadReplayRefused(void)
 {
-    twfSetCase("HttpClient aborts a detached upload when HTTP/2 refuses a queued WebSocket frame");
+    twfSetCase("HttpClient aborts a deferred upload when HTTP/2 refuses a queued WebSocket frame");
     fixture_t f;
     setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"http2-data-limit\":2097152}");
     enableWebSocketConnect(&f);
@@ -1833,7 +2064,7 @@ static void caseWebSocketUploadReplayRefused(void)
     twfRequire(lineIsAlive(f.carrier) && ! f.writes, "Finish did not wait for CONNECT");
     peerStartResponse(&f, false);
     twfRequire(! f.writes, "failed replay sent a later upload or a normal Close");
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
@@ -1849,9 +2080,9 @@ static void caseWebSocketExtensionsRejected(void)
     twfRequire(nghttp2_submit_headers(f.peer, NGHTTP2_FLAG_NONE, 1, NULL, headers, ARRAY_SIZE(headers), NULL) == 0,
                "peer could not submit extension response");
     peerPump(&f);
-    twfRequire(f.writes == 0 && ! lineIsAlive(f.line) && f.trace.prev_finish == 1,
+    twfRequire(f.writes == 0 && ! lineIsAlive(f.line) && ! f.trace.prev_finish && f.line->aborting,
                "unsupported extension activated the WebSocket");
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     teardown(&f);
 }
 
@@ -1908,7 +2139,8 @@ static void caseWebSocketCloseCredit(bool peer_close, uint8_t credit, bool expir
 {
     twfSetCase("HttpClient finishes a masked Close with exact credit or expires under the original deadline");
     fixture_t f;
-    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"close-drain-timeout-ms\":1000}");
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true}");
+    GSTATE.line_close_timeout_ms = 1000;
     enableWebSocketConnect(&f);
     const nghttp2_settings_entry limit = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, credit};
     twfRequire(nghttp2_submit_settings(f.peer, NGHTTP2_FLAG_NONE, &limit, 1) == 0, "peer window change failed");
@@ -1923,18 +2155,18 @@ static void caseWebSocketCloseCredit(bool peer_close, uint8_t credit, bool expir
     }
     else
         finishApplication(&f);
-    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == (peer_close ? 1U : 0U),
+    twfRequire(! lineCanStartWork(f.line, f.prev) && f.trace.prev_finish == (peer_close ? 1U : 0U),
                "Close retained the application or reflected Finish");
     if (credit < 6)
     {
         const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
         twfRequire(lineIsAlive(f.carrier) && ls->application_line == NULL && ! ls->receive.paused &&
-                       ls->close_drain_timer != NULL && timer_add_calls == 1 &&
+                       f.line->close_item != NULL && timer_add_calls == 1 &&
                        h2DataPendingBytes(&ls->h2_data) == 6U - credit && f.writes == (credit != 0) &&
                        (credit == 0 || (frameLength(f.wire) == credit && ! (f.wire[4] & NGHTTP2_FLAG_END_STREAM))),
                    "partial Close lost its carrier or finalized prematurely");
         if (expire)
-            advanceClock(&f, ls->close_drain_deadline_ms * 1000 + 1000);
+            advanceClock(&f, f.line->close_deadline_ms * 1000 + 1001000);
         else
         {
             const uint8_t update[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, (uint8_t) (6 - credit)};
@@ -1948,7 +2180,97 @@ static void caseWebSocketCloseCredit(bool peer_close, uint8_t credit, bool expir
                        f.wire[last + 3] == NGHTTP2_DATA && (f.wire[last + 4] & NGHTTP2_FLAG_END_STREAM) != 0,
                    "Close did not terminate precisely on its final byte");
     }
+    requireCarrierClosed(&f, expire ? 0U : 1U);
+    teardown(&f);
+}
+
+static void caseRetainedWebSocketClose(bool local_first, uint8_t peer_flags)
+{
+    twfSetCase(local_first ? "A retained WebSocket reads peer Close after local END_STREAM"
+                           : "Peer Close ends a retained WebSocket after its reply");
+    fixture_t f;
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"stay-alive\":true}");
+    enableWebSocketConnect(&f);
+    peerStartResponse(&f, false);
+    resetWire(&f);
+    if (local_first)
+    {
+        finishApplication(&f);
+        httpTestSettle(f.env.loop);
+        twfRequire(lineIsAlive(f.carrier) && ! f.trace.next_finish && f.writes == 1 &&
+                       f.wire[4] == NGHTTP2_FLAG_END_STREAM,
+                   "expected the wire to survive local END_STREAM");
+
+        /* Discard the late message and Ping. The peer can still end the
+         * WebSocket on this stream after the application has left. */
+        const uint8_t late[] = {0, 0, 5, NGHTTP2_DATA, 0, 0, 0, 0, 1, 0x82, 1, 'x', 0x89, 0};
+        feedWire(&f, late, sizeof(late));
+        httpTestSettle(f.env.loop);
+        twfRequire(lineIsAlive(f.carrier) && ! f.trace.prev_payload && f.writes == 1,
+                   "late WebSocket input closed the carrier or generated DATA after END_STREAM");
+    }
+
+    const uint8_t close[] = {0, 0, 2, NGHTTP2_DATA, peer_flags, 0, 0, 0, 1, 0x88, 0};
+    feedWire(&f, close, sizeof(close));
+    httpTestSettle(f.env.loop);
+    twfRequire(f.writes == 1 && f.wire_length == HTTP2_FRAME_HDLEN + 6 && f.wire[3] == NGHTTP2_DATA &&
+                   f.wire[4] == NGHTTP2_FLAG_END_STREAM && f.wire[9] == 0x88 && f.wire[10] == 0x80,
+               "expected exactly one masked Close with END_STREAM");
+    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == (local_first ? 0U : 1U),
+               "peer Close missed the application or reflected Finish");
     requireCarrierClosed(&f, 1);
+    teardown(&f);
+}
+
+static void caseWebSocketPingAfterClose(void)
+{
+    twfSetCase("a yielded WebSocket Ping cannot queue DATA behind a retained carrier's Close");
+    fixture_t f;
+    setup(&f, "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"stay-alive\":true}");
+    enableWebSocketConnect(&f);
+    const nghttp2_settings_entry limit = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 6};
+    twfRequire(nghttp2_submit_settings(f.peer, NGHTTP2_FLAG_NONE, &limit, 1) == 0, "peer window change failed");
+    peerPump(&f);
+    peerStartResponse(&f, false);
+    resetWire(&f);
+    const uint8_t ping[] = {0, 0, 2, NGHTTP2_DATA, 0, 0, 0, 0, 1, 0x89, 0};
+    feedWire(&f, ping, sizeof(ping));
+    twfRequire(f.wire_length == HTTP2_FRAME_HDLEN + 6 && f.wire[9] == 0x8a && f.wire[10] == 0x80,
+               "the live stream did not spend its initial credit on a masked Pong");
+    resetWire(&f);
+    tunnelBlockDownstreamPayload(f.prev, f.line);
+
+    // The last body and a Ping share a receive slice. Closing the reader
+    // releases the body and lets the decoder reach the Ping after Close.
+    enum
+    {
+        kBodies = kTunnelPayloadHandoffBytes / kHttpReceiveSliceBytes + 1
+    };
+    uint8_t              input[HTTP2_FRAME_HDLEN + 3 * (kBodies + 1)] = {0};
+    const http2_frame_hd header = {.length = sizeof(input) - HTTP2_FRAME_HDLEN, .type = kHttP2Data, .stream_id = 1};
+    http2FrameHdPack(&header, input);
+    for (unsigned i = 0; i <= kBodies; ++i)
+    {
+        uint8_t *frame = input + HTTP2_FRAME_HDLEN + 3 * i;
+        frame[0]       = i == kBodies ? 0x89 : 0x82;
+        frame[1]       = 1;
+        frame[2]       = 'x';
+    }
+    feedWire(&f, input, sizeof(input));
+    httpTestSettle(f.env.loop);
+    const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+    twfRequire(ls->receive.held && ! f.trace.prev_payload && ! f.writes, "expected the body to hold the Ping");
+    finishApplication(&f);
+    httpTestSettle(f.env.loop);
+    const uint8_t update[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, 6};
+    feedWire(&f, update, sizeof(update));
+    httpTestSettle(f.env.loop);
+    twfRequire(lineIsAlive(f.carrier) && ! f.trace.prev_payload && f.wire_length == HTTP2_FRAME_HDLEN + 6 &&
+                   f.wire[3] == NGHTTP2_DATA && f.wire[4] == NGHTTP2_FLAG_END_STREAM && f.wire[9] == 0x88 &&
+                   ! closeDrainIsActive(&ls->detached_upload) && ! h2DataPendingBytes(&ls->h2_data) &&
+                   ! h2DataRetainedCharge(&ls->h2_data),
+               "a Pong remained behind the terminal DATA frame");
+    checkRetainedCarrierPing(&f);
     teardown(&f);
 }
 
@@ -2003,7 +2325,7 @@ static void caseHttp2StayAlivePeerGoAway(uint32_t error_code)
         twfRequire(lineIsAlive(f.carrier), "graceful GOAWAY dropped a response on an accepted stream");
         peerStartResponse(&f, true);
     }
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, error_code == NGHTTP2_NO_ERROR ? 1 : 0);
     teardown(&f);
 }
 
@@ -2095,8 +2417,8 @@ static void caseHttp2QueueHardLimit(bool charge, bool custom_limit)
     }
     else
         tunnelUpstreamPayload(f.http, f.line, payload(&f, limit + 1, false));
-    requireCarrierClosed(&f, 1);
-    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 1,
+    requireCarrierClosed(&f, 0);
+    twfRequire(! lineIsAlive(f.line) && ! f.trace.prev_finish && f.line->aborting,
                "HTTP/2 provider limit did not settle the affected application");
     teardown(&f);
 }
@@ -2108,7 +2430,7 @@ static void finishApplicationAfterQueuedReset(tunnel_t *prev, line_t *line)
      * application behind its already submitted source Finish. */
     const uint8_t reset[] = {0, 0, 4, NGHTTP2_RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, NGHTTP2_CANCEL};
     feedWire(f, reset, sizeof(reset));
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfRequire(! lineCanStartWork(line, prev) && lineIsAlive(f->carrier),
                "queued carrier loss entered a different active line");
 }
@@ -2117,10 +2439,10 @@ static void caseHttp2CarrierCloseAllowsIndependentApplicationFinish(void)
 {
     twfSetCase("HttpClient queued carrier close competes with an earlier application Finish");
     fixture_t f;
-    setupBlockedUpload(&f);
+    setupBlockedUploadMode(&f, true);
     f.prev->fnPauseD = finishApplicationAfterQueuedReset;
     tunnelDownstreamPause(f.prev, f.line);
-    requireCarrierClosed(&f, 1);
+    requireCarrierClosed(&f, 0);
     twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 0 && f.writes == 0,
                "carrier close reflected to the finished application or admitted more output");
     teardown(&f);
@@ -2130,9 +2452,10 @@ static void finishCarrierOnReadResume(tunnel_t *next, line_t *carrier)
 {
     fixture_t *f = active;
     twfRequire(carrier == f->carrier && carrier != f->line, "Resume reached the wrong transport");
-    twfRequireLineStateZeroed(f->line, f->http, "Resume found the original application still associated");
+    twfRequire(! tunnelCanSend(f->http, f->line, false) && ! lineCanStartWork(f->line, f->prev),
+               "wire Resume preceded the application close");
     twfNextResume(next, carrier);
-    tunnelCloseFrom(next, carrier, NULL);
+    tunnelCloseFrom(next, carrier);
     twfRequire(! lineCanStartWork(carrier, next), "transport remained admitted after close");
 }
 
@@ -2140,11 +2463,20 @@ static void caseHttp2FinishReleasesApplicationReadPause(bool carrier_finishes)
 {
     twfSetCase("HttpClient application Finish releases response-read Pause for upload control frames");
     fixture_t f;
-    setupBlockedUpload(&f);
+    setup(&f,
+          carrier_finishes ? "{\"host\":\"unit.test\",\"http-version\":2,\"stay-alive\":true}"
+                           : "{\"host\":\"unit.test\",\"http-version\":2}");
+    createPeerWithWindow(&f, 0, true);
+    resetWire(&f);
     f.trace.len    = 0;
     f.trace.seq[0] = '\0';
-    tunnelUpstreamPause(f.http, f.line);
-    twfRequireEqualText(f.trace.seq, "U", "application read Pause did not reach its owned carrier");
+    tunnelNextUpstreamPause(f.prev, f.line);
+    twfRequireEqualText(f.trace.seq, "U", "application read Pause did not reach its wire");
+    if (! carrier_finishes)
+    {
+        tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, kLargeBody, false));
+        twfRequireEqualText(f.trace.seq, "UR", "waiting for credit did not reopen the control reader");
+    }
     if (carrier_finishes)
         f.next->fnResumeU = finishCarrierOnReadResume;
     finishApplication(&f);
@@ -2198,7 +2530,7 @@ static void caseSplitRequestPaths(void)
                    strcmp(accept, "application/octet-stream") == 0,
                "download lost its request-specific Accept");
 
-    tunnelCloseFrom(f.prev, f.line, NULL);
+    tunnelCloseFrom(f.prev, f.line);
     twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0 && f.trace.next_finish == 2,
                "split close did not retire both transports");
     teardown(&f);
@@ -2245,18 +2577,29 @@ int main(void)
     caseHttp2AlreadyExhaustedWindow(20, false);
     caseHttp2AlreadyExhaustedWindow(65535, true);
     caseHttp2FinishDrainsAfterApplicationDies();
-    caseHttp2DrainDeadline(false);
-    caseHttp2DrainDeadline(true);
+    caseHttp2DrainDeadline(60000, true, false);
+    caseHttp2DrainDeadline(600000, true, false);
+    caseHttp2DrainDeadline(60000, false, false);
+    caseHttp2DrainDeadline(600000, false, false);
+    caseHttp2DrainDeadline(30000, false, true);
     caseHttp2DeadlineDuringSynchronousOutput();
-    caseHttp2DrainTimerFailure(0);
-    caseHttp2DrainTimerFailure(1);
-    caseHttp2DrainTimerFailure(2);
+    caseHttp2ClosingAdmission(false);
+    caseHttp2ClosingAdmission(true);
+    caseDetachedH2cLateAcceptance();
+    caseDetachedUploadDeadline(5000, false);
+    caseDetachedUploadDeadline(5000, true);
+    caseDetachedUploadDeadline(600000, false);
+    caseDetachedUploadDeadline(600000, true);
     caseHttp2CarrierFinishDuringDrain();
+    caseHttp2CarrierEndsWithParkedUpload();
+    caseHttp2LinkedUploadDeadline();
     caseHttp2PeerReset(false);
     caseHttp2PeerReset(true);
     caseHttp2CompletedResponseReset(false);
     caseHttp2CompletedResponseReset(true);
-    caseHttp2ResponseEndDoesNotCancelUpload();
+    caseHttp2ResponseEndDoesNotCancelUpload(false, false);
+    caseHttp2ResponseEndDoesNotCancelUpload(true, false);
+    caseHttp2ResponseEndDoesNotCancelUpload(true, true);
     caseHttp2ShutdownCancelsDrain(false);
     caseHttp2ShutdownCancelsDrain(true);
     caseHttp2FinishBeforeWebSocketReady();
@@ -2287,6 +2630,12 @@ int main(void)
         caseWebSocketCloseDuringHandshake(http2 != 0, true);
     }
     caseWebSocketCloseDuringHandshake(false, false);
+    for (unsigned messages = 64; messages <= 65; ++messages)
+    {
+        caseHttp1WebSocketOpeningEnd(messages, true, false);
+        caseHttp1WebSocketOpeningEnd(messages, false, true);
+        caseHttp1WebSocketOpeningEnd(messages, true, true);
+    }
     for (unsigned messages = kTunnelDispatchQuantum - 1; messages <= kTunnelDispatchQuantum + 1; ++messages)
     {
         caseWebSocketFinishDuringOpening(messages, false);
@@ -2302,6 +2651,10 @@ int main(void)
     caseWebSocketCloseCredit(true, 6, false);
     caseWebSocketCloseCredit(true, 1, true);
     caseWebSocketCloseCredit(false, 6, false);
+    caseRetainedWebSocketClose(false, NGHTTP2_FLAG_END_STREAM);
+    caseRetainedWebSocketClose(true, NGHTTP2_FLAG_END_STREAM);
+    caseRetainedWebSocketClose(true, NGHTTP2_FLAG_NONE);
+    caseWebSocketPingAfterClose();
     caseWebSocketReentrantWrites();
     caseH2cSettings();
     caseCustomUpgrade(0);

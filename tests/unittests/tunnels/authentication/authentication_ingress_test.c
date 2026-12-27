@@ -9,6 +9,7 @@
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
+#include "tunnel_dispatch.h"
 #include "wendian.h"
 #include "wevent.h"
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
@@ -102,12 +103,6 @@ static sbuf_t *join(sbuf_t *first, sbuf_t *second)
     lineReuseBuffer(observed_line, first);
     lineReuseBuffer(observed_line, second);
     return combined;
-}
-
-static void finish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    tunnelPrevDownstreamFinish(t, l);
 }
 
 static void init(tunnel_t *t, line_t *l)
@@ -225,7 +220,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         if (finish_output)
         {
             finish_output = false;
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
         }
         return;
     }
@@ -295,7 +290,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
     {
         finish_input = false;
         lineReuseBuffer(l, b);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (! fragment)
@@ -333,6 +328,7 @@ static void setup(uint32_t medium)
     nested_suffix_mode                    = 0;
     memoryZero(&worker, sizeof(worker));
     GSTATE.flag_initialized      = true;
+    GSTATE.line_close_timeout_ms = 600000;
     GSTATE.workers_count         = 1;
     GSTATE.workers               = &worker;
     GSTATE.shortcut_buffer_pools = pools;
@@ -367,7 +363,7 @@ static void setup(uint32_t medium)
     transport->fnPayloadU = input;
     transport->fnPayloadD = output;
     transport->fnEstD     = established;
-    transport->fnFinishD  = finish;
+    client->onLineCleanup = authenticationclientReleaseControlLine;
     client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
     client->fnEstD        = authenticationclientTunnelDownstreamEst;
     client->fnPauseD      = authenticationclientTunnelDownstreamPause;
@@ -431,6 +427,9 @@ static void teardown(void)
     authenticationclientTunnelDestroy(client, wwLifecycleProcessShutdown());
     authTestPeerDestroy(server);
     tunnelDestroy(transport);
+
+    tunnelDispatchQuiesce(&worker);
+    tunnelDispatchDrain(&worker);
     workerMessagesDestroy(&worker);
     wloopDestroy(&loops[0]);
     mutexDestroy(&worker.control_mutex);
@@ -567,11 +566,11 @@ static void testCodecNegotiation(bool client_enabled, bool server_enabled)
     require(authenticate_requests == 1 && state()->brotli_negotiated == negotiated && compressed_image == negotiated &&
                 authenticationclientIsReady(client),
             "fragmented image did not follow codec negotiation");
-    line_t *other_line = lineCreateForTunnel(client, 0);
+    line_t *other_line = lineCreate(chain, 0);
     sbuf_t *bulk       = request(42, 16385);
     require(authTestPeerBulkAllowed(server, observed_line, bulk) && ! authTestPeerBulkAllowed(server, other_line, bulk),
             "bulk allowance escaped its negotiated line");
-    tunnelCloseFrom(client, other_line, NULL);
+    lineReleaseUnregistered(other_line);
     bufferpoolReuseBuffer(pools[0], bulk);
     user_handle_t handle;
     require(authenticationclientGetUserByPassword(client, "account-0", &handle) &&

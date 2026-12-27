@@ -2,23 +2,11 @@
 
 void httpproxyserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
-    hps_lstate_t  *ls = lineGetState(l, t);
-    hps_session_t *s  = ls->session;
-    assert(ls->child);
-    if (s->child != l || ! hpsIsActive(s))
+    hps_session_t *s = lineGetState(l, t);
+    if (s->established)
         return;
-    hpsRetain(s);
-    if (! s->child_established)
-    {
-        s->child_established = true;
-        s->connect_at        = 0;
-        s->progress_at       = hpsNowMs(s);
-    }
-    if (! s->established)
-    {
-        s->established = true;
-        tunnelPrevDownstreamEst(t, s->client);
-    }
-    hpsPump(s);
-    hpsRelease(s);
+    s->established = true;
+    s->connect_at  = 0;
+    s->progress_at = hpsNowMs(s);
+    tunnelPrevDownstreamEst(t, l);
 }

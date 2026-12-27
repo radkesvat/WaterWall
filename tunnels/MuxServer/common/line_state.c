@@ -2,12 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void muxserverCloseFromProtocol(tunnel_t *t, line_t *child_l)
-{
-    muxserver_lstate_t *child = lineGetState(child_l, t);
-    muxserverCloseChildKeepParent(t, child->parent->l, child->parent, child, true);
-}
-
 static void muxserverChildActivity(tunnel_t *t, line_t *child_l)
 {
     muxserver_lstate_t *child = lineGetState(child_l, t);
@@ -15,16 +9,18 @@ static void muxserverChildActivity(tunnel_t *t, line_t *child_l)
         muxserverRefreshChildIdle(t, child);
 }
 
+static void releaseServiceSlot(tunnel_t *t)
+{
+    muxserverReleaseLiveChildSlot(tunnelGetState(t));
+}
+
 static const mux_role_t muxserverRole = {
-    .orientation = kMuxChildrenTowardNext,
-    .defer       = muxserverDeferChild,
-    .sync        = muxserverSyncChildSource,
-    .loss        = muxserverHandleParentLoss,
-    .close       = muxserverCloseFromProtocol,
-    .defer_input = muxserverDeferChildDelivery,
-    .peer_close  = muxserverAdvancePeerClose,
-    .activity    = muxserverChildActivity,
-    .open        = muxserverOpenChild,
+    .release_slot = releaseServiceSlot,
+    .orientation  = kMuxChildrenTowardNext,
+    .defer        = muxserverDeferChild,
+    .loss         = muxserverHandleParentLoss,
+    .activity     = muxserverChildActivity,
+    .open         = muxserverOpenChild,
 };
 
 void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l, bool is_child,
@@ -42,14 +38,15 @@ void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l
                 &ts->limits,
                 &ts->memory_budget,
                 &worker->deferred_closes,
+                &worker->reactive,
                 ts->flow_control == kMuxCredit,
+                ts->keepalive,
                 ts->log_main_line_stats ? &worker->pressure_generation : NULL);
     if (is_child)
         return;
     ls->parent_state->rejection_bucket.tokens = kMuxServerRejectedOpenBurst;
     if (ts->flow_control == kMuxCredit)
-        muxInitCredit(
-            ls, &worker->credit, &ts->memory_budget, &worker->close_depth, ts->keepalive, ts->adaptive_window);
+        muxInitCredit(ls, &worker->credit, &ts->memory_budget, ts->keepalive, ts->adaptive_window);
 }
 
 void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls)

@@ -8,7 +8,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 ## Overview
 
 `KeepAliveClient` is a small framing tunnel that wraps upstream payloads with a `5`-byte keepalive header and
-periodically sends ping control frames on every live borrowed line it tracks.
+periodically sends ping control frames while both sides of the line remain open.
 
 The purpose of this tunnel is to periodically send/recv ping-pong messages that keep the connection appearing active, preventing timeout-based middleboxes (such as NAT devices and others) from closing it.
 
@@ -87,7 +87,7 @@ per line. An empty pong on that same line acknowledges it; application frames,
 peer pings, unknown kinds and nonempty pongs do not.
 
 `tolerance-ms` defaults to `90000` and must be an integer in `1..2147483647`.
-A missing or late pong requests managed close of this connection. This
+A missing or late pong aborts this connection. This
 node does not recreate it. Deadlines use the owner event loop's monotonic clock.
 The separate deadline item is canceled by a timely pong and is never extended by
 the ping item. Expiry is handled on the first idle-table check at or after the
@@ -98,7 +98,10 @@ Pause and Resume in either direction are forwarded transparently, including
 repeated notifications. Due Ping and ready Pong output do not wait for Resume.
 The worker delivers Ping frames in order and queues each Pong reply. The node keeps no separate pending-Pong queue. Any outstanding reply
 deadline continues, and a timely empty Pong can acknowledge it during Pause.
-Finish stops the parser, releases retained input and cancels both idle items.
+Permanent closure on either side stops new probes and cancels the outstanding
+reply deadline. An adapter can still finish writing bytes it already accepted
+under the original line closing deadline. Finish releases any remaining input
+and timers.
 
 The tolerance includes paused time, queueing and transfer time. Pongs share the same
 ordered stream as normal frames and may wait behind a 1 MiB body, so choose a
@@ -168,13 +171,10 @@ Frame kinds are:
 
 ### Finish Behavior
 
-On either directional `Finish`, `KeepAliveClient`:
-
-1. cancels its ping and reply-deadline items and releases its worker tracking
-2. destroys its own per-line state
-3. propagates the received directional finish
-
-This matches Waterwall’s normal directional finish pattern and avoids touching line state after destruction.
+A downstream `Finish` with a partial frame aborts the connection.
+WaterWall propagates clean `Finish` in the incoming direction and runs
+registered cleanup once. Cleanup removes the ping and reply-deadline
+items and releases the reader.
 
 ### Splice Support
 
@@ -200,13 +200,12 @@ guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the he
 Pause is forwarded promptly and does not interrupt
 that synchronous batch. Repeated Pause/Resume pass through unchanged; due pings
 and ready replies can proceed during advisory Pause. A blocked upstream
-delivery or next receiver defers a new probe without starting its reply deadline. Framing and watchdog duties last for
-the whole connection, so this node remains active and cannot permanently bypass
-itself. Pause and Resume never postpone an outstanding reply deadline.
+delivery or next receiver defers a new probe without starting its reply deadline. Framing continues
+until Finish, so this node stays on the path. Pause and Resume never postpone an outstanding reply deadline.
 
-Malformed frame lengths or a failure to retain incomplete input trigger
-managed close. The node clears its reader on the borrowed line. The
-worker releases buffers for canceled deliveries.
+A malformed frame length or a failure to retain incomplete input aborts
+the borrowed line. Cleanup releases the reader and the worker recycles
+buffers for canceled deliveries.
 
 ### Node Metadata
 

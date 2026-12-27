@@ -25,7 +25,6 @@ typedef struct mux_credit_config_s
     mux_parent_output_t *output;
     splice_stream_t     *stream;
     mux_pressure_t      *pressure;
-    unsigned            *close_depth;
     mux_orientation_t    orientation;
     uint32_t             slots, child_limit, resume_threshold, parent_limit, write_limit;
     bool                 keepalive;
@@ -36,7 +35,7 @@ typedef struct mux_credit_config_s
      * settles a live association using the wrapper's normal local close
      * path (including muxCreditDetach and notification to the child). */
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t);
-    void (*close)(tunnel_t *, line_t *child);
+    void (*close)(tunnel_t *, line_t *child, bool failed);
     void (*loss)(tunnel_t *, line_t *parent, bool notify);
     void (*activity)(tunnel_t *, line_t *child);               // Optional server idle refresh.
     void (*pong)(tunnel_t *, line_t *parent, mux_cid_t token); // Optional client acknowledgement.
@@ -57,6 +56,8 @@ void     muxCreditDrainSessions(mux_credit_worker_t *worker);
 bool     muxCreditReady(const mux_credit_parent_t *credit);
 bool     muxCreditCanAttach(const mux_credit_parent_t *credit);
 uint32_t muxCreditCount(const mux_credit_parent_t *credit);
+/* At parent loss, does this CID still owe part of an incoming DATA body? */
+bool muxCreditHasIncompleteData(const mux_credit_parent_t *credit, mux_cid_t cid);
 
 /* No callbacks. Attach after join before Est/Init. Detach before clearing
  * the child's state (not needed during parent loss). reset only for local

@@ -19,7 +19,8 @@ void routerLinestateDestroy(line_t *l, router_lstate_t *ls)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void routerCleanup(tunnel_t *t, line_t *l)
+void routerCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard reason;
     routerLinestateDestroy(l, lineGetState(l, t));
 }

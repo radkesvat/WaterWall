@@ -12,7 +12,7 @@ void speedlimitTunnelUpstreamPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buf
     if (settings->work_mode == kSpeedLimitWorkModeDrop)
     {
         if (speedlimitGrantBytes(tunnel, line, sbufGetLength(buffer), false) == sbufGetLength(buffer))
-            tunnelNextUpstreamPayload(tunnel, line, buffer);
+            speedlimitForwardGranted(tunnel, line, true, buffer);
         else
         {
             speedlimitLogDrop(tunnel, line, sbufGetLength(buffer), true);

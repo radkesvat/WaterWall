@@ -197,7 +197,7 @@ int main(int argc, char **argv)
         {
             for (unsigned downstream = 0; downstream < 2; ++downstream)
             {
-                twfSetCase(downstream ? "large reply queued during CONNECT" : "client application queue byte limit");
+                twfSetCase(downstream ? "large reply queued during CONNECT" : "client application queue storage limit");
                 line_t *l = twfObservedLine(prev);
                 addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
                 tunnelNextUpstreamInit(prev, l);
@@ -212,13 +212,21 @@ int main(int argc, char **argv)
                     tunnelPrevDownstreamPayload(next, l, b);
                     twfRequire(lineIsAlive(l) && reply_delivered && tunnelIsTransparentForLine(client, l),
                                "queued reply did not complete through the transparent slot");
-                    tunnelCloseFrom(prev, l, NULL);
+                    tunnelCloseFrom(prev, l);
                 }
                 else
                 {
                     sbuf_t *b = bufferpoolGetBestFit(env.pool, kSocks5ClientMaxPendingUpBytes + 1, 0);
                     sbufSetLength(b, kSocks5ClientMaxPendingUpBytes + 1);
                     tunnelNextUpstreamPayload(prev, l, b);
+                    twfRequire(lineCanStartWork(l, client) &&
+                                   lineQueuedCost(l, true).bytes == kSocks5ClientMaxPendingUpBytes + 1,
+                               "an in-budget TCP upload hit the separate UDP byte limit");
+                    b = twfTrackAcquired(sbufCreateWithPadding(kLineQueueLimit, 64));
+                    sbufSetLength(b, 1);
+                    tunnelNextUpstreamPayload(prev, l, b);
+                    twfRequire(l->aborting && ! lineQueuedCost(l, true).charge,
+                               "queued storage overflow missed abort or charge release");
                 }
                 twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1,
                            "client teardown leaked ownership or left flow alive");

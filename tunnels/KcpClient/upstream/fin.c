@@ -9,11 +9,8 @@ void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     kcp_session_t       *engine   = kcpclientDetach(ls);
     if (attached && kcpSessionIsAlive(engine))
     {
-        kcpclient_tstate_t *ts = tunnelGetState(t);
-        if (atomicLoadRelaxed(&ts->stopping) || ts->workers[session->wid].quiescing)
-            kcpSessionAbort(engine, kKcpAborted);
-        else
-            kcpSessionAppFinish(engine, kcpclientReleaseReadHold);
+        // A shutdown request closes new-session admission. The engine
+        // observes effective worker quiescence when it starts the drain.
+        kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l), kcpclientReleaseReadHold);
     }
-    kcpSessionRelease(engine);
 }

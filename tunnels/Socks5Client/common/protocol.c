@@ -45,7 +45,7 @@ bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
     if (! udp && ! socks5AddressFromContext(&ls->target_addr, &target))
     {
         LOGE("Socks5Client: unsupported or missing destination address");
-        socks5clientCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
 

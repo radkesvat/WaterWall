@@ -32,9 +32,9 @@ static void preconnectclientOpenSpareMessageReceived(void *worker_arg, void *arg
     const wid_t                     wid  = worker->wid;
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
 
-    /* Finish on the first spare may still be queued behind this batch.
-     * Return this reservation once. Already-open connections stay live. */
-    if (pool->failure_streak != 0 || tunnelFeedbackPending(&pool->open_feedback))
+    /* A batch can open the full window before a rejection arrives.
+     * Return any unspent reservations once recovery has started. */
+    if (pool->failure_streak != 0)
     {
         assert(pool->connecting_count > 0);
         pool->connecting_count--;
@@ -94,7 +94,7 @@ void preconnectclientRefill(tunnel_t *t, wid_t wid)
     assert(currentThreadOwnsWorker(wid));
 
     wloop_t *loop = getWorkerLoop(wid);
-    if (wloopIsQuiescing(loop) || tunnelFeedbackPending(&pool->open_feedback))
+    if (wloopIsQuiescing(loop))
         return;
 
     if (pool->failure_streak != 0)

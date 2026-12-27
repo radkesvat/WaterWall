@@ -2,25 +2,25 @@
 
 #include "loggers/network_logger.h"
 
-static void observe(mux_pressure_queue_t *peak, const buffer_queue_t *queue)
+static void observe(mux_pressure_queue_t *peak, mux_pressure_queue_t sample)
 {
-    peak->bytes  = max(peak->bytes, bufferqueueGetLength(queue));
-    peak->charge = max(peak->charge, bufferqueueGetCharge(queue));
-    peak->items  = max(peak->items, bufferqueueGetEntryCount(queue));
+    peak->bytes  = max(peak->bytes, sample.bytes);
+    peak->charge = max(peak->charge, sample.charge);
+    peak->items  = max(peak->items, sample.items);
 }
 
-void muxPressureQueue(mux_pressure_t *p, mux_pressure_child_t *child, const buffer_queue_t *queue)
+void muxPressureSample(mux_pressure_t *p, mux_pressure_child_t *child, mux_pressure_queue_t sample)
 {
-    if (! p || ! p->output || ! queue)
+    if (! p || ! p->output)
         return;
-    observe(&child->peak, queue);
-    observe(&p->peak_child, queue);
+    observe(&child->peak, sample);
+    observe(&p->peak_child, sample);
 }
 
 void muxPressureOutput(mux_pressure_t *p)
 {
     if (p && p->output)
-        observe(&p->peak_output, &p->output->pending);
+        observe(&p->peak_output, muxPressureQueue(&p->output->pending));
 }
 
 void muxPressureFeedback(mux_pressure_t *p, bool added)
@@ -82,7 +82,7 @@ void muxPressureRequest(mux_pressure_t *p, mux_pressure_child_t *child, uint64_t
 }
 
 void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t cid, uint8_t flag, uint64_t decoded,
-                      const buffer_queue_t *queue, const mux_parent_output_t *output)
+                      mux_pressure_queue_t queue, const mux_parent_output_t *output)
 {
     if (! p || ! p->output)
         return;
@@ -108,9 +108,9 @@ void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t 
          (unsigned long long) p->requested,
          (unsigned long long) (captured ? child->request_offset : decoded),
          captured ? (unsigned long long) child->request_us : getHRTimeUs(),
-         queue ? bufferqueueGetLength(queue) : 0,
-         queue ? bufferqueueGetCharge(queue) : 0,
-         queue ? bufferqueueGetEntryCount(queue) : 0,
+         queue.bytes,
+         queue.charge,
+         queue.items,
          child->peak.bytes,
          child->peak.charge,
          child->peak.items,

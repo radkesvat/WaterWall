@@ -51,6 +51,7 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = muxclientCleanup;
     t->fnInitU    = &muxclientTunnelUpstreamInit;
     t->fnFinishU  = &muxclientTunnelUpstreamFinish;
     t->fnPayloadU = &muxclientTunnelUpstreamPayload;
@@ -68,11 +69,10 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
 
     const cJSON                  *settings                      = node->node_settings_json;
     muxclient_tstate_t           *ts                            = tunnelGetState(t);
-    mux_limits_t                  limits                        = muxGetDefaultLimits(RAM_PROFILE);
     uint32_t                      staged_fixed_connections      = 0;
 
     if (! muxReadFlowControl(node, "MuxClient", &ts->flow_control, &ts->selector_source, &ts->adaptive_window) ||
-        ! muxReadLimits(settings, "MuxClient", ts->flow_control, &limits, &ts->memory_budget))
+        ! muxReadLimits(settings, "MuxClient", ts->flow_control, &ts->limits, &ts->memory_budget))
     {
         tunnelDestroy(t);
         return NULL;
@@ -92,7 +92,8 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->ping_interval_ms = (uint32_t) ping_interval;
     ts->pong_timeout_ms  = (uint32_t) pong_timeout;
 
-    ts->limits = limits;
+    if (ts->flow_control == kMuxReactive)
+        t->payloadAdmissionU = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
@@ -110,6 +111,7 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->workers_count         = (uint32_t) wc;
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
+        muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
         bufferbudgetInit(&ts->worker_states[wid].detached_queue_budget,
                          (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
         bufferbudgetInit(&ts->worker_states[wid].pending_loss_queue_budget,

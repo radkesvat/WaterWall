@@ -222,18 +222,17 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     const cJSON           *settings = node->node_settings_json;
 
     t->fnInitU    = &socks5clientTunnelUpstreamInit;
-    t->fnFinishU  = &socks5clientTunnelUpstreamFinish;
     t->fnPayloadU = &socks5clientTunnelUpstreamPayload;
     t->fnPauseU   = &socks5clientTunnelUpstreamPause;
     t->fnResumeU  = &socks5clientTunnelUpstreamResume;
     t->fnEstD     = &socks5clientTunnelDownstreamEst;
-    t->fnFinishD  = &socks5clientTunnelDownstreamFinish;
     t->fnPayloadD = &socks5clientTunnelDownstreamPayload;
     t->fnPauseD   = &socks5clientTunnelDownstreamPause;
     t->fnResumeD  = &socks5clientTunnelDownstreamResume;
 
     t->onChain = &socks5clientTunnelOnChain;
 
+    t->onLineCleanup = socks5clientCleanup;
     t->onDestroy = &socks5clientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

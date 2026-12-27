@@ -376,9 +376,10 @@ splice capability does not guarantee zero-copy or a measured speed increase.
 
 ### Finish Behavior
 
-On TCP, the node forwards Finish away from its sender. On UDP, loss of
-either the application line or the owned carrier detaches both links and
-starts closure of the other line. Earlier submissions keep their order.
+On TCP, WaterWall forwards orderly Finish away from its sender.
+On UDP, loss of the application line or the owned carrier detaches both
+links before closing the other line. An orderly close preserves earlier
+submissions on that line. Abort cancels pending work on both lines.
 Each line releases its own storage as its participants retire.
 
 ### Node Metadata

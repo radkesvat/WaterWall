@@ -271,9 +271,12 @@ ordinary memory; enabling splice does not make payload generation zero-copy.
 Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
 bytes, compacting before refusing excess storage. This bound applies only to the queue.
 
-Each send task respects `Pause` and sends at most one TCP `DATA` frame or 32 UDP
-`DATA` frames per stream. The next task runs on a later loop turn. A configured
-rate limit can delay it further. TCP keeps the configured `payload-size` per frame.
+Each send task respects `Pause`. Per stream it sends up to 1 MiB of one
+TCP `DATA` body or up to 32 complete UDP `DATA` frames. A larger TCP frame
+keeps one header and the configured `payload-size` across tasks. If a
+failure prevents the sender from completing that body, it aborts the
+stream. The next task runs on a later loop turn. A rate limit can delay
+it further.
 
 ## Implementation details
 
@@ -299,9 +302,12 @@ On start, `SpeedTestClient` schedules one startup task per requested stream. Eac
 - sends upstream `Init` to the next tunnel
 - arms a watchdog for the configured timeout
 
-The client registers each normal line before `Init`. On completion or
-failure it records the result once, detaches the stream and asks the runtime
-to finish the initialized path. A received `Finish` ends the stream locally.
+The client registers each normal line before `Init`. A stream that survives
+startup gets its watchdog even if a `Pause` delays `HELLO`. Cleanup detaches
+the line and records its result once. An `Abort` during the exchange counts
+as a failed stream. Worker shutdown releases any remaining streams without
+adding results.
+
 Once the UDP handshake succeeds, a late `HELLO` retry cannot start a second
 data sender or move its pacing deadline.
 

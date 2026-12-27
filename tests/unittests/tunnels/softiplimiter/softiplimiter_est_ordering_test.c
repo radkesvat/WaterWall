@@ -49,12 +49,12 @@ static void nestedAfterFirst(est_fixture_t *f, line_t *l)
 
 static void closeFromEst(est_fixture_t *f, line_t *l)
 {
-    tunnelCloseFrom(f->prev, l, NULL);
+    tunnelCloseFrom(f->prev, l);
 }
 
 static void ownerLoss(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void setup(est_fixture_t *f)
@@ -65,8 +65,7 @@ static void setup(est_fixture_t *f)
     f->node->fnPayloadD = softiplimiterTunnelDownstreamPayload;
     f->node->fnPauseU   = softiplimiterTunnelUpstreamPause;
     f->node->fnResumeU  = softiplimiterTunnelUpstreamResume;
-    f->node->fnFinishU  = softiplimiterTunnelUpstreamFinish;
-    f->node->fnFinishD  = softiplimiterTunnelDownstreamFinish;
+    f->node->onLineCleanup = softiplimiterCleanup;
     f->prev->fnPauseU   = ownerLoss;
 }
 
@@ -100,7 +99,7 @@ static void testInitialOrder(bool passthrough, bool close)
         twfRequire(f.up_len == sizeof(input) + 2 && memoryCompare(f.up, input, sizeof(input)) == 0 &&
                        memoryCompare(f.up + sizeof(input), "CB", 2) == 0,
                    "SoftIpLimiter nested Est input overtook original identity replay");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     twfRequireLineStateZeroed(f.line, f.node, "SoftIpLimiter retained state after Finish");
     twfRequire(softiplimiter_identity_map_t_is_empty(&ts->table), "identity admission survived cleanup");
@@ -152,7 +151,7 @@ static void testQueuedIdentity(bool passthrough, bool overflow)
         twfRequire(f.up_len == sizeof(input) + 1 && memoryCompare(f.up, input, sizeof(input)) == 0 &&
                        f.up[sizeof(input)] == 'B',
                    "large queued input overtook the identity");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     twfRequire(softiplimiter_identity_map_t_is_empty(&ts->table), "identity admission survived cleanup");
     softiplimiterTunnelstateDestroy(ts);
@@ -207,7 +206,7 @@ static void pressureInit(est_fixture_t *f, line_t *l)
         tunnelUpstreamPause(f->node, l);
         break;
     case kPressureCloseInInit:
-        tunnelCloseFrom(f->next, l, NULL);
+        tunnelCloseFrom(f->next, l);
         break;
     case kPressureFinishInInit:
         tunnelUpstreamPause(f->prev, l);
@@ -229,7 +228,7 @@ static void pressurePause(tunnel_t *t, line_t *l)
         tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
     }
     if (pressure_action == kPressureCloseInPause)
-        tunnelCloseFrom(f->next, l, NULL);
+        tunnelCloseFrom(f->next, l);
     else if (pressure_action == kPressureFinishInPause)
         tunnelUpstreamPause(f->prev, l);
 }
@@ -282,8 +281,8 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
     twfRequire(f.init_count == 0 && pressure_trace_length == 0 && f.up_len == 0,
                "SoftIpLimiter notified an uninitialized next branch");
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input + 8, sizeof(input) - 9));
-    twfRequire(f.init_count == 1 && stringCompare(pressure_trace, expected) == 0,
-               "SoftIpLimiter lost, duplicated or reordered startup pressure");
+    twfRequireEqualText(pressure_trace, expected, "SoftIpLimiter pressure trace");
+    twfRequire(f.init_count == 1, "SoftIpLimiter admitted the wrong number of successors");
 
     const bool closed   = action == kPressureCloseInPause || action == kPressureCloseInInit;
     const bool finished = action == kPressureFinishInPause || action == kPressureFinishInInit;
@@ -313,7 +312,7 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
         tunnelUpstreamResume(f.node, f.line);
         twfRequire(stringCompare(pressure_trace, "UURR") == 0,
                    "SoftIpLimiter suppressed established repeated pressure notifications");
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     twfRequireLineStateZeroed(f.line, f.node, "SoftIpLimiter retained state after pressure Finish");
     twfRequire(softiplimiter_identity_map_t_is_empty(&ts->table), "identity admission survived cleanup");
@@ -344,9 +343,11 @@ int main(void)
         testStartupPressure(passthrough, kPressureResumePauseInInit, "IUPRU");
         testStartupPressure(passthrough, kPressureNestedPayload, "IUPPP");
         testStartupPressure(passthrough, kPressureCloseInPause, "IU");
-        testStartupPressure(passthrough, kPressureFinishInPause, "IUPP");
+        testStartupPressure(passthrough, kPressureFinishInPause, "IUPRP");
         testStartupPressure(passthrough, kPressureCloseInInit, "I");
-        testStartupPressure(passthrough, kPressureFinishInInit, "IUP");
+        // The source closes during Init. The saved Pause never crossed
+        // this edge, so neither pressure nor withdrawal reaches next.
+        testStartupPressure(passthrough, kPressureFinishInInit, "IP");
     }
     return 0;
 }

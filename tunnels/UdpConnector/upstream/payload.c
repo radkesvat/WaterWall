@@ -3,6 +3,7 @@
 #include "loggers/network_logger.h"
 
 #include "loggers/dns_logger.h"
+#include "net/tunnel_dispatch.h"
 
 typedef enum udpconnector_packet_peer_result_e
 {
@@ -24,7 +25,7 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, udpconnector_lstate_t *l
          (unsigned) kUdpMaxPauseQueueSize);
 
     lineReuseBuffer(l, buf);
-    tunnelCloseFrom(t, l, udpconnectorLinestateDestroy);
+    tunnelCloseFrom(t, l);
 }
 
 static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t *buf)
@@ -34,11 +35,15 @@ static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer
         handleQueueOverflow(t, l, ls, buf);
         return false;
     }
-    if (! ls->queue_pause_sent && (bufferbudgetGetUsage(&ls->write_budget).bytes >= kUdpMinPauseQueueSize ||
-                                   bufferbudgetGetUsage(&ls->write_budget).charge >= kUdpMinPauseQueueSize))
+    const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->write_budget);
+    if (used.bytes >= kUdpMinPauseQueueSize || used.charge >= kUdpMinPauseQueueSize)
     {
-        ls->queue_pause_sent = true;
-        tunnelPrevDownstreamPause(t, l);
+        tunnelBlockUpstreamPayload(t, l);
+        if (! ls->queue_pause_sent && tunnelCanSend(t, l, false))
+        {
+            ls->queue_pause_sent = true;
+            tunnelPrevDownstreamPause(t, l);
+        }
     }
     return true;
 }
@@ -88,11 +93,15 @@ static bool udpconnectorWriteUsingBinding(line_t *l, udpconnector_tstate_t *ts, 
     assert(binding->active && wioIsOpened(binding->socket->io));
     assert(ls->idle_handle != NULL);
 
-    localidletableKeepIdleItemForAtleast(udpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kUdpKeepExpireTime);
-
     /* A terminal write frees the binding and the DNS queue inline. A single
      * dropped datagram leaves both available to the rest of the batch. */
-    return wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr) != kWioWriteTerminal;
+    const size_t bytes   = sbufGetLength(buf);
+    const int    written = wioWriteDatagramChecked(binding->socket->io, buf, &binding->peer_addr, NULL);
+    if (written == kWioWriteTerminal)
+        return false;
+    if (written >= 0 && (size_t) written == bytes)
+        localidletableKeepIdleItemForAtleast(udpconnectorGetLineIdleTable(ts, l), ls->idle_handle, kUdpKeepExpireTime);
+    return true;
 }
 
 static udpconnector_binding_t *udpconnectorSelectSendBinding(tunnel_t *t, line_t *l, udpconnector_tstate_t *ts,
@@ -134,11 +143,20 @@ static void releaseQueuedSender(void *userdata)
 
 static void udpconnectorMaybeResumeQueuedSender(udpconnector_lstate_t *ls)
 {
-    // Older input can still open a new DNS queue after this lookup settles.
-    if (ls->queue_pause_sent && bufferbudgetGetUsage(&ls->write_budget).charge == 0)
+    if (bufferbudgetGetUsage(&ls->write_budget).charge != 0)
+        return;
+
+    // Called from a protected Payload or a DNS callback holding the line.
+    // Open even a sealed edge so older input can run ahead of Finish.
+    tunnel_t *t    = ls->tunnel;
+    line_t   *line = ls->line;
+    if (tunnelInputBlocked(t, line, true))
+        tunnelUnblockUpstreamPayload(t, line);
+    if (lineCanStartWork(line, t) && ls->queue_pause_sent && tunnelCanSend(t, line, false))
     {
-        const bool admitted = tunnelAfterFeedback(ls->line, &ls->write_feedback, releaseQueuedSender, ls);
-        discard    admitted; // Quiescence keeps the hold through owner drain.
+        const bool admitted = tunnelDecide(
+            t, line, true, kTunnelDecisionInputDrained, false, &ls->write_feedback, releaseQueuedSender, ls);
+        discard admitted; // Quiescence keeps the hold through owner drain.
     }
 }
 
@@ -212,7 +230,7 @@ static void udpconnectorOnPacketDnsResolved(void *userdata, int status, const ch
     udpconnector_packet_destination_t *cache = &ls->packet_destinations[request->destination_index];
     cache->resolving                         = false;
 
-    if (asyncdnsStatusIsShutdown(status) || ls->socket_lost || ! lineCanStartWork(line, t) ||
+    if (asyncdnsStatusIsShutdown(status) || ls->socket_lost || ! tunnelDispatchAdmitCallback(line, t) ||
         udpconnectorGetLineWorkerPool(ts, line)->quiescing)
     {
         /* Provider quiescence can cancel while the borrowed application line

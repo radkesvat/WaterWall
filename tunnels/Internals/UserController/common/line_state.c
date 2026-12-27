@@ -48,7 +48,7 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
     if (! usercontrollerResolvePayloadMode(tunnel, line, &mode))
     {
         if (! packet)
-            tunnelCloseFrom(tunnel, line, NULL);
+            tunnelCloseFrom(tunnel, line);
         else if (from_next)
             tunnelNextUpstreamFinish(tunnel, line);
         else
@@ -61,16 +61,16 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
     state->handle                  = userHandleEmpty();
     state->payload_mode            = mode;
     usercontrollerBandwidthInitialize(tunnel, line);
-    user_admission_result_t result = usercontrollerTunnelTryManageLine(tunnel, line);
+    user_admission_result_t result = usercontrollerManageOpenLine(tunnel, line);
     if (result != kUserAdmissionOk)
     {
         usercontrollerLogAdmissionRejected(tunnel, line, state, result);
         if (! packet)
         {
-            tunnelCloseFrom(tunnel, line, usercontrollerLinestateDestroy);
+            tunnelCloseFrom(tunnel, line);
             return;
         }
-        usercontrollerLinestateDestroy(tunnel, line);
+        usercontrollerLinestateDestroy(tunnel, line, kLineCleanupNormal);
         if (from_next)
             tunnelNextUpstreamFinish(tunnel, line);
         else

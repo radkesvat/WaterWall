@@ -21,7 +21,7 @@ if(LINUX AND TARGET TcpAdapterCommon)
   waterwall_add_native_executable(tcp_write_queue_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcp/tcp_write_queue_test.c
     LIBRARIES TcpAdapterCommon ww)
-  target_link_options(tcp_write_queue_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=connect" "-Wl,--wrap=send")
+  target_link_options(tcp_write_queue_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=connect" "-Wl,--wrap=getpeername" "-Wl,--wrap=send")
   add_waterwall_unit_test(waterwall.tcp_write_queue_unit tcp_write_queue_test
     "unit;tunnels;tcp;buffers;splice;lifetime")
 endif()
@@ -38,24 +38,30 @@ if(LINUX)
         target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=socketacceptresultDestroy" "-Wl,--wrap=wioRead")
         if(TARGET MuxClient)
           target_compile_definitions(${tcp_pause_target} PRIVATE TCP_PAUSE_TEST_MUX=1)
-          target_link_libraries(${tcp_pause_target} PRIVATE MuxClient)
+          target_link_libraries(${tcp_pause_target} PRIVATE MuxClient MuxCommon)
         endif()
         if(TARGET TcpConnector)
           target_compile_definitions(${tcp_pause_target} PRIVATE TCP_PAUSE_TEST_DIRECT=1)
-          target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=lineResolveDomainServiceAsync")
+          target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=lineResolveDomainServiceAsync"
+            "-Wl,--wrap=socket" "-Wl,--wrap=connect" "-Wl,--wrap=getpeername")
           target_link_libraries(${tcp_pause_target} PRIVATE TcpConnector)
         endif()
       else()
-        target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=socket")
+        target_link_options(${tcp_pause_target} PRIVATE "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=socket"
+          "-Wl,--wrap=tcpSocketPeerHasWriteShutdown")
       endif()
       target_link_options(${tcp_pause_target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-        "-Wl,--wrap=send" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wioAdd")
+        "-Wl,--wrap=send" "-Wl,--wrap=recv" "-Wl,--wrap=shutdown" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wioAdd"
+        "-Wl,--wrap=getHRTimeUs")
       target_link_libraries(${tcp_pause_target} PRIVATE Tcp${tcp_side} ww ww_test_support)
       add_waterwall_unit_test(
         waterwall.tcp${tcp_side_lower}_pause_close_unit
         ${tcp_pause_target}
         "unit;tunnels;tcp;pause;splice;lifetime"
       )
+      waterwall_register_native_test(waterwall.tcp${tcp_side_lower}_ordered_eof_unit
+        ${tcp_pause_target} "unit;tunnels;tcp;pause;ordered-eof;lifetime"
+        ARGUMENTS --ordered-eof AGGREGATE waterwall_unit_tests)
       if(WATERWALL_ENABLE_INTEGRATION_TEST_NETNS AND NOT CMAKE_CROSSCOMPILING)
         set(tcp_close_case waterwall.tcp${tcp_side_lower}_paused_eof)
         set(tcp_close_fixture tcp${tcp_side_lower}_close_executable)

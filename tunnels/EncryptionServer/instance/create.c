@@ -251,9 +251,9 @@ tunnel_t *encryptionserverTunnelCreate(node_t *node)
     else
     {
         t->fnInitU    = &encryptionserverTunnelUpstreamInit;
+        t->onLineCleanup = encryptionserverCleanup;
         t->fnFinishU  = &encryptionserverTunnelUpstreamFinish;
-        t->fnPayloadU = &encryptionserverTunnelUpstreamPayload;
-        t->fnFinishD  = &encryptionserverTunnelDownstreamFinish;
+        t->fnPayloadU    = &encryptionserverTunnelUpstreamPayload;
         t->fnPayloadD = &encryptionserverTunnelDownstreamPayload;
     }
     t->onDestroy = &encryptionserverTunnelDestroy;

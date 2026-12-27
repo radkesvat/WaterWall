@@ -200,6 +200,7 @@ struct wio_s
     unsigned connected : 1; // Outbound connect succeeded. Accepted sockets skip this step.
     unsigned closed : 1;
     unsigned read_eof : 1;
+    unsigned preserve_output_on_eof : 1; // Remains set after the adapter hands off the final write.
     unsigned detect_peer_write_shutdown : 1;
     unsigned peer_write_shutdown : 1;
     unsigned accept_mode : 1;
@@ -256,6 +257,7 @@ struct wio_s
     buffer_budget_t    write_budget; // Includes the active write, even on IOCP.
     // callbacks
     wread_cb    read_cb;
+    wio_cb      read_eof_cb;
     wwrite_cb   write_cb;
     wclose_cb   close_cb;
     waccept_cb  accept_cb;
@@ -326,7 +328,9 @@ static inline bool wioIsDraining(const wio_t *io)
     return io->close_timer != NULL;
 }
 
-wio_t *wioCreate(wloop_t *loop, int fd, bool borrowed);
+wio_t *wioCreate(wloop_t *loop, int fd, bool borrowed, wio_type_e known_type);
+// Adopt a known pipe or eventfd as a file, without socket discovery.
+wio_t *wioGetFile(wloop_t *loop, int fd);
 void   wioCloseUnregistered(int fd);
 // Acquire an exclusive readiness watcher without taking descriptor ownership.
 // Returns NULL on refusal or setup failure. Release a live watcher with wioReleaseNoClose.

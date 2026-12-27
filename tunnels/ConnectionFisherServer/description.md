@@ -73,7 +73,7 @@ Both values are fixed ASCII `5`-byte markers.
 Submit the continuing path before replay. A body coalesced with `FISH?`
 stays ahead of bytes arriving during next Init and pending Pause replay.
 The server allows 2 MiB of payload and 8 MiB of buffer charge for the
-first body. Later input waits in the worker FIFO and consumes none of
+first body. Later input waits at the receiving slot and consumes none of
 that allowance. A partial probe retains at most
 four bytes. The five-byte marker is separate from the body allowance.
 
@@ -90,8 +90,7 @@ and signals submitted during Init after that body. The slot stays attached until
 ### Finish And Safety Behavior
 
 - an invalid probe requests managed close toward the initialized previous side
-- a real upstream `Finish` destroys local state and only propagates upstream if `next` was already initialized
-- a real downstream `Finish` destroys local state and propagates downstream toward `prev`
+- WaterWall forwards `Finish` only toward an initialized neighbor and releases any remaining protocol state once
 - if a protocol error occurs before upstream init was sent to `next`, only the previous side is closed because there is no next-side line yet
 
 ### Splice Support and Setup Retirement

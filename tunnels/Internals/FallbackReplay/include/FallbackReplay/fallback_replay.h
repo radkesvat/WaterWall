@@ -5,7 +5,7 @@
 
 typedef enum fallback_replay_zero_delay_mode_e
 {
-    kFallbackReplayDeferred = 0, /* Reentrant input drains on a later loop turn. */
+    kFallbackReplayDeferred = 0, /* Defer input that enters during an active helper send. */
     kFallbackReplayCallerDriven, /* The node's synchronous pump drains each entry. */
     kFallbackReplayImmediate     /* Submit ready input immediately, including to a busy branch. */
 } fallback_replay_zero_delay_mode_e;

@@ -90,7 +90,7 @@ void                   kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, 
 void                   kcpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool                   kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t);
-void                   kcpserverServiceCleanup(tunnel_t *t, line_t *l);
+void                   kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void                   kcpserverCarrierRetain(kcpserver_carrier_t *carrier);
 void                   kcpserverCarrierRelease(kcpserver_carrier_t *carrier);
 void                   kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner);

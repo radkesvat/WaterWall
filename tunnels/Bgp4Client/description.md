@@ -88,7 +88,11 @@ Later upstream payloads are wrapped with a random non-OPEN BGP type. Downstream 
 
 The body length is encoded in network byte order and covers the BGP type byte plus body bytes. `settings.password` is accepted but ignored; it provides neither encryption nor authentication.
 
-`Bgp4Client` initializes line state during `UpstreamInit`, initializes its receive frame reader before forwarding `Init`, and destroys local line state before forwarding directional `Finish`. It advertises enough left padding for the largest first OPEN prefix. It is a normal layer-4 stream tunnel, not a packet-line tunnel.
+`Bgp4Client` initializes the frame reader before forwarding upstream `Init`.
+It advertises enough left padding for the largest first OPEN prefix and
+borrows a normal stream line. A downstream `Finish` with a partial header or body aborts the line.
+WaterWall propagates a clean `Finish` in the incoming direction and runs
+registered cleanup once.
 
 ### Node Metadata
 
@@ -145,7 +149,6 @@ bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.
 A direct single frame needs no queue space.
 
-Malformed data or exceeding a local buffer limit closes only
-the affected connection. Managed cleanup releases queued buffers and
-pipes before forwarding away from the sender. These behaviors do not guarantee
-zero-copy delivery or a throughput improvement.
+Malformed data or a local buffer limit violation aborts the affected
+connection. Registered cleanup releases queued buffers and pipes once.
+Splice support alone cannot guarantee zero-copy delivery or a throughput improvement.

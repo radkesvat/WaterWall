@@ -1,31 +1,10 @@
 
 add_library(Template STATIC
-                    instance/create.c
-                    instance/destroy.c
-                    instance/api.c
-                    instance/node.c
-                    instance/prepair.c
-                    instance/start.c
-                    instance/stop.c
-                    instance/chain.c
-                    instance/index.c
-                    common/helpers.c
-                    common/line_state.c
-                    upstream/init.c
-                    upstream/fin.c
-                    upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
-                    downstream/est.c
-                    downstream/fin.c
-                    downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
+    instance/node.c
+    instance/create.c
 )
 
 target_include_directories(Template PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(Template PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/Template)
-
 target_link_libraries(Template ww)
 if(NOT APPLE)
     target_precompile_headers(Template REUSE_FROM ww)

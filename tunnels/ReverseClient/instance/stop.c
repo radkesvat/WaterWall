@@ -10,7 +10,6 @@ void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecyc
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
     reverseclient_worker_state_t *worker = &ts->workers[wid];
     worker->stopping                     = true;
-    tunnelCancelFeedback(&worker->open_feedback);
     wtimerDeleteAndClear(&worker->retry_timer);
     for (reverseclient_pair_t *pair = worker->owned_pairs; pair; pair = pair->next)
     {
@@ -45,8 +44,7 @@ void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_
         localidletableDestroy(worker->spare_deadlines);
         worker->spare_deadlines = NULL;
     }
-    if (UNLIKELY(worker->connecting_count != 0 || worker->unused_count != 0 || worker->retry_timer != NULL ||
-                 tunnelFeedbackPending(&worker->open_feedback)))
+    if (UNLIKELY(worker->connecting_count != 0 || worker->unused_count != 0 || worker->retry_timer != NULL))
     {
         LOGF("ReverseClient: worker %d stopped with %u connecting, %u unused and retry_pending=%d",
              (int) wid,

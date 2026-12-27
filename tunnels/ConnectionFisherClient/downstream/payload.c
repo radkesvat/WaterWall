@@ -4,17 +4,12 @@ void connectionfisherclientTunnelDownstreamPayload(tunnel_t *t, line_t *line, sb
 {
     connectionfisherclient_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kConnectionFisherClientRoleChild);
-    if (ls->main_line == NULL || ! lineCanStartWork(ls->main_line, t))
-    {
-        /* Losers can receive earlier admitted data. A detached winner
-         * retains only the upload direction. */
-        lineReuseBuffer(line, buf);
-        return;
-    }
-    if (! ls->child_handshake_complete)
-    {
+    // A deferred main Finish can still need the handshake to drain its upload.
+    line_t *main_line = ls->main_line;
+    if (main_line != NULL && ls->child_handshake_complete)
+        tunnelPrevDownstreamPayload(t, main_line, buf);
+    else if (main_line != NULL && (lineCanStartWork(main_line, t) || tunnelFinishIsDeferred(t, main_line)))
         connectionfisherclientHandleChildHandshakePayload(t, line, buf);
-        return;
-    }
-    tunnelPrevDownstreamPayload(t, ls->main_line, buf);
+    else
+        lineReuseBuffer(line, buf);
 }

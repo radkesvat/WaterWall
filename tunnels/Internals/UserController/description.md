@@ -188,9 +188,19 @@ each queued datagram. Each direction with queued work needs one ticket.
 | One user in one AuthenticationClient | 4 MiB | 8 MiB | 1024 |
 | One AuthenticationClient | 64 MiB | 128 MiB | 16384 |
 
-These are resource ceilings, not configurable bandwidth rates. Stream admission refusal closes the affected line and
-discards retained bytes. Datagram overflow drops only the newly refused datagram; accepted FIFO entries survive.
+These are resource ceilings, not configurable bandwidth rates. Stream admission refusal aborts
+the affected line and discards retained bytes. Datagram overflow drops
+only the newly refused datagram. Accepted FIFO entries survive.
 Required timer or continuation refusal closes the affected line in either mode.
+When the stream shaper retains a suffix it blocks input from that
+producer and asks it to pause. Further in-flight input waits in WaterWall.
+After the private suffix drains, the controller reopens that input and
+checks the last write's feedback before releasing the producer.
+
+When a stream reader leaves permanently, the controller discards its queued
+replies without charging quota. It releases their queue reservation and
+the associated Pause so earlier writes in the other direction can finish.
+
 The controller charges only delivered bytes. When the receiving hop blocks
 delivery, the shaper keeps its queued data and yields its turn to other lines
 using the same account. Reverse traffic remains independently eligible.
@@ -200,10 +210,20 @@ alone never sends producer Pause/Resume: UDP producers may drop arrivals while p
 Datagrams continue entering the bounded queue while waiting for rate credit; explicit external consumer Pause/Resume
 still applies and is propagated to the producer.
 
-First positive measured arrival starts first-use expiry and reporting before queueing, including offline and discounted
-traffic; zero length alone does not start use. Quota is charged exactly once, with the multiplier, immediately before
-Payload ownership is handed onward. The final permitted chunk is handed off once even if it exhausts or crosses quota,
-then the still-live line closes. An already exhausted user receives no further grant. Handoff does not confirm socket delivery.
+The first positive arrival starts first-use expiry and reporting, including
+offline and discounted traffic. Each slice reserves its rate credit before
+submission. Just before the receiving node accepts it, the controller
+rechecks eligibility and charges quota once with the configured multiplier.
+Canceled deliveries consume no quota and release their reserved credit.
+This handoff does not confirm delivery to a socket.
+
+The slice that reaches or crosses quota can enter the receiving node once.
+For a stream, an orderly end requires the controller to have already
+received the producer's `Finish` in that direction and every required
+slice to succeed. Otherwise the line aborts. A queued `Finish`, an empty
+local queue or a close from the opposite direction cannot establish the
+end of input. For example, a proxy can receive the first three charged
+bytes of a six-byte upload without sending a successful final HTTP chunk.
 
 Configuration refresh preserves same-ID bucket credit, fractional refill, timestamps and queue identity, including password
 replacement. Rate changes settle old-rate credit first and clamp it to the new capacity; unchanged refresh adds no burst.
@@ -265,21 +285,19 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
   forwards `Init` upstream. Rejection closes only the initialized path.
   An anonymous line can use the [promotion API](#programmatic-promotion-api) later.
 
-- On positive payload arrival, it observes first use and checks eligibility before retaining any data. It prepares exact
-  delivery, then commits bandwidth and quota immediately before handoff. A final quota-exhausting candidate is forwarded
-  once before close; queued or discarded bytes are not charged. First-use reporting remains coalesced and independent of delivery.
+- Positive payload arrival records first use before retention. Delivery
+  and quota settlement can take place later, even after controller
+  cleanup. Revocation of the original account rejects a pending delivery.
 
 - A per-worker sweep timer checks open managed lines even when they are idle, so disabled, expired, removed, or
   over-quota users are cut off without waiting for another payload.
 
-- On orderly stream `Finish`, the controller hands its accepted bytes to the
-  surviving neighbor in order on the original line, without waiting for
-  bandwidth credit, a fair turn or `Resume`. This can produce a final burst.
-  Each queued stream slice is at most 16 KiB. The controller checks the user's
-  eligibility and charges each permitted slice at handoff. A slice that reaches
-  or crosses quota is the last one sent. Receiver closure stops delivery
-  immediately. Finish cancels any suffix still waiting for the receiver. The connection and IP reservation are released during `Finish`.
-  Datagram close and worker shutdown release any remaining queue.
+- On orderly stream `Finish`, submit accepted bytes to the open receiver
+  on the original line in order. Final slices of up to 16 KiB bypass
+  pacing, fair-turn waits and advisory Pause. Eligibility and quota
+  checks still apply. Blocked writes stay ahead of onward `Finish` until
+  delivery, failure or the closing deadline. Cleanup releases connection
+  and IP reservations. Datagram `Finish` discards queued datagrams.
 
 ### Programmatic Promotion API
 

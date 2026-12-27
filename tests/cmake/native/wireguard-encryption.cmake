@@ -174,7 +174,7 @@ if(LINUX AND TARGET WireGuardServer)
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
   target_link_options(wireguard_user_binding_test PRIVATE "-Wl,--wrap=getTickMS" "-Wl,--wrap=nodemanagerGetConfigNodeByName"
-    "-Wl,--wrap=authenticationclientRecoverControlLine" "-Wl,--wrap=authenticationclientResumeSync")
+    "-Wl,--wrap=authenticationclientCloseControlLine" "-Wl,--wrap=authenticationclientResumeSync")
   add_waterwall_unit_test(waterwall.wireguard_user_binding_unit wireguard_user_binding_test
     "unit;tunnels;wireguard;authentication;usercontroller;ip;identity")
 

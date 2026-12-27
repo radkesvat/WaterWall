@@ -39,5 +39,5 @@ void preconnectserverOnWaitExpire(local_idle_item_t *item)
         /* Worker Stop already detached the item. */
         ls->idle_handle = NULL;
     }
-    tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
+    tunnelCloseFrom(t, l);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "buffer_budget.h"
+#include "local_widle_table.h"
 #include "routed_payload.h"
 
 /* A shared UDP socket cannot pause the kernel receive path for just one
@@ -77,7 +78,7 @@ static inline void udpIngressDrop(udp_ingress_t **slot, line_t *line)
 
 /* Retain a whole datagram with its own route or drop the new input.
  * This allowance covers the local wait only. Receiver limits apply on entry. */
-static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf)
+WW_MUST_USE static inline bool udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf)
 {
     buffer_budget_cost_t     cost  = bufferbudgetGetCost(buf);
     const routing_context_t *route = &line->routing_context;
@@ -88,7 +89,7 @@ static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstr
     if (cost.charge > SIZE_MAX - metadata)
     {
         lineReuseBuffer(line, buf);
-        return;
+        return false;
     }
     cost.charge += metadata;
     udp_ingress_t *queue = *slot;
@@ -105,7 +106,7 @@ static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstr
         if (*slot == NULL)
             memoryFree(queue);
         lineReuseBuffer(line, buf);
-        return;
+        return false;
     }
     const udp_ingress_packet_t packet = {.buf = buf, .route = routingcontextSnapshot(route), .cost = cost};
     if (*slot == NULL)
@@ -115,25 +116,33 @@ static inline void udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstr
     }
     else
         udp_ingress_queue_t_push(&queue->pending, packet);
+    return true;
 }
 
-static inline void udpIngressArm(udp_ingress_t **slot, line_t *line, void (*run)(void *), void *owner)
+static inline void udpIngressArm(udp_ingress_t **slot, line_t *line, tunnel_t *t, void (*run)(void *), void *owner)
 {
-    if (*slot != NULL && ! tunnelAfterPayload(line, (*slot)->upstream, &(*slot)->feedback, run, owner))
+    if (*slot != NULL &&
+        ! tunnelDecide(t, line, (*slot)->upstream, kTunnelDecisionDelivery, false, &(*slot)->feedback, run, owner))
         udpIngressDrop(slot, line);
 }
 
-/* False leaves the caller owning a datagram ready to deliver immediately. */
-WW_MUST_USE static inline bool udpIngressDefer(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf,
-                                               void (*run)(void *), void *owner)
+/* The shared socket cannot disable reads for just one peer. Account
+ * activity after local admission and before a callout can retire the slot.
+ * Delivery waits preserve the observable discard on a Pause then Resume. */
+static inline void udpIngressReceive(udp_ingress_t **slot, line_t *line, tunnel_t *t, bool upstream, sbuf_t *buf,
+                                     local_idle_item_t *idle, uint64_t timeout_ms, LineTaskFnWithBuf deliver,
+                                     void (*run)(void *), void *owner)
 {
     const bool first = *slot == NULL;
-    if (first && ! tunnelDeliveryPending(line, upstream))
-        return false;
-    udpIngressHold(slot, line, upstream, buf);
-    if (first)
-        udpIngressArm(slot, line, run, owner);
-    return true;
+    const bool immediate = first && ! tunnelDeliveryPending(line, upstream);
+    if (! immediate && ! udpIngressHold(slot, line, upstream, buf))
+        return;
+    if (idle != NULL)
+        localidletableKeepIdleItemForAtleast(idle->table, idle, timeout_ms);
+    if (immediate)
+        deliver(t, line, buf);
+    else if (first)
+        udpIngressArm(slot, line, t, run, owner);
 }
 
 /* Enter only from the owner's feedback callback. The worker holds the
@@ -143,6 +152,6 @@ static inline void udpIngressDeliver(udp_ingress_t **slot, line_t *line, tunnel_
                                      void (*run)(void *), void *owner)
 {
     udp_ingress_packet_t packet = udpIngressPop(slot);
-    udpIngressArm(slot, line, run, owner);
+    udpIngressArm(slot, line, t, run, owner);
     lineDeliverPayloadSnapshot(line, deliver, t, packet.buf, &packet.route);
 }

@@ -88,29 +88,39 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    runs one line at a time per worker. On a normal line each exact slot runs
    one callback at a time. Same-direction forwards to idle slots can nest.
    Calls to self or any active ancestor, older work at the receiver, reversals
-   and other lines (even Init) wait in the worker FIFO. The whole outer
-   callback batch returns before queued work runs. Never drain inside a
+   and other lines (even Init) wait until the outer callback returns.
+   Workers rotate runnable lines, serving each line's earliest eligible
+   event. Never infer cross-line ordering from turns. Never drain inside a
    handler. The current frame protects its slot across ordinary forwards.
+   [Rely on dispatcher guarantees](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#avoiding-redundant-checks-and-state).
+   Add tunnel state or callbacks only for distinct obligations.
    Keep one route per stream. Use the helpers without per-send references,
    life checks or manual scheduling. Apply protocol limits at delivery.
-   Checked Payload admission transfers ownership even on refusal. A FIFO
+   Checked Payload admission transfers ownership even on refusal. A queued
    grant can be canceled before delivery. Protect shared resources independently.
    Outside a protected operation or on another line, retain it if continuing and
-   verify survival. Check `lineCanStartWork(line, t)` for independent work and
-   validate any resource that can detach. [Wait for feedback](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
+   verify survival. Use `lineCanStartWork(line, t)` for slot checks. On an
+   [independent wake](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#deadline-admission)
+   check admission on each line that still owns work. Validate any resource
+   that can detach. [Wait for feedback](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
    before decisions that depend on queued replies. After a false `lineCallWithRef*`
    result, touch neither the line nor its destroyed state.
-6. Never reflect callbacks toward a finished side. On a [normal line](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
-   pass the slot destructor to `tunnelCloseFrom(self, line, cleanup)` before
-   destroying state. Never close a neighbor on its behalf. A finished middle
-   protocol may call `tunnelMakeTransparent(self, line, cleanup)` after its
-   final submission and return only if the defaults suffice for all queued
-   and future events, including datagram routes. Its slot stays attached.
-   Requests on another line close independent admission immediately and
-   defer cleanup behind earlier submissions. A received Finish can win.
-   On received Finish clean up and forward only away from the sender.
-   Finish stops at retired slots. The last participant and lifetime hold
-   release the creator reference. Future waits require independent lifetimes.
+6. On a [normal line](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
+   forward ordinary events directly. WW rejects new sends across sealed edges.
+   Never start or wait for work toward a finished side. On each tunnel
+   register `onLineCleanup` once for owned resources. Use `tunnelCloseFrom(self, line)`
+   for local close. Never close a neighbor on its behalf. A finished middle
+   protocol may call `tunnelMakeTransparent(self, line)` after its last send
+   and return only if the defaults suffice for all queued and future events,
+   including datagram routes. The forwarding slot stays attached. Requests on
+   another line close independent admission immediately and defer cleanup
+   behind earlier submissions. A received Finish can win. It waits for earlier
+   input. Submit final output and return, or call `tunnelDeferFinish` and
+   keep only required drain work until `tunnelCompleteFinish`. WW propagates
+   normal Finish and runs cleanup once. The first close fixes the deadline.
+   Call `tunnelFailLine` on loss of required stream bytes. Abort cancels work
+   and forces cleanup after the active traversal. The last participant and
+   lifetime hold release the creator reference.
 7. Only worker packet lines allow `tunnelBypassLine()`. Only
    `tunnelchainDestroy()` releases them. Classify packet Finish as
    fatal, forwarded or intentionally absorbed for the exact role and direction.
@@ -124,7 +134,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     state and pools live. One coordinator handles termination. A shutdown request
     never substitutes for local cleanup.
 11. Combine local and received pressure per line and producer direction.
-    Neither release clears the other hold.
+    Neither release clears the other hold. For ordinary backpressure Block
+    before Pause. Unblock promptly and prefer draining that input before
+    Resume. A private writer must have a wake even for a silent gate.
 12. Check nullable constructors before assigning callbacks or accessing state.
     Close external callback admission and quiesce before reclaiming reachable state.
     A terminal WIO stops I/O immediately. Its [terminal callback](WaterWall-Docs/docs/05-devguides/runtime/event-dispatch.mdx#wio-lifetime)

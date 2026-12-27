@@ -229,24 +229,41 @@ bool ww_rtmp_profile_admit(const struct rtmp_t *rtmp, const struct rtmp_chunk_he
     }
 }
 
-static int abortPartialMessage(struct rtmp_t *rtmp, uint32_t chunk_stream_id)
+static struct rtmp_packet_t *findPartialMessage(struct rtmp_t *rtmp, uint32_t chunk_stream_id)
 {
-    if (chunk_stream_id < 2 || chunk_stream_id > RTMP_CHANNEL_MAX)
-        return -EINVAL;
     for (size_t index = 0; index < N_CHUNK_STREAM; index++)
     {
         struct rtmp_packet_t *packet = &rtmp->in_packets[index];
         if (packet->header.cid == chunk_stream_id && packet->bytes)
-        {
-            const bool lost_application_bytes = packet->header.type == RTMP_TYPE_FLEX_STREAM;
-            memoryFree(packet->payload);
-            packet->payload  = NULL;
-            packet->capacity = 0;
-            packet->bytes    = 0;
-            return lost_application_bytes ? -ECANCELED : 0;
-        }
+            return packet;
     }
-    return 0;
+    return NULL;
+}
+
+bool wwRtmpEngineHasIncompleteData(const ww_rtmp_engine_t *engine)
+{
+    /* The data channel fits in the first header byte, even before the parser
+     * selects a packet. Between chunks only the reassembly buffer records
+     * that the message still needs a continuation. */
+    const struct rtmp_parser_t *parser = &engine->protocol->parser;
+    return (parser->state != RTMP_PARSE_INIT && (parser->buffer[0] & 0x3fU) == RTMP_CHANNEL_DATA) ||
+           findPartialMessage(engine->protocol, RTMP_CHANNEL_DATA) != NULL;
+}
+
+static int abortPartialMessage(struct rtmp_t *rtmp, uint32_t chunk_stream_id)
+{
+    if (chunk_stream_id < 2 || chunk_stream_id > RTMP_CHANNEL_MAX)
+        return -EINVAL;
+    struct rtmp_packet_t *packet = findPartialMessage(rtmp, chunk_stream_id);
+    if (! packet)
+        return 0;
+
+    const bool lost_application_bytes = packet->header.type == RTMP_TYPE_FLEX_STREAM;
+    memoryFree(packet->payload);
+    packet->payload  = NULL;
+    packet->capacity = 0;
+    packet->bytes    = 0;
+    return lost_application_bytes ? -ECANCELED : 0;
 }
 
 int ww_rtmp_profile_control(struct rtmp_t *rtmp, const struct rtmp_chunk_header_t *header, const uint8_t *data)

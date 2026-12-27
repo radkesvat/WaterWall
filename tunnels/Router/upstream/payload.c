@@ -12,7 +12,7 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
     ls->selected = match.target != NULL ? match.target : t->next;
     routerinputReplay(&ls->input, t, l, ls->selected, ls->preserve_deliveries);
     if (ls->selected == t->next)
-        tunnelMakeTransparent(t, l, routerCleanup);
+        tunnelMakeTransparent(t, l);
 }
 
 void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -27,7 +27,7 @@ void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->preserve_deliveries, "Router");
     if (view == NULL)
     {
-        tunnelCloseFrom(t, l, routerCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
 
@@ -46,7 +46,7 @@ void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (match.result == kRouterClassifyError)
     {
         LOGE("Router: rule evaluation failed at runtime, closing this line");
-        tunnelCloseFrom(t, l, routerCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
 

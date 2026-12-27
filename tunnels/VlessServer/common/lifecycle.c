@@ -1,10 +1,26 @@
 #include "internal.h"
 
+/* A retiring fixed destination leaves unassigned input with the
+ * association. Recheck the live member after the old callback returns. */
+static void remoteRetired(void *userdata)
+{
+    vlessserver_lstate_t *client = userdata;
+    vlessserverReconcileUdpSourcePermission(client->tunnel, client->line);
+    if (client->waiting_for_remote)
+    {
+        client->waiting_for_remote = false;
+        discard vlessserverDrainUdpPackets(client->tunnel, client->line, client);
+    }
+}
+
 /* Only the remote holds a link reference. Clear both links before
  * requesting peer cleanup or returning its pressure permission. */
-void vlessserverCleanup(tunnel_t *t, line_t *l)
+void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     vlessserver_lstate_t *ls       = lineGetState(l, t);
+    if (! ls->line)
+        return; // Transport refusal before parser construction.
+    const bool            orderly  = ls->orderly_finish && reason == kLineCleanupNormal;
     line_t               *client_l = ls->client_line;
     line_t               *remote_l = ls->udp_remote_line;
     if (client_l != NULL)
@@ -25,43 +41,22 @@ void vlessserverCleanup(tunnel_t *t, line_t *l)
     vlessserverLinestateDestroy(ls);
 
     if (remote_l != NULL)
-        tunnelCloseFrom(t, remote_l, vlessserverCleanup);
+    {
+        if (orderly)
+            tunnelCloseFrom(t, remote_l);
+        else
+            tunnelFailLine(t, remote_l);
+    }
     if (client_l != NULL)
     {
-        /* The client remains usable after backend loss. Resume queues
-         * behind this retirement and may install another backend. */
-        if (lineCanStartWork(client_l, t))
-            vlessserverReconcileUdpSourcePermission(t, client_l);
+        vlessserver_lstate_t *client = lineGetState(client_l, t);
+        if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) &&
+            (client->waiting_for_remote || client->udp_source_pause_sent) &&
+            ! tunnelDecide(
+                t, client_l, true, kTunnelDecisionReady, false, &client->remote_ready, remoteRetired, client))
+            tunnelFailLine(t, client_l);
         lineUnref(client_l);
     }
-}
-
-void vlessserverCloseLineFromUpstream(tunnel_t *t, line_t *l)
-{
-    vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessServerPhaseFallback)
-    {
-        vlessserverCloseFallbackFromUpstream(t, l, ls);
-        return;
-    }
-    const bool tcp = ls->phase == kVlessServerPhaseTcp;
-    vlessserverCleanup(t, l);
-    if (tcp)
-        tunnelNextUpstreamFinish(t, l);
-}
-
-void vlessserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
-{
-    const vlessserver_lstate_t *ls     = lineGetState(l, t);
-    const bool                  client = ls->line_kind == kVlessServerLineKindClient;
-    vlessserverCleanup(t, l);
-    if (client)
-        tunnelPrevDownstreamFinish(t, l);
-}
-
-void vlessserverCloseLineBidirectional(tunnel_t *t, line_t *l)
-{
-    tunnelCloseFrom(t, l, vlessserverCleanup);
 }
 
 void vlessserverTunnelstateDestroy(vlessserver_tstate_t *ts)

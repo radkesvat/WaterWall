@@ -28,7 +28,7 @@ void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
                 bufferpoolReuseBuffer(pool, frame);
                 if (buf != NULL)
                     bufferpoolReuseBuffer(pool, buf);
-                tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
+                tunnelFailLine(t, l);
                 return;
             }
             tunnelPrevDownstreamPayload(t, l, frame);
@@ -58,7 +58,10 @@ void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     {
         LOGW("EncryptionServer: failed to encrypt payload, closing line");
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, encryptionserverLinestateDestroy);
+        if (ls->datagram)
+            tunnelCloseFrom(t, l);
+        else
+            tunnelFailLine(t, l);
         return;
     }
 

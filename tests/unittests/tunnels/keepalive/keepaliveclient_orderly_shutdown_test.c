@@ -106,7 +106,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         state->line_to_close = NULL;
         if (closing != l)
             twfRequireEqualU32(twfLineRefCount(closing), 1, "idle table retained an unvisited sibling line");
-        tunnelCloseFrom(t, closing, NULL);
+        tunnelCloseFrom(t, closing);
         twfRequire(lineIsAlive(closing) && lineTunnelIsAttached(closing, t) == (closing != l),
                    "ping close did not retire the current slot or defer the sibling close");
         twfRequire(lineTunnelIsAttached(closing, t->prev) && lineRunnableEventCount(closing) != 0,
@@ -261,10 +261,11 @@ static void caseIdleTableAdmissionClosed(void)
     wloopBeginQuiesce(loop);
     lineRef(l);
     keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    tunnelCloseFrom(fixture.owner, l, NULL);
+    tunnelCloseFrom(fixture.owner, l);
     next_state_t *next = tunnelGetState(fixture.next);
-    twfRequire(next->finish_count == 1 && owner->finish_count == 0 && ts->worker_states[0].active_lines == 0,
-               "owner shutdown did not finish the borrowed line exactly once toward next");
+    twfRequire(l->aborting && ! lineIsAlive(l) && next->finish_count == 0 && owner->finish_count == 0 &&
+                   ts->worker_states[0].active_lines == 0,
+               "worker shutdown did not force cleanup of the borrowed line");
     twfRequireLineStateZeroed(l, fixture.client, "owner shutdown retained KeepAlive state");
     twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
@@ -288,6 +289,9 @@ static void caseReentrantClose(bool close_current)
         next->line_to_close    = fixtureCreateLine(&fixture, true);
     }
     g_env.loops[0]->cur_hrtime += (uint64_t) kTestPingIntervalMs * 1000U;
+    // A close inside the sweep refreshes the loop clock. Keep the table
+    // on the simulated timeline through renewal of the second item.
+    localidletableTestSetNowMS(ts->worker_states[0].idle_table, wloopNowMonotonicMS(g_env.loops[0]));
     localidletableTestRunExpiry(ts->worker_states[0].idle_table);
     twfRequireEqualU32(next->payload_count, 1, "idle table pinged a closed line");
     twfRequireEqualU32(owner->finish_count, 1, "reentrant Finish did not reach the line owner");
@@ -301,7 +305,7 @@ static void caseReentrantClose(bool close_current)
         twfRequire(ts->worker_states[0].idle_table != NULL &&
                        localidletableTestIsQuiesced(ts->worker_states[0].idle_table),
                    "quiescence destroyed a table before borrowed lines drained");
-        tunnelCloseFrom(fixture.next, first, NULL);
+        tunnelCloseFrom(fixture.next, first);
         twfRequire(ts->worker_states[0].idle_table == NULL, "last owner close did not release the quiesced table");
     }
     fixtureTeardown(&fixture);
@@ -321,7 +325,7 @@ static void caseQuiescenceBeforeEst(void)
                "late Est recreated a timer after quiescence");
     next_state_t *next = tunnelGetState(fixture.next);
     twfRequire(next->payload_count == 0, "late Est admitted a ping after quiescence");
-    tunnelCloseFrom(fixture.next, l, NULL);
+    tunnelCloseFrom(fixture.next, l);
     fixtureTeardown(&fixture);
 }
 
@@ -392,11 +396,15 @@ static void caseWorkerAndInstanceIsolation(void)
     {
         discard tosSetCurrentWorker(wid);
         g_env.loops[wid]->cur_hrtime += (uint64_t) kTestPingIntervalMs * 1000U;
+        const uint64_t due = g_env.loops[wid]->cur_hrtime;
         for (unsigned instance = 0; instance < kInstances; ++instance)
         {
             tunnel_t                       *client = clients[instance];
             keepaliveclient_worker_state_t *state  = &states[instance]->worker_states[wid];
-            tunnelCloseFrom(nexts[instance], lines[instance][wid][1], NULL);
+            tunnelCloseFrom(nexts[instance], lines[instance][wid][1]);
+            /* Registering a close deadline samples the real loop clock. Restore the
+             * controlled second ping interval for the surviving borrowers. */
+            g_env.loops[wid]->cur_hrtime = due;
             twfRequireLineStateZeroed(lines[instance][wid][1], client, "removed line retained KeepAlive state");
             twfReleaseObservedLine(lines[instance][wid][1]);
             twfRequire(state->active_lines == 2 && localidletableGetItemCount(state->idle_table) == 2,
@@ -412,7 +420,7 @@ static void caseWorkerAndInstanceIsolation(void)
             {
                 line_t *l = lines[instance][wid][i];
                 twfRequireEqualU32(twfLineRefCount(l), 2, "idle callback leaked a line reference");
-                tunnelCloseFrom(nexts[instance], l, NULL);
+                tunnelCloseFrom(nexts[instance], l);
                 twfRequire(! lineIsAlive(l), "line owner did not destroy the removed line");
                 twfRequireLineStateZeroed(l, client, "closed line retained KeepAlive state");
                 twfReleaseObservedLine(l);

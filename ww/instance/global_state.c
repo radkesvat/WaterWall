@@ -532,6 +532,8 @@ ww_startup_result_t createGlobalState(const ww_construction_data_t init_data)
 
         WORKERS_COUNT         = init_data.workers_count;
         GSTATE.ram_profile    = init_data.ram_profile;
+        GSTATE.line_close_timeout_ms =
+            globalstateLineCloseTimeoutMS(init_data.ram_profile, init_data.line_close_timeout_ms);
         GSTATE.distribute_wid = 0;
 
         if (WORKERS_COUNT <= 0 || WORKERS_COUNT > MAX_ORDINARY_WORKERS)

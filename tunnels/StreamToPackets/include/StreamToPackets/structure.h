@@ -94,8 +94,8 @@ static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l, tunnel_fe
     const bool blocked = tunnelNeighborPayloadBlocked(t, l, false);
     if (! blocked && ! tunnelDeliveryPending(l, false))
         return false;
-    const bool waiting = blocked ? tunnelAfterNeighborGateClears(t, l, false, wait, run, owner)
-                                 : tunnelAfterPayload(l, false, wait, run, owner);
+    const bool waiting =
+        tunnelDecide(t, l, false, blocked ? kTunnelDecisionWritable : kTunnelDecisionDelivery, false, wait, run, owner);
     discard    waiting;
     return true;
 }
@@ -163,7 +163,7 @@ void streamtopacketsTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);
-void streamtopacketsRetireLine(tunnel_t *t, line_t *l);
+void streamtopacketsRetireLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out);
 bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet);

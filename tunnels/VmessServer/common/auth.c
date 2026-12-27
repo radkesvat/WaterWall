@@ -1,6 +1,7 @@
 #include "auth.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 enum
 {
@@ -572,7 +573,7 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
     {
         vmessserver_auth_job_t *job = worker->head;
         authRotateJob(worker, job);
-        if (! lineCanStartWork(job->state->line, job->state->tunnel))
+        if (! tunnelDispatchAdmitCallback(job->state->line, job->state->tunnel))
             continue;
         if (job->waiting_cache && job->cache_event != cache_event)
             job->waiting_cache = false;
@@ -587,7 +588,7 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
                  boolToTrueFalse(job->waiting_cache));
             vmessserverReason(job->state,
                               job->waiting_cache ? kVmessServerReasonAuthUnavailable : kVmessServerReasonTimeout);
-            vmessserverCloseLineBidirectional(t, line);
+            tunnelCloseFrom(t, line);
             continue;
         }
         if (! job->ready || job->waiting_cache)
@@ -859,9 +860,9 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
     while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
-        vmessserverCloseLineBidirectional(t, ts->owned_backends[wid]->line);
+        tunnelFailLine(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
-        vmessserverCloseLineBidirectional(t, worker->head->state->line);
+        tunnelFailLine(t, worker->head->state->line);
     if (wid == 0)
         authDiscardBuild(ts->auth);
 }

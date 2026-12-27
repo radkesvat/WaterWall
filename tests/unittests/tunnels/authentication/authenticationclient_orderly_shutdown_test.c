@@ -76,6 +76,7 @@ static void fixtureSetup(authenticationclient_fixture_t *fixture)
 
     fixture->client = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
     twfRequire(fixture->client != NULL, "failed to create the AuthenticationClient tunnel");
+    fixture->client->onLineCleanup = authenticationclientReleaseControlLine;
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->client, fixture->next);
 
@@ -276,6 +277,8 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;
     tunnelNextUpstreamInit(fixture.client, line);
+    authenticationclientTunnelOnQuiesceRequest(fixture.client, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
     authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
 
     twfRequire(ts->control_line == NULL, "worker stop retained the control-line inventory slot");

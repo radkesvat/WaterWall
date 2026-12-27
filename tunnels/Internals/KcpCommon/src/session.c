@@ -71,13 +71,20 @@ struct kcp_session_s
     bool               flush : 1;
     bool               dead : 1;
     bool               quiesced : 1;
-    bool               closing : 1;
+    bool               application_closed : 1;
     bool               local_finish : 1;
     bool               peer_closed : 1;
     bool               pressure : 1;
     bool               ping_sent : 1;
     bool               output_failed : 1;
 };
+
+/* Peer CLOSE starts the deadline immediately. The application can still
+ * own earlier writes while its own Finish waits behind the send gate. */
+static bool closing(const kcp_session_t *s)
+{
+    return s->local_finish || s->peer_closed;
+}
 
 static bool sendSettled(const kcp_session_t *s)
 {
@@ -323,9 +330,8 @@ static int outputKcp(const char *data, int length, ikcpcb *kcp, void *user)
 
 static void beginClose(kcp_session_t *s, uint64_t now)
 {
-    if (! s->closing)
+    if (! closing(s) || now < s->close_started)
     {
-        s->closing       = true;
         s->close_started = now;
         s->send_deadline = kcpDeadline(now, s->settings.close_ms);
     }
@@ -355,7 +361,8 @@ static bool emitOutput(kcp_session_t *s)
     {
         return true;
     }
-    if (s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, false))
+    if (s->callbacks.check_output != NULL &&
+        s->callbacks.check_output(s->user, true, s->sent, false) != kSessionOutputReady)
         return false;
     kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
     s->output_bytes -= packet.size;
@@ -388,7 +395,7 @@ static bool expire(kcp_session_t *s, uint64_t now)
         kcpSessionAbort(s, kKcpHandshakeTimeout);
         return true;
     }
-    if (s->closing)
+    if (closing(s))
     {
         if (! sendSettled(s) && now >= s->send_deadline)
         {
@@ -472,7 +479,7 @@ static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
         memoryCopy(s->server_nonce, wire.server_nonce, kKcpNonceSize);
         s->settings           = accepted;
         s->challenge_received = true;
-        if (s->closing)
+        if (closing(s))
         {
             s->send_deadline = kcpDeadline(s->close_started, accepted.close_ms);
             if (now >= s->send_deadline)
@@ -548,6 +555,8 @@ static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
 
 static void sendRecord(kcp_session_t *s, const char *record, int length)
 {
+    // Each local record occupies one segment, including the DATA flag.
+    assert(! s->kcp->stream && length > 0 && (IUINT32) length <= s->kcp->mss);
     const int result = ikcp_send(s->kcp, record, length);
     if (result != length)
     {
@@ -615,11 +624,13 @@ static void receiveRecords(kcp_session_t *s)
             kcpSessionAbort(s, kKcpProtocolFailure);
             return;
         }
-        /* One input can fill a gap and release a whole receive window.
-         * Keep its suffix in KCP, including any ordered CLOSE. Single-byte
-         * control records never need ordinary Payload admission. */
-        if (peek > 1 && ! s->closing && s->callbacks.ready != NULL &&
-            ! s->callbacks.ready(s->user, false, s->sent, backlog))
+        /* A live reader can hold a suffix, including an ordered CLOSE.
+         * Consume and validate obsolete replies so later ACKs can release
+         * the last write. Single-byte controls need no Payload admission. */
+        session_output_result_t output = kSessionOutputReady;
+        if (peek > 1 && ! closing(s) && s->callbacks.check_output != NULL)
+            output = s->callbacks.check_output(s->user, false, s->sent, backlog);
+        if (output == kSessionOutputWait)
         {
             s->receive_pending = true;
             return;
@@ -647,7 +658,8 @@ static void receiveRecords(kcp_session_t *s)
         sbufShiftRight(buffer, 1);
         if (flag == kKcpFrameData)
         {
-            if (! s->closing && sbufGetLength(buffer) != 0 && s->callbacks.payload != NULL)
+            if (output == kSessionOutputReady && ! closing(s) && sbufGetLength(buffer) != 0 &&
+                s->callbacks.payload != NULL)
             {
                 ++s->sent;
                 backlog = true;
@@ -667,13 +679,11 @@ static void receiveRecords(kcp_session_t *s)
                 {
                     s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
                 }
-                /* Let the driver acknowledge the first CLOSE after application retirement. */
+                /* The peer's ACK can now progress. A sealed application
+                 * still owns the sends ahead of its pending local Finish. */
                 s->flush = true;
                 bufferpoolReuseBuffer(s->config.pool, buffer);
-                if (s->callbacks.peer_close != NULL)
-                {
-                    s->callbacks.peer_close(s->user);
-                }
+                s->application_closed = ! s->callbacks.peer_close || s->callbacks.peer_close(s->user);
                 continue;
             }
         }
@@ -694,7 +704,7 @@ static void receiveRecords(kcp_session_t *s)
 
 static void closeProgress(kcp_session_t *s, uint64_t now)
 {
-    if (! s->closing || sendSettled(s) || ! s->ready || ! kcp_work_queue_t_is_empty(&s->work))
+    if (! s->application_closed || sendSettled(s) || ! s->ready || ! kcp_work_queue_t_is_empty(&s->work))
     {
         return;
     }
@@ -726,7 +736,7 @@ static void closeProgress(kcp_session_t *s, uint64_t now)
 
 static void reconcilePressure(kcp_session_t *s)
 {
-    if (s->closing || s->callbacks.pressure == NULL)
+    if (s->application_closed || s->callbacks.pressure == NULL)
     {
         return;
     }
@@ -764,13 +774,13 @@ static void armTimer(kcp_session_t *s, uint64_t now)
     else if (! s->ready)
     {
         next = waiting ? s->handshake_deadline : min(s->retry_at, s->handshake_deadline);
-        if (s->closing)
+        if (closing(s))
             next = min(next, s->send_deadline);
     }
     else
     {
-        next = s->closing ? s->send_deadline : kcpDeadline(s->last_recv, s->config.options.no_recv_timeout_ms);
-        if (! waiting && ! s->closing && ! s->ping_sent)
+        next = closing(s) ? s->send_deadline : kcpDeadline(s->last_recv, s->config.options.no_recv_timeout_ms);
+        if (! waiting && ! closing(s) && ! s->ping_sent)
             next = min(next, kcpDeadline(s->last_recv, s->config.options.ping_interval_ms));
         /* Idle sessions need only ping/expiry. New input runs the driver immediately. */
         if (! waiting && hasKcpWork(s->kcp))
@@ -807,7 +817,7 @@ static void consumeWork(kcp_session_t *s)
 
 static void updateKcp(kcp_session_t *s, uint64_t now)
 {
-    if (! s->closing && ! s->ping_sent && now >= kcpDeadline(s->last_recv, s->config.options.ping_interval_ms))
+    if (! closing(s) && ! s->ping_sent && now >= kcpDeadline(s->last_recv, s->config.options.ping_interval_ms))
     {
         const uint8_t ping = kKcpFramePing;
         sendRecord(s, (const char *) &ping, 1);
@@ -844,7 +854,7 @@ static void updateKcp(kcp_session_t *s, uint64_t now)
 
 static void drive(kcp_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced)
+    if (s->driving || s->dead || s->quiesced || (s->callbacks.admit && ! s->callbacks.admit(s->user)))
         return;
 
     kcpSessionRetain(s);
@@ -915,7 +925,7 @@ void kcpSessionContinue(void *session)
 
 static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
 {
-    if (s->dead || s->quiesced || (! wire && s->closing))
+    if (s->dead || s->quiesced || (! wire && s->application_closed))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }
@@ -954,7 +964,7 @@ void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
 {
     /* An outer call can copy its entire accepted input directly into KCP before
      * any callback. Only nested work needs the retained-buffer admission budget. */
-    if (! s->driving && ! s->dead && ! s->quiesced && ! s->closing && kcp_work_queue_t_is_empty(&s->work))
+    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && kcp_work_queue_t_is_empty(&s->work))
     {
         kcpSessionRetain(s);
         processApplication(s, payload);
@@ -971,7 +981,7 @@ void kcpSessionInput(kcp_session_t *s, sbuf_t *packet)
     queueWork(s, packet, true);
 }
 
-void kcpSessionAppFinish(kcp_session_t *s, void (*before_drain)(void *user))
+void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms, void (*before_drain)(void *user))
 {
     assert(before_drain != NULL && ! s->local_finish);
     kcpSessionRetain(s);
@@ -981,8 +991,9 @@ void kcpSessionAppFinish(kcp_session_t *s, void (*before_drain)(void *user))
     }
     else if (! s->dead)
     {
+        beginClose(s, submitted_ms);
         s->local_finish = true;
-        beginClose(s, sessionNow(s));
+        s->application_closed = true;
         /* The next periodic update can fall after the negotiated deadline. */
         s->flush = true;
         before_drain(s->user);
@@ -1111,6 +1122,30 @@ bool kcpSessionIsReady(const kcp_session_t *s)
 {
     return s->ready && ! s->dead;
 }
+
+static bool hasPendingData(const struct IQUEUEHEAD *queue)
+{
+    // processApplication splits DATA before sendRecord. Only controls
+    // occupy a single byte. An unacknowledged PING can outlive all DATA.
+    for (const struct IQUEUEHEAD *entry = queue->next; entry != queue; entry = entry->next)
+    {
+        const struct IKCPSEG *segment = iqueue_entry(entry, struct IKCPSEG, node);
+        if (segment->len > kKcpFrameHeaderSize)
+            return true;
+    }
+    return false;
+}
+
+bool kcpSessionCanFinishReader(const kcp_session_t *s)
+{
+    // An ordered peer CLOSE proves that all preceding DATA left KCP.
+    // An attached reader can still owe writes in the opposite direction.
+    if (! s->peer_closed || s->quiesced)
+        return false;
+    c_foreach(item, kcp_work_queue_t, s->work) if (! item.ref->wire && sbufGetLength(item.ref->buffer)) return false;
+    return ! hasPendingData(&s->kcp->snd_queue) && ! hasPendingData(&s->kcp->snd_buf);
+}
+
 bool kcpSessionIsPressured(const kcp_session_t *s)
 {
     return s->pressure;

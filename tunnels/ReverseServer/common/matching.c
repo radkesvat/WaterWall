@@ -1,8 +1,10 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
 static void requestSpare(tunnel_t *t, wid_t user_wid, wid_t first);
+static void retryMatching(void *userdata);
 
 static void cancelPairingNotification(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
@@ -36,10 +38,53 @@ static bool reserveUser(reverseserver_worker_state_t *target)
     return false;
 }
 
+// Inspect only local slots. A migrated companion also has the
+// sending worker's published end, even before its Finish reaches us.
+static reverseserver_lstate_t *nextUsable(tunnel_t *t, reverseserver_waitlist_t *list, reverseserver_lstate_t *spare)
+{
+    while (spare && ! pipeCanReply(t, spare->line))
+    {
+        reverseserver_lstate_t *next = spare->next;
+        // The sealed input's own Finish or Abort still owns cleanup.
+        reverseserverLeaveWaiting(list, spare, kReverseHalfClosed);
+        spare = next;
+    }
+    return spare;
+}
+
+static reverseserver_lstate_t *oldestUser(tunnel_t *t, reverseserver_worker_state_t *state)
+{
+    while (state->users.head)
+    {
+        reverseserver_lstate_t *user = state->users.head;
+        line_t                 *line = user->line;
+        if (! tunnelDispatchAdmitCallback(line, t))
+        {
+            reverseserverLeaveWaiting(&state->users, user, kReverseHalfClosed);
+            continue;
+        }
+        // An upload accepted before EOF still needs the spare, even behind a gate.
+        if (! line->close_deadline_ms || bufferqueueGetEntryCount(&user->pending) || tunnelPayloadPending(line, true))
+            return user;
+        if (tunnelOutputSealed(t, line, false))
+        {
+            reverseserverLeaveWaiting(&state->users, user, kReverseHalfClosed);
+            continue;
+        }
+        // Finish can still be crossing a relay that owes us its final bytes.
+        // Let runnable work decide first. A parked relay may need pairing to resume.
+        if (! tunnelDispatchHasRunnableEntries(line))
+            return user;
+        discard wloopDefer(getCurrentWorkerLoop(), &state->retry_match, retryMatching, t);
+        return NULL;
+    }
+    return NULL;
+}
+
 static bool tryMatchLocal(tunnel_t *t, reverseserver_worker_state_t *state)
 {
-    reverseserver_lstate_t *user  = state->users.head;
-    reverseserver_lstate_t *spare = state->reverse_links.head;
+    reverseserver_lstate_t *user  = oldestUser(t, state);
+    reverseserver_lstate_t *spare = nextUsable(t, &state->reverse_links, state->reverse_links.head);
     if (user == NULL || spare == NULL)
         return false;
 
@@ -48,7 +93,7 @@ static bool tryMatchLocal(tunnel_t *t, reverseserver_worker_state_t *state)
     if (! spare->migrated && ! reserveUser(state))
     {
         while (spare != NULL && ! spare->migrated)
-            spare = spare->next;
+            spare = nextUsable(t, &state->reverse_links, spare->next);
         if (spare == NULL)
             return false;
     }
@@ -67,7 +112,7 @@ static void matchWaitingUser(tunnel_t *t, wid_t wid)
     reverseserver_worker_state_t *state = &ts->workers[wid];
     tryMatchLocal(t, state);
     // Local matching serves the oldest user.
-    if (state->users.head != NULL)
+    if (state->users.head != NULL && ! wloopDeferPending(&state->retry_match))
         requestSpare(t, wid, 0);
 }
 
@@ -81,11 +126,18 @@ void reverseserverCompleteTransfer(tunnel_t *t, wid_t wid)
         matchWaitingUser(t, wid);
 }
 
+static void cancelBeforeInit(tunnel_t *t, wid_t wid)
+{
+    // Stop returns any unclaimed grants after worker inboxes quiesce.
+    if (! wloopIsQuiescing(getWorkerLoop(wid)))
+        reverseserverCompleteTransfer(t, wid);
+}
+
 static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wid_t user_wid)
 {
     reverseserver_tstate_t       *ts     = tunnelGetState(t);
     reverseserver_worker_state_t *target = &ts->workers[user_wid];
-    if (! reserveUser(target))
+    if (reverse_state->phase != kReverseHalfWaiting || ! pipeCanReply(t, reverse_state->line) || ! reserveUser(target))
         return false;
 
     line_t                       *reverse_line = reverse_state->reverse_line;
@@ -93,7 +145,7 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
     buffer_pool_t                *pool         = lineGetBufferPool(reverse_line);
     /* The 2 MiB pending budget plus at most 1024 handshake bytes fits padded storage on every target. */
     const uint32_t length = ts->handshake_length + (uint32_t) bufferqueueGetLength(&reverse_state->pending);
-    if (! pipeTo(t, reverse_line, user_wid))
+    if (! pipeToWithReservation(t, reverse_line, user_wid, cancelBeforeInit))
     {
         atomicDec(&target->incoming);
         return false;
@@ -123,14 +175,15 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
 
 static void provideSpare(void *worker_ptr, void *arg1, void *arg2, void *arg3)
 {
-    discard                 arg3;
-    worker_t               *worker   = worker_ptr;
-    tunnel_t               *t        = arg1;
-    const wid_t             user_wid = (wid_t) (uintptr_t) arg2;
-    reverseserver_tstate_t *ts       = tunnelGetState(t);
-    reverseserver_lstate_t *spare    = ts->workers[worker->wid].reverse_links.head;
+    discard                   arg3;
+    worker_t                 *worker   = worker_ptr;
+    tunnel_t                 *t        = arg1;
+    const wid_t               user_wid = (wid_t) (uintptr_t) arg2;
+    reverseserver_tstate_t   *ts       = tunnelGetState(t);
+    reverseserver_waitlist_t *list     = &ts->workers[worker->wid].reverse_links;
+    reverseserver_lstate_t   *spare    = nextUsable(t, list, list->head);
     while (spare != NULL && spare->migrated)
-        spare = spare->next;
+        spare = nextUsable(t, list, spare->next);
     if (spare != NULL && transferSpare(t, spare, user_wid))
         return;
 
@@ -162,20 +215,69 @@ void reverseserverMatchUser(tunnel_t *t, line_t *user_line)
     matchWaitingUser(t, lineGetWID(user_line));
 }
 
+static bool offerSpare(tunnel_t *t, reverseserver_lstate_t *spare, wid_t wid)
+{
+    for (wid_t target = 0; target < getWorkersCount(); ++target)
+    {
+        if (target != wid && transferSpare(t, spare, target))
+            return true;
+    }
+    return false;
+}
+
 void reverseserverMatchReverse(tunnel_t *t, line_t *reverse_line)
 {
     reverseserver_tstate_t       *ts    = tunnelGetState(t);
     const wid_t                   wid   = lineGetWID(reverse_line);
     reverseserver_worker_state_t *state = &ts->workers[wid];
-    if (tryMatchLocal(t, state))
+    if (tryMatchLocal(t, state) || wloopDeferPending(&state->retry_match))
         return;
 
     reverseserver_lstate_t *spare = lineGetState(reverse_line, t);
-    if (spare->migrated)
-        return;
-    for (wid_t target = 0; target < getWorkersCount(); ++target)
+    if (! spare->migrated)
+        discard offerSpare(t, spare, wid);
+}
+
+static void retryMatching(void *userdata)
+{
+    tunnel_t                     *t     = userdata;
+    const wid_t                   wid   = getCurrentWorkerWID();
+    reverseserver_tstate_t       *ts    = tunnelGetState(t);
+    reverseserver_worker_state_t *state = &ts->workers[wid];
+    // Several arrivals can share one wake. Always select from the current lists.
+    unsigned remaining = 64;
+    while (remaining)
     {
-        if (target != wid && transferSpare(t, spare, target))
+        if (tryMatchLocal(t, state))
+        {
+            --remaining;
+            continue;
+        }
+        if (wloopDeferPending(&state->retry_match))
             return;
+        if (! state->deferred_transfers)
+            break;
+        // Releasing claims can make a local spare eligible again.
+        assert(atomicLoad(&state->incoming) >= state->deferred_transfers);
+        atomicSub(&state->incoming, state->deferred_transfers);
+        state->deferred_transfers = 0;
     }
+    // Revisit both sides of the match. The closing user may have left
+    // surplus links here while a different worker was waiting for one.
+    if (remaining && state->users.head)
+        requestSpare(t, wid, 0);
+    reverseserver_waitlist_t *list = &state->reverse_links;
+    for (reverseserver_lstate_t *spare = nextUsable(t, list, list->head); remaining && spare;)
+    {
+        reverseserver_lstate_t *next = spare->next;
+        if (! spare->migrated)
+        {
+            if (! offerSpare(t, spare, wid))
+                return;
+            --remaining;
+        }
+        spare = nextUsable(t, list, next);
+    }
+    if (! remaining)
+        discard wloopDefer(getCurrentWorkerLoop(), &state->retry_match, retryMatching, t);
 }

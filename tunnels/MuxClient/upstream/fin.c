@@ -1,39 +1,9 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *child_l)
 {
-
-    muxclient_tstate_t *ts       = tunnelGetState(t);
-    muxclient_lstate_t *child_ls = lineGetState(child_l, t);
-
-    assert(child_ls->is_child);
-
-    // A competing Finish can claim an unattached child after selection fails.
-    if (child_ls->parent == NULL && child_ls->close_state == kMuxChildCloseOpen)
-    {
-        muxclientLinestateDestroy(child_ls);
-        return;
-    }
-
-    if (child_ls->close_state == kMuxChildCloseParentGoneDraining)
-    {
-        // The previous side sent Finish, so release retained data without reflecting Finish back to it.
-        muxclientAbortDetachedChild(t, child_l, child_ls, false);
-        return;
-    }
-
-    if (child_ls->close_state == kMuxChildCloseParentGonePending || child_ls->close_state == kMuxChildCloseLocalPending)
-    {
-        muxclientFinishPendingChild(t, child_ls, false);
-        return;
-    }
-
-    assert(child_ls->parent);
-    muxclient_lstate_t *parent_ls = child_ls->parent;
-    line_t             *parent_l  = parent_ls->l;
-
-    // the previous side sent us Finish, so nothing may be reflected back toward it
-    muxclientCloseChildKeepParent(t, ts, parent_l, parent_ls, child_ls, false);
+    mux_line_t *child = lineGetState(child_l, t);
+    assert(child->is_child);
+    if (child->binding)
+        muxReactiveFinishChild(child);
 }

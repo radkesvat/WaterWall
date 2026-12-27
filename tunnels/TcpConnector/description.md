@@ -323,8 +323,9 @@ The normal flow is:
 - internal `DomainResolver` looks up an unresolved selected hostname when local DNS is enabled
 - outbound socket is created
 - asynchronous connect begins
-- after connect succeeds, the previous node receives downstream `est`
-- data starts flowing in both directions
+- accepted writes can queue while connecting
+- connection success starts pending writes before downstream `est` on an open edge
+- a pending read Pause can delay reads independently of establishment
 
 #### Address selection
 
@@ -388,26 +389,31 @@ Once the outbound socket connects, the node calls downstream `est` toward the pr
 
 #### Flow control and buffering
 
-A short direct write pauses the previous node immediately. When output is
-waiting, pressure starts at 4 KiB pending or 1 MiB of storage charge.
-`TcpConnector` resumes the previous node after output drains and earlier
-feedback settles.
+A direct send that leaves bytes unsent blocks upstream input before
+pausing the previous node. Connecting or queued writes reach this level
+at 4 KiB pending or 1 MiB of charge. Socket drain reopens input for
+ordered replay. Resume follows on the open edge after both the socket
+and the connector's input drain and any earlier reactions settle.
 
 WIO owns one write queue per socket. It includes the write in progress
 and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
 charge. Partial writes reduce pending bytes. The entire allocation stays
 charged until completion or cancellation. Even an empty buffer must fit
-before WIO releases it. Overflow closes this connection and discards
-writes that have yet to start.
+before WIO releases it. A reset, fatal write error or lost output on
+overflow aborts this connection and discards the remaining writes.
 
 #### TCP close linger
 
-On `Finish`, `TcpConnector` detaches the socket and retires its state on
-the borrowed line. On Linux, an eligible established socket flushes accepted
-writes, sends FIN and briefly discards late peer input to reduce the risk of
-reset and truncation. The policy applies even when reads were paused before
-`Finish`. If the connection is still pending, WIO cancels it and discards
-queued output, even if a late success arrives.
+An orderly close waits for uploads already accepted at the connector.
+If a dial is still pending, the connector cancels it only when it has
+no output to send. Otherwise it keeps the dial and writes the accepted
+bytes without starting new reads or reporting establishment to the
+finished side. A failed dial or write aborts the line.
+
+On Linux, an eligible established socket flushes the last pending bytes,
+sends FIN and briefly discards late input to reduce the risk of a reset.
+This also applies after a read Pause. A socket that has already observed
+its own EOF skips receive linger and preserves its outstanding writes.
 
 Set `linger-on-normal-close` to `false` for ordinary WIO close on ordinary
 connections. This avoids the extra socket retention and increases the risk that
@@ -467,14 +473,14 @@ and the connector's idle cleanup limit; `TcpConnector` does not have a separate 
 
 #### Idle timeout behavior
 
-Each outbound connection is tracked in an idle table with a timeout of about `600 seconds`. Read and write activity refreshes that timeout. If the connection expires, the socket is closed and downstream `finish` is sent to the previous node.
+Every outbound socket starts with a 600-second inactivity limit.
+Only a positive read or actual send extends it, including a partial send.
+Expiry aborts the line. A separate closing deadline bounds ordered
+cleanup even when output continues to make progress.
 
-If shutdown refuses the idle timer or connection start, the connector settles
-the socket and sends Finish to the borrowed line's owner.
-
-This ten-minute cleanup limit matches `TcpListener`'s default active idle timeout. A target that closes sooner still
-causes downstream `finish` without waiting for the idle deadline. The limit is not an NGINX maximum; fallback targets
-allowing longer inactivity require both adapter idle limits to accommodate it.
+A clean target EOF starts orderly close immediately. A clean source EOF
+during DNS can still require one dial for previously accepted bytes.
+A reset or empty retirement cannot start a late dial.
 
 ### Node Metadata
 

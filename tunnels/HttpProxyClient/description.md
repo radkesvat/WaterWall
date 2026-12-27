@@ -355,12 +355,19 @@ packets or the application's writes.
 response.** WaterWall's `Finish` closes the exchange in both directions.
 A finite upload that needs a later response must use a known length.
 
-HttpProxyClient submits each chunk's body and trailing CRLF in two
-consecutive writes before it can process the source's `Finish`. If the
-response is still incomplete and the worker is accepting work, the client
-submits `0\r\n\r\n` after the earlier chunks, even during advisory Pause.
-It then clears its state and forwards `Finish` without waiting for a
-response. Delivery of the final bytes is not guaranteed.
+HttpProxyClient submits each chunk's body and trailing CRLF before
+processing the source's orderly `Finish`. If the response is incomplete
+and the worker still accepts work, the client submits `0\r\n\r\n`
+after earlier chunks, even during advisory Pause. WaterWall orders
+`Finish` behind that output without waiting for a response.
+
+A charged prefix alone cannot complete a managed upload. For example,
+if the controller accepts `abc` but the quota cannot cover the remaining
+`def`, the first chunk may reach the transport. The line aborts without
+a terminal zero chunk. If `abc` is the whole upload and the controller
+receives the producer's ordered `Finish` before that final grant settles,
+the upload can end with `3\r\nabc\r\n0\r\n\r\n`. Delivery to the remote
+socket is still subject to transport failure.
 
 A terminal HTTP chunk can mark the request end without closing TCP. The
 limitation here is the absence of a separate WaterWall signal for “upload
@@ -379,11 +386,17 @@ even during advisory Pause. The header can reach the transport before the
 source receives feedback from `Init`. Each transport `Est`, including repeats,
 passes to the source independently of the proxy's acceptance decision.
 
-CONNECT pauses its source at startup. The dispatcher holds in-flight uploads
-until a successful final response and a writable path. A new Pause during
-replay stops the next upload. The source resumes after the last write's
-feedback and both holds clear. If the source closes, ready uploads go first
-and any still-blocked suffix is discarded.
+CONNECT pauses its source at startup. The dispatcher holds in-flight
+uploads until a successful final response and a writable path. A delivered
+Pause stops further replay. Resume follows the proxy's own backlog and
+last-write feedback once both holds clear. Source `Finish` waits behind
+earlier uploads, including during negotiation. A stalled close is subject
+to the line's closing deadline.
+
+If the application pauses downloads during CONNECT, the client keeps
+reading the proxy response. It applies the latest read hold on success
+if the application is still connected. A banner in the same read waits
+at a blocked application or is discarded for a closed one.
 
 HTTP mode sends its body immediately after the request header and can receive
 a response while uploading. The current chunk and its suffix stay together
@@ -432,14 +445,19 @@ ordinary reads by default and handles both ordinary and splice input in all
 phases. Adding TlsClient disables splice for the chain. Splice support does not
 guarantee zero-copy on every delivery.
 
-Origin DNS and CONNECT share the line's upstream dispatcher allowance of
-**2 MiB of payload** and **8 MiB of storage charge**. The downstream direction
-has its own allowance for replies. Charge includes capacity, padding and
-buffer overhead. Ordinary buffers and private pipes retain their order.
+Origin DNS and CONNECT use the same line. By default, uploads, replies
+and control records share **8 MiB of queued storage**. Each record costs
+space, including its buffer capacity, padding and overhead. At full
+charge a direct read can still deliver a CONNECT response inline if no
+older work prevents it. A reply from a different line must queue. That
+reply, a queued pressure signal or a queued `Finish` aborts the line if
+its complete charge cannot fit.
 
 Each input delivered to the client is limited to **2 MiB**. A response buffer
 that needs parsing must also fit 2 MiB of queue charge after materialization.
-Overflow closes the affected line. Streaming bodies can span many deliveries.
+Streaming bodies can span many deliveries. A 2 MiB upload followed by
+one byte fits as two deliveries. Combining them into one exceeds the
+delivery limit and closes the line.
 
 Parser limits also include an 8192-byte start line, 128 header fields, a 1024-byte
 chunk-size/extension line, and a 16384-byte/64-field trailer section. Header and

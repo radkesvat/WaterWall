@@ -18,10 +18,10 @@ static bool  refuse_adoption;
 static wio_t reader;
 static int   replacement = -1;
 
-wio_t *__wrap_wioGet(wloop_t *loop, int fd);
+wio_t *__wrap_wioGetFile(wloop_t *loop, int fd);
 int    __wrap_wioRead(wio_t *io);
 
-wio_t *__wrap_wioGet(wloop_t *loop, int fd)
+wio_t *__wrap_wioGetFile(wloop_t *loop, int fd)
 {
     reader = (wio_t) {.loop = loop, .fd = fd};
     return refuse_adoption ? NULL : &reader;

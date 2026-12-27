@@ -126,18 +126,13 @@ bool httpParseHttp1Mode(const cJSON *settings, const char *node, http_h1_transpo
     return false;
 }
 
-bool httpParseDrainTimeout(const cJSON *settings, const char *node, uint32_t *out)
+bool httpCheckCloseSettings(const cJSON *settings, const char *node)
 {
-    int64_t timeout_ms = kHttpDefaultCloseDrainTimeoutMs;
-    if (! jsonObjectFieldStringsAreExact(settings, "close-drain-timeout-ms") ||
-        jsonGetObjectIntegerInRange(settings, "close-drain-timeout-ms", 1, kHttpMaxCloseDrainTimeoutMs, &timeout_ms) ==
-            kJsonValueInvalid)
-    {
-        LOGF("JSON Error: %s->settings->close-drain-timeout-ms must be an integer in 1..%d",
-             node,
-             kHttpMaxCloseDrainTimeoutMs);
-        return false;
-    }
-    *out = (uint32_t) timeout_ms;
-    return true;
+    /* A NUL-suffixed alias is still a match. Reject presence regardless of value. */
+    if (! cJSON_HasObjectItem(settings, "close-drain-timeout-ms"))
+        return true;
+    LOGF("JSON Error: %s does not accept close-drain-timeout-ms. Remove this key from the node settings. "
+         "WaterWall manages close timing.",
+         node);
+    return false;
 }

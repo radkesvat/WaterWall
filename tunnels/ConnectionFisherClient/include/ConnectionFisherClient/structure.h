@@ -36,6 +36,8 @@ struct connectionfisherclient_lstate_s
     connectionfisherclient_lstate_t  *next_main;
     connectionfisherclient_lstate_t **link;
     wtimer_t                         *selection_timer;
+    uint64_t                          selection_deadline_ms;
+    tunnel_drain_t                    selection_timeout; // Retain only this timeout while main Finish waits.
     uint32_t                          child_count;
     uint32_t                          open_child_count;
     line_t                          **child_lines;
@@ -80,15 +82,12 @@ void connectionfisherclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 bool connectionfisherclientLinestateInitializeMain(tunnel_t *t, line_t *line, uint32_t child_count);
 void connectionfisherclientLinestateInitializeChild(tunnel_t *t, line_t *line, line_t *main, uint32_t slot);
-void connectionfisherclientLinestateDestroyMain(tunnel_t *t, line_t *line);
-void connectionfisherclientLinestateDestroyChild(tunnel_t *t, line_t *line);
-void connectionfisherclientUnregisterMain(connectionfisherclient_lstate_t *ls);
+void connectionfisherclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 
 void connectionfisherclientSendPing(tunnel_t *t, line_t *child);
 void connectionfisherclientPauseMain(tunnel_t *t, line_t *main);
 void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *child);
 void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void connectionfisherclientCloseMainLine(tunnel_t *t, line_t *main);
-void connectionfisherclientCloseMainLineFromUpstream(tunnel_t *t, line_t *main);
+bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main);
 void connectionfisherclientHandleChildHandshakePayload(tunnel_t *t, line_t *child, sbuf_t *buf);

@@ -238,7 +238,9 @@ When a TCP client connects, `TcpListener`:
 - stores line state for that connection
 - fills routing information for the new line
 - notifies the next node with upstream `init`
-- starts reading from the client socket
+- arms reads when the line and socket remain open and pressure allows
+
+An early read waits behind Init and respects the receiving node's input gate.
 
 The line's source context is populated from the accepted connection. The peer IP is recorded in `src_ctx`, the local port that accepted the connection is stored in `src_ctx.port` and `local_listener_port`, and the client's real TCP source port is stored separately in `peer_source_port`.
 
@@ -251,21 +253,26 @@ That means the next node should expect to receive traffic from accepted clients 
 
 #### Flow control and buffering
 
-A short direct write pauses the next node immediately. When output is
-waiting, pressure starts at 4 KiB pending or 1 MiB of storage charge.
-`TcpListener` resumes the next node after output drains and earlier
-feedback settles.
+A direct send that leaves bytes unsent blocks downstream input before
+pausing the next node. Queued output reaches the same pressure level at
+4 KiB pending or 1 MiB of charge. An empty socket queue reopens the input.
+Resume follows on the open edge after both queues and earlier reactions
+settle, including a replay that blocks again.
 
 WIO owns one write queue per socket. It includes the write in progress
 and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
 charge. Partial writes reduce pending bytes. The entire allocation stays
 charged until completion or cancellation. Even an empty buffer must fit
-before WIO releases it. Overflow closes this connection and discards
-writes that have yet to start.
+before WIO releases it. A reset, fatal write error or lost output on
+overflow aborts the connection. WaterWall discards the remaining writes.
 
 #### TCP close linger
 
-On `Finish`, `TcpListener` detaches the socket and retires its line.
+Clean client EOF ends new traffic on this edge. The listener preserves
+response bytes it already accepted, including writes still queued in
+WaterWall. A later response cannot restart the socket. On orderly
+`Finish` the listener can transfer its last pending socket write to an
+independent flush. A socket that already saw EOF skips receive linger.
 On Linux, an eligible socket flushes accepted writes, sends FIN and briefly
 discards late client input, including when reads were paused before `Finish`.
 This reduces the risk that unread input causes a reset and truncates the
@@ -293,8 +300,9 @@ If shutdown refuses the table timer, the accepted socket is closed before
 the next node is initialized.
 
 - a newly accepted connection starts with the configured initial timeout, `60 seconds` by default
-- active connections are refreshed to the configured active timeout, `600 seconds` by default
-- if the connection expires, the socket and line are closed
+- positive reads and writes, including partial sends, extend the deadline using the active timeout, `600 seconds` by default
+- queued or stalled writes cannot extend the idle deadline
+- expiry aborts the line and closes the socket
 
 The initial and active timeout values are configurable with `initial-idle-timeout-ms` and `active-idle-timeout-ms`.
 The initial duration follows NGINX's default initial wait. The active duration is a ten-minute cleanup limit,

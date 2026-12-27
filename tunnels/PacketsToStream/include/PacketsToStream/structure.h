@@ -85,7 +85,7 @@ void packetstostreamTimeoutTimerCallback(wtimer_t *timer);
 void packetstostreamOpenOutputLine(tunnel_t *t, line_t *packet_line);
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
 void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
-void packetstostreamDetachOutputLine(tunnel_t *t, line_t *stream_line);
+void packetstostreamRetireOutputLine(tunnel_t *t, line_t *stream_line, line_cleanup_reason_t reason);
 void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
 // created means the new stream is attached. Its Init can still be queued.
 // The caller must settle any current packet/ping before resuming the packet source.

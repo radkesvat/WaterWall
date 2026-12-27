@@ -2,20 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void tcpudpconnectorConfigureCallbacks(tunnel_t *t)
-{
-    t->fnInitU    = &tcpudpconnectorTunnelUpstreamInit;
-    t->fnFinishU  = &tcpudpconnectorTunnelUpstreamFinish;
-    t->fnPayloadU = &tcpudpconnectorTunnelUpstreamPayload;
-    t->fnPauseU   = &tcpudpconnectorTunnelUpstreamPause;
-    t->fnResumeU  = &tcpudpconnectorTunnelUpstreamResume;
-
-    t->fnFinishD = &tcpudpconnectorTunnelDownstreamFinish;
-
-    t->onChain      = &tcpudpconnectorTunnelOnChain;
-    t->onDestroy    = &tcpudpconnectorTunnelDestroy;
-}
-
 static bool tcpudpconnectorConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,
                                               const char *suffix, cJSON *settings)
 {
@@ -113,13 +99,15 @@ static bool tcpudpconnectorCreateDnsProvider(tunnel_t *t, node_t *node)
 
 tunnel_t *tcpudpconnectorTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(tcpudpconnector_tstate_t), sizeof(tcpudpconnector_lstate_t));
+    tunnel_t *t = tunnelCreate(node, kTunnelStateSize, kLineStateSize);
     if (! t)
     {
         return NULL;
     }
 
-    tcpudpconnectorConfigureCallbacks(t);
+    t->fnInitU   = tcpudpconnectorTunnelUpstreamInit;
+    t->onChain   = tcpudpconnectorTunnelOnChain;
+    t->onDestroy = tcpudpconnectorTunnelDestroy;
 
     if (nodeHasNext(node))
     {

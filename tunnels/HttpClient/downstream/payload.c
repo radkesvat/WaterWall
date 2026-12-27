@@ -45,7 +45,7 @@ static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 
     bufferstreamPush(&ls->in_stream, buf);
     if (ts->websocket_enabled && ls->websocket_active)
-        return httpclientTransportDrainWebSocketDown(t, l, ls) && ! ls->websocket_close_received;
+        return httpclientTransportDrainWebSocketDown(t, l, ls);
 
     if (! httpclientTransportHandleHttp1ResponseHeaderPhase(t, l, ls))
         return false;
@@ -54,15 +54,17 @@ static bool processPayload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
                httpclientTransportFeedHttp2Input(t, l, ls, bufferstreamFullRead(&ls->in_stream));
 
     /* Completing an HTTP response leaves the transport open until Finish. */
-    if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->h1_headers_parsed &&
-        ! httpclientTransportDrainHttp1Body(t, l, ls))
-        return false;
-    return ! (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received);
+    if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->h1_headers_parsed)
+        return httpclientTransportDrainHttp1Body(t, l, ls);
+    return true;
 }
 
 static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
+    if (ls->h1_headers_parsed &&
+        (ls->runtime_proto == kHttpClientRuntimeHttp1 || ls->runtime_proto == kHttpClientRuntimeUpgradedRaw))
+        tunnelFailLine(t, l);
+    else if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
         httpclientSplitRejectInput(t, l);
     else
         httpclientTransportCloseBothDirections(t, l, ls);
@@ -70,11 +72,27 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 
 static void drainReceive(httpclient_lstate_t *ls);
 
+static void releaseReader(void *userdata)
+{
+    httpclient_lstate_t *ls = userdata;
+    httpReceiveDone(&ls->receive, ls->tunnel, ls->line, false, releaseReader);
+}
+
 static void resumeReceive(void *userdata)
 {
     httpclient_lstate_t *ls = userdata;
-    if (lineCanStartWork(ls->line, ls->tunnel) && ! ls->split_retiring && ! ls->next_finished)
+    if (! ls->split_retiring)
         drainReceive(ls);
+}
+
+void httpclientUpdateRead(httpclient_lstate_t *ls)
+{
+    const httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
+    const bool                 negotiating =
+        ls->runtime_proto == kHttpClientRuntimeWaitUpgrade || (ts->websocket_enabled && ! ls->websocket_active);
+    const bool control = negotiating || ls->prev_finished ||
+                         (ls->runtime_proto == kHttpClientRuntimeHttp2 && h2DataPendingBytes(&ls->h2_data) != 0);
+    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, false, control, resumeReceive);
 }
 
 void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused)
@@ -109,8 +127,7 @@ void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     assert(ls->receive.active == NULL && ! ls->pending_up_draining);
     ls->receive.active            = buf;
     const httpclient_tstate_t *ts = tunnelGetState(t);
-    ls->pending_up_draining =
-        ls->line_role == kHttpClientLineCarrier && ts->websocket_enabled && ! ls->websocket_active;
+    ls->pending_up_draining       = httpclientUsesHttp2(ts) && ts->websocket_enabled && ! ls->websocket_active;
     drainReceive(ls);
 }
 
@@ -127,7 +144,7 @@ static void drainReceive(httpclient_lstate_t *ls)
             return;
         if (ready == kHttpReceiveRejected)
         {
-            rejectInput(t, l, ls);
+            tunnelFailLine(t, l);
             return;
         }
         if (! httpReceiveHasInput(receive))
@@ -135,6 +152,16 @@ static void drainReceive(httpclient_lstate_t *ls)
         if (! processPayload(t, l, ls))
         {
             rejectInput(t, l, ls);
+            return;
+        }
+        /* A Close can follow the 101, a fresh body or a resumed body.
+         * HTTP/2 has its own drain for the final DATA and END_STREAM. */
+        if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->websocket_close_received)
+        {
+            if (ls->next_finished)
+                tunnelCompleteFinish(t, l);
+            else
+                tunnelCloseFrom(t, l);
             return;
         }
         size_t limit = kHttpReceiveStreamBytes;
@@ -151,7 +178,9 @@ static void drainReceive(httpclient_lstate_t *ls)
             return;
         }
     }
-    httpReceiveDone(receive, t, l, false);
+    releaseReader(ls);
+    if (ls->split_role == kHttpClientSplitRoleNone)
+        httpclientUpdateRead(ls);
     if (ls->pending_up_draining)
     {
         ls->pending_up_draining = false;
@@ -161,10 +190,11 @@ static void drainReceive(httpclient_lstate_t *ls)
             return;
         }
     }
-    else if (ls->line_role == kHttpClientLineDirect && ls->startup.owner != NULL && ! ls->startup.ready &&
+    /* A deferred wire EOF must reach close processing with uploads still gated. */
+    else if (! ls->next_finished && ls->startup.owner != NULL && ! ls->startup.ready &&
              (ls->websocket_active || ls->runtime_proto == kHttpClientRuntimeUpgradedRaw))
     {
-        if (! tunnelStartupOpen(&ls->startup, ls->websocket_active ? NULL : httpclientCleanupLine))
+        if (! tunnelStartupOpen(&ls->startup, ! ls->websocket_active))
             httpclientTransportCloseBothDirections(t, l, ls);
         return;
     }

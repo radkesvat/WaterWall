@@ -15,7 +15,7 @@ void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (! ts->resolve_domains && UNLIKELY(! vmessclientApplyTargetContext(t, l)))
     {
         vmessclientSetReason(ls, kVmessClientReasonInvalidTarget);
-        tunnelCloseFrom(t, l, vmessclientCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
@@ -26,7 +26,7 @@ void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (ts->packetaddr && target->proto_udp && ! vmessclientPacketTarget(&ls->target_addr, &ls->packet_target))
     {
         vmessclientSetReason(ls, kVmessClientReasonPacketAddrNeedsIp);
-        tunnelCloseFrom(t, l, vmessclientCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
     vmessclientCountLine(ls);

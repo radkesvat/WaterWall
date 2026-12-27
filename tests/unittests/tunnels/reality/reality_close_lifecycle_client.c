@@ -9,6 +9,7 @@
  * CTest: waterwall.reality_close_lifecycle_unit
  */
 #include "RealityClient/structure.h"
+#include "tunnel_dispatch.h"
 
 #include "test_assert.h"
 
@@ -22,8 +23,6 @@
 
 enum client_tls_fixture_e
 {
-    kClientInputLimit          = 2U << 20,
-    kClientChargeLimit         = 8U << 20,
     kClientTls13Version        = 0x0304,
     kClientSslFiletypePem      = 1,
     kClientKeyUpdateRequested  = SSL_KEY_UPDATE_REQUESTED,
@@ -47,6 +46,8 @@ typedef struct client_lifecycle_context_s
     bool           repause_on_source_resume;
     uint32_t       source_pause_count;
     uint32_t       source_resume_count;
+    uint32_t                wire_pauses;
+    uint32_t                wire_resumes;
     bool           kill_on_application_payload;
     bool           pause_and_reenter_application;
     bool           resume_consumer_on_application;
@@ -57,6 +58,7 @@ typedef struct client_lifecycle_context_s
     uint32_t       record_count;
     bool           record_tls_output_event;
     uint32_t       tls_output_count;
+    realityclient_lstate_t *peer_session;
     uint64_t       wire_sequence;
     uint8_t        expected_control_kind;
     uint8_t        expected_alert_type;
@@ -131,7 +133,7 @@ static void clientPrevPause(tunnel_t *t, line_t *l)
         sbufWriteUI8(nested, 'B');
         tunnelUpstreamPayload(context->reality, l, nested);
 
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -146,7 +148,7 @@ static void clientPrevResume(tunnel_t *t, line_t *l)
     }
     if (context->finish_on_source_resume)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -156,7 +158,7 @@ static void clientPrevEst(tunnel_t *t, line_t *l)
     clientEvent(context, 'E');
     if (context->kill_on_est)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -179,7 +181,7 @@ static void clientTlsPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void clientCloseOwner(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void clientTlsInit(tunnel_t *t, line_t *l)
@@ -187,6 +189,8 @@ static void clientTlsInit(tunnel_t *t, line_t *l)
     /* The protocol-only cases start in transparent takeover mode. Cases
      * needing real TLS replace this empty slot with an in-memory handshake. */
     tlsclient_lstate_t *ls = lineGetState(l, t);
+    ls->line               = l;
+    ls->tunnel             = t;
     ls->resources_released = true;
     ls->takeover_phase     = kTlsClientTakeoverPassthrough;
     tunnelNextUpstreamInit(t, l);
@@ -214,7 +218,7 @@ static wcrypto_status_t clientLifecycleDecrypt(void *context, unsigned char *dst
 static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     client_lifecycle_context_t *context = clientContext(t);
-    realityclient_lstate_t     *ls      = lineGetState(l, context->reality);
+    realityclient_lstate_t     *ls = context->peer_session ? context->peer_session : lineGetState(l, context->reality);
     if (context->record_tls_output_event && context->tls_output_count == 0)
     {
         clientTlsPayload(t, l, buf);
@@ -305,7 +309,7 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              * The current frame remains valid until it returns. */
             const bool by_charge          = context->active_overflow_mode == 2;
             context->active_overflow_mode = 0;
-            const size_t size             = by_charge ? kClientChargeLimit : kClientInputLimit + 1U;
+            const size_t size             = kLineQueueLimit;
             sbuf_t      *nested           = bufferpoolGetBestFit(context->pool, size, 0);
             sbufSetLength(nested, by_charge ? 1 : size);
             memorySet(sbufGetMutablePtr(nested), 0x5a, sbufGetLength(nested));
@@ -323,7 +327,7 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (context->kill_on_payload ||
         (expected_kind == kRealityV2RecordKindApplicationData && context->kill_on_application_payload))
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -395,7 +399,7 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (context->kill_on_payload)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         requireClient(lineIsAlive(l), "wire close interrupted a running send");
     }
     if (context->owner_finish_on_payload)
@@ -413,6 +417,18 @@ static void clientNextFinish(tunnel_t *t, line_t *l)
     clientEvent(clientContext(t), 'U');
 }
 
+static void clientReadPause(tunnel_t *t, line_t *l)
+{
+    discard l;
+    ++clientContext(t)->wire_pauses;
+}
+
+static void clientReadResume(tunnel_t *t, line_t *l)
+{
+    discard l;
+    ++clientContext(t)->wire_resumes;
+}
+
 enum client_fixture_start
 {
     kClientPending,
@@ -427,6 +443,7 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     memoryZero(fixture, sizeof(*fixture));
 
     GSTATE.flag_initialized = true;
+    GSTATE.line_close_timeout_ms = 600000;
     GSTATE.workers_count    = 1;
     fixture->large_master   = masterpoolCreateWithCapacity(8);
     fixture->small_master   = masterpoolCreateWithCapacity(8);
@@ -470,17 +487,20 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
 
     fixture->prev->fnPauseU      = clientCloseOwner;
     fixture->reality->fnInitU    = realityclientTunnelUpstreamInit;
+    fixture->reality->fnPauseU      = realityclientTunnelUpstreamPause;
+    fixture->reality->fnResumeU     = realityclientTunnelUpstreamResume;
     fixture->reality->fnPayloadU = realityclientTunnelUpstreamPayload;
     fixture->reality->fnPayloadD = realityclientTunnelDownstreamPayload;
-    fixture->reality->fnFinishU  = realityclientTunnelUpstreamFinish;
-    fixture->reality->fnFinishD  = realityclientTunnelDownstreamFinish;
+    fixture->reality->onLineCleanup = realityclientCleanup;
     fixture->reality->fnPauseD   = realityclientTunnelDownstreamPause;
     fixture->reality->fnResumeD  = realityclientTunnelDownstreamResume;
     fixture->reality->fnEstD     = realityclientTunnelDownstreamEst;
     fixture->tls->fnInitU        = clientTlsInit;
+    fixture->tls->fnPauseU          = tlsclientTunnelUpstreamPause;
+    fixture->tls->fnResumeU         = tlsclientTunnelUpstreamResume;
     fixture->tls->fnPayloadU     = tlsclientTunnelUpstreamPayload;
     fixture->tls->fnFinishU      = tlsclientTunnelUpstreamFinish;
-    fixture->tls->fnFinishD      = tlsclientTunnelDownstreamFinish;
+    fixture->tls->onLineCleanup     = tlsclientCleanup;
     fixture->tls->fnPauseD       = clientTlsReady;
     fixture->next->fnInitU       = clientWireInit;
 
@@ -500,18 +520,19 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     fixture->prev->fnResumeD                                            = clientPrevResume;
     fixture->next->fnPayloadU                                           = clientNextPayload;
     fixture->next->fnFinishU                                            = clientNextFinish;
+    fixture->next->fnPauseU                                             = clientReadPause;
+    fixture->next->fnResumeU                                            = clientReadResume;
     tunnel_t *path[] = {fixture->prev, fixture->reality, fixture->tls, fixture->next};
     fixture->chain   = twfChainCreate(path, ARRAY_SIZE(path), false);
     fixture->line    = twfObservedLine(fixture->prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(fixture->line), kAddressContextTransportTcp);
     tunnelNextUpstreamInit(fixture->prev, fixture->line);
     requireClient(fixture->context.source_pause_count == 1, "Reality startup did not pause the application");
-    if (start == kClientFinishOnPause)
-        return;
-
     realityclient_tstate_t *ts = tunnelGetState(fixture->reality);
     ts->algorithm              = kRealityV2AlgorithmChaCha20Poly1305;
     ts->tls_tunnel             = fixture->tls;
+    if (start == kClientFinishOnPause)
+        return;
     realityclient_lstate_t *ls = lineGetState(fixture->line, fixture->reality);
     requireClient(lineCanStartWork(fixture->line, fixture->next), "private TLS path not initialized");
     ls->record_profile = (reality_v2_record_profile_t) {
@@ -531,7 +552,7 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     memorySet(ls->s2c_iv, 0x55, sizeof(ls->s2c_iv));
     if (start == kClientActive)
     {
-        requireClient(tunnelStartupOpen(&ls->startup, NULL) && fixture->context.source_resume_count == 1,
+        requireClient(tunnelStartupOpen(&ls->startup, false) && fixture->context.source_resume_count == 1,
                       "active protocol fixture did not settle the startup hold");
         fixture->context.source_pause_count = fixture->context.source_resume_count = 0;
     }
@@ -567,6 +588,8 @@ static void clientFixtureDestroy(client_lifecycle_fixture_t *fixture)
     SSL_CTX_free(fixture->tls_client_ctx);
     twfReleaseObservedLine(fixture->line);
     twfChainDestroy(fixture->chain);
+    tunnelDispatchQuiesce(&fixture->worker);
+    tunnelDispatchDrain(&fixture->worker);
     wloopDestroy(&fixture->worker.loop);
     GSTATE.shortcut_loops = fixture->saved_loops;
     tunnelDestroy(fixture->prev);
@@ -967,7 +990,7 @@ static void runClientFragmentedAlert(uint16_t tls_version, const reality_v2_reco
     requireClient(whole_len <= sizeof(record), "fragmented client alert fixture overflow");
     memoryCopy(record, sbufGetRawPtr(whole), whole_len);
     lineReuseBuffer(template_fixture.line, whole);
-    tunnelCloseFrom(template_fixture.prev, template_fixture.line, NULL);
+    tunnelCloseFrom(template_fixture.prev, template_fixture.line);
     clientFixtureDestroy(&template_fixture);
 
     for (uint32_t split = 1; split < whole_len; ++split)
@@ -1137,9 +1160,22 @@ static void testClientHandoffRequestAndQueue(void)
                       strcmp(fixture.context.events, "R") == 0,
                   "client released application data before ACK");
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
-    requireClient(strcmp(fixture.context.events, "RU") == 0,
-                  "client pre-ACK local finish emitted a Reality alert or reflected close");
+    tunnelCloseFrom(fixture.prev, fixture.line);
+    requireClient(fixture.line->close_item && ! lineRunnableEventCount(fixture.line) &&
+                      tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
+                      strcmp(fixture.context.events, "R") == 0,
+                  "client pre-ACK local Finish crossed held plaintext");
+    tunnelCloseFrom(fixture.next, fixture.line);
+    requireClient(! lineIsAlive(fixture.line) && ! lineQueuedCost(fixture.line, true).charge &&
+                      strcmp(fixture.context.events, "R") == 0,
+                  "wire loss leaked held plaintext or reflected Finish");
+    clientFixtureDestroy(&fixture);
+
+    clientFixturePending(&fixture);
+    configureClientAwaitAck(&fixture, true);
+    tunnelCloseFrom(fixture.prev, fixture.line);
+    requireClient(! lineIsAlive(fixture.line) && strcmp(fixture.context.events, "U") == 0,
+                  "an empty pre-ACK close waited for startup or emitted a Reality alert");
     clientFixtureDestroy(&fixture);
 }
 
@@ -1162,7 +1198,7 @@ static void testClientConfirmEstAndFlushOrdering(void)
                       ! tunnelPayloadPending(fixture.line, true),
                   "client did not preserve Est -> CONFIRM -> queued-application order");
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "ECQU") == 0, "client handoff ordering fixture did not close cleanly");
     clientFixtureDestroy(&fixture);
 }
@@ -1200,7 +1236,7 @@ static void testClientFailedAckDelegatesOriginalCoverRecord(void)
                   "client cover record did not exercise the ACK candidate range");
     memoryZero(cover_snapshot, sizeof(cover_snapshot));
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "U") == 0, "client cover-delegation fixture did not close cleanly");
     clientFixtureDestroy(&fixture);
 }
@@ -1233,7 +1269,7 @@ static void testClientRequestedKeyUpdateResponsePrecedesConfirm(bool ack_during_
                       tls_ls->resources_released && tls_ls->ssl == NULL,
                   "requested KeyUpdate response was not forwarded before HANDOFF_CONFIRM");
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "KCU") == 0,
                   "requested-KeyUpdate ordering fixture did not close cleanly");
     clientFixtureDestroy(&fixture);
@@ -1283,7 +1319,7 @@ static void testClientFragmentedTicketsThenCoalescedAck(void)
                       bufferstreamIsEmpty(&ls->handoff_stream) && tls_ls->resources_released && tls_ls->ssl == NULL,
                   "multiple fragmented tickets plus coalesced ACK did not complete handoff once");
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "CU") == 0, "fragmented-ticket handoff fixture did not close cleanly");
     clientFixtureDestroy(&fixture);
 }
@@ -1325,7 +1361,7 @@ static void testClientAckCoalescedApplicationCompletesHandoff(void)
                       lineCanStartWork(fixture.line, fixture.tls),
                   "authenticated ACK did not release retained TLS exactly once");
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "ACQU") == 0,
                   "client authenticated handoff fixture did not close cleanly");
     clientFixtureDestroy(&fixture);
@@ -1383,7 +1419,7 @@ static void testClientPreAckSilentFailures(void)
 
     clientFixturePending(&fixture);
     configureClientAwaitAck(&fixture, true);
-    tunnelCloseFrom(fixture.next, fixture.line, NULL);
+    tunnelCloseFrom(fixture.next, fixture.line);
     requireClient(strcmp(fixture.context.events, "D") == 0,
                   "client pre-ACK wire finish reflected a callback to the wire");
     clientFixtureDestroy(&fixture);
@@ -1421,31 +1457,32 @@ static void testClientEarlyPlaintextBounds(void)
         realityclient_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
         ls->phase                  = kRealityClientPhaseTlsHandshake;
         ls->session_keys_ready     = false;
-        if (by_charge)
+        const size_t count         = 64;
+        const size_t overhead      = tunnelQueuedEventSize() + sizeof(sbuf_t) + kSbufAllocationAlignment;
+        size_t       remaining     = kLineQueueLimit - count * overhead;
+        for (size_t i = 0; i < count; ++i)
         {
-            const size_t charge = kClientChargeLimit;
-            sbuf_t      *empty  = sbufCreate((uint32_t) (charge - sizeof(sbuf_t) - kSbufAllocationAlignment));
-            requireClient(sbufGetQueueCharge(empty) == charge, "Reality early charge boundary geometry changed");
-            tunnelUpstreamPayload(fixture.reality, fixture.line, empty);
-            requireClient(lineCanStartWork(fixture.line, fixture.reality) &&
-                              tunnelReceiverPayloadPending(fixture.reality, fixture.line, true),
-                          "Reality exact early charge limit was refused");
+            size_t capacity = (remaining / (count - i)) & ~(size_t) kCpuLineCacheSizeMin1;
+            remaining -= capacity;
+            sbuf_t *buf = sbufCreate(capacity);
+            sbufSetLength(buf, by_charge ? 0 : capacity);
+            tunnelUpstreamPayload(fixture.reality, fixture.line, buf);
         }
-        else
-        {
-            tunnelUpstreamPayload(fixture.reality, fixture.line, clientRepeatedPayload(&fixture, kClientInputLimit));
-            requireClient(lineCanStartWork(fixture.line, fixture.reality) &&
-                              tunnelReceiverPayloadPending(fixture.reality, fixture.line, true),
-                          "Reality exact early byte limit was refused");
-        }
+        buffer_budget_cost_t usage = lineQueuedCost(fixture.line, true);
+        requireClient(! remaining && usage.charge == kLineQueueLimit &&
+                          (by_charge ? ! usage.bytes : usage.bytes > (2U << 20)) &&
+                          lineCanStartWork(fixture.line, fixture.reality) &&
+                          tunnelReceiverPayloadPending(fixture.reality, fixture.line, true),
+                      "Reality exact shared queue charge or payload count changed");
         requireClient(fixture.context.events_len == 0, "Reality sent early plaintext before TLS completion");
         tunnelDownstreamEst(fixture.reality, fixture.line);
         tunnelDownstreamEst(fixture.reality, fixture.line);
         requireClient(strcmp(fixture.context.events, "EE") == 0 && ls->phase == kRealityClientPhaseTlsHandshake,
                       "Reality lost a transport Est or started takeover during the handshake");
         tunnelUpstreamPayload(fixture.reality, fixture.line, clientOneBytePayload(&fixture));
-        requireClient(strcmp(fixture.context.events, "EEUD") == 0,
-                      "Reality early plaintext overflow did not settle both directions");
+        requireClient(! lineIsAlive(fixture.line) && fixture.line->aborting &&
+                          ! lineQueuedCost(fixture.line, true).charge && strcmp(fixture.context.events, "EE") == 0,
+                      "Reality early plaintext overflow leaked charges or sent Finish");
         clientFixtureDestroy(&fixture);
     }
 }
@@ -1494,14 +1531,17 @@ static void testClientCompletionWaitsForResume(unsigned mode)
                       ls->startup.owner != NULL && ls->startup.next_paused,
                   "Reality lost its plaintext hold during repeated consumer pressure");
 
+    tunnelNextUpstreamPause(fixture.prev, fixture.line);
     clientFixtureEnableTls13Takeover(&fixture);
     fixture.next->fnPayloadU              = clientNextHandoffPayload;
     fixture.context.expected_control_kind = kRealityV2RecordKindHandoffRequest;
     tunnelDownstreamPause(fixture.tls, fixture.line);
     requireClient(ls->phase == kRealityClientPhaseTls13AwaitAck && ls->session_keys_ready &&
-                      strcmp(fixture.context.events, "ER") == 0 &&
+                      ! fixture.context.wire_pauses && strcmp(fixture.context.events, "ER") == 0 &&
                       tunnelReceiverPayloadPending(fixture.reality, fixture.line, true),
                   "Reality completion hook failed to bind TLS or released pre-ACK plaintext");
+    if (mode == 3)
+        tunnelNextUpstreamResume(fixture.prev, fixture.line);
     fixture.context.expected_control_kind          = kRealityV2RecordKindHandoffConfirm;
     fixture.context.advance_kind_after_confirm     = true;
     fixture.context.active_overflow_mode           = (mode == 4 || mode == 5) ? mode - 3 : 0;
@@ -1511,7 +1551,8 @@ static void testClientCompletionWaitsForResume(unsigned mode)
     fixture.context.finish_on_source_resume        = mode == 2;
     fixture.context.repause_on_source_resume       = mode == 3;
     tunnelDownstreamPayload(fixture.reality, fixture.line, clientBuildHandoffAck(&fixture));
-    requireClient(strcmp(fixture.context.events, "ERC") == 0 &&
+    requireClient(strcmp(fixture.context.events, "ERC") == 0 && fixture.context.wire_pauses == (mode != 3) &&
+                      ! fixture.context.wire_resumes &&
                       tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
                       fixture.context.source_resume_count == 0,
                   "Reality failed to send CONFIRM or sent application bytes through wire pressure");
@@ -1523,7 +1564,8 @@ static void testClientCompletionWaitsForResume(unsigned mode)
     }
     else if (mode == 4 || mode == 5)
     {
-        requireClient(! lineIsAlive(fixture.line) && strcmp(fixture.context.events, "ERCQUD") == 0 &&
+        requireClient(! lineIsAlive(fixture.line) && fixture.line->aborting &&
+                          strcmp(fixture.context.events, "ERCQ") == 0 &&
                           fixture.context.received_application_length == kRealityV2MaxPlaintextFragment,
                       "oversized nested plaintext did not stop subsequent records");
     }
@@ -1531,10 +1573,12 @@ static void testClientCompletionWaitsForResume(unsigned mode)
     {
         if (mode != 6)
         {
-            requireClient(strcmp(fixture.context.events, "ERCQQ") == 0 && ls->startup.next_paused &&
+            /* A and B predate the advisory Pause. C was submitted after
+             * that Pause and waits at the Reality gate. */
+            requireClient(strcmp(fixture.context.events, "ERCQQQ") == 0 && ls->startup.next_paused &&
                               fixture.context.source_resume_count == 0 &&
                               tunnelReceiverPayloadPending(fixture.reality, fixture.line, true),
-                          "a queued Pause failed to stop the next plaintext input");
+                          "a delivered Pause failed to stop later plaintext input");
             tunnelDownstreamResume(fixture.reality, fixture.line);
         }
         requireClient(fixture.context.source_resume_count == 1 &&
@@ -1554,7 +1598,7 @@ static void testClientCompletionWaitsForResume(unsigned mode)
             tunnelDownstreamResume(fixture.reality, fixture.line);
             requireClient(fixture.context.source_resume_count == 2 && strcmp(fixture.context.events, "ERCQQQQ") == 0,
                           "Reality suppressed repeated Resume or repeated the completed plaintext drain");
-            tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+            tunnelCloseFrom(fixture.prev, fixture.line);
         }
     }
     clientFixtureDestroy(&fixture);
@@ -1595,17 +1639,82 @@ static void testClientDirectSendReentry(void)
                       fixture.context.source_pause_count == 0 && fixture.context.source_resume_count == 0 &&
                       ls->startup.owner == NULL && ! tunnelPayloadPending(fixture.line, true),
                   "direct send lost nested input or reintroduced a startup hold");
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     clientFixtureDestroy(&fixture);
+}
+
+static void testClientRecordRefusal(void)
+{
+    testCaseSet("RealityClient aborts when it cannot build an application record");
+    uint8_t expected[2 * kRealityV2MaxPlaintextFragment];
+    memorySet(expected, 0x5a, sizeof(expected));
+    for (unsigned available = 0; available < 2; ++available)
+    {
+        client_lifecycle_fixture_t fixture;
+        clientFixtureInitialize(&fixture);
+        fixture.next->fnPayloadU = clientNextHandoffPayload;
+        /* Leave zero or one usable record number for a two-record write. */
+        realityclient_lstate_t *ls                  = lineGetState(fixture.line, fixture.reality);
+        ls->c2s_send_seq                            = UINT64_MAX - available;
+        fixture.context.wire_sequence               = ls->c2s_send_seq;
+        fixture.context.expected_application        = expected;
+        fixture.context.expected_application_length = sizeof(expected);
+        tunnelNextUpstreamPayload(fixture.prev, fixture.line, clientRepeatedPayload(&fixture, sizeof(expected)));
+
+        requireClient(fixture.context.received_application_length == available * kRealityV2MaxPlaintextFragment,
+                      "wrong client payload length before record refusal");
+        requireClient(! lineIsAlive(fixture.line) && fixture.line->aborting &&
+                          strcmp(fixture.context.events, available ? "Q" : "") == 0,
+                      "client record refusal must abort without Finish");
+        clientFixtureDestroy(&fixture);
+    }
 }
 
 static void testClientSourcePauseClose(void)
 {
     client_lifecycle_fixture_t fixture;
     clientFixtureInitializeWithPoolSizes(&fixture, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, kClientFinishOnPause);
+    requireClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
+                      ! lineRunnableEventCount(fixture.line) && ! fixture.context.events_len,
+                  "Reality source Finish crossed blocked plaintext");
+    clientFixtureEnableTls13Takeover(&fixture);
+    fixture.next->fnPayloadU              = clientNextHandoffPayload;
+    fixture.context.expected_control_kind = kRealityV2RecordKindHandoffRequest;
+    tunnelDownstreamPause(fixture.tls, fixture.line);
+    fixture.context.expected_control_kind      = kRealityV2RecordKindHandoffConfirm;
+    fixture.context.advance_kind_after_confirm = true;
+    /* TLS can own the last application record after the Reality slot has
+     * retired. Authenticate it with the peer's copy of this session. */
+    const realityclient_lstate_t *ls   = lineGetState(fixture.line, fixture.reality);
+    realityclient_lstate_t        peer = {.tls_version = ls->tls_version, .record_profile = ls->record_profile};
+    memoryCopy(peer.session_id, ls->session_id, sizeof(peer.session_id));
+    memoryCopy(peer.c2s_key, ls->c2s_key, sizeof(peer.c2s_key));
+    memoryCopy(peer.c2s_iv, ls->c2s_iv, sizeof(peer.c2s_iv));
+    fixture.context.peer_session                = &peer;
+    const uint8_t expected                      = 'B';
+    fixture.context.expected_application        = &expected;
+    fixture.context.expected_application_length = 1;
+    tunnelDownstreamPayload(fixture.reality, fixture.line, clientBuildHandoffAck(&fixture));
     requireClient(! lineIsAlive(fixture.line) && fixture.context.source_pause_count == 1 &&
-                      fixture.context.source_resume_count == 0 && strcmp(fixture.context.events, "U") == 0,
-                  "Reality source Pause close retained plaintext or reflected Resume");
+                      ! fixture.context.source_resume_count && fixture.context.received_application_length == 1 &&
+                      strcmp(fixture.context.events, "RCQU") == 0,
+                  "Reality source Finish lost plaintext or reflected Resume");
+    clientFixtureDestroy(&fixture);
+}
+
+static void testClientIndependentStartupClose(void)
+{
+    client_lifecycle_fixture_t fixture;
+    clientFixturePending(&fixture);
+    realityclient_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
+    fixture.next->fnPayloadU   = clientNextHandoffPayload;
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, clientOneBytePayload(&fixture));
+    tunnelCloseFrom(fixture.prev, fixture.line);
+    /* The observed line remains allocated. The protocol state can be
+     * gone when an independent gate release returns from replay. */
+    requireClient(tunnelStartupOpen(&ls->startup, false) && ! lineIsAlive(fixture.line) &&
+                      ! fixture.context.source_resume_count && ! stringCompare(fixture.context.events, "QU"),
+                  "independent startup lost final input or resumed a departed source");
     clientFixtureDestroy(&fixture);
 }
 
@@ -1662,7 +1771,7 @@ static void testClientTls12CoalescedWireBeforeReentrantReply(void)
                       strcmp(fixture.context.events, "EAQA") == 0 && bufferstreamIsEmpty(&ls->read_stream) &&
                       fixture.context.nested_wire == NULL,
                   "TLS 1.2 handoff let a reentrant reply overtake coalesced wire input");
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     clientFixtureDestroy(&fixture);
 }
 
@@ -1671,13 +1780,13 @@ void realityTestClientCloseLifecycle(void)
     testClientTls12CoalescedWireBeforeReentrantReply();
     client_lifecycle_fixture_t fixture;
     clientFixtureInitialize(&fixture);
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
     requireClient(strcmp(fixture.context.events, "U") == 0, "source Finish must propagate to the wire");
     clientFixtureDestroy(&fixture);
     runClientScenario(clientPeerClose, "UD", false);
     runClientScenario(clientPeerFatal, "UD", false);
     clientFixtureInitialize(&fixture);
-    tunnelCloseFrom(fixture.next, fixture.line, NULL);
+    tunnelCloseFrom(fixture.next, fixture.line);
     requireClient(strcmp(fixture.context.events, "D") == 0, "wire Finish must propagate to the source");
     clientFixtureDestroy(&fixture);
     runClientScenario(realityclientFailAuthenticated, "PUD", false);
@@ -1704,6 +1813,7 @@ void realityTestClientCloseLifecycle(void)
     testClientEarlyPlaintextBounds();
     testClientTransportEstClose();
     testClientSourcePauseClose();
+    testClientIndependentStartupClose();
     testClientDirectSendReentry();
     testClientCompletionWaitsForResume(0);
     testClientCompletionWaitsForResume(1);
@@ -1795,7 +1905,7 @@ static void clientSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
     bufferpoolReuseBuffer(context->pool, buf);
     if (context->kill_on_payload)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -1841,7 +1951,7 @@ static void runClientSizingCase(uint16_t tls_version, const reality_v2_record_pr
                           context->received_application_length == input_len && context->source_pause_count == 0 &&
                           context->source_resume_count == 0,
                       "client sizing sender emitted the wrong chunk sequence or paused a direct write");
-        tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+        tunnelCloseFrom(fixture.prev, fixture.line);
     }
 
     memoryFree(expected);
@@ -1869,4 +1979,5 @@ void realityTestClientRecordSizing(void)
         }
         runClientSizingCase(profiles[i].tls_version, &profiles[i].profile, 32768, true);
     }
+    testClientRecordRefusal();
 }

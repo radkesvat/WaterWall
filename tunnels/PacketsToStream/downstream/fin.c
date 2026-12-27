@@ -20,6 +20,5 @@ void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     LOGD("PacketsToStream: got fin, recreating line");
-    packetstostreamResetOutputLineState(t, packet_line, ls);
-    packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
+    // The registered cleanup schedules replacement after this Finish or Abort.
 }

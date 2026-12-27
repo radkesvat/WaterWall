@@ -203,13 +203,16 @@ offer. The table applies to each line.
 | --- | --- |
 | TCP | `TcpConnector` |
 | UDP | `UdpConnector` |
-| Both TCP and UDP | `TcpConnector` |
+| Both TCP and UDP on an unpinned destination | `TcpConnector` |
 | Unset or invalid | Close the line before socket I/O |
 
-The wrapper publishes the exact protocol before invoking the child's entry and
-retains the selected child in line state for later callbacks. Set
-`PacketsToStream.settings.protocol` to `"udp"` to use the UDP child with that
-producer. A pinned DNS or SOCKS relay destination supplies one exact protocol.
+The wrapper sets the exact destination protocol before sending `Init` to the
+selected branch. WaterWall records that route on the line. Later changes to
+the destination cannot switch transports. A pinned DNS or SOCKS relay
+destination must offer exactly one protocol.
+
+To use the UDP child with `PacketsToStream`, set
+`PacketsToStream.settings.protocol` to `"udp"`.
 
 With `HeaderServer → TcpUdpConnector`, the HeaderServer setting determines
 what its first bytes mean. In protocol mode, byte `6` selects the TCP socket and
@@ -224,17 +227,20 @@ needs a decoder to recover the original datagram boundaries before the UDP child
 - creates one internal `TcpConnector`
 - creates one internal `UdpConnector`
 - supplies shared connector settings and one DNS provider to both children
-- resolves each child's private preparation entry during chain construction
+- stores both children's preparation entries on the wrapper instance during chaining
 
 ### Lifecycle And Direction Rules
 
-During upstream Init the wrapper commits one transport and sends Init
-through the selected entry. An invalid offer closes only the wrapper's
-slot before either child starts. Payload, Pause, Resume and Finish
-continue through that entry. Est and replies travel downstream.
+The wrapper's only custom flow handler is upstream `Init`. It calls
+`tunnelSelectUpstreamInit()` with the selected entry. An invalid offer
+closes the affected line before either child starts. The default upstream
+`Payload`, `Pause` and `Resume` handlers follow the selected branch even
+though the wrapper has no static `next`. `Est` and replies travel downstream.
 
-The wrapper borrows the application line and clears its selection on
-Finish. Custom DNS transport lines have independent ownership.
+The wrapper borrows the normal application line and stays active without
+private per-line state or a cleanup hook. WaterWall follows the selected
+route for normal `Finish` and forced cleanup. Custom DNS transport lines
+belong to the resolver or its private head.
 
 ### Node Metadata
 

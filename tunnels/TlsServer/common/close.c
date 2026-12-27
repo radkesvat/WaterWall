@@ -8,8 +8,7 @@ static bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t 
     if (! ls->handshake_completed)
         return true;
 
-    /* A delivered write completed in its own frame. Finish overtakes
-     * only blocked backend input. Submit older ciphertext before alert. */
+    /* Submit every accepted ciphertext record before the alert. */
     if (! tlsserverFlushSslOutput(t, l, ls, false))
         return false;
 
@@ -21,9 +20,13 @@ static bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t 
     return shutdown_result >= 0 || (SSL_get_shutdown(ls->ssl) & SSL_SENT_SHUTDOWN) != 0;
 }
 
-void tlsserverCleanup(tunnel_t *t, line_t *l)
+void tlsserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
-    tlsserverLinestateDestroy(lineGetState(l, t));
+    discard             reason;
+    tlsserver_lstate_t *ls = lineGetState(l, t);
+    /* Setup refusal can precede publication, including a partial SSL allocation. */
+    if (ls->line != NULL)
+        tlsserverLinestateDestroy(ls);
 }
 
 void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l, bool peer_closed)
@@ -35,19 +38,22 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l, bool peer_closed)
     {
         LOGW("TlsServer: final TLS output failed, closing the transport");
         tlsserverPrintSSLState(ls->ssl);
+        tunnelFailLine(t, l);
+        return;
     }
     if (peer_closed)
     {
         /* close_notify arrived as wire Payload. Both sides still need Finish. */
-        tunnelCloseFrom(t, l, tlsserverCleanup);
-        return;
+        tunnelCloseFrom(t, l);
     }
-    tlsserverLinestateDestroy(ls);
-    tunnelPrevDownstreamFinish(t, l);
 }
 
 void tlsserverCloseLineFatal(tunnel_t *t, line_t *l)
 {
     LOGW("TlsServer: closing line after fatal TLS failure");
-    tunnelCloseFrom(t, l, tlsserverCleanup);
+    const tlsserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->handshake_completed || ls->fallback_mode)
+        tunnelFailLine(t, l);
+    else
+        tunnelCloseFrom(t, l);
 }

@@ -8,7 +8,7 @@ static void openDirectly(tunnel_t *t, line_t *application)
     preconnectclient_lstate_t *ls = lineGetState(application, t);
     *ls                           = (preconnectclient_lstate_t) {.direct = true};
     tunnelNextUpstreamInit(t, application);
-    tunnelMakeTransparent(t, application, preconnectclientLinestateDestroy);
+    tunnelMakeTransparent(t, application);
 }
 
 void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
@@ -34,8 +34,10 @@ void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         preconnectclient_spare_t *next = spare->ready_next;
         if (spare->idle_handle->expire_at_ms <= getHRTimeUs() / 1000U)
             preconnectclientExpireUnusedSpare(spare);
+        else if (lineCanStartWork(spare->carrier, t) && ! tunnelCanSend(t, spare->carrier, true))
+            preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
         else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasRunnableEntries(spare->carrier) &&
-                 pool->open_feedback.line != spare->carrier)
+                 ! tunnelPayloadPending(spare->carrier, false) && ! tunnelPayloadPending(spare->carrier, true))
         {
             addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
             preconnectclientTake(spare, l);

@@ -13,7 +13,7 @@ static void realityserverSendPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             LOGW("RealityServer: failed to encrypt downstream payload");
             bufferpoolReuseBuffer(pool, buf);
-            realityserverCloseLineBidirectional(t, l);
+            tunnelFailLine(t, l);
             return;
         }
 

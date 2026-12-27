@@ -38,8 +38,9 @@ static inline void bgpStreamDestroy(bgp_stream_t *s)
     lineZeroState(s, sizeof(*s));
 }
 
-static inline void bgpCleanup(tunnel_t *t, line_t *l)
+static inline void bgpCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard reason;
     bgpStreamDestroy(lineGetState(l, t));
 }
 
@@ -62,7 +63,7 @@ static inline void bgpReportFailure(bgp_stream_t *s, const char *reason)
 static inline void bgpClose(tunnel_t *t, line_t *l, bgp_stream_t *s, const char *reason)
 {
     bgpReportFailure(s, reason);
-    tunnelCloseFrom(t, l, bgpCleanup);
+    tunnelFailLine(t, l);
 }
 
 /* The header cache is borrowed only until extraction mutates the stream. */
@@ -133,7 +134,7 @@ static inline sbuf_t *bgpReadChunk(line_t *l, bgp_stream_t *s, bool *valid)
 
 static inline void bgpDecode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *buf)
 {
-    if (! tunnelBeginFrameInput(t, l, &s->input, buf, bgpCleanup, s->client ? "Bgp4Client" : "Bgp4Server"))
+    if (! tunnelBeginFrameInput(t, l, &s->input, buf, s->client ? "Bgp4Client" : "Bgp4Server"))
         return;
     for (;;)
     {
@@ -283,7 +284,7 @@ static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *in
     }
     if (! bgpPrepareOutput(s, input, open, open_length))
     {
-        tunnelCloseFrom(t, l, bgpCleanup);
+        tunnelFailLine(t, l);
         return;
     }
     if (s->client)

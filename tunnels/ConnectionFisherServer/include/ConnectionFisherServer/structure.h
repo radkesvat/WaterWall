@@ -22,15 +22,12 @@ WW_EXPORT tunnel_t    *connectionfisherserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t connectionfisherserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void connectionfisherserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void connectionfisherserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void connectionfisherserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-
 void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l);
-void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l);
+void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 /* Consumes buf. Returns only a valid probe's coalesced body, if present. */
 sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf);

@@ -136,7 +136,7 @@ static bool authenticationserverParseNormalBackups(authenticationserver_tstate_t
 static void authenticationserverInitializeCallbacks(tunnel_t *t)
 {
     t->fnInitU    = &authenticationserverTunnelUpstreamInit;
-    t->fnFinishU  = &authenticationserverTunnelUpstreamFinish;
+    t->onLineCleanup = authenticationserverReleaseLine;
     t->fnPayloadU = &authenticationserverTunnelUpstreamPayload;
     t->fnPauseU   = &authenticationserverTunnelUpstreamPause;
     t->fnResumeU  = &authenticationserverTunnelUpstreamResume;

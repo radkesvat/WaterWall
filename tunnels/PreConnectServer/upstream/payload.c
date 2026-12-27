@@ -8,7 +8,7 @@ void preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->idle_handle == NULL || getHRTimeUs() / 1000U >= ls->idle_handle->expire_at_ms)
     {
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (sbufGetLength(buf) == 0)
@@ -19,5 +19,5 @@ void preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     preconnectserverDetachIdleItem(ls);
     nextinitgateOpen(&ls->gate, t, l, buf);
-    tunnelMakeTransparent(t, l, preconnectserverLinestateDestroy);
+    tunnelMakeTransparent(t, l);
 }

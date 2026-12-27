@@ -47,6 +47,8 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
 void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
 {
     muxserver_lstate_t *parent_ls = lineGetState(parent_l, t);
+    if (! muxParentActive(t, parent_l))
+        return;
     LOGD("MuxServer: UpstreamPayload: Open frame received, cid: %u", cid);
 
     muxserver_tstate_t *ts       = tunnelGetState(t);
@@ -114,13 +116,18 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
     muxserver_lstate_t *new_child_ls = lineGetState(child_l, t);
     muxserverLinestateInitialize(t, new_child_ls, child_l, true, cid);
     new_child_ls->child_slot_reserved = true;
-    muxserverArmChildIdle(t, new_child_ls);
-    muxJoinConnection(parent_ls, new_child_ls);
+    if (! muxserverArmChildIdle(t, new_child_ls) || ! muxJoinConnection(parent_ls, new_child_ls))
+    {
+        tunnelCloseFrom(t, child_l);
+        rejectFreshOpen(t, parent_l, parent_ls, cid, "child registration refused", admission.effective_ceiling, true);
+        return;
+    }
 
-    new_child_ls->child_flow.source_starting = true;
+    // Any inherited Pause follows Init on this service line. A reply
+    // from Init already sees the writer gate installed by muxJoinConnection.
     lineRef(child_l);
     tunnelNextUpstreamInit(t, child_l);
     if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
-        muxserverChildSourceStarted(t, child_l);
+        muxserverSyncChildSource(t, new_child_ls);
     lineUnref(child_l);
 }

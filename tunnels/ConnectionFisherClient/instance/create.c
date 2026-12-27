@@ -32,6 +32,7 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
 
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
 
+    t->onLineCleanup   = connectionfisherclientCleanup;
     t->fnInitU         = &connectionfisherclientTunnelUpstreamInit;
     t->fnFinishU       = &connectionfisherclientTunnelUpstreamFinish;
     t->fnPayloadU      = &connectionfisherclientTunnelUpstreamPayload;

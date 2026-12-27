@@ -1,15 +1,10 @@
 #include "structure.h"
 
-void realityserverCleanup(tunnel_t *t, line_t *l)
-{
-    realityserverRetireVisitor(t, l);
-    realityserverLinestateDestroy(lineGetState(l, t));
-}
-
 static void realityserverSendAlert(tunnel_t *t, line_t *l, uint8_t alert)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
-    if (alert == kRealityV2AlertInvalid || ls->mode != kRealityServerModeAuthorized || ! ls->session_keys_ready)
+    if (alert == kRealityV2AlertInvalid || ls->mode != kRealityServerModeAuthorized || ! ls->session_keys_ready ||
+        ! tunnelCanSend(t, l, false))
         return;
     uint8_t alert_bytes[kRealityV2AlertMessageSize];
     sbuf_t *frame = NULL;
@@ -27,7 +22,7 @@ static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert)
         return;
     ls->terminal_closing = true;
     realityserverSendAlert(t, l, alert);
-    tunnelCloseFrom(t, l, realityserverCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 void realityserverCloseLineBidirectional(tunnel_t *t, line_t *l)
@@ -60,10 +55,6 @@ void realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l)
         if (pending != NULL)
             discard realityserverForwardToDestination(t, l, pending);
     }
-    const bool protected = ls->protected_init_sent;
-    realityserverCleanup(t, l);
-    if (protected)
-        tunnelNextUpstreamFinish(t, l);
 }
 
 void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)
@@ -74,6 +65,4 @@ void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)
         ls->terminal_closing = true;
         realityserverSendAlert(t, l, kRealityV2AlertCloseNotify);
     }
-    realityserverCleanup(t, l);
-    tunnelPrevDownstreamFinish(t, l);
 }

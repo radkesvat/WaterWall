@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../../session_output_result.h"
 #include "wwapi.h"
 
 #include "GnsCommon/settings.h"
@@ -43,9 +44,10 @@ typedef struct gns_session_config_s
 
 typedef struct gns_session_callbacks_s
 {
-    /* The endpoint checks its destination before taking a staged buffer.
-     * Terminal output borrows that buffer only to check capacity. */
-    bool (*ready)(void *user, bool wire, unsigned sent, const sbuf_t *terminal);
+    /* A line-backed endpoint checks its live links once per driver entry. */
+    bool (*admit)(void *user);
+    /* Check the destination before handoff. A terminal pass cannot wait for a wake. */
+    session_output_result_t (*check_output)(void *user, bool wire, unsigned sent, bool terminal);
     /* emit and payload transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -74,15 +76,20 @@ void gnsSessionSend(gns_session_t *session, sbuf_t *payload);
 void gnsSessionInput(gns_session_t *session, sbuf_t *packet);
 /* The application finished: deliver what was accepted, then close. Ends with kGnsSessionClosed, or with
  * kGnsSessionDrainTimeout at the deadline. */
+void gnsSessionAppFinishAt(gns_session_t *session, uint64_t submitted_ms);
 void gnsSessionAppFinish(gns_session_t *session);
-/* Stops protocol work and delivers any already decoded bytes before the terminal callback. */
+/* Collect complete native messages and detach the port. The carrier drain
+ * takes each remaining stream buffer before the terminal callback. */
 void gnsSessionCarrierFinish(gns_session_t *session);
+sbuf_t *gnsSessionTakeReceived(gns_session_t *session);
 /* Ends the session now and runs the terminal callback before returning. Nothing is emitted. */
 void gnsSessionAbort(gns_session_t *session, gns_session_result_t result);
 /* The owner disarms the session timer and stops protocol progress. The shared port gate may still be open. */
 void gnsSessionQuiesce(gns_session_t *session);
 bool gnsSessionIsAlive(const gns_session_t *session);
 bool gnsSessionIsConnected(const gns_session_t *session);
+/* Decoded bytes still owned by the session. Valid through the terminal callback. */
+bool gnsSessionHasUndeliveredStream(const gns_session_t *session);
 /* Local send hold; published before the pressure callback. */
 bool gnsSessionIsPressured(const gns_session_t *session);
 /* Read-only diagnostics for focused tests. */

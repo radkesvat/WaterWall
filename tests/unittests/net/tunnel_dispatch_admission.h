@@ -3,6 +3,7 @@
 /* Part of waterwall.tunnel_dispatch_unit. Keep the receiver's observations
  * independent of the submitter's result, including across a real yield. */
 #include "tunnel_admission.h"
+#include "wloop_internal.h"
 
 typedef struct
 {
@@ -14,11 +15,11 @@ typedef struct
 
 static admission_trace_t admission;
 
-static bool commitInput(void *context)
+static delivery_result_t commitInput(void *context)
 {
     admission_trace_t *trace = context;
     twfRequire(trace->commits++ == 0 && ! trace->entries && ! trace->settlements, "late or repeated commit");
-    return ! trace->reject;
+    return trace->reject ? kDeliveryDrop : kDeliveryAccept;
 }
 
 static void settleInput(void *context, bool delivered)
@@ -111,16 +112,14 @@ static void caseCheckedPayload(twf_worker_env_t *env)
             memorySet(sbufGetMutablePtr(buf), 'x', bytes);
         const tunnel_payload_result_t result = checkedInput(path[kB], l, true, buf);
         twfRequire(result == kTunnelPayloadQueued && admission.marker && ! admission.commits && ! admission.entries &&
-                       ! admission.settlements && lineRunnableEventCount(l) == 3,
+                       ! admission.settlements && l->backlog_count == 3 && lineRunnableEventCount(l) == 2,
                    "queued grant refused, committed early or lost its position");
         if (cancel)
         {
-            closeHere(path[kB], l);
+            tunnelFailLine(path[kB], l);
             checkRetired(path[kB], l);
             checkFresh(path[kC], l);
-            twfRequire(lineCanStartWork(l, path[kA]), "retirement lost the surviving creator");
-            /* A resolved send has no sender check. C still has a queued Init,
-             * but it cannot join the line after B retires. */
+            twfRequire(! lineIsAlive(l), "Abort left the creator alive");
             before = twfRecycleCount();
             tunnelUpstreamPayload(path[kC], l, payload(l, '!'));
             twfRequireEqualU32(twfRecycleCount(), before + 1, "retired predecessor admitted a later payload");
@@ -140,7 +139,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         {
             checkFresh(path[kC], l);
             checkRetired(path[kB], l);
-            twfRequireEqualU32(twfRecycleCount(), before + 2, "canceled input did not settle once");
+            twfRequireEqualU32(twfRecycleCount(), before + 1, "stale input did not settle once");
         }
         else
         {
@@ -169,4 +168,133 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         discard wloopProcessEvents(env->loop, 0);
         checkDeath(l);
     }
+}
+
+static unsigned capacity_parks, capacity_cancels;
+
+static tunnel_readiness_t waitForRoom(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
+{
+    checkProtectedState(t, line);
+    twfRequire(! admission.commits && ! admission.settlements && sbufGetLength(buf) == 1,
+               "capacity check changed grant or input");
+    plan->slots = 1;
+    return capacity_parks ? kPayloadImpossible : kPayloadBlocked;
+}
+
+static void registerRoom(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
+{
+    twfRequire(! capacity_parks++ && plan->slots == 1 && tunnelReceiverPayloadPending(t, line, true),
+               "capacity wait did not retain the original input");
+}
+
+static void cancelRoom(tunnel_t *t, line_t *line)
+{
+    checkProtectedState(t, line);
+    twfRequire(! lineCanStartWork(line, t) && ! capacity_cancels++ && ! admission.commits && ! admission.settlements,
+               "writer cancellation missed admission closure or ran after settlement");
+}
+
+static void caseCapacityHandoff(twf_worker_env_t *env)
+{
+    twfSetCase("transparency releases a selected writer even after its capacity wake");
+    const tunnel_payload_admission_t rule = {.check = waitForRoom, .park = registerRoom, .cancel = cancelRoom};
+    path[kC]->payloadAdmissionU           = &rule;
+    path[kD]->fnPayloadU                  = acceptInput;
+    for (unsigned fail = 0; fail < 2; ++fail)
+    {
+        capacity_parks = capacity_cancels = 0;
+        events = abort_order = (twf_trace_t) {0};
+        admission            = (admission_trace_t) {0};
+        line_t *line         = createLine(path[kA]);
+        tunnelNextUpstreamInit(path[kA], line);
+        twfRequire(checkedInput(path[kB], line, true, payload(line, 'x')) == kTunnelPayloadQueued &&
+                       capacity_parks == 1 && ! lineRunnableEventCount(line),
+                   "capacity check did not park inline input");
+        wloopEnterOperation();
+        tunnelBlockUpstreamPayload(path[kC], line);
+        tunnelWakePayload(path[kC], line, true);
+        makeTransparent(path[kC], line);
+        checkTransparent(path[kC], line);
+        twfRequire(capacity_cancels == 1 && ! admission.settlements && ! admission.commits,
+                   "selected writer turn survived destruction of the protocol slot");
+        if (fail)
+            tunnelFailLine(path[kB], line);
+        wloopLeaveOperation(env->loop);
+        twfRequire(capacity_cancels == 1 && admission.settlements == 1 && admission.commits == ! fail &&
+                       admission.delivered == ! fail,
+                   "transparent replay missed settlement or canceled a released writer");
+        if (! fail)
+            closeHere(path[kA], line);
+        checkDeath(line);
+    }
+
+    twfSetCase("a permanent refusal on retry cancels the next grant and another receiver's control");
+    capacity_parks = capacity_cancels = 0;
+    events = abort_order = (twf_trace_t) {0};
+    admission            = (admission_trace_t) {0};
+    line_t *line         = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    twfRequire(checkedInput(path[kB], line, true, payload(line, 'x')) == kTunnelPayloadQueued && capacity_parks == 1,
+               "the writer did not park its first grant");
+
+    admission_trace_t               later = {0};
+    const tunnel_payload_delivery_t grant = {.context = &later, .commit = commitInput, .settle = settleInput};
+    twfRequire(tunnelSubmitPayload(path[kB], line, true, payload(line, 'y'), NULL, &grant) == kTunnelPayloadQueued &&
+                   ! lineRunnableEventCount(line),
+               "the second grant passed the parked writer");
+
+    wloopEnterOperation();
+    tunnelWakePayload(path[kC], line, true);
+    tunnelPrevDownstreamEst(path[kB], line);
+    twfRequire(lineRunnableEventCount(line) == 3, "the retry and its suffix did not become runnable together");
+    wloopLeaveOperation(env->loop);
+    twfRequire(capacity_cancels == 1 && ! admission.commits && ! later.commits && admission.settlements == 1 &&
+                   later.settlements == 1 && ! admission.delivered && ! later.delivered,
+               "permanent refusal lost a cancellation or committed a grant");
+    twfRequireEqualText(abort_order.seq, "BCDEA", "permanent refusal missed cleanup or repeated a participant");
+    twfRequire(! events.len && ! twfWorkerRunnableCount(env) && ! wloopDeferPending(&env->worker.dispatch.wake),
+               "a delivery or worker wake escaped Abort");
+    checkDeath(line);
+    path[kD]->fnPayloadU        = tunnelDefaultUpstreamPayload;
+    path[kC]->payloadAdmissionU = NULL;
+}
+
+static tunnel_payload_delivery_t recyclable_descriptor;
+
+static void rejectChangedDescriptor(void *context, bool delivered)
+{
+    discard context;
+    discard delivered;
+    twfRequire(false, "dispatch read the original grant descriptor after commit");
+}
+
+static delivery_result_t recycleDescriptor(void *context)
+{
+    // The descriptor may be reused at commit. Only the independent
+    // settlement context has to stay live.
+    recyclable_descriptor.settle = rejectChangedDescriptor;
+    return commitInput(context);
+}
+
+static void caseDescriptorCopy(void)
+{
+    twfSetCase("inline delivery owns its grant descriptor until settlement");
+    path[kC]->fnPayloadU = acceptInput;
+    for (unsigned reject = 0; reject < 2; ++reject)
+    {
+        events       = (twf_trace_t) {0};
+        admission    = (admission_trace_t) {.reject = reject};
+        line_t *line = createLine(path[kA]);
+        tunnelNextUpstreamInit(path[kA], line);
+        recyclable_descriptor =
+            (tunnel_payload_delivery_t) {.context = &admission, .commit = recycleDescriptor, .settle = settleInput};
+        twfRequire(
+            tunnelSubmitPayload(path[kB], line, true, payload(line, 'x'), &admission.marker, &recyclable_descriptor) ==
+                    (reject ? kTunnelPayloadRefused : kTunnelPayloadInline) &&
+                admission.commits == 1 && admission.settlements == 1 && admission.delivered == ! reject,
+            "a recycled descriptor affected the copied settlement");
+        closeHere(path[kA], line);
+        checkDeath(line);
+    }
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }

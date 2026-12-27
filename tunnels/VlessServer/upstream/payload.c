@@ -25,13 +25,13 @@ void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     else if (! bufferreaderTryPush(&ls->reader, &buf, kVlessServerMaxBufferedBytes))
     {
         lineReuseBuffer(l, buf);
-        vlessserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
+    if (ls->waiting_for_remote || wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
     {
         if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
-            vlessserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
         return;
     }
     discard vlessserverDrainInput(t, l, ls);

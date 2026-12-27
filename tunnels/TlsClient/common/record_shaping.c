@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 size_t tlsclientRecordPaddingCallback(SSL *ssl, uint8_t type, size_t plaintext_len, size_t max_padding, void *arg)
 {
@@ -40,24 +41,28 @@ void tlsclientCancelShapedOutputTimer(tlsclient_lstate_t *ls)
 
 static void tlsclientContinueOutput(void *userdata);
 
+// Writable decisions already enter through the dispatcher. Timers and
+// loop wakes must admit the slot before touching the record queue.
+static void tlsclientWakeOutput(void *userdata)
+{
+    tlsclient_lstate_t *ls = userdata;
+    if (tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
+        tlsclientContinueOutput(ls);
+}
+
 void tlsclientYieldOutput(tlsclient_lstate_t *ls)
 {
     /* A duplicate wake keeps its original place. Quiescence detaches
      * the wake and leaves accepted records with the slot for Finish. */
-    discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsclientContinueOutput, ls);
+    discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsclientWakeOutput, ls);
 }
 
 static bool tlsclientSetShapingPressure(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool pause, bool independent)
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
         return true;
-    if (! pause && tunnelDispatchHasRunnableEntries(l))
-    {
-        tlsclientYieldOutput(ls);
-        return true;
-    }
     ls->shaping_producer_paused = pause;
-    if (! ls->next_paused)
+    if (! ls->next_paused && ! tunnelFeedbackPending(&ls->direct_ready))
         tunnelStartupPressure(&ls->startup, t, l, pause);
     return ! independent || (lineCanStartWork(l, t) && ! ls->resources_released);
 }
@@ -137,15 +142,21 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
             const sbuf_t *head = tlsrecordshapingOutputQueuePeekReady(&ls->shaping_output, now_ms);
             if (head == NULL)
                 break;
-            if (sent == kTlsRecordShapingTurnRecords || tunnelDispatchHasRunnableEntries(l))
+            if (sent == kTlsRecordShapingTurnRecords)
             {
                 tlsclientYieldOutput(ls);
                 break;
             }
-            if (tunnelNeighborPayloadBlocked(t, l, true) || ! tunnelNeighborPayloadFits(t, l, true, head))
+            if (tunnelNeighborPayloadBlocked(t, l, true) || tunnelPressurePending(t, l, true))
             {
-                if (! tunnelAfterNeighborGateClears(
-                        t, l, true, &ls->shaping_output.wire_ready, tlsclientContinueOutput, ls))
+                if (! tunnelDecide(t,
+                                   l,
+                                   true,
+                                   kTunnelDecisionWritable,
+                                   false,
+                                   &ls->shaping_output.wire_ready,
+                                   tlsclientContinueOutput,
+                                   ls))
                     return false;
                 break;
             }
@@ -166,19 +177,12 @@ static void tlsclientContinueOutput(void *userdata)
     tlsclient_lstate_t *ls = userdata;
     tunnel_t           *t  = ls->tunnel;
     line_t             *l  = ls->line;
-    if (! lineCanStartWork(l, t))
-        return;
-    if (! tunnelDispatchCanStartBatch(l))
-    {
-        tlsclientYieldOutput(ls);
-        return;
-    }
     lineRef(l);
     const bool ok = (! ls->shaping_output.initialized || tlsclientDrainShapedOutput(t, l, ls, false, true)) &&
                     (! ls->shaping_retired || tlsclientSetShapingPressure(t, l, ls, false, true)) &&
                     (! ls->shaping_output.initialized || tlsclientScheduleShapedOutput(t, l, ls, true));
     if (! ok && lineCanStartWork(l, t) && ! ls->resources_released)
-        tlsclientCloseLineBidirectional(t, l);
+        tunnelFailLine(t, l);
     lineUnref(l);
 }
 
@@ -187,7 +191,7 @@ static void tlsclientShapingOutputTimerCallback(wtimer_t *timer)
     tlsclient_lstate_t *ls = weventGetUserdata(timer);
     assert(ls != NULL && ls->shaping_output_timer == timer);
     ls->shaping_output_timer = NULL;
-    tlsclientContinueOutput(ls);
+    tlsclientWakeOutput(ls);
 }
 
 bool tlsclientScheduleShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent)

@@ -16,11 +16,11 @@ void wireguardclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
         LOGF("WireGuardClient: Finish reached a normal line outside its carrier inventory");
         abortProgramNow(1);
     }
-    wireguardclientRetireCarrier(t, l);
 }
 
-void wireguardclientRetireCarrier(tunnel_t *t, line_t *line)
+void wireguardclientRetireCarrier(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
+    discard                   reason;
     wireguardclient_tstate_t *state = tunnelGetState(t);
     assert(state->carrier == line);
     tunnelCancelFeedback(&state->feedback);

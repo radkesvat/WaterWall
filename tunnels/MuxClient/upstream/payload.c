@@ -20,7 +20,7 @@ void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     }
 
     assert(child_ls->parent != NULL);
-    if (UNLIKELY(child_ls->parent->parent_finishing))
+    if (UNLIKELY(! muxParentActive(t, child_ls->parent->l)))
     {
         lineReuseBuffer(child_l, buf);
         return;
@@ -32,7 +32,5 @@ void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
         return;
     }
 
-    const bool opening = ! child_ls->open_frame_submitted;
-    if (muxReactiveSend(child_ls, buf) && opening && child_ls->paused)
-        muxclientReconcileOpeningPause(t, child_ls);
+    discard muxReactiveSend(child_ls, buf);
 }

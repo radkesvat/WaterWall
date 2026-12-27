@@ -24,6 +24,7 @@ static void onLingerClose(wio_t *io)
     tcp_adapter_linger_t *linger = weventGetUserdata(io);
     weventSetUserData(io, NULL);
     wioSetCallBackRead(io, NULL);
+    wioSetCallBackReadEOF(io, NULL);
     wioSetCallBackWrite(io, NULL);
     local_idle_item_t *idle = linger->idle;
     linger->idle            = NULL;
@@ -86,7 +87,7 @@ static void onLingerWriteComplete(wio_t *io)
         return;
 
     tcp_adapter_linger_t *linger = weventGetUserdata(io);
-    if (linger->max_discard_bytes != 0 && linger->discard_bytes_remaining == 0)
+    if (wioHasReadEOF(io) || (linger->max_discard_bytes != 0 && linger->discard_bytes_remaining == 0))
     {
         wioClose(io);
         return;
@@ -117,14 +118,10 @@ static void onLingerWriteComplete(wio_t *io)
         abortProgramNow(1);
     }
 }
-#endif
-
-bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes)
+void tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes)
 {
     assert(io != NULL && table != NULL);
-#ifdef OS_LINUX
-    if (wloopIsQuiescing(weventGetLoop(io)) || wioIsClosed(io) || wioHasReadEOF(io) || wioGetError(io) != 0)
-        return false;
+    assert(! wloopIsQuiescing(weventGetLoop(io)) && ! wioIsClosed(io) && ! wioHasReadEOF(io) && wioGetError(io) == 0);
 
     // The socket owns no line reference and remains in the worker's drain inventory.
     tcp_adapter_linger_t *linger    = memoryAllocateZero(sizeof(*linger));
@@ -142,16 +139,12 @@ bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t m
     weventSetUserData(io, linger);
     wioSetCallBackConnect(io, NULL);
     wioSetCallBackRead(io, onLingerRead);
+    // EOF finishes read linger immediately, but the original flush deadline
+    // and accepted output survive until the write callback sees zero bytes.
+    wioSetCallBackReadEOF(io, onLingerWriteComplete);
     wioSetCallBackClose(io, onLingerClose);
     wioSetCallBackWrite(io, onLingerWriteComplete);
     wioDisableSplice(io);
-    if (wioRead(io) == 0)
-        onLingerWriteComplete(io);
-    return true;
-#else
-    discard table;
-    discard io;
-    discard max_discard_bytes;
-    return false;
-#endif
+    onLingerWriteComplete(io);
 }
+#endif

@@ -91,10 +91,12 @@ void reverseclientMarkActive(reverseclient_pair_t *pair)
     reverseclientRefill(pair->t, wid);
 }
 
-static void cleanupLine(tunnel_t *t, line_t *line)
+void reverseclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     reverseclient_lstate_t *ls   = lineGetState(line, t);
     reverseclient_pair_t   *pair = ls->pair;
+    if (reason == kLineCleanupAbort && ! pair->closing)
+        reverseclientClosePair(pair, kReverseClientCloseFailed);
     reverseclientLinestateDestroy(ls);
     assert(pair->refs != 0);
     if (--pair->refs == 0)
@@ -108,7 +110,7 @@ static void activationExpired(close_drain_t *drain)
 {
     reverseclient_pair_t *pair = container_of(drain, reverseclient_pair_t, drain);
     LOGW("ReverseClient: activation drain timed out");
-    reverseclientClosePair(pair, kReverseClientCloseInternal);
+    reverseclientClosePair(pair, kReverseClientCloseFailed);
 }
 
 void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_origin_e origin)
@@ -123,7 +125,6 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     {
         // An earlier received Finish won over a queued close.
         assert(received != NULL);
-        cleanupLine(t, received);
         return;
     }
     reverseclient_tstate_t       *ts         = tunnelGetState(t);
@@ -131,14 +132,6 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     reverseclient_worker_state_t *worker     = &ts->workers[wid];
     const bool                    active     = pair->phase == kReverseClientPairActive;
     reverseclient_activation_t   *activation = &pair->activation;
-
-    if (transport != NULL && worker->open_feedback.line == transport)
-    {
-        tunnelCancelFeedback(&worker->open_feedback);
-        // Activation released this spare's capacity while refill was held.
-        if (active)
-            reverseclientRefill(t, wid);
-    }
 
     tunnelCancelFeedback(&pair->delivery);
     if (origin == kReverseClientCloseTransport && ! transport->aborting && ! worker->stopping &&
@@ -150,17 +143,20 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
         // reservation and FIFO survive an orderly EOF on the transport.
         pair->transport_line            = NULL;
         pair->pending_destination_pause = false;
-        cleanupLine(t, transport);
-        closeDrainBegin(&pair->drain, NULL, activationExpired);
+        closeDrainBeginAt(
+            &pair->drain, NULL, activationExpired, tunnelFinishTimeMS(t, transport) + kCloseDrainTimeoutMs);
         if (! closeDrainArm(&pair->drain, getCurrentWorkerLoop()))
         {
-            reverseclientClosePair(pair, kReverseClientCloseInternal);
+            reverseclientClosePair(pair, kReverseClientCloseFailed);
             return;
         }
         reverseclientScheduleWake(pair);
         return;
     }
 
+    // A withdrawn spare has no consumer for a handshake still queued at
+    // the first hop. Abort it before that queued write can enter.
+    const bool queued_handshake = reverseclientHandshakeQueued(pair);
     pair->closing = true;
     reverseclientUnregisterPair(worker, pair);
     if (active)
@@ -168,7 +164,7 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     else
     {
         const bool healthy_expiry = origin == kReverseClientCloseExpired && pair->phase == kReverseClientPairUnused &&
-                                    pair->handshake == kReverseHandshakeSent && activation->header_length == 0;
+                                    pair->handshake_submitted && ! queued_handshake && activation->header_length == 0;
         reverseclientRemoveSpare(worker, pair, healthy_expiry);
     }
     if (wloopDeferPending(&pair->wake))
@@ -188,15 +184,24 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     const bool closing_both = transport != NULL && received == NULL;
     if (closing_both)
         lineRef(destination);
-    if (received != NULL)
-        cleanupLine(t, received);
+    const bool failed = origin == kReverseClientCloseFailed || worker->stopping || queued_handshake;
 
     // Registration and both directions of admission are gone. The slot on
     // each line holds its own reference until managed cleanup or Finish.
     if (transport && transport != received && lineCanStartWork(transport, t))
-        tunnelCloseFrom(t, transport, cleanupLine);
+    {
+        if (failed)
+            tunnelFailLine(t, transport);
+        else
+            tunnelCloseFrom(t, transport);
+    }
     if (destination != received && lineCanStartWork(destination, t))
-        tunnelCloseFrom(t, destination, cleanupLine);
+    {
+        if (failed)
+            tunnelFailLine(t, destination);
+        else
+            tunnelCloseFrom(t, destination);
+    }
     if (closing_both)
         lineUnref(destination);
     if (! active)
@@ -212,57 +217,42 @@ static void reverseclientExpireSpare(local_idle_item_t *item)
     reverseclientClosePair(pair, kReverseClientCloseExpired);
 }
 
+static void retryHandshake(void *userdata)
+{
+    reverseclientTrySendHandshake(userdata);
+}
+
 void reverseclientTrySendHandshake(reverseclient_pair_t *pair)
 {
-    if (pair->handshake != kReverseHandshakePending || pair->pending_destination_pause)
-    {
+    tunnel_t *t         = pair->t;
+    line_t   *transport = pair->transport_line;
+    if (pair->handshake_submitted || pair->pending_destination_pause || tunnelFeedbackPending(&pair->delivery) ||
+        ! tunnelCanSend(t, transport, true))
         return;
-    }
 
-    if (tunnelDispatchHasRunnableEntries(pair->transport_line))
+    if (tunnelPressurePending(t, transport, true) || tunnelNeighborPayloadBlocked(t, transport, true))
     {
-        reverseclientScheduleWake(pair);
+        const bool waiting =
+            tunnelDecide(t, transport, true, kTunnelDecisionWritable, false, &pair->delivery, retryHandshake, pair);
+        discard waiting; // Pair retirement and worker Stop own cancellation.
         return;
     }
-    reverseclient_tstate_t *ts   = tunnelGetState(pair->t);
-    buffer_pool_t          *pool = lineGetBufferPool(pair->transport_line);
+    reverseclient_tstate_t *ts   = tunnelGetState(t);
+    buffer_pool_t          *pool = lineGetBufferPool(transport);
     sbuf_t *buf = bufferpoolGetBestFit(pool, ts->handshake_length, bufferpoolGetLargeBufferPadding(pool));
     memoryCopy(sbufGetMutablePtr(buf), ts->handshake_bytes, ts->handshake_length);
     sbufSetLength(buf, ts->handshake_length);
     // Activation and repeated Resume must see that this handoff has been submitted.
-    pair->handshake = kReverseHandshakeSent;
-    tunnelNextUpstreamPayload(pair->t, pair->transport_line, buf);
-}
-
-static void reverseclientOpenSettled(void *userdata)
-{
-    reverseclient_pair_t *pair = userdata;
-    reverseclientRefill(pair->t, lineGetWID(pair->transport_line));
-}
-
-static void reverseclientInitSettled(void *userdata)
-{
-    reverseclient_pair_t         *pair      = userdata;
-    line_t                       *transport = pair->transport_line;
-    reverseclient_tstate_t       *ts        = tunnelGetState(pair->t);
-    reverseclient_worker_state_t *state     = &ts->workers[lineGetWID(transport)];
-    assert(pair->handshake == kReverseHandshakeInitializing);
-    pair->handshake = kReverseHandshakePending;
-    reverseclientTrySendHandshake(pair);
-    // The handshake itself may trigger immediate refusal. A paused
-    // handshake stays with the pair and never blocks the opening window.
-    if (! tunnelDispatchHasRunnableEntries(transport))
-        reverseclientOpenSettled(pair);
-    else if (! tunnelAfterFeedback(transport, &state->open_feedback, reverseclientOpenSettled, pair))
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
+    pair->handshake_submitted = true;
+    if (tunnelSubmitPayload(t, transport, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+        tunnelFailLine(t, transport);
 }
 
 void reverseclientOpenPair(tunnel_t *t, wid_t wid)
 {
     reverseclient_tstate_t       *ts    = tunnelGetState(t);
     reverseclient_worker_state_t *state = &ts->workers[wid];
-    assert(currentThreadOwnsWorker(wid) && state->connecting_count > 0 &&
-           ! tunnelFeedbackPending(&state->open_feedback));
+    assert(currentThreadOwnsWorker(wid) && state->connecting_count > 0);
 
     wloop_t *loop = getWorkerLoop(wid);
     assert(wloopCurrentThreadInNormalCallback(loop));
@@ -300,8 +290,7 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
                                     .transport_line   = transport,
                                     .destination_line = destination,
                                     .refs             = 2, // One per creator slot, through cleanup or received Finish.
-                                    .phase            = kReverseClientPairConnecting,
-                                    .handshake        = kReverseHandshakeInitializing};
+                                    .phase            = kReverseClientPairConnecting};
     bufferbudgetInit(
         &pair->activation.budget,
         (buffer_budget_cost_t) {.bytes = kReverseClientPendingBytes, .charge = kReverseClientPendingCharge});
@@ -311,12 +300,8 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
     reverseclientLinestateInitialize(lineGetState(destination, t), pair);
     reverseclientRegisterPair(state, pair);
 
-    // Only the owner message or retry timer starts a pair. A rejected
-    // Init queues Finish until that callback returns. Pair cleanup cancels
-    // this record before either creator slot retires.
+    // A worker message or retry timer owns this root. Reverse callbacks
+    // wait for its return, and immediate withdrawal closes the send edge.
     tunnelNextUpstreamInit(t, transport);
-    if (! tunnelDispatchHasRunnableEntries(transport))
-        reverseclientInitSettled(pair);
-    else if (! tunnelAfterFeedback(transport, &state->open_feedback, reverseclientInitSettled, pair))
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
+    reverseclientTrySendHandshake(pair);
 }

@@ -41,12 +41,19 @@ foreach(mux_side Client Server)
     target_link_options(${mux_test} PRIVATE
       ${WATERWALL_LINE_FAILURE_WRAPS}
       "-Wl,--wrap=memoryAllocate"
+      "-Wl,--wrap=getHRTimeUs"
+      "-Wl,--wrap=bufferqueueCanReserveExtra"
       "-Wl,--wrap=sbufConcat"
       "-Wl,--wrap=sbufSpliceReadToBuffer"
       "-Wl,--wrap=sbufReadRangeToMemory"
       "-Wl,--wrap=sbufSpliceMaterializeToBuffer"
     )
     target_link_libraries(${mux_test} PRIVATE ww ww_test_support)
+    if(LINUX AND TARGET TcpAdapterCommon)
+      target_compile_definitions(${mux_test} PRIVATE MUX_FRAME_TCP_ADAPTER=1)
+      target_link_options(${mux_test} PRIVATE "-Wl,--wrap=send")
+      target_link_libraries(${mux_test} PRIVATE TcpAdapterCommon)
+    endif()
     add_waterwall_unit_test(
       waterwall.${mux_test}_unit
       ${mux_test}
@@ -60,7 +67,7 @@ if(TARGET MuxServer)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES}
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxserver_admission_reentrancy_test MuxServer)
-  target_link_options(muxserver_admission_reentrancy_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  target_link_options(muxserver_admission_reentrancy_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=getHRTimeUs")
   target_link_libraries(muxserver_admission_reentrancy_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.muxserver_admission_reentrancy_unit
@@ -128,9 +135,11 @@ if(LINUX AND TARGET MuxClient AND TARGET TlsServer AND TARGET TlsRecordShapingCo
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/include
   )
   target_compile_definitions(muxclient_tlsserver_close_backpressure_test PRIVATE
-    MXB_TLS_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
-    MXB_TLS_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key"
+    TLSSERVER_TEST_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
+    TLSSERVER_TEST_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key"
   )
+  target_link_options(muxclient_tlsserver_close_backpressure_test PRIVATE
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=tlsserverTunnelDownstreamPayload")
   target_link_libraries(muxclient_tlsserver_close_backpressure_test PRIVATE
     MuxClient TlsServer TlsRecordShapingCommon ww
   )
@@ -156,9 +165,11 @@ if(LINUX AND TARGET MuxServer AND TARGET TlsClient AND TARGET TlsRecordShapingCo
   )
   target_compile_definitions(muxserver_tlsclient_close_backpressure_test PRIVATE
     BORINGSSL_PREFIX=WW_BSSL
-    MXB_TLS_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
-    MXB_TLS_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key"
+    TLSSERVER_TEST_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
+    TLSSERVER_TEST_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key"
   )
+  target_link_options(muxserver_tlsclient_close_backpressure_test PRIVATE
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=tlsclientTunnelUpstreamPayload")
   target_link_libraries(muxserver_tlsclient_close_backpressure_test PRIVATE
     MuxServer TlsClient TlsRecordShapingCommon ww ssl crypto
   )

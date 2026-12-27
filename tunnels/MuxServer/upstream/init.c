@@ -8,7 +8,7 @@ void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *parent_l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, parent_l, NULL);
+        tunnelCloseFrom(t, parent_l);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
@@ -17,7 +17,7 @@ void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *parent_l)
     if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
         ! muxMemoryReserveParent(&ts->memory_budget, tunnelGetNode(t)))
     {
-        tunnelCloseFrom(t, parent_l, NULL);
+        tunnelCloseFrom(t, parent_l);
         return;
     }
 

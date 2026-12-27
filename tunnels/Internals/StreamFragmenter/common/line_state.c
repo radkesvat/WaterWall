@@ -19,10 +19,14 @@ void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t
     bufferbudgetInit(&ls->budget, (buffer_budget_cost_t) {kStreamFragmenterHardCharge, kStreamFragmenterHardCharge});
 }
 
-void streamfragmenterLinestateDestroy(tunnel_t *t, line_t *l)
+void streamfragmenterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                    reason;
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
     tunnelCancelFeedback(&ls->handoff);
+    tunnelCancelFeedback(&ls->release);
+    tunnelCancelDrain(&ls->timer_op);
+    tunnelCancelDrain(&ls->wake_op);
     if (wloopDeferPending(&ls->wake))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->wake);
     if (ls->timer != NULL)
@@ -47,16 +51,17 @@ void streamfragmenterLinestateDestroy(tunnel_t *t, line_t *l)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void streamfragmenterCloseLine(tunnel_t *t, line_t *l)
-{
-    tunnelCloseFrom(t, l, streamfragmenterLinestateDestroy);
-}
-
 void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t       *ls = lineGetState(l, t);
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     assert(ls->tunnel == t);
+    if (tunnelFinishIsDeferred(t, l))
+    {
+        if (! ls->head)
+            tunnelCompleteFinish(t, l);
+        return;
+    }
     if (ls->waiting_for_est || ls->draining || tunnelFeedbackPending(&ls->handoff) || wloopDeferPending(&ls->wake) ||
         ls->head != NULL || ls->timer != NULL || ls->source_paused || ls->protocol == kStreamFragmenterCollecting)
         return;
@@ -66,5 +71,5 @@ void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
         return;
 
     /* The default forwarder still receives the eventual Finish. */
-    tunnelMakeTransparent(t, l, streamfragmenterLinestateDestroy);
+    tunnelMakeTransparent(t, l);
 }

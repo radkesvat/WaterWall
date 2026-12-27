@@ -14,7 +14,6 @@ typedef struct preconnectclient_worker_pool_s
     /* One owner-worker monotonic deadline for a delayed recovery trial. */
     wtimer_t              *retry_timer;
     local_idle_table_t    *unused_spares;
-    tunnel_feedback_wait_t open_feedback; // One Init outcome per worker, never waits for remote Est.
     /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
     uint32_t connecting_count;
     uint32_t ready_count;
@@ -68,6 +67,7 @@ typedef enum preconnectclient_close_origin_e
     kPreConnectClientCloseInternal = 0,
     kPreConnectClientCloseFromNext,
     kPreConnectClientCloseFromPrev,
+    kPreConnectClientCloseWithdrawn,
     kPreConnectClientCloseHeldOverflow
 } preconnectclient_close_origin_e;
 
@@ -95,7 +95,6 @@ void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
 void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void preconnectclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void preconnectclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void preconnectclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void preconnectclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
@@ -107,7 +106,7 @@ void preconnectclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void preconnectclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
-void preconnectclientLinestateDestroy(tunnel_t *t, line_t *l);
+void preconnectclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void preconnectclientRefill(tunnel_t *t, wid_t wid);
 void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);

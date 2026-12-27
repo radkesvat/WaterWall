@@ -1,11 +1,13 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 void vmessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind != kVmessClientLineKindUdpApplication);
-    if (ls->phase == kVmessClientPhaseClosed || sbufGetLength(buf) == 0)
+    if (ls->phase == kVmessClientPhaseClosed || sbufGetLength(buf) == 0 ||
+        (ls->kind == kVmessClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
     {
         lineReuseBuffer(l, buf);
         return;

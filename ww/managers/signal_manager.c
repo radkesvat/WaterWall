@@ -26,6 +26,7 @@
 #include "signal_manager.h"
 #include "application_shutdown.h"
 #include "global_state.h"
+#include "wevent.h"
 
 static signal_manager_t *signalmanager_gstate = NULL;
 
@@ -932,7 +933,9 @@ bool signalmanagerStart(void)
 
     // After adoption the loop owns the read end even when registration
     // fails. Closing its numeric descriptor again could hit a replacement.
-    wio_t *io = wioGet(loop, signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
+    // A denied SO_TYPE probe would misclassify the pipe and select recv()
+    // instead of read(), losing the worker's shutdown notification.
+    wio_t     *io      = wioGetFile(loop, signalmanager_gstate->shutdown_pipe[SHUTDOWN_PIPE_READ]);
     const bool adopted = io != NULL;
     if (adopted)
         wioSetCallBackRead(io, worker0ShutdownPipeReadCB);

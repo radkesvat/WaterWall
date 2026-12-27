@@ -81,7 +81,7 @@ static void headerProtocolNextInit(tunnel_t *t, line_t *l)
 static void headerProtocolCloseDuringInit(tunnel_t *t, line_t *l)
 {
     ++header_init_count;
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void testHeaderProtocol(bool splice)
@@ -129,7 +129,7 @@ static void testHeaderProtocol(bool splice)
             easyExpect(&f, buf, "prebody", 7, 3);
             tunnelUpstreamPayload(f.node, f.line, buf);
             easyRequire(f.expected == NULL && f.upstream == 2, "protocol header repeated");
-            tunnelCloseFrom(f.next, f.line, NULL);
+            tunnelCloseFrom(f.next, f.line);
             easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "protocol relay lost Finish");
             easyTeardown(&f);
             cJSON_Delete(node.node_settings_json);
@@ -187,11 +187,11 @@ static void testHeaderProtocol(bool splice)
         tunnelNextUpstreamInit(f.prev, f.line);
         if (close == 0)
         {
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
             easyRequire(f.finishes == 1, "upstream protocol Finish changed direction");
         }
         else if (close == 1)
-            tunnelCloseFrom(f.next, f.line, NULL);
+            tunnelCloseFrom(f.next, f.line);
         easyRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.upstream == 0,
                     "protocol Finish before payload did not close cleanly");
         headerRequireCleared(&f, f.line);
@@ -356,7 +356,7 @@ static void nestedHeaderReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         submitHeaderByte(l, 'C');
         easyRequire(f->upstream == 1, "C reentered the first output");
         if (finish_during_first)
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
         else
             tunnelNextUpstreamInit(f->prev, second_line);
     }
@@ -390,19 +390,19 @@ static void testNestedHeader(bool splice)
             easyRequire(f.upstream == 3 && tunnelIsTransparentForLine(f.node, f.line) && second_writes == 1 &&
                             tunnelIsTransparentForLine(f.node, second_line),
                         "one line's initial writes affected the other line");
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
             easyRequire(f.finishes == 1 && lineIsAlive(second_line), "primary Finish affected its companion");
             twfReleaseObservedLine(f.line);
             f.line      = second_line;
             second_line = NULL;
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
             easyRequire(f.finishes == 2, "transparent client failed to forward owner Finish");
         }
         else
         {
             easyRequireDisposed();
             easyRequire(! lineIsAlive(f.line) && f.upstream == (unsigned) finish_during_first &&
-                            f.finishes == (fail_first ? 2U : 1U),
+                            f.line->aborting == fail_first && f.finishes == (fail_first ? 0U : 1U),
                         "terminal first write lost Finish or delivered stale input");
         }
         easyTeardown(&f);
@@ -427,7 +427,7 @@ static void testHeaderHeadroom(void)
         easyWatch(buf);
         tunnelNextUpstreamPayload(f.prev, f.line, buf);
         easyRequireDisposed();
-        easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && f.upstream == 0,
+        easyRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && f.upstream == 0,
                     "invalid header geometry escaped local refusal");
         easyTeardown(&f);
         cJSON_Delete(node.node_settings_json);
@@ -486,7 +486,7 @@ void testHeaderSplice(bool splice)
         easyExpect(&f, buf, "prebody", 7, 3);
         tunnelDownstreamPayload(f.node, f.line, buf);
         easyRequire(f.expected == NULL && f.downstream == 1, "downstream passthrough");
-        tunnelCloseFrom(f.next, f.line, NULL);
+        tunnelCloseFrom(f.next, f.line);
         easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "transparent HeaderClient lost Finish");
         easyTeardown(&f);
         cJSON_Delete(node.node_settings_json);
@@ -504,7 +504,8 @@ void testHeaderSplice(bool splice)
     tunnelUpstreamPayload(f.node, f.line, buf);
     fail_header = false;
     easyRequireDisposed();
-    easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && f.upstream == 0, "header failure cleanup");
+    easyRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && f.upstream == 0,
+                "header failure cleanup");
     easyTeardown(&f);
     cJSON_Delete(node.node_settings_json);
     memoryFree(node.type);

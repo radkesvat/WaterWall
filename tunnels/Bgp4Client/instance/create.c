@@ -11,7 +11,7 @@ tunnel_t *bgp4clientTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &bgp4clientTunnelUpstreamInit;
-    t->fnFinishU  = &bgp4clientTunnelUpstreamFinish;
+    t->onLineCleanup = bgpCleanup;
     t->fnPayloadU = &bgp4clientTunnelUpstreamPayload;
     t->fnFinishD  = &bgp4clientTunnelDownstreamFinish;
     t->fnPayloadD = &bgp4clientTunnelDownstreamPayload;

@@ -111,7 +111,7 @@ static void testSink(bool active)
     {
         twfRequire(lineTunnelIsAttached(l, terminal), "passive sink never attached");
         tunnelNextUpstreamPayload(owner, l, makePayload(l));
-        tunnelCloseFrom(owner, l, NULL);
+        tunnelCloseFrom(owner, l);
         twfRequire(finishes == 0, "sink reflected normal Finish");
     }
     twfReleaseObservedLine(l);
@@ -149,10 +149,10 @@ static void testMergedSink(bool active)
                "sink used a static predecessor or lost a return");
     if (! active)
     {
-        tunnelCloseFrom(owner, a, NULL);
+        tunnelCloseFrom(owner, a);
         twfRequire(! lineIsAlive(a) && lineCanStartWork(b, sink), "one source retired the second sink");
         tunnelNextUpstreamPayload(other, b, makePayload(b));
-        tunnelCloseFrom(other, b, NULL);
+        tunnelCloseFrom(other, b);
     }
     twfReleaseObservedLine(a);
     twfReleaseObservedLine(b);
@@ -170,12 +170,13 @@ static void testRelay(void)
     setUpOwner();
     node_t    descriptor = nodeTemplateGet();
     tunnel_t *relay      = descriptor.createHandle(&descriptor);
-    tunnel_t *next       = tunnelCreate(NULL, 0, 0);
-    twfRequire(relay && next, "create Template path");
-    next->fnInitU    = ready;
-    next->fnPayloadU = echo;
-    next->fnPauseU   = recordPause;
-    next->fnResumeU  = recordResume;
+    twfRequire(relay != NULL, "create Template relay");
+    twfRequire(tunnelGetStateSize(relay) == 0 && tunnelGetLineStateSize(relay) == 0 && relay->onLineCleanup == NULL,
+               "Template reserved protocol state or registered cleanup");
+    twf_trace_t trace = {0};
+    tunnel_t   *next  = twfCreateNextTunnel(&trace);
+    next->fnInitU     = ready;
+    next->fnPayloadU  = echo;
     tunnelBind(owner, relay);
     tunnelBind(relay, next);
     tunnel_t       *path[] = {owner, relay, next};
@@ -183,9 +184,7 @@ static void testRelay(void)
     line_t         *l      = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
     tunnelNextUpstreamInit(owner, l);
-    twfRequire(lineTunnelIsAttached(l, next), "Template missed Init");
-    /* Make release of even the placeholder reservation observable. */
-    memorySet(lineGetState(l, relay), 0x55, relay->lstate_size);
+    twfRequire(lineCanStartWork(l, relay) && lineTunnelIsAttached(l, next), "Template missed Init");
     for (unsigned i = 0; i < 2; ++i)
     {
         tunnelPrevDownstreamEst(next, l);
@@ -195,11 +194,22 @@ static void testRelay(void)
         tunnelPrevDownstreamResume(next, l);
         tunnelNextUpstreamPayload(owner, l, makePayload(l));
     }
-    twfRequire(established == 2 && upstream == 2 && downstream == 2 && pauses == 4 && resumes == 4,
+    twfRequireEqualText(trace.seq, "URUR", "Template lost upstream pressure");
+    twfRequire(established == 2 && upstream == 2 && downstream == 2 && pauses == 2 && resumes == 2,
                "Template lost a repeated signal or payload");
-    tunnelCloseFrom(next, l, NULL);
-    twfRequire(finishes == 1, "Template lost downstream Finish");
+
+    line_t *udp = twfObservedLine(owner);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(udp), IP_PROTO_UDP);
+    tunnelNextUpstreamInit(owner, udp);
+    tunnelCloseFrom(next, l);
+    twfRequire(finishes == 1 && ! trace.next_finish && ! l->aborting && lineCanStartWork(udp, relay),
+               "downstream Finish was lost, reflected or retired the other line");
     twfReleaseObservedLine(l);
+    tunnelNextUpstreamPayload(owner, udp, makePayload(udp));
+    tunnelCloseFrom(owner, udp);
+    twfRequire(upstream == 3 && downstream == 3 && finishes == 1 && trace.next_finish == 1 && ! udp->aborting,
+               "the surviving line lost its echo or ordered upstream Finish");
+    twfReleaseObservedLine(udp);
     twfChainDestroy(chain);
     relay->onDestroy(relay, wwLifecycleStartupRollback());
     tunnelDestroy(next);

@@ -470,12 +470,7 @@ static bool testerserverDecodePacketIpv4(tunnel_t *t, sbuf_t *buf, testerserver_
     return true;
 }
 
-static void testerserverReleaseStream(tunnel_t *t, line_t *l)
-{
-    testerserverLinestateDestroy(lineGetState(l, t));
-}
-
-void testerserverReportFailure(line_t *l, const char *reason)
+static void testerserverReportFailure(line_t *l, const char *reason)
 {
     LOGE("TesterServer: worker %u failed: %s", (unsigned int) lineGetWID(l), reason);
     if (! requestProgramShutdown(1))
@@ -489,17 +484,20 @@ void testerserverReportFailure(line_t *l, const char *reason)
  * for the coordinator. A received Finish only reports the verdict. */
 void testerserverFail(tunnel_t *t, line_t *l, const char *reason)
 {
-    testerserver_tstate_t *ts = tunnelGetState(t);
+    testerserver_lstate_t *ls = lineGetState(l, t);
+    ls->terminal_failure      = true;
     testerserverReportFailure(l, reason);
-    if (ts->packet_mode)
-    {
-        testerserver_lstate_t *ls = lineGetState(l, t);
-        ls->terminal_failure      = true;
-    }
-    else
-    {
-        tunnelCloseFrom(t, l, testerserverReleaseStream);
-    }
+    if (! l->is_packet_line && lineCanStartWork(l, t))
+        tunnelCloseFrom(t, l);
+}
+
+void testerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
+{
+    testerserver_lstate_t *ls     = lineGetState(l, t);
+    const bool             failed = reason == kLineCleanupAbort && ! ls->terminal_failure;
+    testerserverLinestateDestroy(ls);
+    if (failed && ! wloopIsQuiescing(getCurrentWorkerLoop()))
+        testerserverReportFailure(l, "stream aborted before the exchange settled");
 }
 
 uint8_t testerserverGetChunkCount(tunnel_t *t)
@@ -824,7 +822,8 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
             return;
         }
     }
-    else if ((! ts->streaming_response && ! ls->response_ready) || ls->response_tx_index >= ls->request_rx_index)
+    else if (! tunnelCanSend(t, l, false) || (! ts->streaming_response && ! ls->response_ready) ||
+             ls->response_tx_index >= ls->request_rx_index)
     {
         return;
     }
@@ -862,7 +861,7 @@ static void testerserverBurstSettled(void *userdata)
             testerserverScheduleResponseSend(t, l, ls);
         return;
     }
-    if (ls->response_paused || ls->response_tx_index == ls->request_rx_index)
+    if (ls->response_paused || ls->response_tx_index == ls->request_rx_index || ! tunnelCanSend(t, l, false))
     {
         ls->response_send_scheduled = false;
         ls->split_payloads_sent     = 0;
@@ -896,7 +895,7 @@ static void testerserverBurstSettled(void *userdata)
 void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_failure || ! ls->response_send_scheduled)
+    if (ls->terminal_failure || ! ls->response_send_scheduled || (! l->is_packet_line && ! tunnelCanSend(t, l, false)))
     {
         return;
     }
@@ -931,7 +930,7 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
             }
         }
 
-        if (! tunnelAfterFeedback(l, &ls->feedback, testerserverBurstSettled, ls))
+        if (! tunnelAfterPayload(l, ls->response_to_next, &ls->feedback, testerserverBurstSettled, ls))
             ls->response_send_scheduled = false;
         return;
     }
@@ -939,8 +938,8 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
     const uint8_t chunk_count = testerserverGetChunkCount(t);
     size_t        bytes       = 0;
     for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->response_paused &&
-                             ls->response_tx_index < ls->request_rx_index && tunnelDispatchCanStartBatch(l) &&
-                             ! tunnelPayloadPending(l, false);
+                             ls->response_tx_index < ls->request_rx_index && tunnelCanSend(t, l, false) &&
+                             ! tunnelProducerShouldYield(l, false);
          ++count)
     {
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
@@ -979,8 +978,10 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         if (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst)
             break;
     }
-    if (ls->response_sent)
-        ls->response_send_scheduled = false;
-    else if (! tunnelAfterPayload(l, false, &ls->feedback, testerserverBurstSettled, ls))
+    // A queued Resume can extend the current split burst. Reconcile
+    // that pressure before deciding whether to spend its pacing delay.
+    const tunnel_decision_kind_t kind =
+        tunnelProducerShouldYield(l, false) ? kTunnelDecisionProducer : kTunnelDecisionPressure;
+    if (ls->response_sent || ! tunnelDecide(t, l, false, kind, false, &ls->feedback, testerserverBurstSettled, ls))
         ls->response_send_scheduled = false;
 }

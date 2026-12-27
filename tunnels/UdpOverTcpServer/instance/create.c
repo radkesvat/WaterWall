@@ -11,9 +11,9 @@ tunnel_t *udpovertcpserverTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &udpovertcpserverTunnelUpstreamInit;
+    t->onLineCleanup = udpovertcpserverCleanup;
     t->fnFinishU  = &udpovertcpserverTunnelUpstreamFinish;
-    t->fnPayloadU = &udpovertcpserverTunnelUpstreamPayload;
-    t->fnFinishD  = &udpovertcpserverTunnelDownstreamFinish;
+    t->fnPayloadU    = &udpovertcpserverTunnelUpstreamPayload;
     t->fnPayloadD = &udpovertcpserverTunnelDownstreamPayload;
 
     return t;

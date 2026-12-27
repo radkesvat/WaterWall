@@ -50,6 +50,7 @@ typedef struct tlsserver_lstate_s
     wtimer_t                       *handshake_deadline_timer;
     wtimer_t                       *shaping_output_timer;
     wloop_deferred_t                output_wake;
+    tunnel_feedback_wait_t          direct_ready;
     tunnel_feedback_wait_t          release;
     fallback_replay_t               fallback;
     buffer_budget_t                 fallback_budget;
@@ -65,6 +66,7 @@ typedef struct tlsserver_lstate_s
     bool fallback_mode;
     bool upstream_finished;
     bool prev_paused;
+    bool backend_paused;
     bool shaping_producer_paused;
     /* Monotonic: once true, an uninitialized shaping_output is intentional. */
     bool shaping_retired;
@@ -139,14 +141,13 @@ bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls
 void   tlsserverYieldOutput(tlsserver_lstate_t *ls);
 bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);
-bool   tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
+void   tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverSendFallbackPayload(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf);
-void   tlsserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverArmHandshakeDeadline(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 void   tlsserverDisarmHandshakeDeadline(tlsserver_lstate_t *ls);
 void   tlsserverFinishTlsOutput(tunnel_t *t, line_t *l, bool peer_closed);
-void   tlsserverCleanup(tunnel_t *t, line_t *l);
+void   tlsserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void   tlsserverCloseLineFatal(tunnel_t *t, line_t *l);
 size_t tlsserverRecordPaddingCallback(SSL *ssl, int type, size_t len, void *arg);
 void   tlsserverRecordMessageCallback(int write_p, int version, int content_type, const void *buf, size_t len, SSL *ssl,

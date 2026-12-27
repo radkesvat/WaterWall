@@ -15,17 +15,12 @@ void realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_
     realityserverTunnelOnWorkerQuiesce(t, wid, context);
     realityserver_tstate_t *ts     = tunnelGetState(t);
     realityserver_worker_t *worker = &ts->workers[wid];
-    /* Queued handoffs have settled before Stop. Detach first so a visitor
-     * callback cannot retire the same association a second time. */
+    /* The dispatcher already canceled pending handoffs. Abort live
+     * pairs and detached visitors without sending terminal records. */
     while (worker->visitors != NULL)
     {
-        line_t *frontend = worker->visitors->peer;
-        assert(frontend != NULL);
-        lineRef(frontend);
-        realityserverRetireVisitor(t, frontend);
-        if (lineCanStartWork(frontend, t))
-            realityserverCloseLineBidirectional(t, frontend);
-        lineUnref(frontend);
+        realityserver_lstate_t *cover = worker->visitors;
+        tunnelFailLine(t, cover->peer ? cover->peer : cover->line);
     }
 }
 

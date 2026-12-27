@@ -397,12 +397,12 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
     t->fnPauseU   = &trojanserverTunnelUpstreamPause;
     t->fnResumeU  = &trojanserverTunnelUpstreamResume;
     t->fnEstD     = &trojanserverTunnelDownstreamEst;
-    t->fnFinishD  = &trojanserverTunnelDownstreamFinish;
     t->fnPayloadD = &trojanserverTunnelDownstreamPayload;
     t->fnPauseD   = &trojanserverTunnelDownstreamPause;
     t->fnResumeD  = &trojanserverTunnelDownstreamResume;
 
     t->onPrepare = &trojanserverTunnelOnPrepair;
+    t->onLineCleanup = trojanserverCleanup;
     t->onDestroy = &trojanserverTunnelDestroy;
 
     if (! nodeHasNext(node))

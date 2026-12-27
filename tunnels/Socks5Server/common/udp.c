@@ -10,7 +10,7 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lst
     assert(client_ls->kind == kSocks5ServerLineKindUdpClient);
     const socks5server_remote_map_t_value *entry = socks5server_remote_map_t_get(&client_ls->udp_remote_lines, lookup);
     if (entry != NULL)
-        return entry->second;
+        return lineCanStartWork(entry->second, t) && tunnelCanSend(t, entry->second, true) ? entry->second : NULL;
 
     socks5server_remote_key_t *remote_key = memoryAllocate(sizeof(*remote_key));
     *remote_key                           = *lookup;
@@ -70,7 +70,7 @@ void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     {
         bufferpoolReuseBuffer(client_pool, buf);
         if (result == kSocks5DatagramReject)
-            socks5serverCloseUdpClientLine(t, l);
+            tunnelCloseFrom(t, l);
         return;
     }
 

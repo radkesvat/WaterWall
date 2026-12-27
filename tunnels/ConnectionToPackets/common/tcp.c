@@ -293,7 +293,12 @@ ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
  * records the terminal line for owner reconciliation. */
 static bool ctpQueueWriteRetryLocked(ctp_lstate_t *ls)
 {
-    if (ls->write_retry_queued || ! lineCanStartWork(ls->line, ls->tunnel))
+    if (ls->feedback_credit.retry_write != NULL)
+    {
+        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        return false;
+    }
+    if (ls->write_retry_queued || ! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
     {
         return false;
     }
@@ -331,20 +336,6 @@ err_t ctpTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
     return ctpQueueWriteRetryLocked(ls) ? ERR_ABRT : ERR_OK;
 }
 
-/* The PCB callback has detached the network side. Only an active borrower
- * still needs to report the close after leaving the owner engine. */
-static void ctpScheduleTcpCloseLocked(ctp_lstate_t *ls, const char *reason)
-{
-    if (! lineCanStartWork(ls->line, ls->tunnel))
-        return;
-
-    const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpCloseLineTask, ls->tunnel, NULL);
-    if (result == kLineTaskSubmitRejectedSettled)
-        discard ctpRequiredControlRefusedLocked(ls->tunnel, ls, reason);
-    else
-        assert(result == kLineTaskSubmitAcceptedAsync);
-}
-
 err_t ctpTcpConnectedCallback(void *arg, struct tcp_pcb *tpcb, err_t err)
 {
     ctp_lstate_t *ls = arg;
@@ -365,13 +356,13 @@ err_t ctpTcpConnectedCallback(void *arg, struct tcp_pcb *tpcb, err_t err)
         // connection never came up and never will.
         discard ctpTcpAbortFlowLocked(ls->tunnel, ls);
 
-        ctpScheduleTcpCloseLocked(ls, "TCP connect-error close");
+        tunnelFailLine(ls->tunnel, ls->line);
         return ERR_ABRT;
     }
 
     assert(lineIsOnCurrentWorker(ls->line));
 
-    if (lineCanStartWork(ls->line, ls->tunnel))
+    if (tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
     {
         /* Win the deadline race in this callback, before any queued task runs. */
         ls->connected = true;
@@ -414,36 +405,32 @@ err_t ctpTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
 
     if (err != ERR_OK)
     {
-        // A terminal receive error. Close from this side too and let the owner
-        // worker report it toward prev.
+        // A terminal receive error overrides any pending orderly close.
         if (p != NULL)
         {
             pbuf_free(p);
         }
 
-        /* A receive error is terminal and resets the flow. */
         const bool aborted = ctpDetachFlowLocked(t, ls, false);
 
-        ctpScheduleTcpCloseLocked(ls, "TCP receive-error close");
+        tunnelFailLine(ls->tunnel, ls->line);
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
     if (p == NULL)
     {
-        /*
-         * A clean remote FIN is only a receive-side half-close: the peer may
-         * keep reading. Move every accepted outbound byte and the PCB to the
-         * graceful closer synchronously, while this callback still owns the
-         * owner engine. The owner close task may be refused or delayed, and it is
-         * only responsible for the borrowed line and the report toward prev;
-         * it cannot be allowed to decide whether the peer gets bytes we have
-         * already accepted.
-         */
-        const bool aborted = ctpDetachFlowLocked(t, ls, true);
-
-        ctpScheduleTcpCloseLocked(ls, "TCP peer-FIN close");
-        return aborted ? ERR_ABRT : ERR_OK;
+        // A clean FIN ends reads. Keep this PCB until the owner has
+        // submitted earlier receives and settled writes still parked in WW.
+        if (tunnelDispatchAdmitCallback(l, t) &&
+            lineScheduleTask(l, ctpCloseLineTask, t, NULL) == kLineTaskSubmitRejectedSettled &&
+            ctpRequiredControlRefusedLocked(t, ls, "TCP peer-FIN close"))
+            return ERR_ABRT;
+        return ERR_OK;
     }
+
+    // A late receive must leave the entire pbuf with lwIP for retry or reset.
+    if (! tunnelDispatchAdmitCallback(l, t))
+        return ERR_MEM;
 
     const uint32_t received = p->tot_len;
     buffer_pool_t *pool     = lineGetBufferPool(l);
@@ -457,20 +444,13 @@ err_t ctpTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         lineReuseBuffer(l, buf);
         pbuf_free(p);
         const bool aborted = ctpTcpAbortFlowLocked(t, ls);
-        ctpScheduleTcpCloseLocked(ls, "TCP receive-overflow close");
+        tunnelFailLine(ls->tunnel, ls->line);
         return aborted ? ERR_ABRT : ERR_OK;
     }
     /*
      * Delivery has to leave the owner engine first, so it is handed to the owner
      * worker as a line task instead of calling prev from inside lwIP.
      */
-    if (! lineCanStartWork(l, t))
-    {
-        /* The owner-pool pointer was captured while the line was alive. */
-        bufferpoolReuseBuffer(pool, buf);
-        return ERR_MEM;
-    }
-
     const line_task_submit_result_e delivery_result = lineScheduleTaskWithBuf(l, ctpDeliverPayloadTask, t, buf, NULL);
     if (delivery_result == kLineTaskSubmitRejectedSettled)
     {
@@ -508,6 +488,10 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
     assert(currentThreadOwnsWorker(lineGetWID(ls->line)));
     assert(wwLwipEngineCurrent() == ls->engine);
 
+    // The packet line can deliver an ACK after this connection's deadline or Abort.
+    if (! tunnelDispatchHasTime(ls->line))
+        return ERR_OK;
+
     const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
 
     if (UNLIKELY(flushed == kCtpFlushTerminal))
@@ -525,11 +509,11 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
          */
         const bool aborted = ctpTcpAbortFlowLocked(ls->tunnel, ls);
 
-        ctpScheduleTcpCloseLocked(ls, "terminal-write close");
+        tunnelFailLine(ls->tunnel, ls->line);
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
-    if (! ls->write_blocked && ls->write_paused)
+    if (! ls->write_blocked && (ls->write_paused || tunnelInputBlocked(ls->tunnel, ls->line, true)))
     {
         // Still inside lwIP with the owner engine held, so the Resume toward prev
         // has to be scheduled rather than called here.
@@ -557,5 +541,5 @@ void ctpTcpErrorCallback(void *arg, err_t err)
     ls->tcp_pcb = NULL;
     ctpFlowUnregister(ls->tunnel, ls);
 
-    ctpScheduleTcpCloseLocked(ls, "TCP error close");
+    tunnelFailLine(ls->tunnel, ls->line);
 }

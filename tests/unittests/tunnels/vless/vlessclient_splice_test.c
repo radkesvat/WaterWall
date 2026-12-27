@@ -10,8 +10,10 @@
 #include "splice_buffer.h"
 #include "tunnel_dispatch.h"
 
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/proxy_client_faults.h"
+#include "fixtures/protocols/proxy_deadline.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
 
@@ -116,7 +118,7 @@ enum
 
 static void finishFromApplication(void)
 {
-    tunnelCloseFrom(f.prev, f.application, NULL);
+    tunnelCloseFrom(f.prev, f.application);
     twfRequire(! lineCanStartWork(f.application, f.prev), "application still admits work after close");
 }
 
@@ -154,7 +156,7 @@ static void performAction(unsigned boundary)
         finishFromApplication();
     if (action == kActionTransportFinish)
     {
-        tunnelCloseFrom(f.next, f.carrier, NULL);
+        tunnelCloseFrom(f.next, f.carrier);
         twfRequire(! lineCanStartWork(f.carrier, f.next), "transport still admits work after close");
     }
     if (action == 9)
@@ -276,7 +278,7 @@ static void nextInit(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamEst(t, l);
         break;
     case kInitSetCachedClock:
-        twfRequire(wloopNTimers(f.env.loop) == (unsigned) f.udp,
+        twfRequire(twfComponentTimers(f.env.loop) == (unsigned) f.udp,
                    "deadline did not follow the direct or queued Init submission");
         f.env.loop->cur_hrtime = first_payload_cached_us;
         break;
@@ -482,7 +484,7 @@ static void requireTcpTransparent(void)
     twfRequire(tunnelIsTransparentForLine(f.t, f.application) && ! lineCanStartWork(f.application, f.t),
                "completed TCP setup did not leave an attached transparent relay");
     twfRequireLineStateZeroed(f.application, f.t, "TCP protocol cleanup retained or resurrected state");
-    twfRequire(wloopNTimers(f.env.loop) == 0, "TCP protocol cleanup retained a first-payload timer");
+    twfRequire(twfComponentTimers(f.env.loop) == 0, "TCP protocol cleanup retained a first-payload timer");
 }
 static void end(void)
 {
@@ -519,6 +521,8 @@ static void end(void)
     memoryFree(f.node.type);
     if (test_wid != 0)
     {
+        tunnelDispatchQuiesce(&f.workers[test_wid]);
+        tunnelDispatchDrain(&f.workers[test_wid]);
         GSTATE.workers_count         = 1;
         GSTATE.workers               = &f.env.worker;
         GSTATE.shortcut_buffer_pools = f.env.pool_shortcut;
@@ -733,7 +737,7 @@ static void testEmptyUdp(bool pipe)
             tunnelUpstreamPayload(f.t, f.application, bytes("", 0, pipe, pad ? 320 : 0));
             twfRequire(f.requests == 1 && f.up_len == 28 && f.up[18] == 2 && f.up[26] == 0 && f.up[27] == 0 &&
                            ! f.last_splice && ls->request_sent && ls->first_payload.timer == NULL &&
-                           ! firstPayloadWindowIsDue(&ls->first_payload) && wloopNTimers(f.env.loop) == 0,
+                           ! firstPayloadWindowIsDue(&ls->first_payload) && twfComponentTimers(f.env.loop) == 0,
                        "first empty UDP did not send one ordinary request/frame or cancel idle wait");
             establish();
             tunnelUpstreamPayload(f.t, f.application, bytes("", 0, pipe, pad ? 320 : 0));
@@ -809,7 +813,9 @@ static void testPressure(void)
         twfRequire(f.deliveries_down == (close == 1 ? 1U : 64U),
                    "large admitted batch missed its first dispatch yield");
         const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
-        twfRequire(wloopDeferPending(&carrier->input_wake), "large input did not retain an ordered suffix");
+        twfRequire(close == 1 ? ! lineIsAlive(f.carrier) && ! wloopDeferPending(&carrier->input_wake)
+                              : wloopDeferPending(&carrier->input_wake),
+                   "carrier did not retain its suffix until application closure");
         if (close == 2)
             f.action = kActionApplicationFinish;
         if (close == 3)
@@ -849,6 +855,28 @@ static void testPressure(void)
     tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     twfRequire(f.deliveries_down == 4 && f.down_lengths[0] == 0 && f.down_len == 3 && memcmp(f.down, "ABC", 3) == 0,
                "nested admitted batch overtook empty or older input");
+    end();
+
+    twfSetCase("empty datagrams at a blocked application count across wire reads");
+    begin(true, "127.0.0.1", 128, 0, false);
+    establish();
+    response();
+    tunnelBlockDownstreamPayload(f.prev, f.application);
+    uint8_t empty[2 * kVlessUdpBurst] = {0};
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(empty, sizeof(empty), false, 320));
+    length = frame(wire, "Z", 1);
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
+    const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
+    discard                     wloopProcessEvents(f.env.loop, 0);
+    twfRequire(lineQueuedPayloadCount(f.application, false) == kVlessUdpBurst && ! f.deliveries_down &&
+                   bufferreaderLength(&carrier->reader) == length && tunnelFeedbackPending(&carrier->input_ready) &&
+                   ! wloopDeferPending(&carrier->input_wake) && ! wloopDeferPending(&f.env.worker.dispatch.wake),
+               "reader ignored empty parked datagrams or polled the gate");
+    tunnelUnblockDownstreamPayload(f.prev, f.application);
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.deliveries_down == kVlessUdpBurst + 1 && f.down_len == 1 && f.down[0] == 'Z' &&
+                   ! bufferreaderLength(&carrier->reader) && ! tunnelFeedbackPending(&carrier->input_ready),
+               "capacity return lost the reserved suffix or reordered the final datagram");
     end();
 }
 static void testLargeDatagramRun(bool blocked)
@@ -1025,17 +1053,14 @@ static void testNestedTcpRetention(void)
         f.boundary     = 5;
         f.action       = 11;
         tunnelDownstreamPayload(f.t, f.carrier, bytes("\0\0A", 3, false, 320));
+        /* A full 2 MiB replay yields before the second record. */
         if (extra)
-            twfRequire(! lineIsAlive(f.application) && f.down_len == 1 && f.down[0] == 'A' && f.finishes == 1 &&
-                           f.transport_finishes == 1,
-                       "dispatcher overflow delivered a partial suffix or failed to close");
-        else
-        {
-            twfRequire(lineIsAlive(f.application) && f.down_len == 1U + kVlessClientMaxOrderBytes && f.down[0] == 'A' &&
-                           f.down[kVlessClientMaxOrderBytes] == 'r',
-                       "queued body bytes were lost or reordered");
-            requireTcpTransparent();
-        }
+            twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not run the remaining TCP delivery");
+        twfRequire(lineIsAlive(f.application) && f.down_len == 1U + kVlessClientMaxOrderBytes + extra &&
+                       f.down[0] == 'A' && f.down[kVlessClientMaxOrderBytes] == 'r' &&
+                       (! extra || f.down[f.down_len - 1] == 'x'),
+                   "queued body bytes were lost or reordered");
+        requireTcpTransparent();
         end();
     }
     twfSetCase("TCP handoff preserves queued fragments, large allocations and Finish");
@@ -1082,7 +1107,7 @@ static void testFailuresAndClose(void)
             begin(udp, "127.0.0.1", 128, 0, false);
             splice_faults.fail_queue = true;
             tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, true, 320));
-            twfRequire(! lineIsAlive(f.application) && ! splice_faults.fail_queue &&
+            twfRequire(! lineIsAlive(f.application) && f.application->aborting == ! udp && ! splice_faults.fail_queue &&
                            strstr(admission_log, "queue admission failed") != NULL,
                        "parser queue refusal did not close or incorrectly blamed a byte or charge limit");
             end();
@@ -1434,13 +1459,12 @@ static void testQueuedCarrierStartup(void)
         twfSetCase("carrier startup across one or many dispatch turns");
         queued_before_init = counts[i];
         begin(true, "127.0.0.1", 128, kInitQueuedCarrier, false);
-        twfRequire(f.inits == (queued_before_init < kTunnelDispatchQuantum) && f.requests == 0,
-                   "carrier startup ignored the worker quantum");
+        twfRequire(f.inits == 1 && f.requests == 1, "application backlog stalled an independently runnable carrier");
         for (unsigned turn = 0;
              turn <= counts[i] / kTunnelDispatchQuantum + 2 && (lineIsAlive(f.application) || lineIsAlive(f.carrier));
              ++turn)
             discard wloopProcessEvents(f.env.loop, 0);
-        twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && wloopNTimers(f.env.loop) == 0,
+        twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && twfComponentTimers(f.env.loop) == 0,
                    "queued close stranded a carrier, application or timer");
         twfRequire(f.inits == 1 && f.requests == 1 && f.finishes == 0 && f.transport_finishes == 1 && f.up_len == 29 &&
                        f.up[28] == 'A',
@@ -1507,7 +1531,7 @@ static void testFirstPayload(void)
             twfRequire(tunnelIsEnabledForLine(f.t, f.application),
                        "request retired the protocol before response completion");
             establish();
-            twfRequire(f.ests == (udp ? 1U : 2U) && wloopNTimers(f.env.loop) == 0,
+            twfRequire(f.ests == (udp ? 1U : 2U) && twfComponentTimers(f.env.loop) == 0,
                        "pre-Est send created timer or changed Est mapping");
             end();
         }
@@ -1574,8 +1598,9 @@ static void testInitialAllocationRefusal(void)
         sbuf_t *body            = bytes("owned", 5, true, 0);
         fail_initial_allocation = true;
         tunnelUpstreamPayload(f.t, f.application, body);
-        twfRequire(! lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
-                   "failed initial allocation leaked source, timer or association");
+        twfRequire(! lineIsAlive(f.application) && f.application->aborting == ! udp && f.transport_finishes == udp &&
+                       ! f.requests && ! twfComponentTimers(f.env.loop),
+                   "failed initial allocation leaked a timer or used orderly Finish for lost stream data");
         end();
     }
 }
@@ -1643,6 +1668,17 @@ static void testTimeoutConfiguration(void)
 
 static void testTimers(void)
 {
+    twfSetCase("expired UDP application suppresses the carrier idle header before the closing sweep");
+    twfSetTimeMS(twfRealTimeMS());
+    beginWithTimeout(true, "127.0.0.1", 128, 0, false, 1);
+    twfExpireProxyInput(f.prev, f.t, f.application, true);
+    twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0 && ! f.requests && ! f.transport_finishes &&
+                   f.application->aborting && f.carrier->aborting && ! lineIsAlive(f.application) &&
+                   ! lineIsAlive(f.carrier),
+               "idle timer sent a request or left an expired UDP association alive");
+    end();
+    twfSetTimeMS(0);
+
     twfSetCase("first-payload deadline starts after next Init on the cached owner clock");
     for (unsigned udp = 0; udp < 2; ++udp)
     {
@@ -1658,7 +1694,7 @@ static void testTimers(void)
     for (unsigned udp = 0; udp < 2; ++udp)
     {
         beginWithTimeout(udp, "127.0.0.1", 128, 1, false, 0);
-        twfRequire(f.ests == 0 && f.requests == 1 && f.pauses == 1 && wloopNTimers(f.env.loop) == 0,
+        twfRequire(f.ests == 0 && f.requests == 1 && f.pauses == 1 && twfComponentTimers(f.env.loop) == 0,
                    "zero timeout waited for future Init feedback or lost the queued Pause");
         tunnelDownstreamResume(f.t, f.carrier);
         establish();
@@ -1670,7 +1706,7 @@ static void testTimers(void)
     {
         beginWithTimeout(udp, "127.0.0.1", 128, kInitEstWithPayload, false, 0);
         twfRequire(f.ests == 1 && f.requests == 1 && f.deliveries_up == 1 && f.up_len == 26 + (udp ? 3 : 1) &&
-                       f.up[f.up_len - 1] == 'C' && wloopNTimers(f.env.loop) == 0,
+                       f.up[f.up_len - 1] == 'C' && twfComponentTimers(f.env.loop) == 0,
                    "queued Est input overtook the immediate request or scheduled a duplicate");
         end();
     }
@@ -1685,7 +1721,7 @@ static void testTimers(void)
             uint64_t deadline = ls->first_payload.deadline_us;
             establish();
             twfRequire(f.ests == (udp ? 1U : 4U) && ls->first_payload.deadline_us == deadline &&
-                           wloopNTimers(f.env.loop) == 1,
+                           twfComponentTimers(f.env.loop) == 1,
                        "duplicate Est reset deadline or changed mapping");
             if (! udp)
             {
@@ -1696,7 +1732,7 @@ static void testTimers(void)
             if (mode == 0)
             {
                 tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
-                twfRequire(ls->first_payload.timer == NULL && wloopNTimers(f.env.loop) == 0 &&
+                twfRequire(ls->first_payload.timer == NULL && twfComponentTimers(f.env.loop) == 0 &&
                                f.up_len == 26 + (udp ? 2 + 1 : 1),
                            "data did not cancel timer");
                 if (! udp)
@@ -1706,7 +1742,7 @@ static void testTimers(void)
             {
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(f.requests == 0 && ls->first_payload.timer != NULL && wloopNTimers(f.env.loop) == 1,
+                twfRequire(f.requests == 0 && ls->first_payload.timer != NULL && twfComponentTimers(f.env.loop) == 1,
                            "early rounded expiry violated absolute deadline");
             }
             else if (mode == 8)
@@ -1715,7 +1751,7 @@ static void testTimers(void)
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
                 refuse_first_payload_reset = false;
-                twfRequire(! lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
+                twfRequire(! lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 0,
                            "first-payload rearm refusal stranded the association");
             }
             else if (mode == 2)
@@ -1728,7 +1764,7 @@ static void testTimers(void)
             else if (mode == 3)
             {
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
-                tunnelCloseFrom(f.next, f.carrier, NULL);
+                tunnelCloseFrom(f.next, f.carrier);
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(! lineIsAlive(f.application) && f.requests == 0, "canceled pending timer emitted header");
             }
@@ -1763,7 +1799,7 @@ static void testTimers(void)
                         tunnelDownstreamResume(f.t, f.carrier);
                     }
                     twfRequire(f.requests == 1 && ! firstPayloadWindowIsDue(&ls->first_payload) &&
-                                   wloopNTimers(f.env.loop) == 0 &&
+                                   twfComponentTimers(f.env.loop) == 0 &&
                                    f.up_len == 26 + (mode == 5 ? 0
                                                      : udp     ? 2 + 1
                                                                : 1),
@@ -1780,7 +1816,7 @@ static void testTimers(void)
     for (unsigned udp = 0; udp < 2; ++udp)
     {
         begin(udp, "127.0.0.1", 128, kInitRequestQuiesce, false);
-        twfRequire(lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 1 &&
+        twfRequire(lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 1 &&
                        wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
                    "stop request interrupted first-payload timer creation in the final turn");
         wloopQuiesceNormalWork(f.env.loop);
@@ -1861,8 +1897,10 @@ static void testInitAdmission(void)
                     twfSetCase(immediate ? "VlessClient quiescence refuses an immediate idle request"
                                          : "VlessClient quiescence refuses the first-payload timer");
                     beginWithOptions(udp, "127.0.0.1", 128, 0, true, admission, immediate ? 0 : 400);
-                    twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.inits == ! udp &&
-                                   f.transport_finishes == ! udp && f.requests == 0 && wloopNTimers(f.env.loop) == 0 &&
+                    twfRequire(! lineTunnelIsAttached(f.application, f.t), "late Init entered a fresh application");
+                    tunnelFailLine(f.prev, f.application);
+                    twfRequire(! lineIsAlive(f.application) && ! f.finishes && ! f.inits && ! f.transport_finishes &&
+                                   ! f.requests && twfComponentTimers(f.env.loop) == 0 &&
                                    masterpoolGetCheckedOut(f.chain->masterpool_line_pool) == 1,
                                "closed admission did not settle the transient transport and its application");
                     twfRequireEqualU32(twfLineRefCount(f.application), 1, "Init refusal leaked a line reference");

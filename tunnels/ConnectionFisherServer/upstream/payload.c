@@ -29,7 +29,7 @@ void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
              incoming_charge,
              (unsigned) kConnectionFisherServerMaxPendingCharge);
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, connectionfisherserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
 
@@ -41,8 +41,8 @@ void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
     }
 
     tunnelNextUpstreamInit(t, l);
-    if (ls->pending_next_pause)
+    if (ls->pending_next_pause && tunnelCanSend(t, l, false))
         tunnelNextUpstreamPause(t, l);
     tunnelNextUpstreamPayload(t, l, buf);
-    tunnelMakeTransparent(t, l, connectionfisherserverLinestateDestroy);
+    tunnelMakeTransparent(t, l);
 }

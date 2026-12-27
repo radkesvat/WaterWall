@@ -11,6 +11,7 @@
 #include "managers/signal_manager.h"
 #include "routed_payload.h"
 #include "tunnel.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
 typedef struct pipe_pair_s pipe_pair_t;
@@ -91,20 +92,21 @@ typedef struct pipe_flow_s
 
 struct pipe_pair_s
 {
-    pipe_flow_t  up;   /* borrowed producer -> owned receiver */
-    pipe_flow_t  down; /* owned producer -> borrowed receiver */
-    pipe_pair_t *prev;
-    pipe_pair_t *next;
-    tunnel_t    *wrapper;
-    line_t      *borrowed_line;
-    line_t      *owned_line;
-    atomic_u32_t refs;
-    atomic_bool  borrowed_attached;
-    atomic_bool  owned_attached;
-    atomic_bool  registered;
-    atomic_bool  terminal;
-    atomic_bool  prev_finished;
-    atomic_bool  next_finished;
+    pipe_flow_t              up;   /* borrowed producer -> owned receiver */
+    pipe_flow_t              down; /* owned producer -> borrowed receiver */
+    pipe_pair_t             *prev;
+    pipe_pair_t             *next;
+    tunnel_t                *wrapper;
+    line_t                  *borrowed_line;
+    line_t                  *owned_line;
+    PipeReleaseReservationFn release; // destination worker after publication
+    atomic_u32_t             refs;
+    atomic_bool              borrowed_attached;
+    atomic_bool              owned_attached;
+    atomic_bool              registered;
+    atomic_bool              terminal;
+    atomic_bool              prev_finished;
+    atomic_bool              next_finished;
 };
 
 typedef enum pipe_message_type_e
@@ -113,6 +115,7 @@ typedef enum pipe_message_type_e
     kPipeMessageInitPaused,
     kPipeMessageEst,
     kPipeMessageFinish,
+    kPipeMessageAbort,
     kPipeMessagePayload,
     kPipeMessagePause,
     kPipeMessageResume,
@@ -128,6 +131,7 @@ typedef enum pipe_send_result_e
 static void               pipeReconcileLine(pipe_pair_t *pair, line_t *line);
 static pipe_send_result_t pipeSend(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload);
 static void               pipeReplay(void *userdata);
+static void               pipeEscalateRefusal(void);
 static void               pipeNotifyPressure(pipe_flow_t *flow, bool paused);
 
 static line_t *pipeReceiver(pipe_flow_t *flow)
@@ -250,6 +254,17 @@ static void pipePairMaybeUnregister(pipe_pair_t *pair)
     }
 }
 
+static void releaseReservation(pipe_pair_t *pair)
+{
+    PipeReleaseReservationFn release = pair->release;
+    pair->release                    = NULL;
+    if (release)
+    {
+        assert(lineIsOnCurrentWorker(pair->owned_line));
+        release(pipeTunnelState(pair->wrapper)->child, lineGetWID(pair->owned_line));
+    }
+}
+
 /* Callers hold an attached side on its worker, or are rolling back an owned
  * side before any Init could reach its worker. */
 static void pipePairDetach(pipe_pair_t *pair, line_t *line)
@@ -271,11 +286,18 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
         attached = &pair->owned_attached;
     }
 
+    /* Return an unclaimed reservation before publishing detach. Once both
+     * sides detach, the peer can remove this pair from the registry. A
+     * refused initial post never transferred the caller's reservation. */
+    if (line == pair->owned_line && atomicLoadExplicit(&pair->registered, memory_order_acquire))
+        releaseReservation(pair);
     const bool was_attached = atomicExchangeExplicit(attached, false, memory_order_acq_rel);
     assert(was_attached);
     discard was_attached;
 
     pipe_flow_t *incoming = line == pair->owned_line ? &pair->up : &pair->down;
+    // A reply already in flight must not recreate this reader's Pause.
+    atomicStoreRelaxed(&incoming->held, false);
     pipeCancelWake(incoming);
     closeDrainEnd(&incoming->finish);
     pipe_route_queue_t_drop(&incoming->routes);
@@ -290,13 +312,25 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
     pipePairUnref(pair);
 }
 
-static void pipeCleanup(tunnel_t *t, line_t *line)
+static void pipeCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
-    pipetunnel_line_state_t *ls = lineGetState(line, t);
-    if (ls->pair != NULL)
-        pipePairDetach(ls->pair, line);
-    else
+    pipetunnel_line_state_t *ls   = lineGetState(line, t);
+    pipe_pair_t             *pair = ls->pair;
+    if (pair == NULL)
+    {
         lineZeroState(ls, sizeof(*ls));
+        return;
+    }
+    // A fatal refusal has no Finish callback. Wake the other owner even
+    // when it is asleep on a gate, and suppress older posted work there.
+    if (reason == kLineCleanupAbort && ! atomicExchangeExplicit(&pair->terminal, true, memory_order_acq_rel))
+    {
+        const bool borrowed = line == pair->borrowed_line;
+        if (atomicLoadExplicit(borrowed ? &pair->owned_attached : &pair->borrowed_attached, memory_order_acquire) &&
+            pipeSend(borrowed ? &pair->up : &pair->down, kPipeMessageAbort, NULL) == kPipeSendRefused)
+            pipeEscalateRefusal();
+    }
+    pipePairDetach(pair, line);
 }
 
 /* The destination worker is the only one that registers or closes a
@@ -322,7 +356,10 @@ static void pipeReconcileLine(pipe_pair_t *pair, line_t *line)
         return;
 
     pipeEnsureCreator(pair, line);
-    tunnelCloseFrom(pair->wrapper, line, pipeCleanup);
+    if (atomicLoadExplicit(&pair->terminal, memory_order_acquire))
+        tunnelFailLine(pair->wrapper, line);
+    else
+        tunnelCloseFrom(pair->wrapper, line);
 }
 
 static void pipeEscalateRefusal(void)
@@ -381,9 +418,8 @@ static bool pipeMessageLineIsUsable(pipe_pair_t *pair, line_t *line_to)
         return true;
     }
 
-    /* A refusal can close admission before the dispatcher delivers forced
-     * Finish. Discard the message but leave this attachment in place.
-     * Its wrapper still owes the other worker a terminal notification. */
+    /* Abort or local close can seal admission before cleanup runs. Keep
+     * the attachment for its terminal notification. */
     if (attached && ! terminal)
         return false;
 
@@ -420,6 +456,17 @@ static bool pipeApplyPressure(pipe_flow_t *flow, bool paused)
     return true;
 }
 
+static void pipeRelayPressure(pipe_flow_t *flow, bool paused)
+{
+    if (! pipeApplyPressure(pipeOpposite(flow), paused))
+        return;
+    pipe_pair_t *pair = flow->pair;
+    if (flow == &pair->up)
+        (paused ? tunnelNextUpstreamPause : tunnelNextUpstreamResume)(pair->wrapper, pair->owned_line);
+    else
+        (paused ? tunnelPrevDownstreamPause : tunnelPrevDownstreamResume)(pair->wrapper, pair->borrowed_line);
+}
+
 static bool pipeTakeEarlyPause(pipe_flow_t *flow)
 {
     if (flow->producer_paused || ! atomicLoadRelaxed(&flow->held))
@@ -444,6 +491,11 @@ static bool pipeDeliveryPending(pipe_flow_t *flow)
     return tunnelPayloadPending(pipeReceiver(flow), flow == &flow->pair->up);
 }
 
+static bool pipePressurePending(pipe_flow_t *flow)
+{
+    return tunnelPressurePending(flow->pair->wrapper, pipeReceiver(flow), flow == &flow->pair->up);
+}
+
 static void pipeScheduleReplay(void *userdata)
 {
     pipe_flow_t *flow = userdata;
@@ -454,10 +506,17 @@ static void pipeScheduleReplay(void *userdata)
         tunnelCancelFeedback(&flow->delivery); // A failed migration must reconcile even a blocked return path.
     else if (tunnelFeedbackPending(&flow->delivery))
         return;
-    else if (tunnelDispatchHasRunnableEntries(pipeReceiver(flow)))
+    else if (pipePressurePending(flow))
     {
-        // A queued Pause or Finish can settle the handoff itself.
-        const bool waiting = tunnelAfterFeedback(pipeReceiver(flow), &flow->delivery, pipeScheduleReplay, flow);
+        // A queued Pause can take over the hold before the next write.
+        const bool waiting = tunnelDecide(flow->pair->wrapper,
+                                          pipeReceiver(flow),
+                                          flow == &flow->pair->up,
+                                          kTunnelDecisionPressure,
+                                          false,
+                                          &flow->delivery,
+                                          pipeScheduleReplay,
+                                          flow);
         discard    waiting; // Quiescence or a pending forced close owns cleanup on refusal.
         return;
     }
@@ -475,8 +534,7 @@ static void pipeScheduleReplay(void *userdata)
         return;
     }
 
-    // A parked handoff needs pressure immediately. A small startup
-    // prefix can wait for Init feedback without pausing its source.
+    // Hold the source through an outstanding handoff or a full batch.
     if (! terminal && ! flow->paused && ! flow->resume_pending &&
         (pending || bufferqueueGetEntryCount(&flow->pending) >= kPipeReplayEntries ||
          bufferqueueGetLength(&flow->pending) >= kTunnelPayloadHandoffBytes))
@@ -490,12 +548,12 @@ static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_conte
 {
     pipe_pair_t *pair = flow->pair;
     line_t      *line = pipeReceiver(flow);
-    // A small final suffix can still own the original large allocation.
-    // The receiving worker knows whether that allocation can pass inline.
+    // Compact large stream allocations on the receiving worker. A routed
+    // datagram always crosses intact with its original snapshot.
     if (! flow->paused && ! flow->resume_pending && ! bufferqueueGetEntryCount(&flow->pending) &&
         tunnelDispatchCanStartBatch(line) && ! pipeDeliveryPending(flow) &&
-        (route != NULL || (! tunnelStreamNeedsSplit(payload) &&
-                           tunnelNeighborPayloadFits(pair->wrapper, line, flow == &pair->up, payload))))
+        (route != NULL ||
+         (! tunnelStreamNeedsSplit(payload) && sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoffBytes)))
     {
         pipeDeliverPayload(flow, payload, route);
         if (pipeDeliveryPending(flow))
@@ -521,11 +579,7 @@ static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_conte
     LOGW("PipeTunnel: parked payload queue is unrepresentable; closing connection");
     lineDiscardPayloadRoute(route);
     lineReuseBuffer(line, payload);
-    const pipe_send_result_t result = pipeSend(pipeOpposite(flow), kPipeMessageFinish, NULL);
-    atomicStoreExplicit(&pair->terminal, true, memory_order_release);
-    pipeReconcileLine(pair, line);
-    if (result == kPipeSendRefused)
-        pipeEscalateRefusal();
+    tunnelFailLine(pair->wrapper, line);
 }
 
 static void pipeFinishExpired(close_drain_t *finish)
@@ -534,13 +588,12 @@ static void pipeFinishExpired(close_drain_t *finish)
     pipe_pair_t *pair = flow->pair;
     LOGW("PipeTunnel: closing with %zu parked bytes after the finish drain deadline",
          bufferqueueGetLength(&flow->pending));
-    pipeReconcileLine(pair, pipeReceiver(flow));
+    tunnelFailLine(pair->wrapper, pipeReceiver(flow));
 }
 
 static void pipeReceiveFinish(pipe_pair_t *pair, line_t *line, pipe_flow_t *flow)
 {
-    if (bufferqueueGetEntryCount(&flow->pending) != 0 || ! tunnelDispatchCanStartBatch(line) ||
-        pipeDeliveryPending(flow))
+    if (bufferqueueGetEntryCount(&flow->pending) != 0 || pipeDeliveryPending(flow))
     {
         /* The source already detached. Only the still-live receiving side can
          * resume these payloads; keep its ordered Finish behind them. */
@@ -552,8 +605,14 @@ static void pipeReceiveFinish(pipe_pair_t *pair, line_t *line, pipe_flow_t *flow
 #endif
             if (! flow->paused || bufferqueueGetEntryCount(&flow->pending) == 0)
                 pipeScheduleReplay(flow);
+            // The detached reader discarded its replies. Its producer may
+            // need to read ACKs before this direction can finish draining.
+            if (pipeOpposite(flow)->producer_paused)
+                pipeRelayPressure(flow, false);
             return;
         }
+        tunnelFailLine(pair->wrapper, line);
+        return;
     }
     pipeReconcileLine(pair, line);
 }
@@ -566,7 +625,8 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
     line_t      *line = pipeReceiver(flow);
     if (type == kPipeMessageInit || type == kPipeMessageInitPaused)
         pipeEnsureCreator(pair, line);
-    if (! pipeMessageLineIsUsable(pair, line))
+    // A paused receiver can accept a post into its own FIFO without a flow call.
+    if (! pipeMessageLineIsUsable(pair, line) || ! tunnelDispatchHasTime(line))
     {
         lineDiscardPayloadRoute(route);
         pipeDiscardPayload(payload);
@@ -579,12 +639,14 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
         case kPipeMessageInitPaused:
             tunnelNextUpstreamInit(t, line);
             /* A return write from Init may already have notified this producer. */
-            if (type == kPipeMessageInitPaused && pipeMessageLineIsUsable(pair, line) &&
-                pipeApplyPressure(&pair->down, true))
-                tunnelNextUpstreamPause(t, line);
+            if (type == kPipeMessageInitPaused && pipeMessageLineIsUsable(pair, line))
+                pipeRelayPressure(flow, true);
             break;
         case kPipeMessageEst:
             tunnelPrevDownstreamEst(t, line);
+            break;
+        case kPipeMessageAbort:
+            tunnelFailLine(t, line);
             break;
         case kPipeMessageFinish:
             pipeReceiveFinish(pair, line, flow);
@@ -593,22 +655,8 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
             pipeReceivePayload(flow, payload, route);
             break;
         case kPipeMessagePause:
-            if (pipeApplyPressure(pipeOpposite(flow), true))
-            {
-                if (flow == &pair->up)
-                    tunnelNextUpstreamPause(t, line);
-                else
-                    tunnelPrevDownstreamPause(t, line);
-            }
-            break;
         case kPipeMessageResume:
-            if (pipeApplyPressure(pipeOpposite(flow), false))
-            {
-                if (flow == &pair->up)
-                    tunnelNextUpstreamResume(t, line);
-                else
-                    tunnelPrevDownstreamResume(t, line);
-            }
+            pipeRelayPressure(flow, type == kPipeMessagePause);
             break;
         }
     }
@@ -627,6 +675,7 @@ PIPE_RECEIVER(pipeOnInit, kPipeMessageInit)
 PIPE_RECEIVER(pipeOnInitPaused, kPipeMessageInitPaused)
 PIPE_RECEIVER(pipeOnEst, kPipeMessageEst)
 PIPE_RECEIVER(pipeOnFinish, kPipeMessageFinish)
+PIPE_RECEIVER(pipeOnAbort, kPipeMessageAbort)
 PIPE_RECEIVER(pipeOnPayload, kPipeMessagePayload)
 PIPE_RECEIVER(pipeOnPause, kPipeMessagePause)
 PIPE_RECEIVER(pipeOnResume, kPipeMessageResume)
@@ -636,7 +685,7 @@ PIPE_RECEIVER(pipeOnResume, kPipeMessageResume)
 static pipe_send_result_t pipeSend(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload)
 {
     pipe_pair_t *pair = flow->pair;
-    if (atomicLoadExplicit(&pair->terminal, memory_order_acquire))
+    if (type != kPipeMessageAbort && atomicLoadExplicit(&pair->terminal, memory_order_acquire))
     {
         pipeDiscardPayload(payload);
         return kPipeSendAlreadyTerminal;
@@ -645,6 +694,7 @@ static pipe_send_result_t pipeSend(pipe_flow_t *flow, pipe_message_type_t type, 
     static const WorkerMessageCallback callbacks[] = {
         [kPipeMessageEst]     = pipeOnEst,
         [kPipeMessageFinish]  = pipeOnFinish,
+        [kPipeMessageAbort]   = pipeOnAbort,
         [kPipeMessagePayload] = pipeOnPayload,
         [kPipeMessagePause]   = pipeOnPause,
         [kPipeMessageResume]  = pipeOnResume,
@@ -688,9 +738,8 @@ static void pipeNotifyPressure(pipe_flow_t *flow, bool paused)
     }
 }
 
-/* A Resume arrives in the opposite direction to the parked payload.
- * Wait for a fresh root before each independent write and the final Resume
- * so reverse feedback (including after a worker yield) can stop the pump. */
+/* Wait only for this direction's handoff and returning pressure. An
+ * unrelated control or reply can still be queued when the pump runs. */
 static void pipeReplay(void *userdata)
 {
     pipe_flow_t *flow = userdata;
@@ -699,6 +748,8 @@ static void pipeReplay(void *userdata)
     /* This attachment owns the pair and cancels the wake before unlink.
      * A receiver's reverse Pause or Finish can only run after this turn.
      * A local terminal action below is always followed by return. */
+    if (! tunnelDispatchHasTime(line))
+        return;
 
     unsigned remaining = kPipeReplayEntries;
     size_t   bytes     = 0;
@@ -709,7 +760,7 @@ static void pipeReplay(void *userdata)
             pipeFinishExpired(&flow->finish);
             return;
         }
-        if (! tunnelDispatchCanStartBatch(line) || pipeDeliveryPending(flow))
+        if (pipePressurePending(flow) || pipeDeliveryPending(flow))
         {
             pipeScheduleReplay(flow);
             return;
@@ -745,7 +796,7 @@ static void pipeReplay(void *userdata)
                 pipe_route_queue_t_take(&flow->routes, pipe_route_queue_t_init());
         }
         else
-            payload = tunnelPopStreamPiece(line, flow == &pair->up, &flow->pending);
+            payload = tunnelPopStreamPiece(line, &flow->pending);
         bytes += sbufGetLength(payload);
         pipeDeliverPayload(flow, payload, route);
     }
@@ -762,9 +813,8 @@ static void pipeReceivePressure(pipe_flow_t *flow, bool paused)
     const bool locally_held = flow->resume_pending && atomicLoadRelaxed(&flow->held);
     flow->paused            = paused;
     flow->resume_pending =
-        ! paused && (tunnelDispatchHasRunnableEntries(pipeReceiver(flow)) || pipeDeliveryPending(flow) ||
-                     wloopDeferPending(&flow->wake) || tunnelFeedbackPending(&flow->delivery) ||
-                     bufferqueueGetEntryCount(&flow->pending) != 0);
+        ! paused && (pipePressurePending(flow) || pipeDeliveryPending(flow) || wloopDeferPending(&flow->wake) ||
+                     tunnelFeedbackPending(&flow->delivery) || bufferqueueGetEntryCount(&flow->pending) != 0);
     if (flow->resume_pending)
         pipeScheduleReplay(flow);
     else if (! paused || ! locally_held)
@@ -797,12 +847,6 @@ static void pipetunnelDefaultUpstreamFinish(tunnel_t *t, line_t *line)
     pipe_pair_t *pair = pipeLinePair(t, line);
     if (pair != NULL)
         pipeFinishPeer(pair, line);
-    else
-        pipeCleanup(t, line);
-
-    /* Handoff redirects data, but the original local child joined this
-     * borrowed line too. It must retire when the source goes away. */
-    tunnelNextUpstreamFinish(t, line);
 }
 
 static void pipetunnelDefaultUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -882,7 +926,7 @@ bool pipeReplayUpstreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload)
         tunnelPrevDownstreamPause(wrapper, line);
     /* A synchronous source Finish during Pause clears the wrapper's pair.
      * Our pair reference keeps both allocations until after this check. */
-    const bool can_continue = result == kPipeSendAdmitted && pipeLinePair(wrapper, line) == pair &&
+    const bool can_continue = result == kPipeSendAdmitted && ! line->aborting && pipeLinePair(wrapper, line) == pair &&
                               atomicLoadExplicit(&pair->owned_attached, memory_order_acquire) &&
                               ! atomicLoadExplicit(&pair->terminal, memory_order_acquire);
     pipePairUnref(pair);
@@ -912,15 +956,9 @@ static void pipetunnelDefaultDownstreamEst(tunnel_t *t, line_t *line)
 
 static void pipetunnelDefaultDownstreamFinish(tunnel_t *t, line_t *line)
 {
-    pipe_pair_t *pair      = pipeLinePair(t, line);
-    const bool   companion = pair != NULL && pair->owned_line == line;
+    pipe_pair_t *pair = pipeLinePair(t, line);
     if (pair != NULL)
         pipeFinishPeer(pair, line);
-    else
-        pipeCleanup(t, line);
-
-    if (! companion)
-        tunnelPrevDownstreamFinish(t, line);
 }
 
 static void pipetunnelDefaultDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -1037,12 +1075,13 @@ static pipe_pair_t *pipeFindPairForWorker(pipetunnel_state_t *state, wid_t wid, 
             continue;
         }
         if (atomicLoadExplicit(&pair->borrowed_attached, memory_order_acquire) &&
-            lineGetWID(pair->borrowed_line) == wid)
+            lineGetWID(pair->borrowed_line) == wid && ! pair->borrowed_line->aborting)
         {
             result    = pair;
             *line_out = pair->borrowed_line;
         }
-        else if (atomicLoadExplicit(&pair->owned_attached, memory_order_acquire) && lineGetWID(pair->owned_line) == wid)
+        else if (atomicLoadExplicit(&pair->owned_attached, memory_order_acquire) &&
+                 lineGetWID(pair->owned_line) == wid && ! pair->owned_line->aborting)
         {
             result    = pair;
             *line_out = pair->owned_line;
@@ -1122,6 +1161,7 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     pt->fnPauseD         = &pipetunnelDefaultDownstreamPause;
     pt->fnResumeU        = &pipetunnelDefaultUpstreamResume;
     pt->fnResumeD        = &pipetunnelDefaultDownstreamResume;
+    pt->onLineCleanup    = &pipeCleanup;
     pt->onChain          = &pipetunnelDefaultOnChain;
     pt->onStart          = &pipetunnelDefaultOnStart;
     pt->onQuiesceRequest = &pipetunnelDefaultOnQuiesceRequest;
@@ -1171,7 +1211,35 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line)
     return state->role == kPipeLineOwned;
 }
 
+bool pipeCanReply(tunnel_t *child, line_t *line)
+{
+    if (! lineCanStartWork(line, child) || ! tunnelCanSend(child, line, false))
+        return false;
+    tunnel_t *wrapper = getParentTunnel(child);
+    if (! wrapper || wrapper->onChain != pipetunnelDefaultOnChain)
+        return true;
+    const pipe_pair_t *pair = pipeLinePair(wrapper, line);
+    if (! pair)
+        return tunnelCanSend(wrapper, line, false);
+    return line == pair->owned_line && atomicLoadExplicit(&pair->borrowed_attached, memory_order_acquire) &&
+           ! atomicLoadExplicit(&pair->prev_finished, memory_order_acquire) &&
+           ! atomicLoadExplicit(&pair->terminal, memory_order_acquire);
+}
+
+void pipeClaimReservation(tunnel_t *child, line_t *line)
+{
+    assert(lineIsOnCurrentWorker(line));
+    pipe_pair_t *pair = pipeLinePair(getParentTunnel(child), line);
+    assert(pair && line == pair->owned_line && pair->release);
+    pair->release = NULL;
+}
+
 bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
+{
+    return pipeToWithReservation(t, line, wid_to, NULL);
+}
+
+bool pipeToWithReservation(tunnel_t *t, line_t *line, wid_t wid_to, PipeReleaseReservationFn release)
 {
     tunnel_t                *parent = getParentTunnel(t);
     pipetunnel_state_t      *state  = pipeTunnelState(parent);
@@ -1189,7 +1257,7 @@ bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
         pipeTunnelLogWIDViolation("pipe target must be a different active event worker", parent, line, wid_to);
         return false;
     }
-    if (line->creator == NULL || ! lineCanStartWork(line, parent) || ! lineCanStartWork(line, t))
+    if (line->creator == NULL || ! lineCanStartWork(line, parent) || ! tunnelDispatchAdmitCallback(line, t))
         return false;
     if (source->pair != NULL)
     {
@@ -1224,6 +1292,7 @@ bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
         .wrapper       = parent,
         .borrowed_line = line,
         .owned_line    = owned,
+        .release       = release,
     };
     atomic_init(&pair->refs, 0);
     atomic_init(&pair->borrowed_attached, false);

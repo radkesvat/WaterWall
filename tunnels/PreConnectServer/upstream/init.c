@@ -7,23 +7,23 @@ void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     preconnectserver_tstate_t *ts = tunnelGetState(t);
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
+    preconnectserverLinestateInitialize(ls, t, l);
     address_context_t *destination = lineGetDestinationAddressContext(l);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     /* Waiting for the first byte keeps idle spares from opening backend connections. */
-    preconnectserverLinestateInitialize(ls, t, l);
     const wid_t          wid   = lineGetWID(l);
     local_idle_table_t **table = &ts->waiting_lines[wid];
     wloop_t             *loop  = getWorkerLoop(wid);
     if (wloopIsQuiescing(loop))
     {
-        tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (*table == NULL)
@@ -40,6 +40,6 @@ void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (UNLIKELY(ls->idle_handle == NULL))
     {
         LOGW("PreConnectServer: closing a line: its first-payload deadline could not be armed");
-        tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
     }
 }

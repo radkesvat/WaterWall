@@ -1,36 +1,53 @@
 #include "structure.h"
 
-/* A server can start the protected path before seeing ClientHello. It
- * must keep the wire reader running. A startup Pause toward an outbound
- * client could stop its handshake while that client pauses our reader. */
+/* Replaying one record can close the gate again before the last write's
+ * Pause reaches us. Keep the producer held across all such replays. */
 void tlsserverPauseBackend(tunnel_t *t, line_t *l)
 {
+    tlsserver_lstate_t *ls = lineGetState(l, t);
     tunnelBlockDownstreamPayload(t, l);
-    tunnelNextUpstreamPause(t, l);
+    if (! ls->backend_paused && tunnelCanSend(t, l, true))
+    {
+        ls->backend_paused = true;
+        tunnelNextUpstreamPause(t, l);
+    }
 }
 
 static void resumeBackend(void *userdata)
 {
     tlsserver_lstate_t *ls = userdata;
-    if (lineCanStartWork(ls->line, ls->tunnel) && ! ls->prev_paused && ! ls->shaping_producer_paused)
-        tunnelNextUpstreamResume(ls->tunnel, ls->line);
+    tunnel_t           *t  = ls->tunnel;
+    line_t             *l  = ls->line;
+    if (ls->prev_paused || ls->shaping_producer_paused || tunnelFeedbackPending(&ls->direct_ready) ||
+        ! ls->backend_paused || ! tunnelCanSend(t, l, true))
+        return;
+
+    const bool pending = tunnelReceiverPayloadPending(t, l, false);
+    if (pending || tunnelPressurePending(t, l, false))
+    {
+        if (! tunnelDecide(t,
+                           l,
+                           false,
+                           pending ? kTunnelDecisionInputDrained : kTunnelDecisionPressure,
+                           false,
+                           &ls->release,
+                           resumeBackend,
+                           ls))
+            tunnelFailLine(t, l);
+        return;
+    }
+    ls->backend_paused = false;
+    tunnelNextUpstreamResume(t, l);
 }
 
 void tlsserverResumeBackend(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    if (! ls->handshake_completed)
-    {
-        tunnelNextUpstreamResume(t, l);
+    if (ls->prev_paused || ls->shaping_producer_paused || tunnelFeedbackPending(&ls->direct_ready))
         return;
-    }
-    if (tunnelReceiverPayloadPending(t, l, false) || tunnelDispatchHasRunnableEntries(l))
-    {
-        /* Publish the waiter first. In a timer, unblock can run replay. */
-        const bool admitted = tunnelAfterReceiverPayload(t, l, false, &ls->release, resumeBackend, ls);
-        if (admitted)
-            tunnelUnblockDownstreamPayload(t, l);
-        return;
-    }
     tunnelUnblockDownstreamPayload(t, l);
-    tunnelNextUpstreamResume(t, l);
+    if (! lineCanStartWork(l, t))
+        return; // An independent release can replay Finish synchronously.
+    if (ls->backend_paused && ! tunnelFeedbackPending(&ls->release) && tunnelCanSend(t, l, true) &&
+        ! tunnelDecide(t, l, false, kTunnelDecisionInputDrained, false, &ls->release, resumeBackend, ls))
+        tunnelFailLine(t, l);
 }

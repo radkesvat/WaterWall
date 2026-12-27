@@ -2,6 +2,7 @@
 
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 
 static void keepaliveclientPingExpired(local_idle_item_t *item);
 static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item);
@@ -34,6 +35,24 @@ static void keepaliveclientRemoveIdleItem(local_idle_item_t **slot)
     discard removed;
 }
 
+static void keepaliveclientStopProbes(keepaliveclient_lstate_t *ls)
+{
+    keepaliveclientRemoveIdleItem(&ls->ping_item);
+    keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
+    ls->awaiting_pong    = false;
+    ls->pong_deadline_ms = 0;
+}
+
+/* Either adapter can have accepted writes ahead of its ordered EOF.
+ * The line deadline bounds those writes. A probe cannot help them drain. */
+static bool keepaliveclientStopIfClosing(keepaliveclient_lstate_t *ls)
+{
+    if (! tunnelOutputSealed(ls->tunnel, ls->line, true) && ! tunnelOutputSealed(ls->tunnel, ls->line, false))
+        return false;
+    keepaliveclientStopProbes(ls);
+    return true;
+}
+
 static void keepaliveclientSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t kind)
 {
     const uint32_t length = sbufGetLength(buf);
@@ -62,7 +81,7 @@ static bool keepaliveclientCheckPongDeadline(tunnel_t *t, line_t *l, uint64_t no
     {
         keepaliveclient_tstate_t *ts = tunnelGetState(t);
         LOGW("KeepAliveClient: pong timed out (tolerance=%u ms), closing connection", ts->tolerance_ms);
-        tunnelCloseFrom(t, l, keepaliveclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return false;
     }
     return true;
@@ -108,7 +127,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
                      body_length,
                      (unsigned) kKeepAliveFrameTypeSize,
                      (unsigned) kKeepAliveMaxFrameBodyLength);
-                tunnelCloseFrom(t, l, keepaliveclientLinestateDestroy);
+                tunnelFailLine(t, l);
                 return;
             }
             spliceframereaderBeginFrame(&ls->input, body_length - kKeepAliveFrameTypeSize);
@@ -130,7 +149,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
             if (kind == kKeepAliveFrameKindPing)
                 keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPong);
             else if (kind == kKeepAliveFrameKindPong && body_length == kKeepAliveFrameTypeSize && ts->sensitive_mode &&
-                     ls->awaiting_pong)
+                     ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
             {
                 /* The final Pong bytes can wait in the worker FIFO while
                  * another due line refreshes the loop's monotonic clock. */
@@ -150,7 +169,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
              "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
              spliceframereaderCharge(&ls->input),
              (unsigned) kKeepAliveReadChargeLimit);
-        tunnelCloseFrom(t, l, keepaliveclientLinestateDestroy);
+        tunnelFailLine(t, l);
     }
 }
 
@@ -173,8 +192,7 @@ void keepaliveclientUntrackLine(tunnel_t *t, line_t *l)
     keepaliveclient_lstate_t       *ls    = lineGetState(l, t);
     keepaliveclient_worker_state_t *state = &ts->worker_states[lineGetWID(l)];
 
-    keepaliveclientRemoveIdleItem(&ls->ping_item);
-    keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
+    keepaliveclientStopProbes(ls);
     assert(state->active_lines != 0);
     --state->active_lines;
     if (state->quiesced && state->active_lines == 0 && state->idle_table != NULL)
@@ -212,7 +230,7 @@ static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
             t, l, &ls->pong_deadline_item, keepaliveclientPongDeadlineExpired, ts->tolerance_ms);
     }
     keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPing);
-    return true;
+    return lineCanStartWork(l, t);
 }
 
 static void keepaliveclientPingExpired(local_idle_item_t *item)
@@ -224,8 +242,12 @@ static void keepaliveclientPingExpired(local_idle_item_t *item)
     assert(ls->ping_item == item);
     /* A local timeout retires this slot. A peer Finish waits for the
      * whole idle sweep and removes the recurring item during cleanup. */
-    if (! keepaliveclientSendPingFrame(t, l))
+    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls) || ! keepaliveclientSendPingFrame(t, l))
+    {
+        // Abort runs after the sweep. The table owns this expiring item.
+        ls->ping_item = NULL;
         return;
+    }
     const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
     const uint64_t age = ls->next_ping_at_ms > now ? ls->next_ping_at_ms - now : kKeepAlivePingRetryMs;
     /* Retry without moving the due time or an outstanding reply deadline. */
@@ -240,16 +262,18 @@ static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item)
     assert(lineIsOnCurrentWorker(l));
     assert(ls->awaiting_pong && ls->pong_deadline_item == item);
     keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
+    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls))
+        return;
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     LOGW("KeepAliveClient: pong timed out (tolerance=%u ms), closing connection", ts->tolerance_ms);
-    tunnelCloseFrom(t, l, keepaliveclientLinestateDestroy);
+    tunnelFailLine(t, l);
 }
 
 void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    if (! ls->established)
+    if (! ls->established && ! keepaliveclientStopIfClosing(ls))
     {
         keepaliveclient_worker_state_t *state = &ts->worker_states[lineGetWID(l)];
         wloop_t                        *loop  = getWorkerLoop(lineGetWID(l));

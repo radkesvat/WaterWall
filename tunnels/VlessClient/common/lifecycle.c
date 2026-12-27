@@ -31,7 +31,7 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
 /* Every member detaches its peer before handing it to the dispatcher.
  * A queued Finish can win on that peer while older submissions still owe
  * delivery, so keep its storage intact and stop using the detached link. */
-void vlessclientCleanup(tunnel_t *t, line_t *l)
+void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     line_t *peer             = ls->kind == kVlessClientLineKindUdpApplication ? ls->carrier_line : ls->application_line;
@@ -41,27 +41,10 @@ void vlessclientCleanup(tunnel_t *t, line_t *l)
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kVlessClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;
-        tunnelCloseFrom(t, peer, vlessclientCleanup);
+        if (reason == kLineCleanupAbort)
+            tunnelFailLine(t, peer);
+        else
+            tunnelCloseFrom(t, peer);
     }
     vlessclientLinestateDestroy(ls);
-}
-
-void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t origin)
-{
-    if (origin == kVlessClientCloseInternal)
-    {
-        tunnelCloseFrom(t, l, vlessclientCleanup);
-        return;
-    }
-
-    const vlessclient_lstate_t *ls     = lineGetState(l, t);
-    const bool                  direct = ls->kind == kVlessClientLineKindDirect;
-    assert(direct || (ls->kind == kVlessClientLineKindUdpApplication) == (origin == kVlessClientCloseFromPrev));
-    vlessclientCleanup(t, l);
-    if (! direct)
-        return;
-    if (origin == kVlessClientCloseFromPrev)
-        tunnelNextUpstreamFinish(t, l);
-    else
-        tunnelPrevDownstreamFinish(t, l);
 }

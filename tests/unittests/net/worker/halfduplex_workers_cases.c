@@ -296,7 +296,7 @@ void testHalfDuplexWorkers(void)
             hw.expected = halfWorkerBytes("body", 4);
             tunnelPrevDownstreamPayload(hw.next, hw.main, hw.expected);
             halfWorkerWait(&hw.payloads, 4);
-            tunnelCloseFrom(hw.next, hw.main, NULL);
+            tunnelCloseFrom(hw.next, hw.main);
             halfWorkerWait(&hw.finishes, 2);
             atomicStoreExplicit(&done, false, memory_order_release);
             require(sendWorkerMessageForceQueueWithCleanup(

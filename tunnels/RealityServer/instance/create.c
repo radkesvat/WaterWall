@@ -18,6 +18,7 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->onWorkerQuiesce = &realityserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &realityserverTunnelOnWorkerStop;
     t->onChain   = &realityserverTunnelOnChain;
+    t->onLineCleanup   = realityserverCleanup;
     t->onDestroy = &realityserverTunnelDestroy;
 }
 

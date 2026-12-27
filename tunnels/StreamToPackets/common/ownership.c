@@ -287,7 +287,7 @@ static void streamtopacketsCloseEvictedLineNow(tunnel_t *t, line_t *l)
 
     // The message pins the allocation. If natural Finish won, managed
     // close ignores the already-retired participant.
-    tunnelCloseFrom(t, l, streamtopacketsRetireLine);
+    tunnelCloseFrom(t, l);
 }
 
 static void streamtopacketsCloseEvictedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
@@ -748,7 +748,7 @@ static void drainSelectedWrites(void *userdata)
     streamtopackets_writer_t *writer = userdata;
     tunnel_t                 *t      = writer->owner;
     line_t                   *l      = writer->carrier;
-    if (! lineCanStartWork(l, t))
+    if (! lineCanStartWork(l, t) || ! tunnelCanSend(t, l, false))
         return;
 
     streamtopackets_lstate_t *ls = lineGetState(l, t);
@@ -759,7 +759,7 @@ static void drainSelectedWrites(void *userdata)
         if (streamtopacketsWaitForWrite(t, l, &writer->writable, drainSelectedWrites, writer))
             return;
         sbuf_t *buf = bufferqueuePopFront(&writer->pending);
-        if (! canWrite(t, ls))
+        if (! canWrite(t, ls) || ! tunnelCanSend(t, l, false))
         {
             lineReuseBuffer(l, buf);
             continue;
@@ -774,7 +774,7 @@ static void drainSelectedWrites(void *userdata)
 void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_id, uint64_t generation, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l));
-    if (! lineCanStartWork(l, t))
+    if (! lineCanStartWork(l, t) || ! tunnelCanSend(t, l, false))
     {
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), buf);
         return;

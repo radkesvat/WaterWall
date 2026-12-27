@@ -1,213 +1,348 @@
 #include "MuxCommon/mux_line.h"
 
-#include "MuxCommon/reactive/retention.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
-/* Do not stop the shared carrier. Close this CID before dispatching its
- * Close control, which can publish new pressure on its siblings. */
-static bool closeChildForLimit(mux_line_t *child, const char *reason, size_t candidate)
+/* This record belongs to a direction, independently of the Mux slot or
+ * its CID. Forwarding to a later hop can grow the charge after both the
+ * Mux endpoint and its parent have retired. */
+struct mux_receive_binding_s
 {
-    tunnel_t   *t       = child->t;
+    mux_receive_binding_t   *prev, *next;
+    mux_receive_group_t     *group;
+    tunnel_budget_observer_t observer;
+    tunnel_feedback_wait_t   wire;
+    mux_line_t              *child; // Only while the CID is live.
+    line_t                  *line;
+    void (*release_slot)(tunnel_t *);
+    local_idle_item_t *idle;
+    size_t             charge;
+    uint64_t           first_attempt;
+    bool               upstream;
+    bool               awaiting_attempt;
+    bool               blocked;
+    bool               notify;
+    bool               refused;
+};
+
+void muxReactiveWorkerCheck(const mux_reactive_worker_t *worker)
+{
+    if (UNLIKELY(worker->bindings || worker->detached_count || worker->blocked_count || worker->blocked_charge))
+    {
+        LOGF("Mux: outstanding receive bindings after worker drain");
+        abortProgramNow(1);
+    }
+    bufferbudgetAssertEmpty(&worker->detached);
+}
+
+static bool updateBinding(void *userdata, size_t charge, bool parked)
+{
+    mux_receive_binding_t *binding = userdata;
+    mux_receive_group_t   *group   = binding->group;
+    const size_t           old     = binding->charge;
+    if (group->detached)
+    {
+        mux_reactive_worker_t *worker = group->worker;
+        const mux_limits_t    *limits = group->limits;
+        const size_t           count  = worker->blocked_count - binding->blocked;
+        const size_t           used   = worker->blocked_charge - (binding->blocked ? old : 0);
+        // Refusal stops new admission. Charge releases must always succeed.
+        if (binding->refused)
+            parked = false;
+        if (parked &&
+            ((limits->detached_child_limit && muxQueueChargeWouldReachLimit(count, 1, limits->detached_child_limit)) ||
+             (limits->detached_buffer_limit &&
+              muxQueueChargeWouldReachLimit(used, charge, limits->detached_buffer_limit)) ||
+             charge > SIZE_MAX - used))
+        {
+            binding->refused = true;
+            return false;
+        }
+        if (charge > old && ! muxMemoryAcquire(group->memory, charge - old))
+        {
+            binding->refused = true;
+            return false;
+        }
+        if (charge < old)
+            muxMemoryRelease(group->memory, old - charge);
+        binding->blocked       = parked;
+        worker->blocked_count  = count + parked;
+        worker->blocked_charge = used + (parked ? charge : 0);
+    }
+    binding->charge = charge;
+    return true;
+}
+
+static void releaseBinding(void *userdata)
+{
+    mux_receive_binding_t *binding = userdata;
+    mux_receive_group_t   *group   = binding->group;
+    assert(! binding->child && ! binding->charge && ! binding->blocked && ! tunnelFeedbackPending(&binding->wire));
+    if (binding->prev)
+        binding->prev->next = binding->next;
+    else
+        group->head = binding->next;
+    if (binding->next)
+        binding->next->prev = binding->prev;
+    if (binding->idle && UNLIKELY(! localidletableRemoveIdleItem(binding->idle->table, binding->idle)))
+    {
+        LOGF("MuxServer: lost a live service idle item after CID retirement");
+        abortProgramNow(1);
+    }
+    if (binding->release_slot)
+        binding->release_slot(group->owner);
+    --group->worker->bindings;
+    if (group->detached)
+    {
+        --group->worker->detached_count;
+        if (! group->head)
+        {
+            bufferbudgetAssertEmpty(&group->budget);
+            memoryFree(group);
+        }
+    }
+    memoryFree(binding);
+}
+
+static void decideWirePressure(void *userdata)
+{
+    mux_receive_binding_t *binding  = userdata;
+    mux_line_t            *child    = binding->child;
+    mux_line_t            *parent   = child->parent;
+    tunnel_t              *t        = child->t;
+    const bool             upstream = binding->upstream;
+    if (child->close_state != kMuxChildCloseOpen || ! muxParentActive(t, parent->l))
+        return;
+
+    const bool parked = linePayloadParked(child->l, upstream);
+    muxReactiveRevisit(child, upstream);
+    // Finish can wait behind a writer held by the peer. Once the local
+    // reader leaves, its wire Pause must no longer hold the peer's reply.
+    const bool departed = tunnelOutputSealed(t, child->l, upstream);
+    if (! child->open_frame_submitted || (! departed && ! tunnelCanSend(t, child->l, upstream)))
+        return;
+
+    const size_t threshold = binding->group->limits->child_buffer_resume_threshold;
+    const size_t bytes     = lineQueuedCost(child->l, upstream).bytes;
+    const bool   high      = threshold && bytes >= threshold;
+    const bool   pause     = ! departed && (child->paused || high);
+    if (! high || parked || linePayloadAttempts(child->l, upstream) != binding->first_attempt)
+        binding->awaiting_attempt = false;
+
+    if (pause == child->flow_paused_sent)
+        return;
+    if (pause)
+    {
+        // A fresh cross-line handoff can go straight through. Give it
+        // one turn. Further arrivals must not restart this observation.
+        if (! child->paused && binding->awaiting_attempt)
+            return;
+        if (child->pressure)
+            muxPressureRequest(
+                &parent->parent_state->pressure, &child->pressure->child, child->pressure->decoded, true);
+    }
+    else if (! departed && (parked || (! threshold && lineQueuedPayloadCount(child->l, upstream)) ||
+                            tunnelPressurePending(t, child->l, upstream)))
+        return;
+    discard muxSendControlFrame(
+        t, parent->l, parent, child->l, child->connection_id, pause ? kMuxFlagFlowPause : kMuxFlagFlowResume);
+}
+
+void muxReactiveObserve(mux_line_t *child)
+{
+    mux_receive_binding_t *binding = child->binding;
+    if (! binding || child->close_state != kMuxChildCloseOpen || ! lineCanStartWork(child->l, child->t))
+        return;
+    mux_parent_state_t *state     = child->parent->parent_state;
+    const bool          upstream  = binding->upstream;
+    const size_t        threshold = state->limits->child_buffer_resume_threshold;
+    if (child->pressure)
+        muxPressureSample(&state->pressure, &child->pressure->child, muxPressureDirection(child->l, upstream));
+    const bool high = threshold && lineQueuedCost(child->l, upstream).bytes >= threshold;
+    // Delivery can fall below the threshold after the pre-attempt
+    // decision has run. A later fresh crossing needs its own baseline
+    // even when the previous traversal needed no further wire decision.
+    if (! high)
+        binding->awaiting_attempt = false;
+    else if (! binding->awaiting_attempt && ! child->flow_paused_sent)
+    {
+        binding->first_attempt    = linePayloadAttempts(child->l, upstream);
+        binding->awaiting_attempt = ! linePayloadParked(child->l, upstream);
+    }
+    if (! high && ! child->flow_paused_sent && ! child->paused &&
+        (! state->reading_frame || state->read_frame.cid != child->connection_id))
+        return;
+    if (! tunnelFeedbackPending(&binding->wire) &&
+        ! tunnelDecide(
+            child->t, child->l, upstream, kTunnelDecisionReady, false, &binding->wire, decideWirePressure, binding))
+        return; // Closing or quiescing. No wire feedback is needed.
+}
+
+static void bindingChanged(void *userdata)
+{
+    mux_receive_binding_t *binding = userdata;
+    if (binding->child)
+        muxReactiveObserve(binding->child);
+}
+
+void muxReactiveSignal(mux_line_t *child, bool paused)
+{
+    child->paused = paused;
+    muxReactiveObserve(child);
+}
+
+bool muxReactiveBind(mux_line_t *parent, mux_line_t *child)
+{
+    mux_receive_group_t *group    = parent->parent_state->receive;
+    const bool           upstream = ! muxToCarrierUpstream(parent);
+    if (! lineTryRebindBudget(child->t, child->l, upstream, &group->budget, group->limits->child_buffer_limit))
+        return false;
+
+    mux_receive_binding_t *binding = memoryAllocateZero(sizeof(*binding));
+    binding->group                 = group;
+    binding->line                  = child->l;
+    binding->child                 = child;
+    binding->upstream              = upstream;
+    binding->charge                = lineQueuedCost(child->l, upstream).charge;
+    binding->next                  = group->head;
+    if (group->head)
+        group->head->prev = binding;
+    group->head = binding;
+    ++group->worker->bindings;
+    child->binding    = binding;
+    binding->observer = (tunnel_budget_observer_t) {
+        .context = binding,
+        .update  = updateBinding,
+        .changed = bindingChanged,
+        .release = releaseBinding,
+    };
+    lineObserveBudget(child->t, child->l, upstream, &binding->observer);
+    return true;
+}
+
+/* A service can remain in WW after CID retirement, for instance with an
+ * earlier Payload parked behind a socket write. Keep its existing idle
+ * deadline and node reservation independent of the retired Mux slot. */
+static void expireService(local_idle_item_t *item)
+{
+    mux_receive_binding_t *binding = item->userdata;
+    assert(binding->idle == item && ! binding->child);
+    binding->idle = NULL;
+    if (item->table && UNLIKELY(! localidletableRemoveIdleItem(item->table, item)))
+    {
+        LOGF("MuxServer: failed to remove an expired service idle item");
+        abortProgramNow(1);
+    }
+    tunnelFailLine(binding->group->owner, binding->line);
+}
+
+void muxReactiveUnlink(mux_line_t *child)
+{
+    mux_receive_binding_t *binding = child->binding;
+    if (child->child_slot_reserved)
+    {
+        assert(child->role->release_slot);
+        binding->release_slot      = child->role->release_slot;
+        child->child_slot_reserved = false;
+        if (child->child_idle_item)
+        {
+            binding->idle           = child->child_idle_item;
+            child->child_idle_item  = NULL;
+            binding->idle->userdata = binding;
+            binding->idle->cb       = expireService;
+        }
+    }
+    binding->child = NULL;
+    child->binding = NULL;
+    tunnelCancelFeedback(&binding->wire);
+    muxCancelWait(&child->release);
+    muxReactiveForgetWriter(child);
+}
+
+static void endChild(tunnel_t *t, line_t *line, bool writer_upstream)
+{
+    // A departed peer no longer accepts reverse traffic. Its decoded
+    // input remains ordered and charged through the last forward hop.
+    tunnelDiscardInput(t, line, writer_upstream);
+    if (tunnelFinishIsDeferred(t, line))
+        tunnelFailLine(t, line);
+    else
+        tunnelCloseFrom(t, line);
+}
+
+void muxReactiveCloseChild(mux_line_t *child)
+{
     mux_line_t *parent  = child->parent;
     line_t     *carrier = parent->l;
-    LOGW("Mux: closing child cid %u because %s "
-         "(child-retained-charge=%zu candidate-retained-charge=%zu parent-child-charge=%zu)",
-         child->connection_id,
-         reason,
-         bufferqueueGetCharge(&child->pending_child_data),
-         candidate,
-         bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge);
-    lineRef(carrier);
-    child->role->close(t, child->l);
-    const bool alive = muxOutputParent(t, carrier) != NULL;
-    lineUnref(carrier);
-    return alive;
+    tunnel_t   *t       = child->t;
+    child->close_state  = kMuxChildClosePeerDraining;
+    muxLeaveConnection(child);
+    endChild(t, child->l, muxToCarrierUpstream(parent));
+    muxReactiveWakeWriter(parent);
+    if (muxParentActive(t, carrier) && ! parent->children_count && parent->role->idle)
+        parent->role->idle(t, carrier);
 }
 
-static mux_line_t *largestQueue(mux_line_t *parent)
+void muxReactiveDetachParent(mux_line_t *parent)
 {
-    mux_line_t *largest = NULL;
-    size_t      maximum = 0;
-    for (mux_line_t *child = parent->child_next; child; child = child->child_next)
+    mux_parent_state_t    *state  = parent->parent_state;
+    mux_receive_group_t   *group  = state->receive;
+    mux_reactive_worker_t *worker = group->worker;
+    // Forced loss skips the parser's orderly end-of-input check.
+    // Remember the live recipient of a Data suffix that cannot arrive.
+    // Its binding must still transfer before any sibling can run.
+    mux_receive_binding_t *truncated = NULL;
+    muxReactiveReleaseInput(state);
+
+    // Every routing link and writer hold must be gone before settlement
+    // can expose a sibling. A retired CID can still have a live binding.
+    while (parent->child_next)
     {
-        const size_t charge = bufferqueueGetCharge(&child->pending_child_data);
-        if (charge && charge >= maximum) // Replace on ties to choose the oldest.
-        {
-            largest = child;
-            maximum = charge;
-        }
+        mux_line_t *child = parent->child_next;
+        if (muxReactiveHasPendingData(child))
+            truncated = child->binding;
+        child->binding->notify = true;
+        child->close_state     = kMuxChildCloseLocalPending;
+        muxLeaveConnection(child);
     }
-    return largest;
-}
-
-static size_t receiveCharge(const mux_parent_state_t *state)
-{
-    return bufferbudgetGetUsage(&state->child_queue_budget).charge;
-}
-
-/* Enforce after processing ready bytes and complete controls. A callback
- * can detach the victim or its siblings, retire the carrier or quiesce. */
-bool muxEnforceParentReceiveLimit(tunnel_t *t, line_t *carrier)
-{
-    mux_line_t         *parent = lineGetState(carrier, t);
-    mux_parent_state_t *state  = parent->parent_state;
-    const size_t        limit  = state->limits->parent_buffer_limit;
-    if (state->receive_depth || state->receive_enforcing ||
-        ! muxParentReceiveOverLimit(receiveCharge(state), state->read_stream, limit))
-        return true;
-
-    lineRef(carrier);
-    state->receive_enforcing = true;
-    while (muxParentReceiveOverLimit(receiveCharge(state), state->read_stream, limit))
+    state->receive = NULL;
+    splicestreamDestroy(state->read_stream);
+    state->read_stream = NULL;
+    const size_t held  = muxMemoryDetachQueues(group->memory, &state->memory_charge, &group->budget);
+    if (group->memory->limit)
     {
-        discard splicestreamCompact(state->read_stream);
-        if (! muxParentReceiveOverLimit(receiveCharge(state), state->read_stream, limit))
-            break;
-        size_t      before = SIZE_MAX;
-        discard     muxTryParentReceiveCharge(receiveCharge(state), state->read_stream, &before);
-        mux_line_t *victim = largestQueue(parent);
-        if (! victim)
-        {
-            LOGW("Mux: incoming assembly cannot fit parent receive limit (incoming=%zu children=%zu limit=%zu)",
-                 splicestreamCharge(state->read_stream),
-                 receiveCharge(state),
-                 limit);
-            parent->role->loss(t, carrier, true);
-            lineUnref(carrier);
-            return false;
-        }
-        if (! closeChildForLimit(victim, "parent receive queue capacity reached its limit", 0))
-        {
-            lineUnref(carrier);
-            return false;
-        }
-        if (state->deferred->quiesced)
-        {
-            state->receive_enforcing = false;
-            lineUnref(carrier);
-            return false;
-        }
-        size_t after;
-        if (! muxTryParentReceiveCharge(receiveCharge(state), state->read_stream, &after) || after >= before)
-        {
-            LOGW("Mux: parent receive pressure cleanup made no progress (limit=%zu)", limit);
-            parent->role->loss(t, carrier, true);
-            lineUnref(carrier);
-            return false;
-        }
+        // Close requests can themselves add a charged receive record.
+        // Return only unused receive capacity now. The writer remains
+        // covered until its FIFO has been destroyed.
+        assert(held <= group->limits->parent_buffer_limit);
+        const uint64_t unused = group->limits->parent_buffer_limit - held;
+        state->memory_charge -= unused;
+        muxMemoryRelease(group->memory, unused);
     }
-    state->receive_enforcing = false;
-    lineUnref(carrier);
-    return true;
-}
-
-static void childReady(void *userdata)
-{
-    mux_line_t *child = userdata;
-    muxCancelWait(&child->handoff);
-    if (lineCanStartWork(child->l, child->t))
-        child->role->defer(child->t, child);
-}
-
-/* Ordinary queued feedback clears at a worker boundary. A parked
- * delivery waits for its own direction, without polling the worker or
- * blocking replies, other CIDs or the carrier's control frames. */
-static bool waitForChild(mux_line_t *child)
-{
-    if (child->paused || child->deferred_close.line || child->handoff)
-        return true;
-
-    line_t    *line     = child->l;
-    const bool upstream = child->role->orientation == kMuxChildrenTowardNext;
-    if (! tunnelDispatchHasRunnableEntries(line))
+    if (! group->head)
     {
-        if (tunnelPayloadPending(line, upstream))
-        {
-            child->handoff = memoryAllocateZero(sizeof(*child->handoff));
-            if (! tunnelAfterPayload(line, upstream, child->handoff, childReady, child))
-                muxCancelWait(&child->handoff); // The inventory still owns shutdown.
-            return true;
-        }
-        if (! bufferqueueGetEntryCount(&child->pending_child_data) || tunnelDispatchCanStartBatch(line))
-            return false;
+        bufferbudgetAssertEmpty(&group->budget);
+        memoryFree(group);
+        return;
     }
-    child->role->defer(child->t, child);
-    return true;
-}
 
-bool muxQueueChildPayload(mux_line_t *child, sbuf_t *buf)
-{
-    assert(child->close_state == kMuxChildCloseOpen && child->parent);
-    tunnel_t           *t       = child->t;
-    mux_line_t         *parent  = child->parent;
-    line_t             *carrier = parent->l;
-    mux_parent_state_t *state   = parent->parent_state;
-    buffer_queue_t     *queue   = &child->pending_child_data;
-    buf                         = muxPrepareQueuedPayload(lineGetBufferPool(carrier), buf);
-    const size_t cost           = sbufGetQueueCharge(buf);
-    const bool   full =
-        muxQueueChargeWouldReachLimit(bufferqueueGetCharge(queue), cost, state->limits->child_buffer_limit);
-    if (UNLIKELY(full || ! bufferqueueTryPushBack(queue, &buf)))
+    group->detached = true;
+    for (mux_receive_binding_t *binding = group->head; binding; binding = binding->next)
     {
-        lineReuseBuffer(carrier, buf);
-        return closeChildForLimit(child,
-                                  full ? "another retained queue entry would reach its child limit"
-                                       : "another retained queue entry cannot fit the parent budget",
-                                  cost);
+        ++worker->detached_count;
+        // A refusal leaves this direction charged to the old budget.
+        // Its independent record survives until WW cancels the last byte.
+        if (! lineTryRebindBudget(
+                parent->t, binding->line, binding->upstream, &worker->detached, group->limits->child_buffer_limit) ||
+            ! updateBinding(binding, binding->charge, linePayloadParked(binding->line, binding->upstream)))
+            binding->refused = true;
     }
-    if (child->pressure)
-        muxPressureQueue(&state->pressure, &child->pressure->child, queue);
-
-    if (! waitForChild(child))
-        child->role->defer(t, child);
-    if (! child->paused && ! child->flow_paused_sent &&
-        bufferqueueGetLength(queue) >= state->limits->child_buffer_resume_threshold)
+    for (mux_receive_binding_t *binding = group->head, *next; binding; binding = next)
     {
-        if (! muxReactiveSendPause(t, carrier, parent, child->l, child))
-            return muxParentActive(t, carrier);
+        next = binding->next;
+        if (binding == truncated || binding->refused || state->deferred->quiesced)
+            tunnelFailLine(parent->t, binding->line);
+        else if (binding->notify)
+            endChild(parent->t, binding->line, ! binding->upstream);
     }
-    return muxEnforceParentReceiveLimit(t, carrier);
-}
-
-/* A nonempty drain runs only on the deferred owner turn. Pressure and
- * close from this child must wait for that callback to return. */
-mux_child_drain_result_t muxDrainChild(mux_line_t *child, mux_memory_budget_t *detached)
-{
-    assert((child->parent == NULL) == (detached != NULL));
-    if (waitForChild(child))
-        return kMuxChildDrainBlocked;
-
-    buffer_queue_t *queue   = &child->pending_child_data;
-    size_t          bytes   = 0;
-    unsigned        entries = 0;
-    do
-    {
-        if (bufferqueueGetEntryCount(queue))
-        {
-            if (muxTurnFull(bytes, entries))
-            {
-                child->role->defer(child->t, child);
-                return kMuxChildDrainBlocked;
-            }
-            sbuf_t *buf = detached ? muxDetachedQueuePop(detached, queue) : bufferqueuePopFront(queue);
-            ++entries;
-            bytes += sbufGetLength(buf);
-            muxHandoff(child->t, child->l, child->role->orientation == kMuxChildrenTowardNext, buf);
-            if (waitForChild(child))
-                return kMuxChildDrainBlocked;
-        }
-
-        /* Check again even after the last write. FlowResume itself can
-         * publish another Pause before the following child handoff. */
-        if (child->close_state == kMuxChildCloseOpen && child->flow_paused_sent &&
-            bufferqueueGetLength(queue) < child->parent->parent_state->limits->child_buffer_resume_threshold)
-        {
-            if (! muxSendControlFrame(
-                    child->t, child->parent->l, child->parent, child->l, child->connection_id, kMuxFlagFlowResume))
-                return kMuxChildDrainParentGone;
-            if (waitForChild(child))
-                return kMuxChildDrainBlocked;
-        }
-    } while (bufferqueueGetEntryCount(queue));
-    return kMuxChildDrainReadyToFinish;
 }

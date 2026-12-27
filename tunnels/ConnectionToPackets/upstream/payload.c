@@ -48,8 +48,12 @@ void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (UNLIKELY(ctpTunnelIsStopping(t)))
     {
-        // The source can still deliver its final batch after network detach.
+        // A final batch can arrive after this node stopped. Do not report
+        // successful completion of a stream whose accepted bytes were lost.
+        const bool required = ls->kind == kCtpLineKindTcp && sbufGetLength(buf) != 0;
         lineReuseBuffer(l, buf);
+        if (required)
+            tunnelFailLine(t, l);
         return;
     }
 
@@ -86,7 +90,7 @@ void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  bufferqueueGetEntryCount(&ls->pending_queue),
                  (unsigned) kCtpMaxPendingEntries);
         }
-        ctpCloseLineTowardPrevWithoutDrain(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
@@ -107,7 +111,7 @@ void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  incoming_bytes,
                  bufferqueueGetEntryCount(&ls->pending_queue));
         }
-        ctpCloseLineTowardPrevWithoutDrain(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
@@ -129,7 +133,7 @@ void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(flushed == kCtpFlushTerminal))
     {
         LOGD("ConnectionToPackets: lwIP refused this flow's payload for good, closing it");
-        ctpCloseLineTowardPrev(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 

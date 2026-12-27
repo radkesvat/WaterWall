@@ -1,11 +1,14 @@
 #include "internal.h"
 #include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 
 void vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
 {
     vlessserver_lstate_t *remote   = lineGetState(remote_l, t);
     line_t               *client_l = remote->client_line;
-    if (client_l == NULL || ! lineCanStartWork(client_l, t))
+    /* WW withdraws a delivered Pause as the edge seals. Keep the
+     * carrier hold until cleanup removes the retired association. */
+    if (client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t) || ! tunnelCanSend(t, remote_l, true))
         return;
     vlessserver_lstate_t *client = lineGetState(client_l, t);
     if (client->udp_remote_line != remote_l)
@@ -17,7 +20,7 @@ void vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
 static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, vlessserver_lstate_t *client_ls)
 {
     if (client_ls->udp_remote_line != NULL)
-        return lineCanStartWork(client_ls->udp_remote_line, t) ? client_ls->udp_remote_line : NULL;
+        return client_ls->udp_remote_line;
 
     assert(addresscontextHasPort(&client_ls->udp_target));
 
@@ -34,11 +37,10 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     lineCopyIngressContext(remote_l, client_l);
     vlessserverApplyDestinationContext(remote_l, &client_ls->udp_target, true);
     client_ls->udp_remote_line = remote_l;
-    /* A fresh backend owns the line. Even during an independent wake,
-     * backend feedback cannot reenter the client or detach this link.
-     * Submit permission and datagrams behind the selected Init. */
+    /* A protected carrier turn publishes the association before Init.
+     * Submit permission and datagrams behind that selected Init. */
     tunnelNextUpstreamInit(t, remote_l);
-    if (client_ls->response_paused)
+    if (client_ls->response_paused && tunnelCanSend(t, client_l, false))
         tunnelNextUpstreamPause(t, remote_l);
     return remote_l;
 }
@@ -48,16 +50,18 @@ bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
     addresscontextCopy(&ls->udp_target, target);
     ls->phase = kVlessServerPhaseUdp;
 
-    if (UNLIKELY(vlessserverGetOrCreateUdpRemoteLine(t, l, ls) == NULL))
-    {
-        vlessserverCloseLineBidirectional(t, l);
-        return false;
-    }
+    discard vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
     return true;
 }
 
 /* Yield between batches of datagrams. Receiver Pause still applies to every new
  * backend, including one recreated for the suffix on a later turn. */
+static void resumeParser(void *userdata)
+{
+    vlessserver_lstate_t *ls = userdata;
+    discard               vlessserverDrainUdpPackets(ls->tunnel, ls->line, ls);
+}
+
 static void continueInput(void *userdata)
 {
     vlessserver_lstate_t *ls = userdata;
@@ -65,31 +69,43 @@ static void continueInput(void *userdata)
     line_t               *l  = ls->line;
     if (! lineCanStartWork(l, t))
         return;
-    if (tunnelLinkedDeliveryPending(l, ls->udp_remote_line, true))
+    line_t *remote = ls->udp_remote_line;
+    if (remote && tunnelPayloadBatchShouldYield(remote, true, kVlessUdpBurst))
     {
-        if (! tunnelAfterLinkedPayload(l, ls->udp_remote_line, true, &ls->input_ready, continueInput, ls))
-            vlessserverCloseLineBidirectional(t, l);
+        if (! tunnelContinueProducer(t, l, remote, true, kVlessUdpBurst, &ls->input_ready, resumeParser, ls))
+            tunnelFailLine(t, l);
         return;
     }
-    discard vlessserverDrainUdpPackets(t, l, ls);
+    if (! tunnelDecide(t, l, true, kTunnelDecisionReady, false, &ls->input_ready, resumeParser, ls))
+        tunnelFailLine(t, l);
 }
 
 bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
-    const bool independent = tunnelDispatchCanStartBatch(l);
     /* A legal coalesced read can exceed the other line's entire
      * allowance. Yield between whole datagrams as well as by count. */
     const size_t initial   = bufferreaderLength(&ls->reader);
     unsigned remaining = kVlessUdpBurst;
     while (bufferreaderLength(&ls->reader) != 0)
     {
+        /* A sealed peer can still own the previous reply and its Finish.
+         * Leave the next frame unassigned until that exact member detaches. */
+        line_t *old = ls->udp_remote_line;
+        if (old && (! lineCanStartWork(old, t) || ! tunnelCanSend(t, old, true)))
+        {
+            ls->waiting_for_remote = true;
+            if (bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
+                return true;
+            tunnelCloseFrom(t, l);
+            return false;
+        }
         if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
             (ls->udp_remote_line != NULL && tunnelPayloadBatchShouldYield(ls->udp_remote_line, true, kVlessUdpBurst)))
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge) ||
                 ! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
             {
-                vlessserverCloseLineBidirectional(t, l);
+                tunnelCloseFrom(t, l);
                 return false;
             }
             return true;
@@ -99,24 +115,13 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
             {
-                vlessserverCloseLineBidirectional(t, l);
+                tunnelCloseFrom(t, l);
                 return false;
             }
             return true;
         }
         line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
-        if (UNLIKELY(remote_l == NULL))
-        {
-            lineReuseBuffer(l, packet);
-            vlessserverCloseLineBidirectional(t, l);
-            return false;
-        }
         tunnelNextUpstreamPayload(t, remote_l, packet);
-        /* An independent wake can reach a backend immediately. Let a
-         * resulting source close or backend replacement win before
-         * selecting a destination for another datagram. */
-        if (independent && tunnelLinkedDeliveryPending(l, remote_l, true))
-            remaining = 0;
     }
     return true;
 }

@@ -7,7 +7,6 @@ add_library(TcpListener STATIC
                         instance/start.c
                         instance/stop.c
                         common/helpers.c
-                        common/line_state.c
                         downstream/est.c
                         downstream/fin.c
                         downstream/payload.c

@@ -325,15 +325,12 @@ authenticate individual UDP datagrams. Consequently, a peer sharing the expected
 port can race the first packet when the requested source port is zero; stronger per-datagram authentication needs a
 separately designed encapsulation or token protocol.
 
-When the TCP control line closes:
-
-- the dynamic UDP endpoint is closed in `UdpListener`
-- the UDP association is removed immediately from the worker-local map
-- later UDP packets from that sender are rejected
-
-Association state is worker-local and uses an opaque dynamic-endpoint identity.
-It stores copied metadata rather than a usable pointer to the TCP control line,
-and a closing control line removes only its current matching association.
+The worker's association entry stores copied peer metadata and links
+the control line to its exact endpoint generation. Control cleanup
+unregisters this entry before closing the endpoint. Later datagrams
+for that generation are dropped. Unexpected endpoint loss removes
+the matching entry and aborts its control connection even if no UDP
+traffic has arrived. An idle UDP peer can expire independently.
 
 #### UDP payload behavior
 
@@ -365,10 +362,15 @@ released when the control line closes.
 
 #### Finish behavior
 
-The server submits any required failure reply before requesting close.
-A received `Finish` clears the local slot and continues only toward an
-initialized peer. Closing a UDP control line unregisters its association
-and closes its dynamic endpoint. The provider owns the client line.
+On TCP CONNECT, immediate rejection during Init returns one failure
+reply even after Est. No success, banner or request tail follows.
+An open path permits success before Est. A later connection failure
+closes the admitted stream. WaterWall forwards orderly `Finish` only
+toward an initialized peer and invokes cleanup once per participant.
+
+Independent loss of a UDP destination removes only that entry. A
+datagram for a retiring entry is dropped. A later datagram can create
+a replacement after removal. The provider owns the client line.
 The server unlinks all its remote lines before requesting their closure.
 
 ## Implementation details
@@ -378,7 +380,7 @@ This tunnel is written to fit normal Waterwall chain rules:
 - TCP-only service normally starts at `TcpListener`; service with UDP support normally starts at `TcpUdpListener`
 - the next node receives the requested destination and can select or open the outbound path
 - line state is created during `Init`
-- finishes destroy local state before propagating the real Waterwall close
+- WaterWall settles each slot through its registered cleanup callback
 - in authenticated mode, `Socks5Server` creates and inserts its own internal `UserController` between itself and the
   configured next node
 

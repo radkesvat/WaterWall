@@ -82,10 +82,11 @@ for its baseline comparison.
 - Use `--streams 1` or `--streams 4`, `--direction download`, `upload` or
   `both`, and `--splice on` or `off`. Splice eligibility alone cannot prove
   kernel pipe transfers.
-- `--threshold production` uses 128 MiB pause and 4 MiB resume watermarks.
+- `--threshold production` uses the profile's default watermarks. On the
+  `client` profile, Reactive Mux pauses at 4 MiB and resumes at 2 MiB.
   `--threshold reduced` uses 64 KiB pause and 32 KiB resume on both ends.
-  These watermarks govern the Reactive Mux encoded FIFO. Credit Mux validates the tuple
-  and holds individual writers as soon as their data needs staging.
+  Both settings keep the explicit 512 MiB write limit. Credit Mux validates
+  the tuple and uses its own staging and credit rules to pace writers.
 - TCP supports `--rtt-ms 0`, `50`, `100` or `200`. The two directional
   filters on port 27001 add half the requested RTT per traversal without a
   rate cap. Read the actual RTT and both socket limits in `ss.log`.
@@ -121,8 +122,9 @@ for the tested path, policy choices and remaining limits.
 
 These are short Linux loopback measurements on an eight-vCPU KVM guest,
 with the test and sampler pinned to CPUs 5–7. They describe the tested
-workloads. They cannot establish production capacity. Use the runner above
-with `--seconds 10`, a five-second warmup and the default production limits.
+workloads. They cannot establish production capacity. The runs used
+`--seconds 10`, a five-second warmup and 128 MiB Pause and 4 MiB Resume
+thresholds. Keep those settings in mind when comparing these measurements.
 Each row reports medians of three verified pairs in order Reactive then
 Credit, Credit then Reactive, Reactive then Credit. Credit Mux used its
 fixed sender window. Each pair kept socket settings identical. The CPU
@@ -150,7 +152,7 @@ separate when attributing differences to Mux. Neither small timing differences
 nor these short measurements establish a general performance advantage.
 
 The separate [pressure probe](../../cases/mux_parent_pressure_probe/README.md#read-the-measurements)
-used 2,000 children and four active streams with production limits, fixed
+used 2,000 children and four active streams with those same thresholds, fixed
 RX and splice off. Each protocol ran three healthy and three stalled
 seven-second trials. Both downloads stopped reading for five seconds
 while uploads and quiet echo children continued.

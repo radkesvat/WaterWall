@@ -119,7 +119,7 @@ bool wireguardserverReserveFreshIngress(server_t *state);
 bool wireguardserverIngressAvailable(ingress_t *ingress, bool require_writable);
 void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line);
 void wireguardserverRetryOrphanCloses(server_t *state);
-void wireguardserverDetachIngress(tunnel_t *t, line_t *line);
+void wireguardserverDetachIngress(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void wireguardserverSetBindingIngress(binding_t *binding, ingress_t *ingress);
 
 /* Peer identity, route ownership, and authorization. */

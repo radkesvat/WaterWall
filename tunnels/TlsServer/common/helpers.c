@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 #include <openssl/err.h>
 
@@ -186,7 +187,7 @@ static void tlsserverHandshakeDeadlineTimerCallback(wtimer_t *timer)
            ls->ssl != NULL && ls->line != NULL && ls->tunnel != NULL && lineIsAlive(ls->line));
 
     ls->handshake_deadline_timer = NULL;
-    if (! lineCanStartWork(ls->line, ls->tunnel))
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
         return;
 
     const tlsserver_tstate_t *ts = tunnelGetState(ls->tunnel);

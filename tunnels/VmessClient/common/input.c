@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 
 static sbuf_t *receiveHead(vmessclient_lstate_t *ls)
 {
@@ -71,22 +72,31 @@ static int readResponse(vmessclient_lstate_t *ls)
     return 1;
 }
 
-/* Large wire reads yield between UDP batches so other work can run.
- * Keep the unparsed suffix and its original reservation on the carrier.
- * Recheck both slots when the wake runs. A downstream handoff to the
- * UDP application cannot reenter the carrier or deliver reverse Finish
- * until this callback returns. Direct TCP runs in its own flow frame. */
-static void continueInput(void *owner)
+/* Keep the unparsed suffix and its original reservation on the
+ * carrier. A later turn can use free capacity on the linked application
+ * even if unrelated control traffic or replies are still queued. */
+static void resumeInput(void *userdata)
 {
-    vmessclient_lstate_t *ls = owner;
-    line_t               *l  = ls->line;
-    tunnel_t             *t  = ls->tunnel;
-    if (! lineCanStartWork(l, t) || ls->phase == kVmessClientPhaseClosed || ! lineCanStartWork(ls->application_line, t))
+    vmessclient_lstate_t *ls = userdata;
+    if (ls->application_line && lineCanStartWork(ls->application_line, ls->tunnel))
+        vmessclientReceive(ls->tunnel, ls->line);
+}
+
+static void continueInput(void *userdata)
+{
+    vmessclient_lstate_t *ls          = userdata;
+    line_t               *l           = ls->line;
+    tunnel_t             *t           = ls->tunnel;
+    line_t               *application = ls->application_line;
+    if (! tunnelDispatchAdmitCallback(l, t) || ! application || ! tunnelDispatchAdmitCallback(application, t))
         return;
-    if (! tunnelLinkedDeliveryPending(l, ls->application_line, false))
-        vmessclientReceive(t, l);
-    else if (! tunnelAfterLinkedPayload(l, ls->application_line, false, &ls->input_ready, continueInput, ls))
-        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+    if (tunnelPayloadBatchShouldYield(application, false, kVmessClientUdpBurst))
+    {
+        if (! tunnelContinueProducer(t, l, application, false, kVmessClientUdpBurst, &ls->input_ready, resumeInput, ls))
+            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+        return;
+    }
+    vmessclientReceive(t, l);
 }
 
 static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
@@ -94,8 +104,7 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
     vmessclient_tstate_t      *ts    = tunnelGetState(t);
     const vmess_record_input_t input = {
         .pending = &ls->pending_down, .head = &ls->receive_head, .reservation = &ls->input_reservation};
-    const bool independent = application != l && tunnelDispatchCanStartBatch(l);
-    unsigned remaining = kVmessClientUdpBurst;
+    unsigned   remaining   = kVmessClientUdpBurst;
     size_t     submitted   = 0;
     for (;;)
     {
@@ -173,8 +182,6 @@ static void drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             submitted += sbufGetLength(out);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
             tunnelPrevDownstreamPayload(t, application, out);
-            if (independent && tunnelLinkedDeliveryPending(l, application, false))
-                remaining = 0;
         }
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ts->counter_policy == kVmessCounterStrict &&
             ls->input_crypto.counter > UINT16_MAX)

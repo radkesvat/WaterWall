@@ -4,8 +4,3 @@ void bgp4serverLinestateInitialize(bgp4server_lstate_t *ls, line_t *l, bool spli
 {
     bgpStreamInitialize(ls, l, false, splice_output);
 }
-
-void bgp4serverLinestateDestroy(bgp4server_lstate_t *ls)
-{
-    bgpStreamDestroy(ls);
-}

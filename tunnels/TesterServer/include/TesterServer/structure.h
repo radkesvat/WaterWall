@@ -104,7 +104,7 @@ void testerserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void     testerserverLinestateInitialize(testerserver_lstate_t *ls, buffer_pool_t *pool);
 void     testerserverLinestateDestroy(testerserver_lstate_t *ls);
-void     testerserverReportFailure(line_t *l, const char *reason);
+void     testerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void     testerserverFail(tunnel_t *t, line_t *l, const char *reason);
 uint8_t  testerserverGetChunkCount(tunnel_t *t);
 uint32_t testerserverGetChunkSize(tunnel_t *t, uint8_t index);

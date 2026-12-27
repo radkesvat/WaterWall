@@ -28,6 +28,12 @@ void vmessserverTunnelUpstreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
+    if (ls->packetaddr)
+    {
+        vmessserverSchedulePacketReplies(ls);
+        return;
+    }
+
     if (bufferqueueGetEntryCount(&ls->pending_down) != 0 && ! vmessserverDrainResponse(t, l, false))
     {
         return;

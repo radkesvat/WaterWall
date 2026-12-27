@@ -57,9 +57,8 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     assert(lineIsOnCurrentWorker(l));
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(l, t);
-    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(l)]) || parent->parent_finishing ||
-        parent->selection_retired)
-        return true;
+    if (! muxParentActive(t, l) || parent->selection_retired)
+        return false;
     muxclient_parent_state_t *state = parent->parent_state;
     assert(state != NULL && state->transport_established);
     const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
@@ -69,7 +68,8 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
      * starting a reply deadline. */
     if ((state->credit != NULL && ! muxCreditReady(state->credit)) || state->output.transport_paused ||
         muxParentOutputBusy(&state->output) || ! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) ||
-        bufferqueueGetEntryCount(&state->output.pending) != 0)
+        bufferqueueGetEntryCount(&state->output.pending) != 0 ||
+        (! state->credit && tunnelNeighborPayloadBlocked(t, l, true)))
         return true;
 
     sbuf_t *buf = muxControlFrame(t, l, ++state->ping_token, kMuxFlagPing, false);
@@ -106,8 +106,14 @@ static void muxclientPingExpired(local_idle_item_t *item)
     /* Only this exact line needs a reference. Reentrant sibling removal takes
      * that sibling out of the table before the heap visits it. */
     lineRef(l);
-    if (muxclientProbeParent(t, l))
+    // A write can seal the carrier immediately and leave cleanup queued.
+    // The expiring item cannot remain published through that gap.
+    parent->parent_state->ping_item = NULL;
+    if (muxclientProbeParent(t, l) && muxParentActive(t, l) && ! parent->selection_retired)
+    {
+        parent->parent_state->ping_item = item;
         muxclientRearmPing(parent);
+    }
     lineUnref(l);
 }
 
@@ -159,7 +165,7 @@ void muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent)
     muxclient_worker_state_t *worker = &ts->worker_states[lineGetWID(parent->l)];
     muxclient_parent_state_t *state  = parent->parent_state;
     assert(state->transport_established && state->ping_item == NULL);
-    if (! ts->keepalive || muxclientAdmissionClosedOnWorker(worker) || parent->selection_retired)
+    if (! ts->keepalive || ! muxParentActive(t, parent->l) || parent->selection_retired)
         return;
     wloop_t       *loop = getWorkerLoop(lineGetWID(parent->l));
     const uint64_t now  = wloopNowMonotonicMS(loop);

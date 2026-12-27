@@ -14,7 +14,7 @@ void httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     if (n > kHpcDeliveryLimit)
     {
         lineReuseBuffer(l, b);
-        hpcClose(t, l);
+        tunnelFailLine(t, l);
         return;
     }
     ls->progress_at = hpcNow(l);
@@ -24,7 +24,7 @@ void httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         if (ts->upload == kHpcBodyNone || (ts->upload == kHpcBodyFixed && n > ls->upload_remaining))
         {
             lineReuseBuffer(l, b);
-            hpcClose(t, l);
+            tunnelFailLine(t, l);
             return;
         }
         if (ts->upload == kHpcBodyFixed)
@@ -34,10 +34,10 @@ void httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
             char prefix[kHpcRequiredPaddingLeft + 1];
             int  count = stringNPrintf(prefix, sizeof(prefix), "%x\r\n", (unsigned) n);
             assert(count > 0 && count <= kHpcRequiredPaddingLeft);
-            if (sbufGetHeadroom(b) < (unsigned) count)
+            if (sbufGetHeadroom(b) < (unsigned) count || tunnelGetNode(t)->required_padding_left < (unsigned) count)
             {
                 lineReuseBuffer(l, b);
-                hpcClose(t, l);
+                tunnelFailLine(t, l);
                 return;
             }
             suffix = hpcBuffer(l, 2);

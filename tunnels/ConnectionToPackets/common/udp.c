@@ -248,6 +248,13 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
         return;
     }
 
+    // A packet can arrive before the dispatcher withdraws a Pause on a closing line.
+    if (! tunnelDispatchAdmitCallback(l, ls->tunnel) || ! tunnelCanSend(ls->tunnel, l, false))
+    {
+        pbuf_free(p);
+        return;
+    }
+
     if (ls->read_paused)
     {
         // Version 1 backpressure for UDP is intentionally lossy: queueing here
@@ -264,15 +271,8 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
     pbuf_copy_partial(p, sbufGetMutablePtr(buf), p->tot_len, 0);
     pbuf_free(p);
 
-    if (lineCanStartWork(l, ls->tunnel))
-    {
-        /* UDP is intentionally lossy when the worker queue refuses admission. */
-        const line_task_submit_result_e result =
-            lineScheduleRoutedTaskWithBuf(l, ctpDeliverPayloadTask, 0, ls->tunnel, buf, NULL);
-        discard result;
-    }
-    else
-    {
-        lineReuseBuffer(l, buf);
-    }
+    /* UDP is intentionally lossy when the worker queue refuses admission. */
+    const line_task_submit_result_e result =
+        lineScheduleRoutedTaskWithBuf(l, ctpDeliverPayloadTask, 0, ls->tunnel, buf, NULL);
+    discard result;
 }

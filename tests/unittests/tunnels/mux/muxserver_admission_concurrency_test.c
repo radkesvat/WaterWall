@@ -5,6 +5,7 @@
  * CTest: waterwall.muxserver_admission_concurrency_unit
  */
 #include "MuxServer/structure.h"
+#include "tunnel_dispatch.h"
 
 #include "fixtures/managed_lines.h"
 #include "test_assert.h"
@@ -252,14 +253,14 @@ static WTHREAD_ROUTINE(admissionRaceMain)
             muxserver_lstate_t *parent_ls = lineGetState(fixture->parents[wid], fixture->mux);
             require(parent_ls->child_next != NULL, "selected race worker had no admitted child to destroy");
             fixture->expected_child_close_cid[wid] = parent_ls->child_next->connection_id;
-            tunnelCloseFrom(fixture->next, parent_ls->child_next->l, NULL);
+            tunnelCloseFrom(fixture->next, parent_ls->child_next->l);
             require(fixture->expected_child_close_cid[wid] == 0,
                     "explicit child destruction did not emit its matching Close");
         }
         else if ((command == kAdmissionRaceCommandDisconnect || command == kAdmissionRaceCommandCleanupAndExit) &&
                  fixture->parents[wid] != NULL)
         {
-            tunnelCloseFrom(fixture->prev, fixture->parents[wid], NULL);
+            tunnelCloseFrom(fixture->prev, fixture->parents[wid]);
             require(fixture->parents[wid] != NULL, "MuxServer reflected a parent Finish");
             fixture->parents[wid] = NULL;
         }
@@ -268,6 +269,8 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         {
             muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
             muxserverTunnelOnWorkerStop(fixture->mux, wid, wwLifecycleProcessShutdown());
+            tunnelDispatchQuiesce(&fixture->workers[wid]);
+            tunnelDispatchDrain(&fixture->workers[wid]);
             require(ts->worker_states[wid].detached_registry.count == 0,
                     "aggregate race retained a detached child during teardown");
             require(ts->worker_states[wid].child_idle_table == NULL,
@@ -294,6 +297,7 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *sett
     GSTATE.flag_initialized      = true;
     GSTATE.workers               = fixture->workers;
     GSTATE.workers_count         = kRaceWorkers;
+    GSTATE.line_close_timeout_ms = 600000;
     GSTATE.shortcut_buffer_pools = fixture->pools;
     GSTATE.shortcut_wios_pools   = fixture->wios_pools;
     GSTATE.shortcut_loops        = fixture->loops;

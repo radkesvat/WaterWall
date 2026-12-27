@@ -18,7 +18,7 @@ void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf
         tunnelNextUpstreamPayload(t, pair->destination_line, buf);
         return;
     }
-    if (pair->handshake != kReverseHandshakeSent)
+    if (! pair->handshake_submitted || reverseclientHandshakeQueued(pair))
     {
         const bool has_input = sbufGetLength(buf) != 0;
         lineReuseBuffer(line, buf);

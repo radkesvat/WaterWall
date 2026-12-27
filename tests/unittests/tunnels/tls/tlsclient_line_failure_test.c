@@ -171,7 +171,7 @@ static void fixtureSetup(tlsclient_fixture_t *fixture)
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
     fixture->tls->fnInitU        = tlsclientTunnelUpstreamInit;
     fixture->tls->fnFinishU      = tlsclientTunnelUpstreamFinish;
-    fixture->tls->fnFinishD      = tlsclientTunnelDownstreamFinish;
+    fixture->tls->onLineCleanup  = tlsclientCleanup;
     tlsclient_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->alpn_wire                = (uint8_t *) (uintptr_t) kAlpnWireH2;
@@ -231,7 +231,7 @@ static void caseRealLineInitFails(tlsclient_injection_t injection, const char *c
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not reach the next tunnel");
     twfRequire(fixture.trace.next_payload_bytes > 0, "the sibling line produced no ClientHello bytes");
 
-    tunnelCloseFrom(fixture.prev, sibling, NULL);
+    tunnelCloseFrom(fixture.prev, sibling);
     twfRequireLineStateZeroed(sibling, fixture.tls, "the sibling line state was not zeroed");
     twfReleaseObservedLine(sibling);
 

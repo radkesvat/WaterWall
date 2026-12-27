@@ -24,7 +24,7 @@ tunnel_t *obfuscatorclientTunnelCreate(node_t *node)
         t->fnInitU   = obfuscatorclientTunnelUpstreamInit;
         t->fnInitD   = tunnelPrevDownstreamInit;
         t->fnEstU    = tunnelNextUpstreamEst;
-        t->fnFinishU = obfuscatorclientTunnelUpstreamFinish;
+        t->onLineCleanup = obfuscatorclientCleanup;
         t->fnFinishD = obfuscatorclientTunnelDownstreamFinish;
     }
 

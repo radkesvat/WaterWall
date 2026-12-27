@@ -6,6 +6,6 @@ void kcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     kcpserver_lstate_t *ls = lineGetState(l, t);
     if (! kcpserverLinestateInitialize(ls, l, t))
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }

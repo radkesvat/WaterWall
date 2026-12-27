@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 #include "net/datagram_peer.h"
@@ -26,7 +27,7 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         line_t *client_l = ls->client_line;
 
-        if (client_l == NULL || ! ls->client_line_ref_held || ! lineCanStartWork(client_l, t))
+        if (client_l == NULL || ! ls->client_line_ref_held || ! tunnelDispatchAdmitCallback(client_l, t))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);

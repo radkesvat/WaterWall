@@ -260,7 +260,10 @@ Pause is per stream line, not global:
 - when every active line is paused, return packets are dropped rather than queued into an unbounded global buffer
 - resume makes the line selectable again, which restores its previous rendezvous winners
 
-Sensitive-mode Pong replies may still be sent on a paused stream line. Sending a Pong does not make that line
+A selected return held behind a blocked receiver keeps its original
+route. It must still match the active source generation when the receiver
+opens. Finish or Abort cancels the writer and parser for that carrier.
+Sensitive-mode Pong replies may cross Pause without making the line
 eligible for ordinary return traffic.
 
 #### Finish behavior
@@ -284,7 +287,9 @@ When `sensitive-mode` is enabled:
 
 - if `StreamToPackets` reconstructs a heartbeat packet (a small IPv4 packet tagged with the reserved experimentation
   protocol number and an all-`0xFF` payload), it treats it as a heartbeat ping instead of a real packet
-- it replies downstream on the same stream line with the matching heartbeat packet carrying an all-`0xDD` payload
+- while the stream accepts replies, it sends a matching packet downstream with an all-`0xDD` payload
+- if the reader closes, it skips obsolete Pongs so packet processing can continue until Finish
+- Finish cancels any packet still awaiting a deferred source check
 - neither the ping nor the pong is forwarded to the packet side
 
 #### Buffering limits

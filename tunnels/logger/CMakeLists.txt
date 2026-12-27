@@ -7,13 +7,11 @@ add_library(LoggerTunnel STATIC
                     common/helpers.c
                     upstream/init.c
                     upstream/est.c
-                    upstream/fin.c
                     upstream/payload.c
                     upstream/pause.c
                     upstream/resume.c
                     downstream/init.c
                     downstream/est.c
-                    downstream/fin.c
                     downstream/payload.c
                     downstream/pause.c
                     downstream/resume.c

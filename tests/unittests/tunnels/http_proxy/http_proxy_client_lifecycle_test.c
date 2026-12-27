@@ -7,6 +7,7 @@
  * waterwall.http_proxy_client_no_splice_unit
  */
 #include "HttpProxyClient/interface.h"
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/splice_inventory.h"
 
@@ -114,7 +115,7 @@ static void sendText(bool down, const char *bytes)
 }
 static void sourceClose(void)
 {
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     settleClient();
 }
 static void previousFinish(tunnel_t *t, line_t *l)
@@ -207,7 +208,7 @@ static void nextResume(tunnel_t *t, line_t *l)
     if (close_next)
     {
         close_next = false;
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     ++resumes[1];
@@ -218,13 +219,14 @@ static void action(tunnel_t *owner, unsigned which)
     {
         /* The busy proxy cannot receive this input inline. The queue
          * refusal must close admission before the next replayed write. */
-        sbuf_t *overflow = bufferpoolGetBestFit(lineGetBufferPool(line), kHpcDeliveryLimit + 1U, 0);
-        sbufSetLength(overflow, kHpcDeliveryLimit + 1U);
+        sbuf_t *overflow = bufferpoolGetBestFit(lineGetBufferPool(line), 8U << 20, 0);
+        sbufSetLength(overflow, 1);
         tunnelNextUpstreamPayload(prev, line, overflow);
         require(! lineCanStartWork(line, proxy), "same-direction refusal left input admission open");
     }
     if (which == 13)
     {
+        tunnelBlockUpstreamPayload(owner, line);
         for (unsigned i = 0; i < 130; ++i)
             tunnelPrevDownstreamEst(owner, line);
         tunnelPrevDownstreamPause(owner, line);
@@ -256,7 +258,7 @@ static void action(tunnel_t *owner, unsigned which)
     if (which == 5)
     {
         if (owner == next)
-            tunnelCloseFrom(next, line, NULL);
+            tunnelCloseFrom(next, line);
         else
         {
             close_next = true;
@@ -285,7 +287,7 @@ static void action(tunnel_t *owner, unsigned which)
         tunnelDownstreamResume(proxy, line);
         tunnelDownstreamEst(proxy, line);
         sendText(true, "ignored");
-        tunnelCloseFrom(next, line, NULL);
+        tunnelCloseFrom(next, line);
     }
 }
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *b)
@@ -359,7 +361,7 @@ static void nextInit(tunnel_t *t, line_t *l)
     if (init_resume)
         tunnelDownstreamResume(proxy, l);
     if (init_finish)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     if (quiesce_in_init)
         httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
     in_init = false;
@@ -378,11 +380,12 @@ static tunnel_t *config(const char *settings)
 }
 static void openLine(const char *settings)
 {
-    node  = (node_t) {.name               = (char *) "client",
-                      .type               = (char *) "HttpProxyClient",
-                      .next               = (char *) "out",
-                      .hash_next          = 1,
-                      .node_settings_json = cJSON_Parse(settings)};
+    node  = (node_t) {.name                  = (char *) "client",
+                      .type                  = (char *) "HttpProxyClient",
+                      .required_padding_left = kHpcRequiredPaddingLeft,
+                      .next                  = (char *) "out",
+                      .hash_next             = 1,
+                      .node_settings_json    = cJSON_Parse(settings)};
     proxy = httpproxyclientTunnelCreate(&node);
     require(proxy != NULL, "create valid client");
     prev             = tunnelCreate(NULL, 0, 0);
@@ -661,11 +664,11 @@ typedef struct
     unsigned entered, delivered, canceled;
 } upload_count_t;
 
-static bool commitUpload(void *userdata)
+static delivery_result_t commitUpload(void *userdata)
 {
     upload_count_t *count = userdata;
     ++count->entered;
-    return true;
+    return kDeliveryAccept;
 }
 
 static void settleUpload(void *userdata, bool delivered)
@@ -694,24 +697,30 @@ static void blockedUpload(void)
         require(! count.entered && ! count.delivered && ! count.canceled && writes == 1 && ls->progress_at == before &&
                     ! tunnelDispatchHasRunnableEntries(line) && tunnelReceiverPayloadPending(proxy, line, true),
                 "blocked input entered the upload handler, moved idle time or caused a retry");
-        if (! outcome)
+        if (! outcome || outcome == 3)
         {
+            if (outcome == 3)
+            {
+                sourceClose();
+                require(! lineCanStartWork(line, prev) && lineCanStartWork(line, proxy) && line->close_item &&
+                            ! lineRunnableEventCount(line) && line->backlog_count == 4 && ! count.canceled,
+                        "source close discarded blocked uploads or left a runnable Finish");
+            }
             sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
             require(count.entered == 3 && count.delivered == 3 && count.canceled == 0 && writes == 3 &&
-                        strstr(sent, "\r\n\r\nonetwo") && ls->progress_at > before,
+                        strstr(sent, "\r\n\r\nonetwo") &&
+                        (! outcome ? ls->progress_at > before : (! lineIsAlive(line) && finishes == 1 && ! resumes[0])),
                     "accepted uploads lost order or did not settle on delivery");
         }
         else
         {
             if (outcome == 1)
                 sendText(true, "HTTP/1.1 407 Denied\r\n\r\n");
-            else if (outcome == 2)
+            else
             {
                 ls->connect_at = hpcNow(line) - 30000;
                 ls->timer->cb((wevent_t *) ls->timer);
             }
-            else
-                sourceClose();
             require(! lineIsAlive(line) && writes == 1 && count.canceled == 3 && ! count.entered && ! count.delivered &&
                         ! tunnelPayloadPending(line, true),
                     "failed CONNECT leaked or delivered a held upload");
@@ -728,7 +737,7 @@ static void acceptAndFinish(void *userdata)
     require(writes == 1 && ((hpc_lstate_t *) lineGetState(line, proxy))->accepted &&
                 tunnelReceiverPayloadPending(proxy, line, true),
             "acceptance replayed uploads inside the owner callback");
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
 }
 
 static void finishReadyUploads(bool block_again)
@@ -745,8 +754,8 @@ static void finishReadyUploads(bool block_again)
     settleClient();
     const char *body = strstr(sent, "\r\n\r\n");
     require(! lineIsAlive(line) && finishes == 1 && ! previous_finishes && ! resumes[0] && body &&
-                ! stringCompare(body + 4, block_again ? "old" : "oldnew"),
-            "source Finish bypassed ready data or delivered the blocked suffix");
+                ! stringCompare(body + 4, "oldnew"),
+            "advisory Pause canceled an earlier admitted upload before ordered Finish");
     closeLine();
 }
 
@@ -760,22 +769,28 @@ static void delayedUploadFeedback(bool cancel)
     const char *reply = "HTTP/1.1 200 OK\r\n\r\n";
     tunnelPrevDownstreamPayload(next, line, input(reply, stringLength(reply)));
     require(lineRunnableEventCount(line) && writes == 2 && source_paused && ! resumes[0],
-            "a second upload crossed the feedback boundary");
+            "a second upload crossed the receiver gate");
     settleClient();
     require(writes == 2 && established == 130 && source_paused && ! resumes[0] &&
-                tunnelReceiverPayloadPending(proxy, line, true) && ! tunnelDispatchHasRunnableEntries(line),
-            "a late Pause failed to block replay without polling");
+                tunnelReceiverPayloadPending(next, line, true) && ! tunnelDispatchHasRunnableEntries(line),
+            "a late Pause or hard block failed to hold the producer without polling");
     sendText(false, "arrival");
     require(writes == 2 && ! tunnelDispatchHasRunnableEntries(line), "new input bypassed the blocked suffix");
     if (cancel)
     {
         sourceClose();
-        require(! lineIsAlive(line) && writes == 2 && finishes == 1 && previous_finishes == 0 &&
-                    ! tunnelPayloadPending(line, true),
-                "source close retained or sent a blocked upload");
+        require(lineIsAlive(line) && ! lineRunnableEventCount(line) && writes == 2 && ! finishes &&
+                    tunnelPayloadPending(line, true),
+                "source close discarded a blocked upload");
+        tunnelUnblockUpstreamPayload(next, line);
+        settleClient();
+        require(! lineIsAlive(line) && writes == 4 && finishes == 1 && ! previous_finishes && ! resumes[0] &&
+                    strstr(sent, "\r\n\r\noldnewarrival"),
+                "source close lost or reordered a blocked upload");
     }
     else
     {
+        tunnelUnblockUpstreamPayload(next, line);
         tunnelPrevDownstreamResume(next, line);
         require(! source_paused && resumes[0] == 1 && writes == 4 && strstr(sent, "\r\n\r\noldnewarrival"),
                 "last feedback hold did not release the ordered uploads and source");
@@ -796,17 +811,20 @@ static void closedAdmission(void)
     line         = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     tunnelNextUpstreamInit(prev, line);
-    require(! lineIsAlive(line) && next_inits == 1 && ! finishes && previous_finishes == 1 && wloopNTimers(loop) == 1,
-            "timer refusal initialized the proxy transport");
+    require(! lineTunnelIsAttached(line, proxy) && next_inits == 1 && ! finishes && ! previous_finishes &&
+                twfComponentTimers(loop) == 1,
+            "late Init entered the proxy transport");
+    tunnelFailLine(prev, line);
     twfReleaseObservedLine(line);
     line = held;
     sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-    require(! lineCanStartWork(line, proxy) && ! wloopNTimers(loop), "refused release retained protocol work");
+    httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
+    require(! twfComponentTimers(loop) && writes == 1, "refused release retained protocol work");
     /* Existing dispatcher inputs settle during the worker's drain. */
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(loop);
     tunnelDispatchDrain(getCurrentWorker());
-    require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 2 &&
+    require(! lineIsAlive(line) && line->aborting && writes == 1 && ! finishes && ! previous_finishes &&
                 ! tunnelPayloadPending(line, true),
             "refused release retained a line or input through drain");
     closeLine();
@@ -863,7 +881,7 @@ static void connectParserRetirement(void)
             require(writes == 3 && strstr(sent, "uploadunsent") && finishes == 1 && ! previous_finishes,
                     "source Finish lost the ready CONNECT suffix");
         if (close == 3)
-            require(writes == 2 && ! strstr(sent, "unsent") && finishes == 1 && previous_finishes == 1,
+            require(writes == 2 && ! strstr(sent, "unsent") && ! finishes && ! previous_finishes && line->aborting,
                     "CONNECT replay continued after inline upload refusal");
         closeLine();
         check_connect_retirement = false;
@@ -875,13 +893,52 @@ static void connectParserRetirement(void)
     hpc_lstate_t *ls = lineGetState(line, proxy);
     ls->progress_at  = hpcNow(line) - 300000;
     ls->timer->cb((wevent_t *) ls->timer);
-    require(! lineIsAlive(line), "accepted CONNECT lost idle timeout");
+    require(! lineIsAlive(line) && ! line->aborting && previous_finishes == 1 && finishes == 1,
+            "accepted CONNECT did not close normally at idle timeout");
     closeLine();
     check_connect_retirement = false;
 }
 
+static void responseEnd(bool idle)
+{
+    testCaseSet(idle ? "proxy response framing at idle timeout" : "proxy response framing at peer EOF");
+    static const struct
+    {
+        const char *response;
+        bool        truncated;
+    } cases[] = {
+        {"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc", true},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabc", true},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Ok: yes\r\n", true},
+        {"HTTP/1.1 200 OK\r\n\r\nabc", false},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        openLine(get_settings);
+        sendText(true, cases[i].response);
+        require(lineIsAlive(line) && ! stringCompare(received, "abc") &&
+                    ! tunnelReceiverPayloadPending(proxy, line, true),
+                "expected an open response with a delivered prefix and no pending upload");
+        if (idle)
+        {
+            hpc_lstate_t *ls = lineGetState(line, proxy);
+            ls->progress_at  = hpcNow(line) - 300000;
+            ls->timer->cb((wevent_t *) ls->timer);
+        }
+        else
+            tunnelCloseFrom(next, line);
+        require(! lineIsAlive(line) && line->aborting == cases[i].truncated &&
+                    previous_finishes == ! cases[i].truncated && finishes == (idle && ! cases[i].truncated),
+                "response framing was ignored at EOF or idle expiry");
+        closeLine();
+    }
+}
+
 static void framing(void)
 {
+    responseEnd(false);
+    responseEnd(true);
+    testCaseSet("proxy response framing");
     const char *response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: "
                            "chunked\r\n\r\n3;x=\"y\"\r\nabc\r\n2\r\nde\r\n0\r\nX-Sum: ok\r\n\r\nTAIL";
     size_t      length   = stringLength(response);
@@ -891,7 +948,8 @@ static void framing(void)
         sendn(true, response, split);
         if (lineIsAlive(line))
             sendn(true, response + split, length - split);
-        require(! lineIsAlive(line) && ! stringCompare(received, "abcde"), "fragmented response/trailer/tail");
+        require(! lineIsAlive(line) && previous_finishes == 1 && ! stringCompare(received, "abcde"),
+                "fragmented response/trailer/tail");
         closeLine();
     }
     const char *bad[] = {"HTTP/1.0 200 OK\r\n\r\n",
@@ -913,7 +971,8 @@ static void framing(void)
     sendText(false, "cdef");
     require(lineIsAlive(line) && strstr(sent, "\r\n\r\nabcdef"), "finite upload closed response direction");
     sendText(true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokTAIL");
-    require(! lineIsAlive(line) && ! stringCompare(received, "ok"), "fixed completion leaked tail");
+    require(! lineIsAlive(line) && previous_finishes == 1 && ! stringCompare(received, "ok"),
+            "fixed completion leaked tail");
     closeLine();
     openLine(fixed_settings);
     unsigned before = writes;
@@ -1174,7 +1233,10 @@ static void additionalBoundaries(void)
     sbufSetLength(b, kHpcDeliveryLimit);
     tunnelUpstreamPayload(entry, line, b);
     sendText(false, "x");
-    require(! lineIsAlive(line), "one-byte upload excess accepted");
+    require(lineIsAlive(line) && writes == 1, "two valid blocked uploads rejected");
+    sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+    require(writes == 3 && sent[sent_length - 1] == 'x' && sent_length > kHpcDeliveryLimit,
+            "valid consecutive uploads lost order or bytes");
     closeLine();
     openLine(get_settings);
     char oversized[9000];
@@ -1205,13 +1267,8 @@ static void additionalBoundaries(void)
     require(writes == before, "truncated fixed upload emitted completion");
     closeLine();
     openLine(connect_settings);
-    tunnelCloseFrom(next, line, NULL);
+    tunnelCloseFrom(next, line);
     require(! lineIsAlive(line) && ! finishes, "response truncation reflected");
-    closeLine();
-    openLine(get_settings);
-    sendText(true, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc");
-    tunnelCloseFrom(next, line, NULL);
-    require(! lineIsAlive(line) && ! finishes, "truncated body reflected");
     closeLine();
     /* Real pipe materialization must exceed the deliberately tiny pool tiers. */
 #if WW_HAVE_SPLICE
@@ -1253,25 +1310,11 @@ static void additionalBoundaries(void)
     }
 }
 
+#include "http_proxy_client_queue.h"
+
 static void limitsAndTimers(void)
 {
     testCaseSet("proxy upload limits and deadlines");
-    openLine(connect_settings);
-    const size_t charge   = 2048;
-    const size_t admitted = (8U << 20) / charge;
-    for (size_t i = 0; i < admitted; ++i)
-    {
-        sbuf_t *small = hpcBuffer(line, charge - 128);
-        require(sbufGetQueueCharge(small) == charge, "small-buffer charge fixture");
-        sbufAppendBytesInPlace(small, "x", 1);
-        tunnelUpstreamPayload(entry, line, small);
-    }
-    require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
-            "small-buffer retention was capped before its charge budget");
-    sendText(false, "x");
-    require(! lineIsAlive(line) && finishes == 1 && previous_finishes == 1,
-            "small-buffer charge overflow did not close both sides");
-    closeLine();
     /* A blocked upload tests dispatcher admission. After CONNECT the
      * same input reaches the proxy's independent per-delivery limit. */
     for (unsigned accepted = 0; accepted < 2; ++accepted)
@@ -1286,10 +1329,15 @@ static void limitsAndTimers(void)
         sbuf_t        *b    = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
         sbufSetLength(b, kHpcDeliveryLimit + 1);
         const tunnel_payload_result_t result = tunnelSubmitPayload(prev, line, true, b, NULL, NULL);
-        require(result == (accepted ? kTunnelPayloadInline : kTunnelPayloadRefused),
+        require(result == (accepted ? kTunnelPayloadInline : kTunnelPayloadQueued),
                 "oversized upload reached the wrong admission boundary");
-        require(! lineIsAlive(line) && writes == 1 && finishes == 1 && previous_finishes == 1,
-                "oversized upload reached the transport or failed to close both sides once");
+        if (! accepted)
+        {
+            require(lineIsAlive(line) && writes == 1, "queued upload failed before proxy delivery");
+            sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+        }
+        require(! lineIsAlive(line) && line->aborting && writes == 1 && ! finishes && ! previous_finishes,
+                "oversized upload reached the transport or ended gracefully");
         closeLine();
     }
     openLine(get_settings);
@@ -1322,6 +1370,7 @@ static void limitsAndTimers(void)
     unsigned before = writes;
     sendText(false, "late");
     require(writes == before, "quiescence payload");
+    tunnelFailLine(prev, line);
     closeLine();
 }
 #ifdef HPC_DNS_TEST
@@ -1333,6 +1382,7 @@ int main(void)
     testCaseSet("http_proxy_client_lifecycle_test");
     discard representation;
     GSTATE.flag_initialized = true;
+    GSTATE.line_close_timeout_ms = 600000;
     GSTATE.workers_count    = 1;
     master_pool_t *large = masterpoolCreateWithCapacity(8), *medium = masterpoolCreateWithCapacity(8),
                   *small = masterpoolCreateWithCapacity(8), *splice = masterpoolCreateWithCapacity(8),
@@ -1367,6 +1417,8 @@ int main(void)
     reentry();
     directBuffers();
     ordinaryReadPreferences();
+    connectReadPressure();
+    fullQueue();
     limitsAndTimers();
     additionalBoundaries();
 #if WW_HAVE_SPLICE

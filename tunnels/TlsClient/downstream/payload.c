@@ -97,5 +97,11 @@ failed:
     LOGD("TlsClient: downstream TLS processing failed");
     if (! ls->resources_released)
         tlsclientLogSSLState(ls);
-    tlsclientCloseLineBidirectional(t, l);
+    /* Owner rejection is a negotiation outcome. Preserve the final
+     * handshake flight unless startup data is already owed. */
+    if ((ls->handshake_completed && ls->takeover_phase != kTlsClientTakeoverRejected) ||
+        tunnelReceiverPayloadPending(t, l, true))
+        tunnelFailLine(t, l);
+    else
+        tlsclientCloseLineBidirectional(t, l);
 }

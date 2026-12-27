@@ -171,23 +171,9 @@ void gnsSessionAbort(gns_session_t *s, gns_session_result_t result)
     {
         s->dead = true;
         wtimerDeleteAndClear(&s->timer);
-        sessionTeardown(s);
+        if (s->endpoint != NULL)
+            sessionTeardown(s);
         s->callbacks.terminal(s->user, result);
-    }
-    gnsSessionRelease(s);
-}
-
-void gnsSessionCarrierFinish(gns_session_t *s)
-{
-    gnsSessionRetain(s);
-    if (! s->dead && ! s->carrier_finishing)
-    {
-        /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
-        s->carrier_finishing = true;
-        wtimerDeleteAndClear(&s->timer);
-        if (! s->closing)
-            sessionReceive(s);
-        gnsSessionAbort(s, kGnsSessionAborted);
     }
     gnsSessionRelease(s);
 }
@@ -205,16 +191,12 @@ static void sessionEmit(gns_session_t *s, bool terminal)
     }
     while (! s->dead && ! s->quiesced && s->outbound != NULL)
     {
-        if (! terminal && s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, NULL))
+        if (s->callbacks.check_output != NULL &&
+            s->callbacks.check_output(s->user, true, s->sent, terminal) != kSessionOutputReady)
             return;
         gns_port_datagram_t *datagram = s->outbound;
         sbuf_t              *packet   = bufferpoolGetBestFit(s->config.pool, datagram->length, 0);
         sbufSetLength(packet, datagram->length);
-        if (terminal && s->callbacks.ready != NULL && ! s->callbacks.ready(s->user, true, s->sent, packet))
-        {
-            bufferpoolReuseBuffer(s->config.pool, packet);
-            return;
-        }
         memoryCopy(sbufGetMutablePtr(packet), datagram->bytes, datagram->length);
         s->outbound = datagram->next;
         gnsPortDatagramFree(datagram);
@@ -363,20 +345,20 @@ static void sessionFlushInbound(gns_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
     {
-        if (! s->closing && s->callbacks.ready != NULL &&
-            ! s->callbacks.ready(
-                s->user, false, s->sent, s->carrier_finishing ? *gns_staged_queue_t_front(&s->inbound) : NULL))
+        session_output_result_t output = kSessionOutputReady;
+        if (s->closing || ! s->callbacks.payload)
+            output = kSessionOutputDiscard;
+        else if (s->callbacks.check_output)
+            output = s->callbacks.check_output(s->user, false, s->sent, s->carrier_finishing);
+        if (output == kSessionOutputWait)
             return;
-        sbuf_t *payload = gns_staged_queue_t_pull_front(&s->inbound);
-        if (s->closing)
+        if (output == kSessionOutputDiscard)
         {
-            bufferpoolReuseBuffer(s->config.pool, payload);
+            sessionDiscardInbound(s);
+            return;
         }
-        else
-        {
-            ++s->sent;
-            s->callbacks.payload(s->user, payload);
-        }
+        ++s->sent;
+        s->callbacks.payload(s->user, gns_staged_queue_t_pull_front(&s->inbound));
     }
 }
 
@@ -403,6 +385,35 @@ static void sessionStageMessage(gns_session_t *s, const uint8_t *data, size_t le
     }
 }
 
+static int takeReceiveBatch(gns_session_t *s)
+{
+    gns_engine_message_t messages[kGnsEngineReceiveBatch];
+    const int            count = gnsEngineReceive(s->connection, messages, kGnsEngineReceiveBatch);
+    for (int i = 0; i < count && ! s->closing && s->callbacks.payload != NULL; ++i)
+        sessionStageMessage(s, messages[i].data, messages[i].size);
+    gnsEngineMessagesRelease(messages, count);
+    return count;
+}
+
+void gnsSessionCarrierFinish(gns_session_t *s)
+{
+    assert(! s->dead && ! s->carrier_finishing);
+    s->carrier_finishing = true;
+    wtimerDeleteAndClear(&s->timer);
+    // Take the finite, contiguous native receive backlog before the
+    // connection and its service thread can discard it during a Pause.
+    if (s->connection && ! s->close_sent && ! s->closing)
+        while (takeReceiveBatch(s) == kGnsEngineReceiveBatch)
+            continue;
+    sessionTeardown(s);
+}
+
+sbuf_t *gnsSessionTakeReceived(gns_session_t *s)
+{
+    assert(s->carrier_finishing && ! s->dead);
+    return gns_staged_queue_t_pull_front(&s->inbound);
+}
+
 static void sessionReceive(gns_session_t *s)
 {
     /* A carrier can close during delivery of a previous batch. Hand off that batch before taking more. */
@@ -413,13 +424,7 @@ static void sessionReceive(gns_session_t *s)
     }
     for (;;)
     {
-        gns_engine_message_t messages[kGnsEngineReceiveBatch];
-        const int            count = gnsEngineReceive(s->connection, messages, kGnsEngineReceiveBatch);
-        for (int i = 0; i < count && ! s->closing && s->callbacks.payload != NULL; ++i)
-        {
-            sessionStageMessage(s, messages[i].data, messages[i].size);
-        }
-        gnsEngineMessagesRelease(messages, count);
+        const int count = takeReceiveBatch(s);
         sessionFlushInbound(s);
         if (s->dead || s->quiesced)
         {
@@ -605,7 +610,8 @@ static void sessionBeginLinger(gns_session_t *s)
 /* Process one input at a time. Nested callbacks append to the same FIFO. */
 static void sessionDrive(gns_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced || s->carrier_finishing)
+    if (s->driving || s->dead || s->quiesced || s->carrier_finishing ||
+        (s->callbacks.admit && ! s->callbacks.admit(s->user)))
     {
         return;
     }
@@ -736,6 +742,11 @@ void gnsSessionInput(gns_session_t *s, sbuf_t *packet)
 
 void gnsSessionAppFinish(gns_session_t *s)
 {
+    gnsSessionAppFinishAt(s, getHRTimeUs() / 1000U);
+}
+
+void gnsSessionAppFinishAt(gns_session_t *s, uint64_t submitted_ms)
+{
     if (s->quiesced)
     {
         gnsSessionAbort(s, kGnsSessionAborted);
@@ -744,7 +755,8 @@ void gnsSessionAppFinish(gns_session_t *s)
     {
         /* The first closing event fixes the deadline; later progress never moves it. */
         s->closing           = true;
-        s->close_deadline_us = sessionDeadline(getHRTimeUs(), s->config.settings.close_drain_timeout_ms);
+        s->close_deadline_us = sessionDeadline(submitted_ms > UINT64_MAX / 1000U ? UINT64_MAX : submitted_ms * 1000U,
+                                               s->config.settings.close_drain_timeout_ms);
         sessionDrive(s);
     }
 }
@@ -843,6 +855,11 @@ bool gnsSessionIsAlive(const gns_session_t *s)
 bool gnsSessionIsConnected(const gns_session_t *s)
 {
     return s->connected && ! s->dead;
+}
+
+bool gnsSessionHasUndeliveredStream(const gns_session_t *s)
+{
+    return ! gns_staged_queue_t_is_empty(&s->inbound);
 }
 
 bool gnsSessionIsPressured(const gns_session_t *s)

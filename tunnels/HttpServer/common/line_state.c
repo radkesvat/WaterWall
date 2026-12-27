@@ -17,6 +17,7 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
     bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
     const httpserver_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoffBytes, ts->h2_limits.data_limit);
+    h2OutputInit(&ls->h2_output, t, l, false, httpserverResumeHttp2, ls);
 }
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
@@ -27,19 +28,8 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     {
         list_del(&ls->split_entry);
     }
-    if (ls->line_role == kHttpServerLineService)
-    {
-        assert(ls->wire_line == NULL && ls->service_line == NULL);
-        lineZeroState(ls, sizeof(*ls));
-        return;
-    }
-    assert(ls->service_line == NULL);
     tunnelCancelFeedback(&ls->source_resume);
-    tunnelCancelFeedback(&ls->h2_output.wake);
-    if (ls->split_role == kHttpServerSplitRoleUpload && ls->split_close != kHttpServerSplitCloseNone &&
-        ls->split_download_line)
-        lineUnref(ls->split_download_line);
-    httpserverCancelCloseDrain(ls);
+    h2OutputDestroy(&ls->h2_output);
     if (ls->session != NULL)
     {
         nghttp2_session_del(ls->session);
@@ -58,7 +48,12 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void httpserverCleanupLine(tunnel_t *t, line_t *l)
+void httpserverCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
-    httpserverLinestateDestroy(lineGetState(l, t));
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->line == NULL)
+        return;
+    if (reason == kLineCleanupAbort && ls->split_role != kHttpServerSplitRoleNone)
+        httpserverSplitAbort(t, l);
+    httpserverLinestateDestroy(ls);
 }

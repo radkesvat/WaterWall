@@ -196,8 +196,8 @@ and downstream TLS input do not. The complete message is capped at 64 KiB.
 Non-TLS or unsupported framing, an oversized hello, bypass, and an incomplete
 hello reaching `tls-hello-timeout-ms` pass the original wire bytes unchanged and
 end detection for that line. The timeout starts on the first eligible non-empty
-input, including time waiting for Est. Finish discards an incomplete
-candidate instead of replaying it. The option does not infer SNI-relative cuts
+input, including time waiting for Est. Source Finish makes an incomplete
+candidate ready for unchanged replay. The option does not infer SNI-relative cuts
 or provide independent TLS and TCP cut profiles.
 
 `wait-for-est` defaults to true: output waits until transport Est has been
@@ -211,14 +211,13 @@ false` permits output scheduling before Est. Later buffering may combine writes
 or change spacing on the wire; neither mode promises TCP packet boundaries.
 
 The helper borrows the same line. Its own FIFO allows 8 MiB of logical
-bytes, 8 MiB of capacity charge and 1,024 jobs. The first slice waits for
-any close queued during Est. On source Finish, the helper hands off a
-ready prefix and cancels work still waiting for a delay or a writable
-receiver. A local pressure release waits for feedback from the last write
-and respects a received Pause. Once startup, shaping, pressure and queued work have
-settled, the helper clears its shaping state and forwards later events
-transparently, including Finish. TlsClient remains active. Its plaintext
-and record-shaping budgets are separate, and it blocks whole-chain splice.
+bytes, 8 MiB of capacity charge and 1,024 jobs. Source Finish waits for
+accepted output, including a pending Est, delay or writable receiver,
+within the line's closing deadline. Losing the transport cancels the
+remaining work. Local pressure release waits for feedback from the last
+write and respects a received Pause. Once startup, shaping, pressure and
+queued work have settled, the helper forwards later events transparently.
+TlsClient remains active. Its record queue has independent limits.
 
 `tls13-record-shaping` can be used with `fragment`: its record padding and
 delays run first, followed by StreamFragmenter. The raw ClientHello-generation
@@ -276,15 +275,13 @@ After the configured scope ends, the sender keeps the producer paused until all 
 even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
 queue. Later traffic continues through TLS without record shaping.
 
-TlsClient submits the last handshake flight before releasing plaintext. On cleartext
-`Finish`, ready plaintext is delivered in order. Any input still blocked by negotiation,
-wire pressure or shaping is canceled. The client cancels the timer and sends accepted
-ciphertext in order without waiting for the delay or Resume.
-
-During this drain TlsClient discards new downstream input and notifications.
-It releases TLS state and submits `Finish` behind accepted output. Delivery
-may be queued. A wire-side `Finish` cancels retained output and finishes
-only the cleartext side if still open.
+TlsClient submits the last handshake flight before releasing plaintext.
+A cleartext `Finish` waits behind earlier accepted plaintext, including
+input blocked during negotiation, wire pressure or shaping. Once that
+input drains, the client cancels the timer and sends accepted ciphertext
+in order without waiting for the delay or Resume. The line's closing
+deadline bounds the entire wait. A wire-side `Finish` cancels retained
+output and finishes only the open cleartext side.
 
 Delay shaping is rejected for internal handshake-takeover users such as `RealityClient`, because raw takeover cannot
 inherit a pending delayed TLS record. Padding-only shaping remains compatible when the takeover boundary is empty.
@@ -630,9 +627,9 @@ checks that result on return. TLS completion and later Reality activation do
 not emit an extra `Est`.
 
 Ordinary TlsClient pauses the cleartext producer in `Init`. In-flight plaintext can arrive
-before transport `Est` or TLS completion. The dispatcher holds it within the shared upstream
-limits of 2 MiB of payload and 8 MiB of allocation charge per line. Exceeding either limit
-closes the connection. Inline writes use no queue space.
+before transport `Est` or TLS completion. Waiting input uses the line's shared dispatch
+budget. The default allows 8 MiB of allocation and event charges across
+both directions. Overflow aborts the line. Inline writes use no queue space.
 
 After the handshake, the dispatcher delivers waiting inputs in order. Wire and shaping
 pressure can stop replay before the next input. The producer resumes after this backlog and
@@ -656,9 +653,9 @@ reservations use the ordinary copying path. The hook preserves record padding an
 Port `RadkesvatPatches/record_write_buffer_callbacks.patch` after the record-padding patch on every BoringSSL update.
 The [BoringSSL update notes](my%20notes.txt) describe the API, symbol-prefix entry, ownership rules and required checks.
 
-A fatal TLS or BIO failure requests close from `TlsClient`. Its cleanup
-releases local state and the dispatcher sends `Finish` to any initialized
-neighbors. A received `Finish` continues only away from its sender. The
+A fatal TLS or BIO failure releases local state. Loss of required
+output aborts the line. On normal closure the dispatcher sends `Finish`
+to any initialized neighbors. A received `Finish` continues only away from its sender. The
 node borrows the normal line.
 
 #### Downstream payload behavior
@@ -695,8 +692,9 @@ a claim that Chrome never sends `close_notify` in every TLS shutdown context.
 
 The observable policy is:
 
-- upstream normal `Finish`: free TLS state and forward `Finish` only to the next node
-- downstream raw transport `Finish`: free TLS state and forward `Finish` only to the previous node
+- WaterWall propagates upstream `Finish` only to the next node
+- WaterWall propagates downstream `Finish` only to the previous node
+- registered cleanup releases the line state once
 - an authenticated peer `close_notify` requests close without a reply or failure warning
 - fatal TLS, certificate, record authentication, `SSL_write()` or BIO failures close every initialized direction
 - TLS 1.2 handshake takeover: release TLS state without closing the underlying line, then continue as raw pass-through

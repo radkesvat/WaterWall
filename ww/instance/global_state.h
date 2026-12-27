@@ -79,6 +79,7 @@ typedef struct ww_global_state_s
     void (*application_finalizer)(void);
     uint32_t             workers_count;
     uint32_t             ram_profile;
+    uint32_t             line_close_timeout_ms;
     asyncdns_options_t   dns_options;
     enum domain_strategy domain_strategy;
     uint64_t             main_thread_id;
@@ -112,6 +113,7 @@ typedef struct
 {
     unsigned int               workers_count;
     enum ram_profiles_e        ram_profile;
+    uint32_t                   line_close_timeout_ms; // Optional, zero selects the profile default.
     uint16_t                   mtu_size;
     asyncdns_options_t         dns_options;
     enum domain_strategy       domain_strategy;
@@ -125,6 +127,30 @@ typedef struct
     bool tcp_tune_enabled; // The application requests TCP tuning; independent of sysctl success.
 
 } ww_construction_data_t;
+
+/* Resolve at construction, before publishing any worker. Use the named
+ * pool weights, which differ from the configuration's tier numbers. */
+static inline uint32_t globalstateLineCloseTimeoutMS(enum ram_profiles_e profile, uint32_t override_ms)
+{
+    if (override_ms != 0)
+        return override_ms;
+    switch (profile)
+    {
+    case kRamProfileS1Memory:
+        return 60000;
+    case kRamProfileS2Memory:
+        return 90000;
+    case kRamProfileM1Memory:
+        return 150000;
+    case kRamProfileM2Memory:
+        return 240000;
+    case kRamProfileL1Memory:
+        return 390000;
+    default:
+        assert(profile == kRamProfileL2Memory);
+        return 600000;
+    }
+}
 
 extern ww_global_state_t global_ww_state;
 

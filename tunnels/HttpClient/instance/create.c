@@ -4,7 +4,7 @@
 
 static bool initializeNghttp2State(httpclient_tstate_t *ts)
 {
-    if (! httpclientUsesOwnedCarrier(ts))
+    if (! httpclientUsesHttp2(ts))
     {
         return true;
     }
@@ -80,6 +80,7 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = httpclientCleanupLine;
     t->fnInitU    = &httpclientTunnelUpstreamInit;
     t->fnFinishU  = &httpclientTunnelUpstreamFinish;
     t->fnPayloadU = &httpclientTunnelUpstreamPayload;

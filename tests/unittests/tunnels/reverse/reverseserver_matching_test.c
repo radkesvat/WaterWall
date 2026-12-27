@@ -63,6 +63,8 @@ static void unexpectedUserFinish(tunnel_t *t, line_t *line)
 typedef enum
 {
     kOpenSpare,
+    kCloseSpare,
+    kAbortSpare,
     kOpenUser,
     kCloseUser
 } operation_t;
@@ -81,18 +83,40 @@ static void operationApplied(void *userdata)
     atomicStoreExplicit(&request->done, true, memory_order_release);
 }
 
+static void checkSourceReleased(void *worker, void *arg, void *source, void *unused)
+{
+    discard worker;
+    discard unused;
+    require(! lineIsAlive(source), "transfer retained the lost source");
+    operationApplied(arg);
+}
+
 static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
 {
     discard    unused1;
     discard    unused2;
     worker_t  *worker  = worker_ptr;
     request_t *request = arg;
+    if (request->operation == kCloseSpare || request->operation == kAbortSpare)
+    {
+        line_t *line = waiting_spares[worker->wid];
+        require(line != NULL, "source activated before the target worker ran");
+        waiting_spares[worker->wid] = NULL;
+        if (request->operation == kAbortSpare)
+            tunnelFailLine(peers, line);
+        else
+            tunnelCloseFrom(peers, line);
+        require(sendWorkerMessageForceQueueWithCleanup(worker->wid, checkSourceReleased, NULL, request, line, NULL) ==
+                    kWorkerMessageSubmitAccepted,
+                "source close check refused");
+        return;
+    }
     if (request->operation == kCloseUser)
     {
         line_t *line         = users[request->user];
         users[request->user] = NULL;
         require(lineIsOnCurrentWorker(line), "user closed by a foreign worker");
-        tunnelCloseFrom(bridge, line, NULL);
+        tunnelCloseFrom(bridge, line);
     }
     else
     {
@@ -110,7 +134,7 @@ static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
             tunnelNextUpstreamPayload(peers, line, buf);
             // The handshake may wait behind Est. Publish readiness only
             // after this worker has submitted its reservation and transfer.
-            require(tunnelAfterFeedback(line, &request->applied, operationApplied, request),
+            require(tunnelAfterPayload(line, true, &request->applied, operationApplied, request),
                     "spare handshake publication refused");
             return;
         }
@@ -241,6 +265,19 @@ int main(void)
     runOn(2, kCloseUser, 1);
     awaitCleanup();
 
+    // Worker 0 does not dispatch the transferred handshake until its
+    // original source is already gone. The user must keep its place.
+    for (unsigned fail = 0; fail < 2; ++fail)
+    {
+        runOn(0, kOpenUser, 0);
+        runOn(1, kOpenSpare, 0);
+        runOn(1, fail ? kAbortSpare : kCloseSpare, 0);
+        runOn(2, kOpenSpare, 0);
+        awaitActivations(1, "withdrawn transfer lost its user or reservation");
+        runOn(0, kCloseUser, 0);
+        awaitCleanup();
+    }
+
     /* The first spare disappears before its worker can handle the notification. */
     runOn(0, kOpenSpare, 0);
     runOn(1, kOpenSpare, 0);
@@ -248,7 +285,7 @@ int main(void)
     line_t *retiring = waiting_spares[0];
     require(retiring != NULL, "spare activated before worker 0 could process the request");
     waiting_spares[0] = NULL;
-    tunnelCloseFrom(peers, retiring, NULL);
+    tunnelCloseFrom(peers, retiring);
     awaitActivations(1, "worker did not retry after the first spare closed");
     runOn(2, kCloseUser, 0);
     awaitCleanup();

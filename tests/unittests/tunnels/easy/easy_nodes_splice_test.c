@@ -128,7 +128,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (f->close_on_payload)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 static void finish(tunnel_t *t, line_t *l)
@@ -174,7 +174,7 @@ void easySetup(easy_fixture_t *f, tunnel_t *node)
 void easyTeardown(easy_fixture_t *f)
 {
     if (lineIsAlive(f->line))
-        tunnelCloseFrom(f->prev, f->line, NULL);
+        tunnelCloseFrom(f->prev, f->line);
     twfReleaseObservedLine(f->line);
     twfChainDestroy(f->chain);
     tunnelDestroy(f->prev);
@@ -203,7 +203,7 @@ static void testBlackHoleSplice(bool splice)
             tunnelNextUpstreamPayload(f.prev, f.line, buf);
             easyRequireDisposed();
             easyRequire(lineIsAlive(f.line) && f.finishes == 0, "passive sink must borrow its line");
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
             easyRequire(! lineIsAlive(f.line) && f.finishes == 0, "passive sink reflected Finish");
         }
         easyTeardown(&f);

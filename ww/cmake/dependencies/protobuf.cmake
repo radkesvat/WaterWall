@@ -78,6 +78,16 @@ function(waterwall_enable_protobuf)
   add_subdirectory("${ww_quic_abseil_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/ww-dependencies/abseil" EXCLUDE_FROM_ALL)
   add_subdirectory("${ww_quic_protobuf_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/ww-dependencies/protobuf" EXCLUDE_FROM_ALL)
 
+  # ASan changes the layout of Abseil containers embedded in QUICHE.
+  # Propagate it from absl::config so the libraries and their C++ consumers
+  # agree, including the engine test that compiles quic_engine.cc directly.
+  if(ENABLE_ASAN)
+    get_target_property(absl_config_target absl::config ALIASED_TARGET)
+    target_compile_options(${absl_config_target} INTERFACE
+      "$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:-fsanitize=address>")
+    target_link_options(${absl_config_target} INTERFACE "$<$<CONFIG:Debug>:-fsanitize=address>")
+  endif()
+
   # On targets without native 64-bit atomics protobuf exports bare -latomic.
   # Compiler-runtime static flags do not make that library static on Linux.
   get_directory_property(protobuf_needs_atomic DIRECTORY "${ww_quic_protobuf_SOURCE_DIR}"

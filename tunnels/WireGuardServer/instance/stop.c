@@ -34,6 +34,6 @@ void wireguardserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     server_t *state = tunnelGetState(t);
     while (state->ingress_heads != NULL && state->ingress_heads[wid] != NULL)
     {
-        tunnelCloseFrom(t, state->ingress_heads[wid]->line, wireguardserverDetachIngress);
+        tunnelCloseFrom(t, state->ingress_heads[wid]->line);
     }
 }

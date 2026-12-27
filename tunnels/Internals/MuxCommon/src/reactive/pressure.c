@@ -1,7 +1,7 @@
 #include "MuxCommon/reactive/pressure.h"
 
 void muxPressureReactiveAdmit(mux_pressure_t *p, mux_pressure_reactive_t *reactive, mux_cid_t cid, uint8_t flag,
-                              bool direct, const buffer_queue_t *queue, size_t payload)
+                              bool direct, mux_pressure_queue_t queue, size_t payload)
 {
     if (! direct)
     {

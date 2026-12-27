@@ -42,7 +42,9 @@ typedef struct socks5server_assoc_entry_s
     user_handle_t                         user_handle;
     char                                 *auth_username; // raw SOCKS5 username, owned (NULL if none)
     char                                 *auth_password; // raw SOCKS5 password, owned (NULL if none)
-    bool                                  active;
+    // Borrowed on this worker only until control cleanup removes this generation.
+    line_t *control;
+    bool    active;
 } socks5server_assoc_entry_t;
 
 #define i_type socks5server_assoc_map_t   // NOLINT
@@ -70,13 +72,6 @@ typedef enum socks5server_phase_e
     kSocks5ServerPhaseUdpControl,
     kSocks5ServerPhaseClosing
 } socks5server_phase_t;
-
-typedef enum socks5server_close_origin_e
-{
-    kSocks5ServerCloseInternal = 0, // we decided to close; close both directions
-    kSocks5ServerCloseFromPrev,     // prev/downstream side finished us; close next only
-    kSocks5ServerCloseFromNext      // next/upstream side finished us; close prev only
-} socks5server_close_origin_t;
 
 typedef struct socks5server_tstate_s
 {

@@ -132,7 +132,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
     lineReuseBuffer(l, b);
     if (close_body)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
     else
     {
@@ -194,7 +194,7 @@ static void up(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     lineReuseBuffer(l, b);
     if (close_request && command)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     else if (automatic)
     {
         if (greeting)
@@ -303,7 +303,7 @@ static void teardown(void)
 {
     if (lineIsAlive(application))
     {
-        tunnelCloseFrom(prev, application, NULL);
+        tunnelCloseFrom(prev, application);
     }
     twfRequire(twfLineRefCount(application) == 1, "temporary application reference leaked");
     twfReleaseObservedLine(application);
@@ -480,9 +480,13 @@ static void queuedReplies(void)
         memoryCopy(wire, command_reply, sizeof(command_reply));
         wire[sizeof(command_reply)] = 'A';
         deliver(wire, sizeof(wire));
-        const size_t turns = lineRunnableEventCount(control) / kTunnelDispatchQuantum + 2;
+        /* A transition to transparent forwarding can precede this burst.
+         * Earlier delivery at prev then makes every reply, including empty
+         * ones, take two queued hops. Allow a partial pass at each hop. */
+        const size_t turns = 2 * (lineRunnableEventCount(control) / kTunnelDispatchQuantum + 2);
         for (size_t i = 0; i < turns && lineRunnableEventCount(control); ++i)
-            discard wloopProcessEvents(env.loop, 0);
+            twfRequire(wloopDeferPending(&env.worker.dispatch.wake) && wloopProcessEvents(env.loop, 0) >= 0,
+                       "runnable SOCKS reply lost its dispatcher wake");
         twfRequire(! lineRunnableEventCount(control) && lineIsAlive(application) && read_pauses == 1 &&
                        down_length == nested_entries * nested_bytes + 1 && downstream[0] == 'B' &&
                        downstream[down_length - 1] == 'X',

@@ -131,6 +131,8 @@ typedef struct speedtestclient_lstate_s
     speedtestclient_stats_t receiver;
     speedtestclient_stats_t remote_sender;
     speedtestclient_stats_t remote_receiver;
+    bool                    worker_cleanup;
+    bool                    success;
     bool                    est_received;
     bool                    hello_sent;
     bool                    retry_scheduled;
@@ -185,5 +187,4 @@ bool    speedtestclientScheduleSend(tunnel_t *t, line_t *l, speedtestclient_lsta
 bool    speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
 void    speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
 void    speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason);
-void    speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool success, const char *reason);
-void    speedtestclientReleaseStream(tunnel_t *t, line_t *l);
+void    speedtestclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);

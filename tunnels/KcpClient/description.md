@@ -123,8 +123,8 @@ once per incoming KCP packet, so grouping ACKs can delay recovery.
 
 With batching, newly available send capacity can wait until the next update.
 The receiver immediately acknowledges PING and CLOSE, including duplicates.
-It retires the application before acknowledging the first CLOSE. Every valid
-input triggers a flush during ACK-only retention.
+It fixes the drain deadline before acknowledging the first CLOSE. Every
+valid input triggers a flush during ACK-only retention.
 
 ## Usage and troubleshooting
 
@@ -259,13 +259,40 @@ On application Finish, the client detaches the application and clears its state.
 
 The fixed send deadline starts at the first local Finish or peer CLOSE. Once preceding data is acknowledged, the sender queues CLOSE exactly once and waits for its KCP acknowledgment. A flush alone never confirms delivery. At the deadline, unacknowledged sending stops and is reported unconfirmed. Received traffic and handshake progress never extend that deadline. Finish before negotiation uses the local interval initially and can only shorten it after negotiation.
 
-On peer CLOSE, preceding inbound data is delivered before application Finish, the application retires once, and accepted outgoing data retains the same bounded drain. The driver enters closing before publishing the KCP CLOSE ACK. It keeps KCP receive state so duplicate CLOSE packets receive another ACK without reopening an application or extending retention.
+Peer CLOSE ends an open application after preceding inbound data. It cancels
+writes still waiting to enter KCP. If the application has already closed,
+its final queued writes still enter KCP before its own CLOSE. In either
+case the driver fixes the drain deadline before acknowledging peer CLOSE.
+It can acknowledge a duplicate without reopening the application or
+extending retention.
 
 A peer-only responder remains until first CLOSE receipt plus D. A locally acknowledged CLOSE at A retains an ACK-capable responder until A + D, including simultaneous close. Expired local sending preserves an earlier peer-ACK obligation. Retention is at most 2D from the first closing event: with defaults, at most 30 seconds to send and 60 seconds total. ACK-only retention uses a deadline timer and input-triggered ACK flushes, with expired PUSH output filtered before FEC.
 
-During ordinary operation, ping and receive-idle deadlines run from the last valid session packet and are independent of the KCP update interval. Expiry takes precedence if both are due. Fixed close deadlines govern closing. Transport Finish, fatal protocol failure and process shutdown abort immediately. Worker quiescence detaches timer roots, and worker Stop drains all owned transports without waiting for graceful close. KCP acknowledgment confirms peer transport receipt, not remote application consumption or persistence. This protocol does not provide TCP half-close.
+Carrier Finish stops KCP immediately. A TCP adapter that has seen read EOF
+can still write a reply already queued in WaterWall if the client received
+the peer's ordered CLOSE and no outgoing application data remains. An
+outstanding PING is harmless. Missing CLOSE, lost outgoing data or forced
+carrier Abort causes the attached application to abort.
+
+During ordinary operation, ping and receive-idle deadlines run from the
+last valid session packet independently of the KCP update interval. Expiry
+takes precedence if both are due. Fixed close deadlines govern closing.
+Fatal protocol failure and process shutdown abort immediately. Worker
+quiescence detaches timers. Worker Stop drains all owned transports without
+waiting for graceful close. A KCP acknowledgment confirms transport receipt.
+The remote application can still be waiting to read or store those bytes.
+This protocol does not provide TCP half-close.
 
 #### Backpressure behavior
+
+Local KCP pressure stops new application writes at this node. WaterWall
+queues in-flight writes until the backlog falls below the threshold.
+Acknowledgements can reopen that input even while the carrier still
+asks the producer to pause. If a closing application left writes in this
+queue, its read hold can also clear early so ACKs can reach KCP.
+KCP keeps pending replies for a paused reader. When the reader closes,
+KCP discards replies still inside the protocol so ACKs can release the last
+write. Earlier bytes queued at the TCP adapter can still drain.
 
 The client combines its local KCP backlog pressure with carrier pressure before
 notifying the previous application stream. The application remains paused while

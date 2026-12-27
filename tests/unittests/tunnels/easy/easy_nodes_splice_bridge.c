@@ -167,7 +167,7 @@ static void bridgeRoute(bool splice, bool packet, bool destination)
     else
     {
         bridge.target = destination ? source : target;
-        tunnelCloseFrom(destination ? target : source, line, NULL);
+        tunnelCloseFrom(destination ? target : source, line);
         twfReleaseObservedLine(line);
     }
     easyRequire(bridge.finished == 1, "Bridge missed or duplicated Finish");

@@ -12,6 +12,9 @@ static users_t *policyUsers(void)
 static void policySetup(void)
 {
     setup(0);
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+    globalstateUpdateAllocationPadding(32);
+#endif
     clients[0] = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
     require(clients[0] != NULL, "policy fixture client");
     authenticationclient_tstate_t *ts = state(0);
@@ -410,6 +413,9 @@ static void testIncrementalPolicy(void)
     authTestControllerWatchPolicy(controller);
     line_t *idle = authTestControllerOpen(controller);
     require(lineIsAlive(idle), "policy fixture controller failed to admit idle line");
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+    authTestControllerHoldUpload(auth, true);
+#endif
 #endif
     require(policyEvent(15, block) && ! authenticationclientUserHandleIsLive(auth, &handle) && ts->staging.active &&
                 ! ts->staging.validated,
@@ -420,6 +426,9 @@ static void testIncrementalPolicy(void)
     require(! lineIsAlive(idle) && usersLookupByIdentifier(ts->users, 42)->runtime.active_cons_out == 0,
             "owner wake failed to settle idle line before sweep");
     lineUnref(idle);
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+    authTestControllerCheckUploadCutoff(false);
+#endif
 #endif
     policyPage(true, 14, 15, 14);
     require(policyEvent(15, block) && ! ts->staging.active &&
@@ -446,6 +455,9 @@ static void testIncrementalPolicy(void)
     workerMessagesCleanupPending(&workers[1]);
     testWorkerBindWID(0);
     ts->policy_listeners = NULL;
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+    authTestControllerEndUpload();
+#endif
     authTestControllerDestroy(controller);
 #endif
     teardown();

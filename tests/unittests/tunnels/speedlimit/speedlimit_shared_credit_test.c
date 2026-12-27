@@ -137,14 +137,14 @@ static void caseConcurrentCredit(bool shared)
         twfRequire(probe->pauses == (unsigned) waiting && trafficshaperPending(&ls->up) == (size_t) waiting &&
                        (ls->up.timer != NULL) == waiting,
                    "wrong local pressure or pending timer after grant");
-        tunnelCloseFrom(owner, probe->line, NULL);
+        tunnelCloseFrom(owner, probe->line);
         twfRequire(probe->finishes == 1 && sbufGetLength(probe->output) == kBytes, "final handoff count or size");
         for (size_t i = 0; i < kBytes; ++i)
             twfRequire(sbufGetRawPtr(probe->output)[i] == (uint8_t) ('A' + wid), "wrong worker payload");
         bufferpoolReuseBuffer(env.pools[wid], probe->output);
         twfReleaseObservedLine(probe->line);
         speedlimit_tstate_t *ts = tunnelGetState(shaper);
-        twfRequire(ts->worker_buckets[wid].active_lines == NULL && wloopNTimers(env.loops[wid]) == 0,
+        twfRequire(ts->worker_buckets[wid].active_lines == NULL && twfComponentTimers(env.loops[wid]) == 0,
                    "worker retained a retired line or timer");
         shaper->onWorkerQuiesce(shaper, wid, wwLifecycleProcessShutdown());
         shaper->onWorkerStop(shaper, wid, wwLifecycleProcessShutdown());
@@ -161,9 +161,89 @@ static void caseConcurrentCredit(bool shared)
     tosWorkerEnvTeardown(&env);
 }
 
+static size_t received[2];
+
+static void openReceiver(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+}
+
+static void countDelivered(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    received[t->next == NULL] += sbufGetLength(buf);
+    lineReuseBuffer(line, buf);
+}
+
+static sbuf_t *payload(line_t *line, size_t length)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    memorySet(sbufAppendSpaceInPlace(buf, length), 'a', length);
+    return buf;
+}
+
+static void caseQueuedCredit(bool shared)
+{
+    twfSetCase("canceling a parked delivery restores only its own share of the bucket");
+    tos_worker_env_t env;
+    tosWorkerEnvSetup(&env, 1, 8192, 1024);
+    discard tosSetCurrentWorker(0);
+    node_t  descriptor = nodeSpeedLimitGet();
+    descriptor.node_settings_json =
+        cJSON_Parse(shared ? "{\"bytes-per-sec\":16,\"limit-mode\":\"all-lines\",\"work-mode\":\"pause\"}"
+                           : "{\"bytes-per-sec\":16,\"limit-mode\":\"per-worker\",\"work-mode\":\"drop\"}");
+    tunnel_t *owner  = tunnelCreate(NULL, 0, 0);
+    tunnel_t *shaper = descriptor.createHandle(&descriptor);
+    tunnel_t *next   = tunnelCreate(NULL, 0, 0);
+    twfRequire(owner && shaper && next, "failed to create shared shaper");
+    tunnelBind(owner, shaper);
+    tunnelBind(shaper, next);
+    next->fnInitU = next->fnFinishU = openReceiver;
+    next->fnPayloadU = owner->fnPayloadD = countDelivered;
+    tunnel_t       *path[]               = {owner, shaper, next};
+    tunnel_chain_t *chain                = twfChainCreate(path, ARRAY_SIZE(path), false);
+    line_t         *first = twfObservedLine(owner), *second = twfObservedLine(owner);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(first), IP_PROTO_TCP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(second), IP_PROTO_TCP);
+    tunnelNextUpstreamInit(owner, first);
+    tunnelNextUpstreamInit(owner, second);
+    received[0] = received[1] = 0;
+    tunnelBlockUpstreamPayload(next, first);
+    tunnelNextUpstreamPayload(owner, first, payload(first, 4));
+    tunnelNextUpstreamPayload(owner, second, payload(second, 8));
+    tunnelPrevDownstreamPayload(next, first, payload(first, 4));
+    twfRequire(received[1] == 8 && received[0] == 4 && ! speedlimitPeekAvailableUnits(shaper, second) &&
+                   lineQueuedPayloadCount(first, true) == 1,
+               "parked write blocked another stream or lost its credit");
+
+    tunnelCloseFrom(owner, first);
+    twfRequire(! lineTunnelIsAttached(first, shaper) && ! lineRunnableEventCount(first) && lineIsAlive(first),
+               "parked delivery did not outlive the sender");
+    tunnelCloseFrom(next, first);
+    twfRequire(! lineIsAlive(first) && ! lineQueuedCost(first, true).charge &&
+                   speedlimitPeekAvailableUnits(shaper, second) == 4 * kSpeedLimitUnitsPerByte,
+               "uncommitted shared credit not returned after retirement");
+    tunnelNextUpstreamPayload(owner, second, payload(second, 4));
+    twfRequire(received[1] == 12 && received[0] == 4 && ! speedlimitPeekAvailableUnits(shaper, second),
+               "refunded credit was lost or spent twice");
+    tunnelCloseFrom(owner, second);
+    twfReleaseObservedLine(first);
+    twfReleaseObservedLine(second);
+    twfChainDestroy(chain);
+    tunnelDestroy(owner);
+    tunnelDestroy(shaper);
+    tunnelDestroy(next);
+    cJSON_Delete(descriptor.node_settings_json);
+    memoryFree(descriptor.type);
+    twfRequireNoLeakedBuffers();
+    tosWorkerEnvTeardown(&env);
+}
+
 int main(void)
 {
     caseConcurrentCredit(false);
     caseConcurrentCredit(true);
+    caseQueuedCredit(false);
+    caseQueuedCredit(true);
     return 0;
 }

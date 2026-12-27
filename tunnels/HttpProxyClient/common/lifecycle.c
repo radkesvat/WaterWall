@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 uint64_t hpcNow(line_t *l)
 {
@@ -39,8 +40,9 @@ void hpcReleaseResponseStorage(hpc_lstate_t *ls)
     memoryFree(header);
 }
 
-void hpcDestroyState(tunnel_t *t, line_t *l)
+void hpcDestroyState(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard       reason;
     hpc_lstate_t *ls = lineGetState(l, t);
     hpcDetachTimer(ls);
     if (ls->request)
@@ -53,7 +55,7 @@ void hpcDestroyState(tunnel_t *t, line_t *l)
 }
 void hpcClose(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, hpcDestroyState);
+    tunnelCloseFrom(t, l);
 }
 static void timeout(wtimer_t *timer)
 {
@@ -61,7 +63,7 @@ static void timeout(wtimer_t *timer)
     tunnel_t     *t   = ls->t;
     line_t       *l   = ls->line;
     hpc_tstate_t *ts  = tunnelGetState(t);
-    if (! lineCanStartWork(l, t) || ! hpcAllowed(t, l))
+    if (! tunnelDispatchAdmitCallback(l, t) || ! hpcAllowed(t, l))
         return;
     uint64_t      now = hpcNow(l);
     if ((ls->header_started && ! ls->accepted && now - ls->header_at >= ts->header_timeout) ||
@@ -80,7 +82,10 @@ static void timeout(wtimer_t *timer)
              header    ? ts->header_timeout
              : connect ? ts->connect_timeout
                        : ts->idle_timeout);
-        hpcClose(t, l);
+        if (hpcResponseBodyIncomplete(ls) || tunnelReceiverPayloadPending(t, l, true))
+            tunnelFailLine(t, l);
+        else
+            hpcClose(t, l);
         return;
     }
 }

@@ -9,5 +9,4 @@ void wireguardserverTunnelUpstreamFinish(tunnel_t *t, line_t *line)
         abortProgramNow(1);
     }
     /* This borrowed ingress has no onward side on its normal line. */
-    wireguardserverDetachIngress(t, line);
 }

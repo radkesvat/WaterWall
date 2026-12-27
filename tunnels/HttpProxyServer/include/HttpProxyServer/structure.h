@@ -8,7 +8,6 @@ enum
 };
 
 typedef struct hps_session_s hps_session_t;
-typedef struct hps_lstate_s  hps_lstate_t;
 
 typedef enum hps_auth_mode_e
 {
@@ -25,7 +24,6 @@ typedef struct hps_local_user_s
 
 typedef struct hps_worker_s
 {
-    hps_lstate_t  *children;
     hps_session_t *timers;
     bool           quiescing;
 } hps_worker_t;
@@ -51,15 +49,6 @@ typedef struct hps_tstate_s
     bool              verbose;
 } hps_tstate_t;
 
-struct hps_lstate_s
-{
-    hps_session_t *session;
-    line_t        *line;
-    hps_lstate_t  *prev;
-    hps_lstate_t  *next;
-    bool           child;
-};
-
 typedef enum hps_direction_e
 {
     kHpsUpstream,
@@ -82,7 +71,8 @@ typedef enum hps_phase_e
     kHpsRelay,
     kHpsFallback,
     kHpsError,
-    kHpsClosed
+    kHpsClosed,
+    kHpsAbort
 } hps_phase_t;
 
 /* Parsed trailer names borrow the original header owned by this optional object. */
@@ -106,46 +96,30 @@ typedef struct hps_direction_state_s
     hps_body_t             body;
     hps_trailer_owner_t   *trailer; /* Present only while an actual chunked body needs context. */
     uint64_t               header_at;
-    bool                   receiving;
-    bool                 paused : 1;
-    bool                 read_paused : 1;
-
+    bool                   paused : 1;
+    bool                   read_paused : 1;
 } hps_direction_state_t;
 
-/* Worker-affine session storage survives re-entrant destruction while a pump/callback holds a reference. */
+/* One exchange or one raw stream on the borrowed normal line. */
 struct hps_session_s
 {
     tunnel_t              *t;
-    line_t                *client;
-    line_t                *child;
-    tunnel_t              *child_entry;
+    line_t                *line;
     hps_session_t         *timer_prev;
     hps_session_t         *timer_next;
     wtimer_t              *timer;
-    wloop_deferred_t       wake;
-    tunnel_feedback_wait_t child_ready;
-    unsigned               references;
-    hps_phase_t            phase;
+    tunnel_feedback_wait_t startup;
+    tunnel_feedback_wait_t continuation;
     hps_direction_state_t  directions[2];
-    hps_authority_t        authority;
-    user_handle_t          identity;
-    hps_auth_mode_t        auth_mode;
-    char                   credentials[512];
+    hps_phase_t            phase;
     uint64_t               progress_at;
     uint64_t               connect_at;
     unsigned               informationals;
-    bool                  protected_committed : 1;
-    bool                  child_init_pending : 1;
-    bool                  child_initializing : 1;
-    bool                  pumping : 1;
-    bool                  again : 1;
-    bool                  established : 1;
-    bool                  child_established : 1;
-    bool                  child_eof : 1;
-    bool                  http10 : 1;
-    bool                  head : 1;
-    bool                  response_header : 1;
-    bool                  final_committed : 1;
-    bool                  close_after : 1;
-    bool                  upload_stopped : 1;
+    bool                   established : 1;
+    bool                   http10 : 1;
+    bool                   head : 1;
+    bool                   response_header : 1;
+    bool                   final_committed : 1;
+    bool                   upload_stopped : 1;
+    bool                   finishing_upload : 1;
 };

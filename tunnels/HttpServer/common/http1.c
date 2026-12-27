@@ -181,7 +181,7 @@ bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
     }
 
     httpserver_lstate_t *ls = lineGetState(l, t);
-    const bool cross_line   = ls->line_role == kHttpServerLineWire || ls->split_role == kHttpServerSplitRoleDownload;
+    const bool           cross_line = ls->split_role == kHttpServerSplitRoleDownload;
     /* This writer owns the suffix through every handoff. Even a direct
      * helper call that loses its wire still owns the original pool. */
     while (payload != NULL)
@@ -263,11 +263,8 @@ bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, 
     if (parseRequestFraming(fields, framing))
         return true;
 
-    /* Detach an independent service before the error reply. A direct
-     * service retires with the wire after handing off the bounded reply. */
+    /* Framing validation precedes service admission. */
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->line_role == kHttpServerLineWire)
-        httpserverWireDetachService(t, ls);
 
     static const char response[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     sbuf_t           *buf        = httpFrameBuffer(lineGetBufferPool(l), sizeof(response) - 1);
@@ -593,9 +590,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         if (! sent)
             return false;
         ls->h1_response_headers_sent = true;
-        if (! httpserverTransportFlushPendingDown(t, l, ls))
-            return false;
-        return httpserverTransportDrainWebSocketUp(t, l, ls);
+        return httpserverServiceStart(t, l) && httpserverTransportDrainWebSocketUp(t, l, ls);
     }
 
     if (! validateHttp1Request(ts, &info))
@@ -636,16 +631,13 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         ls->h1_headers_parsed = true;
         if (! h2c)
         {
-            /* Custom upgrade requires "both". The wire keeps its
-             * independent service mapping after the HTTP parser finishes. */
-            assert(ls->line_role == kHttpServerLineWire);
             ls->runtime_proto = kHttpServerRuntimeUpgradedRaw;
-            if (! sendSwitchingProtocols(t, l, protocol, NULL))
+            if (! sendSwitchingProtocols(t, l, protocol, NULL) || ! httpserverServiceStart(t, l))
                 return false;
             while (! bufferstreamIsEmpty(&ls->in_stream))
                 if (! httpserverForwardUpstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
                     return false;
-            return httpserverTransportFlushPendingDown(t, l, ls);
+            return true;
         }
         /* Send 101 before initial HTTP/2 output. The caller feeds any
          * coalesced HTTP/2 tail after this handoff. */
@@ -663,7 +655,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         ls->chunk_decoder = (http_chunk_decoder_t) {0};
 
     memoryFree(header_text);
-    return httpserverTransportFlushPendingDown(t, l, ls);
+    return httpserverServiceStart(t, l);
 }
 
 bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)

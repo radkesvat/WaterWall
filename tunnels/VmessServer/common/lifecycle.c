@@ -53,7 +53,20 @@ static line_t *detachBackend(vmessserver_lstate_t *backend)
     return wire;
 }
 
-static void releaseBackend(tunnel_t *t, line_t *line)
+static void memberRetired(void *userdata)
+{
+    vmessserver_lstate_t *client = userdata;
+    if (client->next_finished)
+    {
+        vmessserverFinishResponse(client->tunnel, client->line);
+        return;
+    }
+    vmessserverUpdateUdpSourcePause(client->tunnel, client->line);
+    if (client->input_bytes)
+        vmessserverProcessInput(client->tunnel, client->line);
+}
+
+static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     vmessserver_lstate_t *backend = lineGetState(line, t);
     const bool            tcp     = backend->line_kind == kVmessServerLineKindTcpService;
@@ -63,18 +76,30 @@ static void releaseBackend(tunnel_t *t, line_t *line)
     if (wire == NULL)
         return;
 
-    /* Only the wire owns the response suffix, EOF and record counters. */
+    /* Only the wire owns the response suffix, EOF and record counters.
+     * Start its deadline at service loss. A failed stream owes no EOF.
+     * Loss of one UDP backend is local to that exact association. */
     if (lineCanStartWork(wire, t))
     {
-        if (tcp)
-            vmessserverFinishResponse(t, wire);
-        else
-            vmessserverUpdateUdpSourcePause(t, wire);
+        vmessserver_lstate_t *client = lineGetState(wire, t);
+        const bool            wake_reader = client->waiting_for_remote == line;
+        if (wake_reader)
+            client->waiting_for_remote = NULL;
+        if (tcp && reason == kLineCleanupAbort)
+            tunnelFailLine(t, wire);
+        else if (tcp || wake_reader || client->udp_backend_paused != client->udp_source_pause_sent)
+        {
+            if (tcp)
+                tunnelCloseSide(t, wire, true);
+            if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(wire))) &&
+                ! tunnelDecide(t, wire, false, kTunnelDecisionReady, tcp, &client->member_ready, memberRetired, client))
+                tunnelFailLine(t, wire);
+        }
     }
     lineUnref(wire);
 }
 
-static void closeBackend(tunnel_t *t, line_t *line)
+static void closeBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     vmessserver_lstate_t *backend = lineGetState(line, t);
     line_t               *wire    = detachBackend(backend);
@@ -83,18 +108,28 @@ static void closeBackend(tunnel_t *t, line_t *line)
     lineUnref(wire);
     /* Keep its preparation and inventory until this exact slot retires.
      * An earlier received Finish can still claim the same cleanup. */
-    tunnelCloseFrom(t, line, releaseBackend);
+    if (reason == kLineCleanupAbort)
+        tunnelFailLine(t, line);
+    else
+        tunnelCloseFrom(t, line);
 }
 
-void vmessserverReleaseCarrier(tunnel_t *t, line_t *line)
+void vmessserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     vmessserver_lstate_t *client = lineGetState(line, t);
-    client->phase                = kVmessServerPhaseClosing;
+    if (! client->line)
+        return; // Refused transport before parser setup.
+    if (client->line_kind != kVmessServerLineKindClient)
+    {
+        releaseBackend(t, line, reason);
+        return;
+    }
+    client->phase = kVmessServerPhaseClosing;
     vmessserverReason(client, kVmessServerReasonNormal);
     if (client->tcp_service_line)
-        closeBackend(t, client->tcp_service_line);
+        closeBackend(t, client->tcp_service_line, reason);
     if (client->udp_remote_line)
-        closeBackend(t, client->udp_remote_line);
+        closeBackend(t, client->udp_remote_line, reason);
     if (client->udp_destinations != NULL)
     {
         /* Both an incoming Finish and a managed destructor protect the
@@ -103,41 +138,14 @@ void vmessserverReleaseCarrier(tunnel_t *t, line_t *line)
         const vmessserver_tstate_t *ts = tunnelGetState(t);
         for (size_t i = 0; i < ts->packetaddr_max_destinations; ++i)
             if (client->udp_destinations[i] != NULL)
-                closeBackend(t, client->udp_destinations[i]);
+            {
+                /* The wire is gone. An ordered backend close cannot wait
+                 * behind replies parked for its shared queue. */
+                tunnelDiscardInput(t, client->udp_destinations[i], false);
+                closeBackend(t, client->udp_destinations[i], reason);
+            }
     }
     vmessserverLinestateDestroy(client);
-}
-
-void vmessserverCloseLineFromUpstream(tunnel_t *t, line_t *line)
-{
-    vmessserver_lstate_t *client = lineGetState(line, t);
-    assert(client->line_kind == kVmessServerLineKindClient);
-    if (client->phase == kVmessServerPhaseFallback)
-    {
-        vmessserverCloseFallbackFromUpstream(t, line, client);
-        return;
-    }
-    vmessserverReleaseCarrier(t, line);
-}
-
-void vmessserverCloseLineFromDownstream(tunnel_t *t, line_t *line)
-{
-    const vmessserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->line_kind != kVmessServerLineKindClient)
-    {
-        releaseBackend(t, line);
-        return;
-    }
-    /* Only raw fallback has a next-side participant on the wire. */
-    assert(ls->phase == kVmessServerPhaseFallback);
-    vmessserverReleaseCarrier(t, line);
-    tunnelPrevDownstreamFinish(t, line);
-}
-
-void vmessserverCloseLineBidirectional(tunnel_t *t, line_t *line)
-{
-    const vmessserver_lstate_t *ls = lineGetState(line, t);
-    tunnelCloseFrom(t, line, ls->line_kind == kVmessServerLineKindClient ? vmessserverReleaseCarrier : releaseBackend);
 }
 
 void vmessserverTunnelstateDestroy(vmessserver_tstate_t *ts)

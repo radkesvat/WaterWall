@@ -1,5 +1,6 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
+#include "wloop_internal.h"
 
 uint64_t ptcPacketSourceEpoch(tunnel_t *t, const sbuf_t *buf, bool reverse)
 {
@@ -114,45 +115,14 @@ static void canceled(void *arg1, void *arg2, void *arg3, worker_message_cancel_r
     acknowledge(arg1, false);
 }
 
-static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
+static void retireAfterCleanup(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard       arg2;
     discard       arg3;
     retire_t     *retire = arg1;
     tunnel_t     *t      = retire->tunnel;
     ptc_tstate_t *state  = tunnelGetState(t);
-    const wid_t   wid    = ((worker_t *) worker)->wid;
-    if (state->owned_lines != NULL)
-    {
-        for (;;)
-        {
-            line_t *found = NULL;
-            for (line_t *line = state->owned_lines[wid]; line != NULL;)
-            {
-                ptc_lstate_t *ls = lineGetState(line, t);
-                if (matches(&lineGetSourceAddressContext(line)->ip_address, &retire->network, &retire->mask))
-                {
-                    found = line;
-                    break;
-                }
-                line = ls->owned_next;
-            }
-            if (found == NULL)
-                break;
-            if (! lineCanStartWork(found, t))
-            {
-                // A close from the packet line may still be behind earlier
-                // service events. Do not spin on the same linked slot or
-                // acknowledge this range before its producer is detached.
-                const worker_message_submit_result_e result =
-                    sendWorkerMessageForceQueueWithCleanup(wid, retireWorker, canceled, retire, NULL, NULL);
-                assert(result != kWorkerMessageSubmitRejectedCallerRetains);
-                discard result;
-                return;
-            }
-            ptcCloseLineForStop(t, found);
-        }
-    }
+    const wid_t                wid    = ((worker_t *) worker)->wid;
     interface_route_context_t *route = state->routes_v4 != NULL ? state->routes_v4[wid] : NULL;
     if (route != NULL)
     {
@@ -191,6 +161,41 @@ static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
         wwLwipEngineLeave(route->engine, previous);
     }
     acknowledge(retire, true);
+}
+
+static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    retire_t     *retire   = arg1;
+    tunnel_t     *t        = retire->tunnel;
+    ptc_tstate_t *state    = tunnelGetState(t);
+    const wid_t   wid      = ((worker_t *) worker)->wid;
+    bool          affected = false;
+    // Keep the list stable until all matches have been marked. A revoked
+    // source invalidates parked writes, deferred closes and pending Init alike.
+    wloopEnterOperation();
+    for (line_t *line = state->owned_lines ? state->owned_lines[wid] : NULL; line != NULL;)
+    {
+        const ptc_lstate_t *ls = lineGetState(line, t);
+        if (matches(&lineGetSourceAddressContext(line)->ip_address, &retire->network, &retire->mask))
+        {
+            affected = true;
+            tunnelFailLine(t, line);
+        }
+        line = ls->owned_next;
+    }
+    wloopLeaveOperation(getWorkerLoop(wid));
+    if (! affected)
+    {
+        retireAfterCleanup(worker, arg1, arg2, arg3);
+        return;
+    }
+    // A forced message lands outside this worker batch. Abort cleanup
+    // unlinks every affected slot before the continuation sweeps the stack.
+    // Transfer this worker's one acknowledgement to delivery or cancellation.
+    const worker_message_submit_result_e result =
+        sendWorkerMessageForceQueueWithCleanup(wid, retireAfterCleanup, canceled, retire, NULL, NULL);
+    assert(result != kWorkerMessageSubmitRejectedCallerRetains);
+    discard result;
 }
 
 void ptcRetireSourceRange(tunnel_t *t, const ip_addr_t *network, const ip_addr_t *mask, wid_t coordinator,

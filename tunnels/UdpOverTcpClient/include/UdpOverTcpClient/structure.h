@@ -21,12 +21,11 @@ WW_EXPORT tunnel_t    *udpovertcpclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t udpovertcpclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void udpovertcpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void udpovertcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void udpovertcpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void udpovertcpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void udpovertcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void udpovertcpclientLinestateInitialize(udpovertcpclient_lstate_t *ls, buffer_pool_t *pool, bool splice_output);
-void udpovertcpclientLinestateDestroy(tunnel_t *t, line_t *l);
+void udpovertcpclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void udpovertcpclientLogSizeDrop(udpovertcpclient_lstate_t *ls, size_t length);

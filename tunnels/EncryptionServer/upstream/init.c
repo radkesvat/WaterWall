@@ -9,7 +9,7 @@ void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportBoth);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
 

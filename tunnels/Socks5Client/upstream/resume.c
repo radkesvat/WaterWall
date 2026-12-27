@@ -8,16 +8,11 @@ void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l)
     if (ls->phase == kSocks5ClientPhaseClosing)
         return;
 
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
+    if (ls->phase != kSocks5ClientPhaseEstablished)
     {
         ls->prev_paused = false;
-        line_t *udp_l = ls->udp_line;
-        if (udp_l != NULL)
-        {
-            tunnelNextUpstreamResume(t, udp_l);
-        }
         return;
     }
 
-    tunnelNextUpstreamResume(t, l);
+    tunnelNextUpstreamResume(t, ls->kind == kSocks5ClientLineKindUdpApplication ? ls->udp_line : l);
 }

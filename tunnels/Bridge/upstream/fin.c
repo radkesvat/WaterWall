@@ -6,7 +6,5 @@ void bridgeTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     {
         const bridge_tstate_t *state = tunnelGetState(t);
         tunnelPrevDownstreamFinish(state->pair_tun, l);
-        return;
     }
-    tunnelNextUpstreamFinish(t, l);
 }

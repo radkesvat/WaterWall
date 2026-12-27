@@ -6,7 +6,7 @@ void junkdatagramsenderTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     if (! junkdatagramsenderSelectTransport(t, l))
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
 

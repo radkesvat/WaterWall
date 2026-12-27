@@ -251,7 +251,7 @@ tunnel_t *encryptionclientTunnelCreate(node_t *node)
     else
     {
         t->fnInitU    = &encryptionclientTunnelUpstreamInit;
-        t->fnFinishU  = &encryptionclientTunnelUpstreamFinish;
+        t->onLineCleanup = encryptionclientCleanup;
         t->fnPayloadU = &encryptionclientTunnelUpstreamPayload;
         t->fnFinishD  = &encryptionclientTunnelDownstreamFinish;
         t->fnPayloadD = &encryptionclientTunnelDownstreamPayload;

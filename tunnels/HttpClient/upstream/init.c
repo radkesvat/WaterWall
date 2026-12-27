@@ -8,7 +8,7 @@ void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -27,7 +27,7 @@ void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
     httpclient_lstate_t *ls = lineGetState(l, t);
     httpclientLinestateInitialize(ls, t, l);
-    if (ts->websocket_enabled || ts->start_mode == kHttpClientStartRawUpgrade)
+    if (! httpclientUsesHttp2(ts) && (ts->websocket_enabled || ts->start_mode == kHttpClientStartRawUpgrade))
         tunnelStartupHold(&ls->startup, t, l);
     httpclientStartTransport(t, l);
 }
@@ -63,4 +63,6 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
     }
     if (! ok)
         httpclientTransportCloseBothDirections(t, l, ls);
+    else
+        httpclientUpdateRead(ls);
 }

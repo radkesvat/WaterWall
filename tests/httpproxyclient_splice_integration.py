@@ -185,8 +185,7 @@ def run(binary, mode, enabled, auth):
                                 assert f"Host: {wire_origin}:27972\r\n".encode() in request, request
                                 assert (b"Proxy-Authorization: Basic dXNlcjpwYXNz\r\n" in request) == (auth in ("direct", "tls")), request
                                 if not connect:
-                                    if not interop:
-                                        assert b"Connection: close\r\n" in request, request
+                                    assert b"\r\nConnection: close\r\n" in request, request
                                     if chunked:
                                         assert b"Transfer-Encoding: chunked\r\n" in request, request
                                     else:

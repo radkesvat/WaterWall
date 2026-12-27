@@ -3,8 +3,10 @@
  * independent protocol vectors are in vmess_crypto_test.
  * CTest: waterwall.vmess_client_runtime_unit, Debug and Release. */
 #include "VmessClient/internal.h"
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/protocols/proxy_deadline.h"
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
 #include "wloop_internal.h"
@@ -95,11 +97,11 @@ static void expectOnlyReason(vmessclient_reason_t expected)
 }
 static void finishApplication(void)
 {
-    tunnelCloseFrom(f.prev, f.application, NULL);
+    tunnelCloseFrom(f.prev, f.application);
 }
 static void finishTransport(void)
 {
-    tunnelCloseFrom(f.next, f.carrier, NULL);
+    tunnelCloseFrom(f.next, f.carrier);
 }
 static void readRequest(void)
 {
@@ -168,24 +170,32 @@ static void queueAtLimit(bool upload, bool oversized)
 {
     const unsigned count = oversized ? 1 : f.charge_limit ? 1024 : 2;
     const unsigned calls = upload ? f.up_calls : f.down_calls;
+    const size_t   overhead  = tunnelQueuedEventSize() + sizeof(sbuf_t) + kSbufAllocationAlignment + 64;
+    size_t         remaining = kLineQueueLimit - count * overhead;
     for (unsigned i = 0; i < count; ++i)
     {
         const int    step   = i + 1 == count ? f.limit_step : 0;
         const size_t   length   = oversized        ? kVmessClientMaxOrderBytes + 1
                                   : f.charge_limit ? 1024
                                                    : kVmessClientMaxOrderBytes / 2 + step;
-        const size_t charge = f.charge_limit ? kVmessClientMaxOrderCharge / 1024 + step * kSbufAllocationAlignment : 0;
-        const uint16_t padding  = 64 + charge % 64;
-        const size_t   capacity = charge ? charge - sizeof(sbuf_t) - kSbufAllocationAlignment - padding : length;
-        sbuf_t        *buf      = twfTrackAcquired(sbufCreateWithPadding(capacity, padding));
-        twfRequire(! charge || sbufGetQueueCharge(buf) == charge, "wrong VMess allocation step");
+        size_t         capacity = length;
+        if (f.charge_limit)
+        {
+            capacity = (remaining / (count - i)) & ~(size_t) kCpuLineCacheSizeMin1;
+            remaining -= capacity;
+            capacity += step * (kCpuLineCacheSizeMin1 + 1);
+        }
+        sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(capacity, 64));
         sbufSetLength(buf, length);
         memorySet(sbufGetMutablePtr(buf), (uint8_t) i, length);
         if (upload)
             tunnelNextUpstreamPayload(f.prev, f.application, buf);
         else
             tunnelPrevDownstreamPayload(f.next, f.carrier, buf);
-        const bool refused = oversized || step > 0;
+        const bool refused = f.charge_limit && step > 0;
+        if (f.charge_limit && ! step && i + 1 == count)
+            twfRequire(! remaining && lineQueuedCost(f.application, upload).charge == kLineQueueLimit,
+                       "dispatcher did not charge all record storage");
         twfRequire((upload ? f.up_calls : f.down_calls) == calls &&
                        lineRunnableEventCount(f.application) == i + ! refused &&
                        lineCanStartWork(f.application, f.client) == ! refused,
@@ -418,8 +428,8 @@ static cJSON *configuration(const char *security, bool udp)
     cJSON_AddStringToObject(settings, "security", security);
     return settings;
 }
-/* Reverse traffic at the creator consumes the preceding positions in the
- * worker FIFO. The carrier, request and local close all start from this frame. */
+/* Queue independent application work in front of the new carrier.
+ * Its Init and request must progress during that backlog. */
 static void queueCarrier(tunnel_t *owner, line_t *application)
 {
     for (unsigned i = 0; i < queued_before_init; ++i)
@@ -435,7 +445,10 @@ static void queueCarrier(tunnel_t *owner, line_t *application)
                "Init submitted before association and target were ready");
     twfRequire(carrier->first_payload.timer != NULL, "queued Init delayed the first-payload deadline");
     if (initial_action == kInitStopBeforeCarrier)
+    {
+        wloopBeginQuiesce(f.env.loop);
         return;
+    }
     sendApplication("A", 1);
     sendApplication("BC", 2);
     finishApplication();
@@ -528,7 +541,7 @@ static void end(void)
     if (f.carrier != NULL && f.carrier != f.application)
         twfReleaseObservedLine(f.carrier);
     twfReleaseObservedLine(f.application);
-    twfRequire(wloopNTimers(f.env.loop) == 0, "first-payload timer survives owner drain");
+    twfRequire(twfComponentTimers(f.env.loop) == 0, "first-payload timer survives owner drain");
     vmessBodyDestroy(&f.response_encoder);
     twfChainDestroy(f.chain);
     f.client->onDestroy(f.client, wwLifecycleStartupRollback());
@@ -538,6 +551,8 @@ static void end(void)
     memoryFree(f.node.type);
     if (fixture_wid != 0)
     {
+        tunnelDispatchQuiesce(&f.workers[fixture_wid]);
+        tunnelDispatchDrain(&f.workers[fixture_wid]);
         GSTATE.workers_count         = 1;
         GSTATE.workers               = &f.env.worker;
         GSTATE.shortcut_buffer_pools = f.env.pool_shortcut;
@@ -670,7 +685,7 @@ static void timing(void)
         begin(settings, udp);
         initial_action = 0;
         expectTx("nested", 6);
-        twfRequire(f.up_calls == 2 && f.est_count == 1 && wloopNTimers(f.env.loop) == 0,
+        twfRequire(f.up_calls == 2 && f.est_count == 1 && twfComponentTimers(f.env.loop) == 0,
                    "queued Est duplicated or delayed immediate request submission");
         end();
 
@@ -680,7 +695,7 @@ static void timing(void)
         initial_action = kInitQuiesce;
         begin(settings, udp);
         initial_action = 0;
-        twfRequire(lineIsAlive(f.application) && f.up_calls == 1 && wloopNTimers(f.env.loop) == 0 &&
+        twfRequire(lineIsAlive(f.application) && f.up_calls == 1 && twfComponentTimers(f.env.loop) == 0 &&
                        wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
                    "pending stop request interrupted immediate output in the admitted turn");
         readRequest();
@@ -700,9 +715,11 @@ static void timing(void)
             initial_action = kInitAdmissionClosed;
             begin(settings, udp);
             initial_action = 0;
-            twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && wloopNTimers(f.env.loop) == 0,
-                       "first-payload admission refusal stranded the association");
-            expectOnlyReason(kVmessClientReasonAdmissionRefused);
+            twfRequire(! lineTunnelIsAttached(f.application, f.client), "closed admission allowed a new application");
+            tunnelFailLine(f.prev, f.application);
+            twfRequire(! lineIsAlive(f.application) && ! f.init_count && ! f.up_calls && ! f.finishes &&
+                           ! f.transport_finishes && twfComponentTimers(f.env.loop) == 0,
+                       "late Init stranded an association, timer or transport");
             end();
         }
 
@@ -720,7 +737,7 @@ static void timing(void)
         wtimerTestMakePendingOneShot(ls->first_payload.timer);
         discard wloopProcessEvents(f.env.loop, 0);
         refuse_first_payload_reset = false;
-        twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && wloopNTimers(f.env.loop) == 0,
+        twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && twfComponentTimers(f.env.loop) == 0,
                    "first-payload rearm refusal stranded the association");
         expectOnlyReason(kVmessClientReasonAdmissionRefused);
         end();
@@ -743,7 +760,7 @@ static void stopWorker(void)
     tunnelDispatchDrain(&f.env.worker);
     if (lineCanStartWork(f.application, f.prev))
         finishApplication();
-    twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && wloopNTimers(f.env.loop) == 0,
+    twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && twfComponentTimers(f.env.loop) == 0,
                "owner drain retained an application, a carrier or a timer");
 }
 
@@ -756,8 +773,8 @@ static void queuedCarrierStartup(void)
         initial_action     = kInitQueuedCarrier;
         begin(configuration("aes-128-gcm", true), true);
         initial_action = 0;
-        twfRequire(f.init_count == (counts[i] < kTunnelDispatchQuantum) && f.up_calls == 0,
-                   "carrier startup ignored the worker quantum");
+        twfRequire(f.init_count == 1 && f.up_calls == 3,
+                   "application backlog stranded carrier startup or its last write");
         for (unsigned turn = 0; turn <= counts[i] / kTunnelDispatchQuantum + 2 &&
                                 (lineIsAlive(f.application) || lineIsAlive(f.carrier) ||
                                  lineRunnableEventCount(f.application) || lineRunnableEventCount(f.carrier));
@@ -792,6 +809,19 @@ static void queueCarrierPressure(tunnel_t *owner, line_t *application)
 
 static void queuedCarrierTimer(void)
 {
+    twfSetCase("expired UDP application suppresses the carrier idle header before the closing sweep");
+    twfSetTimeMS(twfRealTimeMS());
+    cJSON *settings = configuration("aes-128-gcm", true);
+    cJSON_AddNumberToObject(settings, "first-payload-timeout-ms", 1);
+    begin(settings, true);
+    twfExpireProxyInput(f.prev, f.client, f.application, true);
+    twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0 && ! f.up_calls && ! f.transport_finishes &&
+                   f.application->aborting && f.carrier->aborting && ! lineIsAlive(f.application) &&
+                   ! lineIsAlive(f.carrier),
+               "idle timer sent a request or left an expired UDP association alive");
+    end();
+    twfSetTimeMS(0);
+
     for (unsigned stop = 0; stop < 2; ++stop)
     {
         begin(configuration("aes-128-gcm", true), true);
@@ -803,7 +833,7 @@ static void queuedCarrierTimer(void)
         ls->first_payload.deadline_us = getHRTimeUs() - 1;
         wtimerTestMakePendingOneShot(ls->first_payload.timer);
         discard wloopProcessEvents(f.env.loop, 0);
-        twfRequire(wloopDeferPending(&ls->due_wake) && f.up_calls == 0,
+        twfRequire(tunnelFeedbackPending(&ls->due_wake) && f.up_calls == 0,
                    "timer did not retain the idle request behind pressure");
         if (stop)
             stopWorker();
@@ -1051,6 +1081,43 @@ static void closeAndMalformed(void)
     finishApplication();
     twfRequire(f.up_size == 0, "Finish created request");
     end();
+}
+
+static void tcpResponseAtTransportFinish(void)
+{
+    /* With padding disabled the second record has a fixed size. End the
+     * transport at each byte, including just after the complete length. */
+    for (unsigned authenticated = 0; authenticated < 2; ++authenticated)
+        for (size_t take = 0;; ++take)
+        {
+            cJSON *settings = configuration("aes-128-gcm", false);
+            cJSON_AddBoolToObject(settings, "global-padding", false);
+            cJSON_AddBoolToObject(settings, "authenticated-length", authenticated != 0);
+            begin(settings, false);
+            sendApplication("q", 1);
+            uint8_t      wire[512];
+            const size_t first  = response(wire, sizeof(wire), "A", 1, false);
+            const size_t second = response(wire + first, sizeof(wire) - first, "BCD", 3, false);
+            const size_t prefix = vmessBodyLengthSize(&f.response_encoder);
+            twfRequire(prefix == (authenticated ? 18U : 2U) && take <= second, "unexpected response record size");
+            const bool   partial  = take != 0 && take < second;
+            const size_t expected = take == second ? 4 : 1;
+            sendWire(wire, first + take);
+            twfRequire(lineIsAlive(f.application), "client closed before transport Finish");
+            const size_t sent = f.up_size;
+            finishTransport();
+            twfRequire(! lineIsAlive(f.application) && f.application->aborting == partial &&
+                           f.finishes == (unsigned) ! partial && ! f.transport_finishes && f.up_size == sent,
+                       "TCP response ended incorrectly at a record boundary or inside a record");
+            twfRequire(f.down_size == expected && memoryCompare(f.down, "ABCD", expected) == 0,
+                       "client lost a complete record or delivered an incomplete one");
+            expectOnlyReason(! partial       ? kVmessClientReasonNormalClose
+                             : take < prefix ? kVmessClientReasonLengthFailure
+                                             : kVmessClientReasonBodyFailure);
+            end();
+            if (take == second)
+                break;
+        }
 }
 
 static void destinations(void)
@@ -1334,13 +1401,14 @@ static void busyInputLimits(void)
                 for (unsigned turn = 0; turn <= 1024 / kTunnelDispatchQuantum && lineRunnableEventCount(f.application);
                      ++turn)
                     discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(! lineRunnableEventCount(f.application) && lineIsAlive(f.application) == (step <= 0),
+                twfRequire(! lineRunnableEventCount(f.application) &&
+                               lineIsAlive(f.application) == (! charge || step <= 0),
                            "VMess did not settle busy input");
-                if (step > 0)
+                if (charge && step > 0)
                 {
-                    twfRequire(f.finishes == 1 && f.transport_finishes == 1 &&
+                    twfRequire(f.application->aborting && ! f.finishes && ! f.transport_finishes &&
                                    (upload ? f.up_size : f.down_size) == before + 1,
-                               "dispatcher overflow delivered part of the canceled batch or lost Finish");
+                               "dispatcher overflow delivered part of the canceled batch or sent Finish");
                     end();
                     continue;
                 }
@@ -1362,8 +1430,9 @@ static void busyInputLimits(void)
             sendApplication("C", 1);
         else
             sendWire("C", 1);
-        twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.transport_finishes == 1,
-                   "VMess dispatcher accepted an oversized queued input");
+        twfRequire(! lineIsAlive(f.application) && f.application->aborting && ! f.finishes && ! f.transport_finishes,
+                   "VMess delivered an oversized queued record or sent Finish");
+        expectOnlyReason(kVmessClientReasonRetainedInput);
         end();
 
         /* Direct input skips dispatcher accounting. The VMess record
@@ -1782,6 +1851,7 @@ int main(void)
     TEST_RUN_CASE(modesAndSplits);
     TEST_RUN_CASE(reentryAndPressure);
     TEST_RUN_CASE(closeAndMalformed);
+    TEST_RUN_CASE(tcpResponseAtTransportFinish);
     TEST_RUN_CASE(destinations);
     TEST_RUN_CASE(reservedPacketAddressTarget);
     TEST_RUN_CASE(recordBufferSizing);

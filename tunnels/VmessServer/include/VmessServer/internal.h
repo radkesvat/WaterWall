@@ -7,11 +7,10 @@ void vmessserverLinestateInitialize(vmessserver_lstate_t *ls, tunnel_t *t, line_
 void vmessserverLinestateDestroy(vmessserver_lstate_t *ls);
 void vmessserverTunnelstateDestroy(vmessserver_tstate_t *ts);
 
-void vmessserverCloseLineFromUpstream(tunnel_t *t, line_t *l);
-void vmessserverCloseLineFromDownstream(tunnel_t *t, line_t *l);
-void vmessserverReleaseCarrier(tunnel_t *t, line_t *line);
-void vmessserverCloseLineBidirectional(tunnel_t *t, line_t *l);
-bool vmessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf, size_t application_bytes);
+extern const tunnel_payload_admission_t vmessserverResponseAdmission;
+
+void vmessserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
+void vmessserverForwardResponse(vmessserver_lstate_t *backend, sbuf_t *buf, size_t application_bytes);
 bool vmessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted);
 void vmessserverFinishResponse(tunnel_t *t, line_t *l);
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
@@ -20,9 +19,11 @@ bool vmessserverSendFallbackPayload(tunnel_t *t, line_t *l, vmessserver_lstate_t
 bool vmessserverGatherHeader(vmessserver_lstate_t *ls, uint16_t needed);
 void vmessserverRetainActiveHead(vmessserver_lstate_t *ls);
 bool vmessserverStartFallback(tunnel_t *t, line_t *l);
-void vmessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
 
 void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused);
+void vmessserverHoldPacketWriter(vmessserver_lstate_t *backend);
+void vmessserverReleasePacketWriters(vmessserver_lstate_t *client);
+void vmessserverSchedulePacketReplies(vmessserver_lstate_t *client);
 bool vmessserverLineAuthenticated(const vmessserver_lstate_t *ls);
 void vmessserverRecordLineUser(line_t *l, vmessserver_lstate_t *ls);
 void vmessserverApplyDestinationContext(line_t *l, const address_context_t *target, bool udp);
@@ -32,6 +33,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *l, vmessserver_lstate_
 
 /* The wire carrier is borrowed normal; TCP service and UDP backend lines are owned normal. */
 void        vmessserverProcessInput(tunnel_t *t, line_t *line);
+void        vmessserverFinishInput(vmessserver_lstate_t *ls);
 bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload, line_t **selected);
 bool        vmessserverRegisterApi(tunnel_t *t);
 void        vmessserverReason(vmessserver_lstate_t *ls, vmessserver_reason_t reason);

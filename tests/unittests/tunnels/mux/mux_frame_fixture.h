@@ -11,12 +11,16 @@
 #else
 #include "muxserver_fixture.h"
 #endif
+#include "mux_receive_fixture.h"
 
 typedef struct mux_frame_observer_s
 {
     struct mux_frame_observer_s *next;
     line_t                      *line;
     tunnel_t                    *endpoint;
+    line_t                      *carrier;
+    mux_cid_t                    cid;
+    bool                         opened;
 } mux_frame_observer_t;
 
 typedef struct mux_frame_fixture_s
@@ -24,16 +28,68 @@ typedef struct mux_frame_fixture_s
     twf_worker_env_t      env;
     twf_trace_t           trace;
     tunnel_t             *prev, *mux, *next, *relay;
+    tunnel_t             *hops[3];
     tunnel_chain_t       *chain;
     line_t               *parent_l, *child_l;
     mux_frame_observer_t *observers;
     uint8_t              *capture;
 } mux_frame_fixture_t;
 
+#ifdef MUX_OUTPUT_CLIENT
+enum
+{
+    kReceiveUp = false
+};
+#else
+enum
+{
+    kReceiveUp = true
+};
+#endif
+
+static mux_frame_fixture_t *frameFixture;
+static bool                 frameSerialPath;
+#ifdef MUX_FRAME_TCP_ADAPTER
+static bool      frameTcpEndpoint;
+static void      frameAttachTcp(tunnel_t *t, line_t *line);
+static tunnel_t *frameCreateTcpEndpoint(twf_trace_t *trace);
+#endif
+
+static void frameBlock(mux_frame_fixture_t *f, line_t *line)
+{
+    if (kReceiveUp)
+        tunnelBlockUpstreamPayload(f->next, line);
+    else
+        tunnelBlockDownstreamPayload(f->prev, line);
+}
+
+static void frameUnblock(mux_frame_fixture_t *f, line_t *line)
+{
+    if (kReceiveUp)
+        tunnelUnblockUpstreamPayload(f->next, line);
+    else
+        tunnelUnblockDownstreamPayload(f->prev, line);
+}
+
+static buffer_budget_cost_t frameCost(const line_t *line)
+{
+    return lineQueuedCost(line, kReceiveUp);
+}
+
+static size_t frameQueued(const line_t *line)
+{
+    return lineQueuedPayloadCount(line, kReceiveUp);
+}
+
 static line_t *frameLine(mux_frame_fixture_t *f, tunnel_t *creator)
 {
-    mux_frame_observer_t *item = memoryAllocate(sizeof(*item));
+    mux_frame_observer_t *item = memoryAllocateZero(sizeof(*item));
     item->line                 = twfObservedLine(creator);
+    for (unsigned up = 0; up < 2; ++up)
+        twfRequire(item->line->directions[up].budget == &item->line->default_budget &&
+                       ! item->line->directions[up].observer && ! item->line->directions[up].owner &&
+                       ! lineQueuedCost(item->line, up).charge,
+                   "a fresh line inherited a directional binding or charge");
     item->endpoint             = creator == f->prev ? f->prev : f->next;
     item->next                 = f->observers;
     f->observers               = item;
@@ -45,9 +101,22 @@ static void frameEndpointInit(tunnel_t *next, line_t *line)
     twfRequire(lineCanStartWork(line, next), "carrier or service did not reach its endpoint");
 }
 
+static tunnel_t *frameEndpoint(twf_trace_t *trace, bool next)
+{
+#ifdef MUX_FRAME_TCP_ADAPTER
+    if (frameTcpEndpoint && next == kReceiveUp)
+        return frameCreateTcpEndpoint(trace);
+#endif
+    if (! next)
+        return twfCreatePrevTunnel(trace);
+    tunnel_t *endpoint = twfCreateNextTunnel(trace);
+    endpoint->fnInitU  = frameEndpointInit;
+    return endpoint;
+}
+
 static void closeFrameEndpoint(tunnel_t *endpoint, line_t *line)
 {
-    tunnelCloseFrom(endpoint, line, NULL);
+    tunnelCloseFrom(endpoint, line);
 }
 
 #ifdef MUX_OUTPUT_CLIENT
@@ -55,29 +124,29 @@ typedef mux_frame_fixture_t muxclient_fixture_t;
 
 /* A sibling may open inside a callback. Leave the prepared association
  * with the application owner until its Init reaches the MuxClient slot. */
-typedef struct mux_frame_start_s
-{
-    line_t   *carrier;
-    mux_cid_t cid;
-    bool      paused;
-} mux_frame_start_t;
-
 static void frameChildInit(tunnel_t *t, line_t *line)
 {
-    mux_frame_start_t start = *(mux_frame_start_t *) lineGetState(line, t->prev);
-    lineZeroState(lineGetState(line, t->prev), sizeof(start));
-    twfRequire(lineCanStartWork(start.carrier, t), "selected carrier retired before child setup");
+    const mux_frame_observer_t *start = frameFixture->observers;
+    while (start && start->line != line)
+        start = start->next;
+    twfRequire(start && lineCanStartWork(start->carrier, t), "selected carrier retired before child setup");
     muxclient_lstate_t *child = lineGetState(line, t);
-    muxclientLinestateInitialize(t, child, line, true, start.cid);
-    child->paused               = start.paused;
-    child->open_frame_submitted = start.paused;
-    muxJoinConnection(lineGetState(start.carrier, t), child);
+    muxclientLinestateInitialize(t, child, line, true, start->cid);
+    child->open_frame_submitted = start->opened;
+    twfRequire(muxJoinConnection(lineGetState(start->carrier, t), child),
+               "failed to attach the child receive direction");
 }
 
-static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid, bool paused)
+static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid, bool opened)
 {
-    line_t *line                                       = frameLine(f, f->prev);
-    *(mux_frame_start_t *) lineGetState(line, f->prev) = (mux_frame_start_t) {parent, cid, paused};
+    line_t *line          = frameLine(f, f->prev);
+    f->observers->carrier = parent;
+    f->observers->cid     = cid;
+    f->observers->opened  = opened;
+#ifdef MUX_FRAME_TCP_ADAPTER
+    if (frameTcpEndpoint)
+        frameAttachTcp(f->prev, line);
+#endif
     tunnelNextUpstreamInit(f->prev, line);
     return line;
 }
@@ -108,13 +177,13 @@ static line_t *frameParent(mux_frame_fixture_t *f)
     return line;
 }
 
-static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid, bool paused)
+static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid, bool opened)
 {
     line_t             *line  = frameLine(f, f->mux);
     muxserver_lstate_t *child = lineGetState(line, f->mux);
     muxserverLinestateInitialize(f->mux, child, line, true, cid);
-    child->paused = paused;
-    muxJoinConnection(lineGetState(parent, f->mux), child);
+    discard opened;
+    twfRequire(muxJoinConnection(lineGetState(parent, f->mux), child), "failed to attach the child receive direction");
     tunnelNextUpstreamInit(f->mux, line);
     return line;
 }
@@ -122,20 +191,35 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
 
 static void frameStart(mux_frame_fixture_t *f, mux_cid_t cid)
 {
+    frameFixture = f;
     f->observers = NULL;
-#ifdef MUX_OUTPUT_CLIENT
-    f->prev = twfCreatePrevTunnelWithState(&f->trace, sizeof(mux_frame_start_t));
-#else
-    f->prev = twfCreatePrevTunnel(&f->trace);
-#endif
-    f->next          = twfCreateNextTunnel(&f->trace);
-    f->next->fnInitU = frameEndpointInit;
+    f->prev      = frameEndpoint(&f->trace, false);
+    f->next      = frameEndpoint(&f->trace, true);
     /* Exercise carrier pressure through a real indexed relay, including
      * the synthetic transport used for the repeated-signal cases. */
     f->relay = tunnelCreate(NULL, 0, 0);
     twfRequire(f->relay != NULL, "failed to create carrier relay");
+    tunnel_t *slots[]    = {f->prev, f->mux, f->relay, f->next, NULL, NULL, NULL};
+    uint16_t  slot_count = 4;
+    // Number the optional child relays in delivery order in both roles.
+    tunnel_t *child_edge = f->mux;
+    memoryZero(f->hops, sizeof(f->hops));
+    if (frameSerialPath)
+    {
+        for (size_t i = 0; i < ARRAY_SIZE(f->hops); ++i)
+        {
+            tunnel_t *hop = tunnelCreate(NULL, 0, 0);
+            twfRequire(hop != NULL, "failed to create a child relay");
+            f->hops[i] = slots[slot_count++] = hop;
+            if (kReceiveUp)
+                tunnelBind(child_edge, hop);
+            else
+                tunnelBind(hop, child_edge);
+            child_edge = hop;
+        }
+    }
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelBind(f->prev, f->mux);
+    tunnelBind(f->prev, child_edge);
     tunnelBind(f->mux, f->relay);
     tunnelBind(f->relay, f->next);
     muxclientTestBind(f->mux);
@@ -143,11 +227,11 @@ static void frameStart(mux_frame_fixture_t *f, mux_cid_t cid)
 #else
     tunnelBind(f->prev, f->relay);
     tunnelBind(f->relay, f->mux);
-    tunnelBind(f->mux, f->next);
+    tunnelBind(child_edge, f->next);
     muxserverTestBind(f->mux);
     f->mux->fnInitU = frameParentInit;
 #endif
-    f->chain    = twfChainCreate((tunnel_t *[]) {f->prev, f->mux, f->relay, f->next}, 4, false);
+    f->chain    = twfChainCreate(slots, slot_count, false);
     f->parent_l = frameParent(f);
     f->child_l  = frameChild(f, f->parent_l, cid, false);
 }
@@ -161,13 +245,21 @@ static void frameStop(mux_frame_fixture_t *f)
     muxserverTunnelOnWorkerQuiesce(f->mux, 0, shutdown);
 #endif
     for (mux_frame_observer_t *item = f->observers; item; item = item->next)
-        if (lineCanStartWork(item->line, item->endpoint))
-            closeFrameEndpoint(item->endpoint, item->line);
+        if (lineIsAlive(item->line))
+            tunnelFailLine(item->endpoint, item->line);
 #ifdef MUX_OUTPUT_CLIENT
     muxclientTunnelOnWorkerStop(f->mux, 0, shutdown);
 #else
     muxserverTunnelOnWorkerStop(f->mux, 0, shutdown);
 #endif
+    frameFixture = NULL;
+#ifdef MUX_OUTPUT_CLIENT
+    muxclient_tstate_t *ts = tunnelGetState(f->mux);
+#else
+    muxserver_tstate_t *ts = tunnelGetState(f->mux);
+#endif
+    muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
+    muxMemoryCheckEmpty(&ts->memory_budget);
     while (f->observers)
     {
         mux_frame_observer_t *item = f->observers;
@@ -179,6 +271,9 @@ static void frameStop(mux_frame_fixture_t *f)
     twfChainDestroy(f->chain);
     tunnelDestroy(f->prev);
     tunnelDestroy(f->relay);
+    for (size_t i = 0; i < ARRAY_SIZE(f->hops); ++i)
+        if (f->hops[i])
+            tunnelDestroy(f->hops[i]);
     tunnelDestroy(f->next);
 }
 

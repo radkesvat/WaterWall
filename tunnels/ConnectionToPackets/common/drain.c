@@ -695,6 +695,13 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
     {
         drain->bytes = ctpDrainTakeBytes(ls, total, lineGetWID(ls->line));
     }
+    if (! tunnelDispatchHasTime(ls->line))
+    {
+        memoryFree(drain->bytes);
+        memoryFree(drain);
+        ctpDrainBudgetRelease(ts, total);
+        return kCtpTcpDrainFailed;
+    }
 
     drain->netif_ctx = ls->netif_ctx;
     assert(drain->netif_ctx != NULL && drain->netif_ctx->engine == wwLwipEngineCurrent());

@@ -61,7 +61,6 @@ typedef struct hps_header_s
     uint64_t        max_forwards;
     unsigned        status;
     bool            http10 : 1;
-    bool            close : 1;
     bool            connect : 1;
     bool            head : 1;
     bool            options : 1;
@@ -72,7 +71,6 @@ typedef struct hps_header_s
 } hps_header_t;
 
 bool hpsAuthority(const char *text, size_t len, bool explicit_port, hps_authority_t *out);
-bool hpsAuthorityEqual(const hps_authority_t *a, const hps_authority_t *b);
 /* 0 means valid; otherwise an HTTP refusal status. */
 unsigned hpsParseHeader(char *block, size_t len, bool response, bool response_to_head, hps_header_t *out);
 /* Consume one validated streaming slice; emit=false discards chunk framing for HTTP/1.0. */

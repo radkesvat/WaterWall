@@ -14,7 +14,7 @@ void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         if (transport == 0)
         {
             tunnelLogTransportRefusal(t, dest, kAddressContextTransportTcp);
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
             return;
         }
         addresscontextSetTransportOffer(dest, transport);

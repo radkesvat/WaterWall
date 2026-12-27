@@ -491,15 +491,17 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->fnPauseU   = &vmessserverTunnelUpstreamPause;
     t->fnResumeU  = &vmessserverTunnelUpstreamResume;
     t->fnEstD     = &vmessserverTunnelDownstreamEst;
-    t->fnFinishD  = &vmessserverTunnelDownstreamFinish;
     t->fnPayloadD = &vmessserverTunnelDownstreamPayload;
     t->fnPauseD   = &vmessserverTunnelDownstreamPause;
     t->fnResumeD  = &vmessserverTunnelDownstreamResume;
+
+    t->payloadAdmissionD = &vmessserverResponseAdmission;
 
     t->onQuiesceRequest = vmessserverAuthOnQuiesceRequest;
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;
     t->onWorkerStop     = vmessserverAuthOnWorkerStop;
     t->onPrepare        = &vmessserverTunnelOnPrepair;
+    t->onLineCleanup    = vmessserverCleanup;
     t->onDestroy        = &vmessserverTunnelDestroy;
 
     if (! nodeHasNext(node))

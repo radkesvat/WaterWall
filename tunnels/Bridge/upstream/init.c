@@ -17,12 +17,12 @@ void bridgeTunnelUpstreamInit(tunnel_t *t, line_t *l)
         if (t->next != NULL)
             tunnelNextUpstreamInit(t, l);
         else
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
         return;
     }
     if (peer->prev == NULL || lineTunnelIsAttached(l, peer->prev))
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     tunnelSelectUpstreamInit(t, l, peer->prev);

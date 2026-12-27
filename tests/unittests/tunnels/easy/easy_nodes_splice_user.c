@@ -92,6 +92,7 @@ void testUserControllerSplice(bool splice)
         {
             easy_fixture_t f;
             easySetup(&f, tunnelCreate(NULL, sizeof(usercontroller_tstate_t), kLineStateSize));
+            f.node->onLineCleanup                  = usercontrollerLinestateDestroy;
             f.node->fnInitU                        = usercontrollerTunnelUpstreamInit;
             f.node->fnFinishU                      = usercontrollerTunnelUpstreamFinish;
             f.node->fnFinishD                      = usercontrollerTunnelDownstreamFinish;
@@ -128,12 +129,12 @@ void testUserControllerSplice(bool splice)
                 else
                     tunnelNextUpstreamPayload(f.prev, f.line, buf);
                 easyRequireDisposed();
-                easyRequire(! lineIsAlive(f.line) && f.finishes == 2 && releases == 1,
+                easyRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && releases == 1,
                             "rejection must dispose then close/release once");
             }
             else
             {
-                tunnelCloseFrom(reverse ? f.next : f.prev, f.line, NULL);
+                tunnelCloseFrom(reverse ? f.next : f.prev, f.line);
                 easyRequire(! lineIsAlive(f.line) && f.finishes == 1, "anonymous relay reflected or missed Finish");
             }
             easyTeardown(&f);

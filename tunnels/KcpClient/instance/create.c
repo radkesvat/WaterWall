@@ -8,16 +8,17 @@ tunnel_t *kcpclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &kcpclientTunnelUpstreamInit;
-    t->fnFinishU  = &kcpclientTunnelUpstreamFinish;
-    t->fnPayloadU = &kcpclientTunnelUpstreamPayload;
-    t->fnPauseU   = &kcpclientTunnelUpstreamPause;
-    t->fnResumeU  = &kcpclientTunnelUpstreamResume;
-    t->fnEstD     = &kcpclientTunnelDownstreamEst;
-    t->fnFinishD  = &kcpclientTunnelDownstreamFinish;
-    t->fnPayloadD = &kcpclientTunnelDownstreamPayload;
-    t->fnPauseD   = &kcpclientTunnelDownstreamPause;
-    t->fnResumeD  = &kcpclientTunnelDownstreamResume;
+    t->onLineCleanup = kcpclientCleanup;
+    t->fnInitU       = &kcpclientTunnelUpstreamInit;
+    t->fnFinishU     = &kcpclientTunnelUpstreamFinish;
+    t->fnPayloadU    = &kcpclientTunnelUpstreamPayload;
+    t->fnPauseU      = &kcpclientTunnelUpstreamPause;
+    t->fnResumeU     = &kcpclientTunnelUpstreamResume;
+    t->fnEstD        = &kcpclientTunnelDownstreamEst;
+    t->fnFinishD     = &kcpclientTunnelDownstreamFinish;
+    t->fnPayloadD    = &kcpclientTunnelDownstreamPayload;
+    t->fnPauseD      = &kcpclientTunnelDownstreamPause;
+    t->fnResumeD     = &kcpclientTunnelDownstreamResume;
 
     t->onQuiesceRequest = &kcpclientTunnelOnQuiesceRequest;
 

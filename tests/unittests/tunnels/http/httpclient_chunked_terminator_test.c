@@ -48,6 +48,7 @@ static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
+    fixture->http->onLineCleanup = httpclientCleanupLine;
     fixture->http->fnInitU    = responseInit;
     fixture->http->fnPayloadD = httpclientTunnelDownstreamPayload;
     fixture->http->fnFinishD  = httpclientTunnelDownstreamFinish;
@@ -73,7 +74,7 @@ static void fixtureTeardown(httpclient_chunked_fixture_t *fixture)
 {
     httpclient_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     twfRequire(ls->tunnel == fixture->http, "HttpClient destroyed its state at HTTP body end");
-    tunnelCloseFrom(fixture->next, fixture->line, NULL);
+    tunnelCloseFrom(fixture->next, fixture->line);
     twfRequireNoLeakedBuffers();
 
     twfReleaseObservedLine(fixture->line);

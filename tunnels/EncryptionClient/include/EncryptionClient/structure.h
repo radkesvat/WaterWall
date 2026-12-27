@@ -31,14 +31,13 @@ WW_EXPORT tunnel_t    *encryptionclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t encryptionclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void encryptionclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void encryptionclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void encryptionclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void encryptionclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void encryptionclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void encryptionclientLinestateInitialize(encryptionclient_lstate_t *ls, buffer_pool_t *pool, bool datagram);
-void encryptionclientLinestateDestroy(tunnel_t *t, line_t *l);
+void encryptionclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void encryptionclientTunnelstateDestroy(encryptionclient_tstate_t *ts);
 

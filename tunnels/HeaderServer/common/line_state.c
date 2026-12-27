@@ -6,8 +6,9 @@ void headerserverLinestateInitialize(headerserver_lstate_t *ls, line_t *l)
     bufferstreamInitEmpty(&ls->read_stream, lineGetBufferPool(l), 0);
 }
 
-void headerserverLinestateDestroy(tunnel_t *t, line_t *l)
+void headerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                reason;
     headerserver_lstate_t *ls = lineGetState(l, t);
 
     bufferstreamDestroy(&ls->read_stream);

@@ -16,13 +16,15 @@ static void testerclientArmWatchdog(tunnel_t *t, line_t *l)
         assert(result == kLineTaskSubmitTimerArmed);
 }
 
-static void testerclientInitSettled(void *userdata)
+static void testerclientStartRequest(void *userdata)
 {
     tunnel_t              *t  = userdata;
     testerclient_tstate_t *ts = tunnelGetState(t);
     line_t                *l  = ts->workers[getCurrentWorkerWID()].line;
     testerclient_lstate_t *ls = lineGetState(l, t);
-    ls->request_ready         = true;
+    if (! tunnelCanSend(t, l, true))
+        return;
+    ls->request_ready = true;
     if (testerclientScheduleRequestSend(t, l, ls))
         testerclientArmWatchdog(t, l);
 }
@@ -70,10 +72,14 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
 
     if (! ts->packet_mode)
     {
-        // A direct startup may already have lost this slot. A worker
-        // startup needs the final pressure state after any queued replies.
-        if (lineCanStartWork(l, t) && ! tunnelAfterFeedback(l, &ls->feedback, testerclientInitSettled, t))
-            tunnelCloseFrom(t, l, testerclientReleaseStream);
+        // A direct Init may retire this slot. Only queued pressure can
+        // change admission for the first request on a surviving stream.
+        if (! lineCanStartWork(l, t))
+            return;
+        if (! tunnelPressurePending(t, l, true))
+            testerclientStartRequest(t);
+        else if (! tunnelDecide(t, l, true, kTunnelDecisionPressure, false, &ls->feedback, testerclientStartRequest, t))
+            tunnelCloseFrom(t, l);
         return;
     }
     if (ls->terminal_failure)

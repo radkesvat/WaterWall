@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../../session_output_result.h"
 #include "KcpCommon/settings.h"
 #include "ikcp.h"
 #include "ww_fec.h"
@@ -84,13 +85,16 @@ typedef struct kcp_config_s
 
 typedef struct kcp_callbacks_s
 {
-    /* A tunnel endpoint checks its own destination before taking a staged
-     * datagram or a recovered stream record. False leaves it in the engine. */
-    bool (*ready)(void *user, bool wire, unsigned sent, bool backlog);
+    /* A line-backed endpoint checks its live links once per driver entry. */
+    bool (*admit)(void *user);
+    /* A wait leaves the record in KCP. Only a stream reply to a departed
+     * reader can be consumed without delivery. */
+    session_output_result_t (*check_output)(void *user, bool wire, unsigned sent, bool backlog);
     /* Payload and emit transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
-    void (*peer_close)(void *user);
+    /* Return false only if an earlier local Finish must first drain its input. */
+    bool (*peer_close)(void *user);
     void (*pressure)(void *user, bool paused);
     /* terminal may release the owner's reference; destroy_user runs at final release. */
     void (*terminal)(void *user, kcp_result_t result);
@@ -113,12 +117,14 @@ void kcpSessionSend(kcp_session_t *session, sbuf_t *payload);
 /* Input takes ownership of the complete outer datagram. Identity is checked before FEC/KCP. */
 void kcpSessionInput(kcp_session_t *session, sbuf_t *packet);
 /* Publish closing before calling the detached application's hook, then drain if still alive. */
-void kcpSessionAppFinish(kcp_session_t *session, void (*before_drain)(void *user));
+void kcpSessionAppFinish(kcp_session_t *session, uint64_t submitted_ms, void (*before_drain)(void *user));
 void kcpSessionAbort(kcp_session_t *session, kcp_result_t result);
 void kcpSessionTick(kcp_session_t *session, uint64_t now);
 void kcpSessionQuiesce(kcp_session_t *session);
 bool kcpSessionIsAlive(const kcp_session_t *session);
 bool kcpSessionIsReady(const kcp_session_t *session);
+/* At carrier Finish only. The endpoint must also check for writes still in WW. */
+bool kcpSessionCanFinishReader(const kcp_session_t *session);
 /* Local KCP producer hold; published before the pressure callback. */
 bool                  kcpSessionIsPressured(const kcp_session_t *session);
 const kcp_settings_t *kcpSessionSettings(const kcp_session_t *session);

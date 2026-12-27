@@ -46,19 +46,24 @@ buffer_queue_t bufferqueueCreate(int init_capacity)
     return bq;
 }
 
-bool bufferqueueReserveExtra(buffer_queue_t *self, size_t extra)
+bool bufferqueueCanReserveExtra(const buffer_queue_t *self, size_t extra)
 {
     const size_t size = (size_t) ww_sbuffer_queue_t_size(&self->q);
     /* STC rounds the ring to a power of two, reserves one empty slot and
      * computes its byte size in isize_t. Bound the rounded storage as well as
      * the entry count before calling its unchecked arithmetic. */
     const size_t maximum_capacity = (size_t) PTRDIFF_MAX / (2U * sizeof(*self->q.cbuf));
-    if (UNLIKELY(size > maximum_capacity || extra > maximum_capacity - size))
+    return size <= maximum_capacity && extra <= maximum_capacity - size;
+}
+
+bool bufferqueueReserveExtra(buffer_queue_t *self, size_t extra)
+{
+    if (UNLIKELY(! bufferqueueCanReserveExtra(self, extra)))
     {
         return false;
     }
 
-    return ww_sbuffer_queue_t_reserve(&self->q, (isize_t) (size + extra));
+    return ww_sbuffer_queue_t_reserve(&self->q, (isize_t) (bufferqueueGetEntryCount(self) + extra));
 }
 
 void bufferqueueDestroy(buffer_queue_t *self)

@@ -44,7 +44,7 @@ static void coverInit(tunnel_t *t, line_t *l)
         }
         else if (init_action == 5)
         {
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
         }
         else if (init_action == 6)
         {
@@ -57,7 +57,7 @@ static void coverInit(tunnel_t *t, line_t *l)
     }
     else if (init_action == 2)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -82,6 +82,8 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     tunnelBind(f->prev, f->tls);
     tunnelBind(f->tls, f->next);
     tunnelBindDown(f->tls, f->cover);
+    f->wire.capture              = f->captured;
+    f->wire.capture_capacity     = sizeof(f->captured);
     f->fallback.capture          = f->captured;
     f->fallback.capture_capacity = sizeof(f->captured);
     tlsserver_tstate_t *ts       = tunnelGetState(f->tls);
@@ -115,7 +117,7 @@ static void teardown(fixture_t *f)
 {
     if (lineIsAlive(f->line))
     {
-        tunnelCloseFrom(f->prev, f->line, NULL);
+        tunnelCloseFrom(f->prev, f->line);
     }
     if (g_fallback_finish_task.pending)
     {
@@ -166,6 +168,33 @@ static void sendBytes(fixture_t *f, const uint8_t *bytes, size_t length)
     tunnelUpstreamPayload(f->tls, f->line, buf);
 }
 
+/* Advance the client through the production server's captured flights.
+ * The server can send an HRR before the actual ServerHello. Neither starts
+ * the protected service. Only a verified Finished can do that. */
+static void completeProtected(fixture_t *f)
+{
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        twfRequire(f->protected.next_init == 0 && f->fallback.next_init == 0 && f->wire.capture_len > 0,
+                   "service opened before client Finished or handshake stalled");
+        const int length = (int) f->wire.capture_len;
+        twfRequire(BIO_write(SSL_get_rbio(f->client), f->wire.capture, length) == length, "server handshake flight");
+        f->wire.capture_len = 0;
+        const int rc        = SSL_do_handshake(f->client);
+        twfRequire(rc == 1 || SSL_get_error(f->client, rc) == SSL_ERROR_WANT_READ, "client handshake failed");
+        uint8_t   bytes[8192];
+        const int n = BIO_read(SSL_get_wbio(f->client), bytes, sizeof(bytes));
+        twfRequire(n > 0, "missing client handshake flight");
+        sendBytes(f, bytes, (size_t) n);
+        if (rc == 1)
+        {
+            twfRequire(f->protected.next_init == 1 && f->fallback.next_init == 0, "protected service admission");
+            return;
+        }
+    }
+    twfRequire(false, "client Finished never reached TLS");
+}
+
 enum receiver_pressure_action
 {
     kReceiverUnchanged,
@@ -214,6 +243,8 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
     sendBytes(&f, bytes, n);
+    if (! fallback)
+        completeProtected(&f);
     twfRequire(trace->next_init == 1, "receiver pressure prevented branch selection");
     if (close)
     {
@@ -399,9 +430,14 @@ static void tlsCase(const char *sni, bool fallback, bool match)
     if (match)
     {
         tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
-        twfRequire(lineIsAlive(f.line) && ls->tls_committed && f.protected.next_init == 1 && f.wire.prev_payload > 0 &&
+        twfRequire(lineIsAlive(f.line) && ls->tls_committed && f.protected.next_init == 0 && f.wire.prev_payload > 0 &&
                        bufferstreamIsEmpty(&ls->fallback_probe),
                    "matching TLS commitment");
+        completeProtected(&f);
+        f.prev->fnEstD = twfPrevEst;
+        tunnelPrevDownstreamEst(f.next, f.line);
+        tunnelPrevDownstreamEst(f.next, f.line);
+        twfRequire(f.wire.prev_est == 2, "protected service lost a repeated Est");
     }
     else
     {
@@ -433,9 +469,9 @@ static void malformedCase(void)
     teardown(&f);
 }
 
-static void retryCase(void)
+static void retryCase(bool valid)
 {
-    twfSetCase("HelloRetryRequest commits the protected branch");
+    twfSetCase("HelloRetryRequest commits TLS without starting the protected service");
     fixture_t f;
     setup(&f, "protected.integration.test", TLS1_3_VERSION, true);
     tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
@@ -444,13 +480,18 @@ static void retryCase(void)
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
     sendBytes(&f, bytes, n);
-    twfRequire(lineIsAlive(f.line) && ls->tls_committed && ! ls->handshake_completed && f.protected.next_init == 1 &&
+    twfRequire(lineIsAlive(f.line) && ls->tls_committed && ! ls->handshake_completed && f.protected.next_init == 0 &&
                    f.fallback.next_init == 0,
                "HRR committed TLS");
-    /* An invalid second flight after HRR must never hand off to cover. */
-    const uint8_t alert[] = {21, 3, 3, 0, 2, 2, 40};
-    sendBytes(&f, alert, sizeof(alert));
-    twfRequire(! lineIsAlive(f.line) && f.fallback.next_init == 0, "post-HRR failure stays on TLS");
+    if (valid)
+        completeProtected(&f);
+    else
+    {
+        const uint8_t alert[] = {21, 3, 3, 0, 2, 2, 40};
+        sendBytes(&f, alert, sizeof(alert));
+        twfRequire(! lineIsAlive(f.line) && f.fallback.next_init == 0 && f.protected.next_init == 0,
+                   "post-HRR failure opened a branch");
+    }
     teardown(&f);
 }
 
@@ -516,7 +557,8 @@ int main(void)
     tlsCase("cover.integration.test", false, false);
     tlsCase(NULL, false, false);
     malformedCase();
-    retryCase();
+    retryCase(false);
+    retryCase(true);
     transcriptLimitCase(false);
     transcriptLimitCase(true);
     puts("tlsserver_sni_fallback_test: all cases passed");

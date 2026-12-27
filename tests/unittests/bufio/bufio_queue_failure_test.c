@@ -194,9 +194,11 @@ static bool testQueueGeometryRejection(void)
     /* This many entries fit before STC adds an empty slot and rounds its ring;
      * the real pointer array would exceed the container's signed byte range. */
     const size_t excessive_entries = (size_t) PTRDIFF_MAX / sizeof(sbuf_t *);
-    const bool   rejected          = ! bufferqueueReserveExtra(&queue, excessive_entries) &&
-                          ! bufferqueueReserveExtra(&queue, SIZE_MAX) && queue.q.cbuf == NULL &&
-                          bufferqueueGetEntryCount(&queue) == 0;
+    const bool   rejected =
+        bufferqueueCanReserveExtra(&queue, 2) && ! bufferqueueCanReserveExtra(&queue, excessive_entries) &&
+        ! bufferqueueCanReserveExtra(&queue, SIZE_MAX) && queue.q.cbuf == NULL &&
+        ! bufferqueueReserveExtra(&queue, excessive_entries) && ! bufferqueueReserveExtra(&queue, SIZE_MAX) &&
+        queue.q.cbuf == NULL && bufferqueueGetEntryCount(&queue) == 0;
     const bool accepted = bufferqueueInit(&queue, 2) && ww_sbuffer_queue_t_capacity(&queue.q) >= 2;
     bufferqueueDestroy(&queue);
     return TEST_CHECK(rejected && accepted, "queue geometry refusal changed storage or rejected valid capacity");

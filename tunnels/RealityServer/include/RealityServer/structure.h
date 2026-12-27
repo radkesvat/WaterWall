@@ -199,7 +199,6 @@ WW_EXPORT api_result_t realityserverTunnelApi(tunnel_t *instance, sbuf_t *messag
 void    realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
-void    realityserverVisitorFinished(tunnel_t *t, line_t *visitor);
 line_t *realityserverFrontend(tunnel_t *t, line_t *source);
 void realityserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
@@ -216,7 +215,7 @@ void realityserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void realityserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool);
-void realityserverCleanup(tunnel_t *t, line_t *l);
+void realityserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void realityserverLinestateDestroy(realityserver_lstate_t *ls);
 void realityserverTunnelstateDestroy(realityserver_tstate_t *ts);
 

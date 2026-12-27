@@ -47,13 +47,13 @@ static void testMergedIngress(void)
     tunnelPrevDownstreamEst(end, a);
     tunnelPrevDownstreamPause(end, b);
     tunnelPrevDownstreamPayload(end, a, bufferpoolGetSmallBuffer(lineGetBufferPool(a)));
-    tunnelCloseFrom(end, a, NULL);
+    tunnelCloseFrom(end, a);
     twfReleaseObservedLine(a);
     twfRequireEqualText(tcp.seq, "epf", "TCP events were misrouted");
     twfRequire(lineCanStartWork(b, state->udp_listener), "TCP closure took down the UDP child");
     tunnelPrevDownstreamResume(end, b);
     tunnelPrevDownstreamPayload(end, b, bufferpoolGetSmallBuffer(lineGetBufferPool(b)));
-    tunnelCloseFrom(state->udp_listener, b, NULL);
+    tunnelCloseFrom(state->udp_listener, b);
     twfReleaseObservedLine(b);
     twfRequireEqualText(udp.seq, "eurp", "UDP events were misrouted");
     twfRequireEqualText(service.seq, "IIF", "listener finish was missed or reflected");

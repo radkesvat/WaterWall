@@ -41,7 +41,8 @@ if(TARGET ww)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
     waterwall_add_native_executable(tunnel_dispatch_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/tunnel_dispatch_test.c)
-    target_link_options(tunnel_dispatch_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+    target_link_options(tunnel_dispatch_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+      "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=localidletableCreateItem")
     target_link_libraries(tunnel_dispatch_test PRIVATE ww)
     add_waterwall_unit_test(waterwall.tunnel_dispatch_unit tunnel_dispatch_test "unit;net;line;chain;lifetime;reentrant")
 

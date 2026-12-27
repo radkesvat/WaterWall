@@ -69,6 +69,7 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = httpserverCleanupLine;
     t->fnInitU    = &httpserverTunnelUpstreamInit;
     t->fnFinishU  = &httpserverTunnelUpstreamFinish;
     t->fnPayloadU = &httpserverTunnelUpstreamPayload;
@@ -93,11 +94,8 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->h1_transport_mode == kHttpH1TransportSplit || ts->version_mode != kHttpVersionModeHttp1)
-    {
-        httpserverSplitInitWorkers(ts);
-        t->onWorkerStop = httpserverSplitWorkerStop;
-    }
+    httpserverSplitInitWorkers(ts);
+    t->onWorkerStop = httpserverSplitWorkerStop;
     if (ts->h1_transport_mode == kHttpH1TransportSplit)
     {
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);

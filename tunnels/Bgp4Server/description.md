@@ -94,7 +94,9 @@ Downstream payloads are wrapped as:
 
 The length is network byte order and covers the type byte plus body bytes. `settings.password` is accepted but ignored; it provides neither encryption nor authentication.
 
-Protocol errors request managed close. The node releases its frame reader and queued output once, then dispatch notifies the attached neighbors. Normal directional finishes only forward the received finish direction after local cleanup. `Bgp4Server` is a layer-4 stream tunnel and does not create, destroy, or repurpose packet lines.
+`Bgp4Server` borrows a normal stream line. An upstream `Finish` with a partial header or body aborts the line.
+WaterWall propagates a clean `Finish` in the incoming direction and runs
+registered cleanup once.
 
 ### Node Metadata
 
@@ -151,7 +153,6 @@ bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.
 A direct single frame needs no queue space.
 
-Malformed data or exceeding a local buffer limit closes only
-the affected connection. Managed cleanup releases queued buffers and
-pipes before forwarding away from the sender. These behaviors do not guarantee
-zero-copy delivery or a throughput improvement.
+Malformed data or a local buffer limit violation aborts the affected
+connection. Registered cleanup releases queued buffers and pipes once.
+Splice support alone cannot guarantee zero-copy delivery or a throughput improvement.

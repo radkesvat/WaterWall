@@ -10,7 +10,7 @@ void preconnectserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     {
         LOGW("PreConnectServer: unexpected downstream payload before the next node was opened");
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, preconnectserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
     tunnelPrevDownstreamPayload(t, l, buf);

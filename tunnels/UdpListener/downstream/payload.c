@@ -2,6 +2,17 @@
 
 #include "loggers/network_logger.h"
 
+static void recordReply(tunnel_t *t, line_t *line, uint64_t sent_ms)
+{
+    udplistener_lstate_t *ls = lineGetState(line, t);
+    if (ls->idle_handle == NULL)
+        return; // A peer expiry can precede a cross-worker receipt.
+    const uint64_t now   = wloopNowMonotonicMS(getCurrentWorkerLoop());
+    const uint64_t delay = now > sent_ms ? now - sent_ms : 0;
+    if (delay < kUdpKeepExpireTime)
+        localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, kUdpKeepExpireTime - delay);
+}
+
 void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     udplistenerRequireCurrentLineWorker(l, "downstream Payload");
@@ -14,9 +25,12 @@ void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             return;
         }
-        localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, kUdpKeepExpireTime);
-        postUdpWriteFrom(
-            ls->uio, lineGetWID(l), buf, ls->peer_addr, ls->route_reply ? (sockaddr_u) {0} : ls->reply_source);
+        postUdpWriteFrom(ls->uio,
+                         lineGetWID(l),
+                         buf,
+                         ls->peer_addr,
+                         ls->route_reply ? (sockaddr_u) {0} : ls->reply_source,
+                         (udp_write_receipt_t) {.owner = t, .line = l, .sent = recordReply});
         return;
     }
 
@@ -25,8 +39,10 @@ void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ep != NULL && ep->line == l && ep->state == kDynamicEndpointActive && ls->bound_local_port != 0 &&
         ep->bound_local_port == ls->bound_local_port && sockaddrPort(&ep->pinned_peer_addr) != 0)
     {
-        // wioWriteDatagram consumes/reuses buf on all execution paths.
-        wioWriteDatagram(ep->wio, buf, &ep->pinned_peer_addr);
+        const size_t bytes   = sbufGetLength(buf);
+        const int    written = wioWriteDatagramChecked(ep->wio, buf, &ep->pinned_peer_addr, NULL);
+        if (written >= 0 && (size_t) written == bytes)
+            recordReply(t, l, wloopNowMonotonicMS(getCurrentWorkerLoop()));
         return;
     }
 

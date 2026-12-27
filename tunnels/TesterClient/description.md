@@ -361,6 +361,9 @@ response while it still has request bytes to send. After all workers
 verify their responses, each worker closes its remaining stream once it
 sends the last request bytes. A peer `Finish` after verification also
 completes that stream, even if some request bytes remain unsent.
+An `Abort` during the exchange fails the test, including while a worker
+waits for its last request buffer to reach the next node. Closing the
+worker during shutdown releases the stream without declaring success.
 
 The original `30000 ms` watchdog still applies while a request waits for
 `Resume`. An early response does not extend the deadline. A failed packet

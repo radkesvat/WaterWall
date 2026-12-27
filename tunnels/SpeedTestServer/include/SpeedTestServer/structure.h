@@ -163,5 +163,5 @@ void    speedtestserverReportTask(tunnel_t *t, line_t *l);
 bool     speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
 bool     speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
 void    speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
-void     speedtestserverReleaseStream(tunnel_t *t, line_t *l);
+void     speedtestserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void    speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason);

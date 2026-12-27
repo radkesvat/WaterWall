@@ -102,7 +102,7 @@ Configure this range only on ReverseServer.
 - Keeps waiting reverse-side connections until a local peer is available.
 - Keeps local peers until a reverse-side connection is available.
 - Pairs one waiting reverse-side half with one waiting local half.
-- Forwards payload, finish, pause, and resume between the paired halves.
+- Relays payload and pressure between the halves and coordinates their closure.
 - Can move a waiting reverse-side line to another worker when pairing requires it.
 
 This node is neither a pure chain head nor a pure chain end. It sits between two sides of a chain and matches them dynamically.
@@ -191,9 +191,10 @@ After pairing:
 After an orderly paired Finish, the surviving half owns queued application bytes
 that were accepted for it. The activation prefix, if still pending for that
 half, precedes body bytes, and application output waits for its Resume. The
-survivor stays with its original peer through delivery and receives one Finish.
-New connections continue to wait for a match. Receiver closure, worker shutdown
-or 30 seconds from the source Finish cancels any remainder.
+survivor stays with its original peer through delivery. WaterWall propagates
+`Finish` after the last handoff. New connections continue to wait for a match.
+Receiver closure or worker shutdown cancels the remainder. If required bytes
+remain 30 seconds after the source submitted `Finish`, the survivor aborts.
 
 Buffered application bytes preserve FIFO order during activation and initial replay.
 Retained application output waits for Resume when its consumer is paused; ready
@@ -202,7 +203,10 @@ payloads continue to use direct forwarding.
 #### Cross-worker pairing
 
 Matching starts when a user arrives or a reverse link completes its
-handshake. If a worker has no local match, it can request a link from
+handshake. A spare must still accept activation before the server offers
+it, matches it or moves it to another worker. A spare already closing is
+skipped even while older input delays its Finish. The user keeps waiting
+for a usable link. If a worker has no local match, it can request a link from
 another worker. If that worker has already assigned its last spare, the
 request continues through the remaining workers once. The user can stay
 silent throughout the search.
@@ -224,8 +228,10 @@ prefix are outside the application budget.
 
 A refused admission closes the waiting half, or both halves if already paired.
 A pending activation holds both sources. After activation each leg can
-replay independently in pieces of up to 1 MiB. Ready payloads cross lines
-directly and still follow the dispatcher's per-direction queue limits.
+replay independently in pieces of up to 1 MiB. Ready payloads skip the
+waiting FIFO. WaterWall queues cross-line deliveries on the receiving
+line. By default both directions on that line share one 8 MiB storage
+budget, separate from the per-half application FIFO.
 
 #### Establishment semantics
 

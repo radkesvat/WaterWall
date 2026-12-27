@@ -11,9 +11,8 @@ bool vlessclientApplyTargetContext(tunnel_t *t, line_t *l);
 void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
 void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application);
 void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
-void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t origin);
 
-void vlessclientCleanup(tunnel_t *t, line_t *l);
+void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
 void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 

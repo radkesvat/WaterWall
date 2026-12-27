@@ -23,6 +23,8 @@ void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle
     if (wid < ts->workers_count)
     {
         udplistener_worker_registry_t *reg = &ts->worker_registries[wid];
+        if (reg->idle_table != NULL)
+            localidletableQuiesce(reg->idle_table);
         c_foreach(it, udplistener_endpoint_map_t, reg->endpoints)
         {
             udplistenerQuiesceDynamicEndpoint(it.ref->second);
@@ -48,6 +50,11 @@ void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
         {
             udplistener_endpoint_map_t_iter it = udplistener_endpoint_map_t_begin(&reg->endpoints);
             udplistenerRetireDynamicEndpoint(it.ref->second);
+        }
+        if (reg->idle_table != NULL)
+        {
+            localidletableDestroy(reg->idle_table);
+            reg->idle_table = NULL;
         }
     }
 }

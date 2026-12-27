@@ -8,11 +8,12 @@ static void muxWake(void *userdata)
 
 void muxCreditDefer(mux_credit_parent_t *p)
 {
-    if (p->destroyed || p->config.worker->quiesced || wloopDeferPending(&p->wake))
+    if (p->destroyed || p->config.worker->quiesced || wloopDeferPending(&p->config.output->turn))
         return;
 
+    // Both protocols publish the carrier turn where direct Ping checks it.
     // Closed loop admission leaves accepted work in the parent inventory for Stop.
-    discard wloopDefer(p->loop, &p->wake, muxWake, p);
+    discard wloopDefer(p->loop, &p->config.output->turn, muxWake, p);
 }
 
 static void muxRemoveDeadline(mux_credit_parent_t *p)
@@ -131,8 +132,7 @@ bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
 void muxCreditUnlink(mux_credit_parent_t *p)
 {
     mux_credit_worker_t *worker = p->config.worker;
-    if (wloopDeferPending(&p->wake))
-        discard wloopDeferCancel(p->loop, &p->wake);
+    discard              wloopDeferCancel(p->loop, &p->config.output->turn);
     muxRemoveDeadline(p);
     if (p->prev != NULL)
         p->prev->next = p->next;
@@ -155,8 +155,7 @@ void muxCreditQuiesce(mux_credit_worker_t *worker)
     // Keep parent ownership intact for the independent client and server drains.
     for (mux_credit_parent_t *p = worker->parents; p != NULL; p = p->next)
     {
-        if (wloopDeferPending(&p->wake))
-            discard wloopDeferCancel(p->loop, &p->wake);
+        discard wloopDeferCancel(p->loop, &p->config.output->turn);
         muxRemoveDeadline(p);
     }
     assert(worker->due_head == NULL && worker->due_tail == NULL);

@@ -8,9 +8,10 @@ void speedtestclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->received_reports >= ls->expected_reports && ls->sender_finished && ls->receiver_finished)
     {
-        speedtestclientFinishFromDownstreamFinish(t, l, true, NULL);
+        ls->success = true;
         return;
     }
 
-    speedtestclientFinishFromDownstreamFinish(t, l, false, "transport closed before the speed test completed");
+    LOGE("SpeedTestClient: stream %u failed: transport closed before the speed test completed",
+         (unsigned) ls->stream_id);
 }

@@ -2,12 +2,8 @@
 
 void domainresolverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
-    domainresolver_lstate_t *ls = lineGetState(l, t);
-    if (ls->dns_transport != NULL)
-    {
-        domainresolverTransportFinish(t, l);
+    if (! l->is_packet_line)
         return;
-    }
     domainresolverLinestateDestroy(t, l);
     tunnelPrevDownstreamFinish(t, l);
 }

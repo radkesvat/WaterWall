@@ -239,7 +239,7 @@ Download halves are not buffered the same way. They are mainly stored as waiting
 
 If the download transport line is paused or resumed by the previous side, `HalfDuplexServer` forwards that pause or resume to the main line toward the next node.
 
-If the next side pauses or resumes the main line, `HalfDuplexServer` forwards that control to the upload transport line.
+A pause from the next side blocks upload input and pauses the upload producer. Once the service resumes, `HalfDuplexServer` replays earlier input before resuming the producer.
 
 This matches the direction of traffic pressure:
 
@@ -261,9 +261,10 @@ producer sends during Pause. The waiting-upload limit above applies separately
 to halves that are still waiting for a match.
 
 The server remains an endpoint for each exact line: it borrows the two transports
-and owns the reconstructed main line. It must stay active to map payload, pressure
-and Finish between them. Its startup replay still respects next-side Pause; the
-ordinary middle-node transparency rule does not remove this producer control.
+and owns the reconstructed main line. It stays active to map payload and
+pressure and coordinate closure across all three lines. Service `Pause`
+blocks the upload input. When the service becomes writable, the server
+replays earlier input before resuming the producer.
 
 #### Finish behavior
 
@@ -341,8 +342,9 @@ Replay begins on the owner loop after service `Init`. A `Resume` during startup
 records permission. Source `Resume` follows earlier startup output and the
 service’s response to it. The barrier ends immediately before the final tail handoff, allowing
 later arrivals to follow all older bytes. Ready forwarding preserves ordinary
-and splice buffers. Cross-line handoffs share the dispatcher’s directional
-allowance on the receiving line. Orderly upload Finish keeps the
+and splice buffers. WaterWall queues cross-line deliveries on the receiving
+line. By default the two directions on that line share an 8 MiB storage
+budget, separate from the startup FIFO. Orderly upload `Finish` keeps
 startup buffers on the owned service line until handoff or cancellation. Budget
 cost is released as each entry is handed off or recycled.
 

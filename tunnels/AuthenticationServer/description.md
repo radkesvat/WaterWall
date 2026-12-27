@@ -1981,16 +1981,17 @@ Producer envelopes execute store mutations before reads under their selected sta
 response order need not match input order. On upstream payload, it buffers bytes, extracts every complete outer message, processes each contained request frame,
 and sends one combined response message downstream with `tunnelPrevDownstreamPayload()`.
 
-The server borrows the stream. Upstream `Finish` detaches the subscription,
-invalidates the session, cancels deferred output and releases parser and
-reply storage. For a local error such as an oversized message, the server
-passes that cleanup to `tunnelCloseFrom()` before releasing any line state.
-Only the initialized path toward the owner receives Finish.
+The server borrows the stream. Registered cleanup detaches the
+subscription, invalidates the session, cancels deferred output and
+releases parser and reply storage. A local error such as an oversized
+message requests close with `tunnelCloseFrom(t, line)`. Only the
+initialized path toward the owner receives orderly Finish. Abort skips
+ordinary Finish and runs the same cleanup.
 
-An output handoff can queue. The server waits for earlier chunks and their
-pressure feedback before resuming a backlog on the owning worker. Both
-line and server reservations remain charged until delivery settles or the
-endpoint retires.
+Before resuming a backlog on the owning worker, wait for earlier chunks
+and their return pressure. If a receiver blocks silently, the writer
+wakes when that input reopens. Line and server reservations remain
+charged until delivery settles or the endpoint retires.
 
 ### User Database Performance
 

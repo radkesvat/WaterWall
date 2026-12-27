@@ -34,6 +34,19 @@
 
 The [probe](probe.py) describes the exchange and its byte/order/exit assertions. It runs against the private copy made by the probe runner.
 
+Ordinary HTTP uses one exchange per connection. The origin checks for
+`Connection: close` on each forwarded request. The client checks the same
+header on the final response and waits for EOF. A pipelined CONNECT must
+never open a tunnel. During a slow response, the probe pipelines a request
+for a different origin or a second upload. Only the first request may reach
+an origin. The probe then sends the upload on a fresh connection and checks
+its digest.
+
+The connection-limit case holds the first response at the origin while a
+second connection requests admission. It releases the response and checks
+that a fresh connection can use the account. CONNECT and fallback keep
+relaying bytes on the original connection.
+
 Additional selection edges: `route-selector` also selects `route-out` through its configured rules; `local-router` also selects `local-route-out` through its configured rules.
 
 ## [Probe](../../README.md#runner-verdicts)

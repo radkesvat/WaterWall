@@ -2,14 +2,18 @@
 
 #include "loggers/network_logger.h"
 
-void tlsclientCleanup(tunnel_t *t, line_t *l)
+void tlsclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
-    tlsclientLinestateDestroy(lineGetState(l, t));
+    discard             reason;
+    tlsclient_lstate_t *ls = lineGetState(l, t);
+    /* Setup refusal can precede publication, including a partial SSL allocation. */
+    if (ls->line != NULL)
+        tlsclientLinestateDestroy(ls);
 }
 
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, tlsclientCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf)

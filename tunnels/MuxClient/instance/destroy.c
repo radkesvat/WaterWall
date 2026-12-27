@@ -9,6 +9,7 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
+        muxReactiveWorkerCheck(&ts->worker_states[wid].reactive);
         const buffer_budget_cost_t pending_loss =
             bufferbudgetGetUsage(&ts->worker_states[wid].pending_loss_queue_budget);
         if (UNLIKELY(ts->worker_states[wid].deferred_closes.head != NULL ||

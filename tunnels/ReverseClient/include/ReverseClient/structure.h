@@ -9,7 +9,6 @@ typedef struct reverseclient_pair_s reverseclient_pair_t;
 typedef struct reverseclient_worker_state_s
 {
     reverseclient_pair_t  *owned_pairs;
-    tunnel_feedback_wait_t open_feedback; // One Init or handshake outcome, never waits for remote Est.
     local_idle_table_t    *spare_deadlines;
     wtimer_t              *retry_timer;
     uint32_t               unused_count;
@@ -35,13 +34,6 @@ typedef enum reverseclient_pair_phase_e
     kReverseClientPairUnused,
     kReverseClientPairActive
 } reverseclient_pair_phase_e;
-
-typedef enum reverseclient_handshake_phase_e
-{
-    kReverseHandshakeInitializing,
-    kReverseHandshakePending,
-    kReverseHandshakeSent
-} reverseclient_handshake_phase_t;
 
 typedef struct reverseclient_activation_s
 {
@@ -75,11 +67,19 @@ struct reverseclient_pair_s
     line_t                         *destination_line;
     reverseclient_activation_t      activation;
     reverseclient_pair_phase_e      phase;
-    reverseclient_handshake_phase_t handshake;
+    bool                            handshake_submitted : 1;
     bool                            destination_init_sent : 1;
     bool                            pending_destination_pause : 1;
     bool                            destination_read_paused : 1;
 };
+
+// Until activation, this pair submits exactly one upstream payload to
+// its immediate transport. Relays farther along can send their own bytes.
+static inline bool reverseclientHandshakeQueued(const reverseclient_pair_t *pair)
+{
+    return pair->phase != kReverseClientPairActive && pair->handshake_submitted &&
+           tunnelReceiverPayloadPending(pair->t->next, pair->transport_line, true);
+}
 
 typedef struct reverseclient_lstate_s
 {
@@ -89,6 +89,7 @@ typedef struct reverseclient_lstate_s
 typedef enum reverseclient_close_origin_e
 {
     kReverseClientCloseInternal = 0,
+    kReverseClientCloseFailed,
     kReverseClientCloseTransport,
     kReverseClientCloseDestination,
     kReverseClientCloseExpired
@@ -129,6 +130,7 @@ void reverseclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
+void reverseclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);
 
 void   reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid);

@@ -236,7 +236,7 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     }
     else
     {
-        tunnelCloseFrom(reverse ? next : prev, line, NULL);
+        tunnelCloseFrom(reverse ? next : prev, line);
         require(! lineIsAlive(line) && prev_finishes == (unsigned) reverse && next_finishes == (unsigned) ! reverse,
                 "received Finish was lost or reflected");
     }

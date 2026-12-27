@@ -392,13 +392,13 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
     const cJSON          *settings = node->node_settings_json;
     atomicLogRateLimiterInitialize(&ts->segmented_credential_log);
 
+    t->onLineCleanup = vlessserverCleanup;
     t->fnInitU    = &vlessserverTunnelUpstreamInit;
     t->fnFinishU  = &vlessserverTunnelUpstreamFinish;
     t->fnPayloadU = &vlessserverTunnelUpstreamPayload;
     t->fnPauseU   = &vlessserverTunnelUpstreamPause;
     t->fnResumeU  = &vlessserverTunnelUpstreamResume;
-    t->fnEstD     = &vlessserverTunnelDownstreamEst;
-    t->fnFinishD  = &vlessserverTunnelDownstreamFinish;
+    t->fnEstD        = &vlessserverTunnelDownstreamEst;
     t->fnPayloadD = &vlessserverTunnelDownstreamPayload;
     t->fnPauseD   = &vlessserverTunnelDownstreamPause;
     t->fnResumeD  = &vlessserverTunnelDownstreamResume;

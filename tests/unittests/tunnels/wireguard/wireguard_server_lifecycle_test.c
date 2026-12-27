@@ -7,23 +7,38 @@ typedef struct held_retirement_s
 {
     WorkerMessageCallback        callback;
     WorkerMessageCleanupCallback cleanup;
+    WorkerMessageCleanupCallback owner_cleanup;
     void                        *arg1, *arg2, *arg3;
     unsigned                     submissions, worker_count;
 } held_retirement_t;
 static held_retirement_t held_retirement;
-static bool holdRetirementCompletion(wid_t wid, WorkerMessageCallback callback, WorkerMessageCleanupCallback cleanup,
-                                     void *arg1, void *arg2, void *arg3)
+static bool holdPostedJob(wid_t wid, WorkerMessageCallback callback, WorkerMessageCleanupCallback cleanup, void *arg1,
+                          void *arg2, void *arg3)
 {
-    if (++held_retirement.submissions <= held_retirement.worker_count)
-        return false;
-    twfRequire(wid == 0 && cleanup != NULL && held_retirement.callback == NULL,
-               "retirement posted an unexpected completion");
+    twfRequire(wid == 0 && cleanup != NULL && held_retirement.callback == NULL, "unexpected or repeated worker job");
     held_retirement.callback = callback;
     held_retirement.cleanup  = cleanup;
     held_retirement.arg1     = arg1;
     held_retirement.arg2     = arg2;
     held_retirement.arg3     = arg3;
     return true;
+}
+
+static bool holdRetirementCompletion(wid_t wid, WorkerMessageCallback callback, WorkerMessageCleanupCallback cleanup,
+                                     void *arg1, void *arg2, void *arg3)
+{
+    if (++held_retirement.submissions <= held_retirement.worker_count)
+    {
+        held_retirement.owner_cleanup = cleanup;
+        held_retirement.arg1          = arg1;
+        return false;
+    }
+    // An owner that had live lines acknowledges only after WW has
+    // completed the Abort walk. Let its cleanup continuation run too.
+    if (arg1 == held_retirement.arg1 && cleanup == held_retirement.owner_cleanup)
+        return false;
+    twfRequire(arg1 == held_retirement.arg1, "retirement changed its completion context");
+    return holdPostedJob(wid, callback, cleanup, arg1, arg2, arg3);
 }
 static void *cancelHeldRetirement(void *argument)
 {
@@ -333,7 +348,7 @@ static void caseCarrierAdmissionAndDetach(void)
     tosPumpWorker(&f.env, 0);
     twfRequire(f.state->binding_head->pending == pending, "keyless return packet did not occupy the binding slot");
     discard tosSetCurrentWorker(1);
-    tunnelCloseFrom(f.adapter, carrier, wgAdapterFinish);
+    tunnelCloseFrom(f.adapter, carrier);
     twfRequire(f.state->binding_head->pending == NULL &&
                    ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending) &&
                    ! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, pending),
@@ -428,6 +443,7 @@ static void caseRetirementShutdown(wid_t workers, bool completion_pending)
     if (completion_pending)
     {
         wgServerFixturePump(&f);
+        wgServerFixturePump(&f);
         twfRequire(held_retirement.callback != NULL && wireguardserverBindingByEpoch(f.state, epoch) == binding,
                    "completion was not held behind the owner acknowledgments");
         wg_submit_hook = NULL;
@@ -482,7 +498,7 @@ static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
 static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
 {
     recordHandoff(receiver, line, packet);
-    tunnelCloseFrom(receiver, line, wgAdapterFinish);
+    tunnelCloseFrom(receiver, line);
     server_line_t *slot = lineGetState(line, receiver->next);
     twfRequire(slot->ingress != NULL && line->routing_context.peer_source_port == 42000,
                "receiver close detached ingress during route restoration");
@@ -539,7 +555,7 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         {
             // Execute the posted job without letting the dispatcher wake run first.
             held_retirement = (held_retirement_t) {0};
-            wg_submit_hook  = holdRetirementCompletion;
+            wg_submit_hook  = holdPostedJob;
             twfRequire(
                 wireguardserverOutput(f.state, packet, binding->peer, &binding->ingress->ip, binding->ingress->port),
                 "busy carrier output was refused");
@@ -566,7 +582,7 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
     if (settlement == kCloseBeforePublish)
     {
         lineRef(line);
-        tunnelCloseFrom(f.adapter, line, wgAdapterFinish);
+        tunnelCloseFrom(f.adapter, line);
     }
     for (unsigned i = 0; i < 5; ++i)
         wgServerFixturePump(&f);

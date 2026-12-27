@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -25,7 +26,7 @@ bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, so
     if (! socks5WrapUdpPayload(t, application_l, &buf, &application_ls->target_addr))
     {
         lineReuseBuffer(application_l, buf);
-        socks5clientCloseLineBidirectional(t, application_l);
+        tunnelCloseFrom(t, application_l);
         return false;
     }
 
@@ -37,9 +38,9 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
                                    const socks_address_t *relay_addr)
 {
     line_t *application_l = control_ls->application_line;
-    if (application_l == NULL || ! lineCanStartWork(application_l, t))
+    if (! application_l || ! lineCanStartWork(application_l, t) || ! tunnelCanSend(t, control_l, true))
     {
-        socks5clientCloseLineBidirectional(t, control_l);
+        tunnelCloseFrom(t, control_l);
         return false;
     }
 
@@ -79,7 +80,8 @@ void socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5clie
         ! tunnelFeedbackPending(&ls->relay_ready) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
         ! tunnelPayloadPending(ls->udp_line, true))
     {
-        if (ls->udp_line != NULL && lineCanStartWork(ls->udp_line, t))
+        if (lineCanStartWork(ls->udp_line, t) && tunnelCanSend(t, ls->udp_line, true) &&
+            tunnelCanSend(t, ls->control_line, true))
             discard socks5clientForwardUdpPayloadToRelay(t, l, ls, buf);
         else
             lineReuseBuffer(l, buf);
@@ -93,7 +95,8 @@ void socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5clie
 bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
 {
     line_t *application_l = ls->application_line;
-    if (application_l == NULL || ! lineCanStartWork(application_l, t))
+    const socks5client_lstate_t *application   = lineGetState(application_l, t);
+    if (! tunnelDispatchAdmitCallback(application->control_line, t))
     {
         lineReuseBuffer(l, buf);
         return false;
@@ -107,7 +110,7 @@ bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lsta
     {
         lineReuseBuffer(l, buf);
         if (result == kSocks5DatagramReject)
-            socks5clientCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
         return result == kSocks5DatagramDrop;
     }
 

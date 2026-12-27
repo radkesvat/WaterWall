@@ -5,8 +5,9 @@ void obfuscatorclientLinestateInitialize(obfuscatorclient_lstate_t *ls, line_t *
     ls->read_stream = bufferstreamCreate(lineGetBufferPool(l), 0);
 }
 
-void obfuscatorclientLinestateDestroy(tunnel_t *t, line_t *l)
+void obfuscatorclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                    reason;
     obfuscatorclient_lstate_t *ls = lineGetState(l, t);
     bufferstreamDestroy(&ls->read_stream);
     lineZeroState(ls, sizeof(*ls));

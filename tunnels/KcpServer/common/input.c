@@ -10,12 +10,13 @@ bool kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
 {
     assert(carrier->active);
     sbuf_t *packet = kcpControlCreate(carrier->pool, kind, client, server, settings);
-    if (packet == NULL)
+    if (packet == NULL ||
+        tunnelSubmitPayload(carrier->tunnel, carrier->line, false, packet, NULL, NULL) == kTunnelPayloadRefused)
     {
-        kcpserverCarrierClose(carrier, true);
+        // No service Init or later session output may pass a missing READY.
+        tunnelFailLine(carrier->tunnel, carrier->line);
         return false;
     }
-    tunnelPrevDownstreamPayload(carrier->tunnel, carrier->line, packet);
     return true;
 }
 

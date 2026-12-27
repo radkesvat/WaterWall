@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "AuthenticationClient/interface.h"
 #include "loggers/network_logger.h"
@@ -41,7 +42,7 @@ bool socks5serverAssociationIsActive(tunnel_t *t, wid_t wid, udplistener_dynamic
     socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, wid, handle.generation);
     if (entry == NULL || ! entry->active || entry->owner_wid != wid || entry->generation != handle.generation ||
         ! udplistenerDynamicEndpointHandleEquals(entry->dynamic_handle, handle) ||
-        entry->assigned_port != assigned_port)
+        entry->assigned_port != assigned_port || ! tunnelDispatchAdmitCallback(entry->control, t))
     {
         return false;
     }
@@ -86,6 +87,21 @@ bool socks5serverValidateUdpClientAssociation(tunnel_t *t, line_t *l, socks5serv
     }
 
     return true;
+}
+
+/* The provider terminal callback runs after invalidating its handle. It can
+ * fire during a write on the UDP client. Remove exactly that generation
+ * before asking WW to settle its control, even before first ingress. */
+static void providerRetired(tunnel_t *t, udplistener_dynamic_endpoint_handle_t handle)
+{
+    socks5server_assoc_entry_t *entry = socks5serverFindWorkerAssociation(t, handle.owner_wid, handle.generation);
+    if (! entry || ! udplistenerDynamicEndpointHandleEquals(entry->dynamic_handle, handle))
+        return;
+    line_t                *control = entry->control;
+    socks5server_lstate_t *ls      = lineGetState(control, t);
+    assert(udplistenerDynamicEndpointHandleEquals(ls->dynamic_handle, handle));
+    discard socks5serverDetachUdpAssociation(t, ls);
+    tunnelFailLine(t, control);
 }
 
 bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handle_t *user_handle,
@@ -145,6 +161,8 @@ bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handl
     }
 
     udplistener_dynamic_endpoint_open_request_t req = {
+        .owner                = t,
+        .on_retire            = providerRetired,
         .expected_peer_ip     = expected_peer_ip,
         .expected_source_port = expected_source_port,
     };
@@ -181,6 +199,7 @@ bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handl
         .user_handle    = *user_handle,
         .auth_username  = src_username != NULL ? stringDuplicate(src_username) : NULL,
         .auth_password  = src_password != NULL ? stringDuplicate(src_password) : NULL,
+        .control        = l,
         .active         = false,
     };
 

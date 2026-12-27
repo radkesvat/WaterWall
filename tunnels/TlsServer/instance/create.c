@@ -67,6 +67,7 @@ static void tlsserverInfoCallback(const SSL *ssl, int where, int ret)
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
+    t->onLineCleanup = tlsserverCleanup;
     t->fnInitU    = &tlsserverTunnelUpstreamInit;
     t->fnFinishU  = &tlsserverTunnelUpstreamFinish;
     t->fnPayloadU = &tlsserverTunnelUpstreamPayload;

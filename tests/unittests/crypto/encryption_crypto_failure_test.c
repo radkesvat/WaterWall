@@ -1,7 +1,7 @@
 /*
  * Covers: encryption crypto failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Checks: real constructor and Init, failed decryption, both terminal callbacks, slot and buffer settlement.
+ * Checks: real constructor and Init, failed decryption, Abort without graceful completion, slot and buffer settlement.
  * CTest: waterwall.encryptionclient_crypto_failure_unit; waterwall.encryptionserver_crypto_failure_unit
  */
 #if defined(TEST_ENCRYPTION_CLIENT)
@@ -91,8 +91,8 @@ int main(void)
     twfRequire(decrypt_wrapper_called, "Encryption failure shim was not exercised");
     twfRequire(trace.prev_payload == 0 && trace.next_payload == 0,
                "Encryption forwarded plaintext after decrypt failure");
-    twfRequire(trace.next_finish == 1 && trace.prev_finish == 1,
-               "Encryption decrypt failure did not close both directions");
+    twfRequire(line->aborting && ! lineIsAlive(line) && trace.next_finish == 0 && trace.prev_finish == 0,
+               "Encryption decrypt failure did not abort the affected stream");
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     tunnelDestroy(prev);

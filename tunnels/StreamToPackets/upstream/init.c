@@ -15,7 +15,7 @@ void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l)
      */
     if (UNLIKELY(! streamtopacketsRegisterCandidateLine(t, l)))
     {
-        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
+        tunnelCloseFrom(t, l);
         return;
     }
 

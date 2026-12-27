@@ -2,6 +2,13 @@
 
 #include "loggers/network_logger.h"
 
+bool realityclientReleaseApplication(tunnel_t *t, line_t *l, realityclient_lstate_t *ls)
+{
+    if (ls->read_paused && tunnelCanSend(t, l, false))
+        tunnelNextUpstreamPause(t, l);
+    return tunnelStartupOpen(&ls->startup, false);
+}
+
 static void realityclientClearHandshakeTemporaries(tlsclient_handshake_binding_t  *tls_binding,
                                                    reality_v2_handshake_binding_t *reality_binding,
                                                    reality_v2_session_material_t  *session_material)
@@ -67,7 +74,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
         if (tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
         {
             ls->phase = kRealityClientPhaseRealityActive;
-            accepted  = tunnelStartupOpen(&ls->startup, NULL);
+            accepted  = realityclientReleaseApplication(t, l, ls);
         }
     }
     else if (ls->tls_version == kRealityV2Tls13 && tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))

@@ -241,10 +241,23 @@ record contains an IP/port envelope (7 bytes for IPv4, 19 for IPv6) and one
 application datagram; domains and destination port zero are rejected. A header-only
 envelope preserves an empty datagram. Each destination has one same-worker backend,
 up to `packetaddr-max-destinations`; new-destination datagrams at capacity are dropped
-while existing destinations continue. Backend Finish removes its entry immediately,
-so later input may recreate it. Carrier close and shutdown drain every owned backend.
-Queued replies retain independent encoded bytes and the original immutable source target.
-Decoded application bytes pass through the managed UserController exactly once.
+while existing destinations continue. Packetaddr preserves order per
+destination. A failed Init or loss of one backend leaves its siblings
+active. Drop datagrams for a closing entry. A later datagram can create
+a replacement after removal. In native UDP, retain the next unread frame
+for the fixed target until the old backend's final reply and retirement
+settle. Assigned frames stay on the original backend.
+Queued replies retain the original sender address and datagram even after
+the backend closes. Decoded application bytes pass through the managed
+UserController exactly once.
+
+Packetaddr destinations share a reply queue. If the transport pauses,
+the server stops sending replies and can keep accepting them into that
+queue. At 1 MiB of data including address envelopes or 4 MiB of storage
+charge, it pauses the writer that reached the threshold. Other destinations
+wait when they next write or join. The queue reopens on a writable
+transport at or below both 512 KiB of data and 2 MiB of charge. The hard
+limits remain 2 MiB of data and 8 MiB of charge per carrier.
 
 The maximum application body is 65,535 bytes plus 16 for authenticated-length
 framing, minus the 16-byte encrypted-body tag when applicable and a 63-byte
@@ -295,22 +308,30 @@ The extra line represents a lifetime boundary; it adds no socket, dial or user s
 Managed UserController sees decoded application traffic once, on the service leg.
 
 The service can start on a later worker turn. Its target and identity stay
-available while Init waits. Pending pressure and the first decoded bytes
-follow Init in order without waiting for Est. For TCP and UDP, each input
-pass allows up to 64 records including earlier pending deliveries across
-all destinations. The carrier keeps any remaining input within its limits.
+available while Init waits. If the receiver paused before startup, the
+server submits that Pause after Init and before the first decoded bytes.
+A service that rejects Init receives no plaintext. Later pressure changes
+follow in order. Transmission can begin without waiting for Est.
+For TCP and UDP each pass allows up to 64 records, including earlier
+pending deliveries across all destinations. The carrier keeps remaining
+input within its limits.
 
-When the service receives Finish, it clears the association and leaves
-the worker inventory. The wire line owns the accepted response buffers,
-any partially emitted response, the crypto state and the optional framed
-EOF. It drains those bytes in order under the response limits, then closes
-once. The handshake timeout applies during authentication only.
+If the source finishes after authentication while the TCP service is
+starting or paused, the server keeps the admitted input. It delivers
+complete records in order before closing the service. An incomplete
+final record or a failed delivery aborts the stream.
 
-Wire loss cancels unsent output and requests service cleanup. Work already
-submitted to another line may settle later. Worker shutdown drains TCP
-services and UDP backends regardless of source-owner shutdown order. During
-worker drain a final same-line write can still follow raw fallback. It
-cannot start a new protected service.
+On orderly service Finish the service detaches. The wire line immediately
+enters its own closing deadline. It retains the accepted response,
+including a partially emitted record, and waits for its receiver to
+become writable. Send the remaining bytes in order, then any configured
+framed EOF before wire Finish. The handshake timeout applies during
+authentication only.
+
+A lost wire, failed service or expired closing deadline cancels unfinished
+output without a successful terminal marker. Worker shutdown aborts
+remaining inventoried TCP services and UDP backends regardless of the
+source owner's shutdown order. No new protected service can start then.
 
 The public `applications` counter still counts authenticated logical associations,
 and `backends` retains its UDP-destination meaning.
@@ -327,10 +348,9 @@ remaining bytes are replayed exactly and in order. No rejected identity is
 published to the fallback branch, and the internal UserController is bypassed.
 
 At zero delay, the server submits the saved bytes in one batch after branch
-Init. When a payload callback starts fallback, the worker delivers any input
-submitted during Init or Pause separately afterward. The server can batch
-these later bytes for the next turn. Scheduled batches wait for branch
-permission and send at most 1 MiB per handoff.
+Init. Input queued during that handoff follows in order. The server forwards
+it on delivery unless an earlier send or local batch is still pending.
+Scheduled batches wait for branch permission and send at most 1 MiB per handoff.
 
 Fallback is unavailable after VMess authentication is recognized. Replayed or
 expired AuthIDs, duplicate sessions, invalid tags, malformed authenticated

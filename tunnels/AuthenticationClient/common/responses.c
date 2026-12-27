@@ -134,7 +134,7 @@ static bool authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
             LOGE("AuthenticationClient: accounting continuity error; retained batch requires reconciliation");
-            authenticationclientCloseControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
     }
@@ -147,7 +147,7 @@ static bool authenticationclientHandleError(tunnel_t *t, line_t *l, uint8_t requ
             max((uint64_t) kAuthenticationClientStatsRefusalMinRetryMs, (uint64_t) ts->reconnect_interval_ms);
         mutexUnlock(&ts->control_mutex);
     }
-    authenticationclientRecoverControlLine(t, l, true);
+    authenticationclientCloseControlLine(t, l);
     return false;
 }
 
@@ -233,7 +233,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         {
             authenticationclientRecordFailure(
                 t, kAuthenticationClientFailureInvalidResponse, kAuthenticationClientRequestTypeGetUsersPage);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         return true;
@@ -264,7 +264,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         if (response_type != kAuthenticationClientResponseTypeSession || ! sessionShape(ts, data, data_len))
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         mutexLock(&ts->control_mutex);
@@ -274,7 +274,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             ts->continuity_error = true;
             mutexUnlock(&ts->control_mutex);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
-            authenticationclientCloseControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         if (ts->accounting_epoch[0] == '\0')
@@ -307,14 +307,14 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             ts->continuity_error = true;
             mutexUnlock(&ts->control_mutex);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureContinuity, request_type);
-            authenticationclientCloseControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         if (ts->distributed &&
             ! authenticationclientLiveSession(t, GET_BE64(data + 178), GET_BE32(data + 186), received_at_ms))
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         authenticationclientResumeSync(t);
@@ -333,7 +333,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
                 installed(t);
             else if (! retainStream(t, correlation_id))
             {
-                authenticationclientRecoverControlLine(t, l, true);
+                authenticationclientCloseControlLine(t, l);
                 return false;
             }
             return true;
@@ -350,12 +350,12 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
                 mutexLock(&ts->control_mutex);
                 ts->continuity_error = true;
                 mutexUnlock(&ts->control_mutex);
-                authenticationclientCloseControlLine(t, l, true);
+                authenticationclientCloseControlLine(t, l);
             }
             else if (ts->distributed)
             {
                 authenticationclientRecordFailure(t, failure, request_type);
-                authenticationclientRecoverControlLine(t, l, true);
+                authenticationclientCloseControlLine(t, l);
             }
             else
             {
@@ -370,7 +370,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
                 installed(t);
             else if (! retainStream(t, correlation_id))
             {
-                authenticationclientRecoverControlLine(t, l, true);
+                authenticationclientCloseControlLine(t, l);
                 return false;
             }
             return true;
@@ -382,7 +382,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         if (response_type != kAuthenticationResponseTypeOk)
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         authenticationclientResumeSync(t);
@@ -392,7 +392,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
             ! authenticationclientAcknowledgeUsageBatch(t, data, data_len))
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         break;
@@ -400,7 +400,7 @@ bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l, uint8_t res
         if (response_type != kAuthenticationClientResponseTypePong)
         {
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, request_type);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         break;

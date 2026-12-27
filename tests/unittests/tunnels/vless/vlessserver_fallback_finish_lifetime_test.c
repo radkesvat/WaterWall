@@ -17,7 +17,7 @@ typedef vlessserver_lstate_t fallback_server_lstate_t;
 #define fallbackServerTunnelDownstreamEst     vlessserverTunnelDownstreamEst
 #define fallbackServerTunnelDownstreamPause   vlessserverTunnelDownstreamPause
 #define fallbackServerTunnelDownstreamResume  vlessserverTunnelDownstreamResume
-#define fallbackServerTunnelDownstreamFinish  vlessserverTunnelDownstreamFinish
+#define fallbackServerCleanup                 vlessserverCleanup
 
 static void fallbackServerRetainInitialTranscript(fallback_server_lstate_t *ls, buffer_pool_t *pool);
 

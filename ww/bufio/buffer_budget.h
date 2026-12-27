@@ -28,6 +28,20 @@ typedef struct buffer_budget_reservation_s
 void                 bufferbudgetInit(buffer_budget_t *budget, buffer_budget_cost_t limits);
 buffer_budget_cost_t bufferbudgetGetUsage(const buffer_budget_t *budget);
 buffer_budget_cost_t bufferbudgetGetLimits(const buffer_budget_t *budget);
+
+/* Pace new production without reserving space. Empty payloads still cost
+ * storage. Round half up without overflowing, even at SIZE_MAX. */
+static inline bool bufferbudgetAtHighWater(buffer_budget_cost_t used, buffer_budget_cost_t limits)
+{
+    return used.charge >= limits.charge - limits.charge / 2 ||
+           (used.bytes && used.bytes >= limits.bytes - limits.bytes / 2);
+}
+
+static inline bool bufferbudgetAtLowWater(buffer_budget_cost_t used, buffer_budget_cost_t limits)
+{
+    return used.charge <= limits.charge / 4 && used.bytes <= limits.bytes / 4;
+}
+
 /* Valid ordinary and splice buffers have a representable individual queue charge.
  * Adding other costs or acquiring a budget can still fail. */
 buffer_budget_cost_t bufferbudgetGetCost(const sbuf_t *buf);

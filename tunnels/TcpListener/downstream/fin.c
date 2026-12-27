@@ -1,25 +1,10 @@
 #include "TcpAdapterCommon/close_linger.h"
-#include "loggers/network_logger.h"
 #include "structure.h"
 
 void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
-
     tcplistener_tstate_t *ts = tunnelGetState(t);
-    tcplistener_lstate_t *ls = lineGetState(l, t);
-
-    local_idle_table_t *table     = tcplistenerGetLineIdleTable(ts, l);
-    local_idle_item_t  *idle_item = ls->idle_handle;
-    ls->idle_handle               = NULL;
-    bool removed                  = localidletableRemoveIdleItem(table, idle_item);
-    if (! removed)
-    {
-        LOGF("TcpListener: failed to remove idle item for FD:%x ", wioGetFD(ls->io));
-        abortProgramNow(1);
-    }
-    tcpAdapterDetach(ls->io);
-    if (atomicLoadRelaxed(&ts->stopping) || ! tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close) ||
-        ! tcpAdapterBeginCloseLinger(ls->io, table, 0))
-        wioCloseAfterDrain(ls->io);
-    tcplistenerLinestateDestroy(t, l);
+    const bool            linger =
+        ! atomicLoadRelaxed(&ts->stopping) && tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close);
+    tcpAdapterFinish(lineGetState(l, t), linger, 0);
 }

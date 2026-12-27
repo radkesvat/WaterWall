@@ -7,7 +7,7 @@ void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -16,6 +16,6 @@ void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     if (! vmessserverAuthLineInit(ls))
     {
         vmessserverReason(ls, kVmessServerReasonAdmission);
-        vmessserverCloseLineBidirectional(t, line);
+        tunnelCloseFrom(t, line);
     }
 }

@@ -122,7 +122,7 @@ static void carrierInit(tunnel_t *t, line_t *line)
                    addresscontextIsIpType(destination),
                "carrier Init did not receive overridable initial UDP destination metadata");
     if (refuse_init)
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
     else
     {
         /* A proxy can retain an unresolved logical hostname while selecting a
@@ -181,7 +181,7 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
     if (replace_on_send)
     {
         replace_on_send = false;
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         wireguardclient_tstate_t *state = tunnelGetState(t->prev);
         now_millis += 400;
         twfRequire(state->carrier == line && ! lineCanStartWork(line, t),
@@ -396,7 +396,7 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
 
 static void testCarrierRetry(wireguardclient_tstate_t *state)
 {
-    tunnelCloseFrom(state->tunnel->next, state->carrier, NULL);
+    tunnelCloseFrom(state->tunnel->next, state->carrier);
     setTime(now_millis + REJECT_AFTER_TIME * 1000U);
     refuse_init = true;
     state->timer->cb((wevent_t *) state->timer);
@@ -412,7 +412,7 @@ static void testCarrierRetry(wireguardclient_tstate_t *state)
     finishHandshake(state);
     expectDelivery(state, "p");
 
-    tunnelCloseFrom(state->tunnel->next, state->carrier, NULL);
+    tunnelCloseFrom(state->tunnel->next, state->carrier);
     const uint32_t retry_base = now_millis + REJECT_AFTER_TIME * 1000U;
     setTime(retry_base);
     wireguardCommonLoop(&state->engine);

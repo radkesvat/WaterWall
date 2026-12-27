@@ -2,6 +2,7 @@
 
 #include "splice_buffer.h"
 #include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 #include "wfrand.h"
 
 static bool fallbackReplayBatchFits(fallback_replay_t *replay, buffer_pool_t *pool, size_t additional_bytes)
@@ -130,7 +131,7 @@ static void fallbackReplayDeferred(void *userdata)
 {
     fallback_replay_t *replay = userdata;
     /* Destroy cancels this embedded wake before the borrowed line state is cleared. */
-    if (lineCanStartWork(replay->deferred_line, replay->deferred_owner))
+    if (tunnelDispatchAdmitCallback(replay->deferred_line, replay->deferred_owner))
         discard lineCallWithRef(replay->deferred_line, replay->deferred_task, replay->deferred_owner);
 }
 
@@ -256,10 +257,11 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
         return kFallbackReplayGone;
     }
 
+    /* A queued upload can reach us after the previous send returned.
+     * Only an active send or work still held here can delay it at zero delay. */
     if (replay->config->delay_ms == 0 && ! replay->startup &&
-        (! replay->dispatching || replay->config->zero_delay_mode == kFallbackReplayImmediate) &&
-        (replay->config->zero_delay_mode != kFallbackReplayDeferred || ! tunnelPayloadIsReplay(owner, line)) &&
-        ! replay->scheduled && bufferqueueGetEntryCount(&replay->pending) == 0)
+        (! replay->dispatching || replay->config->zero_delay_mode == kFallbackReplayImmediate) && ! replay->scheduled &&
+        bufferqueueGetEntryCount(&replay->pending) == 0)
         return fallbackReplayDispatch(replay, owner, line, payload, task);
 
     if (! fallbackReplayBatchFits(replay, lineGetBufferPool(line), sbufGetLength(payload)) ||
@@ -270,6 +272,13 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
         return kFallbackReplayRefused;
     }
     return fallbackReplaySchedule(replay, owner, line, task);
+}
+
+static void fallbackReplayWritable(void *userdata)
+{
+    /* The scoped decision already admitted and protects this slot. */
+    fallback_replay_t *replay = userdata;
+    replay->deferred_task(replay->deferred_owner, replay->deferred_line);
 }
 
 /* Freeze the due batch. Later input belongs to a later delay window and
@@ -288,7 +297,8 @@ static fallback_replay_result_e waitForBranch(fallback_replay_t *replay, tunnel_
         }
     }
     if (! replay->paused &&
-        ! tunnelAfterNeighborGateClears(owner, line, true, &replay->writable, fallbackReplayDeferred, replay))
+        ! tunnelDecide(
+            owner, line, true, kTunnelDecisionWritable, false, &replay->writable, fallbackReplayWritable, replay))
         return kFallbackReplayRefused;
     return kFallbackReplayOk;
 }
@@ -298,8 +308,8 @@ void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *
     replay->paused = paused;
     if (replay->held)
     {
-        if (! paused)
-            discard waitForBranch(replay, owner, line);
+        if (! paused && waitForBranch(replay, owner, line) == kFallbackReplayRefused)
+            tunnelFailLine(owner, line);
         return;
     }
     if (paused)
@@ -319,7 +329,7 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
     if (replay->startup || replay->dispatching)
         return kFallbackReplayOk;
 
-    if (replay->paused || tunnelDispatchHasRunnableEntries(line) || tunnelNeighborPayloadBlocked(owner, line, true))
+    if (replay->paused || tunnelPressurePending(owner, line, true) || tunnelNeighborPayloadBlocked(owner, line, true))
         return waitForBranch(replay, owner, line);
 
     sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), kTunnelPayloadHandoffBytes);

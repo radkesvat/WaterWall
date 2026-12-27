@@ -24,7 +24,7 @@ void                        domainresolverTransportDestroy(domainresolver_transp
 
 /* These callbacks require the line's published DNS transport slot on its owner worker. */
 void domainresolverTransportEst(tunnel_t *owner, line_t *line);
-void domainresolverTransportFinish(tunnel_t *owner, line_t *line);
+void domainresolverTransportCleanup(tunnel_t *owner, line_t *line, line_cleanup_reason_t reason);
 void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf);
 void domainresolverTransportPause(tunnel_t *owner, line_t *line);
 void domainresolverTransportResume(tunnel_t *owner, line_t *line);

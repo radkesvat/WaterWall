@@ -14,7 +14,7 @@ void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l)
         LOGD("Disturber: Closing upstream direction instantly");
         if (! disturberIsWorkerPacketLine(t, l))
         {
-            tunnelCloseFrom(t, l, disturberLinestateDestroy);
+            tunnelCloseFrom(t, l);
             return;
         }
         ls->upstream.is_deadhang = true;

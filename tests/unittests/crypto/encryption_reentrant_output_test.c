@@ -40,6 +40,7 @@ static tunnel_t        *prev, *encryption, *next;
 static bool             encoding, close_on_output;
 static unsigned         outputs, finishes;
 static unsigned         pauses;
+static unsigned         resumes;
 static sbuf_t          *reentrant_input;
 static uint32_t         expected_length;
 static uint8_t          datagram_bytes[kEncryptionHardMaxFramePayload + 1];
@@ -60,7 +61,7 @@ static void tailFinish(tunnel_t *t, line_t *line)
 
 static void closeFromOutput(tunnel_t *t, line_t *line)
 {
-    tunnelCloseFrom(t, line, NULL);
+    tunnelCloseFrom(t, line);
     twfRequire(lineIsAlive(line) && ! lineCanStartWork(line, t), "close did not retire the receiver");
 }
 
@@ -91,6 +92,13 @@ static void capturePause(tunnel_t *t, line_t *line)
     discard t;
     discard line;
     ++pauses;
+}
+
+static void captureResume(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+    ++resumes;
 }
 
 static void captureDatagram(tunnel_t *t, line_t *line, sbuf_t *buffer)
@@ -157,7 +165,7 @@ static line_t *begin(bool encode)
 
 static void retire(line_t *line)
 {
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfRequireLineStateZeroed(line, encryption, "Finish retained Encryption line state");
     twfReleaseObservedLine(line);
     twfRequireNoLeakedBuffers();
@@ -353,7 +361,7 @@ static void testNestedStream(bool encode, bool invalid)
                         "nested stream FIFO or refusal");
     if (invalid)
     {
-        twfRequire(outputs == 2 && finishes == 2, "bad nested record did not close both neighbors");
+        twfRequire(line->aborting && outputs == 2 && finishes == 0, "bad nested record allowed graceful completion");
         twfReleaseObservedLine(line);
         twfRequireNoLeakedBuffers();
     }
@@ -366,7 +374,7 @@ static void testNestedStream(bool encode, bool invalid)
 
 static void testStreamTail(void)
 {
-    twfSetCase("Encryption settles retained ciphertext and discards a truncated suffix on Finish");
+    twfSetCase("Encryption aborts if a stream ends inside an encrypted record");
     line_t *line  = begin(false);
     sbuf_t *wire  = wireRecord("AB");
     sbuf_t *large = bufferpoolGetBestFit(env.pool, 1024U * 1024U, kEncryptionFramePrefixSize);
@@ -377,7 +385,11 @@ static void testStreamTail(void)
                    bufferstreamGetCharge(&ls->read_stream) < 1024U * 1024U && outputs == 0,
                "partial record pinned the full input allocation");
     lineReuseBuffer(line, wire);
-    retire(line);
+    tunnelCloseFrom(ENCODE_UPSTREAM ? next : prev, line);
+    twfRequire(line->aborting && finishes == 0, "partial record reached graceful completion");
+    twfRequireLineStateZeroed(line, encryption, "partial record escaped cleanup");
+    twfReleaseObservedLine(line);
+    twfRequireNoLeakedBuffers();
 }
 
 enum
@@ -551,7 +563,7 @@ static void testDatagramReentry(bool encode)
 {
     twfSetCase("Encryption preserves datagram delivery through reentrant Pause, input and Finish");
     encoding = encode;
-    outputs = finishes = pauses = 0;
+    outputs = finishes = pauses = resumes = 0;
     line_t *line                = newLine(0, kAddressContextTransportUdp);
     reentrant_input             = makeDatagram(19, ! encode);
     deliverDatagram(line, 19);
@@ -560,6 +572,7 @@ static void testDatagramReentry(bool encode)
     outputs         = 0;
     close_on_output = true;
     deliverDatagram(line, 7);
+    twfRequire(resumes == 1, "closing the paused edge did not release its producer exactly once");
     endClosed(line);
     close_on_output = false;
 }
@@ -634,10 +647,12 @@ int main(void)
     prev->fnPayloadD        = capture;
     prev->fnFinishD         = ownerFinish;
     prev->fnPauseD          = capturePause;
+    prev->fnResumeD         = captureResume;
     next->fnInitU           = tailInit;
     next->fnPayloadU        = capture;
     next->fnFinishU         = tailFinish;
     next->fnPauseU          = capturePause;
+    next->fnResumeU         = captureResume;
     encryption_tstate_t *ts = tunnelGetState(encryption);
     ts->algorithm           = kEncryptionAlgorithmChaCha20Poly1305;
     ts->max_frame_payload   = 16;

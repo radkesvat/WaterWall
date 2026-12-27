@@ -47,6 +47,12 @@ targets and platform guards.
   and startup input use ordinary storage, while paired forwarding preserves
   buffer identity. Cases exercise both the per-half byte and queue-charge
   limits. Empty application input consumes no queue entries.
+  `testWithdrawnUser` submits the spare handshake while the first user's
+  close is in flight, directly and through a relay. The captured byte
+  identifies which user received the activation. It also checks a relay
+  flushing during Finish and the second user closing before the retry.
+  `testTransferDuringUserClose` models the reservation just after companion
+  Init and checks both matching and worker Stop with a local spare present.
   `testCanceledTransfers` distinguishes a companion that received Init
   from a claim canceled before Init delivery.
 - [`waterwall.reverseserver_large_wait_unit`](reverseserver_large_wait_test.c)

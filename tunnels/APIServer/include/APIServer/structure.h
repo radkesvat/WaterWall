@@ -65,6 +65,7 @@ typedef struct apiserver_lstate_s
     wtimer_t                   *timer;
     wloop_deferred_t            continuation;
     tunnel_feedback_wait_t      delivery;
+    tunnel_feedback_wait_t      release;
     buffer_budget_t             budget;
     uint64_t                    session_token;
     uint64_t                    request_token;
@@ -91,6 +92,7 @@ typedef struct apiserver_lstate_s
     size_t                      output_offset;
     bool                        output_paused : 1;
     bool                        input_paused : 1;
+    bool                        input_blocked : 1;
     bool                        close_after_output : 1;
     bool                        quiesced : 1;
     bool                        authenticated : 1;
@@ -118,7 +120,7 @@ const char *apiserverAuthorize(apiserver_tstate_t *ts, api_request_t *request, t
 /* Owner-worker session storage. Failed initialization leaves no reservation or
  * registry entry; the Init callback must notify the source owner of rejection. */
 bool     apiserverLinestateInitialize(tunnel_t *t, line_t *line);
-void     apiserverLinestateDestroy(apiserver_lstate_t *ls);
+void     apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void     apiserverCancelWakeups(apiserver_lstate_t *ls);
 bool     apiserverReserve(apiserver_lstate_t *ls, size_t charge);
 void     apiserverRelease(apiserver_lstate_t *ls, size_t charge);
@@ -138,6 +140,5 @@ bool apiserverPublishResponse(apiserver_lstate_t *ls, const char *error, const n
 /* Progress and local close may finish the borrowed line through its source owner.
  * The caller must not subsequently access it without its own lifetime proof. */
 void apiserverProgress(tunnel_t *t, line_t *line);
-void apiserverCloseSession(tunnel_t *t, line_t *line);
 bool apiserverArmTimer(apiserver_lstate_t *ls);
 void apiserverComplete(void *context, uint64_t session, uint64_t request, const node_api_reply_t *reply);

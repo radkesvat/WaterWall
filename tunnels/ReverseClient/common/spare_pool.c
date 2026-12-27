@@ -52,9 +52,9 @@ static void reverseclientBeginConnectMessageReceived(void *worker_arg, void *arg
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
     reverseclient_worker_state_t *state  = &ts->workers[worker->wid];
 
-    // Let the first Init and handshake settle before spending another
-    // reservation. Finish can still be queued behind this whole batch.
-    if (tunnelFeedbackPending(&state->open_feedback) || state->retry_base_ms != 0)
+    // A failure can arrive after the whole opening window has started.
+    // Once observed, return any remaining reservations to recovery.
+    if (state->retry_base_ms != 0)
     {
         assert(state->connecting_count > 0);
         --state->connecting_count;
@@ -88,8 +88,7 @@ void reverseclientRefill(tunnel_t *t, wid_t wid)
 
     reverseclient_tstate_t       *ts    = tunnelGetState(t);
     reverseclient_worker_state_t *state = &ts->workers[wid];
-    if (state->stopping || tunnelFeedbackPending(&state->open_feedback) ||
-        state->unused_count + state->connecting_count >= ts->minimum_unused)
+    if (state->stopping || state->unused_count + state->connecting_count >= ts->minimum_unused)
     {
         return;
     }

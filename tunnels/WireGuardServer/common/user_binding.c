@@ -31,7 +31,7 @@ void wireguardserverBindingInit(tunnel_t *t, line_t *line)
     if (! accepted)
     {
         authenticationclientWireGuardAuthorizationClear(&current);
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     lineAddUser(line, &current.handle, current.profile.name, current.profile.password);

@@ -207,6 +207,13 @@ when efficient batching matters more than isolated write latency.
 - If the application writes before native startup, the client accepts the
   first write and pauses its producer. Resume waits for startup input to
   drain and for both carrier and native send limits to permit more data.
+- Local send pressure stops new stream input at this node. WaterWall queues
+  in-flight writes until the local hold clears. Datagram processing can
+  continue to receive acknowledgements. If the application closes while a
+  write is queued, its read hold can clear before that write drains.
+  A paused reader keeps its pending replies. Once the reader closes,
+  the node discards obsolete replies so later acknowledgements can
+  release the final write.
 - `GnsClient` pauses the previous node when outstanding bytes exceed
   `send-buffer-limit` or outstanding messages reach 4,096. This includes
   queued data and data awaiting acknowledgement. It releases that hold once
@@ -243,13 +250,21 @@ when efficient batching matters more than isolated write latency.
   and acknowledgements when setting this deadline. At `send-rate=1024`,
   64 KiB of data alone takes about 64 seconds, longer than the default
   30-second deadline.
-- When the peer closes, ready bytes preceding the close are delivered first
-  and the previous node then receives Finish. Bytes that were still unsent
-  locally are discarded; GNS has no half-close.
-- When the next node finishes the carrier, `GnsClient` retires its owned
-  carrier immediately. During normal operation it delivers any complete
-  messages already available to the attached application in order before
-  sending Finish to the previous node.
+- When the peer closes, GNS discards bytes still unsent locally.
+  GNS has no half-close. The node requests closure of the carrier if it
+  is still attached. On orderly peer close, `GnsClient` submits
+  complete messages and contiguous stream data to the attached application
+  in order.
+- An ordinary carrier `Finish` from the next node stops the outgoing
+  drain. The node sends and receives no new datagrams.
+  If the application remains open, GNS can defer `Finish` to deliver
+  complete messages and contiguous stream data in order.
+  Delivery beyond a gap is not guaranteed.
+- If the receiver pauses or blocks, delivery can continue after Resume or
+  Unblock until WaterWall's line close deadline. Bytes already handed to
+  WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
+  final pass. If the session ends while it still holds decoded bytes
+  owed to the application, WaterWall aborts the stream.
 - After submitting carrier Init, the client checks the carrier on its
   worker's next available turn. The handshake starts when the carrier
   accepts writes. If paused, Resume allows startup even when the application
@@ -258,8 +273,6 @@ when efficient batching matters more than isolated write latency.
   it. Waiting for Resume counts toward `timeout-initial-ms`. Once started,
   GNS retries unanswered connection requests every half second until the
   deadline.
-- At peer or carrier close, the node discards messages that still cannot
-  be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ## Troubleshooting

@@ -45,7 +45,7 @@ static sbuf_t *spliceBytes(const void *data, size_t len, size_t prefix, bool hea
 
 static void retireOwner(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void closeClient(void)
@@ -101,7 +101,7 @@ static void initNext(tunnel_t *t, line_t *l)
     if (rewrite_destination)
         addresscontextSetIpAddressPort(lineGetDestinationAddressContext(l), "203.0.113.9", 444);
     if (fail_init)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     else if (close_client_in_init)
         closeClient();
 }
@@ -177,7 +177,8 @@ static void setup(void)
     socks5server_tstate_t *ts                          = tunnelGetState(server);
     ts->workers_count                                  = 1;
     ts->worker_associations                            = memoryAllocateZero(sizeof(*ts->worker_associations));
-    ts->dynamic_provider             = (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo};
+    ts->dynamic_provider =
+        (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo, .close = twfSocks5CloseEndpoint};
     lineAddAuthenticatedCredentials(client, "previous", "value");
     socks5server_assoc_entry_t entry = {.generation     = 1,
                                         .owner_wid      = 0,
@@ -187,6 +188,7 @@ static void setup(void)
                                         .auth_username  = stringDuplicate("fixture"),
                                         .auth_password  = stringDuplicate("test"),
                                         .active         = true};
+    entry.control                    = twfSocks5Control(prev, server, entry.dynamic_handle);
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted, "fixture association");
     tunnelNextUpstreamInit(prev, client);
     twfRequire(linePrefersOrdinaryReadUpstream(client) && linePrefersOrdinaryReadDownstream(client),
@@ -231,7 +233,9 @@ static void teardown(void)
     twfRequire(twfLineRefCount(client) == 1, "parent reference leak");
     twfReleaseObservedLine(client);
     socks5server_tstate_t *ts = tunnelGetState(server);
-    socks5serverAssocEntryFreeCreds(socks5serverFindWorkerAssociation(server, 0, 1));
+    line_t                *control = socks5serverFindWorkerAssociation(server, 0, 1)->control;
+    tunnelCloseFrom(prev, control);
+    twfReleaseObservedLine(control);
     socks5server_assoc_map_t_drop(ts->worker_associations);
     memoryFree(ts->worker_associations);
     twfChainDestroy(chain);
@@ -328,7 +332,7 @@ static void sourceIdentity(void)
                    "invalid client destination fixture");
         sendDatagram(destination, sizeof(destination), NULL);
         twfRequire(created == 1 && delivered == 1, "first UDP backend was not created");
-        tunnelCloseFrom(next, remotes[0], NULL);
+        tunnelCloseFrom(next, remotes[0]);
         twfRequire(! lineIsAlive(remotes[0]) && lineIsAlive(client),
                    "backend Finish leaked its line or destroyed the borrowed client");
         sendDatagram(destination, sizeof(destination), NULL);
@@ -404,11 +408,50 @@ static void fixedReplySource(void)
     teardown();
 }
 
+static const uint8_t retiringTarget[] = {1, 127, 0, 0, 1, 0, 80};
+
+static void retireWithInput(tunnel_t *owner, line_t *remote)
+{
+    tunnelPrevDownstreamPayload(owner, remote, bufferpoolGetSmallBuffer(env.pool));
+    for (unsigned i = 0; i < 130; ++i)
+        tunnelPrevDownstreamEst(owner, remote);
+    tunnelCloseFrom(owner, remote);
+    sendDatagram(retiringTarget, sizeof(retiringTarget), NULL);
+}
+
+static void replacementAfterYield(void)
+{
+    twfSetCase("a sealed destination never assigns stale datagrams to a replacement");
+    setup();
+    sendDatagram(retiringTarget, sizeof(retiringTarget), NULL);
+    const uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80};
+    reply_bytes              = response;
+    reply_length             = sizeof(response);
+    next->fnResumeU          = retireWithInput;
+    tunnelBlockDownstreamPayload(prev, client);
+    tunnelUpstreamResume(next, remotes[0]);
+    twfRequire(lineRunnableEventCount(remotes[0]) && ! lineCanStartWork(remotes[0], next) &&
+                   lineQueuedPayloadCount(client, false) == 1 && ! replies && created == 1 && delivered == 1,
+               "old reply or old Finish crossed a sealed destination");
+    for (unsigned turn = 0; turn < 5 && lineRunnableEventCount(remotes[0]); ++turn)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(! lineIsAlive(remotes[0]) && lineCanStartWork(client, server),
+               "independent backend loss retained the old member or killed the provider");
+    sendDatagram(retiringTarget, sizeof(retiringTarget), NULL);
+    twfRequire(created == 2 && delivered == 2 && lineCanStartWork(remotes[1], server),
+               "replacement missed fresh input or received stale work");
+    tunnelUnblockDownstreamPayload(prev, client);
+    twfRequire(replies == 1 && lineCanStartWork(remotes[1], server) && ! lineQueuedCost(client, false).charge,
+               "an old reply affected replacement ownership");
+    teardown();
+}
+
 int main(void)
 {
     invalidDomain();
     queuedReplySources();
     fixedReplySource();
+    replacementAfterYield();
     sourceIdentity();
     spliceDatagrams();
     const uint8_t ipv4[]      = {1, 127, 0, 0, 1, 0, 80};

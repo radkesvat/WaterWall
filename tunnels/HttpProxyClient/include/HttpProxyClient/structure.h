@@ -55,4 +55,5 @@ struct hpc_lstate_s
     bool                        header_started : 1;
     bool                        status_line_done : 1;
     bool                        accepted : 1;
+    bool                        read_paused : 1; // Saved consumer pressure while CONNECT needs its reply.
 };

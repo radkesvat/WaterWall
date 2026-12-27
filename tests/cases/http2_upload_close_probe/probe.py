@@ -8,7 +8,6 @@ CTest: waterwall.http2_upload_close_probe.
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import struct
 import sys
@@ -25,13 +24,12 @@ from wwtest.sockets import configure_listener, exact
 HOST = "127.0.0.1"
 APPLICATION_PORT = 26800
 PEER_PORT = 26801
-TIMED_APPLICATION_PORT = 26802
+RETAINED_APPLICATION_PORT = 26802
 PAIR_APPLICATION_PORT = 26803
 SERVICE_PORT = 26805
 UPGRADE_APPLICATION_PORT = 26806
 WEBSOCKET_APPLICATION_PORT = 26807
 RECEIVE_WINDOW = 1024
-DRAIN_TIMEOUT = 1.0
 BODY = bytes(range(256)) * 512
 PAIR_BODY = bytes(range(256)) * 16384
 BULK_RECEIPT = b"received bulk upload"
@@ -148,13 +146,12 @@ def begin_blocked_upload(listener, port=APPLICATION_PORT, tls_context=None):
         wait_for(lambda: accepted() >= len(BODY), "HttpClient did not accept the full upload")
         assert accepted() == len(BODY)
         before_close = logs().count("TcpListener: received close")
-        started = time.monotonic()
         application.close()
         wait_for(lambda: logs().count("TcpListener: received close") > before_close,
                  "application close did not reach WaterWall")
         barrier(peer, stream, received, b"finished")
         assert received == BODY[:RECEIVE_WINDOW], "DATA escaped the closed stream window"
-        return peer, stream, received, started
+        return peer, stream, received
     except BaseException:
         application.close()
         peer.close()
@@ -173,20 +170,27 @@ def finish_upload(peer, stream, received):
 
 
 def run_complete_upload(listener, tls_context=None):
-    peer, stream, received, _ = begin_blocked_upload(listener, tls_context=tls_context)
+    peer, stream, received = begin_blocked_upload(listener, tls_context=tls_context)
     with peer:
         # A response arriving after application Finish must be consumed without
         # calling the closed application. Its END_STREAM does not cancel upload.
         peer.sendall(frame(1, 4, stream, b"\x88")  # HPACK static :status 200.
                      + frame(0, 1, stream, b"response after application close"))
         barrier(peer, stream, received, b"response")
+        # A partial credit update must release exactly the permitted prefix.
+        peer.sendall(frame(8, 0, stream, struct.pack("!I", 4096)))
+        while len(received) < RECEIVE_WINDOW + 4096:
+            kind, flags, _ = read_upload_frame(peer, stream, received)
+            assert not (kind == 0 and flags & 1), "partial credit terminated the upload"
+        barrier(peer, stream, received, b"partial!")
+        assert received == BODY[:RECEIVE_WINDOW + 4096]
         finish_upload(peer, stream, received)
         require(peer.recv(1) == b"", "missing TCP EOF after upload END_STREAM")
     print("blocked upload, late response, and response END_STREAM: passed", flush=True)
 
 
 def run_stay_alive(listener, tls_context=None):
-    peer, stream, received, _ = begin_blocked_upload(listener, TIMED_APPLICATION_PORT, tls_context=tls_context)
+    peer, stream, received = begin_blocked_upload(listener, RETAINED_APPLICATION_PORT, tls_context=tls_context)
     with peer:
         finish_upload(peer, stream, received)
         peer.sendall(frame(1, 4, stream, b"\x88")  # HPACK static :status 200.
@@ -194,9 +198,8 @@ def run_stay_alive(listener, tls_context=None):
         barrier(peer, stream, received, b"complete")
 
         # A new application must get a separate carrier while the old one is alive.
-        application, next_peer, _ = begin(listener, TIMED_APPLICATION_PORT, tls_context=tls_context)
+        application, next_peer, _ = begin(listener, RETAINED_APPLICATION_PORT, tls_context=tls_context)
         with application, next_peer:
-            time.sleep(DRAIN_TIMEOUT + 0.2)
             barrier(peer, stream, received, b"retained")
             assert received == BODY, "client sent DATA after request END_STREAM"
             peer.sendall(frame(7, 0, 0, struct.pack("!II", stream, 0)))  # GOAWAY(NO_ERROR).
@@ -204,7 +207,7 @@ def run_stay_alive(listener, tls_context=None):
             while first_byte := peer.recv(1):
                 kind, _, sid, _ = receive_frame(peer, first_byte=first_byte)
                 assert sid == 0 and kind != 0, "unexpected stream output after GOAWAY"
-    print("stay-alive: independent carrier, post-deadline PING ACK, and EOF on GOAWAY", flush=True)
+    print("stay-alive: independent carrier, PING ACK after upload completion, and EOF on GOAWAY", flush=True)
 
 
 def run_close_before_upgrade(listener):
@@ -222,8 +225,8 @@ def run_close_before_upgrade(listener):
             application.sendall(BODY)
         wait_for(lambda: logs().count("TcpListener: received close") > before_close,
                  "application close before upgrade was not processed")
-        # Delay protocol readiness until the application line has already closed.
-        # Accepted pre-handshake bytes must survive on the owned carrier line.
+        # Delay protocol readiness until the application closes. Accepted
+        # pre-handshake bytes must survive on the same line.
         peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
                      b"Connection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
                      + frame(4, 0, 0, struct.pack("!HI", 4, 262144)))
@@ -300,39 +303,6 @@ def run_close_before_websocket_handshake(listener):
     print("application close before WebSocket-over-HTTP/2 handshake: exact upload and close", flush=True)
 
 
-def run_timeout(listener, active):
-    peer, stream, received, started = begin_blocked_upload(listener, TIMED_APPLICATION_PORT)
-    with peer:
-        next_update = time.monotonic()
-        ping_acks = 0
-        while True:
-            now = time.monotonic()
-            assert now - started < DRAIN_TIMEOUT + 1, "upload drain exceeded its fixed deadline"
-            if active and now >= next_update:
-                peer.sendall(frame(6, 0, 0, b"deadline")
-                             + frame(8, 0, 0, struct.pack("!I", 1))
-                             + frame(8, 0, stream, struct.pack("!I", 1)))
-                next_update = now + 0.1
-            if not select.select([peer], [], [], 0.02)[0]:
-                continue
-            if not peer.recv(1, socket.MSG_PEEK):
-                break
-            kind, flags, payload = read_upload_frame(peer, stream, received)
-            assert not (kind == 0 and flags & 1), "blocked upload unexpectedly completed"
-            if kind == 6 and flags & 1 and payload == b"deadline":
-                ping_acks += 1
-        elapsed = time.monotonic() - started
-        assert elapsed >= DRAIN_TIMEOUT * 0.6, f"upload drain expired early: {elapsed:.3f}s"
-        assert received == BODY[:len(received)] and len(received) < len(BODY)
-        if active:
-            assert ping_acks >= 3 and len(received) > RECEIVE_WINDOW, \
-                "active deadline case did not exercise control traffic and upload progress"
-        else:
-            assert len(received) == RECEIVE_WINDOW, "silent peer received DATA without credit"
-    mode = "with PING and upload progress" if active else "without further peer traffic"
-    print(f"fixed upload drain timeout {mode}: passed ({elapsed:.3f}s)", flush=True)
-
-
 def expect_eof(peer, message, timeout=2):
     peer.settimeout(timeout)
     require(peer.recv(1) == b"", message)
@@ -377,7 +347,7 @@ def run_websocket_peer_close(listener):
 
 def run_reset(listener, application_closed):
     if application_closed:
-        peer, stream, received, _ = begin_blocked_upload(listener)
+        peer, stream, received = begin_blocked_upload(listener)
         application = None
     else:
         application, peer, stream = begin(listener)
@@ -399,7 +369,7 @@ def run_reset(listener, application_closed):
 
 
 def run_carrier_disconnect(listener):
-    peer, stream, received, _ = begin_blocked_upload(listener)
+    peer, stream, received = begin_blocked_upload(listener)
     peer.close()
     # A live application must also be finished when its carrier disappears.
     application, peer, stream = begin(listener)
@@ -441,8 +411,6 @@ def main():
         run_close_before_websocket_handshake(listener)
         run_websocket_peer_close(listener)
         run_completed_response_reset(listener)
-        run_timeout(listener, active=False)
-        run_timeout(listener, active=True)
         run_reset(listener, application_closed=False)
         run_reset(listener, application_closed=True)
         run_carrier_disconnect(listener)

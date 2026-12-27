@@ -7,16 +7,13 @@ void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     socks5serverRequireCurrentLineWorker(l, "downstream Finish");
     socks5server_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->kind == kSocks5ServerLineKindUdpRemote)
+    if (ls->kind == kSocks5ServerLineKindControlTcp && ls->phase == kSocks5ServerPhaseConnectStarting &&
+        ! ls->connect_reply_sent && tunnelCanSend(t, l, false))
     {
-        socks5serverCleanup(t, l);
-        return;
-    }
-
-    if (ls->kind == kSocks5ServerLineKindControlTcp)
-    {
-        // A backend rejection before CONNECT success still owes a failure reply before Finish.
-        socks5serverCloseControlLineFromDownstream(t, l);
+        // A rejected CONNECT still owes one reply before onward Finish.
+        ls->phase              = kSocks5ServerPhaseClosing;
+        ls->connect_reply_sent = true;
+        tunnelPrevDownstreamPayload(t, l, socks5serverCreateCommandReply(l, kSocks5ReplyGeneralFailure, NULL));
         return;
     }
 
@@ -26,6 +23,9 @@ void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    socks5serverLinestateDestroy(ls);
-    tunnelPrevDownstreamFinish(t, l);
+    if (l->is_packet_line)
+    {
+        socks5serverLinestateDestroy(ls);
+        tunnelPrevDownstreamFinish(t, l);
+    }
 }

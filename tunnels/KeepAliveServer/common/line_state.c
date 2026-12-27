@@ -13,8 +13,9 @@ void keepaliveserverLinestateInitialize(keepaliveserver_lstate_t *ls, line_t *l,
                           splice_output);
 }
 
-void keepaliveserverLinestateDestroy(tunnel_t *t, line_t *l)
+void keepaliveserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                   reason;
     keepaliveserver_lstate_t *ls = lineGetState(l, t);
     spliceframereaderDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));

@@ -30,11 +30,6 @@ typedef struct tlsserver_fallback_fixture_s
     line_t                   *line;
 } tlsserver_fallback_fixture_t;
 
-static void requireTlsStateZero(fallback_finish_fixture_t *fallback, line_t *line)
-{
-    twfRequireLineStateZeroed(line, fallback->node, "TlsServer state survived fallback Finish");
-}
-
 static void injectTlsNonterminal(fallback_finish_fixture_t *fallback, line_t *line)
 {
     tunnel_t *node = fallback->node;
@@ -49,7 +44,7 @@ static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *l
 {
     twfRequire(g_fallback_finish_task.line == line && ! lineCanStartWork(line, fallback->node),
                "fallback did not receive the closing owner's exact line");
-    tunnelCloseFrom(fallback->fallback, line, NULL);
+    tunnelCloseFrom(fallback->fallback, line);
 }
 
 static void injectTlsPause(fallback_finish_fixture_t *fallback, line_t *line)
@@ -98,8 +93,7 @@ static void fixtureSetupWithDelay(tlsserver_fallback_fixture_t *fixture, uint32_
     twfRequire(fixture->node != NULL, "failed to create the TlsServer tunnel");
     tunnelBind(fixture->prev, fixture->node);
     tunnelBind(fixture->node, fixture->protected_next);
-    fixture->fallback.node                    = fixture->node;
-    fixture->fallback.require_node_state_zero = requireTlsStateZero;
+    fixture->fallback.node = fixture->node;
     fallbackFinishCreateBranch(&fixture->fallback);
     tunnelBindDown(fixture->node, fixture->fallback.fallback);
     tlsserver_tstate_t *ts     = tunnelGetState(fixture->node);
@@ -141,7 +135,7 @@ static void fixtureDestroyClosedLine(tlsserver_fallback_fixture_t *fixture)
 
 static void closeFromPreviousOwner(tlsserver_fallback_fixture_t *fixture)
 {
-    tunnelCloseFrom(fixture->prev, fixture->line, NULL);
+    tunnelCloseFrom(fixture->prev, fixture->line);
 }
 
 static void releaseOwnerReference(tlsserver_fallback_fixture_t *fixture)
@@ -354,6 +348,7 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
     twfRequire(! g_fallback_finish_task.pending, "zero-delay startup left a scheduled drain");
 
     closeFromPreviousOwner(&fixture);
+    twfRequireEqualU32(fixture.fallback.resume_calls, 1, "peer close did not withdraw the startup Pause");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -512,8 +507,8 @@ static void caseSchedulingFailureClosesInitializedFallback(void)
                "refused delayed scheduling reported success");
     g_fallback_finish_task.refuse = false;
 
-    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "fatal fallback close did not finish the initialized branch");
-    twfRequireEqualU32(fixture.trace.prev_finish, 1, "fatal fallback close did not finish the previous side");
+    twfRequire(fixture.line->aborting && fixture.fallback.finish_calls == 0 && fixture.trace.prev_finish == 0,
+               "refused fallback scheduling reported an orderly stream end");
     twfRequireEqualText(fixture.protected_trace.seq, "", "scheduling failure touched protected next branch");
     twfRequireLineStateZeroed(fixture.line, fixture.node, "fatal fallback close retained TlsServer state");
     twfRequire(! g_fallback_finish_task.pending, "refused scheduling retained a delayed task reference");
@@ -538,8 +533,8 @@ static void caseFallbackPendingCeilingClosesLine(void)
                "fallback payload one byte over one MiB was accepted");
 
     twfRequireEqualU32(fixture.fallback.payload_calls, 0, "overflow close delivered delayed fallback payload");
-    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "overflow close did not finish fallback exactly once");
-    twfRequireEqualU32(fixture.trace.prev_finish, 1, "overflow close did not finish the previous side exactly once");
+    twfRequire(fixture.line->aborting && fixture.fallback.finish_calls == 0 && fixture.trace.prev_finish == 0,
+               "lost fallback bytes were reported as an orderly Finish");
     twfRequireEqualText(fixture.protected_trace.seq, "", "overflow close touched protected next branch");
     twfRequireLineStateZeroed(fixture.line, fixture.node, "overflow close retained TlsServer state");
 
@@ -548,17 +543,12 @@ static void caseFallbackPendingCeilingClosesLine(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseRepeatedTransportEst(bool fallback)
+static void caseRepeatedTransportEst(void)
 {
-    twfSetCase(fallback ? "TlsServer relays every fallback Est" : "TlsServer relays every protected Est");
+    twfSetCase("TlsServer relays every fallback Est");
     tlsserver_fallback_fixture_t fixture;
-    fixtureSetupWithDelay(&fixture, 7, fallback);
-    if (! fallback)
-    {
-        tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.node);
-        twfRequire(tlsserverStartProtectedBranch(fixture.node, fixture.line, ls), "protected branch Init failed");
-    }
-    tunnel_t *branch = fallback ? fixture.fallback.fallback : fixture.protected_next;
+    fixtureSetup(&fixture);
+    tunnel_t *branch = fixture.fallback.fallback;
     tunnelPrevDownstreamEst(branch, fixture.line);
     tunnelPrevDownstreamEst(branch, fixture.line);
     twfRequireEqualU32(fixture.trace.prev_est, 2, "TlsServer did not relay both transport Est notifications");
@@ -569,8 +559,7 @@ static void caseRepeatedTransportEst(bool fallback)
 
 int main(void)
 {
-    caseRepeatedTransportEst(false);
-    caseRepeatedTransportEst(true);
+    caseRepeatedTransportEst();
     caseNoPendingPayload();
     casePendingFifoFlushAndDeadTask();
     caseReentrantNonterminalCallbacksAreAbsorbed();

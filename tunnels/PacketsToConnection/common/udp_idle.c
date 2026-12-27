@@ -13,14 +13,14 @@ static void ptcUdpIdleTimerCallback(wtimer_t *timer)
 
     ls->udp_idle_timer = NULL;
 
-    if (! lineCanStartWork(l, t))
+    if (! tunnelDispatchAdmitCallback(l, t))
     {
         lineUnref(l);
         return;
     }
     if (ptcNextGateEnter(t))
     {
-        ptcCloseLineFromNetwork(t, l);
+        tunnelCloseFrom(t, l);
         ptcNextGateLeave(t);
     }
     else

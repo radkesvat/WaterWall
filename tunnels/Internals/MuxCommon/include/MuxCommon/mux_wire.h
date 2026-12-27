@@ -47,16 +47,15 @@ static inline bool muxTurnFull(size_t bytes, unsigned entries)
     return bytes >= kTunnelPayloadHandoffBytes || entries >= 64;
 }
 
-/* An independent drain waits for its last handoff before taking another
- * frame. With the direction empty, only an oversized backing allocation
- * can prevent a bounded frame from fitting. Compact that allocation once. */
+/* An independent drain has only one handoff in flight. A tiny frame can
+ * still pin an oversized ordinary backing store. Bound that allocation
+ * independently of the destination's current queue usage. */
 static inline void muxHandoff(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buf)
 {
     assert(! tunnelPayloadPending(line, upstream));
     assert(sbufGetLength(buf) <= kMuxMaxDataFrameLength + 2 * kMuxFrameLength);
-    if (UNLIKELY(! tunnelPayloadFitsQueue(line, upstream, buf)))
+    if (UNLIKELY(! sbufIsSplice(buf) && sbufGetQueueCharge(buf) > 2U * kTunnelPayloadHandoffBytes))
     {
-        assert(! sbufIsSplice(buf));
         sbuf_t *copy =
             sbufCreateWithPadding(sbufGetLength(buf), bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)));
         sbufMoveTo(copy, buf, sbufGetLength(buf));

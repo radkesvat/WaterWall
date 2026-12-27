@@ -44,7 +44,7 @@ static void onEst(tunnel_t *t, line_t *l)
                "Est overtook accepted replay");
     if (f.close_on_est)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (f.nested_est)
@@ -75,7 +75,7 @@ static void onInit(tunnel_t *t, line_t *l)
         tunnelUpstreamResume(f.server, l);
     if (f.close_on_init)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     tunnelPrevDownstreamEst(t, l);
@@ -100,7 +100,7 @@ static void onPause(tunnel_t *t, line_t *l)
     twfRequire(f.inits == 1, "Pause reached an uninitialized next side");
     if (f.finish_on_pause)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (f.nested_pause)
@@ -142,7 +142,7 @@ static void teardown(void)
 {
     if (lineIsAlive(f.line))
     {
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     }
     twfRequireLineStateZeroed(f.line, f.server, "server state survived close");
     twfRequire(twfLineRefCount(f.line) == 1, "server line reference leaked");
@@ -155,6 +155,14 @@ static void teardown(void)
 }
 int main(void)
 {
+    twfSetCase("bare probe and empty input open no service on a losing candidate");
+    setup();
+    tunnelNextUpstreamPayload(f.prev, f.line, payload("FISH?"));
+    tunnelNextUpstreamPayload(f.prev, f.line, payload(""));
+    twfRequire(f.replies == 1 && ! f.inits && ! f.bodies, "losing probe opened a service or waited for Est");
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(! f.inits && ! f.finishes, "loser cleanup started or reflected a service");
+    teardown();
     twfSetCase("Fisher server publishes continuing state and oldest body before reply/Init Est reentry");
     for (unsigned coalesced = 0; coalesced < 2; ++coalesced)
     {

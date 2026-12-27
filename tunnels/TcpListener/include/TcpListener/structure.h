@@ -21,24 +21,7 @@ typedef struct tcplistener_tstate_s
 
 } tcplistener_tstate_t;
 
-typedef struct tcplistener_lstate_s
-{
-    tunnel_t          *tunnel;      // reference to the tunnel (TcpListener)
-    line_t            *line;        // reference to the line
-    wio_t             *io;          // IO handle for the connection (socket)
-    local_idle_item_t *idle_handle; // reference to the idle item for this connection
-
-    tunnel_feedback_wait_t feedback;
-    bool              starting : 1;
-    bool              read_paused : 1;
-
-} tcplistener_lstate_t;
-
-static inline void tcplistenerApplyReadPreference(const tcplistener_lstate_t *ls)
-{
-    if (UNLIKELY(wioIsSpliceEnabled(ls->io) && linePrefersOrdinaryReadUpstream(ls->line)))
-        wioDisableSplice(ls->io);
-}
+typedef tcp_adapter_t tcplistener_lstate_t;
 
 enum
 {
@@ -48,11 +31,6 @@ enum
     // Keep the idle cleanup limit aligned with TcpConnector; peers may close sooner.
     kEstablishedKeepAliveTimeOutMs = 600 * 1000
 };
-
-static inline hash_t tcplistenerIdleKey(const wio_t *io)
-{
-    return (hash_t) wioGetID((wio_t *) io);
-}
 
 WW_EXPORT void         tcplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tcplistenerTunnelCreate(node_t *node);
@@ -69,12 +47,4 @@ void tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tcplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_t *t, line_t *l);
-void tcplistenerLinestateDestroy(tunnel_t *t, line_t *l);
-void tcplistenerInitiateClose(tunnel_t *t, line_t *l);
-
-local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l);
-void                tcplistenerOnInboundConnected(wevent_t *ev);
-void                tcplistenerOnWriteComplete(wio_t *io);
-
-void tcplistenerOnIdleConnectionExpire(local_idle_item_t *idle_tcp);
+void tcplistenerOnInboundConnected(wevent_t *ev);

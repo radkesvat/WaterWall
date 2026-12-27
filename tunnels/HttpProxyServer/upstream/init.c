@@ -4,9 +4,8 @@
 static void timeout(wtimer_t *timer)
 {
     hps_session_t *s = weventGetUserdata(timer);
-    if (! hpsIsActive(s))
+    if (! tunnelDispatchAdmitCallback(s->line, s->t))
         return;
-    hpsRetain(s);
     const hps_direction_state_t *up    = &s->directions[kHpsUpstream];
     const hps_direction_state_t *down  = &s->directions[kHpsDownstream];
     uint64_t now   = hpsNowMs(s);
@@ -36,7 +35,7 @@ static void timeout(wtimer_t *timer)
     else if (now - s->progress_at >= hpsSettings(s)->idle_timeout)
     {
         if (s->phase == kHpsRequest && ! up->input)
-            hpsClose(s);
+            s->phase = kHpsClosed;
         else
         {
             LOGW("HttpProxyServer: closing exchange: idle deadline expired (elapsed_ms=%" PRIu64 ", timeout_ms=%u)",
@@ -46,11 +45,9 @@ static void timeout(wtimer_t *timer)
         }
     }
     if (error)
-    {
         hpsFail(s, error);
-        hpsPump(s);
-    }
-    hpsRelease(s);
+    if (error || s->phase == kHpsClosed)
+        hpsSchedulePump(s);
 }
 
 void httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
@@ -59,39 +56,32 @@ void httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     hps_tstate_t *ts = tunnelGetState(t);
-    hps_lstate_t *ls = lineGetState(l, t);
     if (ts->workers[lineGetWID(l)].quiescing)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
-    hps_session_t *s = memoryAllocateZero(sizeof(*s));
-    ls->line         = l;
-    s->t           = t;
-    s->client      = l;
-    s->references  = 1;
+    hps_session_t *s  = lineGetState(l, t);
+    s->t              = t;
+    s->line           = l;
     s->progress_at = hpsNowMs(s);
-    lineRef(l);
-    ls->session = s;
-    hpsRetain(s);
     uint32_t interval = min(1000, min(ts->header_timeout, min(ts->connect_timeout, ts->idle_timeout)));
     s->timer          = wtimerAdd(getWorkerLoop(lineGetWID(l)), timeout, interval, INFINITE);
     if (! s->timer)
-        hpsClose(s);
-    else
     {
-        hps_worker_t *w = &ts->workers[lineGetWID(l)];
-        s->timer_next   = w->timers;
-        if (s->timer_next)
-            s->timer_next->timer_prev = s;
-        w->timers = s;
-        weventSetUserData(s->timer, s);
+        tunnelCloseFrom(t, l);
+        return;
     }
-    hpsRelease(s);
+    hps_worker_t *w = &ts->workers[lineGetWID(l)];
+    s->timer_next   = w->timers;
+    if (s->timer_next)
+        s->timer_next->timer_prev = s;
+    w->timers = s;
+    weventSetUserData(s->timer, s);
 }

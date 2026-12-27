@@ -10,8 +10,8 @@ static inline bool tcpAdapterShouldLingerOnClose(const line_t *line, bool linger
 
 /* Caller runs on the socket/table owner worker, has removed the socket's old
  * idle item and detached callbacks reaching line state, has verified that the
- * socket is established, and has transferred all accepted output to WIO. The
- * key wioGetID(io) must be unused in this table.
+ * socket is established, enabled reads and transferred all accepted output
+ * to WIO. The key wioGetID(io) must be unused in this table.
  *
  * On Linux, takes over a healthy socket while normal dispatch is open. It
  * flushes output for at most WIO_DEFAULT_CLOSE_TIMEOUT, shuts down sending, then
@@ -25,7 +25,7 @@ static inline bool tcpAdapterShouldLingerOnClose(const line_t *line, bool linger
  * for shutdown drain. Expiry or Stop detaches the idle item before freeing
  * the socket. Only the close callback releases the independent context.
  *
- * True transfers ownership even if the socket is already terminal. The
- * caller must never use it again. False leaves socket ownership unchanged and
- * asks the caller to use ordinary close. Unsupported platforms return false. */
-bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes);
+ * Ownership transfers unconditionally. The caller must never use it again. */
+#ifdef OS_LINUX
+void tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes);
+#endif

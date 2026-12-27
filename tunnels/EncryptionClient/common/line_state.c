@@ -9,8 +9,9 @@ void encryptionclientLinestateInitialize(encryptionclient_lstate_t *ls, buffer_p
         ls->read_stream = bufferstreamCreate(pool, kEncryptionFramePrefixSize);
 }
 
-void encryptionclientLinestateDestroy(tunnel_t *t, line_t *l)
+void encryptionclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                    reason;
     encryptionclient_lstate_t *ls = lineGetState(l, t);
     if (! ls->datagram)
         bufferstreamDestroy(&ls->read_stream);

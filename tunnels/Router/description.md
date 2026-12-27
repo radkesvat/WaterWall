@@ -706,8 +706,8 @@ Init -> no root sniffing -> ordered metadata prefix -> first match -> branch Ini
 first payload -> buffer/sniff -> ordered rules -> branch Init -> replay
 ```
 
-Input submitted during branch Init or replay follows the first accepted
-delivery. The worker holds later input in order until its turn.
+Input submitted during branch `Init` or replay waits in this line's queue
+until Router finishes submitting the initial batch.
 The first complete delivery can exceed the sniff window.
 
 When the incoming
@@ -717,15 +717,16 @@ deliveries needs a separate inspection copy. The FIFO admits at most 2 MiB of
 payload, 4 MiB of retained charge including route snapshots, and 1,024 deliveries
 during classification. Each queued datagram retains its own source,
 destination, peer port and listener port. Overflow closes the line through
-its initialized directions. Replay
-drains the original deliveries in order even when the selected branch uses TCP
-or changes its destination in `Init`. Finish stops replay immediately.
+its initialized directions. Replay submits the original deliveries in order
+even when the selected branch uses TCP or changes its destination in `Init`.
+A reverse `Finish` waits until Router finishes submitting the batch. The dispatcher
+recycles buffers addressed to a branch that has already closed.
 
 After submitting branch Init and the initial replay, Router clears its
 protocol state if the callable entry is its ordinary `next`. This includes
-a rule that selects that entry. Router stays in the chain, forwarding all
-subsequent traffic and Finish transparently. A different target keeps the
-routing decision active until close. Unselected branches receive no Finish.
+a rule that selects that entry. Router stays in the chain as a transparent
+relay. A different target keeps the routing decision active until close.
+The dispatcher propagates `Finish` only along the selected path.
 Destination metadata published by sniffing remains on the line.
 
 Before selection, Router remembers an upstream `Pause` until `Resume` clears it.

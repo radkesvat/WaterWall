@@ -1,5 +1,7 @@
 #include "structure.h"
 
+#include "tunnel_dispatch.h"
+
 void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool)
 {
     *ls = (realityserver_lstate_t) {.mode = kRealityServerModePending};
@@ -33,7 +35,7 @@ line_t *realityserverFrontend(tunnel_t *t, line_t *source)
     if (ls->visitor_link == NULL)
         return ls->mode == kRealityServerModeAuthorized && ! ls->terminal_closing ? source : NULL;
     line_t *front = ls->peer;
-    if (front == NULL || ! lineCanStartWork(front, t))
+    if (front == NULL || ! tunnelDispatchAdmitCallback(front, t))
         return NULL;
     realityserver_lstate_t *frontend = lineGetState(front, t);
     assert(frontend->peer == source);
@@ -62,7 +64,7 @@ static void detachVisitor(tunnel_t *t, line_t *frontend, line_t *visitor)
         lineMarkPeerWriteShutdown(frontend);
 }
 
-void realityserverRetireVisitor(tunnel_t *t, line_t *frontend)
+static void retireVisitor(tunnel_t *t, line_t *frontend, line_cleanup_reason_t reason)
 {
     realityserver_lstate_t *front   = lineGetState(frontend, t);
     line_t                 *visitor = front->peer;
@@ -71,23 +73,44 @@ void realityserverRetireVisitor(tunnel_t *t, line_t *frontend)
     if (lineHasPeerWriteShutdown(frontend))
         lineMarkPeerWriteShutdown(visitor);
     detachVisitor(t, frontend, visitor);
-    tunnelCloseFrom(t, visitor, visitorCleanup);
+    if (reason == kLineCleanupAbort)
+        tunnelFailLine(t, visitor);
+    else
+        tunnelCloseFrom(t, visitor);
 }
 
-void realityserverVisitorFinished(tunnel_t *t, line_t *visitor)
+void realityserverRetireVisitor(tunnel_t *t, line_t *frontend)
 {
-    realityserver_lstate_t *cover          = lineGetState(visitor, t);
-    line_t                 *frontend       = cover->peer;
-    bool                    close_frontend = false;
-    if (frontend != NULL)
+    retireVisitor(t, frontend, kLineCleanupNormal);
+}
+
+void realityserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    realityserver_lstate_t *ls = lineGetState(line, t);
+    if (! ls->line)
+        return; // Refused transport or quiescing worker before branch creation.
+    if (! ls->visitor_link)
+    {
+        retireVisitor(t, line, reason);
+        realityserverLinestateDestroy(ls);
+        return;
+    }
+    line_t *frontend       = ls->peer;
+    bool    close_frontend = false;
+    if (frontend)
     {
         realityserver_lstate_t *front = lineGetState(frontend, t);
-        detachVisitor(t, frontend, visitor);
-        /* A complete final record and ACK already precede this notice in
-         * dispatch order. CONFIRM can still open the protected service. */
+        detachVisitor(t, frontend, line);
+        /* The complete cover record and ACK are already on the frontend.
+         * After cutoff CONFIRM can still open the protected service. */
         close_frontend = front->mode != kRealityServerModeHandoffAwaitConfirm && lineCanStartWork(frontend, t);
     }
-    visitorCleanup(t, visitor);
+    visitorCleanup(t, line);
     if (close_frontend)
-        realityserverCloseLineBidirectional(t, frontend);
+    {
+        if (reason == kLineCleanupAbort)
+            tunnelFailLine(t, frontend);
+        else
+            realityserverCloseLineBidirectional(t, frontend);
+    }
 }

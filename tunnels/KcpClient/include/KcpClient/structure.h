@@ -60,6 +60,7 @@ void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
+void kcpclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void kcpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void kcpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

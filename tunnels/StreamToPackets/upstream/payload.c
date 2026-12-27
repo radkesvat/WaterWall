@@ -1,11 +1,16 @@
+#include "net/tunnel_dispatch.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
 
 static void streamtopacketsContinueInput(void *userdata);
 
-static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, ipv4stream_input_t *input)
+static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, line_t *packet_line, ipv4stream_input_t *input)
 {
+    // WW snapshots a datagram's carrier route. A separate packet route
+    // must be captured in the parser FIFO before the next peer arrives.
+    if (! lineHasPacketRoute(packet_line) && ! tunnelInputBlocked(t, l, true))
+        tunnelBlockUpstreamPayload(t, l);
     if (! input->paused)
     {
         input->paused = true;
@@ -21,7 +26,6 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     {
         sbuf_t    *packet  = input->ready;
         const bool resumed = packet != NULL;
-        input->ready       = NULL;
         if (packet == NULL && ! streamtopacketsTryReadIPv4Packet(&ls->read_stream, &packet))
         {
             ipv4streamInputAdvance(input, &ls->read_stream);
@@ -29,6 +33,13 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         }
 
         const bool ping = ts->sensitive_mode && streamtopacketsFrameMatchesFillByte(packet, kSensitivePingByte);
+        // A sealed return leaves any selected writes for cleanup. Waiting for
+        // them here would pin the reads ahead of Finish and prevent cleanup.
+        const bool reply = ping && ! tunnelOutputSealed(t, l, false);
+        if (resumed && reply &&
+            streamtopacketsWaitForWrite(t, l, &ls->writer.pong, streamtopacketsContinueInput, input))
+            return;
+        input->ready = NULL;
         if (! resumed && ! ping && ! streamtopacketsValidatePacket(ts->packet_validation_level, packet, "upstream"))
         {
             lineReuseBuffer(l, packet);
@@ -43,12 +54,14 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
             lineReuseBuffer(l, packet);
             bufferstreamEmpty(&ls->read_stream);
             ipv4streamInputReset(input);
+            if (tunnelInputBlocked(t, l, true))
+                tunnelUnblockUpstreamPayload(t, l);
             return;
         }
 
         if (sent == kIpv4StreamTurnPackets || ! tunnelDispatchCanStartBatch(l) ||
-            (ping ? bufferqueueGetEntryCount(&ls->writer.pending) != 0 || streamtopacketsWritePending(t, l)
-                  : ! tunnelDispatchCanStartBatch(packet_line)))
+            (! ping && ! tunnelDispatchCanStartBatch(packet_line)) ||
+            (reply && (bufferqueueGetEntryCount(&ls->writer.pending) != 0 || streamtopacketsWritePending(t, l))))
         {
             input->ready = packet;
             break;
@@ -58,7 +71,8 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         if (ping)
         {
             lineReuseBuffer(l, packet);
-            streamtopacketsSendSensitivePong(t, l);
+            if (reply)
+                streamtopacketsSendSensitivePong(t, l);
         }
         else
             streamtopacketsForwardDecodedPacket(t, l, packet, generation);
@@ -66,6 +80,8 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
 
     if (! input->draining)
     {
+        if (tunnelInputBlocked(t, l, true))
+            tunnelUnblockUpstreamPayload(t, l);
         if (! input->paused || streamtopacketsPublishedGeneration(ts) != ls->source_generation)
             return;
         // A final packet can queue another read on this carrier.
@@ -79,11 +95,11 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
 
     if (! ipv4streamInputDefer(input, &ls->read_stream, t, l, streamtopacketsContinueInput))
     {
-        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
+        tunnelCloseFrom(t, l);
         return;
     }
-    if (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || ipv4streamInputHasPending(input))
-        streamtopacketsPauseReader(t, l, input);
+    if (input->draining && (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || ipv4streamInputHasPending(input)))
+        streamtopacketsPauseReader(t, l, packet_line, input);
 }
 
 static void streamtopacketsContinueInput(void *userdata)
@@ -91,19 +107,13 @@ static void streamtopacketsContinueInput(void *userdata)
     const ipv4stream_input_t *input = userdata;
     tunnel_t                 *t     = input->owner;
     line_t                   *l     = input->carrier;
-    if (! lineCanStartWork(l, t))
+    if (! tunnelDispatchAdmitCallback(l, t))
         return;
 
-    streamtopackets_lstate_t       *ls = lineGetState(l, t);
-    const streamtopackets_tstate_t *ts = tunnelGetState(t);
-    if (ts->sensitive_mode && input->ready != NULL &&
-        streamtopacketsFrameMatchesFillByte(input->ready, kSensitivePingByte) &&
-        streamtopacketsWaitForWrite(t, l, &ls->writer.pong, streamtopacketsContinueInput, userdata))
-        return;
     // Reverse Finish waits for this deferred callback. A local close
     // exits immediately and cancels any future input continuation.
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    streamtopacketsDrainInput(t, l, packet_line, ls);
+    streamtopacketsDrainInput(t, l, packet_line, lineGetState(l, t));
 }
 
 void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -132,7 +142,7 @@ void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              incoming_charge,
              limits.charge);
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, streamtopacketsRetireLine);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (admission == kIpv4StreamInputQueued)
@@ -149,7 +159,7 @@ void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (used.bytes < kIpv4StreamNestedBytes / 2 && used.charge < kIpv4StreamNestedCharge / 2)
                 return;
         }
-        streamtopacketsPauseReader(t, l, input);
+        streamtopacketsPauseReader(t, l, packet_line, input);
     }
     else if (admission == kIpv4StreamInputDrain)
         streamtopacketsDrainInput(t, l, packet_line, line_ls);

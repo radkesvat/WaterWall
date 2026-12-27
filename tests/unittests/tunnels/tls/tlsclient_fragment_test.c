@@ -168,7 +168,7 @@ static void testStartupLibraryResults(void)
 }
 static void sourceFinish(void)
 {
-    tunnelCloseFrom(previous, line, NULL);
+    tunnelCloseFrom(previous, line);
 }
 static void previousFinish(tunnel_t *t, line_t *l)
 {
@@ -211,7 +211,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     memoryCopy(wire + wire_size, sbufGetRawPtr(buf), n);
     wire_size += n;
     lineReuseBuffer(l, buf);
-    if (close_at_payload)
+    if (close_at_payload && writes == 1)
     {
         /* The TLS startup hold absorbs the duplicate Pause. Transport
          * Est still reaches the owner and can close during this write. */
@@ -280,7 +280,8 @@ static void closeLine(void)
     if (lineIsAlive(line))
         sourceFinish();
     twfReleaseObservedLine(line);
-    twfRequire(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0 && env.loop->ntimers == 0, "line/timer leak");
+    twfRequire(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0 && twfComponentTimers(env.loop) == 0,
+               "line/timer leak");
     twfChainDestroy(chain);
     destroy(tls);
     tunnelDestroy(previous);
@@ -366,6 +367,10 @@ int main(void)
     twfRequire(tunnelIsTransparentForLine(fragment, line), "completed private fragment helper still active");
     tunnelPrevDownstreamResume(backend, line);
     twfRequire(writes == 3, "Resume repeated completed output");
+    sourceFinish();
+    twfRequire(line->close_item && tunnelReceiverPayloadPending(tls, line, true) && ! next_finishes,
+               "source Finish bypassed pending TLS input");
+    tunnelFailLine(backend, line);
     closeLine();
 
     stringNPrintf(json,
@@ -412,9 +417,17 @@ int main(void)
         if (event < 2)
             tunnelPrevDownstreamEst(backend, line);
         else
-            tunnelCloseFrom(backend, line, NULL);
-        twfRequire(! lineIsAlive(line) && writes == (event == 1 ? 1U : 0U) && next_finishes == (event == 2 ? 0U : 1U),
-                   "reentrant close continued/reflected");
+            tunnelCloseFrom(backend, line);
+        if (event == 1)
+        {
+            twfRequire(line->close_item && writes == 1 && ! next_finishes,
+                       "paused ClientHello suffix lost its ordered Finish");
+            tunnelPrevDownstreamResume(backend, line);
+        }
+        for (unsigned i = 0; i < 8 && lineIsAlive(line); ++i)
+            twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "fragment close continuation");
+        twfRequire(! lineIsAlive(line) && writes == (event == 2 ? 0U : 3U) && next_finishes == (event == 2 ? 0U : 1U),
+                   "reentrant close lost a required flight or reflected Finish");
         closeLine();
     }
     stringNPrintf(json,
@@ -433,6 +446,11 @@ int main(void)
     fs = lineGetState(line, tls->next);
     twfRequire(fs->timer != NULL && ! writes, "delayed fragment missing");
     wtimerTestMakePendingOneShot(fs->timer);
+    sourceFinish();
+    twfRequire(line->close_item && tunnelFinishIsDeferred(tls->next, line) && ! writes,
+               "fragment delay did not retain the ordered Finish");
+    tunnelFailLine(backend, line);
+    twfRequire(! lineIsAlive(line) && ! writes && ! next_finishes, "failed transport emitted a delayed fragment");
     closeLine();
     twfWorkerEnvTeardown(&env);
     puts("tlsclient_fragment: passed");

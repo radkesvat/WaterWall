@@ -15,6 +15,7 @@
 #if defined(OS_LINUX)
 /* Exercise owner cleanup independently of the sender's current implementation. */
 static bool udp_test_retire_send;
+static udp_send_result_t (*udp_test_send_result)(const sbuf_t *buf);
 static void (*udp_test_send_observer)(buffer_pool_t *pool);
 udp_send_result_t __real_udpSendBuffer(int fd, buffer_pool_t *pool, sbuf_t *buf, const sockaddr_u *peer,
                                        bool retry_eintr);
@@ -30,6 +31,8 @@ udp_send_result_t __wrap_udpSendBuffer(int fd, buffer_pool_t *pool, sbuf_t *buf,
         udp_test_retire_send = false;
         return (udp_send_result_t) {.bytes = -1, .error = EIO, .retire = true};
     }
+    if (udp_test_send_result != NULL)
+        return udp_test_send_result(buf);
     return __real_udpSendBuffer(fd, pool, buf, peer, retry_eintr);
 }
 #endif

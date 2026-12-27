@@ -240,8 +240,12 @@ While paused, if the previous node ignores backpressure:
 A Resume releases packet forwarding once feedback on the stream and packet
 lines settles. An intervening Pause keeps the producer held.
 
-After creating a live, unpaused stream line, the node sends Resume to the packet source. This releases pressure left
-by an earlier stream, without waiting for another packet or Est. A Pause during the new line's Init keeps the source
+A sealed carrier cannot take new packets or heartbeats. Finish and Abort
+both detach the old carrier, cancel pending parser work and schedule a
+replacement while the worker accepts new work. The packet line stays live.
+After creating a live, unpaused stream line, the node sends Resume to the packet
+source. This releases pressure left by an earlier stream without waiting
+for another packet or Est. A Pause during the new line's Init keeps the source
 paused. Any packet or heartbeat that triggered creation is settled before this Resume can release more input.
 
 Sensitive-mode heartbeat Ping still sends while paused; Pause does not suspend the Pong deadline or reopen ordinary

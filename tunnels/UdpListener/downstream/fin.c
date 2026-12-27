@@ -14,5 +14,4 @@ void udplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     LOGD("UdpListener: finished downstream for FD:%x", lstate->listener_fd);
-    udplistenerLinestateDestroy(t, l);
 }

@@ -12,6 +12,7 @@ add_library(MuxCommon STATIC
     src/reactive/output.c
     src/reactive/receive.c
     src/reactive/retention.c
+    src/reactive/writer.c
 
     src/credit/clock.c
     src/credit/ledger.c

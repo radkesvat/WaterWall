@@ -5,8 +5,7 @@
 static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 {
     const kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
-    return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel) && ! atomicLoadRelaxed(&ts->stopping) &&
-           ! ts->workers[carrier->wid].quiescing;
+    return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel) && ! ts->workers[carrier->wid].quiescing;
 }
 
 static void releaseServiceReadHold(kcpserver_session_t *session, bool resume)
@@ -41,20 +40,17 @@ void kcpserverFinishService(tunnel_t *t, line_t *l)
     kcpserver_session_t *session = ls->session;
     if (session->service == NULL)
     {
-        kcpserverServiceCleanup(t, l);
         return;
     }
     kcp_session_t *engine = session->engine;
     tunnelCancelFeedback(&session->resume_feedback);
     sessionOutputCancel(&session->output);
     session->service = NULL;
-    /* Carry the service slot's engine reference into the independent drain. */
-    lineZeroState(ls, sizeof(*ls));
+    // WW releases the slot's engine reference after this callback.
     if (carrierCanDrain(session->carrier))
-        kcpSessionAppFinish(engine, resumeCarrierForDrain);
+        kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l), resumeCarrierForDrain);
     else
         kcpSessionAbort(engine, kKcpAborted);
-    kcpSessionRelease(engine);
 }
 
 static void sessionDestroyed(void *user)
@@ -102,46 +98,60 @@ static void sessionTerminal(void *user, kcp_result_t result)
     }
     if (service != NULL)
     {
-        tunnelCloseFrom(carrier->tunnel, service, kcpserverServiceCleanup);
+        tunnelFailLine(carrier->tunnel, service);
         lineUnref(service);
     }
     kcpSessionRelease(session->engine); // Carrier session-map ownership.
 }
 
-static bool sessionReady(void *user, bool wire, unsigned sent, bool backlog)
+static bool serverAdmitDrive(void *user)
+{
+    kcpserver_session_t *session = user;
+    kcpserver_carrier_t *carrier = session->carrier;
+    return carrier->active && sessionAdmitDrive(carrier->tunnel, carrier->line, session->service);
+}
+
+static session_output_result_t serverCheckOutput(void *user, bool wire, unsigned sent, bool backlog)
 {
     kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
     line_t              *target  = wire ? carrier->line : session->service;
-    return carrier->active &&
-           sessionOutputReady(&session->output, target, wire, backlog && session->carrier_read_held, sent, NULL);
+    if (! carrier->active)
+        return kSessionOutputWait;
+    return sessionOutputCheck(&session->output, target, wire, backlog && session->carrier_read_held, sent, false);
 }
 
 static void sessionEmit(void *user, sbuf_t *packet)
 {
     kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
-    tunnelPrevDownstreamPayload(carrier->tunnel, carrier->line, packet);
+    if (tunnelSubmitPayload(carrier->tunnel, carrier->line, false, packet, NULL, NULL) == kTunnelPayloadRefused)
+        tunnelFailLine(carrier->tunnel, carrier->line);
 }
 
 static void sessionPayload(void *user, sbuf_t *payload)
 {
     kcpserver_session_t *session = user;
-    tunnelNextUpstreamPayload(session->carrier->tunnel, session->service, payload);
+    if (tunnelSubmitPayload(session->carrier->tunnel, session->service, true, payload, NULL, NULL) ==
+        kTunnelPayloadRefused)
+        kcpSessionAbort(session->engine, kKcpCapacityFailure);
 }
 
-static void sessionPeerClose(void *user)
+static bool sessionPeerClose(void *user)
 {
     kcpserver_session_t *session = user;
     line_t              *service = session->service;
     if (service != NULL)
     {
+        if (tunnelOutputSealed(session->carrier->tunnel, service, true))
+            return false;
         tunnelCancelFeedback(&session->resume_feedback);
         sessionOutputCancel(&session->output);
         session->service = NULL;
-        tunnelCloseFrom(session->carrier->tunnel, service, kcpserverServiceCleanup);
+        sessionCloseDetachedApplication(session->carrier->tunnel, service, false);
     }
     resumeCarrierForDrain(session);
+    return true;
 }
 
 static void copyServiceContext(line_t *service, line_t *carrier)
@@ -181,7 +191,8 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         .loop    = getWorkerLoop(carrier->wid),
     };
     const kcp_callbacks_t callbacks = {
-        .ready        = sessionReady,
+        .admit        = serverAdmitDrive,
+        .check_output = serverCheckOutput,
         .emit         = sessionEmit,
         .payload      = sessionPayload,
         .peer_close   = sessionPeerClose,
@@ -216,8 +227,8 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     ++carrier->session_count;
     carrier->pending = false;
     wtimerDeleteAndClear(&carrier->pending_timer);
-    /* READY reverses on the active carrier. Only local packet creation
-     * failure can withdraw these memberships before service submission. */
+    // READY must enter the carrier before the independent service Init.
+    // An admitted packet can still wait behind older carrier feedback.
     kcp_session_t *engine = session->engine;
     if (kcpserverCarrierControl(carrier,
                                 kKcpReady,

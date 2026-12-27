@@ -388,7 +388,7 @@ void headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (result == kHeaderServerHeaderParseError)
     {
-        tunnelCloseFrom(t, l, headerserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
 

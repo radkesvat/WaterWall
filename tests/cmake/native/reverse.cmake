@@ -9,7 +9,8 @@ if(TARGET ReverseClient AND UNIX)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(reverseclient_owner_drain_test PRIVATE WW_REVERSECLIENT_QUEUE_LINK_WRAP=1)
     target_link_options(reverseclient_owner_drain_test PRIVATE "-Wl,--wrap=sbufDestroy" "-Wl,--wrap=bufferpoolReuseBuffer"
-      "-Wl,--wrap=wloopPostEvent" "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup")
+      "-Wl,--wrap=wtimerAddDeadline" "-Wl,--wrap=wloopPostEvent" "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
+      "-Wl,--wrap=getHRTimeUs")
   endif()
   add_waterwall_unit_test(
     waterwall.reverseclient_owner_drain_unit
@@ -28,7 +29,7 @@ if(TARGET ReverseServer)
   waterwall_add_native_executable(reverseserver_splice_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/reverse/reverseserver_splice_test.c)
   target_link_libraries(reverseserver_splice_test PRIVATE ReverseServer ww)
   target_include_directories(reverseserver_splice_test PRIVATE ${CMAKE_SOURCE_DIR}/tunnels/ReverseClient/include)
-  target_link_options(reverseserver_splice_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  target_link_options(reverseserver_splice_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=getHRTimeUs")
   target_link_libraries(reverseserver_splice_test PRIVATE ww_test_support)
   add_waterwall_unit_test(waterwall.reverseserver_splice_unit reverseserver_splice_test "unit;tunnels;reverse;splice;lifetime")
 

@@ -19,9 +19,9 @@ static void domainresolverDnsHeadEst(tunnel_t *head, line_t *line)
     domainresolverTransportEst(domainresolverDnsHeadOwner(head), line);
 }
 
-static void domainresolverDnsHeadFinish(tunnel_t *head, line_t *line)
+static void domainresolverDnsHeadCleanup(tunnel_t *head, line_t *line, line_cleanup_reason_t reason)
 {
-    domainresolverTransportFinish(domainresolverDnsHeadOwner(head), line);
+    domainresolverTransportCleanup(domainresolverDnsHeadOwner(head), line, reason);
 }
 
 static void domainresolverDnsHeadPayload(tunnel_t *head, line_t *line, sbuf_t *buffer)
@@ -71,7 +71,7 @@ static tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
         return NULL;
     ((domainresolver_dns_head_t *) tunnelGetState(head))->owner = owner;
     head->fnEstD                                                = domainresolverDnsHeadEst;
-    head->fnFinishD                                             = domainresolverDnsHeadFinish;
+    head->onLineCleanup                                         = domainresolverDnsHeadCleanup;
     head->fnPayloadD                                            = domainresolverDnsHeadPayload;
     head->fnPauseD                                              = domainresolverDnsHeadPause;
     head->fnResumeD                                             = domainresolverDnsHeadResume;

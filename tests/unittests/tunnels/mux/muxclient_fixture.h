@@ -11,6 +11,12 @@ static inline void muxclientTestBind(tunnel_t *t)
         .type = (char *) "MuxClient", .flags = kNodeFlagSupportsSplice, .required_padding_left = 2 * kMuxFrameLength};
     if (t->node == NULL)
         t->node = &node;
+    muxclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->flow_control != kMuxCredit)
+        t->payloadAdmissionU = &muxReactiveAdmission;
+    for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
+        muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
+    t->onLineCleanup = muxclientCleanup;
     t->fnInitU    = &muxclientTunnelUpstreamInit;
     t->fnFinishU  = &muxclientTunnelUpstreamFinish;
     t->fnPayloadU = &muxclientTunnelUpstreamPayload;

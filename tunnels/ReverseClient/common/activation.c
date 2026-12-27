@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
@@ -68,7 +69,7 @@ static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
              bufferqueueGetCharge(&activation->pending),
              sbufGetQueueCharge(buf));
         lineReuseBuffer(pair->transport_line, buf);
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
+        reverseclientClosePair(pair, kReverseClientCloseFailed);
         return;
     }
     activation->reentry_bytes += (uint32_t) length;
@@ -87,13 +88,8 @@ static void replay(void *userdata)
     tunnel_t             *t           = pair->t;
     line_t               *destination = pair->destination_line;
     line_t               *transport   = pair->transport_line;
-    if (! lineCanStartWork(destination, t) || (transport && ! lineCanStartWork(transport, t)))
+    if (! tunnelDispatchAdmitCallback(destination, t) || (transport && ! tunnelDispatchAdmitCallback(transport, t)))
         return;
-    if (pair->handshake == kReverseHandshakePending)
-    {
-        reverseclientTrySendHandshake(pair);
-        return;
-    }
     reverseclient_activation_t *activation = &pair->activation;
     // Pair retirement cancels this wake. A downstream Finish cannot
     // detach either member until this callback returns.
@@ -103,7 +99,7 @@ static void replay(void *userdata)
     {
         if (closeDrainIsActive(&pair->drain) && closeDrainTimeRemaining(&pair->drain) == 0)
         {
-            reverseclientClosePair(pair, kReverseClientCloseInternal);
+            reverseclientClosePair(pair, kReverseClientCloseFailed);
             break;
         }
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(destination) ||
@@ -121,6 +117,8 @@ static void replay(void *userdata)
         if (pair->pending_destination_pause)
         {
             pair->pending_destination_pause = false;
+            if (! transport || ! tunnelCanSend(t, transport, true))
+                continue;
             pair->destination_read_paused   = true;
             tunnelNextUpstreamPause(t, destination);
             continue;
@@ -149,7 +147,7 @@ static void replay(void *userdata)
         sbuf_t *buf;
         if (activation->initial_payload)
         {
-            buf = tunnelTakeStreamPiece(destination, true, &activation->initial_payload);
+            buf = tunnelTakeStreamPiece(destination, &activation->initial_payload);
             if (activation->initial_payload)
                 bufferbudgetReservationSetBytes(&activation->initial_reservation,
                                                 sbufGetLength(activation->initial_payload));
@@ -157,9 +155,13 @@ static void replay(void *userdata)
                 bufferbudgetReservationRelease(&activation->initial_reservation);
         }
         else
-            buf = tunnelPopStreamPiece(destination, true, &activation->pending);
+            buf = tunnelPopStreamPiece(destination, &activation->pending);
         bytes += sbufGetLength(buf);
-        tunnelNextUpstreamPayload(t, destination, buf);
+        if (tunnelSubmitPayload(t, destination, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+        {
+            reverseclientClosePair(pair, kReverseClientCloseFailed);
+            return;
+        }
     }
 }
 
@@ -185,7 +187,7 @@ static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
     else if (! bufferbudgetTryReserve(&activation->budget, buf, &activation->initial_reservation))
     {
         lineReuseBuffer(pair->transport_line, buf);
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
+        reverseclientClosePair(pair, kReverseClientCloseFailed);
         return;
     }
     else

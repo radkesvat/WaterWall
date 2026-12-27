@@ -51,7 +51,8 @@ static line_t *outputLine(server_t *state, ingress_t *ingress)
         return tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
     assert(currentThreadOwnsWorker(ingress->worker));
     line_t *line = ingress->line;
-    if (line == NULL || atomicLoad(&ingress->closing) || ! lineCanStartWork(line, state->tunnel))
+    if (line == NULL || atomicLoad(&ingress->closing) || ! lineCanStartWork(line, state->tunnel) ||
+        ! tunnelCanSend(state->tunnel, line, false))
         return NULL;
     const server_line_t *slot = lineGetState(line, state->tunnel);
     return slot->ingress == ingress ? line : NULL;
@@ -124,9 +125,9 @@ static void flushOutput(void *userdata)
             const bool blocked = tunnelNeighborPayloadBlocked(state->tunnel, line, false);
             if (blocked || tunnelDeliveryPending(line, false))
             {
-                const bool waiting = blocked ? tunnelAfterNeighborGateClears(
-                                                   state->tunnel, line, false, &queue->writable, flushOutput, queue)
-                                             : tunnelAfterPayload(line, false, &queue->writable, flushOutput, queue);
+                const tunnel_decision_kind_t kind = blocked ? kTunnelDecisionWritable : kTunnelDecisionDelivery;
+                const bool                   waiting =
+                    tunnelDecide(state->tunnel, line, false, kind, false, &queue->writable, flushOutput, queue);
                 if (! waiting)
                     wireguardserverDiscardOutput(queue);
                 return;

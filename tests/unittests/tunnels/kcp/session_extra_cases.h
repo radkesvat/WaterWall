@@ -262,6 +262,108 @@ static endpoint_t *establishOnSameTick(void)
     return ep;
 }
 
+typedef enum
+{
+    kReaderOpen,
+    kReaderEOF,
+    kPendingPing,
+    kMissingPeerClose,
+    kForcedCarrierAbort,
+    kPendingSend,
+    kGatedSend
+} carrier_end_t;
+
+static void releaseAppWrite(void *line)
+{
+    tunnelUnblockDownstreamPayload(active->source, line);
+}
+
+static void releaseServiceWrite(void *line)
+{
+    tunnelUnblockUpstreamPayload(active->service, line);
+}
+
+static void caseCarrierEndWithParkedReply(bool fec, unsigned direction, carrier_end_t ending)
+{
+    testCaseSet("carrier loss while the adapter still owes an acknowledged KCP reply");
+    fixture_t fixture;
+    setupWithSettings(&fixture, fec, 1000, 1000, 1500, 1500, ",\"kcp-ack-batch\":1");
+    endpoint_t    *ep       = establishOnSameTick();
+    endpoint_t    *sibling  = ! direction && ending == kReaderEOF ? establishOnSameTick() : NULL;
+    line_t        *app      = direction ? ep->app : ep->service;
+    line_t        *carrier  = direction ? ep->transport : fixture.carrier;
+    tunnel_t      *reader   = direction ? fixture.source : fixture.service;
+    kcp_session_t *receiver = direction ? ep->client_session : ep->server_session;
+    tunnel_drain_t write    = {0};
+    (direction ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(reader, app);
+    require(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
+
+    sendBytes(ep, direction, 47);
+    (direction ? closeService : closeApp)(ep);
+    flushDirection(direction);
+    flushDirection(! direction);
+    require(fixture.close_transmissions == 1 && lineQueuedCost(app, ! direction).bytes == 47,
+            "expected DATA parked in WW and its sender's CLOSE on the wire");
+    if (ending == kPendingPing)
+    {
+        // Keep CLOSE in the network while the receiver's idle timer fires.
+        clock_us += 100000;
+        wloopUpdateTime(getWorkerLoop(0));
+        wloopInvokeNormalCallback(getWorkerLoop(0), tickSender, receiver);
+        sbuf_t *ping = extraFindRecord(ep, ! direction, 81, kKcpFramePing);
+        require(ping && ikcp_waitsnd(kcpSessionControlBlock(receiver)) == 1, "expected one outstanding PING");
+        lineReuseBuffer(carrier, ping);
+    }
+    if (ending == kPendingSend)
+        sendBytes(ep, ! direction, 44); // The last application byte happens to equal the PING flag.
+    if (ending == kGatedSend)
+        parkLastWrite(ep, ! direction);
+    if (ending != kReaderOpen)
+        tunnelCloseAfterInput(reader, app, ! direction);
+
+    // Let the CLOSE ACK reach the sender in a separate turn. The return
+    // ACK for our PING stays in the network until the carrier disappears.
+    if (ending == kPendingPing)
+    {
+        flushDirection(direction);
+        flushDirection(! direction);
+        require(kcpSessionCloseConfirmed(direction ? ep->server_session : ep->client_session) &&
+                    ikcp_waitsnd(kcpSessionControlBlock(receiver)) == 1 && ! ep->received[direction],
+                "expected an acknowledged CLOSE, pending PING and blocked adapter");
+    }
+
+    // Otherwise the carrier ends in the same turn as the incoming CLOSE.
+    wloopEnterOperation();
+    if (ending != kMissingPeerClose && ending != kPendingPing)
+    {
+        flushDirection(direction);
+        require(kcpSessionSendDeadline(receiver) != 0, "peer CLOSE did not reach the parked writer");
+    }
+    if (ending == kForcedCarrierAbort)
+        tunnelFailLine(fixture.wire, carrier);
+    else
+        tunnelCloseFrom(fixture.wire, carrier);
+    wloopLeaveOperation(getWorkerLoop(0));
+    require(! lineIsAlive(carrier) && ! kcpSessionIsAlive(receiver) &&
+                ! (direction ? ep->transport_finishes : fixture.carrier_finishes),
+            "carrier loss left a driver alive or reflected Finish");
+    if (sibling)
+        require(sibling->service_aborts == 1 && ! lineIsAlive(sibling->service),
+                "one session's CLOSE preserved an unrelated service");
+    const bool released = tunnelRunDrain(&write, direction ? releaseAppWrite : releaseServiceWrite, app);
+    dispatchTurns();
+    const unsigned finishes = direction ? ep->app_finishes : ep->service_finishes;
+    const unsigned aborts   = direction ? ep->app_aborts : ep->service_aborts;
+    if (ending == kReaderOpen || ending == kReaderEOF || ending == kPendingPing)
+        require(released && ! aborts && finishes == 1 && ep->received_at_finish[direction] == 47 &&
+                    ep->received[direction] == 47,
+                "carrier Finish canceled an ordered peer reply or overtook it");
+    else
+        require(! released && aborts == 1 && ! finishes && ! ep->received[direction],
+                "carrier loss disguised an incomplete stream or permitted a late write");
+    teardown();
+}
+
 static void caseAckBatchFirstClose(bool fec, unsigned ack_batch, bool draining)
 {
     testCaseSet(draining ? "kcp-ack-batch acknowledges first CLOSE while sending data drains"

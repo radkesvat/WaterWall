@@ -12,6 +12,7 @@
 
 #include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
+#include "muxclient_fixture.h"
 
 static mxb_fixture_t *mxbClientFixtureFromEndpoint(tunnel_t *endpoint)
 {
@@ -26,8 +27,9 @@ static void mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, sbuf_t *b
 
 static void mxbClientParentFinish(tunnel_t *endpoint, line_t *parent)
 {
+    discard endpoint;
     discard parent;
-    ++mxbClientFixtureFromEndpoint(endpoint)->wire_finish_calls;
+    mxbRequire(false, "unexpected parent Finish during child drain");
 }
 
 void mxbMuxClientCreate(mxb_fixture_t *fixture)
@@ -36,11 +38,6 @@ void mxbMuxClientCreate(mxb_fixture_t *fixture)
         tunnelCreate(NULL, sizeof(muxclient_tstate_t) + sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
     fixture->parent_peer = tunnelCreate(NULL, sizeof(mxb_fixture_t *), 0);
     mxbRequire(fixture->mux != NULL && fixture->parent_peer != NULL, "failed to create MuxClient composition tunnels");
-
-    fixture->mux->fnPayloadD = muxclientTunnelDownstreamPayload;
-    fixture->mux->fnFinishD  = muxclientTunnelDownstreamFinish;
-    fixture->mux->fnPauseU   = muxclientTunnelUpstreamPause;
-    fixture->mux->fnResumeU  = muxclientTunnelUpstreamResume;
 
     *(mxb_fixture_t **) tunnelGetState(fixture->parent_peer) = fixture;
     fixture->parent_peer->fnPayloadU                         = mxbClientParentPayload;
@@ -61,9 +58,7 @@ void mxbMuxClientCreate(mxb_fixture_t *fixture)
     ts->workers_count                 = 1;
     ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
     ts->limits.max_children                  = 16;
-    fixture->mux->fnInitU                    = muxclientTunnelUpstreamInit;
-    fixture->mux->fnPayloadU                 = muxclientTunnelUpstreamPayload;
-    fixture->mux->fnFinishU                  = muxclientTunnelUpstreamFinish;
+    muxclientTestBind(fixture->mux);
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
@@ -77,7 +72,7 @@ void mxbMuxClientFeedParent(mxb_fixture_t *fixture, bool include_close)
 
 void mxbMuxClientFinishParent(mxb_fixture_t *fixture)
 {
-    tunnelCloseFrom(fixture->parent_peer, fixture->parent, NULL);
+    tunnelCloseFrom(fixture->parent_peer, fixture->parent);
     mxbRunContinuations();
 }
 
@@ -91,45 +86,58 @@ bool mxbMuxClientChildIsPeerDraining(const mxb_fixture_t *fixture)
     muxclient_lstate_t *child = lineGetState(fixture->child, fixture->mux);
     if (fixture->credit)
         return child->parent && child->paused && child->child_flow.source_pause_notified;
-    return child->close_state == kMuxChildClosePeerDraining;
+    return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
 }
 
 bool mxbMuxClientChildIsParentGoneDraining(const mxb_fixture_t *fixture)
 {
+    if (! fixture->credit)
+        return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
     return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
            kMuxChildCloseParentGoneDraining;
 }
 
 bool mxbMuxClientChildHasNoParent(const mxb_fixture_t *fixture)
 {
+    if (! fixture->credit)
+        return ! lineTunnelIsAttached(fixture->child, fixture->mux);
     return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->parent == NULL;
 }
 
 size_t mxbMuxClientChildQueuedBytes(const mxb_fixture_t *fixture)
 {
+    if (! fixture->credit)
+        return lineQueuedCost(fixture->child, false).bytes;
     muxclient_lstate_t *child_ls = lineGetState(fixture->child, fixture->mux);
-    return bufferqueueGetLength(&child_ls->pending_child_data);
+    return bufferqueueGetLength(&child_ls->packed);
 }
 
 size_t mxbMuxClientChildQueueCharge(const mxb_fixture_t *fixture)
 {
-    return bufferqueueGetCharge(
-        &((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->pending_child_data);
+    if (! fixture->credit)
+        return lineQueuedCost(fixture->child, false).charge;
+    return bufferqueueGetCharge(&((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->packed);
 }
 
 size_t mxbMuxClientParentQueueCharge(const mxb_fixture_t *fixture)
 {
     muxclient_lstate_t *parent_ls = lineGetState(fixture->parent, fixture->mux);
-    return bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge;
+    return muxChildQueueUsage(parent_ls->parent_state).charge;
 }
 
 uint32_t mxbMuxClientDetachedChildren(const mxb_fixture_t *fixture)
 {
+    if (! fixture->credit)
+        return ((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].reactive.detached_count;
     return ((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].detached_child_count;
 }
 
 size_t mxbMuxClientDetachedCharge(const mxb_fixture_t *fixture)
 {
+    if (! fixture->credit)
+        return bufferbudgetGetUsage(
+                   &((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].reactive.detached)
+            .charge;
     return bufferbudgetGetUsage(
                &((muxclient_tstate_t *) tunnelGetState(fixture->mux))->worker_states[0].detached_queue_budget)
         .charge;
@@ -154,9 +162,9 @@ void mxbMuxClientDestroy(mxb_fixture_t *fixture)
         fixture->parent = NULL;
     }
     muxclientTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfChainDestroy(fixture->chain);
     fixture->chain = NULL;
-    tunnelDestroy(fixture->observer);
     tunnelDestroy(fixture->parent_peer);
     tunnelDestroy(fixture->mux);
     fixture->parent_peer = NULL;

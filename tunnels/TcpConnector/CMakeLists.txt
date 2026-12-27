@@ -8,7 +8,6 @@ add_library(TcpConnector STATIC
                     instance/stop.c
                     instance/chain.c
                     common/helpers.c
-                    common/line_state.c
                     common/freebind.c
                     upstream/init.c
                     upstream/fin.c

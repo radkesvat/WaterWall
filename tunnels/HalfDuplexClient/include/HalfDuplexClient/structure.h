@@ -25,6 +25,7 @@ typedef enum halfduplexclient_intro_phase_e
 {
     kHalfDuplexIntroPending,
     kHalfDuplexDownloadIntroPrepared,
+    kHalfDuplexDownloadIntroDelivered,
     kHalfDuplexBothIntrosPrepared
 } halfduplexclient_intro_phase_t;
 
@@ -100,9 +101,9 @@ static inline void halfduplexclientSetPair(tunnel_t *t, line_t *line, halfduplex
 halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main);
 void                     halfduplexclientReleasePair(halfduplexclient_pair_t *pair);
 void                     halfduplexclientDiscardUpload(halfduplexclient_pair_t *pair);
-void                     halfduplexclientCleanup(tunnel_t *t, line_t *line);
+void                     halfduplexclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void                     halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason);
-void                     halfduplexclientBeginDrain(halfduplexclient_pair_t *pair);
+bool                     halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline);
 void                     halfduplexclientSchedulePump(halfduplexclient_pair_t *pair);
 void                     halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                     halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

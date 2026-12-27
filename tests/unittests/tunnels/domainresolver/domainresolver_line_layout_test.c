@@ -25,7 +25,7 @@ int main(void)
     testCaseSet("domainresolver_line_layout_test");
     twfRuntimeSetup();
     node_t    node     = {.type = (char *) "DomainResolver"};
-    tunnel_t *resolver = tunnelCreate(&node, sizeof(domainresolver_tstate_t), sizeof(domainresolver_lstate_t));
+    tunnel_t *resolver = domainresolverTunnelCreate(&node);
     require(resolver != NULL, "failed to create resolver layout fixture");
     domainresolverTunnelSetPrepareHook(resolver, NULL, 1, NULL, destroyUserState);
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
@@ -65,7 +65,7 @@ int main(void)
         require(((uint8_t *) user)[i] == 0, "resolver initialization did not clear embedded user state");
     }
     *(uint8_t *) user = 0x5A;
-    tunnelCloseFrom(resolver, line, domainresolverLinestateDestroy);
+    tunnelCloseFrom(resolver, line);
     require(user_destroyed, "resolver did not invoke embedded-state destruction");
     for (size_t i = 0; i < following + 32; ++i)
     {
@@ -79,7 +79,7 @@ int main(void)
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "resolver line was not reclaimed");
     twfChainDestroy(chain);
     tunnelDestroy(after);
-    tunnelDestroy(resolver);
+    domainresolverTunnelDestroy(resolver, wwLifecycleStartupRollback());
     tunnelDestroy(before);
     twfRuntimeTeardown();
     return 0;

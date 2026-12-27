@@ -228,8 +228,7 @@ bool httpserverParseSettings(httpserver_tstate_t *ts, const cJSON *settings)
 
     if (! httpParseVersion(settings, "HttpServer", kHttpVersionModeBoth, &ts->version_mode) ||
         ! httpParseHttp1Mode(settings, "HttpServer", &ts->h1_transport_mode) ||
-        ! httpParseDrainTimeout(settings, "HttpServer", &ts->close_drain_timeout_ms) ||
-        ! parseBasicFields(ts, settings) ||
+        ! httpCheckCloseSettings(settings, "HttpServer") || ! parseBasicFields(ts, settings) ||
         ! h2ParseLimits(
             settings, "HttpServer", &ts->h2_limits, kHttpServerHttp2StreamWindow, kHttpServerHttp2ConnectionWindow))
     {

@@ -19,38 +19,7 @@ static int httpserverOnStreamClosedCallback(nghttp2_session *session, int32_t st
 static int httpserverOnFrameSendCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata);
 static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls);
 
-static void releaseHttp2Source(void *userdata)
-{
-    httpserver_lstate_t *ls = userdata;
-    tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->next_finished || ! h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
-        return;
-    line_t *target = httpserverUpstreamTargetLine(ls, ls->line);
-    if (target != ls->line && ! lineCanStartWork(target, t))
-        return;
-    ls->source_paused = false;
-    if (! ls->prev_paused)
-        tunnelNextUpstreamResume(t, target);
-}
-
-/* DATA leaving the provider can still be queued on the wire. Keep its
- * producer paused until transport feedback and service loss settle. */
-static bool httpserverRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    if (ls->next_finished)
-        return true;
-    if (! ls->source_paused && h2DataShouldPauseSource(&ls->h2_data))
-    {
-        ls->source_paused = true;
-        if (! ls->prev_paused)
-            tunnelNextUpstreamPause(t, httpserverUpstreamTargetLine(ls, l));
-    }
-    else if (ls->source_paused && h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
-        return tunnelAfterLinkedFeedback(l, ls->service_line, &ls->source_resume, releaseHttp2Source, ls);
-    return true;
-}
-
-static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+static bool sendNghttp2OutboundFrames(httpserver_lstate_t *ls)
 {
     if (UNLIKELY(! httpserverCanSendDownstream(ls)))
     {
@@ -66,14 +35,10 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
     unsigned frames  = 0;
     while (true)
     {
-        if (! httpserverCloseDrainAllowed(ls))
-        {
+        if (! h2OutputCheck(&ls->h2_output, ls->prev_paused, written, frames))
             return false;
-        }
         if (ls->h2_output.waiting)
             return true;
-        if (ls->prev_paused || httpOutputShouldYield(l, false, written, frames))
-            return h2OutputWait(&ls->h2_output, l, false, ls->prev_paused, httpserverResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
 
@@ -105,7 +70,7 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
 
         written += (size_t) len;
         ++frames;
-        if (! httpserverSendBytesDown(t, l, data, (uint32_t) len))
+        if (! h2OutputSend(&ls->h2_output, data, (size_t) len))
             return false;
     }
 
@@ -114,11 +79,9 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpserver_lstate_
 
 bool httpserverSendNghttp2Outbound(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    /* The wire traversal serializes nghttp2 spans. A detached service
-     * transfers the final send to the independent close turn. */
-    if (ls->split_close == kHttpServerSplitCloseResponse)
+    if (ls->prev_finished || ! tunnelCanSend(t, l, false))
         return true;
-    return sendNghttp2OutboundFrames(t, l, ls) && httpserverRefreshHttp2SourcePressure(t, l, ls);
+    return sendNghttp2OutboundFrames(ls) && httpserverRefreshSource(ls);
 }
 
 void httpserverResumeHttp2(void *userdata)
@@ -126,13 +89,11 @@ void httpserverResumeHttp2(void *userdata)
     httpserver_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
     line_t              *l  = ls->line;
-    if (! lineCanStartWork(l, t))
-        return;
     ls->h2_output.waiting = false;
     if (! httpserverSendNghttp2Outbound(t, l, ls))
-        httpserverTransportCloseBothDirections(t, l, ls);
-    else if (ls->next_finished && ls->h2_end_stream_emitted && ls->split_close == kHttpServerSplitCloseNone)
-        discard httpserverFinishResponse(t, l);
+        tunnelFailLine(t, l);
+    else
+        httpserverProgressClose(ls);
 }
 
 static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls)
@@ -425,6 +386,15 @@ static int httpserverOnFrameRecvCallback(nghttp2_session *session, const nghttp2
 
     httpserver_lstate_t *ls = (httpserver_lstate_t *) userdata;
 
+    if ((frame->hd.type == NGHTTP2_RST_STREAM && frame->hd.stream_id == ls->h2_stream_id) ||
+        (frame->hd.type == NGHTTP2_GOAWAY && frame->goaway.error_code != NGHTTP2_NO_ERROR))
+    {
+        /* END_STREAM serialization can precede its last wire handoff.
+         * Even a NO_ERROR reset cancels any outstanding piece. */
+        ls->h2_stream_reset = true;
+        return 0;
+    }
+
     if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST)
     {
         if (ls->h2_stream_id == 0)
@@ -486,7 +456,6 @@ static int httpserverOnStreamClosedCallback(nghttp2_session *session, int32_t st
                                             void *userdata)
 {
     discard session;
-    discard error_code;
 
     if (userdata == NULL)
     {
@@ -499,6 +468,7 @@ static int httpserverOnStreamClosedCallback(nghttp2_session *session, int32_t st
     {
         ls->h2_request_finished = true;
         ls->h2_stream_closed    = true;
+        ls->h2_stream_reset |= error_code != NGHTTP2_NO_ERROR;
     }
 
     return 0;
@@ -631,14 +601,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
         return false;
     }
 
-    if (ls->h2_stream_id <= 0)
-    {
-        if (payload != NULL)
-        {
-            return httpserverTransportQueuePendingDown(l, ls, payload);
-        }
-        return true;
-    }
+    assert(ls->h2_stream_id > 0);
 
     const size_t payload_len = (payload == NULL) ? 0 : sbufGetLength(payload);
 
@@ -656,6 +619,19 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
              boolToTrueFalse(end_stream));
     }
 
+    if (end_stream && payload == NULL)
+    {
+        if (h2DataEndOnLastPayload(&ls->h2_data))
+            return httpserverSendNghttp2Outbound(t, l, ls);
+        if (nghttp2_session_get_remote_window_size(ls->session) <= 0 ||
+            nghttp2_session_get_stream_remote_window_size(ls->session, ls->h2_stream_id) <= 0)
+        {
+            if (nghttp2_submit_trailer(ls->session, ls->h2_stream_id, NULL, 0) != 0)
+                return false;
+            return httpserverSendNghttp2Outbound(t, l, ls);
+        }
+    }
+
     if (! h2DataTryAppend(&ls->h2_data, payload, end_stream))
     {
         lineReuseBuffer(l, payload);
@@ -665,7 +641,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
     return httpserverSendNghttp2Outbound(t, l, ls);
 }
 
-static bool drainUpEvents(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+static bool drainUpEvents(tunnel_t *t, httpserver_lstate_t *ls)
 {
     while (contextqueueLen(&ls->events_up) > 0)
     {
@@ -677,7 +653,6 @@ static bool drainUpEvents(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             continue;
         }
 
-        contextSwitchLine(ctx, httpserverUpstreamTargetLine(ls, l));
         contextApplyOnNextTunnelU(ctx, t);
         contextDestroy(ctx);
         if (! httpserverLinestateIsActive(ls))
@@ -691,14 +666,14 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
 {
     httpserver_tstate_t *ts = tunnelGetState(t);
 
-    if (! httpserverSendNghttp2Outbound(t, l, ls))
+    if (ls->h2_stream_reset || ! httpserverSendNghttp2Outbound(t, l, ls))
     {
         return false;
     }
 
     /* A canceled stream cannot emit the queued final DATA. Retire outside
      * nghttp2's callback instead of waiting for an impossible END_STREAM. */
-    if (ls->h2_request_rejected || (ls->h2_stream_closed && ! ls->h2_end_stream_emitted))
+    if (ls->h2_request_rejected || ls->h2_stream_reset || (ls->h2_stream_closed && ! ls->h2_end_stream_emitted))
     {
         return false;
     }
@@ -730,13 +705,13 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
                 }
             }
 
-            if (! httpserverTransportDrainWebSocketUp(t, l, ls))
+            if (! httpserverServiceStart(t, l) || ! httpserverTransportDrainWebSocketUp(t, l, ls))
             {
                 return false;
             }
         }
     }
-    else if (! drainUpEvents(t, l, ls))
+    else if (ls->h2_stream_id > 0 && (! httpserverServiceStart(t, l) || ! drainUpEvents(t, ls)))
     {
         return false;
     }

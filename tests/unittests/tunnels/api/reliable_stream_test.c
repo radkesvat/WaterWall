@@ -299,7 +299,7 @@ int main(void)
     server->onQuiesceRequest(server, context);
     client->onWorkerQuiesce(client, 0, context);
     server->onWorkerQuiesce(server, 0, context);
-    tunnelCloseFrom(source, connection, NULL);
+    tunnelCloseFrom(source, connection);
     twfReleaseObservedLine(connection);
     connection = NULL;
     client->onWorkerStop(client, 0, context);

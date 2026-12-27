@@ -77,7 +77,8 @@ from the first application bytes and then opens its outbound connection.
 ## Usage and troubleshooting
 
 - **TCP connects but setup fails.** Check that the carrier reaches the correct plain or TLS listener and that both RTMP nodes use the same `app` and `stream`. If RTMP succeeds but the application connection fails, check the destination address and port from the server.
-- **An application expects a reply after EOF.** Application-side EOF ends both directions. An active session sends ready bytes first and cancels any tail waiting for credit or a writable carrier. TCP delivery is still unconfirmed. Read any required reply while the stream is open.
+- **An application expects a reply after EOF.** Read any required reply before closing the application stream. RTMP can finish sending accepted data after application EOF. Its setup and send-stall timeouts still apply while the carrier is open.
+- **The carrier reaches EOF during a write.** An orderly read EOF lets the adapter finish earlier writes even if an RTMP timeout expires. A transport error or the line closing deadline can still interrupt delivery.
 - **Application reads have different sizes.** Delivery preserves byte order. Read sizes on either side can differ from RTMP message sizes.
 
 For a custom build, the CMake option is `INCLUDE_RTMP_SERVER`. RTMP framing uses ordinary buffers and blocks

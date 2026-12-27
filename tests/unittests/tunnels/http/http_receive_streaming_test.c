@@ -34,6 +34,7 @@ typedef httpserver_lstate_t http_lstate_t;
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
 #include "http_receive_ledger.h"
+#include "wloop_internal.h"
 #ifndef TEST_HTTP_CLIENT
 #include "httpserver_request_framing_cases.h"
 #endif
@@ -64,9 +65,86 @@ typedef struct receive_fixture_s
     bool             websocket;
     bool             inject;
     bool             close;
+    bool             reader_cleaned;
+    tunnel_drain_t   reader_drain;
 } receive_fixture_t;
 
 static receive_fixture_t f;
+static bool              retain_carrier;
+
+#ifdef WW_TEST_HTTP_TLS
+#include "../tls/tls_peer_fixture.h"
+#include "TcpAdapterCommon/adapter_io.h"
+#include "TlsClient/interface.h"
+#include "TlsServer/structure.h"
+#include "wfrand.h"
+#include <sys/eventfd.h>
+
+static struct
+{
+    tls_peer_t          peer;
+    local_idle_table_t *idle;
+    int                 fd;
+    size_t              pending;
+    bool                enabled, shaped, silent, armed;
+    unsigned            short_writes;
+} secure;
+
+static void tlsCapture(tunnel_t *wire, line_t *line, sbuf_t *buf);
+static void tlsTakePlaintext(void);
+
+static tunnel_t *tlsWire(void)
+{
+    return kWireOutputUpstream ? f.next : f.prev;
+}
+
+/* Use a real writable poll descriptor and the production adapter in both
+ * directions. Only the send syscall is scripted in http2_dispatch_cases.h.
+ * The event counter can hold writability across arbitrary worker yields. */
+static void tlsAttachWire(tunnel_t *wire, line_t *line)
+{
+    secure.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    twfRequire(secure.fd >= 0, "could not create the TCP readiness descriptor");
+    wio_t *io = wioGet(f.env.loop, secure.fd);
+    twfRequire(io != NULL, "TCP WIO adoption failed");
+    wioSetType(io, WIO_TYPE_TCP);
+    io->connected = kWireOutputUpstream;
+    secure.idle   = localIdleTableCreate(f.env.loop);
+    twfRequire(tcpAdapterAttach(wire, line, io, secure.idle, kWireOutputUpstream, 60000, 60000),
+               "TCP adapter registration failed");
+}
+
+static tunnel_t *tlsCreateWire(void)
+{
+    tunnel_t *wire = tunnelCreate(NULL, sizeof(twf_trace_t *), sizeof(tcp_adapter_t));
+    twfRequire(wire != NULL, "TCP wire allocation failed");
+    *(twf_trace_t **) tunnelGetState(wire) = &f.trace;
+    wire->fnInitU                          = tlsAttachWire;
+    wire->fnEstD                           = twfPrevEst;
+    wire->fnPauseU                         = twfNextPause;
+    wire->fnResumeU                        = twfNextResume;
+    wire->fnPauseD                         = twfPrevPause;
+    wire->fnResumeD                        = twfPrevResume;
+    wire->onLineCleanup                    = tcpAdapterCleanup;
+    return wire;
+}
+
+static void tlsFinishHandshake(void)
+{
+    if (! secure.enabled)
+        return;
+    bool ready = false;
+    for (unsigned round = 0; ! ready; ++round)
+    {
+        twfRequire(round < 8 && lineIsAlive(f.line), "TLS wire handshake stalled");
+        ready = tlsPeerHandshake(&secure.peer);
+        tlsPeerSubmit(&secure.peer, tlsWire(), f.line);
+        httpTestSettle(f.env.loop);
+    }
+    tlsTakePlaintext();
+}
+#endif
+
 #ifndef TEST_HTTP_CLIENT
 static const uint8_t mask[4] = {0xa7, 0x31, 0xd2, 0x5c};
 #endif
@@ -90,6 +168,15 @@ static sbuf_t *allocateInput(uint32_t length)
 
 static void receiveBytes(const void *bytes, uint32_t length)
 {
+#ifdef WW_TEST_HTTP_TLS
+    if (secure.enabled)
+    {
+        twfRequire(SSL_write(secure.peer.ssl, bytes, (int) length) == (int) length,
+                   "TLS peer could not submit wire credit");
+        tlsPeerSubmit(&secure.peer, tlsWire(), f.line);
+        return;
+    }
+#endif
     sbuf_t *buf = allocateInput(length);
     memoryCopy(sbufGetMutablePtr(buf), bytes, length);
     httpReceive(f.http, f.line, buf);
@@ -131,7 +218,7 @@ static void receiveBody(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (f.inject)
     {
         f.inject = false;
-        /* A later delivery waits in the worker FIFO, outside the receive
+        /* A later delivery waits on this line, outside the receive
          * queue budget. The original handler keeps its entire suffix. */
         receivePattern(kOuterBytes, kNestedBytes);
         twfRequire(f.calls == 1 && lineCanStartWork(f.line, f.http), "busy reader ran or refused new input");
@@ -139,7 +226,7 @@ static void receiveBody(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (f.close)
     {
         f.close = false;
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
     }
     --f.depth;
 }
@@ -147,6 +234,9 @@ static void receiveBody(tunnel_t *t, line_t *line, sbuf_t *buf)
 static void parserInit(tunnel_t *http, line_t *line)
 {
     httpInitialize(lineGetState(line, http), http, line);
+#ifndef TEST_HTTP_CLIENT
+    state()->service_started = true;
+#endif
     tunnelNextUpstreamInit(http, line);
 }
 
@@ -154,13 +244,34 @@ static void setupBase(uint32_t large, uint32_t small)
 {
     memoryZero(&f, sizeof(f));
     twfWorkerEnvSetupWithSmallBuffers(&f.env, large, small, 0);
-    f.prev = twfCreatePrevTunnel(&f.trace);
     f.http = tunnelCreate(NULL, sizeof(http_tstate_t), sizeof(http_lstate_t));
-    f.next = twfCreateNextTunnel(&f.trace);
     twfRequire(f.http != NULL, "HTTP fixture tunnel allocation failed");
-    tunnelBind(f.prev, f.http);
-    tunnelBind(f.http, f.next);
-    discard httpTestChain(f.http);
+#ifdef WW_TEST_HTTP_TLS
+    if (secure.enabled)
+    {
+        f.prev = kWireOutputUpstream ? twfCreatePrevTunnel(&f.trace) : tlsCreateWire();
+        f.next = kWireOutputUpstream ? tlsCreateWire() : twfCreateNextTunnel(&f.trace);
+        tlsPeerCreate(&secure.peer,
+                      kWireOutputUpstream,
+                      kWireOutputUpstream ? tlsclientTunnelCreate : tlsserverTunnelCreate,
+                      secure.shaped ? kTlsPeerPadded : kTlsPeerUnshaped);
+        tunnel_t *path[] = {f.prev,
+                            kWireOutputUpstream ? f.http : secure.peer.tls,
+                            kWireOutputUpstream ? secure.peer.tls : f.http,
+                            f.next};
+        for (size_t i = 1; i < ARRAY_SIZE(path); ++i)
+            tunnelBind(path[i - 1], path[i]);
+        discard twfChainCreate(path, ARRAY_SIZE(path), false);
+    }
+    else
+#endif
+    {
+        f.prev = twfCreatePrevTunnel(&f.trace);
+        f.next = twfCreateNextTunnel(&f.trace);
+        tunnelBind(f.prev, f.http);
+        tunnelBind(f.http, f.next);
+        discard httpTestChain(f.http);
+    }
     f.owner_line = httpTestLine(f.prev);
     f.line       = f.owner_line;
 #ifdef TEST_HTTP_CLIENT
@@ -169,12 +280,29 @@ static void setupBase(uint32_t large, uint32_t small)
     f.http->fnPayloadD = httpclientTunnelDownstreamPayload;
     f.http->fnFinishD  = httpclientTunnelDownstreamFinish;
     f.http->fnFinishU  = httpclientTunnelUpstreamFinish;
+    f.http->onLineCleanup = httpclientCleanupLine;
 #else
     f.next->fnPayloadU = receiveBody;
     f.prev->fnPayloadD = discardWire;
     f.http->fnPayloadU = httpserverTunnelUpstreamPayload;
     f.http->fnFinishU  = httpserverTunnelUpstreamFinish;
+    f.http->onLineCleanup = httpserverCleanupLine;
     f.http->fnFinishD  = httpserverTunnelDownstreamFinish;
+#endif
+#ifdef WW_TEST_HTTP_TLS
+    if (secure.enabled)
+    {
+#ifdef TEST_HTTP_CLIENT
+        f.next->fnPayloadU = tlsCapture;
+        f.http->fnPauseD   = httpclientTunnelDownstreamPause;
+        f.http->fnResumeD  = httpclientTunnelDownstreamResume;
+#else
+        tlsAttachWire(f.prev, f.line);
+        f.prev->fnPayloadD = tlsCapture;
+        f.http->fnPauseU   = httpserverTunnelUpstreamPause;
+        f.http->fnResumeU  = httpserverTunnelUpstreamResume;
+#endif
+    }
 #endif
     ((http_tstate_t *) tunnelGetState(f.http))->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
 }
@@ -185,9 +313,10 @@ static void setup(bool websocket)
     f.http->fnInitU = parserInit;
     tunnelNextUpstreamInit(f.prev, f.line);
     memoryZero(&f.trace, sizeof(f.trace));
-    state()->runtime_proto                                        = kRuntimeHttp1;
-    state()->h1_headers_parsed                                    = true;
-    state()->h1_body_mode                                         = kBodyChunked;
+    state()->runtime_proto     = kRuntimeHttp1;
+    state()->h1_headers_parsed = true;
+    if (! websocket)
+        state()->h1_body_mode = kBodyChunked;
     state()->websocket_active                                     = websocket;
     ((http_tstate_t *) tunnelGetState(f.http))->websocket_enabled = websocket;
     f.websocket                                                   = websocket;
@@ -197,7 +326,7 @@ static void teardown(void)
 {
     http_tstate_t *ts = tunnelGetState(f.http);
     if (lineCanStartWork(f.owner_line, f.prev))
-        tunnelCloseFrom(f.prev, f.owner_line, NULL);
+        tunnelCloseFrom(f.prev, f.owner_line);
 #ifdef TEST_HTTP_CLIENT
     if (ts->workers)
     {
@@ -220,6 +349,15 @@ static void teardown(void)
         nghttp2_session_callbacks_del(ts->cbs);
     memoryFree(ts->h2_headers.fields);
     twfChainDestroy(f.http->chain);
+#ifdef WW_TEST_HTTP_TLS
+    if (secure.enabled)
+    {
+        twfRequire(! secure.pending && ! wioExists(f.env.loop, secure.fd), "wire retained ciphertext or socket");
+        localidletableDestroy(secure.idle);
+        tlsPeerDestroy(&secure.peer);
+        memoryZero(&secure, sizeof(secure));
+    }
+#endif
     tunnelDestroy(f.prev);
     tunnelDestroy(f.http);
     tunnelDestroy(f.next);
@@ -233,15 +371,146 @@ static void teardown(void)
     twfWorkerEnvTeardown(&f.env);
 }
 
-#ifndef TEST_HTTP_CLIENT
 static void setupRequest(void)
 {
-    setup(false);
-    state()->h1_headers_parsed                              = false;
-    state()->h1_body_mode                                   = kHttpServerH1BodyNone;
-    ((http_tstate_t *) tunnelGetState(f.http))->status_code = 200;
+    setupBase(4096, kTwfDefaultSmallBufferSize);
+    http_tstate_t *ts = tunnelGetState(f.http);
+    ts->version_mode  = kHttpVersionModeHttp1;
+#ifdef TEST_HTTP_CLIENT
+    ts->method      = (char *) "POST";
+    ts->method_enum = kHttpPost;
+    ts->path        = (char *) "/";
+    ts->user_agent  = (char *) "fixture";
+    stringCopy(ts->authority, "unit.test");
+    ts->start_mode  = kHttpClientStartHttp1;
+    f.http->fnInitU = httpclientTunnelUpstreamInit;
+    tunnelNextUpstreamInit(f.prev, f.line);
+#else
+    ts->status_code = 200;
+    httpserverSplitInitWorkers(ts);
+    f.http->fnInitU = httpserverTunnelUpstreamInit;
+    tunnelNextUpstreamInit(f.prev, f.line);
+    twfRequire(! f.trace.next_init, "service initialized before a complete request");
+#endif
 }
 
+static void readerCleanup(tunnel_t *reader, line_t *line, line_cleanup_reason_t reason)
+{
+    twfRequire(! f.reader_cleaned && line == f.line && reader == (kWireOutputUpstream ? f.prev : f.next),
+               "unexpected or repeated HTTP reader cleanup");
+    twfRequire((reason == kLineCleanupAbort) == line->aborting, "wrong cleanup reason for HTTP reader");
+    f.reader_cleaned = true;
+}
+
+static void startHttp1Body(const char *framing)
+{
+    setupRequest();
+    tunnel_t *reader      = kWireOutputUpstream ? f.prev : f.next;
+    reader->onLineCleanup = readerCleanup;
+    char        header[128];
+    const char *start = kWireOutputUpstream ? "HTTP/1.1 200 OK\r\n" : "POST / HTTP/1.1\r\nHost: unit.test\r\n";
+    const int   n     = snprintf(header, sizeof(header), "%s%s\r\n", start, framing);
+    twfRequire(n > 0 && (size_t) n < sizeof(header), "HTTP header fixture overflow");
+    receiveBytes(header, n);
+    twfRequire(state()->h1_headers_parsed && f.trace.next_init == 1, "HTTP framing was not accepted");
+}
+
+static void requireHttp1End(bool complete)
+{
+    twfRequire(! lineIsAlive(f.line) && f.reader_cleaned && f.line->aborting == ! complete &&
+                   f.trace.prev_finish == (kWireOutputUpstream && complete) &&
+                   f.trace.next_finish == (! kWireOutputUpstream && complete),
+               "HTTP reported the wrong ending for the decoded body");
+    twfRequireLineStateZeroed(f.line, f.http, "HTTP retained parser state after EOF");
+}
+
+static void caseHttp1BodyEof(bool deferred)
+{
+    static const struct
+    {
+        const char *framing;
+        const char *wire;
+        const char *body;
+        bool        complete;
+    } cases[] = {
+        {"Content-Length: 0\r\n", "", "", true},
+        {"Content-Length: 6\r\n", "", "", false},
+        {"Content-Length: 6\r\n", "abc", "abc", false},
+        {"Content-Length: 6\r\n", "abcdef", "abcdef", true},
+        {"Transfer-Encoding: chunked\r\n", "", "", false},
+        {"Transfer-Encoding: chunked\r\n", "0\r\n\r\n", "", true},
+        {"Transfer-Encoding: chunked\r\n", "6\r\nabc", "abc", false},
+        {"Transfer-Encoding: chunked\r\n", "6\r\nabcdef", "abcdef", false},
+        {"Transfer-Encoding: chunked\r\n", "6\r\nabcdef\r\n", "abcdef", false},
+        {"Transfer-Encoding: chunked\r\n", "6\r\nabcdef\r\n0\r\nX-Ok: yes\r\n\r", "abcdef", false},
+        {"Transfer-Encoding: chunked\r\n", "6\r\nabcdef\r\n0\r\nX-Ok: yes\r\n\r\n", "abcdef", true},
+#ifdef TEST_HTTP_CLIENT
+        {"", "abc", "abc", true}, // Close-delimited response.
+#endif
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        if (deferred && ! *cases[i].wire)
+            continue;
+        twfSetCase(deferred ? "HTTP/1 validates EOF after draining held input"
+                            : "HTTP/1 validates body framing at EOF");
+        startHttp1Body(cases[i].framing);
+        uint8_t bytes[6];
+        f.trace.capture          = bytes;
+        f.trace.capture_capacity = sizeof(bytes);
+        f.prev->fnPayloadD       = twfPrevPayload;
+        f.next->fnPayloadU       = twfNextPayload;
+        if (deferred)
+        {
+            if (kWireOutputUpstream)
+                tunnelBlockDownstreamPayload(f.prev, f.line);
+            else
+                tunnelBlockUpstreamPayload(f.next, f.line);
+        }
+        if (*cases[i].wire)
+            receiveBytes(cases[i].wire, strlen(cases[i].wire));
+        tunnelCloseFrom(kWireOutputUpstream ? f.next : f.prev, f.line);
+        if (deferred)
+        {
+            httpTestSettle(f.env.loop);
+            twfRequire(tunnelFinishIsDeferred(f.http, f.line) && ! f.trace.capture_len,
+                       "HTTP decided EOF before the accepted body could drain");
+            if (kWireOutputUpstream)
+                tunnelUnblockDownstreamPayload(f.prev, f.line);
+            else
+                tunnelUnblockUpstreamPayload(f.next, f.line);
+        }
+        httpTestSettle(f.env.loop);
+        twfRequire(f.trace.capture_len == strlen(cases[i].body) && ! memcmp(bytes, cases[i].body, f.trace.capture_len),
+                   "HTTP changed the available body prefix");
+        requireHttp1End(cases[i].complete);
+        teardown();
+    }
+}
+
+static void caseHttp1EofAtYield(bool complete)
+{
+    twfSetCase("HTTP/1 EOF waits for the last receive slice before deciding whether the body was short");
+    const uint32_t declared = kTunnelPayloadHandoffBytes + 6;
+    const uint32_t received = complete ? declared : declared - 3;
+    char           framing[64];
+    snprintf(framing, sizeof(framing), "Content-Length: %u\r\n", (unsigned) declared);
+    startHttp1Body(framing);
+    wloopEnterOperation();
+    receivePattern(0, received);
+    twfRequire(f.delivered == kTunnelPayloadHandoffBytes && state()->h1_body_remaining == 6 &&
+                   httpReceiveHasInput(&state()->receive),
+               "HTTP did not yield with six bytes left to decode");
+    tunnelCloseFrom(kWireOutputUpstream ? f.next : f.prev, f.line);
+    twfRequire(tunnelFinishIsDeferred(f.http, f.line) && ! f.reader_cleaned, "HTTP closed during a receive yield");
+    wloopLeaveOperation(f.env.loop);
+    httpTestSettle(f.env.loop);
+    twfRequireEqualU32(f.delivered, received, "HTTP lost the final receive slice");
+    requireHttp1End(complete);
+    teardown();
+}
+
+#ifndef TEST_HTTP_CLIENT
 static void caseRequestFraming(const char *wire, size_t length, size_t split, request_result_t result)
 {
     twfSetCase("HTTP single validates all framing fields before body delivery or upgrade");
@@ -263,8 +532,9 @@ static void caseRequestFraming(const char *wire, size_t length, size_t split, re
     receiveBytes(wire + split, length - split);
     if (result == kRejectRequest)
     {
-        twfRequire(f.trace.next_payload == 0 && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
-                   "invalid request framing did not close both sides before delivering body bytes");
+        twfRequire(f.trace.next_payload == 0 && f.trace.prev_finish == 1 && ! f.trace.next_init &&
+                       ! f.trace.next_finish,
+                   "invalid request framing reached the service");
         twfRequire(f.trace.prev_payload == 1 && stringStartsWith((const char *) bytes, "HTTP/1.1 400 "),
                    "invalid request framing did not return a single Bad Request response");
         twfRequireLineStateZeroed(f.line, f.http, "HTTP retained rejected request state");
@@ -336,7 +606,8 @@ static void caseHeaderBytes(void)
         receiveBytes(invalid[i].bytes, split);
         if (f.trace.prev_finish == 0)
             receiveBytes(invalid[i].bytes + split, 1);
-        twfRequire(f.trace.prev_finish == 1 && f.trace.next_finish == 1, "HTTP accepted a malformed header");
+        twfRequire(f.trace.prev_finish == 1 && ! f.trace.next_init && ! f.trace.next_finish,
+                   "HTTP accepted a malformed header");
         twfRequire(f.calls == 0 && f.trace.prev_payload == 0, "HTTP sent a body or response for a malformed header");
         twfRequireLineStateZeroed(f.line, f.http, "HTTP retained rejected header state");
         teardown();
@@ -392,11 +663,29 @@ static void caseLargeBody(bool websocket, bool coalesced)
     {
         uint32_t length = min(kBodyBytes - offset, coalesced ? kBodyBytes : 16381U);
         receivePattern(offset, length);
+        httpTestSettle(f.env.loop);
         offset += length;
         twfRequireEqualU32(f.delivered, offset, "HTTP waited for a complete peer-declared body");
         requireBounded();
     }
     twfRequire(f.calls > 1, "large body was not delivered in bounded pieces");
+    teardown();
+}
+
+static void caseReplayReblocks(bool websocket)
+{
+    twfSetCase("HTTP holds one wire Pause through a replay that yields again");
+    setup(websocket);
+    startBody();
+    wloopEnterOperation();
+    receivePattern(0, kBodyBytes);
+    receivePattern(kBodyBytes, kBodyBytes);
+    twfRequire(tunnelReceiverPayloadPending(f.http, f.line, ! kWireOutputUpstream),
+               "second wire delivery escaped the receive gate");
+    wloopLeaveOperation(f.env.loop);
+    httpTestSettle(f.env.loop);
+    twfRequireEqualU32(f.delivered, 2 * kBodyBytes, "wire replay lost a body suffix");
+    twfRequireEqualText(f.trace.seq, kWireOutputUpstream ? "UR" : "ur", "HTTP resumed its wire before replay finished");
     teardown();
 }
 
@@ -408,6 +697,7 @@ static void caseNestedBody(bool websocket, bool close)
     f.inject = true;
     f.close  = close;
     receivePattern(0, kOuterBytes);
+    httpTestSettle(f.env.loop);
     twfRequireEqualU32(f.max_depth, 1, "nested input recursively entered the body callback");
     if (close)
     {
@@ -454,7 +744,11 @@ static void caseMetadataLimit(bool trailer, bool overflow, bool terminated)
     }
     httpReceive(f.http, f.line, buf);
     if (overflow || ! terminated)
+    {
+        twfRequire(f.line->aborting && ! f.trace.prev_finish && ! f.trace.next_finish,
+                   "invalid chunk framing after acceptance completed an incomplete body");
         twfRequireLineStateZeroed(f.line, f.http, "oversized HTTP chunk metadata remained admitted");
+    }
     else
         requireBounded();
     teardown();
@@ -497,8 +791,7 @@ static void caseSmallRetainedTail(bool websocket)
 static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
 {
     setupBase(coalesced ? LARGE_BUFFER_SIZE_RAM_HIGH : 4096, small);
-    http_tstate_t *ts = tunnelGetState(f.http);
-    ts->close_drain_timeout_ms = 30000;
+    http_tstate_t *ts          = tunnelGetState(f.http);
     f.context_master           = masterpoolCreateWithCapacity(8);
     f.contexts = genericpoolCreateWithDefaultAllocatorAndCapacity(f.context_master, sizeof(context_t), 8);
     GSTATE.shortcut_context_pools = &f.contexts;
@@ -510,15 +803,28 @@ static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
     ts->scheme = (char *) "http";
     stringCopy(ts->authority, "unit.test");
     twfRequire(httpclientBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
+    ts->stay_alive   = retain_carrier;
     ts->start_mode   = kHttpClientStartHttp2;
     ts->worker_count = 1;
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers));
     list_init(&ts->workers[0].split_closes);
     f.http->fnInitU = httpclientTunnelUpstreamInit;
     tunnelNextUpstreamInit(f.prev, f.owner_line);
-    f.line = state()->carrier_line;
-    twfRequire(f.line && f.line != f.owner_line, "client failed to publish independent carrier");
-    lineRef(f.line);
+#ifdef WW_TEST_HTTP_TLS
+    tlsFinishHandshake();
+#endif
+    if (retain_carrier)
+    {
+        f.line = state()->carrier_line;
+        twfRequire(f.line && f.line != f.owner_line && state()->line_role == kHttpClientLineCarrier &&
+                       state()->application_line == f.owner_line && ts->workers[0].owned_lines == state(),
+                   "stay-alive did not retain an independent carrier");
+        lineRef(f.line);
+    }
+    else
+        twfRequire(! state()->carrier_line && state()->line_role == kHttpClientLineDirect &&
+                       lineTunnelIsAttached(f.line, f.next) && ! ts->workers[0].owned_lines,
+                   "one-to-one client unexpectedly created another line");
     /* Empty SETTINGS, then HPACK's indexed :status 200 on the open stream. */
     const uint8_t response[] = {0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88};
     receiveBytes(response, sizeof(response));
@@ -531,8 +837,10 @@ static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
     httpserverSplitInitWorkers(ts);
     f.http->fnInitU = httpserverTunnelUpstreamInit;
     tunnelNextUpstreamInit(f.prev, f.owner_line);
-    twfRequire(state()->service_line && state()->service_line != f.line,
-               "server failed to publish independent service");
+#ifdef WW_TEST_HTTP_TLS
+    tlsFinishHandshake();
+#endif
+    twfRequire(! state()->service_started && ! f.trace.next_init, "server published service before request HEADERS");
     nghttp2_session_callbacks *callbacks = NULL;
     nghttp2_session           *peer      = NULL;
     twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "HTTP/2 peer callbacks allocation failed");
@@ -558,7 +866,9 @@ static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
         receiveBytes(wire, (uint32_t) length);
     }
     nghttp2_session_del(peer);
-    twfRequire(state()->h2_stream_id == 1 && ! state()->h2_request_rejected, "HTTP/2 request stream did not open");
+    twfRequire(state()->h2_stream_id == 1 && ! state()->h2_request_rejected && state()->service_started &&
+                   f.trace.next_init == 1 && lineTunnelIsAttached(f.line, f.next),
+               "HTTP/2 request stream did not open");
 #endif
     /* The handshake itself has independent integration coverage. Establish its
      * accepted state here to exercise the actual nghttp2 DATA receive callback. */
@@ -625,29 +935,24 @@ static void caseHttp2CursorCharge(bool overflow)
     /* Supply the same valid DATA inline. Only the backing charge changes
      * when the parser needs to retain its unread suffix across turns. */
     const size_t charge = (8U << 20) + (overflow ? kSbufAllocationAlignment : 0);
-#ifndef TEST_HTTP_CLIENT
-    line_t *service = state()->service_line;
-    if (overflow)
-        lineRef(service);
-#endif
+    wloopEnterOperation();
     httpReceive(f.http, f.line, http2DataInput(false, charge));
+    if (! overflow)
+        twfRequire(lineCanStartWork(f.line, f.http) && state()->receive.held && state()->receive.active != NULL &&
+                       sbufGetQueueCharge(state()->receive.active) == charge,
+                   "HTTP/2 failed to retain the exact-limit cursor");
+    wloopLeaveOperation(f.env.loop);
     if (overflow)
     {
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "HTTP/2 companion close turn failed");
         httpTestSettle(f.env.loop);
         twfRequire(f.delivered > 0 && f.delivered <= kTunnelPayloadHandoffBytes && ! lineIsAlive(f.line) &&
-                       ! lineIsAlive(f.owner_line) && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
-                   "oversized cursor bypassed the yield or failed to close both lines");
+                       f.line->aborting && ! f.trace.prev_finish && ! f.trace.next_finish,
+                   "oversized cursor bypassed the yield or reported orderly completion");
         twfRequireLineStateZeroed(f.line, f.http, "HTTP/2 cursor survived rejection");
-#ifndef TEST_HTTP_CLIENT
-        twfReleaseObservedLine(service);
-#endif
     }
     else
     {
-        twfRequire(lineCanStartWork(f.line, f.http) && state()->receive.held && state()->receive.active != NULL &&
-                       sbufGetQueueCharge(state()->receive.active) == charge,
-                   "HTTP/2 failed to retain the exact-limit cursor");
         httpTestSettle(f.env.loop);
         twfRequire(lineCanStartWork(f.line, f.http) && f.delivered == kBodyBytes && ! state()->receive.held &&
                        state()->receive.active == NULL,
@@ -675,13 +980,19 @@ static void caseHttp2Data(bool websocket, bool coalesced, bool close, bool block
 #ifdef TEST_HTTP_CLIENT
             tunnelBlockDownstreamPayload(f.prev, f.owner_line);
 #else
-            tunnelBlockUpstreamPayload(f.next, state()->service_line);
+            tunnelBlockUpstreamPayload(f.next, f.line);
 #endif
         }
         while (offset < written)
         {
             uint32_t length = min(16393U, written - offset);
-            receiveBytes(wire + offset, length);
+            /* Keep this blocked burst within WW's shared 8 MiB
+             * including event records. A 64 KiB pool checkout for
+             * every 16 KiB fragment would exceed it before release. */
+            sbuf_t *piece = twfTrackAcquired(sbufCreateWithPadding(length, 0));
+            sbufSetLength(piece, length);
+            sbufWriteLarge(piece, wire + offset, length);
+            httpReceive(f.http, f.line, piece);
             offset += length;
             requireBounded();
             if (block)
@@ -693,7 +1004,7 @@ static void caseHttp2Data(bool websocket, bool coalesced, bool close, bool block
 #ifdef TEST_HTTP_CLIENT
                 tunnelUnblockDownstreamPayload(f.prev, f.owner_line);
 #else
-                tunnelUnblockUpstreamPayload(f.next, state()->service_line);
+                tunnelUnblockUpstreamPayload(f.next, f.line);
 #endif
                 httpTestSettle(f.env.loop);
                 block = false;
@@ -735,6 +1046,96 @@ static uint32_t writeSmallMessages(uint8_t *wire, uint32_t messages)
 #endif
     }
     return length;
+}
+
+static void deferReaderFinish(tunnel_t *reader, line_t *line)
+{
+    twfRequire(f.trace.capture_len == 1 && ! f.reader_drain.line, "expected one accepted write before Finish");
+    tunnelDeferFinish(reader, line);
+    twfRequire(tunnelRetainDrain(reader, line, &f.reader_drain), "reader could not retain its write");
+}
+
+static void flushReader(void *reader)
+{
+    twfRequire(f.trace.capture_len == 1 && f.trace.capture[0] == pattern(0), "reader lost its pending byte");
+    tunnelCompleteFinish(reader, f.line);
+}
+
+static void closeOnReply(tunnel_t *wire, line_t *line, sbuf_t *buf)
+{
+    const uint8_t *frame = sbufGetRawPtr(buf);
+    twfRequire(sbufGetLength(buf) == HTTP2_FRAME_HDLEN + (kWireOutputUpstream ? 6 : 2) && frame[3] == NGHTTP2_DATA &&
+                   (frame[4] & NGHTTP2_FLAG_END_STREAM) && frame[HTTP2_FRAME_HDLEN] == 0x88,
+               "expected a terminal WebSocket Close reply");
+    ++f.calls;
+    lineReuseBuffer(line, buf);
+    tunnelCloseFrom(wire, line);
+}
+
+typedef enum
+{
+    kRetireBeforeReply,
+    kRetireOnReply,
+    kDropRequiredReply
+} reply_case_t;
+
+static void caseWebSocketReplyDuringDrain(reply_case_t mode)
+{
+    const char *const names[] = {
+        [kRetireBeforeReply] = "HTTP/2 wire retires before its queued Close reply",
+        [kRetireOnReply]     = "HTTP/2 wire retires while accepting the Close reply",
+        [kDropRequiredReply] = "HTTP/2 loses a required Close reply on an open wire",
+    };
+    twfSetCase(names[mode]);
+    prepareHttp2(true, true, SMALL_BUFFER_SIZE);
+    tunnel_t *reader = kWireOutputUpstream ? f.prev : f.next;
+    tunnel_t *wire   = kWireOutputUpstream ? f.next : f.prev;
+    uint8_t   pending;
+    f.trace.capture          = &pending;
+    f.trace.capture_capacity = 1;
+    reader->onLineCleanup    = readerCleanup;
+#ifdef TEST_HTTP_CLIENT
+    reader->fnPayloadD = twfPrevPayload;
+    reader->fnFinishD  = deferReaderFinish;
+#else
+    reader->fnPayloadU = twfNextPayload;
+    reader->fnFinishU  = deferReaderFinish;
+#endif
+    uint8_t              data[HTTP2_FRAME_HDLEN + 7];
+    const uint32_t       length = writeSmallMessages(data, 1);
+    const http2_frame_hd header = {.length = length - HTTP2_FRAME_HDLEN, .type = kHttP2Data, .stream_id = 1};
+    http2FrameHdPack(&header, data);
+    receiveBytes(data, length);
+    httpTestSettle(f.env.loop);
+
+    // The peer can retire as soon as its own Close has entered HTTP.
+    // The reader still owns the preceding application byte in either order.
+#ifdef TEST_HTTP_CLIENT
+    wire->fnPayloadU      = closeOnReply;
+    const uint8_t close[] = {0, 0, 2, NGHTTP2_DATA, NGHTTP2_FLAG_END_STREAM, 0, 0, 0, 1, 0x88, 0};
+#else
+    wire->fnPayloadD      = closeOnReply;
+    const uint8_t close[] = {0, 0, 6, NGHTTP2_DATA, NGHTTP2_FLAG_END_STREAM, 0, 0, 0, 1, 0x88, 0x80, 1, 2, 3, 4};
+#endif
+    wloopEnterOperation();
+    receiveBytes(close, sizeof(close));
+    twfRequire(tunnelFinishIsDeferred(reader, f.line) &&
+                   tunnelReceiverPayloadPending(wire, f.line, kWireOutputUpstream),
+               "expected a deferred reader and a queued Close reply");
+    if (mode == kRetireBeforeReply)
+        tunnelCloseFrom(wire, f.line);
+    else if (mode == kDropRequiredReply)
+        tunnelDiscardInput(wire, f.line, kWireOutputUpstream); // Inject loss without closing the wire.
+    wloopLeaveOperation(f.env.loop);
+    httpTestSettle(f.env.loop);
+    twfRequire(f.calls == (unsigned) (mode == kRetireOnReply) && ! lineTunnelIsAttached(f.line, f.http),
+               "unexpected Close reply count or HTTP lifetime");
+    const bool flushed = tunnelRunDrain(&f.reader_drain, flushReader, reader);
+    twfRequire(flushed == (mode != kDropRequiredReply), "wrong reader drain outcome after HTTP/2 Close reply");
+    httpTestSettle(f.env.loop);
+    twfRequire(f.reader_cleaned && f.line->aborting == ! flushed && ! lineIsAlive(f.line),
+               "wrong reader cleanup after HTTP/2 Close reply");
+    teardown();
 }
 
 #ifndef TEST_HTTP_CLIENT
@@ -788,6 +1189,7 @@ typedef enum
     kSingleRead,
     kSplitRead,
     kResumeRead,
+    kOrderlyEof,
     kCancelRead
 } message_case_t;
 
@@ -797,10 +1199,11 @@ static void caseSmallWebSocketMessages(message_case_t mode)
         [kSingleRead] = "HTTP/2 WebSocket delivers small messages in one read",
         [kSplitRead]  = "HTTP/2 WebSocket delivers small messages across two reads",
         [kResumeRead] = "HTTP/2 WebSocket resumes small messages without new input",
+        [kOrderlyEof] = "ordered HTTP/2 EOF follows a paused WebSocket receive",
         [kCancelRead] = "HTTP/2 wire loss releases a paused WebSocket receive",
     };
     twfSetCase(names[mode]);
-    const bool paused = mode == kResumeRead || mode == kCancelRead;
+    const bool paused = mode == kResumeRead || mode == kCancelRead || mode == kOrderlyEof;
     /* One DATA frame fits a receive slice, but its decoded bodies together
      * exceed the destination's queue charge with production small buffers. */
     prepareHttp2(true, true, SMALL_BUFFER_SIZE);
@@ -813,11 +1216,11 @@ static void caseSmallWebSocketMessages(message_case_t mode)
     const http2_frame_hd header = {.length = length - HTTP2_FRAME_HDLEN, .type = kHttP2Data, .stream_id = 1};
     http2FrameHdPack(&header, wire);
 #ifdef TEST_HTTP_CLIENT
-    line_t *target    = state()->application_line;
+    line_t *target    = f.owner_line;
     f.http->fnPauseU  = httpclientTunnelUpstreamPause;
     f.http->fnResumeU = httpclientTunnelUpstreamResume;
 #else
-    line_t *target    = state()->service_line;
+    line_t *target    = f.line;
     f.http->fnPauseD  = httpserverTunnelDownstreamPause;
     f.http->fnResumeD = httpserverTunnelDownstreamResume;
 #endif
@@ -847,12 +1250,20 @@ static void caseSmallWebSocketMessages(message_case_t mode)
         twfRequire(! f.delivered && lineCanStartWork(target, f.http) && lineCanStartWork(f.line, f.http) &&
                        state()->receive.held && state()->receive.paused,
                    "HTTP/2 delivered to a blocked receiver or closed while paused");
+        if (mode == kOrderlyEof)
+        {
+            tunnelCloseFrom(kWireOutputUpstream ? f.next : f.prev, f.line);
+            httpTestSettle(f.env.loop);
+            twfRequire(tunnelFinishIsDeferred(f.http, f.line) && f.line->close_deadline_ms && ! f.trace.prev_finish &&
+                           ! f.trace.next_finish && ! f.delivered,
+                       "clean wire EOF overtook the parser's held input");
+        }
         if (mode == kCancelRead)
         {
 #ifdef TEST_HTTP_CLIENT
-            tunnelCloseFrom(f.next, f.line, NULL);
+            tunnelFailLine(f.next, f.line);
 #else
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelFailLine(f.prev, f.line);
 #endif
             twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "wire close failed");
             httpTestSettle(f.env.loop);
@@ -872,6 +1283,16 @@ static void caseSmallWebSocketMessages(message_case_t mode)
         httpTestSettle(f.env.loop);
     }
     twfRequireEqualU32(f.delivered, kMessages, "HTTP/2 lost or duplicated small WebSocket messages");
+    if (mode == kOrderlyEof)
+    {
+        twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(target) && ! f.line->aborting &&
+                       f.trace.prev_finish == (unsigned) kWireOutputUpstream &&
+                       f.trace.next_finish == (unsigned) ! kWireOutputUpstream,
+                   "clean wire EOF did not settle once after delivering the last message");
+        lineUnref(target);
+        teardown();
+        return;
+    }
     twfRequire(lineCanStartWork(target, f.http) && lineCanStartWork(f.line, f.http) && ! f.trace.prev_finish &&
                    ! f.trace.next_finish,
                "HTTP/2 closed after delivering small messages");
@@ -908,9 +1329,8 @@ static void caseBlockedHttp2Output(bool finish)
     receiveBytes(credit, sizeof(credit));
     /* A blocked wire stops on its first handoff. Check the independent
      * limits for an idle wire before blocking that handoff. */
-    twfRequire(! httpOutputShouldYield(f.line, kWireOutputUpstream, kTunnelPayloadHandoffBytes - 1, 63) &&
-                   httpOutputShouldYield(f.line, kWireOutputUpstream, kTunnelPayloadHandoffBytes, 63) &&
-                   httpOutputShouldYield(f.line, kWireOutputUpstream, 64 * 1024, 64),
+    twfRequire(! httpOutputAtLimit(kTunnelPayloadHandoffBytes - 1, 63) &&
+                   httpOutputAtLimit(kTunnelPayloadHandoffBytes, 63) && httpOutputAtLimit(64 * 1024, 64),
                "HTTP output did not yield at the byte and span boundaries independently");
     sbuf_t *body = allocateInput(kBodyBytes);
     for (uint32_t i = 0; i < kBodyBytes; ++i)
@@ -924,10 +1344,10 @@ static void caseBlockedHttp2Output(bool finish)
     f.prev->fnPayloadD = checkWireData;
     f.http->fnPayloadD = httpserverTunnelDownstreamPayload;
     tunnelBlockDownstreamPayload(f.prev, f.line);
-    tunnelPrevDownstreamPayload(f.next, state()->service_line, body);
+    tunnelPrevDownstreamPayload(f.next, f.line, body);
 #endif
-    twfRequire(httpOutputShouldYield(f.line, kWireOutputUpstream, 0, 0) &&
-                   ! httpOutputShouldYield(f.line, ! kWireOutputUpstream, 0, 0),
+    twfRequire(state()->h2_output.waiting && tunnelNeighborPayloadBlocked(f.http, f.line, kWireOutputUpstream) &&
+                   ! tunnelNeighborPayloadBlocked(f.http, f.line, ! kWireOutputUpstream),
                "parked wire output should hold only the sending direction");
     twfRequire(lineCanStartWork(f.line, f.http) && ! f.delivered &&
                    h2DataPendingBytes(&state()->h2_data) >= kBodyBytes - kTunnelPayloadHandoffBytes &&
@@ -936,13 +1356,13 @@ static void caseBlockedHttp2Output(bool finish)
     if (finish)
     {
 #ifdef TEST_HTTP_CLIENT
-        tunnelCloseFrom(f.prev, f.owner_line, NULL);
+        tunnelCloseFrom(f.prev, f.owner_line);
 #else
-        tunnelCloseFrom(f.next, state()->service_line, NULL);
+        tunnelCloseFrom(f.next, f.line);
 #endif
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not transfer the response to the wire");
-        twfRequire(lineCanStartWork(f.line, f.http) && state()->close_drain_timer != NULL,
-                   "detached HTTP/2 provider lost its independent deadline");
+        twfRequire(tunnelFinishIsDeferred(f.http, f.line) && f.line->close_item != NULL,
+                   "HTTP/2 provider lost its closing deadline");
     }
 #ifdef TEST_HTTP_CLIENT
     tunnelUnblockUpstreamPayload(f.next, f.line);
@@ -956,12 +1376,21 @@ static void caseBlockedHttp2Output(bool finish)
     teardown();
 }
 
+#include "http2_dispatch_cases.h"
+
 int main(void)
 {
-#ifdef TEST_HTTP_CLIENT
+#if defined(TEST_HTTP_CLIENT) || defined(WW_TEST_HTTP_TLS)
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "WebSocket masking source setup failed");
     frandInit();
 #endif
+#ifdef WW_TEST_HTTP_TLS
+    twfRequire(wCryptoGlobalInit() == kWCryptoOk, "OpenSSL startup");
+#endif
+    caseHttp1BodyEof(false);
+    caseHttp1BodyEof(true);
+    caseHttp1EofAtYield(false);
+    caseHttp1EofAtYield(true);
 #ifndef TEST_HTTP_CLIENT
     caseHeaderBytes();
     checkRequestFraming(caseRequestFraming);
@@ -971,6 +1400,7 @@ int main(void)
     {
         for (unsigned coalesced = 0; coalesced < 2; ++coalesced)
             caseLargeBody(websocket, coalesced);
+        caseReplayReblocks(websocket);
         caseNestedBody(websocket, false);
         caseNestedBody(websocket, true);
         caseSmallRetainedTail(websocket);
@@ -980,14 +1410,25 @@ int main(void)
             for (unsigned terminated = 0; terminated < 2; ++terminated)
                 caseMetadataLimit(trailer, overflow, terminated);
     caseInvalidWebSocketHeader();
+    caseWebSocketReplyDuringDrain(kRetireBeforeReply);
+    caseWebSocketReplyDuringDrain(kRetireOnReply);
+    caseWebSocketReplyDuringDrain(kDropRequiredReply);
     caseSmallWebSocketMessages(kSingleRead);
     caseSmallWebSocketMessages(kSplitRead);
     caseSmallWebSocketMessages(kResumeRead);
+    caseSmallWebSocketMessages(kOrderlyEof);
     caseSmallWebSocketMessages(kCancelRead);
+#ifdef TEST_HTTP_CLIENT
+    retain_carrier = true;
+    caseSmallWebSocketMessages(kOrderlyEof);
+    caseSmallWebSocketMessages(kCancelRead);
+    retain_carrier = false;
+#endif
     caseHttp2CursorCharge(false);
     caseHttp2CursorCharge(true);
     caseBlockedHttp2Output(false);
     caseBlockedHttp2Output(true);
+    http2DispatchCases();
     for (unsigned websocket = 0; websocket < 2; ++websocket)
     {
         caseHttp2Data(websocket, false, false, false);
@@ -995,7 +1436,10 @@ int main(void)
         caseHttp2Data(websocket, true, false, false);
         caseHttp2Data(websocket, true, true, false);
     }
-#ifdef TEST_HTTP_CLIENT
+#ifdef WW_TEST_HTTP_TLS
+    wCryptoGlobalCleanup();
+#endif
+#if defined(TEST_HTTP_CLIENT) || defined(WW_TEST_HTTP_TLS)
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

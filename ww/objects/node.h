@@ -125,7 +125,10 @@ enum node_flags
     kNodeFlagDnsTransportUnsupported = (1 << 11),
     // On a layer-3 chain head, dispatch startup Init to the head so it can
     // prepare its worker packet line and forward Init to the next node once.
-    kNodeFlagHandlesPacketHeadInit = (1 << 12)
+    kNodeFlagHandlesPacketHeadInit = (1 << 12),
+    // On normal streams, neither direction needs Payload locally once
+    // the reader beyond this relay has permanently closed.
+    kNodeFlagStreamRelay = (1 << 13)
 };
 
 enum node_layer_group

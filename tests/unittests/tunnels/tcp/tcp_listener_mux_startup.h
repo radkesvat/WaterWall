@@ -1,8 +1,34 @@
 #pragma once
+#include "MuxCommon/mux_line.h"
+#include "MuxCommon/reactive/encode.h"
 
 /* Real TcpListener children and a real reactive MuxClient. The final
  * transport records parent traffic and supplies the TCP pressure gate. */
 static line_t *pressured_parent;
+static tunnel_t *mux_transport;
+static wevent_t *queued_accept;
+typedef enum
+{
+    kLowThreshold,
+    kFullWriter,
+    kQueuedInit,
+    kEarlyRelease
+} mux_startup_t;
+
+static void acceptFromCarrier(tunnel_t *t, line_t *line)
+{
+    twfRequire(t == mux_transport && line == pressured_parent && queued_accept != NULL,
+               "wrong carrier for queued accept");
+    tcplistenerOnInboundConnected(queued_accept);
+    queued_accept = NULL;
+}
+
+static void queueChildInit(wevent_t *event)
+{
+    queued_accept = event;
+    tunnelUpstreamPause(mux_transport, pressured_parent);
+    twfRequire(queued_accept == NULL, "carrier did not trigger a queued accept");
+}
 
 static void registerParent(tunnel_t *t, line_t *line)
 {
@@ -12,7 +38,7 @@ static void registerParent(tunnel_t *t, line_t *line)
     twfNextInit(t, line);
 }
 
-static wio_t *acceptMuxChild(twf_worker_env_t *env, int *peer_fd, bool through_wake)
+static wio_t *acceptMuxChild(twf_worker_env_t *env, int *peer_fd, bool through_wake, mux_startup_t mode)
 {
     int sockets[2];
     twfRequire(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0, "Mux accept socketpair failed");
@@ -29,6 +55,10 @@ static wio_t *acceptMuxChild(twf_worker_env_t *env, int *peer_fd, bool through_w
     wevent_t event = {.loop = env->loop, .userdata = result, .cb = tcplistenerOnInboundConnected};
     if (through_wake)
     {
+        if (mode != kLowThreshold)
+            twfRequire(write(*peer_fd, "B", 1) == 1, "could not make the new socket readable before accept");
+        if (mode == kQueuedInit)
+            event.cb = queueChildInit;
         observed_read_io     = io;
         observed_read_starts = 0;
         twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
@@ -40,10 +70,14 @@ static wio_t *acceptMuxChild(twf_worker_env_t *env, int *peer_fd, bool through_w
     return io;
 }
 
-static void runAcceptedMuxPauseCase(bool yield_first)
+static void runAcceptedMuxPauseCase(mux_startup_t mode)
 {
-    twfSetCase(yield_first ? "TcpListener inherits Mux pressure across a worker yield"
-                           : "TcpListener joins a pressured Mux parent before its first read");
+    const bool         full    = mode != kLowThreshold;
+    static const char *names[] = {"TcpListener joins a pressured Mux parent before Pause",
+                                  "early TCP read parks on a child of a full Mux writer",
+                                  "early TCP read stays behind queued Mux Init",
+                                  "parent pressure releases with child Est and Pause queued"};
+    twfSetCase(names[mode]);
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 64);
     const uint32_t previous_ram_profile = GSTATE.ram_profile;
@@ -53,6 +87,15 @@ static void runAcceptedMuxPauseCase(bool yield_first)
         cJSON_Parse("{\"mode\":\"counter\",\"connection-capacity\":4,\"keepalive\":false,"
                     "\"parent-write-buffer-pause-threshold\":1,\"parent-write-buffer-resume-threshold\":0}");
     twfRequire(mux_node.node_settings_json != NULL, "Mux settings failed");
+    sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
+    sbufAppendBytesInPlace(buf, "A", 1);
+    mux_encoding_t geometry;
+    twfRequire(muxMeasureEncoding(env.pool, buf, true, &geometry) == kMuxEncodeSuccess && geometry.slots == 1,
+               "unexpected Mux admission geometry");
+    if (full)
+        twfRequire(cJSON_AddNumberToObject(
+                       mux_node.node_settings_json, "parent-write-buffer-limit", (double) geometry.charge) != NULL,
+                   "cannot configure exact writer limit");
     adapter  = tunnelCreate(NULL, sizeof(adapter_tstate_t), sizeof(adapter_lstate_t));
     neighbor = mux_node.createHandle(&mux_node);
     twfRequire(adapter != NULL && neighbor != NULL, "failed to create Mux listener fixture");
@@ -60,57 +103,103 @@ static void runAcceptedMuxPauseCase(bool yield_first)
     local_idle_table_t *tables[1] = {NULL};
     ts->idle_tables               = tables;
     ts->initial_idle_timeout_ms = ts->active_idle_timeout_ms = 60000;
+    adapter->onLineCleanup                                   = tcpAdapterCleanup;
     adapter->fnEstD                                          = tcplistenerTunnelDownstreamEst;
     adapter->fnFinishD                                       = tcplistenerTunnelDownstreamFinish;
     adapter->fnPauseD                                        = tcplistenerTunnelDownstreamPause;
     adapter->fnResumeD                                       = tcplistenerTunnelDownstreamResume;
-    twf_trace_t trace                                        = {0};
+    uint8_t     wire[128];
+    twf_trace_t trace                                        = {.capture = wire, .capture_capacity = sizeof(wire)};
     tunnel_t   *transport                                    = twfCreateNextTunnel(&trace);
     pressured_parent                                         = NULL;
     transport->fnInitU                                       = registerParent;
+    mux_transport                                            = transport;
+    transport->fnPauseU                                      = acceptFromCarrier;
     tunnelBind(adapter, neighbor);
     tunnelBind(neighbor, transport);
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {adapter, neighbor, transport}, 3, false);
 
     int               peer[2];
-    wio_t            *first_io   = acceptMuxChild(&env, &peer[0], false);
+    wio_t            *first_io   = acceptMuxChild(&env, &peer[0], false, mode);
     adapter_lstate_t *first      = weventGetUserdata(first_io);
     line_t           *first_line = first->line;
     lineRef(first_line);
     twfRequire(pressured_parent != NULL && (wioGetEvents(first_io) & WW_READ), "first child failed to start");
     tunnelPrevDownstreamPause(transport, pressured_parent);
-    sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
-    sbufWrite(buf, "A", 1);
-    sbufSetLength(buf, 1);
     tunnelNextUpstreamPayload(adapter, first_line, buf);
     for (unsigned i = 0; i < 8 && (! first->read_paused || ! list_empty(&env.loop->deferred)); ++i)
         discard wloopProcessEvents(env.loop, 0);
     twfRequire(first->read_paused && ! (wioGetEvents(first_io) & WW_READ) && trace.next_payload == 0,
                "first child did not establish the Mux parent hold");
 
+    mux_line_t     *parent = lineGetState(pressured_parent, neighbor);
+    buffer_queue_t *output = &parent->parent_state->output.pending;
+    twfRequire(bufferqueueGetCharge(output) == geometry.charge && bufferqueueGetEntryCount(output) == 1,
+               "first write did not establish its exact Mux charge");
+
     twf_adapter_yield_t test = {0};
-    if (yield_first)
+    if (full)
         twfAdapterYieldStart(&test, kTunnelDispatchQuantum);
-    wio_t            *second_io   = acceptMuxChild(&env, &peer[1], true);
+    wio_t            *second_io   = acceptMuxChild(&env, &peer[1], true, mode);
     adapter_lstate_t *second      = weventGetUserdata(second_io);
     line_t           *second_line = second->line;
     lineRef(second_line);
-    if (yield_first)
+    if (full)
     {
-        twfRequire(lineRunnableEventCount(second_line) != 0 && observed_read_starts == 0,
-                   "first read preceded the yielded startup feedback");
+        twfRequire(lineRunnableEventCount(second_line) && observed_read_starts == 1 &&
+                       (wioGetEvents(second_io) & WW_READ) &&
+                       lineTunnelIsAttached(second_line, neighbor) == (mode != kQueuedInit),
+                   "new child did not begin reading ahead of yielded startup");
+        if (mode != kQueuedInit)
+            twfRequire(tunnelInputBlocked(neighbor, second_line, true),
+                       "a full writer left its new child unguarded during startup");
         twfAdapterYieldFinish(&test);
+        if (mode == kEarlyRelease)
+            tunnelPrevDownstreamResume(transport, pressured_parent);
+        // A real readable socket is polled before the next dispatch turn.
+        discard wloopProcessEvents(env.loop, 0);
     }
-    for (unsigned i = 0; i < 8 && ! second->read_paused; ++i)
+    if (mode != kEarlyRelease)
+    {
+        for (unsigned i = 0; i < 16 && ! second->read_paused; ++i)
+            discard wloopProcessEvents(env.loop, 0);
+        twfRequire(second->read_paused && observed_read_starts == 1 && ! (wioGetEvents(second_io) & WW_READ) &&
+                       trace.next_init == 1 && ! trace.next_payload && ! trace.next_finish &&
+                       lineCanStartWork(first_line, adapter) && lineCanStartWork(pressured_parent, transport) &&
+                       bufferqueueGetCharge(output) == geometry.charge && bufferqueueGetEntryCount(output) == 1 &&
+                       lineQueuedPayloadCount(second_line, true) == (unsigned) full &&
+                       lineQueuedCost(second_line, true).bytes == (size_t) full &&
+                       (! full || linePayloadParked(second_line, true)),
+                   "early read entered the writer or escaped the new child's gate");
+        tunnelPrevDownstreamResume(transport, pressured_parent);
+    }
+    const size_t frame_pair = 2 * kMuxFrameLength + 1;
+    const size_t expected   = full ? 2 * frame_pair : frame_pair;
+    for (unsigned i = 0; i < 32 && (first->read_paused || second->read_paused || trace.capture_len < expected); ++i)
         discard wloopProcessEvents(env.loop, 0);
-    twfRequire(second->read_paused && observed_read_starts == 0 && ! (wioGetEvents(second_io) & WW_READ) &&
-                   trace.next_init == 1 && trace.next_payload == 0,
-               "listener started a read before inherited parent pressure settled");
-    tunnelPrevDownstreamResume(transport, pressured_parent);
-    for (unsigned i = 0; i < 8 && (first->read_paused || second->read_paused); ++i)
+    twfRequire(! first->read_paused && ! second->read_paused && (wioGetEvents(second_io) & WW_READ) &&
+                   observed_read_starts == 2 && ! trace.next_finish && ! lineQueuedPayloadCount(second_line, true) &&
+                   ! bufferqueueGetCharge(output) && trace.capture_len == expected,
+               "transport release failed to replay each admitted child once");
+    for (unsigned i = 0; i < (full ? 2U : 1U); ++i)
+    {
+        const uint8_t *start = wire + frame_pair * i;
+        mux_frame_t    open, data;
+        muxDecodeFrameHeader(start, &open);
+        muxDecodeFrameHeader(start + kMuxFrameLength, &data);
+        twfRequire(open.flags == kMuxFlagOpen && ! open.length && open.cid == i + 1 && data.flags == kMuxFlagData &&
+                       data.length == 1 && data.cid == open.cid && start[2 * kMuxFrameLength] == (uint8_t) ('A' + i),
+                   "Mux Open or Data was missing, repeated or reordered");
+    }
+    twfRequire(write(peer[0], "C", 1) == 1, "failed to feed the earlier sibling");
+    for (unsigned i = 0; i < 16 && trace.capture_len == expected; ++i)
         discard wloopProcessEvents(env.loop, 0);
-    twfRequire(observed_read_starts == 1 && (wioGetEvents(second_io) & WW_READ) && trace.next_payload != 0,
-               "parent release did not start the accepted child exactly once");
+    mux_frame_t sibling;
+    twfRequire(trace.capture_len == expected + kMuxFrameLength + 1, "sibling Data length");
+    muxDecodeFrameHeader(wire + expected, &sibling);
+    twfRequire(trace.capture_len == expected + kMuxFrameLength + 1 && sibling.flags == kMuxFlagData &&
+                   sibling.cid == 1 && sibling.length == 1 && wire[trace.capture_len - 1] == 'C',
+               "writer release interrupted an existing sibling");
     observed_read_io = NULL;
     wioClose(first_io);
     wioClose(second_io);

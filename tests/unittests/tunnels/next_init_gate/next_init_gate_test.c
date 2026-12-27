@@ -3,7 +3,7 @@
  * Setup: Existing worker/line and buffer-ledger fixture; the previous mock owns
  * the normal line, while the gate and next mock borrow it. An observation
  * reference permits assertions after the owner closes the line.
- * Cases: worker FIFO ordering, nested input from Init/Pause/Payload, latest early pressure, repeated
+ * Cases: line ordering, nested input from Init/Pause/Payload, latest early pressure, repeated
  * open signals, direct open input, large and empty queued inputs, nullable first input,
  * and Init/Pause/Payload closing either local state or the whole line.
  * CTest: waterwall.next_init_gate_unit
@@ -34,28 +34,17 @@ static void event(char value)
     trace[trace_length]   = '\0';
 }
 
-static void retire(tunnel_t *t, line_t *l)
+static void retire(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard       reason;
     gate_state_t *state = lineGetState(l, t);
     twfRequire(state->owner == t, "gate retired twice");
     lineZeroState(state, sizeof(*state));
 }
 
-static void finishUp(tunnel_t *t, line_t *l)
-{
-    retire(t, l);
-    tunnelNextUpstreamFinish(t, l);
-}
-
-static void finishDown(tunnel_t *t, line_t *l)
-{
-    retire(t, l);
-    tunnelPrevDownstreamFinish(t, l);
-}
-
 static void handOff(tunnel_t *t, line_t *l)
 {
-    tunnelMakeTransparent(t, l, retire);
+    tunnelMakeTransparent(t, l);
 }
 
 static void gateInit(tunnel_t *t, line_t *l)
@@ -81,7 +70,7 @@ static void gatePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     nextinitgateOpen(&state->gate, t, l, buf);
     if (handoff_after_open)
-        tunnelMakeTransparent(t, l, retire);
+        tunnelMakeTransparent(t, l);
 }
 
 static void gatePause(tunnel_t *t, line_t *l)
@@ -149,8 +138,7 @@ static void setup(est_fixture_t *f)
     estFixtureSetup(f, 0, sizeof(gate_state_t));
     f->node->fnInitU    = gateInit;
     f->node->fnPayloadU = gatePayload;
-    f->node->fnFinishU  = finishUp;
-    f->node->fnFinishD  = finishDown;
+    f->node->onLineCleanup = retire;
     f->node->fnPauseU   = gatePause;
     f->node->fnResumeU  = gateResume;
     tunnelNextUpstreamInit(f->prev, f->line);
@@ -168,7 +156,7 @@ static void setup(est_fixture_t *f)
 static void teardown(est_fixture_t *f)
 {
     if (lineIsAlive(f->line))
-        tunnelCloseFrom(f->prev, f->line, NULL);
+        tunnelCloseFrom(f->prev, f->line);
     twfRequireLineStateZeroed(f->line, f->node, "gate state survived cleanup");
     twfRequire(twfWorkerRunnableCount(&f->env) == 0, "startup retained queued work");
     estFixtureDestroy(f);
@@ -262,6 +250,23 @@ static void testLatestPressureAndNullFirst(void)
     }
 }
 
+static void testWithdrawnPressure(void)
+{
+    est_fixture_t f;
+    setup(&f);
+    signalGate(&f, true);
+    tunnelBlockUpstreamPayload(f.node, f.line);
+    submit(&f, "A");
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(! gateState(&f)->gate.pause_latched && ! f.init_count && ! f.up_finish_count,
+               "withdrawal failed to clear saved pressure or opened the fresh slot");
+    f.on_init = NULL;
+    tunnelUnblockUpstreamPayload(f.node, f.line);
+    twfRequire(stringCompare(trace, "A") == 0 && f.init_count == 1 && f.up_finish_count == 1 && ! lineIsAlive(f.line),
+               "early Finish lost its original input or sent stale pressure");
+    teardown(&f);
+}
+
 static unsigned received;
 enum
 {
@@ -320,7 +325,7 @@ static void closeHere(est_fixture_t *f, unsigned point)
     /* We are in the next endpoint's handler. Exercise both its local loss
      * and a real nested handoff that clears only the gate's protocol slot. */
     if (close_owner)
-        tunnelCloseFrom(f->next, f->line, NULL);
+        tunnelCloseFrom(f->next, f->line);
     else
         tunnelUpstreamResume(f->node, f->line);
 }
@@ -391,6 +396,7 @@ int main(void)
 {
     TEST_RUN_CASE(testNestedOrder);
     TEST_RUN_CASE(testLatestPressureAndNullFirst);
+    TEST_RUN_CASE(testWithdrawnPressure);
     TEST_RUN_CASE(testAdmissionOwnership);
     TEST_RUN_CASE(testCallbackRetirement);
     puts("next_init_gate_test: all cases passed");

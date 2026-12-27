@@ -122,8 +122,6 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     const bool finish_next = origin != kPreConnectClientCloseFromNext;
     const bool finish_prev = taken && origin != kPreConnectClientCloseFromPrev;
 
-    if (pool->open_feedback.line == carrier)
-        tunnelCancelFeedback(&pool->open_feedback);
     preconnectclientUnregisterSpare(pool, spare);
     preconnectclientDetachIdleItem(spare);
 
@@ -140,22 +138,16 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
         break;
     }
 
-    /* Both peer closure and backlog refusal make an unused spare unusable. */
-    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseHeldOverflow))
+    /* Withdrawal can be observed before the peer Finish reaches us. */
+    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn ||
+                    origin == kPreConnectClientCloseHeldOverflow))
     {
         preconnectclientRecordFailure(pool);
     }
 
     tunnelCancelFeedback(&spare->delivery);
-    if (origin == kPreConnectClientCloseFromNext && spare->handing_off && ! carrier->aborting && ! spare->read_paused &&
-        lineCanStartWork(application, t))
-    {
-        // Ready server-first data precedes Finish. A blocked receiver
-        // cancels its own remainder. No future callback owns this queue.
-        while (bufferqueueGetEntryCount(&spare->pending_payloads) &&
-               tunnelPayloadFitsQueue(application, false, bufferqueueFront(&spare->pending_payloads)))
-            tunnelPrevDownstreamPayload(t, application, bufferqueuePopFront(&spare->pending_payloads));
-    }
+    const bool failed = carrier->aborting || (taken && application->aborting) ||
+                        origin == kPreConnectClientCloseHeldOverflow || wloopIsQuiescing(getCurrentWorkerLoop());
     bufferqueueDestroy(&spare->pending_payloads);
     bufferbudgetAssertEmpty(&spare->pending_budget);
     /* Unlink the pair before any notification. A queued Finish can win
@@ -174,19 +166,28 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     if (finish_prev && finish_next)
         lineRef(application);
     if (finish_next)
-        tunnelCloseFrom(t, carrier, preconnectclientLinestateDestroy);
-    else
-        preconnectclientLinestateDestroy(t, carrier);
-
+    {
+        if (failed)
+            tunnelFailLine(t, carrier);
+        else if (tunnelFinishIsDeferred(t, carrier))
+            tunnelCompleteFinish(t, carrier);
+        else
+        {
+            /* The spare has no consumer. Cancel parked replies so the
+             * companion close can run without a handoff wake. */
+            tunnelDiscardInput(t, carrier, false);
+            tunnelCloseFrom(t, carrier);
+        }
+    }
     if (finish_prev)
     {
-        if (lineCanStartWork(application, t))
-            tunnelCloseFrom(t, application, preconnectclientLinestateDestroy);
+        if (failed)
+            tunnelFailLine(t, application);
+        else if (lineCanStartWork(application, t))
+            tunnelCloseFrom(t, application);
         if (finish_next)
             lineUnref(application);
     }
-    else if (taken)
-        preconnectclientLinestateDestroy(t, application);
 
     if (! taken)
     {
@@ -232,6 +233,13 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
         return;
     }
 
+    if (! tunnelCanSend(spare->t, spare->carrier, true))
+    {
+        // Est and withdrawal can share a batch. Do not publish a
+        // transport that cannot take the application's first write.
+        preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
+        return;
+    }
     pool->connecting_count--;
     spare->phase = kPreConnectClientSpareReady;
     preconnectclientReadyPushBack(pool, spare);
@@ -249,7 +257,7 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     tunnel_t                       *t    = spare->t;
     const wid_t                     wid  = lineGetWID(application);
     preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
-    assert(spare->phase == kPreConnectClientSpareReady);
+    assert(spare->phase == kPreConnectClientSpareReady && tunnelCanSend(t, spare->carrier, true));
     assert(lineGetWID(application) == lineGetWID(spare->carrier));
 
     preconnectclientReadyRemove(pool, spare);
@@ -262,12 +270,6 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     preconnectclientRefill(t, wid);
 }
 
-static void preconnectclientInitSettled(void *userdata)
-{
-    preconnectclient_spare_t *spare = userdata;
-    preconnectclientRefill(spare->t, lineGetWID(spare->carrier));
-}
-
 /* A worker message or retry timer transfers one connecting reservation.
  * The owner publishes it before Init and retains it through any reply. */
 void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
@@ -275,7 +277,7 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     preconnectclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
-    assert(pool->connecting_count > 0 && ! tunnelFeedbackPending(&pool->open_feedback));
+    assert(pool->connecting_count > 0);
 
     wloop_t *loop = getWorkerLoop(wid);
     assert(wloopCurrentThreadInNormalCallback(loop));
@@ -320,7 +322,4 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     }
 
     tunnelNextUpstreamInit(t, carrier);
-    if (tunnelDispatchHasRunnableEntries(carrier) &&
-        ! tunnelAfterFeedback(carrier, &pool->open_feedback, preconnectclientInitSettled, spare))
-        preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
 }

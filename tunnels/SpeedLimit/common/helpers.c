@@ -113,7 +113,7 @@ static void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *state, sbuf_t
     line_t   *line   = state->line;
     if (detached != NULL)
         lineReuseBuffer(line, detached);
-    tunnelCloseFrom(tunnel, line, speedlimitLinestateDestroy);
+    tunnelFailLine(tunnel, line);
 }
 
 static traffic_shaper_preview_t speedlimitPreview(void *context, size_t requested, bool queued)
@@ -143,14 +143,60 @@ static traffic_shaper_commit_t speedlimitCommit(void *context, size_t bytes, boo
                                                                                    : kTrafficShaperWait;
 }
 
+/* A parked delivery can outlive the sending slot. The dispatcher holds
+ * the line through settlement, and both shared buckets live on the node. */
+typedef struct speedlimit_delivery_s
+{
+    tunnel_t *owner;
+    line_t   *line;
+    uint64_t  units;
+} speedlimit_delivery_t;
+
+static delivery_result_t speedlimitCommitDelivery(void *context)
+{
+    discard context;
+    return kDeliveryAccept;
+}
+
+static void speedlimitSettleDelivery(void *context, bool delivered)
+{
+    speedlimit_delivery_t *grant    = context;
+    speedlimit_tstate_t   *settings = tunnelGetState(grant->owner);
+    if (! delivered &&
+        (settings->limit_mode != kSpeedLimitLimitModePerLine || lineCanStartWork(grant->line, grant->owner)))
+    {
+        speedlimit_bucket_t  global;
+        speedlimit_bucket_t *bucket = speedlimitBucket(grant->owner, grant->line, &global);
+        /* Credit may already have refilled during the wait. */
+        assert(bucket->tokens_units <= settings->bucket_capacity_units);
+        bucket->tokens_units += min(grant->units, settings->bucket_capacity_units - bucket->tokens_units);
+        speedlimitReleaseBucket(settings, bucket);
+    }
+    memoryFree(grant);
+}
+
+void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buffer)
+{
+    if (line->is_packet_line || ! sbufGetLength(buffer))
+    {
+        if (upstream)
+            tunnelNextUpstreamPayload(t, line, buffer);
+        else
+            tunnelPrevDownstreamPayload(t, line, buffer);
+        return;
+    }
+    speedlimit_delivery_t *grant = memoryAllocate(sizeof(*grant));
+    *grant = (speedlimit_delivery_t) {t, line, (uint64_t) sbufGetLength(buffer) * kSpeedLimitUnitsPerByte};
+    const tunnel_payload_delivery_t delivery = {
+        .context = grant, .commit = speedlimitCommitDelivery, .settle = speedlimitSettleDelivery};
+    discard tunnelSubmitPayload(t, line, upstream, buffer, NULL, &delivery);
+}
+
 static void speedlimitForward(void *context, sbuf_t *buffer)
 {
     speedlimit_direction_t *direction = context;
     speedlimit_lstate_t    *state     = direction->state;
-    if (direction->upstream)
-        tunnelNextUpstreamPayload(state->tunnel, state->line, buffer);
-    else
-        tunnelPrevDownstreamPayload(state->tunnel, state->line, buffer);
+    speedlimitForwardGranted(state->tunnel, state->line, direction->upstream, buffer);
 }
 
 static void speedlimitPressure(void *context, bool paused)

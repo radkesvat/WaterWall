@@ -68,6 +68,7 @@ tunnel_t *ptcTunnelCreate(node_t *node)
     ptc_tstate_t *ts       = tunnelGetState(t);
     const cJSON  *settings = node->node_settings_json;
 
+    t->onLineCleanup = ptcCleanupLine;
     t->fnInitU    = &ptcTunnelUpstreamInit;
     t->fnPayloadU = &ptcTunnelUpstreamPayload;
     // The packet adapter on the prev side only sends upstream Init/Payload on the packet

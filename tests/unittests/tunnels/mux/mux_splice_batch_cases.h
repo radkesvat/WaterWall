@@ -166,8 +166,10 @@ static void caseSpliceBatchAdmission(unsigned mode)
     bufferpoolReuseBuffer(f.env.pool, large);
     bufferpoolReuseBuffer(f.env.pool, small);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
-    ts->limits.parent_write_limit            = (uint32_t) ordinary_cost - (mode == 1 ? 1U : 0U);
-    ts->limits.parent_write_pause_threshold  = (uint32_t) ordinary_cost - 1U;
+    if (mode == 2)
+        ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
+    ts->limits.parent_write_limit            = (uint32_t) ordinary_cost - (mode ? 1U : 0U);
+    ts->limits.parent_write_pause_threshold  = ts->limits.parent_write_limit - 1U;
     ts->limits.parent_write_resume_threshold = 0;
     if (mode == 0)
         pqParentPause(&f);
@@ -184,7 +186,9 @@ static void caseSpliceBatchAdmission(unsigned mode)
     }
     else
     {
-        twfRequireLineStateZeroed(f.parent_l, f.mux, "refused batch retained parent state");
+        twfRequire(! lineIsAlive(f.child_l) && f.child_l->aborting &&
+                       lineIsAlive(f.parent_l) == (! kReceiveUp && mode == 1),
+                   "a permanently impossible split batch failed the wrong endpoint");
     }
 #ifdef MUX_OUTPUT_CLIENT
     const bool parent_dead = ! lineIsAlive(f.parent_l);

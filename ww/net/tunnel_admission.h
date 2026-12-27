@@ -9,14 +9,21 @@ enum
     kTunnelPayloadHandoffBytes = 1U << 20
 };
 
-/* In-tree accounting and completion helpers. External forwarders continue
- * to use the host dispatch callback in tunnel.h. */
+/* Use checked submission for accounting or completion. Ordinary forwarding
+ * uses the directional helpers in tunnel.h. */
 typedef enum
 {
     kTunnelPayloadRefused,
     kTunnelPayloadInline,
     kTunnelPayloadQueued
 } tunnel_payload_result_t;
+
+typedef enum
+{
+    kDeliveryAccept,
+    kDeliveryDrop,    // The protocol explicitly permits losing this item.
+    kDeliveryFailLine // Required stream delivery failed. Abort before settlement.
+} delivery_result_t;
 
 /* Optional delivery obligation. The descriptor is copied. Its context
  * transfers on every outcome and must survive until settle on this worker.
@@ -26,7 +33,7 @@ typedef enum
 typedef struct
 {
     void *context;
-    bool (*commit)(void *context);
+    delivery_result_t (*commit)(void *context);
     void (*settle)(void *context, bool delivered);
 } tunnel_payload_delivery_t;
 
@@ -38,38 +45,90 @@ typedef struct
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
                                             bool *admitted, const tunnel_payload_delivery_t *delivery);
 
-/* A same-direction Payload submitted to a busy receiver waits in the FIFO.
- * The first query identifies that delivery. The second tells the running
- * receiver whether another payload queued behind its current callback. */
-bool tunnelPayloadIsReplay(tunnel_t *self, line_t *line);
-bool tunnelFrameHasQueuedReplay(tunnel_t *self, line_t *line);
+typedef enum
+{
+    kPayloadReady,
+    kPayloadBlocked,
+    kPayloadImpossible
+} tunnel_readiness_t;
 
-/* In-tree owner-worker queries. Fits checks queue space without reserving
- * it or taking the buffer. Inline delivery needs no space. */
-bool tunnelPayloadFitsQueue(const line_t *line, bool upstream, const sbuf_t *buf);
+typedef struct
+{
+    size_t   charge, slots;
+    unsigned reason;
+} tunnel_payload_plan_t;
 
-/* Include an inline handoff to the selected neighbor. Useful when a middle
- * writer's parked input already occupies the directional allowance. */
-bool tunnelNeighborPayloadFits(tunnel_t *self, line_t *line, bool upstream, const sbuf_t *buf);
+/* Optional per-input admission. check borrows the head without effects.
+ * prepare may reserve local space, with no callouts. park registers a
+ * retry after WW has retained the original record. cancel gives up a
+ * parked or prepared turn without entry. On entry the handler owns it. */
+typedef struct
+{
+    tunnel_readiness_t (*check)(tunnel_t *, line_t *, const sbuf_t *, tunnel_payload_plan_t *);
+    tunnel_readiness_t (*prepare)(tunnel_t *, line_t *, const sbuf_t *, tunnel_payload_plan_t *);
+    void (*park)(tunnel_t *, line_t *, const tunnel_payload_plan_t *);
+    void (*cancel)(tunnel_t *, line_t *);
+    void (*impossible)(tunnel_t *, line_t *, const tunnel_payload_plan_t *);
+} tunnel_payload_admission_t;
+
+void tunnelWakePayload(tunnel_t *self, line_t *line, bool upstream);
+bool tunnelInputBlocked(tunnel_t *self, line_t *line, bool upstream);
+/* Pure readiness check for a shared writer's output on its owner worker.
+ * The owner checks tunnelCanSend again before acting to enforce expiry. */
+bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
+/* Cancel queued input only where the protocol permits discarding whole
+ * items or that return path is obsolete. Required stream loss uses Abort. */
+void tunnelDiscardInput(tunnel_t *self, line_t *line, bool upstream);
+
+/* Owner-worker accounting. Transfer only the queued share of this
+ * direction. NULL restores the line default. The ceiling is inclusive,
+ * zero means zero, and external budgets must outlive the binding. */
+WW_MUST_USE bool     lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_budget_t *destination,
+                                         size_t ceiling);
+buffer_budget_cost_t lineQueuedCost(const line_t *line, bool upstream);
+size_t               lineQueuedPayloadCount(const line_t *line, bool upstream);
+bool                 linePayloadParked(const line_t *line, bool upstream);
+uint64_t             linePayloadAttempts(const line_t *line, bool upstream);
+size_t               tunnelQueuedEventSize(void);
+
+/* A stable observer can outlive its protocol slot. update accounts
+ * for detached reservations without calling out. Refusal aborts this
+ * line. It cannot refuse release. changed may schedule a decision.
+ * release relinquishes the binding at final retirement. */
+typedef struct tunnel_budget_observer_s
+{
+    void *context;
+    bool (*update)(void *context, size_t new_charge, bool parked);
+    void (*changed)(void *context);
+    void (*release)(void *context);
+} tunnel_budget_observer_t;
+
+void lineObserveBudget(tunnel_t *self, line_t *line, bool upstream, const tunnel_budget_observer_t *observer);
+
+/* Pace new production at half the direction's effective storage allowance.
+ * The matching Producer continuation wakes at a quarter. Never stop the
+ * forwarding or drain that releases these bytes. Neither check reserves
+ * space or supersedes admission of the actual buffer. */
+bool tunnelProducerShouldYield(const line_t *line, bool upstream);
 
 /* Bound the work a coalesced reader hands to a different normal line.
- * The runnable count alone cannot see a blocked delivery. Advisory only. */
+ * Also yield at 1 MiB of waiting data, independent of allocation size. */
 bool tunnelPayloadShouldYield(const line_t *line, bool upstream);
 
-/* Also bound runnable work on the destination, including control events
- * in either direction. The caller still bounds its own inline work and
- * checks the actual buffer against the queue before a required handoff. */
-static inline bool tunnelPayloadBatchShouldYield(const line_t *line, bool upstream, size_t max_events)
+/* Count queued packets, including empty and parked ones. A caller must
+ * also bound its own inline work, which uses no queue space. */
+static inline bool tunnelPayloadBatchShouldYield(const line_t *line, bool upstream, size_t max_pending)
 {
-    return tunnelPayloadShouldYield(line, upstream) || lineRunnableEventCount(line) >= max_events;
+    return tunnelPayloadShouldYield(line, upstream) || lineQueuedPayloadCount(line, upstream) >= max_pending;
 }
 
 /* Cached monotonic arrival time of queued input, including same-direction
  * inline relays. Direct input uses the current owner loop's cached time. */
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line);
 
-/* Keep each datagram's endpoints even when a later hop selects a stream
- * carrier. The optional selector folds the live transport choice into the
- * queued route at delivery. It may not call out or use retired slot state. */
+/* Keep endpoints for later input queued at this slot in the current flow
+ * direction, even when a later hop selects a stream carrier. The optional
+ * selector folds the live transport choice into the queued route at delivery.
+ * It may not call out or use retired slot state. */
 typedef void (*TunnelRouteReconcile)(routing_context_t *queued, const routing_context_t *live);
 void tunnelSnapshotPayloadRoute(tunnel_t *self, line_t *line, TunnelRouteReconcile reconcile);

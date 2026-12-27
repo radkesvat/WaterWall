@@ -28,5 +28,5 @@ void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
         return;
     wireguardclientDiscardPending(state);
     if (state->carrier != NULL)
-        tunnelCloseFrom(t, state->carrier, wireguardclientRetireCarrier);
+        tunnelCloseFrom(t, state->carrier);
 }

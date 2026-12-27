@@ -1,5 +1,5 @@
 <!--
-Documentation version: 156
+Documentation version: 157
 Sync note: Any change to this file must also be applied to WaterWall/WaterWall-Docs/docs/02-noderefs/ReverseClient.mdx and WaterWall/WaterWall-Docs/i18n/fa/docusaurus-plugin-content-docs/current/02-noderefs/ReverseClient.mdx, and all files must keep the same documentation version.
 -->
 
@@ -132,7 +132,8 @@ The client owns both lines. Each starts upstream and returns data and pressure d
 At startup, each worker counts queued opens, connecting links and
 established unused links toward its own `minimum-unused` target. During
 normal refill, up to four opens can be queued or connecting per worker at
-once. As they complete, the worker can start more to reach its target.
+once. All four can start before the worker learns of a rejection. As they
+complete, the worker can start more to reach its target.
 Activation removes the link from the spare pool and triggers refill.
 
 If an opening fails or a link closes before activation, the worker backs
@@ -149,11 +150,12 @@ For each spare reverse connection, `ReverseClient` creates two internal lines:
 - one line that goes to the next node and carries the real transport
 - one destination line that starts at the paired service Bridge on activation
 
-After the outbound Init returns with the transport line alive, the client
-sends the handshake once, without waiting for Est. If Init returns with a
-Pause still in effect, the handshake waits for Resume. Closing the link
-before Resume cancels the pending handshake. The client closes a link if
-it receives nonempty input before handing the handshake to the next node.
+After outbound `Init`, the client sends one handshake as soon as the
+transport can accept it, without waiting for `Est`. The client checks
+pending flow control first. An active `Pause` delays the handshake until
+`Resume`. A blocked receiver must reopen its input. Closing the link
+cancels the pending handshake. The client closes a link if it receives
+nonempty input before handing the handshake to the next node.
 
 The default handshake contains 640 bytes of `0xFF`. If `reverse-secret` is
 configured, each byte is XORed with the corresponding byte of the repeated
@@ -198,12 +200,14 @@ The client continues to map both directions for the life of the pair.
 
 #### Connection lifecycle and replenishment
 
-When either side closes, the client finishes the other started line.
-If the transport ends normally while activation bytes for the destination
-remain queued, the destination can receive those application bytes in
-order for up to 30 seconds before Finish. The worker keeps the pair
-registered through this drain. Destination loss, timeout, failure to arm
-the timer or shutdown cancels the remainder.
+An orderly close on one line starts closure of the other line. If the
+transport finishes with application bytes still waiting for activation
+replay, the worker keeps the pair registered until the destination receives
+those bytes in order.
+WaterWall propagates `Finish` after delivery. The drain has 30 seconds
+from submission of the transport `Finish`. Destination loss or shutdown
+cancels the remainder. If the deadline expires or the timer cannot start,
+the client aborts the destination line.
 
 Retiring the pair updates counters and clears any spare deadline.
 Activation already requested a replacement, so closing an active pair

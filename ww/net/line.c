@@ -1,6 +1,7 @@
 #include "line.h"
 #include "line_task_internal.h"
 #include "routed_payload.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/internal_logger.h"
 #include "wloop_internal.h"
@@ -232,11 +233,12 @@ void lineUnref(line_t *l)
         LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
-    assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->dispatch_abort_next == NULL &&
-           l->payload_budgets == NULL && l->selected_route == NULL && l->pending_init == NULL);
+    assert(! l->dispatch_queue && ! l->dispatch_link.next && ! l->dispatch_link.prev && ! l->servicing);
+    assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->close_item == NULL &&
+           l->selected_route == NULL && l->pending_init == NULL && l->default_budget.used.charge == 0 &&
+           l->directions[0].queued.charge == 0 && l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
-    assert(! l->has_decision && (l->later_decisions.next == NULL || list_empty(&l->later_decisions)) &&
-           (l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters)));
+    assert(l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's
@@ -531,7 +533,7 @@ static void lineDnsResolveResult(void *userdata, int status, const char *error, 
     line_dns_resolve_msg_t *msg  = userdata;
     line_t                 *line = msg->line;
 
-    if (lineCanStartWork(line, msg->tunnel) && ! asyncdnsStatusIsShutdown(status))
+    if (! asyncdnsStatusIsShutdown(status) && tunnelDispatchAdmitCallback(line, msg->tunnel))
     {
         msg->callback(msg->tunnel, line, msg->userdata, status, error, addrs, naddrs);
     }
@@ -567,7 +569,7 @@ static void lineRunScheduledTaskNoBuf(void *worker, void *arg1, void *arg2, void
 
     lineCheckScheduledTaskWorker(worker, line);
 
-    if (! lineCanStartWork(line, t))
+    if (! tunnelDispatchAdmitCallback(line, t))
     {
         lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
         return;
@@ -598,7 +600,7 @@ static void lineRunScheduledTaskWithBuf(void *worker, void *arg1, void *arg2, vo
 
     lineCheckScheduledTaskWorker(worker, line);
 
-    if (! lineCanStartWork(line, t))
+    if (! tunnelDispatchAdmitCallback(line, t))
     {
         lineDiscardPayloadRoute(arg2);
         lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
@@ -727,7 +729,7 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
     {
         return ARES_ENOTINITIALIZED;
     }
-    if (! lineCanStartWork(line, t))
+    if (! tunnelDispatchAdmitCallback(line, t))
         return ARES_ECANCELLED;
 
     assert(resolver == NULL || resolver->loop == getWorkerLoop(lineGetWID(line)));

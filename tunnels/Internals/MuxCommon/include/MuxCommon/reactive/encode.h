@@ -10,6 +10,22 @@ typedef enum mux_encode_result_e
     kMuxEncodeLimit
 } mux_encode_result_t;
 
+typedef struct
+{
+    size_t   charge;
+    size_t   slots;
+    size_t   full_charge;
+    uint16_t padding;
+} mux_encoding_t;
+
+/* Borrow the application buffer. The same geometry covers capacity
+ * checks, ordinary fallback and the consuming encoder. NULL measures
+ * the client's lazy Open + Close pair. */
+mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
+                                       mux_encoding_t *encoding);
+
+WW_MUST_USE sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open);
+
 /**
  * Compute the size of a DATA-framed payload, optionally preceded by OPEN.
  * Caller supplies a non-NULL encoded_length output.

@@ -35,15 +35,6 @@ typedef enum httpserver_h1_body_mode_e
     kHttpServerH1BodyContentLen = 2
 } httpserver_h1_body_mode_t;
 
-/* A capable server selects its lifetime geometry before next Init. Protocol
- * storage stays on the borrowed wire; its owned service is only an association. */
-typedef enum httpserver_line_role_e
-{
-    kHttpServerLineDirect,
-    kHttpServerLineWire,
-    kHttpServerLineService
-} httpserver_line_role_t;
-
 typedef enum httpserver_split_role_e
 {
     kHttpServerSplitRoleNone     = 0,
@@ -75,13 +66,7 @@ typedef struct httpserver_lstate_s
     tunnel_t *tunnel;
     line_t   *line;
 
-    httpserver_line_role_t line_role;
-    line_t                *service_line;
-    line_t                *wire_line;
-
     nghttp2_session *session;
-    wtimer_t        *close_drain_timer;
-    uint64_t         close_drain_deadline_ms;
 
     buffer_stream_t        in_stream;
     sbuf_t                *response_body;
@@ -129,13 +114,14 @@ typedef struct httpserver_lstate_s
     bool h2_request_rejected : 1;
     bool h2_path_matches : 1;
     bool h2_stream_closed : 1;
+    bool h2_stream_reset : 1;
     bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
     bool source_paused : 1;       // our output backlog paused next
     bool prev_paused : 1;         // prev paused next through us
     bool prev_finished : 1;
     bool next_finished : 1;
-    bool finish_dispatching : 1; // synchronous final output owns cleanup until it returns
+    bool service_started : 1; // the accepted opening has submitted service Init
     bool websocket_active : 1;
     bool websocket_close_sent : 1;
     bool websocket_close_received : 1;
@@ -180,7 +166,6 @@ typedef struct httpserver_tstate_s
     enum http_method       split_download_method_enum;
     enum http_content_type content_type;
     int                    status_code;
-    uint32_t               close_drain_timeout_ms;
     h2_limits_t            h2_limits;
 
     wmutex_t                   split_upload_map_mutex;
@@ -235,7 +220,7 @@ void httpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void httpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
-void httpserverCleanupLine(tunnel_t *t, line_t *l);
+void httpserverCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void httpserverLinestateDestroy(httpserver_lstate_t *ls);
 
 bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
@@ -267,38 +252,13 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
 bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
-void httpserverTransportClosePrevDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
-
-/* A "both" wire can still switch to h2c while its first header is incomplete. */
-static inline bool httpserverRequestReady(const httpserver_lstate_t *ls)
-{
-    return ls->runtime_proto == kHttpServerRuntimeHttp2 ? ls->h2_stream_id > 0 : ls->h1_headers_parsed;
-}
-
-static inline bool httpserverWireWaitingForRequest(const httpserver_lstate_t *ls)
-{
-    return ls->line_role == kHttpServerLineWire && ! httpserverRequestReady(ls) &&
-           bufferbudgetGetUsage(&ls->pending_down_budget).bytes != 0;
-}
-
-/* Owner-worker completion deadline for an independent wire. */
-void httpserverStartCloseDrain(httpserver_lstate_t *ls);
-bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls);
-bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
-void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
-
-
-/* Independent HTTP/2-capable wire/service lifetimes. */
-void httpserverServiceStart(tunnel_t *t, line_t *wire);
-void httpserverServiceFinish(tunnel_t *t, line_t *service);
-void httpserverServiceClose(tunnel_t *t, line_t *service);
-void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls);
-void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
-bool httpserverFinishResponse(tunnel_t *t, line_t *wire);
+bool httpserverServiceStart(tunnel_t *t, line_t *line);
+bool httpserverRefreshSource(httpserver_lstate_t *ls);
+void httpserverFinishInput(httpserver_lstate_t *ls);
+void httpserverProgressClose(httpserver_lstate_t *ls);
+void httpserverUpdateRead(httpserver_lstate_t *ls);
 void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused);
 void httpserverResumeHttp2(void *userdata);
-void httpserverResumeInput(tunnel_t *t, line_t *wire);
-void httpserverQueueClose(tunnel_t *t, line_t *line, httpserver_split_close_t how);
 
 /* The caller retains its wire across callbacks and rechecks its exact slot. */
 line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);
@@ -323,6 +283,7 @@ static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 bool httpserverSplitProcessUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpserverSplitRejectInput(tunnel_t *t, line_t *l);
+void httpserverSplitAbort(tunnel_t *t, line_t *l);
 
 bool httpserverDrainSplitInput(tunnel_t *t, line_t *l);
 

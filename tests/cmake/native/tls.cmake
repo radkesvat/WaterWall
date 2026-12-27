@@ -167,7 +167,7 @@ if(TARGET TlsClient)
       ${CMAKE_SOURCE_DIR}/tunnels/TlsClient/boringssl/include
     )
     target_compile_definitions(tls13_record_delay_lifecycle_test PRIVATE BORINGSSL_PREFIX=WW_BSSL)
-    target_link_options(tls13_record_delay_lifecycle_test PRIVATE "-Wl,--wrap=WW_BSSL_SSL_version")
+    target_link_options(tls13_record_delay_lifecycle_test PRIVATE "-Wl,--wrap=WW_BSSL_SSL_version" "-Wl,--wrap=getHRTimeUs")
     target_link_libraries(tls13_record_delay_lifecycle_test PRIVATE TlsClient TlsRecordShapingCommon ww ssl crypto)
     add_waterwall_unit_test(
       waterwall.tls13_record_delay_lifecycle_unit

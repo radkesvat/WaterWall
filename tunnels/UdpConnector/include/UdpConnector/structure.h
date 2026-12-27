@@ -307,7 +307,6 @@ void udpconnectorTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void udpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void udpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
@@ -316,7 +315,7 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
 bool    udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *l);
-void    udpconnectorLinestateDestroy(tunnel_t *t, line_t *l);
+void    udpconnectorLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void    udpconnectorReleasePacketState(udpconnector_lstate_t *ls);
 bool    udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf);
 sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue);

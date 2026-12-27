@@ -87,8 +87,11 @@ def run_round(service, round_number):
             if exact(peer, len(REQUEST)) != REQUEST:
                 raise AssertionError(f"round {round_number}: request changed")
             peer.sendall(RESPONSE)
+            peer.shutdown(socket.SHUT_WR)
             if exact(client, len(RESPONSE)) != RESPONSE:
                 raise AssertionError(f"round {round_number}: response changed")
+            if client.recv(1):
+                raise AssertionError(f"round {round_number}: extra bytes before EOF")
     print(f"round {round_number}: passed", flush=True)
 
 

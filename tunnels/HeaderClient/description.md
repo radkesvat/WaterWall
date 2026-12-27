@@ -426,7 +426,7 @@ Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 - Supports IPv4-only HAProxy PROXY protocol v1 and v2 headers with a configured frontend IPv4 address.
 - Forwards every later upstream payload unchanged.
 - Forwards downstream payload, `Est`, `Pause`, and `Resume` unchanged.
-- Clears the saved header at handoff or on an earlier `Finish`. Port and PROXY modes use the default `Finish` callbacks.
+- Uses the default `Finish` handlers in every mode.
 
 ### Direction Behavior
 
@@ -444,12 +444,16 @@ Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 ### Finish Behavior
 
 A missing mark, an unusable transport offer or an invalid source protocol
-closes the line before the next node receives `Init`. If header construction
-or prepend fails, the client recycles the input and requests local close.
+closes the line before the next node receives `Init`.
 
-On received `Finish`, the node releases any snapshot and forwards the event
-only in the incoming direction. Once the header has been sent, the dispatcher
-forwards `Finish` through the same hop without running the client again.
+If `HeaderClient` cannot build or prepend the required header, it recycles
+the first payload and aborts the line. WaterWall discards queued input
+without sending a graceful `Finish`.
+
+On an orderly close, WaterWall propagates `Finish` only in the incoming
+direction. In protocol and line-mark modes, `onLineCleanup` clears the
+saved value once, when the node becomes transparent or if the line ends
+before that handoff.
 
 ### Splice support
 

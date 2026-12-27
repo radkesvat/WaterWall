@@ -49,7 +49,6 @@ typedef struct
     mux_pressure_t       pressure;
     node_t               node;
     mux_cid_t            opening;
-    unsigned             close_depth;
     bool                 reply, pause_in_sink, expect_loss;
 } engine_fixture_t;
 
@@ -173,43 +172,43 @@ static void releaseChild(tunnel_t *t, line_t *child)
     lineZeroState(state, sizeof(*state));
 }
 
-static void detach(line_t *child, bool notify_owner)
+static void detach(line_t *child, bool notify_owner, bool failed)
 {
     app_state_t    *state = lineGetState(child, f.mux);
     const mux_cid_t cid   = state->cid;
     twfRequire(cid && f.app[cid] == child, "double child close");
     muxCreditDetach(f.credit, cid, notify_owner);
     f.app[cid] = NULL;
-    if (notify_owner)
-        tunnelCloseFrom(f.mux, child, releaseChild);
-    else
-        releaseChild(f.mux, child);
+    if (failed)
+        tunnelFailLine(f.mux, child);
+    else if (notify_owner)
+        tunnelCloseFrom(f.mux, child);
     muxCreditPump(f.credit);
 }
 
-static void peerClose(tunnel_t *t, line_t *child)
+static void peerClose(tunnel_t *t, line_t *child, bool failed)
 {
     twfRequire(t == f.mux, "wrong mux notified the application");
-    detach(child, true);
+    detach(child, true, failed);
 }
 
 static void receiveFinish(tunnel_t *t, line_t *child)
 {
     twfRequire(t == f.mux, "wrong application participant");
-    detach(child, false);
+    detach(child, false, false);
 }
 
 static void localFinish(mux_cid_t cid)
 {
     line_t *child = f.app[cid];
     lineRef(child);
-    tunnelCloseFrom(f.owner, child, NULL);
+    tunnelCloseFrom(f.owner, child);
     twfRequire(! lineIsAlive(child), "application death waited for protocol credit");
     twfRequireLineStateZeroed(child, f.mux, "detached session kept application state");
     twfRequireOwnedLineReclaimed(child, "application Finish");
     /* An empty stream submits Open and Close on a different line. Allow
      * the first write's feedback before the second control is taken. */
-    if (! f.close_depth)
+    if (! f.output.pumping)
         discard wloopProcessEvents(f.env.loop, 0);
 }
 
@@ -221,11 +220,20 @@ static void releaseParent(tunnel_t *t, line_t *parent)
     f.parent = NULL;
 }
 
+static void cleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    discard reason;
+    if (line == f.parent)
+        releaseParent(t, line);
+    else
+        releaseChild(t, line);
+}
+
 static void loseParent(tunnel_t *t, line_t *parent, bool notify)
 {
     twfRequire(t == f.mux && parent == f.parent && notify && f.expect_loss, "unexpected parent loss");
     f.expect_loss = false;
-    tunnelCloseFrom(t, parent, releaseParent);
+    tunnelCloseFrom(t, parent);
 }
 
 static void attachChild(tunnel_t *t, line_t *child)
@@ -255,6 +263,7 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
     f.carrier->fnPayloadU = captureCarrier;
     tunnelBind(f.owner, f.mux);
     tunnelBind(f.mux, f.carrier);
+    f.mux->onLineCleanup = cleanup;
     f.mux->fnInitU = attachChild;
     f.mux->fnFinishU = receiveFinish;
     discard twfChainCreate((tunnel_t *[]) {f.owner, f.mux, f.carrier}, 3, false);
@@ -271,7 +280,6 @@ static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
         .output           = &f.output,
         .stream           = f.stream,
         .pressure         = &f.pressure,
-        .close_depth      = &f.close_depth,
         .orientation      = kMuxChildrenTowardPrev,
         .slots            = kLocalSlots,
         .child_limit      = 4U * kWindow,
@@ -342,7 +350,7 @@ static void teardown(void)
     if (f.credit)
     {
         twfRequire(muxCreditCount(f.credit) == 0, "wire session survived both DONEs");
-        tunnelCloseFrom(f.mux, f.parent, releaseParent);
+        tunnelCloseFrom(f.mux, f.parent);
     }
     muxCreditQuiesce(&f.worker);
     twfRequire(! f.worker.parents && ! f.worker.due_head && ! f.worker.due_tail && ! f.worker.timer,
@@ -555,8 +563,10 @@ static void testFixedWindow(void)
     produce(1, 6 * kWindow + 1);
     twfRequire(app->flow.source_pause_notified && splicestreamLength(f.capture) < 3 * kWindow,
                "an inline pump ignored its byte budget or released an unsent suffix");
+    twfRequire(muxParentOutputBusy(&f.output), "a direct Ping could overtake a deferred credit pump");
     expectFrame(1, kMuxFlagOpen, 0);
     expectDataBytes(1, 6 * kWindow + 1);
+    twfRequire(! muxParentOutputBusy(&f.output), "a drained carrier still suppressed direct Ping");
     twfRequire(! app->flow.source_pause_notified, "default sender used the adaptive starting window");
     localFinish(1);
     completeClose(1);
@@ -840,8 +850,8 @@ static void testBlockedCarrierHandoff(void)
 
 static void testDeferredInputBudget(void)
 {
-    // The carrier arrives during a sibling close. Its buffer fits the
-    // stream alone, but retaining it alongside the paused CID would not.
+    // A direct carrier write keeps the pump busy. The incoming buffer fits
+    // the stream alone, but retaining it alongside the paused CID would not.
     mux_memory_budget_t budget;
     const uint32_t      receive = 8U * kWindow;
     muxMemoryBudgetInit(&budget, receive + kMuxDefaultParentWriteLimit, receive, kMuxDefaultParentWriteLimit);
@@ -862,11 +872,12 @@ static void testDeferredInputBudget(void)
     sbufWrite(buf, &header, kMuxFrameLength);
     twfRequire(sbufGetQueueCharge(buf) < receive && bufferbudgetGetUsage(&f.inbound).charge >= kWindow,
                "deferred input did not exercise the combined limit");
-    ++f.close_depth;
+    f.output.pumping = true;
     muxCreditReceive(f.credit, buf);
     twfRequire(! splicestreamLength(f.stream), "deferred pump accepted excess carrier input");
+    twfRequire(wloopDeferPending(&f.output.turn), "busy output did not defer the credit pump");
     localFinish(1);
-    --f.close_depth;
+    f.output.pumping = false;
     f.expect_loss = true;
     advanceClock(1);
     twfRequire(! f.credit && atomicLoadU64Relaxed(&budget.used) == receive, "deferred loss retained staging");

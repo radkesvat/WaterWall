@@ -58,7 +58,7 @@ void              wwRtmpEngineDestroy(ww_rtmp_engine_t *engine);
 
 /* Start is only used on the client. Accept is only used after a server Publish event. */
 int wwRtmpEngineStart(ww_rtmp_engine_t *engine);
-/* Input returns zero on success, kRtmpInputClosed on an orderly peer close, or a negative error. */
+/* Input returns zero on success, kRtmpInputClosed on a peer close marker, or a negative error. */
 enum
 {
     kRtmpInputClosed = 1
@@ -67,5 +67,8 @@ int wwRtmpEngineInput(ww_rtmp_engine_t *engine, const void *data, size_t size);
 int wwRtmpEngineAccept(ww_rtmp_engine_t *engine);
 int wwRtmpEngineSendData(ww_rtmp_engine_t *engine, const void *data, size_t size, uint32_t timestamp);
 int wwRtmpEngineAdvertiseWindow(ww_rtmp_engine_t *engine, uint32_t window);
+
+/* A peer close marker can arrive between chunks of an application message. */
+bool wwRtmpEngineHasIncompleteData(const ww_rtmp_engine_t *engine);
 
 #endif

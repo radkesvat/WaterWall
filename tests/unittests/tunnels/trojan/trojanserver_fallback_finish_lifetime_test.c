@@ -46,7 +46,7 @@ static void injectTrojanNonterminal(fallback_finish_fixture_t *fallback, line_t 
 
 static void injectTrojanBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelCloseFrom(fallback->fallback, line, NULL);
+    tunnelCloseFrom(fallback->fallback, line);
 }
 
 static void injectTrojanPause(fallback_finish_fixture_t *fallback, line_t *line)
@@ -71,10 +71,9 @@ static void fixtureSetupUnselected(trojanserver_fallback_fixture_t *fixture)
     fixture->node->fnEstD     = trojanserverTunnelDownstreamEst;
     fixture->node->fnPauseD   = trojanserverTunnelDownstreamPause;
     fixture->node->fnResumeD  = trojanserverTunnelDownstreamResume;
-    fixture->node->fnFinishD  = trojanserverTunnelDownstreamFinish;
+    fixture->node->onLineCleanup = trojanserverCleanup;
 
-    fixture->fallback.node                    = fixture->node;
-    fixture->fallback.require_node_state_zero = requireTrojanStateZero;
+    fixture->fallback.node = fixture->node;
     fallbackFinishCreateBranch(&fixture->fallback);
     tunnelBindDown(fixture->node, fixture->fallback.fallback);
 
@@ -116,12 +115,13 @@ static void fixtureDestroyClosedLine(trojanserver_fallback_fixture_t *fixture)
 
 static void closeFromPreviousOwner(trojanserver_fallback_fixture_t *fixture)
 {
-    tunnelCloseFrom(fixture->prev, fixture->line, NULL);
+    tunnelCloseFrom(fixture->prev, fixture->line);
 }
 
 static void releaseOwnerReference(trojanserver_fallback_fixture_t *fixture)
 {
     twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "TrojanServer close retained an unexpected line reference");
+    requireTrojanStateZero(&fixture->fallback, fixture->line);
     twfReleaseObservedLine(fixture->line);
     fixture->line = NULL;
 }

@@ -2,23 +2,31 @@
 
 #include "loggers/network_logger.h"
 
-static void carrierCleanup(tunnel_t *t, line_t *l)
+void kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
-    kcpserver_lstate_t  *ls      = lineGetState(l, t);
-    kcpserver_carrier_t *carrier = ls->carrier;
-    assert(! carrier->active);
-    carrier->line = NULL;
-    lineZeroState(ls, sizeof(*ls));
-    kcpserverCarrierRelease(carrier);
-}
-
-void kcpserverServiceCleanup(tunnel_t *t, line_t *l)
-{
-    kcpserver_lstate_t  *ls      = lineGetState(l, t);
-    kcpserver_session_t *session = ls->session;
-    assert(session->service == NULL);
-    lineZeroState(ls, sizeof(*ls));
-    kcpSessionRelease(session->engine);
+    kcpserver_lstate_t *ls = lineGetState(line, t);
+    if (ls->kind == kKcpServerService)
+    {
+        kcpserver_session_t *session = ls->session;
+        if (reason == kLineCleanupAbort && session->service == line)
+        {
+            session->service = NULL;
+            kcpSessionAbort(session->engine, kKcpAborted);
+        }
+        assert(! session->service);
+        lineZeroState(ls, sizeof(*ls));
+        kcpSessionRelease(session->engine);
+    }
+    else if (ls->kind == kKcpServerCarrier)
+    {
+        kcpserver_carrier_t *carrier = ls->carrier;
+        if (carrier->active)
+            kcpserverCarrierClose(carrier, false);
+        carrier->line = NULL;
+        lineZeroState(ls, sizeof(*ls));
+        kcpserverCarrierRelease(carrier);
+    }
+    // A refused carrier can retire before publication.
 }
 
 void kcpserverCarrierRetain(kcpserver_carrier_t *carrier)
@@ -127,7 +135,6 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     {
         /* Received Finish won a previously requested local close. */
         assert(! notify_owner);
-        carrierCleanup(carrier->tunnel, carrier->line);
         return;
     }
     carrier->active            = false;
@@ -153,8 +160,15 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     wtimerDeleteAndClear(&carrier->pending_timer);
     /* Abort every engine and detach every service before calling either neighbor.
      * A service peer can still Finish a sibling while the notifications run. */
-    line_t *services[kKcpMaximumSessions];
-    size_t  count = 0;
+    struct service_end
+    {
+        line_t *line;
+        bool    finish;
+    } services[kKcpMaximumSessions];
+    // Only incoming carrier Finish can preserve a reply after ordered CLOSE.
+    // Local failures and forced cleanup still abort every attached service.
+    const bool incoming_finish = ! notify_owner && ! line->aborting;
+    size_t     count           = 0;
     while (carrier->sessions != NULL)
     {
         kcpserver_session_t *session = carrier->sessions;
@@ -164,19 +178,22 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
             session->service = NULL;
             lineRef(service);
             assert(count < ARRAY_SIZE(services));
-            services[count++] = service;
+            const bool finish = incoming_finish && kcpSessionCanFinishReader(session->engine) &&
+                                ! tunnelReceiverPayloadPending(t, service, false);
+            services[count++] = (struct service_end) {.line = service, .finish = finish};
         }
         kcpSessionAbort(session->engine, kKcpAborted);
     }
     if (notify_owner)
-        tunnelCloseFrom(t, line, carrierCleanup);
-    else
-        carrierCleanup(t, line);
+        tunnelCloseFrom(t, line);
 
     for (size_t i = 0; i < count; ++i)
     {
-        line_t *service = services[i];
-        tunnelCloseFrom(t, service, kcpserverServiceCleanup);
+        line_t *service = services[i].line;
+        if (services[i].finish)
+            tunnelCloseFrom(t, service);
+        else
+            tunnelFailLine(t, service);
         lineUnref(service);
     }
 }

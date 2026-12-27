@@ -342,7 +342,8 @@ def check_stats(*, failed=False):
                         assert "adaptive-window=yes" in line, "both senders must confirm adaptive-window=yes"
                     windows.append(int(re.search(r"tx-child=(\d+)", line)[1]))
                 if len(failures) < 8 and any(reason in line for reason in (
-                        "parent write queue resource limit exceeded", "closing child cid", "Credit Mux: closing parent",
+                        "Mux: parent write queue admission refused", "Mux: carrier input cannot fit",
+                        "Mux: complete split batch exceeds parent write limit", "Credit Mux: closing parent",
                         "Credit Mux: receive limit", "Credit Mux: closing deadline", "Credit Mux: resetting",
                         "Credit Mux: canceled uncommitted DATA")):
                     failures.append(line.strip())
@@ -368,10 +369,13 @@ def check_stats(*, failed=False):
             assert expected[node].items() <= fields.items(), f"unexpected {node} flow control: {line}"
         pressure = [line for line in samples if f"{node}: pressure stats" in line]
         assert pressure, f"missing {node} pressure statistics"
+        limits = dict(re.findall(r"([a-z-]+)=(\d+)", startup[0]))
+        parent_limit = int(limits["parent-buffer-limit"])
+        child_limit = int(limits["child-buffer-limit"])
         for sample in pressure:
             fields = {k: int(v) for k, v in re.findall(r"([a-z-]+)=(\d+)", sample)}
             assert fields["generation"] == 1, f"replaced carrier on {node}"
-            assert fields["peak-child-bytes"] <= fields["peak-child-charge"]
+            assert fields["peak-child-bytes"] <= fields["peak-child-charge"] <= child_limit
             assert fields["handoffs"] <= fields["pauses"]
             assert fields["peak-fifo-bytes"] <= fields["peak-fifo-charge"]
             if credit:
@@ -386,6 +390,10 @@ def check_stats(*, failed=False):
                 assert f"{key}=" in line, f"missing {key}"
             fields = dict(re.findall(r"([a-z-]+)=([a-z0-9]+)", line))
             assert int(fields["wire-session-count"]) >= int(fields["children-count"])
+            # Carrier assembly and attached child deliveries share the same
+            # receive allowance. The write FIFO has its own independent cap.
+            receive = int(fields["parent-child-queue-charge"]) + int(fields["parent-input-queue-charge"])
+            assert not parent_limit or receive <= parent_limit, f"{node} receive charge {receive} > {parent_limit}"
             charge = int(fields["parent-output-queue-charge"])
             wire = int(fields["parent-output-queued-bytes"])
             hard = int(fields["parent-write-buffer-limit"])

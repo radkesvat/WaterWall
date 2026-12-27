@@ -6,6 +6,7 @@
 #include "TcpUdpConnector/interface.h"
 #include "UdpConnector/interface.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/protocols/udp_local_socket.h"
 
 unsigned route_write_count;
 wio_t   *route_output;
@@ -24,10 +25,11 @@ static const char udp_settings[] =
     "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\",\"port\":\"src_context->port\","
     "\"dns-behaviour\":{\"resolve\":true,\"mode\":\"native\",\"strategy\":\"accept-dns-returned-order\"}}";
 
-int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer);
-int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer)
+int __wrap_wioWriteDatagramChecked(wio_t *io, sbuf_t *buf, const sockaddr_u *peer, const sockaddr_u *local);
+int __wrap_wioWriteDatagramChecked(wio_t *io, sbuf_t *buf, const sockaddr_u *peer, const sockaddr_u *local)
 {
-    twfRequire(route_write_count < ARRAY_SIZE(route_ports) && peer->sa.sa_family == AF_INET && sbufGetLength(buf) == 1,
+    twfRequire(local == NULL && route_write_count < ARRAY_SIZE(route_ports) && peer->sa.sa_family == AF_INET &&
+                   sbufGetLength(buf) == 1,
                "unexpected UDP output");
     route_output                       = io;
     route_ports[route_write_count]     = ntohs(peer->sin.sin_port);
@@ -48,7 +50,7 @@ static void closeOnPause(tunnel_t *source, line_t *line)
                    strcmp(saved->source.domain, "source.test") == 0 &&
                    saved->source.domain != lineGetSourceAddressContext(line)->domain,
                "resolver lost or borrowed a source observation while DNS was pending");
-    tunnelCloseFrom(source, line, NULL);
+    tunnelCloseFrom(source, line);
 }
 
 static void ignoreSignal(tunnel_t *source, line_t *line)
@@ -75,6 +77,7 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     connector_node.name               = (char *) "out";
     connector_node.node_settings_json = cJSON_Parse(settings);
     twfRequire(connector_node.node_settings_json != NULL, "invalid connector configuration");
+    udpLocalBufferSettings(connector_node.node_settings_json);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     tunnel_t *source = tunnelCreate(&source_node, 0, 0);
@@ -108,7 +111,7 @@ line_t *routeFixtureCreateLine(tunnel_t *source)
 static void releaseLine(tunnel_t *source, line_t *line)
 {
     if (lineIsAlive(line))
-        tunnelCloseFrom(source, line, NULL);
+        tunnelCloseFrom(source, line);
     twfRequire(! lineIsAlive(line) && lineRunnableEventCount(line) == 0, "UDP line still owns work after close");
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
         twfRequireLineStateZeroed(line, chain->tunnels.tuns[i], "UDP close retained a participant's state");
@@ -261,7 +264,7 @@ static void testFixedRoute(bool cancel)
                "fixed endpoint was charged for an unneeded datagram snapshot");
     if (cancel)
     {
-        tunnelCloseFrom(source, line, NULL);
+        tunnelCloseFrom(source, line);
         routeFixtureSettleLookup(line);
         twfRequire(! lineIsAlive(line) && route_write_count == 0 &&
                        lineGetDestinationAddressContext(line)->ip_address.u_addr.ip4.addr == htonl(0x7f000008U),
@@ -286,6 +289,10 @@ static void testFixedRoute(bool cancel)
                        ! tunnelPayloadPending(line, true),
                    "resolver handed off a datagram while its receiving slot was blocked");
         tunnelUnblockUpstreamPayload(receiver, line);
+        // A scoped writable decision can hand off the borrowed route on
+        // the next independent owner turn. No new input should be required.
+        for (unsigned i = 0; i < 4 && ! route_write_count; ++i)
+            discard wloopProcessEvents(env.loop, 0);
         twfRequire(route_write_count == 1 && route_bytes[0] == 'B' && route_addresses[0] == htonl(0x7f000001U) &&
                        route_ports[0] == 20001,
                    "delayed connector used the restored route instead of its selected peer");
@@ -320,8 +327,10 @@ static void testPendingClose(bool over_limit)
     routeFixtureClose(source, line);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    controlled_udp_sockets = argc == 2 && stringCompare(argv[1], "--local-udp") == 0;
+    twfRequire(argc == 1 || controlled_udp_sockets, "unexpected UDP route test argument");
     testStartupBatch(false, kEstReversal);
     testStartupBatch(true, kEstReversal);
     testStartupBatch(false, kIdleCompanion);

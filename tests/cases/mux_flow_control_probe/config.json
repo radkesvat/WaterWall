@@ -3,7 +3,8 @@
   "nodes": [
     {"name": "reactive-in", "type": "TcpListener", "next": "reactive-server",
      "settings": {"address": "127.0.0.1", "port": 26914}},
-    {"name": "reactive-server", "type": "MuxServer", "next": "reactive-out"},
+    {"name": "reactive-server", "type": "MuxServer", "next": "reactive-out",
+     "settings": {"child-buffer-resume-threshold": 0}},
     {"name": "reactive-out", "type": "TcpConnector",
      "settings": {"address": "127.0.0.1", "port": 26916, "fastopen": false}},
 
@@ -17,7 +18,8 @@
     {"name": "reactive-app", "type": "TcpListener", "next": "reactive-client",
      "settings": {"address": "127.0.0.1", "port": 26910}},
     {"name": "reactive-client", "type": "MuxClient", "next": "reactive-carrier",
-     "settings": {"mode": "fixed-connections-count", "per-worker-connections-count": 1, "flow-control": "reactive"}},
+     "settings": {"mode": "fixed-connections-count", "per-worker-connections-count": 1, "flow-control": "reactive",
+                  "child-buffer-resume-threshold": 0}},
     {"name": "reactive-carrier", "type": "TcpConnector",
      "settings": {"address": "127.0.0.1", "port": 26914, "fastopen": false}},
 

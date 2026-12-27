@@ -84,8 +84,9 @@ Settings are integers; strings, booleans, fractions and null are rejected.
 
 Unknown or repeated setting names reject startup. Timeouts use a worker-local
 one-second expiry sweep, so small millisecond values do not provide precise
-subsecond closure. The drain deadline starts at the first local Finish or peer
-CLOSE and is not extended by later progress.
+subsecond closure. The earlier of local Finish submission and peer
+CLOSE sets the drain deadline. Waiting behind input uses part of that
+allowance. Later progress cannot extend it.
 
 The server may choose a different receive window. Each sender honors the window
 advertised by its receiver and also limits outstanding DATA records to `256`.
@@ -218,9 +219,10 @@ preceding records in order. If the application finishes before READY with
 bytes already queued, the client finishes setup and sends those bytes before
 CLOSE. The setup deadline still applies, and the drain deadline starts at Finish.
 The protocol can retain its transport group while this bounded drain completes;
-it does not continue calling the detached application line. Incoming reverse
-data after local Finish is consumed and discarded because its application has
-already ended. Losing any transport unexpectedly aborts the entire group. There
+it stops calling the application as soon as the reader closes. Stripe
+consumes reverse data in order and returns credit even while a final
+upload is waiting. A temporarily paused reader still receives its data
+after Resume. Losing any transport unexpectedly aborts the entire group. There
 is no reconnection or retransmission between group members.
 
 ### Node Metadata

@@ -2,6 +2,13 @@
 
 #include "loggers/network_logger.h"
 
+static void tlsclientWireReady(void *userdata)
+{
+    tlsclient_lstate_t *ls = userdata;
+    if (! ls->next_paused && ! ls->shaping_producer_paused)
+        tunnelStartupPressure(&ls->startup, ls->tunnel, ls->line, false);
+}
+
 void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
@@ -22,10 +29,22 @@ void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             LOGW("TlsClient: failed to encrypt application payload");
             lineReuseBuffer(l, buf);
-            tlsclientCloseLineBidirectional(t, l);
+            tunnelFailLine(t, l);
             return;
         }
         sbufShiftRight(buf, n);
+    }
+    /* A transport can block without Pause. Gate the next plaintext input
+     * until it has accepted the current ciphertext and can receive again. */
+    if ((tunnelNeighborPayloadBlocked(t, l, true) || tunnelPressurePending(t, l, true)) && tunnelCanSend(t, l, true))
+    {
+        if (! tunnelDecide(t, l, true, kTunnelDecisionWritable, false, &ls->direct_ready, tlsclientWireReady, ls))
+        {
+            lineReuseBuffer(l, buf);
+            tunnelFailLine(t, l);
+            return;
+        }
+        tunnelStartupPressure(&ls->startup, t, l, true);
     }
     lineReuseBuffer(l, buf);
 }

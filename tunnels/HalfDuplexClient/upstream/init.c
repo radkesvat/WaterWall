@@ -6,7 +6,7 @@ void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, main, NULL);
+        tunnelCloseFrom(t, main);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);

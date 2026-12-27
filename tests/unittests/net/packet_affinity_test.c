@@ -243,7 +243,7 @@ static void caseWorkerSelection(void)
     line_t *normal = twfObservedLine(fixture.tunnel);
     forwardPacket(fixture.affinity, normal, makePacket(17, 3, false, false));
     twfRequire(fixture.delivered == before + 3 && fixture.last_wid == 0, "normal line escaped its owner");
-    tunnelCloseFrom(fixture.tunnel, normal, NULL);
+    tunnelCloseFrom(fixture.tunnel, normal);
     twfReleaseObservedLine(normal);
     teardown(&fixture);
 }

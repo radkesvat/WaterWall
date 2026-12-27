@@ -3,6 +3,7 @@
 #include "loggers/dns_logger.h"
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
+#include "tunnel_dispatch.h"
 
 static const char *domainresolverCopyDomainForLog(const address_context_t *dest_ctx, char domain[256])
 {
@@ -111,8 +112,9 @@ static void replayPending(void *userdata)
     assert(ls->replay == replay);
     ls->replay = NULL;
     memoryFree(replay);
-    /* A Pause can arrive here even after the last buffer was handed off. */
-    if (lineCanStartWork(l, t))
+    /* Only the writable decision has already admitted this slot. A loop
+     * wake can outlive the deadline while startup input holds Finish. */
+    if (action == kDomainResolverAwaitReceiver || tunnelDispatchAdmitCallback(l, t))
     {
         /* A loop wake owns no line reference. A same-direction admission
          * failure can retire this slot during an independent replay. */
@@ -139,7 +141,7 @@ static bool scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->action                  = action;
     ls->replay                      = replay;
     if (action == kDomainResolverAwaitReceiver
-            ? tunnelAfterNeighborGateClears(t, l, true, &replay->receiver, replayPending, replay)
+            ? tunnelDecide(t, l, true, kTunnelDecisionWritable, false, &replay->receiver, replayPending, replay)
             : wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
         return true;
     domainresolverCloseLine(t, l);
@@ -162,8 +164,19 @@ static void openResolvedPath(tunnel_t *t, line_t *l)
 static void openResolvedStream(void *userdata)
 {
     tunnel_startup_t *startup = userdata;
-    if (lineCanStartWork(startup->line, startup->owner))
-        domainresolverOpenPath(startup->owner, startup->line, true);
+    tunnel_t         *t       = startup->owner;
+    line_t           *line    = startup->line;
+    // A clean EOF can leave accepted uploads ahead of Finish. With no
+    // such input, the closing source no longer needs a connection.
+    if (tunnelCanSend(t, line, false) || tunnelReceiverPayloadPending(t, line, true))
+        domainresolverOpenPath(t, line, true);
+}
+
+static void releaseResolvedStream(void *userdata)
+{
+    tunnel_startup_t *startup = userdata;
+    if (! tunnelStartupOpen(startup, true))
+        domainresolverCloseLine(startup->owner, startup->line);
 }
 
 void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
@@ -222,7 +235,7 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
         /* Next consumed its prepare state during Init. Only matched
          * neighbour permissions remain. Later callbacks can pass directly. */
         assert(ls->source_paused == ls->next_paused && ls->read_pause_sent == ls->prev_paused);
-        tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
+        tunnelMakeTransparent(t, l);
     }
 }
 
@@ -240,6 +253,8 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
         return;
 
     ls->init_dispatching = false;
+    if (! l->is_packet_line && ! tunnelCanSend(t, l, false))
+        ls->prev_paused = false;
     if (ls->prev_paused && ! ls->read_pause_sent)
     {
         ls->read_pause_sent = true;
@@ -248,28 +263,30 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
             return;
     }
 
-    if (ls->stream)
+    if (! ls->stream)
     {
-        if (ls->startup.owner == NULL)
-        {
-            /* A literal or already resolved destination normally needs
-             * no startup hold. Input submitted to this busy Init still
-             * needs its ordered turn and final feedback. */
-            if (! tunnelFrameHasQueuedReplay(t, l))
-            {
-                tunnelMakeTransparent(t, l, domainresolverLinestateDestroy);
-                return;
-            }
-            tunnelStartupHold(&ls->startup, t, l);
-        }
-        if (! tunnelStartupOpen(&ls->startup, domainresolverLinestateDestroy))
-            domainresolverCloseLine(t, l);
+        domainresolverDrainPending(t, l, independent);
         return;
     }
 
-    if (tunnelFrameHasQueuedReplay(t, l))
-        ls->pending_source_hold = true;
-    domainresolverDrainPending(t, l, independent);
+    if (ls->startup.owner == NULL)
+    {
+        // Without a lookup the next Init ran inline. Dispatch forwards
+        // any queued uploads and replies through this same slot.
+        tunnelMakeTransparent(t, l);
+        return;
+    }
+    // A queued Init still borrows the prepared connector settings.
+    // Keep the DNS gate until Init returns, even with no upload.
+    if (! tunnelNeighborIsAttached(t, l, true))
+    {
+        if (tunnelCanSend(t, l, true) &&
+            ! tunnelDecide(
+                t, l, true, kTunnelDecisionInit, false, &ls->startup.release, releaseResolvedStream, &ls->startup))
+            domainresolverCloseLine(t, l);
+        return;
+    }
+    releaseResolvedStream(&ls->startup);
 }
 
 static void domainresolverLogResolved(const char *domain, const address_context_t *dest_ctx)
@@ -349,10 +366,10 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     domainresolverLogResolved(domain, dest_ctx);
     if (ls->stream)
     {
-        /* Even a synchronous cache hit can arrive inside the original
-         * Init. Run next Init at a fresh boundary with preparation intact.
-         * Parked uploads do not count as runnable feedback. */
-        if (! tunnelAfterFeedback(l, &ls->startup.release, openResolvedStream, &ls->startup))
+        // Leave the DNS callback before entering another tunnel. A cache
+        // hit can arrive inside the original Init.
+        if (! tunnelDecide(
+                t, l, true, kTunnelDecisionReady, false, &ls->startup.release, openResolvedStream, &ls->startup))
             domainresolverCloseLine(t, l);
         return;
     }
@@ -547,5 +564,5 @@ void domainresolverCloseLine(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamFinish(t, l);
         return;
     }
-    tunnelCloseFrom(t, l, domainresolverLinestateDestroy);
+    tunnelCloseFrom(t, l);
 }

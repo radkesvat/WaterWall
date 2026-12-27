@@ -86,6 +86,7 @@ typedef struct testerclient_lstate_s
     bool request_complete;
     bool response_complete;
     bool close_after_request;
+    bool close_verified;
 } testerclient_lstate_t;
 
 enum
@@ -119,8 +120,8 @@ void testerclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void     testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *pool);
 void     testerclientLinestateDestroy(testerclient_lstate_t *ls);
+void     testerclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void     testerclientFail(tunnel_t *t, line_t *l, const char *reason);
-void     testerclientReleaseStream(tunnel_t *t, line_t *l);
 uint8_t  testerclientGetChunkCount(tunnel_t *t);
 uint32_t testerclientGetChunkSize(tunnel_t *t, uint8_t index);
 uint64_t testerclientGetRemainingBytes(tunnel_t *t, uint8_t index);
@@ -132,7 +133,6 @@ bool     testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t ch
 void     testerclientRequestSendTask(tunnel_t *t, line_t *l);
 void     testerclientWatchdogTask(tunnel_t *t, line_t *l);
 void     testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l);
-void     testerclientReleaseCompletedStream(tunnel_t *t, line_t *l);
 /* Returns false after a scheduling refusal has settled the request. */
 bool     testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate_t *ls);
 void     testerclientMarkWorkerComplete(tunnel_t *t, line_t *l);

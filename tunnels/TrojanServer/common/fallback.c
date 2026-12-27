@@ -5,7 +5,7 @@ static void trojanserverFallbackTask(tunnel_t *t, line_t *l);
 static bool trojanserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
 {
     if (result == kFallbackReplayRefused)
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelFailLine(t, l);
     return result == kFallbackReplayOk;
 }
 
@@ -47,14 +47,6 @@ bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate
     return ready;
 }
 
-void trojanserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
-{
-    ls->phase = kTrojanServerPhaseClosing;
-    fallbackReplayCloseFromPrev(&ls->fallback, l);
-    trojanserverCleanup(t, l);
-    tunnelNextUpstreamFinish(t, l);
-}
-
 bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
     trojanserver_tstate_t *ts = tunnelGetState(t);
@@ -84,7 +76,7 @@ bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls
         return false;
     /* Init is complete even while replaying the remembered receiver Pause. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->prev_paused && ! ls->next_pause_sent)
+    if (ls->prev_paused && ! ls->next_pause_sent && tunnelCanSend(t, l, false))
     {
         trojanserverSetPrevPaused(t, l, true);
         if (! lineCanStartWork(l, t))
@@ -92,6 +84,6 @@ bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls
     }
     return trojanserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, trojanserverFallbackTask));
 failed:
-    trojanserverCloseLineBidirectional(t, l);
+    tunnelCloseFrom(t, l);
     return false;
 }

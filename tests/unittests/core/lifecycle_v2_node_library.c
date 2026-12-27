@@ -1,13 +1,8 @@
 /*
- * Covers: lifecycle v2 node library; the explicit inputs, callbacks and expected results below define
- * this suite.
- * Setup: Auxiliary translation unit; linked into its owning suite with the same feature/seam
- * definitions. The suite driver owns initialization and teardown.
- * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
- * CTest: owning suite registration in tests/cmake/native/; this is a helper/conditional source, not a
- * separate selectable test
+ * Covers: header-only terminal node loaded by legacy_node_compatibility_test.c.
+ * Setup: The host drives flow and lifecycle callbacks. The module uses only
+ * inline queries to observe the line and its own slot.
+ * CTest: waterwall.external_node_abi_v3_unit
  */
 #include "lifecycle_node_abi_fixture.h"
 
@@ -77,39 +72,46 @@ static void fixtureFlow(tunnel_t *t, line_t *line)
     discard line;
 }
 
-/* A header-only library must be able to forward through its host even when
- * the executable does not export its private C symbols. */
+static void fixtureInit(tunnel_t *t, line_t *line)
+{
+    if (line->is_packet_line)
+        return;
+    ++snapshot.normal_inits;
+    snapshot.line_state_offset = (size_t) ((uintptr_t) lineGetState(line, t) - (uintptr_t) line);
+    snapshot.init_admitted     = lineTunnelIsAttached(line, t) && lineCanStartWork(line, t);
+}
+
 static void fixturePause(tunnel_t *t, line_t *line)
 {
-    tunnelNextUpstreamPause(t, line);
+    if (line->is_packet_line && lineCanStartWork(line, t))
+        ++snapshot.packet_pauses;
+}
+
+static bool fixtureRetiring(tunnel_t *t, line_t *line)
+{
+    return lineIsAlive(line) && lineTunnelIsAttached(line, t) && tunnelIsEnabledForLine(t, line) &&
+           ! lineCanStartWork(line, t);
 }
 
 static void fixtureFinish(tunnel_t *t, line_t *line)
 {
     if (line->is_packet_line)
-        tunnelBypassLine(t, line);
-    tunnelNextUpstreamFinish(t, line);
-}
-
-static void fixtureCleanup(tunnel_t *t, line_t *line)
-{
-    line->watch_eof_while_paused = lineTunnelIsAttached(line, t) && tunnelIsEnabledForLine(t, line) &&
-                                   ! lineCanStartWork(line, t) && tunnelNeighborIsAttached(t, line, false) &&
-                                   tunnelNeighborIsAttached(t, line, true);
-}
-
-static void fixtureInit(tunnel_t *t, line_t *line)
-{
-    if (line->is_packet_line)
     {
-        tunnelNextUpstreamInit(t, line);
+        // This terminal has no producer or next hop. The chain keeps the packet line.
+        ++snapshot.packet_finishes;
         return;
     }
-    snapshot.line_state_offset = (size_t) ((uintptr_t) lineGetState(line, t) - (uintptr_t) line);
-    tunnelBlockUpstreamPayload(t, line);
-    tunnelSelectUpstreamInit(t, line, t->next);
-    tunnelUnblockUpstreamPayload(t, line);
-    tunnelMakeTransparent(t, line, fixtureCleanup);
+    ++snapshot.normal_finishes;
+    snapshot.finish_retiring = fixtureRetiring(t, line);
+}
+
+static void fixtureCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    snapshot.cleanup_retiring = fixtureRetiring(t, line);
+    if (reason == kLineCleanupAbort)
+        ++snapshot.abort_cleanups;
+    else if (reason == kLineCleanupNormal)
+        ++snapshot.normal_cleanups;
 }
 
 static void fixturePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -195,6 +197,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     memset(t, 0, allocation_size);
 
     t->lstate_size      = kTunnelLineStateAlignment;
+    t->onLineCleanup    = fixtureCleanup;
     t->fnInitU          = fixtureInit;
     t->fnInitD          = fixtureFlow;
     t->fnPayloadU       = fixturePayload;

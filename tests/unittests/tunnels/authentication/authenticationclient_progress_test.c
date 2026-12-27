@@ -9,6 +9,7 @@
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
+#include "wloop_internal.h"
 #include <pthread.h>
 
 static bool    allow_controller_shutdown;
@@ -127,7 +128,7 @@ static void init(tunnel_t *t, line_t *l)
     ++depth;
     maximum_depth = max(maximum_depth, depth);
     if (fail_init)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     else if (establish)
         tunnelPrevDownstreamEst(t, l);
     else if (pause_init)
@@ -167,7 +168,7 @@ static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     lineReuseBuffer(l, b);
     if (finish_payload)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 static void other(void *worker, void *a, void *b, void *c)
 {
@@ -202,6 +203,7 @@ static authenticationclient_tstate_t *setup(void)
     client           = tunnelCreate(NULL, sizeof(authenticationclient_tstate_t), sizeof(authenticationclient_lstate_t));
     transport        = tunnelCreate(NULL, 0, 0);
     twfRequire(client != NULL && transport != NULL, "tunnel creation failed");
+    client->onLineCleanup = authenticationclientReleaseControlLine;
     client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
     client->fnEstD        = authenticationclientTunnelDownstreamEst;
     client->fnPauseD      = authenticationclientTunnelDownstreamPause;
@@ -373,8 +375,13 @@ static void testControlLineWake(void)
         twfRequire(wloopPostEvent(env.loop, &ev) && wloopProcessEvents(env.loop, 0) >= 0,
                    "control-line wake did not run");
         twfAdapterYieldFinish(&pending);
-        twfRequire(! sends && ! ts->request_timer && ! ts->pending_count,
-                   "worker yield started a request before Init feedback");
+        if (establish)
+            twfRequire(! ts->connected && ! sends && ts->request_timer && ts->pending_count == 1 &&
+                           tunnelPayloadPending(ts->control_line, true),
+                       "pending Est delayed Authenticate submission or its request deadline");
+        else
+            twfRequire(! sends && ! ts->request_timer && ! ts->pending_count,
+                       "pending refusal or Pause admitted a control request");
         pump(0);
         if (fail_init)
             twfRequire(! ts->control_line && ts->reconnect_timer && ! sends && ! ts->request_timer,
@@ -393,6 +400,36 @@ static void testControlLineWake(void)
         }
         teardown();
     }
+}
+
+static void testControlGenerationReplacement(void)
+{
+    authenticationclient_tstate_t *ts = setup();
+    twf_adapter_yield_t            pending;
+    twfAdapterYieldStart(&pending, 1);
+    ts->reconnect_interval_ms = 0;
+    pause_init                = true;
+    authenticationclientOpenControlLine(client);
+    line_t *old = ts->control_line;
+    twfRequire(old && lineRunnableEventCount(old) && tunnelFeedbackPending(&ts->control_writes) &&
+                   ! ts->write_admitted && ! sends,
+               "missing old control pressure decision");
+    lineRef(old);
+    tunnelFailLine(transport, old);
+    twfRequire(! lineIsAlive(old) && ! ts->control_line && ! tunnelFeedbackPending(&ts->control_writes) &&
+                   ts->reconnect_work_pending,
+               "Abort retained control generation or its wake");
+    pump(0);
+    twfAdapterYieldFinish(&pending);
+    twfRequire(ts->control_line && ts->control_line != old && ts->write_paused && ! sends && ! ts->request_timer &&
+                   ! ts->pending_count,
+               "stale control decision authorized a replacement");
+    tunnelPrevDownstreamResume(transport, ts->control_line);
+    twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
+                   last_type == kAuthenticationClientRequestTypeAuthenticate,
+               "new control generation did not authenticate exactly once");
+    twfReleaseObservedLine(old);
+    teardown();
 }
 
 static void testRetryProgress(void)
@@ -493,6 +530,36 @@ static void testDeadlinesAndMalformed(void)
         twfRequire(inits == 2, "malformed response retry needed ping");
         teardown();
     }
+}
+
+static void requestPull(void *context)
+{
+    authenticationclientRequestPull(context);
+}
+
+static void testExpiredControlLine(void)
+{
+    authenticationclient_tstate_t *ts = setup();
+    openAuthenticated(ts);
+    ts->pull_requested = ts->pull_required = false;
+    ts->request_timeout_ms                 = 0;
+    twfRequire(authenticationclientSendPing(client), "could not start a control request");
+    line_t *line = ts->control_line;
+    tunnelBlockDownstreamPayload(client, line);
+    reply(25, last_id, true);
+    tunnelCloseFrom(transport, line);
+    twfRequire(ts->control_line == line && line->close_item && lineCanStartWork(line, client) && ts->pending_count == 1,
+               "expected control Finish behind a blocked reply");
+
+    /* Worker 0 receives independent pull demand before the idle sweep.
+     * No request may reserve a correlation on the expired generation. */
+    const uint32_t next = ts->next_correlation_id;
+    atomicStoreU64(&clock_us, line->close_deadline_ms * 1000U);
+    wloopInvokeNormalCallback(env.loop, requestPull, client);
+    twfRequire(ts->next_correlation_id == next && sends == 1 && ts->control_line == NULL && ! ts->pending_count &&
+                   ts->reconnect_timer,
+               "late pull consumed a correlation or skipped transport-loss cleanup");
+    teardown();
 }
 
 static void testPausedProgress(void)
@@ -1010,8 +1077,10 @@ int main(void)
     testAdmissionClosesBeforeNodeQuiesce();
     testForeignReconnectRefusal();
     testControlLineWake();
+    testControlGenerationReplacement();
     testRetryProgress();
     testDeadlinesAndMalformed();
+    testExpiredControlLine();
     testPausedProgress();
     testPendingCapacityProgress();
     testRefusalClassificationAndDiagnostics();

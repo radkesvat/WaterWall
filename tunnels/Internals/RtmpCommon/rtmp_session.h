@@ -34,13 +34,15 @@ bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progres
 /* Encode one already accepted block without parsing new carrier input. */
 bool rtmpSessionEncodeNext(rtmp_session_t *session, uint32_t elapsed_ms);
 /* Terminal receive-only step over already queued carrier bytes. Discards
- * protocol replies and never encodes application output. The caller must
- * reject new input, drain decoded output, then destroy the session. */
+ * protocol replies and never encodes application output. Reject new input,
+ * drain decoded output between steps, then destroy the session. A partial
+ * data message fails the final step once input is exhausted. */
 bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress);
 
 bool   rtmpSessionPublishPending(const rtmp_session_t *session);
 bool   rtmpSessionIsActive(const rtmp_session_t *session);
 bool   rtmpSessionPeerClosed(const rtmp_session_t *session);
+void   rtmpSessionDiscardDecoded(rtmp_session_t *session);
 bool   rtmpSessionHasTxTail(const rtmp_session_t *session);
 bool   rtmpSessionNeedsSendCredit(const rtmp_session_t *session);
 size_t rtmpSessionPendingRx(const rtmp_session_t *session);

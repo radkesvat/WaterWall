@@ -93,6 +93,7 @@ tunnel_t *usercontrollerTunnelCreate(node_t *node)
     usercontroller_tstate_t *ts       = tunnelGetState(t);
     const cJSON             *settings = node->node_settings_json;
 
+    t->onLineCleanup = usercontrollerLinestateDestroy;
     t->fnInitU    = &usercontrollerTunnelUpstreamInit;
     t->fnEstU     = &usercontrollerTunnelUpstreamEst;
     t->fnFinishU  = &usercontrollerTunnelUpstreamFinish;

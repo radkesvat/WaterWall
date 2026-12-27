@@ -239,7 +239,6 @@ static void finish(tunnel_t *t, line_t *l)
     {
         require(lineIsAlive(l) && ! lineTunnelIsAttached(l, fixture->expected_receiver),
                 "borrower outlived its line or saw a live sender");
-        tunnelPrevDownstreamFinish(t, l);
     }
 }
 
@@ -250,30 +249,30 @@ static void finishOwner(tunnel_t *t, line_t *l)
 }
 
 /* Place the Finish past the turn boundary using real reverse notifications.
- * The previous borrower forwards once in its own callback. */
+ * Est stays ordered when the branch seals the edge. Pending pressure is withdrawn. */
 static void closeBranch(tunnel_t *t, line_t *l)
 {
     if (fixture->owner != NULL)
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-            tunnelPrevDownstreamPause(t, l);
-    tunnelCloseFrom(t, l, NULL);
+            tunnelPrevDownstreamEst(t, l);
+    tunnelCloseFrom(t, l);
 }
 
 static void completeDelayedFinish(router_fixture_t *f, unsigned earlier_inputs)
 {
     // The branch closed before input submitted during Init, Pause or the
-    // first write could return to the selector. Each still takes a FIFO turn.
+    // first write could return to the selector. Each still takes a dispatch turn.
     require(lineIsAlive(f->line) && lineTunnelIsAttached(f->line, f->router) &&
                 ! lineTunnelIsAttached(f->line, f->expected_receiver) && f->finishes == 0 &&
-                f->downstream_pauses == kTunnelDispatchQuantum - earlier_inputs &&
+                f->downstream_ests == kTunnelDispatchQuantum - earlier_inputs &&
                 lineRunnableEventCount(f->line) == 1 + earlier_inputs,
             "a queued Finish retired the wrong participants before its turn");
     wloop_t *loop = getWorkerLoop(0);
     atomicStoreRelaxed(&loop->status, WLOOP_STATUS_RUNNING);
     require(wloopProcessEvents(loop, 0) >= 0, "could not run the pending Finish");
     atomicStoreRelaxed(&loop->status, WLOOP_STATUS_STOP);
-    require(f->downstream_pauses == kTunnelDispatchQuantum && ! lineIsAlive(f->line) && f->owner_finishes == 1,
-            "delayed Finish lost pressure or missed the owner");
+    require(f->downstream_ests == kTunnelDispatchQuantum && ! lineIsAlive(f->line) && f->owner_finishes == 1,
+            "delayed Finish lost Est or missed the owner");
 }
 
 static void init(tunnel_t *t, line_t *l)
@@ -471,7 +470,7 @@ static void setup(router_fixture_t *f, bool sniffrouter, bool target, bool sniff
 static void teardown(router_fixture_t *f)
 {
     if (lineIsAlive(f->line))
-        tunnelCloseFrom(f->owner != NULL ? f->owner : f->prev, f->line, NULL);
+        tunnelCloseFrom(f->owner != NULL ? f->owner : f->prev, f->line);
     twfReleaseObservedLine(f->line);
     twfChainDestroy(f->chain);
     if (f->owner != NULL)
@@ -1125,7 +1124,7 @@ static void testClose(bool sniffrouter, bool splice, unsigned mode)
     expect(&f, request, sizeof(request) - 1, false, NULL);
     tunnelUpstreamPayload(f.router, f.line, buf);
     if (mode == 0)
-        tunnelCloseFrom(f.prev, f.line, NULL);
+        tunnelCloseFrom(f.prev, f.line);
     require(! lineIsAlive(f.line), "Finish did not reach line owner");
     require(atomic_load(&disposed) == 1, "input buffer was not disposed exactly once on close");
     require(f.payloads == (mode == 2 ? 1U : 0U), "payload escaped a closed route");
@@ -1372,17 +1371,41 @@ static void testSniffDeadlineCancellation(void)
     }
 }
 
+static bool refuse_deadline;
+wtimer_t   *__real_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms);
+wtimer_t   *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms);
+wtimer_t   *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms)
+{
+    if (refuse_deadline)
+    {
+        refuse_deadline = false;
+        return NULL;
+    }
+    return __real_wtimerAddDeadline(loop, cb, delay_ms);
+}
+
 static void testSniffDeadlineRefusal(void)
 {
-    testCaseSet("classification timer refusal during quiescence");
+    testCaseSet("classification timer refusal during admission");
     router_fixture_t f;
     setupBeforeInit(&f, true, true, true, false);
     sniffrouter_tstate_t *ts = tunnelGetState(f.router);
     ts->sniff_timeout_ms     = 1000;
     tunnelUpstreamInit(f.router, f.line);
+    refuse_deadline = true;
+    tunnelUpstreamPayload(f.router, f.line, payload("G", 1, false, 0));
+    require(! refuse_deadline && ! lineIsAlive(f.line) && f.inits == 0 && f.finishes == 1,
+            "refused deadline left line waiting");
+    teardown(&f);
+
+    testCaseSet("quiescence prevents classification before timer admission");
+    setupBeforeInit(&f, true, true, true, false);
+    tunnelUpstreamInit(f.router, f.line);
     wloopBeginQuiesce(getWorkerLoop(0));
     tunnelUpstreamPayload(f.router, f.line, payload("G", 1, false, 0));
-    require(! lineIsAlive(f.line) && f.inits == 0 && f.finishes == 1, "refused deadline left line waiting");
+    require(lineIsAlive(f.line) && ! f.inits && ! f.finishes, "quiescence admitted classification");
+    tunnelCloseFrom(f.prev, f.line);
+    require(! lineIsAlive(f.line) && f.line->aborting && ! f.finishes, "shutdown retained a router slot");
     teardown(&f);
 }
 
@@ -1489,7 +1512,7 @@ static void testUdpRetentionLimits(void)
             uint8_t        bytes[2048];
             const uint32_t length = readQuicDatagram("02_split_inside_host_part1.bin", bytes, sizeof(bytes));
             tunnelUpstreamPayload(f.router, f.line, payload(bytes, length, false, 0));
-            tunnelCloseFrom(f.prev, f.line, NULL);
+            tunnelCloseFrom(f.prev, f.line);
         }
         require(! lineIsAlive(line) && f.inits == 0 && f.payloads == 0,
                 "pending UDP retention did not settle without initializing a branch");

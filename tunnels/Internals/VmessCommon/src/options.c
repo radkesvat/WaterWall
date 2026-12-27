@@ -3,7 +3,11 @@
 #include <openssl/evp.h>
 
 #if (defined(__i386__) || defined(__x86_64__)) && (defined(__GNUC__) || defined(__clang__))
+/* wplatform.h may already include this header. MinGW GCC 10 defines
+ * its inline functions again on a second inclusion. */
+#ifndef __cpuid
 #include <cpuid.h>
+#endif
 #elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
 #include <intrin.h>
 #endif

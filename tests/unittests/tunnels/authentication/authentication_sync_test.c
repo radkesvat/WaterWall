@@ -7,6 +7,7 @@
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
+#include "tunnel_dispatch.h"
 #include "wevent.h"
 #include "wloop_internal.h"
 #include <math.h>
@@ -108,12 +109,7 @@ static void disconnect(unsigned i)
     line_t *l = state(i)->control_line;
     if (l == NULL)
         return;
-    tunnelCloseFrom(transport, l, NULL);
-}
-static void serverFinished(tunnel_t *t, line_t *l)
-{
-    if (owner(l) >= 0)
-        tunnelPrevDownstreamFinish(t, l);
+    tunnelCloseFrom(transport, l);
 }
 static void established(tunnel_t *t, line_t *l)
 {
@@ -469,6 +465,7 @@ static void setup(unsigned users)
     captured_batch                           = NULL;
     captured_sequence                        = 0;
     GSTATE.flag_initialized                  = true;
+    GSTATE.line_close_timeout_ms             = 600000;
     GSTATE.workers_count                     = 2;
     GSTATE.workers                           = workers;
     GSTATE.shortcut_buffer_pools             = pools;
@@ -504,7 +501,6 @@ static void setup(unsigned users)
     transport->fnPayloadU      = input;
     transport->fnPayloadD      = output;
     transport->fnEstD          = established;
-    transport->fnFinishD       = serverFinished;
     in_server                  = true;
     server                     = authTestPeerCreate();
     in_server                  = false;
@@ -526,6 +522,7 @@ static void startWithMultiplier(unsigned i, uint32_t multiplier)
     clients[i]                        = t;
     t->fnPauseD                       = authenticationclientTunnelDownstreamPause;
     t->fnResumeD                      = authenticationclientTunnelDownstreamResume;
+    t->onLineCleanup                  = authenticationclientReleaseControlLine;
     t->fnFinishD                      = authenticationclientTunnelDownstreamFinish;
     t->fnEstD                         = authenticationclientTunnelDownstreamEst;
     t->fnPayloadD                     = authenticationclientTunnelDownstreamPayload;
@@ -584,6 +581,9 @@ static void teardown(void)
     for (wid_t i = 0; i < 2; ++i)
     {
         testWorkerBindWID(i);
+
+        tunnelDispatchQuiesce(&workers[i]);
+        tunnelDispatchDrain(&workers[i]);
         workerMessagesDestroy(&workers[i]);
         wloopDestroy(&loops[i]);
         mutexDestroy(&workers[i].control_mutex);
@@ -936,7 +936,7 @@ static void testStaleFullObjectRejected(void)
     cJSON_free(after);
     cJSON_free(request);
     cJSON_Delete(stale);
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 static uint64_t jsonUnsigned(const cJSON *object, const char *key)
@@ -1080,7 +1080,7 @@ static void testApiProtocolPatchOrdering(void)
     require(authTestPeerStats(server, 42).traffic.u == 110 && authTestPeerFirstUse(server) == first_use &&
                 sequence == 1 && authTestPeerSequence(server, 0) == sequence,
             "statistics-only edit-token reuse changed newer usage or producer accounting");
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 
@@ -1181,7 +1181,7 @@ static void testApiProtocolCreationOrdering(void)
                 authTestPeerStats(server, 42).traffic.u == 110 && authTestPeerFirstUse(server) == first_use,
             "stats-only work prevented creation or creation changed producer accounting");
     cJSON_Delete(ack);
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 
@@ -1277,7 +1277,7 @@ static void testConfigRevisionExhaustion(void)
                 "protocol add mutated accounts or revision after exhaustion");
         cJSON_free(before);
         cJSON_free(after);
-        tunnelCloseFrom(transport, line, NULL);
+        tunnelCloseFrom(transport, line);
         teardown();
     }
 }
@@ -1706,7 +1706,7 @@ static void testConfigPatches(void)
     authTestPeerPermissions(server, 0, false, true);
     expectPatch(line, token, "{\"id\":42,\"name\":\"denied\"}", false);
     require(stringCompare(raw_body[0], "user-write-not-allowed") == 0, "stats permission permitted configuration edit");
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 
@@ -1762,7 +1762,7 @@ static void testEditDuringAccounting(void)
             "patch refresh lost identity, creation metadata or active state");
     usersReleaseConnectionByIdentifier(state(0)->users, 42, &ip);
     require(user->runtime.active_cons_out == 0, "post-refresh reservation did not release");
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 
@@ -1896,7 +1896,7 @@ static void testStrictTrafficBatches(void)
     cJSON_Delete(reported);
     cJSON_free(before);
     cJSON_free(after);
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
 }
 
@@ -1985,7 +1985,7 @@ static void *concurrentBatches(void *argument)
         rawBatch(context->line, context->token, text);
         require(raw_response[context->wid] == 0, "concurrent real batch failed");
     }
-    tunnelCloseFrom(transport, context->line, NULL);
+    tunnelCloseFrom(transport, context->line);
     testWorkerUnbindWID();
     return NULL;
 }
@@ -2066,7 +2066,7 @@ static void testConcurrentAndSubsets(void)
              epoch);
     rawBatch(other, token, text);
     require(raw_response[0] == 0, "other producer contribution");
-    tunnelCloseFrom(transport, other, NULL);
+    tunnelCloseFrom(transport, other);
     deliverHeldRequest();
     require(usersLookupByIdentifier(state(0)->users, 42)->client_time.observation_acked &&
                 ! usersLookupByIdentifier(state(0)->users, 42 + 4096)->client_time.observation_acked,
@@ -2478,7 +2478,7 @@ static void testFreshEpochFailurePreservesSession(void)
             "epoch creation failure replaced a session, epoch or accounting checkpoint");
     cJSON_free(before);
     cJSON_free(after);
-    tunnelCloseFrom(transport, line, NULL);
+    tunnelCloseFrom(transport, line);
     teardown();
     testCaseSet("authentication sync loss and continuity");
 }
@@ -2576,7 +2576,7 @@ static void setupSaturatedCatchup(uint64_t other_download)
              other_download);
     rawBatch(other, token, text);
     require(raw_response[0] == 0, "saturating other producer report");
-    tunnelCloseFrom(transport, other, NULL);
+    tunnelCloseFrom(transport, other);
     /* A normal pull between capture and its scheduled batch rebases both
      * visible counters to MAX; the captured relative debt must still settle. */
     authenticationclientRequestPull(clients[0]);
@@ -2893,20 +2893,33 @@ void authTestControllerUpdateUser(tunnel_t *auth, const user_update_t *update)
     rwlockReadUnlock(&ts->users_lock);
 }
 
+void authTestControllerCheckReleased(tunnel_t *auth)
+{
+    /* Sample the fixture after all transfer callbacks have settled. */
+    const authenticationclient_tstate_t *ts   = tunnelGetState(auth);
+    const user_t                        *user = usersLookupByIdentifier(ts->users, 42);
+    require(user && ! user->runtime.active_cons_out && ! user->runtime.ip_usage_count &&
+                ! user->runtime.unknown_sources && ! user->runtime.bandwidth_waiter_count &&
+                ! user->runtime.queued_cost.bytes && ! user->runtime.queued_cost.charge &&
+                ! ts->bandwidth_ticket_count && ! ts->bandwidth_queued_cost.bytes && ! ts->bandwidth_queued_cost.charge,
+            "controller leaked a connection, IP, bandwidth turn or retained charge");
+}
+
 #if defined(AUTHENTICATION_SYNC_HAVE_CONTROLLER)
 static void testControllerBandwidth(void)
 {
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+    setup(1);
+    globalstateUpdateAllocationPadding(32); // Reserve the chunk prefix before warming either worker pool.
+    start(0);
+    disconnect(0);
+    authTestControllerUploadCases(clients[0], pump);
+    teardown();
+#endif
     setup(1);
     start(0);
     disconnect(0);
     authTestControllerBandwidthCases(clients[0], pump);
-    teardown();
-    // Closing owner-loop admission and draining dispatch are independent
-    // shutdown boundaries. Each case needs its own live worker.
-    setup(1);
-    start(0);
-    disconnect(0);
-    authTestControllerContinuationRefused(clients[0]);
     teardown();
     const uint32_t multipliers[] = {500, 2000};
     for (size_t i = 0; i < sizeof(multipliers) / sizeof(multipliers[0]); ++i)
@@ -2919,11 +2932,43 @@ static void testControllerBandwidth(void)
     }
 }
 
+static void testControllerClosingDeadline(void)
+{
+    setup(1);
+    start(0);
+    disconnect(0);
+    tunnel_t *controller = authTestControllerCreate(clients[0]);
+    line_t   *closing = authTestControllerOpen(controller), *other = authTestControllerOpen(controller);
+    tunnelBlockUpstreamPayload(controller, closing);
+    authTestControllerPayload(controller, closing);
+    tunnelCloseFrom(controller->prev, closing);
+    require(closing->close_item && lineCanStartWork(closing, controller) && lineIsAlive(other),
+            "expected one closing controller line and one active sibling");
+
+    /* A policy sweep can reach the line before the closing table does.
+     * The account itself is still eligible on both connections. */
+    atomicStoreU64(&now_us, closing->close_deadline_ms * 1000U);
+    wloopEnterOperation();
+    authTestControllerSweep(controller);
+    wloopLeaveOperation(loops[0]);
+    require(closing->aborting && ! lineIsAlive(closing) && lineCanStartWork(other, controller) &&
+                usersLookupByIdentifier(state(0)->users, 42)->runtime.active_cons_out == 1,
+            "controller sweep missed a closing deadline or retired a live sibling");
+    tunnelCloseFrom(controller->prev, other);
+    twfReleaseObservedLine(other);
+    twfReleaseObservedLine(closing);
+    authTestControllerDestroy(controller);
+    teardown();
+}
+
 static void testOfflineControllerExpiry(void)
 {
     for (unsigned idle = 0; idle < 3; ++idle)
     {
         setup(1);
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+        globalstateUpdateAllocationPadding(32);
+#endif
         user_update_t update = {.mask                                 = kUserUpdateTimeInfo | kUserUpdateLimit,
                                 .timeinfo.expire_after_first_usage_ms = 100,
                                 .limit.bandwidth.u                    = idle == 2 ? 1 : 0};
@@ -2933,6 +2978,10 @@ static void testOfflineControllerExpiry(void)
         line_t   *line       = authTestControllerOpen(controller);
         require(lineIsAlive(line), "controller did not admit loaded account");
         disconnect(0);
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+        if (idle == 1)
+            authTestControllerHoldUpload(clients[0], false);
+#endif
         if (idle == 2)
             tunnelDownstreamPause(controller, line);
         authTestControllerPayload(controller, line);
@@ -2944,6 +2993,13 @@ static void testOfflineControllerExpiry(void)
         else
             authTestControllerPayload(controller, line);
         require(! lineIsAlive(line), "offline controller payload/sweep ignored local expiry");
+#if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
+        if (idle == 1)
+        {
+            authTestControllerCheckUploadCutoff(true);
+            authTestControllerEndUpload();
+        }
+#endif
         require(usersLookupByIdentifier(state(0)->users, 42)->runtime.active_cons_out == 0,
                 "expiry failed to release reservation");
         lineUnref(line);
@@ -4376,6 +4432,7 @@ int main(void)
     testSharedBandwidthReservations();
     testOfflineFirstUseDeadline();
 #if defined(AUTHENTICATION_SYNC_HAVE_CONTROLLER)
+    testControllerClosingDeadline();
     testOfflineControllerExpiry();
     testControllerBandwidth();
 #endif

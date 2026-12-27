@@ -37,10 +37,9 @@ WW_EXPORT void usercontrollerSetPayloadModeResolver(tunnel_t *controller, tunnel
  *   - admitted                            -> line becomes managed + sweep-tracked, returns kUserAdmissionOk
  *   - rejected (disabled/expired/limited) -> the matching kUserAdmission* code; line stays UNMANAGED
  *
- * On any non-OK result the line is left untouched and unmanaged: this function
- * never sends a finish and never destroys line state. The caller owns the
- * rejection and must close/drop the line itself; it must not treat a non-OK line
- * as admitted. A non-OK call reserves nothing, so it is safe to retry later.
+ * A non-OK call makes no new reservation. The caller handles rejection of a
+ * live line. A retiring or expired line returns kUserAdmissionInvalid. On
+ * expiry the dispatcher requests Abort and owns cleanup.
  *
  * Must be called on the line's owner worker (`lineIsOnCurrentWorker(l)`), and
  * only on a line that has traversed this UserController instance (so its

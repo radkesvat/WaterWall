@@ -61,6 +61,8 @@ bool authenticationclientSendGetAllUsers(tunnel_t *t)
     mutexLock(&ts->control_mutex);
     ts->pull_requested = true;
     mutexUnlock(&ts->control_mutex);
+    if (! authenticationclientAdmitControlWork(t))
+        return false;
     const bool sent = startRequestedPull(t);
     if (! sent)
         authenticationclientScheduleSyncProgress(t);
@@ -161,7 +163,7 @@ bool authenticationclientSendPushUserStats(tunnel_t *t)
     mutexLock(&ts->control_mutex);
     ts->push_requested = true;
     mutexUnlock(&ts->control_mutex);
-    return driveSync(t);
+    return authenticationclientAdmitControlWork(t) && driveSync(t);
 }
 
 void authenticationclientPingTimerCallback(wtimer_t *timer)

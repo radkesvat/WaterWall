@@ -314,6 +314,7 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = testerclientCleanup;
     t->fnInitU    = &testerclientTunnelUpstreamInit;
     t->fnFinishU  = &testerclientTunnelUpstreamFinish;
     t->fnPayloadU = &testerclientTunnelUpstreamPayload;

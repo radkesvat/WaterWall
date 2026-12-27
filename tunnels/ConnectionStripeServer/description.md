@@ -75,8 +75,9 @@ booleans, fractions or null. If `settings` is supplied, it must be an object.
 
 Unknown or repeated setting names reject startup. Timeouts use a worker-local
 one-second expiry sweep, so small millisecond values do not provide precise
-subsecond closure. The drain deadline starts at the first local Finish or peer
-CLOSE and is not extended by later progress.
+subsecond closure. The earlier of local Finish submission and peer
+CLOSE sets the drain deadline. Waiting behind input uses part of that
+allowance. Later progress cannot extend it.
 
 The client selects each group's count with `connections`; the server validates
 that it does not exceed `max-connections`. Local receive windows may differ.
@@ -194,9 +195,10 @@ Finish closes the application line as a whole; there is no separate TCP
 half-close API. CLOSE identifies the final byte and record counts. Its
 acknowledgment follows in-order consumption of all preceding records, even if
 CLOSE arrives first on another member.
-The detached application line is not used again while the protocol drains.
-Incoming reverse data after local Finish is consumed and discarded because that
-application has already ended. A drain deadline bounds that work. Unexpected
+Once the service closes, Stripe consumes incoming data in order and returns
+credit without calling the service, even while a final service write is
+waiting. A temporarily paused service still receives its data after Resume.
+A drain deadline bounds that work. Unexpected
 loss of any member aborts the whole session; group members do not retransmit
 each other's lost data.
 

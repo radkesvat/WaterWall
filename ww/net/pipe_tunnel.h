@@ -42,6 +42,18 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  */
 bool pipeTo(tunnel_t *t, line_t *l, wid_t wid_to);
 
+/* For a shared owner reserving demand before migration. On refusal
+ * the caller still owns it. After publication the receiving worker
+ * returns it during wrapper cleanup unless the child's Init assumed
+ * ownership with pipeClaimReservation(). */
+typedef void (*PipeReleaseReservationFn)(tunnel_t *child, wid_t wid);
+bool pipeToWithReservation(tunnel_t *child, line_t *line, wid_t wid_to, PipeReleaseReservationFn release);
+void pipeClaimReservation(tunnel_t *child, line_t *line);
+
+/* Can a new assignment use the selected return edge through this
+ * wrapper? A companion also checks the sending worker's published end. */
+bool pipeCanReply(tunnel_t *child, line_t *line);
+
 /** A companion can serve local traffic, but cannot be piped a second time.
  * Called by the wrapped child on the line's worker. */
 bool pipeIsCompanion(tunnel_t *child, line_t *line);

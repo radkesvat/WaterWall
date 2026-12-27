@@ -3,6 +3,7 @@
  * with the range barrier; all production callbacks and cleanup paths run. */
 #include "devices/device_flow_affinity.h"
 #include "wireguard_server_fixture.h"
+#include "wloop_internal.h"
 
 typedef struct held_s
 {
@@ -15,6 +16,7 @@ static held_t   held[16];
 static unsigned held_count, retirement_message;
 static bool     hold_jobs, submitting_retirement;
 static line_t  *published_retiring_flow;
+static unsigned flow_cleanups;
 
 void __real_ptcRetireSourceRange(tunnel_t *, const ip_addr_t *, const ip_addr_t *, wid_t, ptc_retire_complete_fn,
                                  void *);
@@ -38,13 +40,18 @@ static bool holdMessage(wid_t wid, WorkerMessageCallback run, WorkerMessageClean
     held[held_count++] = (held_t) {.wid = wid, .run = run, .cancel = cancel, .args = {a, b, c}};
     return true;
 }
+static void runMessage(void *userdata)
+{
+    held_t *job = userdata;
+    job->run(&wg_fixture->env.workers[job->wid], job->args[0], job->args[1], job->args[2]);
+}
 static void releaseMessage(unsigned i)
 {
     held_t job = held[i];
     twfRequire(job.run != NULL, "message settled twice");
     held[i].run          = NULL;
     const wid_t previous = tosSetCurrentWorker(job.wid);
-    job.run(&wg_fixture->env.workers[job.wid], job.args[0], job.args[1], job.args[2]);
+    wloopInvokeNormalCallback(wg_fixture->env.loops[job.wid], runMessage, &job);
     discard tosSetCurrentWorker(previous);
 }
 static void insertAccount(users_t *users, uint64_t id, const char *password, const char *range, const char *name,
@@ -144,11 +151,12 @@ static unsigned owned(wg_server_fixture_t *f, wid_t wid, const char *address)
             ++count;
     return count;
 }
-static void observeRetiredFlowFinish(tunnel_t *t, line_t *line)
+static void observeRetiredFlow(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
+    discard t;
     twfRequire(line == published_retiring_flow && lineIsOnCurrentWorker(line) && lineIsAlive(line),
                "retirement notified the wrong line or worker");
-    wgSinkFinish(t, line);
+    twfRequire(reason == kLineCleanupAbort && ! flow_cleanups++, "revocation did not force cleanup exactly once");
 }
 static void requireProtocolsEmpty(wg_server_fixture_t *f)
 {
@@ -530,7 +538,8 @@ static void scenario(wid_t workers)
     twfRequire(published_retiring_flow != NULL, "no published flow from the retiring binding");
     lineRef(published_retiring_flow);
     const unsigned finished = f.finished;
-    f.sink->fnFinishU       = observeRetiredFlowFinish;
+    flow_cleanups           = 0;
+    f.sink->onLineCleanup   = observeRetiredFlow;
     refresh(&f, 0);
     wireguardserverReconcile(f.state, false);
     twfRequire(wireguardserverBindingByEpoch(f.state, old_epoch) == binding && binding->usable,
@@ -585,7 +594,7 @@ static void scenario(wid_t workers)
     for (wid_t wid = 0; wid < workers; ++wid)
         tosPumpWorker(&f.env, wid);
     twfRequire(wireguardserverBindingByEpoch(f.state, old_epoch) == binding, "held owner acknowledgment was bypassed");
-    twfRequire(f.finished == finished, "published flow received Finish before its retirement worker ran");
+    twfRequire(f.finished == finished && ! flow_cleanups, "published flow closed before its retirement worker ran");
     f.state->receiving_generation = authenticationclientUsersGeneration(f.auth);
     user_t *rotated               = usersLookupByIdentifier(&f.users, 42);
     twfRequire(wireguardserverCandidate(f.state, rotated->wireguard_publickey) == NULL,
@@ -596,8 +605,9 @@ static void scenario(wid_t workers)
     twfRequire(wireguardserverCandidate(f.state, replacement->wireguard_publickey) == NULL,
                "replacement published before owner barrier");
     releaseMessage(retirement_message);
-    twfRequire(f.finished == finished + 1U && ! lineIsAlive(published_retiring_flow),
-               "retirement worker returned without finishing and destroying its published flow exactly once");
+    twfRequire(f.finished == finished && flow_cleanups == 1 && ! lineIsAlive(published_retiring_flow),
+               "retirement worker returned without aborting its published flow exactly once");
+    wgServerFixturePump(&f);
     wgServerFixturePump(&f);
     twfRequire(wireguardserverBindingByEpoch(f.state, old_epoch) == NULL, "completed retirement kept the old epoch");
     requireProtocolsEmpty(&f);
@@ -621,8 +631,8 @@ static void scenario(wid_t workers)
                                 stale_affinity,
                                 old_epoch);
     wgServerFixturePump(&f);
-    twfRequire(f.opened == opened && f.finished == finished + 1U && f.client_count == output_count && binding->usable &&
-                   binding->authorization.handle.user_id == 43,
+    twfRequire(f.opened == opened && f.finished == finished && flow_cleanups == 1 && f.client_count == output_count &&
+                   binding->usable && binding->authorization.handle.user_id == 43,
                "stale queued work escaped the replacement epoch");
     requireProtocolsEmpty(&f);
     discard tosSetCurrentWorker(0);
@@ -631,7 +641,7 @@ static void scenario(wid_t workers)
     twfRequire(f.opened == opened + 1 && usersLookupByIdentifier(&f.users, 43)->runtime.active_cons_out == 1,
                "fresh replacement traffic did not use current identity/reservation");
     twfRequire(usersLookupByIdentifier(&f.users, 44)->runtime.active_cons_out == 1, "unaffected reservation changed");
-    f.sink->fnFinishU = wgSinkFinish;
+    f.sink->onLineCleanup = NULL;
     lineUnref(published_retiring_flow);
     published_retiring_flow = NULL;
     wg_submit_hook = NULL;

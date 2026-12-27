@@ -14,6 +14,7 @@
 
 #include "JunkDatagramSender/structure.h"
 
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
 
@@ -131,7 +132,7 @@ static void finishFromFirstJunk(tunnel_t *next, line_t *line, sbuf_t *buf)
             tunnelNextUpstreamFinish(fixture->prev, line);
         else
         {
-            tunnelCloseFrom(next, line, NULL);
+            tunnelCloseFrom(next, line);
             twfRequire(lineTunnelIsAttached(line, fixture->junk) && ! lineTunnelIsAttached(line, next) &&
                            fixture->trace.prev_finish == 0,
                        "nested normal close retired the outer callback");
@@ -157,7 +158,7 @@ static void caseReentrantPacketFinishStopsImmediateProgress(void)
     twfRequireEqualU32(fixture.trace.next_payload, 1, "payload progress continued after re-entrant packet Finish");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "re-entrant packet Finish did not propagate toward next");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "re-entrant packet Finish reflected toward its sender");
-    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 0, "re-entrant case unexpectedly armed a timer");
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 0, "re-entrant case unexpectedly armed a timer");
     twfRequire(lineIsAlive(fixture.line), "re-entrant Finish destroyed the packet line");
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
@@ -180,7 +181,7 @@ static void casePacketFinishSuppressesDelayedJunk(void)
     twfRequireEqualU32(
         fixture.trace.next_payload, 2, "the immediate junk and original packet were not both published before Finish");
     twfRequireEqualU32(
-        (uint32_t) fixture.env.loops[0]->ntimers, 1, "the delayed junk copy did not arm its owner-worker timer");
+        twfComponentTimers(fixture.env.loops[0]), 1, "the delayed junk copy did not arm its owner-worker timer");
     twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "the delayed junk copy did not retain the packet line");
 
     tunnelPrevDownstreamFinish(fixture.next, fixture.line);
@@ -207,11 +208,11 @@ static void fixtureFinish(junk_fixture_t *fixture, bool upstream)
 {
     if (upstream)
     {
-        tunnelCloseFrom(fixture->prev, fixture->line, NULL);
+        tunnelCloseFrom(fixture->prev, fixture->line);
     }
     else
     {
-        tunnelCloseFrom(fixture->next, fixture->line, NULL);
+        tunnelCloseFrom(fixture->next, fixture->line);
     }
     twfRequireEqualU32(fixture->trace.next_finish, upstream ? 1 : 0, "Finish propagation toward next was incorrect");
     twfRequireEqualU32(fixture->trace.prev_finish, upstream ? 0 : 1, "Finish propagation toward prev was incorrect");
@@ -235,7 +236,7 @@ static void fixtureQueueBothDirections(junk_fixture_t *fixture)
 
     twfRequireEqualU32(fixture->trace.next_payload, 2, "upstream junk and application payload did not publish");
     twfRequireEqualU32(fixture->trace.prev_payload, 1, "downstream immediate junk did not publish");
-    twfRequireEqualU32((uint32_t) fixture->env.loops[0]->ntimers, 2, "both delayed directions were not armed");
+    twfRequireEqualU32(twfComponentTimers(fixture->env.loops[0]), 2, "both delayed directions were not armed");
     twfRequireEqualU32(twfLineRefCount(fixture->line), 4, "each delayed direction must hold exactly one reference");
     twfRequireEqualU32(g_twf_buffers.live_count, 2, "each delayed direction must retain exactly one buffer");
     twfRequireEqualU32(g_twf_buffers.total_acquired, 5, "unexpected active junk buffer acquisitions");
@@ -246,7 +247,7 @@ static void fixturePumpDelayed(junk_fixture_t *fixture)
 {
     wwSleepMS(20);
     tosPumpWorker(&fixture->env, 0);
-    twfRequireEqualU32((uint32_t) fixture->env.loops[0]->ntimers, 0, "delayed copies left their timers armed");
+    twfRequireEqualU32(twfComponentTimers(fixture->env.loops[0]), 0, "delayed copies left their timers armed");
 }
 
 static void caseNormalFinishSuppressesDelayedJunk(bool upstream)
@@ -319,7 +320,7 @@ static void caseReceiverCloseDuringBatch(bool delayed)
     twfRequireEqualU32(twfRecycleCount(), 4, "immediate batch and application buffer did not settle once");
     twfRequireEqualU32(twfLineRefCount(fixture.line), baseline - 1 + copies, "incorrect task reference count");
     twfRequireEqualU32(g_twf_buffers.live_count, copies, "unexpected pending duplicate count");
-    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, copies, "unexpected pending timer count");
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), copies, "unexpected pending timer count");
     if (delayed)
     {
         fixturePumpDelayed(&fixture);
@@ -417,7 +418,7 @@ static void caseDisabledTriggerPreservesOffer(void)
                    "zero triggers refused or narrowed the live offer");
         tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line));
         twfRequireEqualU32(fixture.trace.next_payload, initial_payloads + 1, "disabled node emitted junk");
-        tunnelCloseFrom(fixture.prev, line, NULL);
+        tunnelCloseFrom(fixture.prev, line);
         twfReleaseObservedLine(line);
     }
     fixtureTeardown(&fixture);

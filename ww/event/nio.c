@@ -788,7 +788,7 @@ int wioConnect(wio_t *io)
 int wioRead(wio_t *io)
 {
     wioRequireAttached(io);
-    if (io->closed || wioIsDraining(io))
+    if (io->closed || wioIsDraining(io) || (io->read_eof && (io->io_type & WIO_TYPE_SOCK_STREAM)))
         return -1;
     io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     assert(io->loop->bufpool != NULL);
@@ -866,7 +866,7 @@ int wioBackendWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr,
             // Drop-on-pressure policy: no logging here, the pressure path must
             // not amplify overload.
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
-            return 0;
+            return kWioWriteDropped;
         }
         io->error = err;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);

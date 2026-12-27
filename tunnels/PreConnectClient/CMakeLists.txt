@@ -9,7 +9,6 @@ add_library(PreConnectClient STATIC
                     common/refill.c
                     common/line_state.c
                     upstream/init.c
-                    upstream/fin.c
                     upstream/payload.c
                     upstream/pause.c
                     upstream/resume.c

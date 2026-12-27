@@ -53,3 +53,10 @@ void vmessRecordReaderInit(vmess_record_reader_t *reader, buffer_pool_t *pool, b
 vmess_record_result_t vmessRecordReaderRead(vmess_record_reader_t *reader, vmess_body_ctx_t *crypto,
                                             const vmess_record_input_t *input);
 void                  vmessRecordReaderDestroy(vmess_record_reader_t *reader);
+
+/* Check after consuming all available input. A complete length reserves
+ * the body even if the first body byte never arrives. */
+static inline bool vmessRecordReaderIncomplete(const vmess_record_reader_t *reader)
+{
+    return reader->prefix_filled != 0 || reader->body != NULL;
+}

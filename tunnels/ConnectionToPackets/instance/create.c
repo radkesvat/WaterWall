@@ -7,6 +7,7 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
+    t->onLineCleanup = ctpCleanupLine;
     t->fnInitU    = &ctpTunnelUpstreamInit;
     t->fnFinishU  = &ctpTunnelUpstreamFinish;
     t->fnPayloadU = &ctpTunnelUpstreamPayload;

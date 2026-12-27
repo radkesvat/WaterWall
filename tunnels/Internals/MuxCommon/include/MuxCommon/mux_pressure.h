@@ -40,7 +40,21 @@ typedef struct mux_pressure_child_s
     bool                 credit_blocked;
 } mux_pressure_child_t;
 
-void muxPressureQueue(mux_pressure_t *p, mux_pressure_child_t *child, const buffer_queue_t *queue);
+static inline mux_pressure_queue_t muxPressureQueue(const buffer_queue_t *queue)
+{
+    if (! queue)
+        return (mux_pressure_queue_t) {0};
+    return (mux_pressure_queue_t) {
+        bufferqueueGetLength(queue), bufferqueueGetCharge(queue), bufferqueueGetEntryCount(queue)};
+}
+
+static inline mux_pressure_queue_t muxPressureDirection(const line_t *line, bool upstream)
+{
+    const buffer_budget_cost_t usage = lineQueuedCost(line, upstream);
+    return (mux_pressure_queue_t) {usage.bytes, usage.charge, lineQueuedPayloadCount(line, upstream)};
+}
+
+void muxPressureSample(mux_pressure_t *p, mux_pressure_child_t *child, mux_pressure_queue_t sample);
 void muxPressureOutput(mux_pressure_t *p);
 void muxPressureFeedback(mux_pressure_t *p, bool added);
 /* Record staging growth and explicit cancellations. The aggregate budget
@@ -55,7 +69,7 @@ static inline void muxPressureCommit(mux_pressure_t *p, size_t bytes)
 
 void muxPressureRequest(mux_pressure_t *p, mux_pressure_child_t *child, uint64_t decoded, bool paused);
 void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t cid, uint8_t flag, uint64_t decoded,
-                      const buffer_queue_t *queue, const mux_parent_output_t *output);
+                      mux_pressure_queue_t queue, const mux_parent_output_t *output);
 void muxPressurePeer(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t cid, uint8_t flag, uint64_t committed);
 void muxPressureHandoff(mux_pressure_t *p, mux_cid_t cid);
 void muxPressureStats(const mux_pressure_t *p);

@@ -42,8 +42,8 @@ enum
     kMuxDefaultParentBufferLimit          = 512 * 1024 * 1024,
     kMuxDefaultChildBufferResumeThreshold = 512 * 1024,
     kMuxDefaultParentWriteLimit           = 512 * 1024 * 1024,
-    kMuxDefaultParentWritePauseThreshold  = kMuxDefaultParentWriteLimit / 4,
-    kMuxDefaultParentWriteResumeThreshold = 4 * 1024 * 1024,
+    kMuxDefaultParentWritePauseThreshold  = 4 * 1024 * 1024,
+    kMuxDefaultParentWriteResumeThreshold = 2 * 1024 * 1024,
 
     kMuxMinimumDetachedBufferLimit = 2 * 1024 * 1024,
     kMuxMaximumDetachedBufferLimit = 256 * 1024 * 1024,
@@ -107,9 +107,10 @@ static inline uint32_t muxRamProfileTier(uint32_t ram_profile)
 /**
  * Size both Mux protocols from the local RAM profile. Credit Mux must fit
  * the protected slots and a full first frame in the parent receive budget.
- * Derive watermarks before applying independent JSON overrides.
+ * Derive watermarks before applying independent JSON overrides. Only
+ * Reactive uses them to throttle writers. Credit validates the tuple.
  */
-static inline mux_limits_t muxGetDefaultLimits(uint32_t ram_profile)
+static inline mux_limits_t muxGetDefaultLimits(uint32_t ram_profile, bool credit)
 {
     enum
     {
@@ -133,6 +134,8 @@ static inline mux_limits_t muxGetDefaultLimits(uint32_t ram_profile)
     _Static_assert(ARRAY_SIZE(profiles) == kMuxRamProfileTierMaximum + 1, "Missing Mux profile");
     const uint32_t tier        = muxRamProfileTier(ram_profile);
     const uint32_t write_limit = profiles[tier].write;
+    const uint32_t pause       = write_limit / 4U;
+    const uint32_t resume_cap  = credit ? 4U * kMiB : kMuxDefaultParentWriteResumeThreshold;
     const uint32_t detached_children =
         kMuxMinimumDetachedChildLimit +
         (((kMuxMaximumDetachedChildLimit - kMuxMinimumDetachedChildLimit) * tier) + (kMuxRamProfileTierMaximum / 2U)) /
@@ -146,8 +149,8 @@ static inline mux_limits_t muxGetDefaultLimits(uint32_t ram_profile)
         .detached_buffer_limit         = profiles[tier].detached,
         .detached_child_limit          = detached_children,
         .child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold,
-        .parent_write_pause_threshold  = write_limit / 4U,
-        .parent_write_resume_threshold = min(write_limit / 16U, (uint32_t) kMuxDefaultParentWriteResumeThreshold),
+        .parent_write_pause_threshold  = credit ? pause : MIN_U32(pause, kMuxDefaultParentWritePauseThreshold),
+        .parent_write_resume_threshold = min(write_limit / 16U, resume_cap),
     };
 }
 

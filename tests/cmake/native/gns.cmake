@@ -67,6 +67,10 @@ if(TARGET GnsCommon)
     waterwall_add_native_executable(gns_pair_test SUPPORT
       SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/gns/gns_pair_test.c
       LIBRARIES GnsClient GnsServer GnsCommon ww)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      target_compile_definitions(gns_pair_test PRIVATE GNS_PAIR_TEST_WRAP)
+      target_link_options(gns_pair_test PRIVATE "-Wl,--wrap=getHRTimeUs")
+    endif()
     add_waterwall_unit_test(waterwall.gns_pair_unit gns_pair_test
       "unit;tunnels;gns;line;close;pressure;lifecycle" 300)
     set_property(TEST waterwall.gns_pair_unit APPEND PROPERTY

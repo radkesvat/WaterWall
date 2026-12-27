@@ -2,6 +2,7 @@
 
 #include "loggers/internal_logger.h"
 #include "splice_buffer.h"
+#include "tunnel_dispatch.h"
 #include "wloop_internal.h"
 
 /* There is one route per whole datagram, including a prepared head which
@@ -133,30 +134,66 @@ static void trafficshaperNotify(traffic_shaper_t *shaper)
                                    shaper->externally_paused || shaper->handoff || shaper->stopped);
 }
 
+static void trafficshaperDrainAdmitted(void *userdata);
+
+void trafficshaperDrain(traffic_shaper_t *shaper)
+{
+    /* Timer and loop wakes are independent. The dispatcher's
+     * decisions below have already admitted this slot. */
+    if (! shaper->stopped && tunnelDispatchAdmitCallback(shaper->line, shaper->owner))
+        trafficshaperDrainAdmitted(shaper);
+}
+
 static void trafficshaperContinue(void *userdata)
 {
     trafficshaperDrain(userdata);
 }
 
-static void trafficshaperCancelHandoff(traffic_shaper_t *shaper)
+static void trafficshaperCancelWait(tunnel_feedback_wait_t **wait)
 {
-    if (shaper->handoff)
+    if (*wait != NULL)
     {
-        tunnelCancelFeedback(shaper->handoff);
-        memoryFree(shaper->handoff);
-        shaper->handoff = NULL;
+        tunnelCancelFeedback(*wait);
+        memoryFree(*wait);
+        *wait = NULL;
     }
 }
 
 static void trafficshaperReceiverReady(void *userdata)
 {
     traffic_shaper_t *shaper = userdata;
-    trafficshaperCancelHandoff(shaper);
-    if (lineCanStartWork(shaper->line, shaper->owner))
-    {
-        trafficshaperNotify(shaper);
-        trafficshaperDrain(shaper);
-    }
+    trafficshaperCancelWait(&shaper->handoff);
+    trafficshaperNotify(shaper);
+    trafficshaperDrainAdmitted(shaper);
+}
+
+static void trafficshaperInputDrained(void *userdata)
+{
+    traffic_shaper_t *shaper = userdata;
+    trafficshaperCancelWait(&shaper->input_release);
+    /* A replayed input may have used the last credit. Its timer or next-hop
+     * wake owns that private suffix independently of this notification. */
+    if (trafficshaperPending(shaper) == 0 && shaper->timer == NULL && ! wloopDeferPending(&shaper->continuation))
+        trafficshaperDrainAdmitted(shaper);
+}
+
+static bool trafficshaperHoldInput(traffic_shaper_t *shaper)
+{
+    if (shaper->line->is_packet_line)
+        return true;
+    /* Finish can wait behind a write that needs ACKs from the producer
+     * we are about to pause. Its reader may leave before the next refill. */
+    if (! shaper->locally_paused && ! tunnelDecide(shaper->owner,
+                                                   shaper->line,
+                                                   shaper->upstream,
+                                                   kTunnelDecisionStreamReaderGone,
+                                                   false,
+                                                   &shaper->reader_gone,
+                                                   trafficshaperDrainAdmitted,
+                                                   shaper))
+        return false;
+    (shaper->upstream ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(shaper->owner, shaper->line);
+    return true;
 }
 
 void trafficshaperTimerCallback(wtimer_t *timer)
@@ -225,24 +262,32 @@ void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, 
     bufferqueueInitEmpty(&shaper->queue);
 }
 
+static bool trafficshaperReaderGone(const traffic_shaper_t *shaper)
+{
+    return shaper->mode == kTrafficShaperStream && ! shaper->line->is_packet_line &&
+           tunnelStreamReaderGone(shaper->owner, shaper->line, shaper->upstream);
+}
+
+static void trafficshaperCancelOutput(traffic_shaper_t *shaper)
+{
+    wtimerDeleteAndClear(&shaper->timer);
+    if (wloopDeferPending(&shaper->continuation))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(shaper->line)), &shaper->continuation);
+    trafficshaperCancelWait(&shaper->handoff);
+    tunnelCancelFeedback(&shaper->reader_gone);
+}
+
 void trafficshaperQuiesce(traffic_shaper_t *shaper)
 {
     shaper->stopped = true;
-    if (shaper->timer != NULL)
-    {
-        weventSetUserData(shaper->timer, NULL);
-        wtimerDelete(shaper->timer);
-        shaper->timer = NULL;
-    }
-    if (wloopDeferPending(&shaper->continuation))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(shaper->line)), &shaper->continuation);
-    trafficshaperCancelHandoff(shaper);
+    trafficshaperCancelOutput(shaper);
+    trafficshaperCancelWait(&shaper->input_release);
     trafficshaperNotify(shaper);
 }
 
 void trafficshaperDiscardPending(traffic_shaper_t *shaper)
 {
-    assert(shaper->stopped);
+    assert(shaper->stopped || trafficshaperReaderGone(shaper));
     if (shaper->candidate != NULL)
     {
         lineReuseBuffer(shaper->line, shaper->candidate);
@@ -314,11 +359,14 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
 {
     if (shaper->stopped)
         return kTrafficShaperRefused;
+    if (trafficshaperReaderGone(shaper))
+    {
+        lineReuseBuffer(shaper->line, buffer);
+        return kTrafficShaperConsumed;
+    }
     const size_t length = sbufGetLength(buffer);
-    if (! shaper->externally_paused && ! shaper->locally_paused && ! shaper->handoff &&
-        trafficshaperPending(shaper) == 0 &&
-        (shaper->line->is_packet_line ||
-         tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, buffer)))
+    if (! shaper->externally_paused && ! shaper->handoff &&
+        (! shaper->locally_paused || shaper->input_release != NULL) && trafficshaperPending(shaper) == 0)
     {
         traffic_shaper_preview_t preview = shaper->ops->preview(shaper->context, length, false);
         if (preview.reject)
@@ -392,10 +440,16 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
     /* UDP adapters drop incoming packets while paused. A datagram backlog
      * therefore relies on bounded admission, not a producer hold that would
      * discard packets before this queue fills. External pressure still applies. */
-    if (shaper->mode == kTrafficShaperStream && ! shaper->locally_paused)
+    if (shaper->mode == kTrafficShaperStream)
     {
+        if (! trafficshaperHoldInput(shaper))
+        {
+            trafficshaperClose(shaper);
+            return kTrafficShaperConsumed;
+        }
+        const bool held        = shaper->locally_paused || shaper->externally_paused;
         shaper->locally_paused = true;
-        if (! shaper->externally_paused)
+        if (! held)
             shaper->ops->pressure(shaper->context, true);
     }
     return kTrafficShaperRetained;
@@ -492,8 +546,6 @@ sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes)
              shaper->retained_cost.bytes);
         return NULL;
     }
-    if (! tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate))
-        return NULL;
     sbuf_t *buffer    = shaper->candidate;
     shaper->candidate = NULL;
     trafficshaperRelease(shaper, trafficshaperCost(shaper, buffer));
@@ -501,13 +553,60 @@ sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes)
     return buffer;
 }
 
-void trafficshaperDrain(traffic_shaper_t *shaper)
+static void trafficshaperReleaseProducer(traffic_shaper_t *shaper)
 {
-    if (shaper->stopped || shaper->handoff || ! lineCanStartWork(shaper->line, shaper->owner))
+    if (! shaper->locally_paused)
         return;
-    /* An earlier delivery can still carry a Pause or Finish in the FIFO.
-     * This applies to the empty release turn as well as a queued write. */
-    if (! tunnelDispatchCanStartBatch(shaper->line))
+    if (! shaper->line->is_packet_line)
+    {
+        /* The last release may be an independent call. Install the
+         * wait while the gate is still closed, since opening it can
+         * process the entire suffix and retire the slot. */
+        if (! shaper->input_release && tunnelReceiverPayloadPending(shaper->owner, shaper->line, shaper->upstream))
+        {
+            shaper->input_release = memoryAllocateZero(sizeof(*shaper->input_release));
+            if (! tunnelDecide(shaper->owner,
+                               shaper->line,
+                               shaper->upstream,
+                               kTunnelDecisionInputDrained,
+                               false,
+                               shaper->input_release,
+                               trafficshaperInputDrained,
+                               shaper))
+            {
+                trafficshaperClose(shaper);
+                return;
+            }
+        }
+        const bool waiting = shaper->input_release != NULL;
+        (shaper->upstream ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(shaper->owner, shaper->line);
+        if (waiting)
+            return;
+    }
+    tunnelCancelFeedback(&shaper->reader_gone);
+    shaper->locally_paused = false;
+    if (! shaper->externally_paused)
+        shaper->ops->pressure(shaper->context, false);
+}
+
+static void trafficshaperDrainAdmitted(void *userdata)
+{
+    traffic_shaper_t *shaper = userdata;
+    if (shaper->stopped)
+        return;
+    if (trafficshaperReaderGone(shaper))
+    {
+        // A timer or a writable turn can beat the close notification.
+        // Drop only private output. The usual input release below still
+        // drains in-flight arrivals and respects independent pressure.
+        trafficshaperCancelOutput(shaper);
+        trafficshaperDiscardPending(shaper);
+        trafficshaperReleaseProducer(shaper);
+        return;
+    }
+    if (shaper->handoff || (shaper->externally_paused && trafficshaperPending(shaper) != 0))
+        return;
+    if (shaper->line->is_packet_line && ! tunnelDispatchCanStartBatch(shaper->line))
     {
         if (! shaper->externally_paused && ! trafficshaperSchedule(shaper, shaper->yield_ms))
             trafficshaperClose(shaper);
@@ -516,29 +615,29 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
     // A gate can outlive runnable feedback. Keep the FIFO and local
     // hold, and yield the user's fair turn. Earlier gates on this line
     // may depend on our own progress, so wait only for the next receiver.
-    if (! shaper->line->is_packet_line && tunnelNeighborPayloadBlocked(shaper->owner, shaper->line, shaper->upstream))
+    if (! shaper->line->is_packet_line &&
+        (tunnelNeighborPayloadBlocked(shaper->owner, shaper->line, shaper->upstream) ||
+         tunnelPressurePending(shaper->owner, shaper->line, shaper->upstream)))
     {
         shaper->handoff = memoryAllocateZero(sizeof(*shaper->handoff));
         trafficshaperNotify(shaper);
-        if (! tunnelAfterNeighborGateClears(
-                shaper->owner, shaper->line, shaper->upstream, shaper->handoff, trafficshaperReceiverReady, shaper))
+        if (! tunnelDecide(shaper->owner,
+                           shaper->line,
+                           shaper->upstream,
+                           kTunnelDecisionWritable,
+                           false,
+                           shaper->handoff,
+                           trafficshaperReceiverReady,
+                           shaper))
             trafficshaperClose(shaper);
         return;
     }
     if (trafficshaperPending(shaper) == 0)
     {
         trafficshaperNotify(shaper);
-        if (shaper->locally_paused)
-        {
-            shaper->locally_paused = false;
-            if (! shaper->externally_paused)
-                shaper->ops->pressure(shaper->context, false);
-        }
+        trafficshaperReleaseProducer(shaper);
         return;
     }
-    if (shaper->externally_paused)
-        return;
-
     const sbuf_t            *head    = shaper->candidate != NULL ? shaper->candidate : bufferqueueFront(&shaper->queue);
     size_t                   length  = sbufGetLength(head);
     traffic_shaper_preview_t preview = shaper->ops->preview(shaper->context, length, true);
@@ -557,9 +656,7 @@ void trafficshaperDrain(traffic_shaper_t *shaper)
             trafficshaperClose(shaper);
         return;
     }
-    if (! trafficshaperPrepareCandidate(shaper, bytes) ||
-        (! shaper->line->is_packet_line &&
-         ! tunnelNeighborPayloadFits(shaper->owner, shaper->line, shaper->upstream, shaper->candidate)))
+    if (! trafficshaperPrepareCandidate(shaper, bytes))
     {
         trafficshaperClose(shaper);
         return;
@@ -614,7 +711,9 @@ void trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused)
             shaper->ops->pressure(shaper->context, true);
         return;
     }
-    if (trafficshaperPending(shaper) != 0 || shaper->locally_paused)
+    // A close wake can already be waiting for in-flight input to drain.
+    // A later Pause withdrawal must not rearm the obsolete writer.
+    if ((trafficshaperPending(shaper) != 0 || shaper->locally_paused) && ! trafficshaperReaderGone(shaper))
     {
         if (! trafficshaperSchedule(shaper, shaper->yield_ms))
         {

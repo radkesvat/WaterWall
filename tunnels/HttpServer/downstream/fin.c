@@ -1,123 +1,59 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-static bool waitForWireInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+/* A writer can emit END_STREAM before the final piece reaches the wire.
+ * Its retained wake will check this same obligation after settlement. */
+void httpserverProgressClose(httpserver_lstate_t *ls)
 {
-    ls->finish_dispatching = false;
-    /* Opening HEADERS and later WINDOW_UPDATE share one fixed deadline. */
-    if (ls->close_drain_timer == NULL && ! httpserverArmCloseDrain(ls))
+    if (! tunnelFinishIsDeferred(ls->tunnel, ls->line))
+        return;
+    if (ls->prev_finished)
     {
-        httpserverTransportClosePrevDirection(t, l, ls);
-        return false;
+        if (! httpReceiveHasInput(&ls->receive))
+            httpserverFinishInput(ls);
     }
-    if (! ls->receive.paused)
-        return true;
-    httpserverReadPressure(t, l, false);
-    /* Worker Stop can enter this helper outside a loop callback. Its
-     * independent wire hold protects the allocation across Resume. */
-    return lineCanStartWork(l, t);
+    else if (ls->h2_end_stream_emitted && h2OutputDelivered(&ls->h2_output))
+        tunnelCompleteFinish(ls->tunnel, ls->line);
+}
+
+static bool finishResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+{
+    if (ls->websocket_active)
+        return httpserverTransportSendWebSocketClose(t, l, ls);
+    if (ls->runtime_proto == kHttpServerRuntimeHttp1)
+    {
+        if (! ls->h1_response_headers_sent && ! httpserverTransportSendHttp1ResponseHeaders(t, l))
+            return false;
+        return httpserverTransportSendHttp1FinalChunk(t, l);
+    }
+    if (ls->runtime_proto == kHttpServerRuntimeHttp2)
+    {
+        ls->fin_sent = true;
+        if (! ls->h2_response_headers_sent)
+            return httpserverTransportSubmitHttp2ResponseHeaders(t, l, ls, true);
+        return httpserverTransportSendHttp2DataFrame(t, l, ls, NULL, true);
+    }
+    return true; // Raw upgrade.
 }
 
 void httpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->line_role == kHttpServerLineService)
-    {
-        httpserverServiceFinish(t, l);
-        return;
-    }
-    discard httpserverFinishResponse(t, l);
-}
-
-/* True only when the caller can continue draining request input. */
-bool httpserverFinishResponse(tunnel_t *t, line_t *l)
-{
-    httpserver_lstate_t *ls = lineGetState(l, t);
-    httpserver_tstate_t *ts = tunnelGetState(t);
-
     if (ls->split_role == kHttpServerSplitRoleMain)
     {
         httpserverSplitDownstreamFinish(t, l);
-        return false;
+        return;
     }
 
-    if (ls->finish_dispatching)
+    assert(ls->service_started);
+    ls->next_finished = true;
+    h2OutputDetachSource(&ls->h2_output);
+    httpserverUpdateRead(ls);
+    if (! finishResponse(t, l, ls))
     {
-        /* Wire input can observe END_STREAM during its final write and
-         * invoke this continuation before the active Finish returns. */
-        return true;
+        tunnelFailLine(t, l);
+        return;
     }
-
-    /* A control frame may advance only part of a blocked final provider. */
-    if (ls->fin_sent && ! ls->h2_end_stream_emitted && ls->close_drain_timer != NULL)
-        return true;
-
-    ls->next_finished      = true;
-    ls->finish_dispatching = true;
-    if (ls->line_role == kHttpServerLineDirect && ! ls->h1_headers_parsed)
-        goto close;
-
-    if (ls->runtime_proto == kHttpServerRuntimeHttp2)
-    {
-        httpserverStartCloseDrain(ls);
-    }
-
-    /* The backend can send a greeting and close before the client opens
-     * the request. Keep accepted bytes on the independent wire only. */
-    if (httpserverWireWaitingForRequest(ls))
-    {
-        return waitForWireInput(t, l, ls);
-    }
-
-    /* On a direct line the response writer has returned before Finish.
-     * An independent wire can still own a pending response. */
-    const bool drained = httpserverTransportFlushPendingDown(t, l, ls);
-    if (! drained)
-        goto close;
-
-    if (ts->websocket_enabled && ls->websocket_active)
-    {
-        if (! httpserverTransportSendWebSocketClose(t, l, ls))
-            goto close;
-    }
-    else if (ls->runtime_proto == kHttpServerRuntimeHttp1)
-    {
-        if (! ls->h1_response_headers_sent)
-        {
-            if (! httpserverTransportSendHttp1ResponseHeaders(t, l))
-                goto close;
-            ls->h1_response_headers_sent = true;
-        }
-
-        if (! httpserverTransportSendHttp1FinalChunk(t, l))
-            goto close;
-    }
-    else if (ls->runtime_proto == kHttpServerRuntimeHttp2)
-    {
-        if (! ls->h2_response_headers_sent)
-        {
-            if (! httpserverTransportSubmitHttp2ResponseHeaders(t, l, ls, true))
-                goto close;
-            ls->fin_sent = true;
-        }
-        else if (! ls->fin_sent)
-        {
-            ls->fin_sent = true;
-            if (! httpserverTransportSendHttp2DataFrame(t, l, ls, NULL, true))
-                goto close;
-        }
-    }
-
-    if (ls->runtime_proto == kHttpServerRuntimeHttp2 && ! ls->h2_end_stream_emitted)
-    {
-        return waitForWireInput(t, l, ls);
-    }
-
-close:
-    /* The wire is independent in HTTP/2-capable modes. A direct service
-     * Finish instead propagates once on the current borrowed line. */
-    if (ls->line != NULL)
-        httpserverTransportClosePrevDirection(t, l, ls);
-    return false;
+    if (ls->runtime_proto == kHttpServerRuntimeHttp2 &&
+        (! ls->h2_end_stream_emitted || ! h2OutputDelivered(&ls->h2_output)))
+        tunnelDeferFinish(t, l);
 }

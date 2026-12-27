@@ -125,8 +125,12 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
     while (! ls->websocket_close_received)
     {
         sbuf_t                       *payload = NULL;
-        const http_websocket_result_t result  = httpReceiveWebSocketStep(
-            &ls->receive, &ls->websocket_decoder, &ls->in_stream, ls->application_line, false, &payload);
+        const http_websocket_result_t result  = httpReceiveWebSocketStep(&ls->receive,
+                                                                        &ls->websocket_decoder,
+                                                                        &ls->in_stream,
+                                                                        httpclientDownstreamTargetLine(ls, l),
+                                                                        false,
+                                                                        &payload);
         if (result == kHttpWebSocketNeedMore || result == kHttpWebSocketYield)
             return true;
         if (result == kHttpWebSocketError)
@@ -141,7 +145,9 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
             continue;
         }
         const bool close = result == kHttpWebSocketClose;
-        const bool reply = result == kHttpWebSocketPing || (close && ! ls->websocket_close_sent);
+        /* A resumed control frame can follow wire EOF or our own Close.
+         * Neither allows another reply, even for a Ping. */
+        const bool reply = ! ls->next_finished && ! ls->websocket_close_sent && (result == kHttpWebSocketPing || close);
         if (close)
         {
             /* Publish terminal state before the reply can reenter. */
@@ -151,12 +157,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
             {
                 bufferqueueDestroy(&ls->pending_up);
                 bufferstreamEmpty(&ls->in_stream);
-                if (! httpclientBeginCloseDrain(ls))
-                {
-                    if (payload != NULL)
-                        lineReuseBuffer(l, payload);
-                    return false;
-                }
+                httpclientPeerClose(ls);
             }
         }
         if (reply)

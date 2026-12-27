@@ -44,7 +44,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (interruption == 1)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (pause_on_delivery)
@@ -147,9 +147,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment)
         twfRequire(received == length, "decoder lost stream bytes");
     }
     if (lineIsAlive(cl))
-        tunnelCloseFrom(cp, cl, NULL);
+        tunnelCloseFrom(cp, cl);
     if (lineIsAlive(sl))
-        tunnelCloseFrom(sp, sl, NULL);
+        tunnelCloseFrom(sp, sl);
     twfRequireLineStateZeroed(cl, client, "client retained state after Finish");
     twfRequireLineStateZeroed(sl, server, "server retained state after Finish");
     twfReleaseObservedLine(cl);
@@ -287,7 +287,7 @@ static void fixtureProducerPause(tunnel_t *t, line_t *l)
     if (active->action == 7)
     {
         active->action = 0;
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
 }
 static void fixtureProducerResume(tunnel_t *t, line_t *l)
@@ -301,7 +301,7 @@ static void fixtureProducerResume(tunnel_t *t, line_t *l)
     if (action == 8)
         fixtureSignal(active, true);
     if (action == 9)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 static void fixtureReceive(tunnel_t *t, line_t *l, sbuf_t *b)
 {
@@ -339,7 +339,7 @@ static void fixtureReceive(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     if (action == 4)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
     if (action == 11)
         fixtureQueuedStorage(f);
@@ -388,7 +388,7 @@ static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t la
 static void fixtureEnd(bgp_fixture_t *f)
 {
     if (lineIsAlive(f->line))
-        tunnelCloseFrom(f->prev, f->line, NULL);
+        tunnelCloseFrom(f->prev, f->line);
     twfRequireLineStateZeroed(f->line, f->t, "BGP teardown retained resources");
     twfReleaseObservedLine(f->line);
     twfChainDestroy(f->chain);
@@ -616,6 +616,18 @@ static void testDecodeFragments(void)
         twfRequire(f.length == application && f.deliveries == application,
                    "byte-at-a-time maximum frame did not deliver each available application byte");
         fixtureEnd(&f);
+        for (unsigned body = 0; body < 2; ++body)
+        {
+            twfSetCase("BGP EOF during header or after incremental body delivery");
+            fixtureBegin(&f, client, false, 8192);
+            n = makeWire(bytes, 100, ! client, 0);
+            fixtureSubmit(&f, fixtureBytes(&f, bytes, body ? n - 1 : 1, false));
+            twfRequire(f.length == (body ? 99U : 0U), "partial fixture did not establish the expected prefix");
+            tunnelCloseFrom(client ? f.next : f.prev, f.line);
+            twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! f.finishes && ! f.trace.next_finish,
+                       "truncated BGP input reached graceful completion");
+            fixtureEnd(&f);
+        }
     }
 }
 static void testDecodeAdvisoryAndFallback(void)
@@ -844,7 +856,8 @@ static void testNestedMalformed(void)
                 f.admission_mode = mode == 1 ? 0 : 1;
                 // In the third case the queued input completes the invalid header at delivery.
                 fixtureSubmit(&f, fixtureBytes(&f, bytes, mode == 2 ? first + 18 : length, false));
-                twfRequire(! lineIsAlive(f.line) && f.deliveries == 1 && f.finishes == 1,
+                twfRequire(! lineIsAlive(f.line) && f.deliveries == 1 && f.line->aborting && f.finishes == 0 &&
+                               f.trace.next_finish == 0,
                            "nested malformed head escaped or closed more than once");
                 fixtureEnd(&f);
             }
@@ -927,7 +940,8 @@ static void testNotificationReentry(void)
         sbuf_t *input = fixtureBytes(&f, "x", 1, false);
         fail_queue    = true;
         fixtureSubmit(&f, input);
-        twfRequire(! lineIsAlive(f.line) && f.finishes == 1, "receive admission failure did not close locally");
+        twfRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && f.trace.next_finish == 0,
+                   "receive admission failure did not close locally");
         fixtureEnd(&f);
     }
 }
@@ -969,7 +983,8 @@ static void testMalformed(void)
             if (kind >= 4 && kind <= 6)
                 n = 29; // Reject invalid OPEN fields before receiving optional/application bytes.
             fixtureSubmit(&f, fixtureBytes(&f, bytes, n, WW_HAVE_SPLICE));
-            twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.deliveries == 0,
+            twfRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && f.trace.next_finish == 0 &&
+                           f.deliveries == 0,
                        "malformed input escaped validation");
             fixtureEnd(&f);
         }
@@ -1036,7 +1051,8 @@ static void testOutputLimits(void)
             if (mode < 3)
                 fixtureOutputLimit(&f);
             if (mode % 3 == 2)
-                twfRequire(! lineIsAlive(f.line) && f.deliveries == 1 && f.finishes == 1 && f.trace.next_finish == 1,
+                twfRequire(! lineIsAlive(f.line) && f.deliveries == 1 && f.line->aborting && f.finishes == 0 &&
+                               f.trace.next_finish == 0,
                            "over-limit encoded batch was delivered or did not close both neighbors");
             else
             {
@@ -1062,7 +1078,8 @@ static void testAdmission(void)
         memoryZero(sbufGetMutablePtr(input), sbufGetLength(input));
         fail_queue = true;
         fixtureSubmit(&f, input);
-        twfRequire(! lineIsAlive(f.line) && f.deliveries == 0 && f.finishes == 1 && f.trace.next_finish == 1,
+        twfRequire(! lineIsAlive(f.line) && f.deliveries == 0 && f.line->aborting && f.finishes == 0 &&
+                       f.trace.next_finish == 0,
                    "BGP leaked a partial batch on an output queue refusal");
         fixtureEnd(&f);
     }

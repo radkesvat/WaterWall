@@ -13,7 +13,8 @@ void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void sniffrouterCleanup(tunnel_t *t, line_t *l)
+void sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard reason;
     sniffrouterLinestateDestroy(l, lineGetState(l, t));
 }

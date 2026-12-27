@@ -23,7 +23,7 @@ if(TARGET HalfDuplexClient)
   waterwall_line_failure_test_use_tunnel(halfduplexclient_reentrant_close_test HalfDuplexClient)
   target_link_options(halfduplexclient_reentrant_close_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=wtimerAddDeadline")
+    "-Wl,--wrap=wtimerAddDeadline" "-Wl,--wrap=getHRTimeUs")
   target_link_libraries(halfduplexclient_reentrant_close_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.halfduplexclient_reentrant_close_unit

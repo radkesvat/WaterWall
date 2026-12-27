@@ -430,6 +430,13 @@ ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *l
     {
         drain->bytes = ptcDrainTakeBytes(ls, total);
     }
+    if (! tunnelDispatchHasTime(ls->line))
+    {
+        memoryFree(drain->bytes);
+        memoryFree(drain);
+        ptcDrainBudgetRelease(ts, total);
+        return kPtcTcpDrainFailed;
+    }
 
     drain->route = ls->route_ctx;
     assert(drain->route != NULL && drain->route->engine == wwLwipEngineCurrent());
@@ -448,8 +455,7 @@ ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *l
 
     ptcDetachTcpPcbLocked(ls);
     ptcDrainInstallCallbacksLocked(drain);
-    discard ptcDrainAdvanceLocked(drain, ptcDrainNowMs());
-    return kPtcTcpDrainAdopted;
+    return ptcDrainAdvanceLocked(drain, ptcDrainNowMs()) == kPtcDrainAborted ? kPtcTcpDrainFailed : kPtcTcpDrainAdopted;
 }
 
 void ptcTcpDrainDestroyRoute(interface_route_context_t *route)

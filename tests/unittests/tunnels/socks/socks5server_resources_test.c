@@ -93,7 +93,7 @@ static void teardown(void)
     measuring = false;
     if (lineIsAlive(client))
     {
-        tunnelCloseFrom(prev, client, NULL);
+        tunnelCloseFrom(prev, client);
     }
     twfRequire(twfLineRefCount(client) == 1, "client reference leak");
     twfReleaseObservedLine(client);
@@ -231,12 +231,14 @@ static void remoteReuse(void)
     socks5server_tstate_t *ts = tunnelGetState(server);
     ts->workers_count         = 1;
     ts->worker_associations   = memoryAllocateZero(sizeof(*ts->worker_associations));
-    ts->dynamic_provider      = (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo};
+    ts->dynamic_provider =
+        (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo, .close = twfSocks5CloseEndpoint};
     socks5server_lstate_t *ls = lineGetState(client, server);
     udplistener_dynamic_endpoint_handle_t handle       = {.owner_wid = 0, .generation = 1};
     lineGetRoutingContext(client)->local_listener_port = 1080;
     socks5server_assoc_entry_t entry                   = {
                           .generation = 1, .owner_wid = 0, .dynamic_handle = handle, .assigned_port = 1080, .active = true};
+    entry.control = twfSocks5Control(prev, server, entry.dynamic_handle);
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted,
                "fixture association insert");
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);
@@ -254,6 +256,9 @@ static void remoteReuse(void)
                    "remote registry duplicated an existing backend");
         twfRequire(twfLineRefCount(client) == 3, "remote reuse changed parent reference ownership");
     }
+    tunnelCloseFrom(prev, client);
+    tunnelCloseFrom(prev, entry.control);
+    twfReleaseObservedLine(entry.control);
     teardown();
 }
 int main(int argc, char **argv)

@@ -25,6 +25,6 @@ const char *muxNodeLabel(const node_t *node);
 const char *muxFlowControlName(uint8_t flow_control);
 const char *muxSelectorSourceName(uint8_t source);
 
-/** Apply explicit overrides to the profile defaults and validate the effective limits. */
+/** Select profile and protocol defaults, apply explicit overrides and validate the effective limits. */
 bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits,
                    mux_memory_budget_t *budget);

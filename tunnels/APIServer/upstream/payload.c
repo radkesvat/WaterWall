@@ -8,8 +8,9 @@ void apiserverUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
     assert(ls->tunnel == t);
     assert(! sbufIsSplice(payload)); /* APIServer blocks splice for the entire chain. */
     size_t bytes = sbufGetLength(payload);
-    /* Admitted callbacks and synchronous shutdown flushes can still deliver bytes. */
-    if (ls->quiesced || atomicLoad(&ts->stopping))
+    /* Earlier input can drain after the client disconnects. Do not start
+     * another operation whose outcome the caller can no longer receive. */
+    if (ls->quiesced || atomicLoad(&ts->stopping) || ! tunnelCanSend(t, line, false))
     {
         memorySecureZero(sbufGetMutablePtr(payload), bytes);
         lineReuseBuffer(line, payload);
@@ -43,13 +44,13 @@ void apiserverUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
                  ts->limits.max_input_fragments);
         memorySecureZero(sbufGetMutablePtr(payload), bytes);
         lineReuseBuffer(line, payload);
-        apiserverCloseSession(t, line);
+        tunnelFailLine(t, line);
         return;
     }
     api_input_t *input = memoryAllocateZero(sizeof(*input));
     input->buffer      = payload;
     input->charge      = charge + sizeof(*input);
-    input->received_ms = nodeApiNowMs();
+    input->received_ms = tunnelPayloadTimeMS(t, line);
     if (ls->input_tail)
         ls->input_tail->next = input;
     else

@@ -4,7 +4,10 @@
  * CTest: waterwall.reverseserver_splice_unit
  */
 #include "ReverseServer/interface.h"
+#include "fixtures/controlled_clock.h"
+#include "net/tunnel_dispatch.h"
 #include "reverseserver_fixture.h"
+#include "wloop_internal.h"
 
 #if WW_HAVE_SPLICE
 #include <unistd.h>
@@ -18,6 +21,7 @@ typedef struct reverse_fixture_s
     twf_trace_t      next_trace;
     tunnel_t        *prev;
     tunnel_t        *next;
+    tunnel_t        *relay;
     tunnel_t        *reverse;
     line_t          *u;
     line_t          *d;
@@ -29,6 +33,7 @@ typedef struct reverse_fixture_s
     sbuf_t          *expected_identity;
     void (*on_activation)(struct reverse_fixture_s *f);
     bool             close_on_payload;
+    uint8_t          relay_byte;
     unsigned         activation_count;
     uint32_t         expected_close_bytes;
 } reverse_fixture_t;
@@ -80,11 +85,11 @@ static void receive(tunnel_t *t, line_t *line, sbuf_t *buf)
         f->on_activation(f);
     if (f->close_on_payload && t == f->prev)
     {
-        tunnelCloseFrom(line->creator, line, NULL);
+        tunnelCloseFrom(line->creator, line);
     }
 }
 
-static void setup(reverse_fixture_t *f)
+static void setupUserPath(reverse_fixture_t *f, bool relayed)
 {
     memoryZero(f, sizeof(*f));
     fixture = f;
@@ -99,7 +104,13 @@ static void setup(reverse_fixture_t *f)
     f->reverse                        = tunnelCreate(
         NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_worker_state_t), sizeof(reverseserver_lstate_t));
     twfRequire(f->reverse != NULL, "construct reverse fixture");
-    f->chain                   = serverFixtureChain(f->prev, f->next, f->reverse);
+    if (relayed)
+    {
+        f->relay = tunnelCreate(NULL, 0, 0);
+        twfRequire(f->relay != NULL, "construct user relay");
+        tunnelBind(f->next, f->relay);
+    }
+    f->chain                   = serverFixtureChain(f->prev, relayed ? f->relay : f->next, f->reverse);
     reverseserver_tstate_t *ts = tunnelGetState(f->reverse);
     ts->handshake_bytes        = handshake;
     ts->handshake_length       = sizeof(handshake);
@@ -109,6 +120,11 @@ static void setup(reverse_fixture_t *f)
     tunnelNextUpstreamInit(f->d->creator, f->d);
 }
 
+static void setup(reverse_fixture_t *f)
+{
+    setupUserPath(f, false);
+}
+
 static void initUser(reverse_fixture_t *f)
 {
     tunnelNextUpstreamInit(f->u->creator, f->u);
@@ -116,8 +132,8 @@ static void initUser(reverse_fixture_t *f)
 
 static void teardown(reverse_fixture_t *f)
 {
-    tunnelCloseFrom(f->prev, f->d, NULL);
-    tunnelCloseFrom(f->next, f->u, NULL);
+    tunnelCloseFrom(f->prev, f->d);
+    tunnelCloseFrom(f->next, f->u);
     twfReleaseObservedLine(f->u);
     twfReleaseObservedLine(f->d);
     if (f->second)
@@ -127,6 +143,8 @@ static void teardown(reverse_fixture_t *f)
                    atomicLoad(&ts->workers[0].incoming) == 0,
                "server retained a half, drain or transfer");
     twfChainDestroy(f->chain);
+    if (f->relay)
+        tunnelDestroy(f->relay);
     tunnelDestroy(f->reverse);
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
@@ -384,13 +402,13 @@ static void testPausedActivation(bool close_waiting, bool splice, uint32_t activ
 static void fixtureFinishHalf(reverse_fixture_t *f, line_t *line)
 {
     twfRequire(f == fixture, "inactive ReverseServer fixture");
-    tunnelCloseFrom(line->creator, line, NULL);
+    tunnelCloseFrom(line->creator, line);
 }
 
 static void ownerLoss(tunnel_t *t, line_t *line)
 {
     twfRequire(t == line->creator, "wrong owner delivered transport loss");
-    tunnelCloseFrom(t, line, NULL);
+    tunnelCloseFrom(t, line);
 }
 
 static void postOwnerLoss(line_t *line)
@@ -488,7 +506,9 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
         }
     }
     settleReplay();
-    const bool     peer_closed = scenario == kClosePeerBeforeResume || scenario == kClosePeerDuringPayload;
+    const bool peer_closed =
+        scenario == kClosePeerBeforeResume || scenario == kClosePeerDuringPayload || scenario == kCloseAtDeadline;
+    twfRequire(destination->aborting == (scenario == kCloseAtDeadline), "drain expiry reported orderly close");
     const uint32_t delivered   = scenario == kClosePeerDuringPayload ? 6 : f.expected_close_bytes;
     twfRequireEqualU32(*received, delivered, "paired close delivered the wrong number of bytes");
     twfRequire(memoryEqual(from_user ? f.downstream : f.upstream, body, delivered), "paired close changed FIFO bytes");
@@ -561,7 +581,7 @@ static void closeBeforeActivation(tunnel_t *t, line_t *d)
 {
     reverse_fixture_t *f = fixture;
     twfRequire(t == f->prev && d == f->d, "startup Pause reached the wrong half");
-    tunnelCloseFrom(d->creator, d, NULL);
+    tunnelCloseFrom(d->creator, d);
 }
 
 static void testActivationPauseReentry(bool close)
@@ -601,6 +621,197 @@ static void testActivationPauseReentry(bool close)
         twfRequire(f.activation_count == 1 && f.downstream_length == 8 && memcmp(f.downstream, "headtail", 8) == 0,
                    "source reentry reordered activation and application data");
     }
+    teardown(&f);
+}
+
+static void sealWithHandshake(tunnel_t *owner, line_t *line)
+{
+    reverse_fixture_t *f = fixture;
+    tunnelNextUpstreamPayload(owner, line, payload(handshake, sizeof(handshake), false, 0));
+    tunnelCloseFrom(owner, line);
+    initUser(f);
+}
+
+static void testWithdrawnSpare(bool published)
+{
+    twfSetCase("ReverseServer skips a sealed spare before and after publication");
+    reverse_fixture_t f;
+    setup(&f);
+    if (published)
+    {
+        tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+        tunnelBlockUpstreamPayload(f.reverse, f.d);
+        tunnelNextUpstreamPayload(f.prev, f.d, payload("old", 3, false, 0));
+        tunnelCloseFrom(f.prev, f.d);
+        twfRequire(! tunnelDispatchHasRunnableEntries(f.d) && ! tunnelCanSend(f.reverse, f.d, false),
+                   "fixture did not park a sealed spare");
+        initUser(&f);
+        tunnelUnblockUpstreamPayload(f.reverse, f.d);
+    }
+    else
+    {
+        f.prev->fnEstD = sealWithHandshake;
+        tunnelDownstreamEst(f.prev, f.d);
+        f.prev->fnEstD = twfPrevEst;
+    }
+    reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
+    twfRequire(lineIsAlive(f.u) && ! lineIsAlive(f.d) && ! f.activation_count &&
+                   atomicLoad(&ts->workers[0].users.count) == 1 && ! atomicLoad(&ts->workers[0].reverse_links.count) &&
+                   ! atomicLoad(&ts->workers[0].incoming),
+               "withdrawn spare took the user or leaked its reservation");
+    tunnelNextUpstreamPayload(f.next, f.u, payload("keep", 4, false, 0));
+    twfReleaseObservedLine(f.d);
+    f.d = createTcpLine(f.prev);
+    tunnelNextUpstreamInit(f.prev, f.d);
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    settleReplay();
+    twfRequire(f.activation_count == 1 && f.downstream_length == 4 && ! memcmp(f.downstream, "keep", 4) &&
+                   ! f.upstream_length,
+               "replacement lost activation order or inherited obsolete data");
+    teardown(&f);
+}
+
+/* A relay can still owe an upload when both WW and ReverseServer see
+ * empty queues. Release the first user's byte in its Finish callback. */
+static void retainRelayByte(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    if (line != fixture->u)
+    {
+        tunnelNextUpstreamPayload(t, line, buf);
+        return;
+    }
+    twfRequire(sbufGetLength(buf) == 1 && ! fixture->relay_byte, "expected one final upload at the relay");
+    sbufReadRangeToMemory(buf, &fixture->relay_byte, 1);
+    lineReuseBuffer(line, buf);
+}
+
+static void flushRelayByte(tunnel_t *t, line_t *line)
+{
+    if (line == fixture->u)
+        tunnelNextUpstreamPayload(t, line, payload(&fixture->relay_byte, 1, false, 0));
+}
+
+typedef enum user_departure_e
+{
+    kIdleEOF,
+    kIdleAbort,
+    kSecondEOF,
+    kUploadAtServer,
+    kUploadInDispatch,
+    kUploadAtRelay,
+} user_departure_t;
+
+static void testWithdrawnUser(bool relayed, user_departure_t scenario)
+{
+    twfSetCase(relayed ? "relay user leaves before matching" : "direct user leaves before matching");
+    reverse_fixture_t f;
+    setupUserPath(&f, relayed);
+    if (scenario == kUploadAtRelay)
+    {
+        f.relay->fnPayloadU = retainRelayByte;
+        f.relay->fnFinishU  = flushRelayByte;
+    }
+    tunnel_t  *receiver    = relayed ? f.relay : f.reverse;
+    const bool owes_upload = scenario == kUploadAtServer || scenario == kUploadInDispatch || scenario == kUploadAtRelay;
+    const bool second_eof  = scenario == kSecondEOF;
+    // Both initial writes are in flight before the waiting Pause arrives.
+    wloopEnterOperation();
+    initUser(&f);
+    if (scenario == kUploadInDispatch)
+        tunnelBlockUpstreamPayload(receiver, f.u);
+    if (owes_upload)
+        tunnelNextUpstreamPayload(f.next, f.u, payload("A", 1, false, 0));
+    f.second = createTcpLine(f.next);
+    tunnelNextUpstreamInit(f.next, f.second);
+    tunnelNextUpstreamPayload(f.next, f.second, payload("B", 1, false, 0));
+    wloopLeaveOperation(f.env.loop);
+    if (scenario == kUploadAtServer)
+        requireOrdinaryPending(f.u, "A", 1);
+    twfRequire(tunnelPayloadPending(f.u, true) == (scenario == kUploadInDispatch), "unexpected queued upload");
+
+    // Let the handshake run before the first user's close reaches the server.
+    const reverseserver_tstate_t       *ts     = tunnelGetState(f.reverse);
+    const reverseserver_worker_state_t *worker = &ts->workers[0];
+    wloopEnterOperation();
+    if (scenario == kIdleAbort)
+        tunnelFailLine(f.next, f.u);
+    else
+    {
+        tunnelCloseAfterInput(f.next, f.u, false);
+        twfRequire(tunnelOutputSealed(receiver, f.u, false) && tunnelCanSend(f.reverse, f.u, false) == relayed,
+                   "EOF did not seal just the first edge");
+    }
+    twfRequire(atomicLoad(&worker->users.count) == 2 && worker->users.head && worker->users.head->line == f.u,
+               "first user left the FIFO before the handshake");
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    if (second_eof)
+        tunnelCloseAfterInput(f.next, f.second, false);
+    wloopLeaveOperation(f.env.loop);
+    if (scenario == kUploadInDispatch)
+        tunnelUnblockUpstreamPayload(receiver, f.u);
+    settleReplay();
+
+    twfRequire(f.activation_count == 1 && f.downstream_length == 1 && f.downstream[0] == (owes_upload ? 'A' : 'B'),
+               "spare lost the earlier upload or missed the next waiting user");
+    const bool finished = owes_upload || second_eof;
+    twfRequire(! lineIsAlive(f.u) && f.u->aborting == (scenario == kIdleAbort) &&
+                   lineIsAlive(f.second) == ! second_eof && lineIsAlive(f.d) == ! finished &&
+                   f.prev_trace.prev_finish == finished,
+               "wrong user or spare survived the first close");
+    twfRequire(atomicLoad(&worker->users.count) == owes_upload && ! atomicLoad(&worker->reverse_links.count) &&
+                   ! atomicLoad(&worker->incoming),
+               "matching leaked a waiting half or transfer");
+    if (! second_eof)
+        tunnelCloseFrom(f.next, f.second);
+    settleReplay();
+    teardown(&f);
+}
+
+static void testTransferDuringUserClose(bool stop)
+{
+    twfSetCase("a pending user close keeps the incoming spare's claim until matching or Stop");
+    reverse_fixture_t f;
+    setupUserPath(&f, true);
+    initUser(&f);
+    f.second = createTcpLine(f.next);
+    tunnelNextUpstreamInit(f.next, f.second);
+    line_t *local = createTcpLine(f.prev);
+    tunnelNextUpstreamInit(f.prev, local);
+
+    // Model a companion just after it took the reservation in Init. A newer
+    // local spare can move to another worker, but this companion cannot.
+    reverseserver_tstate_t       *ts       = tunnelGetState(f.reverse);
+    reverseserver_worker_state_t *worker   = &ts->workers[0];
+    reverseserver_lstate_t       *incoming = lineGetState(f.d, f.reverse);
+    incoming->migrated                     = true;
+    atomicStore(&worker->incoming, 1);
+    wloopEnterOperation();
+    tunnelCloseAfterInput(f.next, f.u, false);
+    tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    tunnelNextUpstreamPayload(f.prev, local, payload(handshake, sizeof(handshake), false, 0));
+    wloopLeaveOperation(f.env.loop);
+    twfRequire(! lineIsAlive(f.u) && ! f.activation_count && atomicLoad(&worker->incoming) == 1,
+               "pending match released the incoming reservation early");
+    if (stop)
+    {
+        reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
+        reverseserverStopDrains(f.reverse, 0, wwLifecycleProcessShutdown());
+    }
+    settleReplay();
+    twfRequire(! atomicLoad(&worker->incoming) && ! atomicLoad(&worker->users.count),
+               "retry left a transfer or user outstanding");
+    if (stop)
+        twfRequire(! f.activation_count && ! lineIsAlive(local), "late activation after worker Stop");
+    else
+    {
+        twfRequire(f.activation_count == 1 && incoming->user_line == f.second &&
+                       atomicLoad(&worker->reverse_links.count) == 1 && worker->reverse_links.head->line == local,
+                   "local spare took the incoming companion's user");
+        tunnelCloseFrom(f.prev, local);
+        tunnelCloseFrom(f.next, f.second);
+        settleReplay();
+    }
+    twfReleaseObservedLine(local);
     teardown(&f);
 }
 
@@ -697,7 +908,7 @@ static void testOldestUserFirst(bool nested_init, bool nested_payload)
     {
         line_t *departing = createTcpLine(f.next);
         tunnelNextUpstreamInit(departing->creator, departing);
-        tunnelCloseFrom(departing->creator, departing, NULL);
+        tunnelCloseFrom(departing->creator, departing);
         twfRequireLineStateZeroed(departing, f.reverse, "departing user remained linked");
         twfReleaseObservedLine(departing);
         tunnelNextUpstreamInit(f.second->creator, f.second);
@@ -717,7 +928,7 @@ static void testOldestUserFirst(bool nested_init, bool nested_payload)
     if (nested_payload)
         requireOrdinaryPending(f.second, "second", 6);
 
-    tunnelCloseFrom(f.second->creator, f.second, NULL);
+    tunnelCloseFrom(f.second->creator, f.second);
     twfRequire(users->head == NULL && users->tail == NULL, "empty waiting queue retained a user");
     twfRequireLineStateZeroed(f.second, f.reverse, "second user retained its place after Finish");
     teardown(&f);
@@ -739,7 +950,7 @@ static void testNewestReverseLinkFirst(void)
     twfRequire(f.activation_count == 1 && f.upstream_length == 1 && f.upstream[0] == 'b',
                "newest reverse link did not serve the user");
     requireOrdinaryPending(f.d, "a", 1);
-    tunnelCloseFrom(f.second->creator, f.second, NULL);
+    tunnelCloseFrom(f.second->creator, f.second);
     twfRequire(! lineIsAlive(f.u) && lineIsAlive(f.d), "closing the new spare affected the wrong peer");
     teardown(&f);
 }
@@ -803,6 +1014,51 @@ static void testPendingBudget(bool user, bool entries, bool paired)
     teardown(&f);
 }
 
+static void testReplyDuringFinish(bool reader_closed)
+{
+    twfSetCase(reader_closed ? "ReverseServer preserves the final upload across a late reply"
+                             : "ReverseServer enforces the reply budget while the reader is paused");
+    reverse_fixture_t f;
+    setup(&f);
+    wloopEnterOperation();
+    initUser(&f);
+    tunnelNextUpstreamPause(f.next, f.u);
+    tunnelNextUpstreamPayload(f.next, f.u, payload("AB", 2, false, 0));
+    wloopLeaveOperation(f.env.loop);
+    requireOrdinaryPending(f.u, "AB", 2);
+
+    // Both reply buffers are in flight before Pause reaches the reverse source.
+    // Removing the handshake leaves room for three more bytes in the FIFO.
+    wloopEnterOperation();
+    tunnelNextUpstreamPause(f.prev, f.d);
+    sbuf_t *first = bufferpoolGetBestFit(f.env.pool, kReverseServerPendingBytes, 96);
+    memorySet(sbufGetMutablePtr(first), 'x', kReverseServerPendingBytes);
+    memoryCopy(sbufGetMutablePtr(first), handshake, sizeof(handshake));
+    sbufSetLength(first, kReverseServerPendingBytes);
+    tunnelNextUpstreamPayload(f.prev, f.d, first);
+    if (reader_closed)
+        tunnelCloseFrom(f.next, f.u);
+    twfRequire(lineCanStartWork(f.u, f.reverse) && tunnelOutputSealed(f.reverse, f.u, false) == reader_closed,
+               "expected the user slot to remain attached until Finish delivery");
+    twfRequireEqualText(f.prev_trace.seq, "e", "reverse source received pressure before its burst ended");
+    tunnelNextUpstreamPayload(f.prev, f.d, payload("late", 4, false, 0));
+    wloopLeaveOperation(f.env.loop);
+    settleReplay();
+    if (reader_closed)
+    {
+        twfRequire(! lineIsAlive(f.u) && lineIsAlive(f.d) && f.activation_count == 1 && ! f.downstream_length,
+                   "obsolete reply aborted the upload or released the surviving consumer's Pause");
+        tunnelNextUpstreamResume(f.prev, f.d);
+        settleReplay();
+        twfRequire(! lineIsAlive(f.d) && f.prev_trace.prev_finish == 1 && f.downstream_length == 2 &&
+                       memoryEqual(f.downstream, "AB", 2) && ! f.upstream_length,
+                   "late reply lost the ordered upload or reached the departed reader");
+    }
+    else
+        twfRequire(f.u->aborting && f.d->aborting, "live reader's reply escaped the pending byte limit");
+    teardown(&f);
+}
+
 static void testCombinedConsumerHolds(void)
 {
     twfSetCase("pairing and one consumer Resume cannot clear another consumer's Pause");
@@ -843,7 +1099,7 @@ static void resumeAfterBacklog(tunnel_t *t, line_t *u)
 static void closeOnUserPause(tunnel_t *t, line_t *u)
 {
     twfRequire(t == fixture->next && u == fixture->u, "user Pause used the wrong exact line");
-    tunnelCloseFrom(u->creator, u, NULL);
+    tunnelCloseFrom(u->creator, u);
 }
 
 static void closeOnUserResume(tunnel_t *t, line_t *u)
@@ -913,7 +1169,7 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
                    memoryEqual(reverse_survives ? f.downstream : f.upstream, "first", 5) && ! lineIsAlive(f.u) &&
                    ! lineIsAlive(f.d) && lineIsAlive(f.second),
                "first pair did not deliver its bytes and Finish to its own receiver");
-    tunnelCloseFrom(f.second->creator, f.second, NULL);
+    tunnelCloseFrom(f.second->creator, f.second);
     twfRequire(atomicLoad(&worker->users.count) == 0 && atomicLoad(&worker->reverse_links.count) == 0,
                "waiting list retained a connection");
     teardown(&f);
@@ -985,7 +1241,7 @@ static void testCloseBeforeReplay(bool stop)
     }
     else
     {
-        tunnelCloseFrom(f.next, f.u, NULL);
+        tunnelCloseFrom(f.next, f.u);
         settleReplay();
         twfRequire(f.activation_count == 1 && ! f.downstream_length && ! lineIsAlive(f.u) && lineIsAlive(f.d),
                    "activation stalled behind pressure or the surviving output was lost");
@@ -996,6 +1252,43 @@ static void testCloseBeforeReplay(bool stop)
     }
     twfRequire(! lineIsAlive(f.u) && ! lineIsAlive(f.d), "pair survived terminal replay");
     teardown(&f);
+}
+
+static void testPairedWakeDeadline(bool expired, bool matched)
+{
+    twfSetCase("ReverseServer checks the user's deadline at matching and activation");
+    reverse_fixture_t f;
+    setup(&f);
+    initUser(&f);
+    tunnelNextUpstreamPayload(f.next, f.u, payload("A", 1, false, 0));
+    if (matched)
+        tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    // Keep Finish on the user line until the spare arrives or activation runs.
+    tunnelBlockUpstreamPayload(f.reverse, f.u);
+    tunnelNextUpstreamPayload(f.next, f.u, payload("B", 1, false, 0));
+    GSTATE.line_close_timeout_ms = 25;
+    twfSetTimeMS(twfRealTimeMS());
+    tunnelCloseFrom(f.next, f.u);
+    twfRequire(! f.activation_count && f.u->close_deadline_ms && ! tunnelDispatchHasRunnableEntries(f.u),
+               "user Finish did not park before activation");
+    twfSetTimeMS(f.u->close_deadline_ms - (expired ? 0 : 1));
+    if (! matched)
+        tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
+    settleReplay();
+    if (expired)
+        twfRequire(! f.activation_count && ! f.downstream_length && f.u->aborting && f.d->aborting == matched,
+                   "expired user consumed a spare or activated a reverse transport");
+    else
+    {
+        tunnelUnblockUpstreamPayload(f.reverse, f.u);
+        settleReplay();
+        twfRequire(f.activation_count == 1 && f.downstream_length == 2 && memoryEqual(f.downstream, "AB", 2),
+                   "parked Finish prevented an eligible activation or upload");
+    }
+    twfRequire(! lineIsAlive(f.u) && lineIsAlive(f.d) == (expired && ! matched),
+               "only an unused spare should survive the user");
+    teardown(&f);
+    twfSetTimeMS(0);
 }
 
 static void testCanceledTransfers(void)
@@ -1010,7 +1303,7 @@ static void testCanceledTransfers(void)
     reverseserver_lstate_t *spare = lineGetState(f.d, f.reverse);
     spare->migrated               = true;
     atomicStore(&ts->workers[0].incoming, 2);
-    tunnelCloseFrom(f.prev, f.d, NULL);
+    tunnelCloseFrom(f.prev, f.d);
     twfRequire(atomicLoad(&ts->workers[0].incoming) == 1 && lineIsAlive(f.u),
                "an opening companion did not return exactly its own claim");
     reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
@@ -1090,7 +1383,7 @@ static void testParkedDirection(void)
                "parked upload blocked the response");
     twfRequireEqualText(f.prev_trace.seq, "eur", "parked upload retained the reverse source hold");
     twfRequireEqualText(f.next_trace.seq, "EU", "parked upload released the user");
-    tunnelCloseFrom(f.next, f.u, NULL);
+    tunnelCloseFrom(f.next, f.u);
     settleReplay();
     twfRequire(! lineIsAlive(f.u) && lineIsAlive(f.d) && ! f.downstream_length,
                "user Finish discarded its pending delivery");
@@ -1107,6 +1400,11 @@ int main(void)
     testWaitingPause();
     testCloseBeforeReplay(false);
     testCloseBeforeReplay(true);
+    for (unsigned matched = 0; matched < 2; ++matched)
+    {
+        testPairedWakeDeadline(false, matched != 0);
+        testPairedWakeDeadline(true, matched != 0);
+    }
     testCanceledTransfers();
     testDelayedPressure();
     testParkedActivation();
@@ -1119,6 +1417,8 @@ int main(void)
     testDrainingHalfCannotMatchAgain(false, false);
     testDrainingHalfCannotMatchAgain(false, true);
     testCombinedConsumerHolds();
+    testReplyDuringFinish(false);
+    testReplyDuringFinish(true);
     testSourceCallbackReentry(false);
     testSourceCallbackReentry(true);
     testSourceResumeClose();
@@ -1154,6 +1454,14 @@ int main(void)
     testActivationPauseReentry(false);
     testActivationPauseReentry(true);
     testActivationSettings();
+    testWithdrawnSpare(false);
+    testWithdrawnSpare(true);
+    for (unsigned relayed = 0; relayed < 2; ++relayed)
+        for (user_departure_t scenario = kIdleEOF; scenario <= kUploadInDispatch; ++scenario)
+            testWithdrawnUser(relayed != 0, scenario);
+    testWithdrawnUser(true, kUploadAtRelay);
+    testTransferDuringUserClose(false);
+    testTransferDuringUserClose(true);
     node_t node = nodeReverseServerGet();
     twfRequire(node.flags == kNodeFlagSupportsSplice, "ReverseServer lost splice capability");
     memoryFree(node.type);

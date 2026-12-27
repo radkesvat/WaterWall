@@ -532,6 +532,11 @@ struct ww_quic_engine final : webtransport::SessionVisitor
                 return;
             if (result.fin)
             {
+                if (! ready)
+                {
+                    Fail("Missing QUIC application stream opening byte");
+                    return;
+                }
                 // The ordered receive end does not discard accepted bytes in the
                 // opposite direction. The runtime settles its application first.
                 peer_fin = true;

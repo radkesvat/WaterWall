@@ -31,18 +31,18 @@ has processed the close before the client continues:
   tests separately verify exact cleanup of the retained session and buffers.
 
 An independent `timed-carrier-in` → `timed-http-server` → `timed-service` chain
-uses `close-drain-timeout-ms: 1000` and the same service. Two further cases leave
+uses the same service. The case supplies `1000` in `line-close-timeout-ms.txt`,
+setting the core `misc.line-close-timeout-ms` for the whole instance. Two further cases leave
 the response blocked after the backend closes:
 
-- The client sends no more frames. The autonomous timer must close the connection.
+- The client sends no more frames. The worker sweep must close the connection.
 - The client sends PING and one-byte connection/stream WINDOW_UPDATE grants every
   100 ms. PING replies and small response chunks must arrive, but neither activity
   nor progress may extend the original deadline.
 
-Both require EOF with the exact incomplete response prefix, between 0.6 and 2
-seconds after observing the backend close and completing a PING barrier. The
-normal transport idle timeout is much longer. The original large-response chain
-omits the setting, so those rounds retain the default deadline.
+Both require EOF with the exact incomplete response prefix, between 0.6 and 2.5
+seconds after observing the backend close and completing a PING barrier. This leaves time for
+the next one-second worker sweep. The normal transport idle timeout is much longer.
 
 CTest selections and overrides:
 

@@ -152,6 +152,13 @@ up native compatibility.
 
 ### Flow control and memory
 
+- Local send pressure stops new stream input at this node. WaterWall queues
+  in-flight writes until the local hold clears. Datagram processing can
+  continue to receive acknowledgements. If the application closes while a
+  write is queued, its read hold can clear before that write drains.
+  A paused reader keeps its pending replies. Once the reader closes,
+  the node discards obsolete replies so later acknowledgements can
+  release the final write.
 - `EnetClient` pauses the previous node when outstanding stream bytes exceed
   `send-buffer-limit`. This includes writes waiting for startup or a callback
   to return, plus bytes already handed to ENet and awaiting acknowledgement.
@@ -192,16 +199,22 @@ up native compatibility.
   disconnect and closes. It logs a warning with the number of unacknowledged
   bytes. A close that finished earlier is not proof of delivery either: ENet
   reports the end of a close in the same way when the peer times out.
-- When the peer disconnects, ready bytes preceding the disconnect are
-  delivered first and the previous node then receives Finish. Bytes that were
-  still unsent locally are discarded; ENet has no half-close.
-- When the next node finishes the carrier, `EnetClient` retires its owned
-  carrier immediately. During normal operation it delivers ready decoded
-  bytes to the attached application in order before sending Finish to the
-  previous node.
+- When the peer disconnects, ENet discards bytes still unsent locally.
+  ENet has no half-close. The node requests closure of the carrier if it
+  is still attached. On orderly peer close, `EnetClient` submits
+  ready decoded bytes to the attached application in order.
+- An ordinary carrier `Finish` from the next node stops the outgoing
+  drain. The node sends and receives no new datagrams.
+  ENet still processes datagrams already accepted from the carrier.
+  If the application remains open, ENet can defer `Finish` to deliver
+  contiguous decoded bytes in order.
+  Delivery beyond a gap is not guaranteed.
+- If the receiver pauses or blocks, delivery can continue after Resume or
+  Unblock until WaterWall's line close deadline. Bytes already handed to
+  WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
+  final pass. If the session ends while it still holds decoded bytes
+  owed to the application, WaterWall aborts the stream.
 - A connect request that gets no answer ends by the same liveness timeout.
-- At peer or carrier close, the node discards decoded bytes that still
-  cannot be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ### Troubleshooting

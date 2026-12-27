@@ -209,9 +209,12 @@ ordinary memory; enabling splice does not make payload generation zero-copy.
 Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
 bytes, compacting before refusing excess storage. This bound applies only to the queue.
 
-Each send task respects `Pause` and sends at most one TCP `DATA` frame or 32 UDP
-`DATA` frames per stream. The next task runs on a later loop turn. A configured
-rate limit can delay it further. TCP keeps the configured `payload-size` per frame.
+Each send task respects `Pause`. Per stream it sends up to 1 MiB of one
+TCP `DATA` body or up to 32 complete UDP `DATA` frames. A larger TCP frame
+keeps one header and the configured `payload-size` across tasks. If a
+failure prevents the sender from completing that body, it aborts the
+stream. The next task runs on a later loop turn. A rate limit can delay
+it further.
 
 ## Implementation details
 
@@ -301,11 +304,12 @@ upload `REPORT`.
 
 #### Finish behavior
 
-The server borrows each incoming line. It counts a stream once all
-requested directions have finished and it has submitted a `REPORT` for
-each one. A peer can close as soon as it receives the last required
+The server borrows each incoming line. During normal cleanup it counts
+a stream once all requested directions have finished and the runtime has
+accepted a `REPORT` for each one. A peer can close as soon as it receives the last required
 report. The server still records the completed stream and its statistics,
-even if that close interrupts the remaining UDP copies.
+even if that close interrupts the remaining UDP copies. An `Abort` before
+normal cleanup cancels the exchange without counting a completed stream.
 
 A received `Finish` releases local state and stops reporting. On local
 completion or failure, the server submits the final protocol frames and

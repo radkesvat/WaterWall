@@ -60,6 +60,7 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
 
     streamtopackets_tstate_t *ts = tunnelGetState(t);
 
+    t->onLineCleanup = streamtopacketsRetireLine;
     t->fnInitU    = &streamtopacketsTunnelUpstreamInit;
     t->fnEstU     = &streamtopacketsTunnelUpstreamEst;
     t->fnFinishU  = &streamtopacketsTunnelUpstreamFinish;

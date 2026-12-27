@@ -23,12 +23,15 @@ typedef struct worker_message_queue_s worker_message_queue_t;
 typedef struct tunnel_dispatch_s
 {
     struct tunnel_dispatch_frame_s *active;
-    struct list_head                runnable;
     struct tunnel_dispatch_entry_s *delivering;
+    struct list_head                runnable; // Ready lines, one turn each.
+    struct list_head                parked;   // Only blocked work or empty gates. No wake needed.
+    struct list_head                aborts;   // Forced cleanup takes priority over ordinary work.
     struct list_head                feedback_ready;
-    struct list_head                gates; // Includes receivers whose only backlog is blocked.
-    struct line_s                  *aborts;
+    struct list_head                decisions; // All registrations, ready or parked, for quiescence.
+    struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
+    unsigned                        decisions_left;
     bool                            driving, stopping, draining;
 } tunnel_dispatch_t;
 

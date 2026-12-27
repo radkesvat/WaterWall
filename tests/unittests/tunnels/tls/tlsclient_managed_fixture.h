@@ -38,8 +38,7 @@ static line_t *tlsFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *next, SSL
     tls->fnPayloadU              = tlsclientTunnelUpstreamPayload;
     tls->fnPayloadD              = tlsclientTunnelDownstreamPayload;
     tls->fnFinishU               = tlsclientTunnelUpstreamFinish;
-    tls->fnFinishD               = tlsclientTunnelDownstreamFinish;
-    tls->fnEstD                  = tlsclientTunnelDownstreamEst;
+    tls->onLineCleanup           = tlsclientCleanup;
     tls->fnPauseD                = tlsclientTunnelDownstreamPause;
     tls->fnResumeD               = tlsclientTunnelDownstreamResume;
     next->fnInitU                = tlsFixtureWireInit;

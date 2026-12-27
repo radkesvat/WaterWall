@@ -27,6 +27,7 @@ tunnel_t *quicserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup    = quicSlotDestroy;
     t->fnInitU          = quicserverTunnelUpstreamInit;
     t->fnPayloadU       = quicserverTunnelUpstreamPayload;
     t->fnPayloadD       = quicserverTunnelDownstreamPayload;

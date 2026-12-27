@@ -372,8 +372,8 @@ When `fallback-node-name` is set, `TlsServer` retains the initial classification
 With SNI routing enabled, original input is retained in compact, coalescing buffers up to 1 MiB of input per line until TLS commitment or fallback selection. Socket fragmentation and ClientHello fragmentation across TLS records are supported, and any coalesced trailing bytes are replayed in order. The existing `handshake-timeout-ms` deadline covers incomplete input; `0` disables that deadline. Exceeding the buffer limit closes the connection without selecting a branch. A ServerHello (including HelloRetryRequest) commits the TLS branch; later errors never switch it to fallback.
 
 
-If OpenSSL produces a ServerHello, `TlsServer` treats the connection as real TLS, discards the saved copy, starts the
-protected `next` branch, and continues the normal TLS handshake.
+ServerHello releases the saved copy. The protected `next` branch
+starts only after successful TLS negotiation.
 
 If the first bytes are clearly not TLS, `TlsServer` releases its TLS state and initializes the fallback node. With a
 nonzero configured delay, it sends the saved bytes and later live upstream batches after that delay and jitter.
@@ -508,16 +508,21 @@ In this architecture:
 it logs the violation and terminates the process. Downstream response payloads
 remain supported on lines initialized upstream.
 
-On upstream `Init`, `TlsServer` creates per-line OpenSSL state. Without fallback it forwards upstream `Init` to the next
-node immediately. With fallback configured, it waits until the first bytes show whether the line belongs to the protected
-TLS branch or the fallback branch.
+On upstream `Init`, `TlsServer` sets up OpenSSL and its pooled BIOs
+and arms the handshake deadline unless `handshake-timeout-ms` is zero.
+When fallback is selected, that branch starts immediately. The protected
+`next` branch starts only after successful TLS negotiation and submission
+of the final handshake flight. A ServerHello or HelloRetryRequest alone
+cannot start the backend. A rejected or incomplete handshake never
+reaches it. The backend may send a greeting before receiving any
+application data.
 
 On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
 including when a wire callback supplies another TLS record during delivery.
 
-The dispatcher holds backend plaintext during the handshake and through wire or shaping
-pressure. Waiting inputs share a downstream allowance of 2 MiB of payload and 8 MiB of
-allocation charge per line. Exceeding either limit closes the connection. Inline writes
+The dispatcher holds backend plaintext during wire or shaping pressure.
+Waiting input shares the line's default 8 MiB of allocation and event
+charges across both directions. Overflow aborts the line. Inline writes
 use no queue space. The server encrypts in bounded chunks and drains the write BIO
 between chunks, so the complete encrypted payload need not fit in the BIO.
 
@@ -533,10 +538,10 @@ A repeated `Est` neither restarts the handshake nor resets its deadline.
 On the TLS branch, a backend `Finish` and a peer `close_notify` both cancel the shaping timer and send
 accepted ciphertext in order without waiting for any remaining delay or Resume.
 
-- **Backend `Finish`.** The final handshake flight precedes plaintext delivery.
-  Dispatch delivers ready plaintext in order and cancels input still waiting for
-  negotiation or Resume. Once TLS is established the server sends an unpadded
-  `close_notify` after the ciphertext.
+- **Backend `Finish`.** Earlier accepted plaintext drains first, including any
+  input still waiting on pressure. The line's closing deadline bounds
+  this wait. The server sends an unpadded `close_notify` after
+  the ciphertext.
 - **Peer `close_notify`.** The server discards unsent plaintext, submits the accepted
   ciphertext and its reciprocal `close_notify`, then requests close for both open sides.
 

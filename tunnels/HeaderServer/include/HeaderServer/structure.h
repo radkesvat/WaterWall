@@ -42,14 +42,11 @@ WW_EXPORT tunnel_t    *headerserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t headerserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void headerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void headerserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void headerserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void headerserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-
 bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings);
 void headerserverLinestateInitialize(headerserver_lstate_t *ls, line_t *l);
-void headerserverLinestateDestroy(tunnel_t *t, line_t *l);
+void headerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first);

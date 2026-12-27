@@ -19,6 +19,7 @@
  */
 #include "Disturber/structure.h"
 
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
 #include "wfrand.h"
@@ -207,16 +208,16 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
     twfRequireEqualU32(twfLineRefCount(line), refs_before + 2, "pending output did not retain both task references");
     if (pending == kDisturberPendingDelay)
     {
-        twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 2, "both delayed tasks were not armed");
+        twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 2, "both delayed tasks were not armed");
     }
 
     if (finish == kDisturberNormalUpstreamFinish)
     {
-        tunnelCloseFrom(fixture.prev, line, NULL);
+        tunnelCloseFrom(fixture.prev, line);
     }
     else if (finish == kDisturberNormalDownstreamFinish)
     {
-        tunnelCloseFrom(fixture.next, line, NULL);
+        tunnelCloseFrom(fixture.next, line);
     }
     if (finish != kDisturberNormalNoFinish)
     {
@@ -253,7 +254,7 @@ static void caseNormalPendingOutput(disturber_pending_kind_e pending, disturber_
     }
     else
     {
-        tunnelCloseFrom(fixture.prev, line, NULL);
+        tunnelCloseFrom(fixture.prev, line);
     }
     twfReleaseObservedLine(line);
     fixtureTeardown(&fixture);
@@ -274,7 +275,7 @@ static void caseOwnerRetiresBeforeDelayedOutput(void)
     twfRequire(! disturberIsWorkerPacketLine(fixture.disturber, line), "owner fixture became a packet line");
     tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0x95)));
     tunnelPrevDownstreamPayload(fixture.next, line, fixturePayload(line, UINT8_C(0x96)));
-    tunnelCloseFrom(fixture.next, line, NULL);
+    tunnelCloseFrom(fixture.next, line);
     twfRequireLineStateZeroed(line, fixture.disturber, "normal Finish did not zero state before owner destruction");
 
     twfRequire(! lineIsAlive(line), "Finish left the creator attached");
@@ -325,18 +326,18 @@ static void caseFullRangeDelayArmsExactTimer(void)
     tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line, UINT8_C(0xA5)));
 
     twfRequireEqualU32(fixture.trace.next_payload, 0, "delayed payload ran inline");
-    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 1, "delayed payload did not arm exactly one timer");
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 1, "delayed payload did not arm exactly one timer");
     twfRequire(fixture.env.loops[0]->timers.root != NULL, "loop timer heap is empty after arming delay");
     const wtimeout_t *armed = (const wtimeout_t *) TIMER_ENTRY(fixture.env.loops[0]->timers.root);
     twfRequireEqualU32(armed->timeout, expected_delay, "armed timer delay did not match full-range RNG draw");
 
-    tunnelCloseFrom(fixture.prev, line, NULL);
+    tunnelCloseFrom(fixture.prev, line);
     twfRequireEqualU32(fixture.trace.next_finish, 1, "upstream Finish did not propagate");
     twfRequireLineStateZeroed(line, fixture.disturber, "Finish did not zero Disturber line state");
 
     workerMessagesCloseAdmission(&fixture.env.workers[0]);
     workerMessagesCleanupPending(&fixture.env.workers[0]);
-    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 0, "cancelled delay timer remained armed");
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 0, "cancelled delay timer remained armed");
     twfRequireEqualU32(fixture.trace.next_payload, 0, "cancelled delayed payload published after Finish");
     twfRequireNoLeakedBuffers();
     twfRequireEqualU32(
@@ -369,7 +370,7 @@ static void caseUpstreamFinishSuppressesScheduledDelayedPayload(void)
     twfRequireEqualU32(fixture.trace.next_payload, 0, "the delayed payload ran inline instead of being scheduled");
     twfRequire(twfLineRefCount(line) > 1, "the scheduled payload did not retain the packet line");
     twfRequireEqualU32(
-        (uint32_t) fixture.env.loops[0]->ntimers, 1, "the delayed payload did not arm its owner-worker timer");
+        twfComponentTimers(fixture.env.loops[0]), 1, "the delayed payload did not arm its owner-worker timer");
 
     tunnelNextUpstreamFinish(fixture.prev, line);
     twfRequireEqualU32(fixture.trace.next_finish, 1, "upstream packet Finish was not forwarded toward next");
@@ -589,7 +590,7 @@ static void caseValidNormalLineInPacketChainKeepsNormalFinishRole(void)
     tunnelNextUpstreamPayload(fixture.prev, normal_line, fixturePayload(normal_line, UINT8_C(0xD1)));
 
     const uint32_t recycles_before = twfRecycleCount();
-    tunnelCloseFrom(fixture.prev, normal_line, NULL);
+    tunnelCloseFrom(fixture.prev, normal_line);
 
     twfRequireEqualU32(fixture.trace.next_finish, 1, "normal upstream Finish did not propagate toward next");
     twfRequireLineStateZeroed(normal_line, fixture.disturber, "normal Finish retained Disturber line state");
@@ -862,7 +863,7 @@ static void caseRetainedRoute(bool packet)
     twfRequire(strcmp(route->src_ctx.domain, "new") == 0, "route was not restored");
     if (! packet)
     {
-        tunnelCloseFrom(fixture.prev, line, NULL);
+        tunnelCloseFrom(fixture.prev, line);
         twfReleaseObservedLine(line);
     }
     twfRequireNoLeakedBuffers();

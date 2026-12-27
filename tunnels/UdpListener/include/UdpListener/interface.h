@@ -19,10 +19,17 @@ static inline bool udplistenerDynamicEndpointHandleEquals(udplistener_dynamic_en
     return left.owner_wid == right.owner_wid && left.generation == right.generation;
 }
 
+typedef void (*udplistener_endpoint_retire_fn)(tunnel_t *owner, udplistener_dynamic_endpoint_handle_t handle);
+
 typedef struct udplistener_dynamic_endpoint_open_request_s
 {
     ip_addr_t expected_peer_ip;
     uint16_t  expected_source_port; // 0 if wild / unpinned until first received datagram
+    // Optional, owner-worker only. Terminal WIO loss after activation
+    // invalidates the handle and calls once, even before first ingress.
+    // Explicit close, failed activation and shutdown disarm notification.
+    tunnel_t                      *owner;
+    udplistener_endpoint_retire_fn on_retire;
 } udplistener_dynamic_endpoint_open_request_t;
 
 typedef struct udplistener_dynamic_endpoint_open_result_s

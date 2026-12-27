@@ -163,6 +163,7 @@ if(LINUX AND TARGET ConnectionToPackets)
   target_link_options(connectiontopackets_schedule_rejection_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=signalmanagerRequestShutdownPreservingAcceptedStatus"
+    "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=tcp_write"
     "-Wl,--wrap=tcp_output"
     "-Wl,--wrap=lineScheduleTask"
@@ -186,6 +187,7 @@ if(LINUX AND TARGET PacketsToConnection)
 
   target_link_options(packetstoconnection_schedule_rejection_test PRIVATE
     "-Wl,--wrap=signalmanagerRequestShutdownPreservingAcceptedStatus"
+    "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=tcp_write"
     "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
     "-Wl,--wrap=memoryAllocate"

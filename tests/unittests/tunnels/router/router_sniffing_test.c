@@ -959,7 +959,7 @@ static line_t *createRouterLine(tunnel_t *router)
     require(owner != NULL, "could not allocate Router line owner");
     tunnelBind(owner, router);
     router->fnInitU                      = routerTunnelUpstreamInit;
-    router->fnFinishU                    = routerTunnelUpstreamFinish;
+    router->onLineCleanup                = routerCleanup;
     router_tstate_t *ts                  = tunnelGetState(router);
     tunnel_t        *nodes[kMaxChainLen] = {owner, router};
     uint16_t         count               = 2;
@@ -980,7 +980,7 @@ static line_t *createRouterLine(tunnel_t *router)
 
 static void destroyRouterLine(tunnel_t *router, line_t *line)
 {
-    tunnelCloseFrom(router->prev, line, NULL);
+    tunnelCloseFrom(router->prev, line);
     twfReleaseObservedLine(line);
     twfChainDestroy(router->chain);
     tunnelDestroy(router->prev);

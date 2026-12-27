@@ -20,6 +20,10 @@ Both mismatched parents must give their applications EOF without opening a
 backend connection. Check both rejection reasons and every node's effective
 selection, selector source and adaptive setting in the startup log. Each
 matched pair exchanges exact payloads before and after the failures.
+Both matched Reactive Mux nodes use a zero `child-buffer-resume-threshold`.
+This disables the backlog-only Pause trigger. A sibling on each matched
+carrier sends a final response immediately before EOF. Verify exact
+delivery and continued traffic on the original child.
 
 For conflicting selectors on one node, see the
 [configuration refusals](../mux_parent_buffer_limit_roundtrip/). The

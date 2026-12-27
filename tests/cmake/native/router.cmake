@@ -72,7 +72,8 @@ if(TARGET SniffRouter AND TARGET Router)
       ROUTER_QUIC_SNI_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/router_quic_sni/vectors"
     )
     target_link_libraries(router_splice_test PRIVATE SniffRouter Router ww)
-    target_link_options(router_splice_test PRIVATE "-Wl,--wrap=sbufDestroy" "-Wl,--wrap=bufferpoolReuseBuffer")
+    target_link_options(router_splice_test PRIVATE "-Wl,--wrap=sbufDestroy" "-Wl,--wrap=bufferpoolReuseBuffer"
+                        "-Wl,--wrap=wtimerAddDeadline")
     add_waterwall_unit_test(
       waterwall.router_splice_unit
       router_splice_test

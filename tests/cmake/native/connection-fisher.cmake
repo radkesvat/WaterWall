@@ -4,9 +4,13 @@ if(TARGET ConnectionFisherClient)
   waterwall_line_failure_test_use_tunnel(connectionfisherclient_reentrant_selection_test ConnectionFisherClient)
   target_link_options(connectionfisherclient_reentrant_selection_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=wtimerAddDeadline"
+    "-Wl,--wrap=wtimerAddDeadline" "-Wl,--wrap=getHRTimeUs"
   )
   target_link_libraries(connectionfisherclient_reentrant_selection_test PRIVATE ww ww_test_support)
+  if(LINUX AND TARGET HttpProxyClient)
+    target_compile_definitions(connectionfisherclient_reentrant_selection_test PRIVATE FISHER_PROXY_CHAIN=1)
+    target_link_libraries(connectionfisherclient_reentrant_selection_test PRIVATE HttpProxyClient)
+  endif()
   add_waterwall_unit_test(
     waterwall.connectionfisherclient_reentrant_selection_unit
     connectionfisherclient_reentrant_selection_test

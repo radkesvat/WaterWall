@@ -48,6 +48,24 @@ static void receivePush(endpoint_t *ep, bool server, uint32_t sequence, uint8_t 
     memoryFree(body);
     deliver((packet_t) {packet, ep, server ? 0U : 1U});
 }
+
+static void caseMalformedReplyAfterFinish(bool server)
+{
+    testCaseSet("KCP still validates a reply after the reader leaves");
+    fixture_t fixture;
+    setup(&fixture, false, 3000, 3000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    parkLastWrite(ep, server);
+    (server ? closeService : closeApp)(ep);
+    kcp_session_t *receiver = server ? ep->server_session : ep->client_session;
+    // A two-byte record still needs validation. CLOSE must be exactly one byte.
+    receivePush(ep, server, kcpSessionControlBlock(receiver)->rcv_nxt, 0, 2, kKcpFrameClose, 0);
+    require(! kcpSessionIsAlive(receiver) && (server ? ep->service : ep->app)->aborting,
+            "KCP treated a malformed CLOSE as obsolete DATA");
+    teardown();
+}
+
 static void caseReceiveMessages(bool server)
 {
     for (unsigned closing = 0; closing < 2; ++closing)

@@ -9,10 +9,12 @@ void keepaliveclientLinestateInitialize(keepaliveclient_lstate_t *ls, line_t *l,
         &ls->input, lineGetBufferPool(l), kKeepAliveFramePrefixSize, 0, kKeepAliveReadChargeLimit, splice_output);
 }
 
-void keepaliveclientLinestateDestroy(tunnel_t *t, line_t *l)
+void keepaliveclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                   reason;
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    keepaliveclientUntrackLine(t, l);
+    if (ls->tunnel != NULL)
+        keepaliveclientUntrackLine(t, l);
     assert(ls->ping_item == NULL && ls->pong_deadline_item == NULL);
     spliceframereaderDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));

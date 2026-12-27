@@ -35,8 +35,8 @@ has a separate 96 MiB budget and must recover it after carrier loss and timeout.
   ceiling and a 1 MiB + 16 KiB parent ceiling. After the first child fills its
   window, the sibling must still exchange bytes. A fragmented RELEASE grants
   exactly one byte. Further releases must respect FlowPause. The test verifies
-  the suffix after Resume, carrier loss, handshake timeout and an empty child on
-  a replacement parent.
+  the suffix after Resume, delivery of the last DATA before carrier EOF,
+  handshake timeout and an empty child on a replacement parent.
 
 Success requires exact payloads, controls and terminal ordering, expected EOF
 at each failure boundary and clean shutdown of the echo connections and runtime.

@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -10,7 +11,7 @@ static void checkWaitingLimit(tunnel_t *t, line_t *l, halfduplexserver_lstate_t 
              "(buffered_bytes=%zu, effective_limit_bytes=%" PRIu64 ")",
              sbufGetLength(ls->buffering),
              halfduplexserverWaitingLimit(l));
-        tunnelCloseFrom(t, l, halfduplexserverCleanup);
+        tunnelCloseFrom(t, l);
     }
 }
 
@@ -175,7 +176,7 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
     /* Both submissions wait behind this transport callback. Keep the
      * initial body on the service until it can observe feedback from Init. */
     tunnelNextUpstreamInit(t, main);
-    if (download->transport_paused)
+    if (download->transport_paused && tunnelCanSend(ls->download_tunnel, ls->download_line, false))
         tunnelNextUpstreamPause(t, main);
     halfduplexserverScheduleStartup(t, main);
 }
@@ -193,7 +194,7 @@ static void handlePipeToWorker(tunnel_t *t, line_t *l, sbuf_t *buf, wid_t target
     }
 
     lineReuseBuffer(l, buf);
-    tunnelCloseFrom(t, l, halfduplexserverCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 static void handleUploadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls,
@@ -216,7 +217,7 @@ static void handleDuplicateUploadConnection(tunnel_t *t, line_t *l, halfduplexse
     LOGW("HalfDuplexServer: duplicate upload connection closed");
     lineReuseBuffer(l, ls->buffering);
     ls->buffering = NULL;
-    tunnelCloseFrom(t, l, halfduplexserverCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_lstate_t *ls,
@@ -238,7 +239,7 @@ static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, h
             LOGW("HalfDuplexServer: detached upload timed out with %u undelivered upload bytes",
                  sbufGetLength(initial) - kHLFDIntroSize);
             lineReuseBuffer(l, initial);
-            tunnelCloseFrom(t, l, halfduplexserverCleanup);
+            tunnelCloseFrom(t, l);
             return;
         }
         tunnel_t *owner = halfduplexserverOwner(t);
@@ -275,7 +276,7 @@ static void handleDuplicateDownloadConnection(tunnel_t *t, line_t *l, sbuf_t *bu
 {
     lineReuseBuffer(l, buf);
     LOGW("HalfDuplexServer: duplicate download connection closed");
-    tunnelCloseFrom(t, l, halfduplexserverCleanup);
+    tunnelCloseFrom(t, l);
 }
 
 static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexserver_tstate_t *ts,
@@ -292,7 +293,7 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
     if (! extractPairIdAndSetupConnection(l, ls, buf, &is_upload, &pair_id))
     {
         lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l, halfduplexserverCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
 
@@ -326,6 +327,19 @@ static void handleUnknownState(tunnel_t *t, line_t *l, sbuf_t *buf, halfduplexse
         return;
 
     case kHalfDuplexServerPendingMatchedLocal:
+        if (decision.peer->state != kCsUploadDetached)
+        {
+            line_t *peer = is_upload ? decision.peer->download_line : decision.peer->upload_line;
+            if (! tunnelDispatchAdmitCallback(peer, decision.peer->ingress_tunnel))
+            {
+                // The claim already removed the peer's table entry. Its
+                // cleanup still owns any retained introduction and body.
+                decision.peer->state = kCsTransportFinishPending;
+                lineReuseBuffer(l, buf);
+                tunnelFailLine(t, l);
+                return;
+            }
+        }
         if (is_upload)
         {
             handleUploadConnectionFound(t, l, buf, ls, decision.peer);
@@ -413,7 +427,7 @@ void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 if (ordinary == NULL)
                 {
                     lineReuseBuffer(l, buf);
-                    halfduplexserverCloseGroup(t, main, NULL, NULL);
+                    halfduplexserverCloseGroup(t, main, NULL, "startup upload rejected");
                     return;
                 }
                 buf = ordinary;
@@ -436,13 +450,14 @@ void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                          incoming_charge,
                          limits.charge);
                     lineReuseBuffer(l, buf);
-                    halfduplexserverCloseGroup(t, main, NULL, NULL);
+                    halfduplexserverCloseGroup(t, main, NULL, "startup upload rejected");
                     return;
                 }
                 halfduplexserverScheduleStartup(owner, main);
                 // The first retained delivery owns a local producer hold.
                 // A ready in-process source could otherwise send its entire
                 // stream before the worker gets a chance to replay startup.
+                tunnelBlockUpstreamPayload(t, l);
                 if (! main_ls->source_paused)
                 {
                     main_ls->source_paused = true;
@@ -474,5 +489,5 @@ void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 setup_failure:
     lineReuseBuffer(l, buf);
-    tunnelCloseFrom(t, l, halfduplexserverCleanup);
+    tunnelCloseFrom(t, l);
 }

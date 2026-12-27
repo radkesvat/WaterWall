@@ -7,7 +7,6 @@
 #include "global_state.h"
 #include "line.h"
 #include "objects/node.h"
-#include "tunnel_dispatch.h"
 
 #include "loggers/internal_logger.h"
 
@@ -103,8 +102,6 @@ void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index)
         tci->mux_server_tunnel_present = true;
     }
 
-    // The host also binds helpers and external instances allocated outside tunnelCreate().
-    tunnelBindHostCallbacks(t);
     t->chain = tci;
 }
 

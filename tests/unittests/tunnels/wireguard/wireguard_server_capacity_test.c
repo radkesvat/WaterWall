@@ -36,12 +36,6 @@ unsigned long long __wrap_getHRTimeUs(void)
     return (unsigned long long) fixture_millis * 1000U;
 }
 
-static void ingressFinish(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-}
-
 static line_t *openIngress(wg_server_fixture_t *f, wid_t wid, uint16_t port)
 {
     const wid_t previous = tosSetCurrentWorker(wid);
@@ -57,7 +51,7 @@ static line_t *openIngress(wg_server_fixture_t *f, wid_t wid, uint16_t port)
 static void closeIngress(wg_server_fixture_t *f, line_t *line)
 {
     const wid_t previous = tosSetCurrentWorker(lineGetWID(line));
-    tunnelCloseFrom(f->adapter, line, NULL);
+    tunnelCloseFrom(f->adapter, line);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -175,7 +169,7 @@ static void orphanAdmissionPressure(void)
     testCaseSet("WireGuard ingress admission after account expiry and roaming");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 2, ",\"max-unauthenticated-ingress\":2");
-    f.adapter->fnFinishD  = ingressFinish;
+    f.adapter->onLineCleanup = NULL; // These ingresses have no per-worker fixture slot.
     f.adapter->fnPayloadD = outputOnIngress;
     f.sink->fnPayloadU    = echoPayload;
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "pressure server startup failed");
@@ -259,7 +253,7 @@ int main(void)
     testCaseSet("wireguard_server_capacity_test");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 1, ",\"max-unauthenticated-ingress\":2");
-    f.adapter->fnFinishD  = ingressFinish;
+    f.adapter->onLineCleanup = NULL; // These ingresses have no per-worker fixture slot.
     f.adapter->fnPayloadD = outputOnIngress;
     f.sink->fnPayloadU    = echoPayload;
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "scale server startup failed");

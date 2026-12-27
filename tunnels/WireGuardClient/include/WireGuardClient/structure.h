@@ -40,7 +40,7 @@ typedef struct wireguardclient_tstate_s
 
 extern const wireguard_callbacks_t wireguardclientEngineCallbacks;
 
-void    wireguardclientRetireCarrier(tunnel_t *t, line_t *line);
+void    wireguardclientRetireCarrier(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void    wireguardclientWaitForCarrier(wireguardclient_tstate_t *state);
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state);
 bool    wireguardclientReadyForData(wireguardclient_tstate_t *state);

@@ -261,15 +261,16 @@ This is important for users expecting TCP-like backpressure. In this tunnel, pau
 
 #### Idle timeout behavior
 
-Each peer line is tracked in an idle table.
-
-Current timeouts:
-
-- about `30 seconds` after the first packet for a newly created peer line
-- about `300 seconds` for active peers after traffic continues
+Each static or dynamic peer line starts with a 30-second deadline.
+A complete accepted receive or successful send extends it to 300 seconds
+from activity. The first accepted datagram and a valid empty datagram
+both count. A paused or over-budget discard, a posted reply or a failed
+send cannot refresh the peer. Other users of the socket have their own
+deadlines.
 
 On expiry the listener removes the peer from the idle table and initiates
-close. A new datagram from the same peer can create a new line. If the
+close. A blocked or already closing line can be aborted. A new datagram
+from the same peer can create a new line. If the
 worker refuses the first idle timer or the next node rejects Init, the
 listener drops the first datagram and leaves no stale peer.
 

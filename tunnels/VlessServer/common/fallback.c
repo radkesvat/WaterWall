@@ -3,7 +3,7 @@
 static bool vlessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
 {
     if (result == kFallbackReplayRefused)
-        vlessserverCloseLineBidirectional(t, l);
+        tunnelFailLine(t, l);
     return result == kFallbackReplayOk;
 }
 
@@ -48,7 +48,7 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
         return false;
     /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->pending_receiver_pause)
+    if (ls->pending_receiver_pause && tunnelCanSend(t, l, false))
     {
         ls->pending_receiver_pause = false;
         tunnelNextUpstreamPause(t, l);
@@ -57,14 +57,6 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     }
     return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
 failed:
-    vlessserverCloseLineBidirectional(t, l);
+    tunnelCloseFrom(t, l);
     return false;
-}
-
-void vlessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
-{
-    ls->phase = kVlessServerPhaseClosing;
-    fallbackReplayCloseFromPrev(&ls->fallback, l);
-    vlessserverLinestateDestroy(ls);
-    tunnelNextUpstreamFinish(t, l);
 }

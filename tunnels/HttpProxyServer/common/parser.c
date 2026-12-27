@@ -10,8 +10,7 @@ static bool append(char *out, size_t cap, size_t *len, const char *value)
     return true;
 }
 
-bool hpsRewriteHeader(const hps_header_t *h, bool response, bool client_http10, bool close, char *out, size_t cap,
-                      size_t *length)
+bool hpsRewriteHeader(const hps_header_t *h, bool response, bool client_http10, char *out, size_t cap, size_t *length)
 {
     size_t n = 0;
     char   num[64];
@@ -68,7 +67,7 @@ bool hpsRewriteHeader(const hps_header_t *h, bool response, bool client_http10, 
     else if (h->chunked && ! (response && client_http10))
         ADD("Transfer-Encoding: chunked\r\n");
     ADD(h->http10 ? "Via: 1.0 WaterWall\r\n" : "Via: 1.1 WaterWall\r\n");
-    if (close)
+    if (! response || h->status >= 200)
         ADD("Connection: close\r\n");
     ADD("\r\n");
     *length = n;

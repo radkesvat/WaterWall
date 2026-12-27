@@ -33,6 +33,7 @@ if(TARGET TlsServer)
   waterwall_line_failure_test_use_tunnel(tlsserver_line_failure_test TlsServer)
   target_link_options(tlsserver_line_failure_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
+    "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=wtimerAddDeadline"
     "-Wl,--wrap=BIO_new"
     "-Wl,--wrap=BIO_free"
@@ -113,4 +114,17 @@ if(TARGET TlsClient)
     add_waterwall_unit_test(waterwall.tlsclient_fragment_unit tlsclient_fragment_test
       "unit;tunnels;tlsclient;fragmenter;configuration;lifetime")
   endif()
+endif()
+
+if(LINUX AND TARGET TlsClient AND TARGET TlsServer)
+  waterwall_add_native_executable(tls_stacked_acceptance_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tls/tls_stacked_acceptance_test.c
+      ${WATERWALL_LINE_FAILURE_WW_SOURCES})
+  target_compile_definitions(tls_stacked_acceptance_test PRIVATE
+    TLSSERVER_TEST_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
+    TLSSERVER_TEST_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key")
+  target_link_options(tls_stacked_acceptance_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  target_link_libraries(tls_stacked_acceptance_test PRIVATE TlsClient TlsServer ww)
+  add_waterwall_unit_test(waterwall.tls_stacked_acceptance_unit tls_stacked_acceptance_test
+    "unit;tunnels;tlsserver;tlsclient;handshake;dispatch")
 endif()

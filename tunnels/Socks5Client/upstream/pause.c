@@ -8,16 +8,12 @@ void socks5clientTunnelUpstreamPause(tunnel_t *t, line_t *l)
     if (ls->phase == kSocks5ClientPhaseClosing)
         return;
 
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
+    if (ls->phase != kSocks5ClientPhaseEstablished)
     {
+        /* The control or direct transport still owes negotiation replies. */
         ls->prev_paused = true;
-        line_t *udp_l = ls->udp_line;
-        if (udp_l != NULL)
-        {
-            tunnelNextUpstreamPause(t, udp_l);
-        }
         return;
     }
 
-    tunnelNextUpstreamPause(t, l);
+    tunnelNextUpstreamPause(t, ls->kind == kSocks5ClientLineKindUdpApplication ? ls->udp_line : l);
 }

@@ -156,8 +156,7 @@ static bool bindSourceIpIfNeeded(int sockfd, int addr_type, const tcpconnector_s
     return true;
 }
 
-static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate_t *ls,
-                                     const tcpconnector_prepared_connection_t *prepared)
+static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_prepared_connection_t *prepared)
 {
     tcpconnector_tstate_t               *ts             = tunnelGetState(t);
     address_context_t                   *dest_ctx       = &(l->routing_context.dest_ctx);
@@ -279,9 +278,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
     local_idle_table_t *table = tcpconnectorTryEnsureLineIdleTable(ts, l);
     if (UNLIKELY(table == NULL))
         goto fail_io;
-    ls->idle_handle = localidletableCreateItem(
-        table, tcpconnectorIdleKey(io), ls, tcpconnectorOnIdleConnectionExpire, kReadWriteTimeoutMs);
-    if (UNLIKELY(ls->idle_handle == NULL))
+    if (! tcpAdapterAttach(t, l, io, table, true, kReadWriteTimeoutMs, kReadWriteTimeoutMs))
     {
         LOGE("TcpConnector: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
         goto fail_io;
@@ -289,10 +286,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
 
     sockaddr_u addr = addresscontextToSockAddr(dest_ctx);
     wioSetPeerAddr(io, &addr.sa, (int) sockaddrLen(&addr));
-    ls->io = io;
-    weventSetUserData(io, ls);
     wioSetCallBackConnect(io, tcpconnectorOnOutBoundConnected);
-    wioSetCallBackClose(io, tcpconnectorOnClose);
     wioSetConnectTimeout(io, kConnectTimeoutMs);
 
     discard wioConnect(io);
@@ -302,7 +296,10 @@ fail_io:
     wioClose(io);
 fail:
     SAFE_CLOSESOCKET(sockfd);
-    tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
+    if (tunnelPayloadPending(l, true))
+        tunnelFailLine(t, l);
+    else
+        tunnelCloseFrom(t, l);
     return;
 }
 
@@ -379,7 +376,6 @@ bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     tcpconnector_tstate_t                    *ts = tunnelGetState(t);
-    tcpconnector_lstate_t                    *ls = lineGetState(l, t);
     const tcpconnector_prepared_connection_t *prepared =
         domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
     address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
@@ -390,18 +386,18 @@ void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    ls->tunnel = t;
-    ls->line   = l;
-
     if (! addresscontextCanConvertToSockAddr(dest_ctx) || ! addresscontextHasPort(dest_ctx))
     {
         LOGE("TcpConnector: destination address or port is not initialized");
         goto fail;
     }
 
-    tcpconnectorBeginConnect(t, l, ls, prepared);
+    tcpconnectorBeginConnect(t, l, prepared);
     return;
 
 fail:
-    tunnelCloseFrom(t, l, tcpconnectorLinestateDestroy);
+    if (tunnelPayloadPending(l, true))
+        tunnelFailLine(t, l);
+    else
+        tunnelCloseFrom(t, l);
 }

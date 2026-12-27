@@ -55,7 +55,7 @@ static void initEst(est_fixture_t *f, line_t *l)
 
 static void backendLoss(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
@@ -74,7 +74,7 @@ static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
     f->node->fnResumeU       = vlessserverTunnelUpstreamResume;
     f->node->fnEstD          = vlessserverTunnelDownstreamEst;
     f->node->fnPayloadD      = vlessserverTunnelDownstreamPayload;
-    f->node->fnFinishD       = vlessserverTunnelDownstreamFinish;
+    f->node->onLineCleanup   = vlessserverCleanup;
     f->node->fnPauseD        = vlessserverTunnelDownstreamPause;
     f->node->fnResumeD       = vlessserverTunnelDownstreamResume;
     vlessserver_tstate_t *ts = tunnelGetState(f->node);
@@ -106,7 +106,7 @@ static void sendRequest(est_fixture_t *f, const vlessserver_user_t *user, bool u
 
 static void closeFixture(est_fixture_t *f)
 {
-    tunnelCloseFrom(f->prev, f->line, NULL);
+    tunnelCloseFrom(f->prev, f->line);
     twfRequireLineStateZeroed(f->line, f->node, "VlessServer state survives owner Finish");
     estFixtureDestroy(f);
 }
@@ -292,7 +292,7 @@ static void testTcpResponseDrainsThroughPause(bool second_reply)
 
 static void closeFromEst(est_fixture_t *f, line_t *l)
 {
-    tunnelCloseFrom(f->prev, l, NULL);
+    tunnelCloseFrom(f->prev, l);
 }
 
 static void testCloseDuringEst(void)
@@ -313,6 +313,44 @@ static void finishBackendFromEst(est_fixture_t *f, line_t *l)
 {
     discard l;
     tunnelDownstreamPause(f->next, backendLine(f));
+}
+
+static void retireWithInput(tunnel_t *t, line_t *line)
+{
+    est_fixture_t *f = estContext(t);
+    tunnelPrevDownstreamPayload(t, line, estBytes(line, "X", 1));
+    for (unsigned i = 0; i < 130; ++i)
+        tunnelPrevDownstreamEst(t, line);
+    tunnelCloseFrom(t, line);
+    applicationInput(f, 'B');
+}
+
+static void testRetiringBackend(void)
+{
+    twfSetCase("a new frame waits for the previous fixed UDP destination to retire");
+    est_fixture_t      f;
+    vlessserver_user_t user;
+    setupVless(&f, &user);
+    f.on_init = initEst;
+    sendRequest(&f, &user, true);
+    line_t *old = backendLine(&f);
+    lineRef(old);
+    f.next->fnResumeU = retireWithInput;
+    tunnelUpstreamResume(f.next, old);
+    f.next->fnResumeU        = estFlow;
+    vlessserver_lstate_t *ls = lineGetState(f.line, f.node);
+    twfRequire(ls->waiting_for_remote && ls->udp_remote_line == old && f.init_count == 1 && f.up_len == 1 &&
+                   bufferreaderLength(&ls->reader) == 3,
+               "new datagram was assigned to a sealed backend");
+    for (unsigned turn = 0; turn < 5 && lineRunnableEventCount(old); ++turn)
+        discard wloopProcessEvents(f.env.loop, 0);
+    const uint8_t expected[] = {0, 0, 0, 1, 'X'};
+    twfRequire(! lineIsAlive(old) && ls->udp_remote_line != old && ! ls->waiting_for_remote && f.est_count == 1 &&
+                   f.init_count == 2 && f.up_len == 2 && memoryEqual(f.up, "AB", 2) && f.down_len == sizeof(expected) &&
+                   memoryEqual(f.down, expected, sizeof(expected)),
+               "old reply or old Finish crossed into the replacement");
+    twfReleaseObservedLine(old);
+    closeFixture(&f);
 }
 
 static void testBackendFinishDuringEst(void)
@@ -342,10 +380,12 @@ static void testBackendFinishDuringEst(void)
 
 static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
 {
+    bool                          oversized_charge = sbufGetQueueCharge(buf) > kLineQueueLimit;
     const tunnel_payload_result_t result = tunnelSubmitPayload(f->next, l, false, buf, NULL, NULL);
     if (f->on_est)
-        twfRequire(result == kTunnelPayloadRefused && ! lineCanStartWork(l, f->node) && f->down_len == 0,
-                   "queued reply exceeded the dispatch allowance without retiring the line");
+        twfRequire(result == (oversized_charge ? kTunnelPayloadRefused : kTunnelPayloadQueued) &&
+                       lineCanStartWork(l, f->node) != oversized_charge && f->down_len == 0,
+                   "queued reply reached the wrong admission boundary");
     else
         twfRequire(result == kTunnelPayloadInline, "direct reply missed the protocol limit check");
 }
@@ -368,7 +408,7 @@ static void overflowResponseCharge(est_fixture_t *f, line_t *l)
 
 static void testResponseLimit(est_inject_fn inject, bool queued)
 {
-    twfSetCase(queued ? "oversized reply during Est exceeds the dispatcher limit"
+    twfSetCase(queued ? "oversized reply during Est reaches the applicable limit"
                       : "oversized direct reply exceeds the first response limit");
     est_fixture_t      f;
     vlessserver_user_t user;
@@ -378,8 +418,12 @@ static void testResponseLimit(est_inject_fn inject, bool queued)
     sendRequest(&f, &user, false);
     if (! queued)
         inject(&f, f.line);
-    twfRequire(! lineIsAlive(f.line) && f.est_count == 1 && f.up_finish_count == 1 && f.down_finish_count == 1 &&
-                   f.up_len == 1 && f.up[0] == 'A' && f.down_len == 0,
+    if (lineRunnableEventCount(f.line))
+        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not settle the oversized response turn");
+    /* A direct empty allocation has no stream bytes to lose. */
+    const bool abort = queued || inject == overflowResponseBytes;
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting == abort && f.est_count == 1 && f.up_finish_count == ! abort &&
+                   f.down_finish_count == ! abort && f.up_len == 1 && f.up[0] == 'A' && f.down_len == 0,
                "VlessServer response overflow lost earlier input or failed to close");
     twfRequireLineStateZeroed(f.line, f.node, "VlessServer response overflow retained state");
     estFixtureDestroy(&f);
@@ -389,7 +433,34 @@ static void closeOnReplayedPause(tunnel_t *t, line_t *l)
 {
     est_fixture_t *f = estContext(t);
     ++f->pause_count;
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
+}
+
+static void verifyStartup(est_fixture_t *f, line_t *line)
+{
+    const address_context_t *dest = lineGetDestinationAddressContext(line);
+    twfRequire(lineHasAuthenticatedCredentials(line, NULL, "42424242-4242-4242-4242-424242424242") &&
+                   dest->port == 443 && dest->proto_tcp && addresscontextIsIpv4(dest) && ! f->up_len &&
+                   ! f->pause_count,
+               "TCP branch entered before identity and destination were complete");
+    tunnelUpstreamPause(f->node, line);
+    applicationInput(f, 'B');
+}
+
+static void testCanceledStartupPressure(void)
+{
+    twfSetCase("a canceled pre-Init Pause is distinct from a new Pause during TCP Init");
+    est_fixture_t      f;
+    vlessserver_user_t user;
+    setupVless(&f, &user);
+    f.on_init = verifyStartup;
+    tunnelNextUpstreamPause(f.prev, f.line);
+    tunnelNextUpstreamResume(f.prev, f.line);
+    twfRequire(! f.init_count && ! f.pause_count, "pending pressure opened a branch");
+    sendRequest(&f, &user, false);
+    twfRequire(f.init_count == 1 && f.pause_count == 1 && f.up_len == 2 && memoryEqual(f.up, "AB", 2),
+               "late pressure canceled the original tail or repeated the saved hold");
+    closeFixture(&f);
 }
 
 static void testPauseBeforeBranchInit(bool udp, bool close)
@@ -430,7 +501,7 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
         {
             line_t *first_backend = backendLine(&f);
             lineRef(first_backend);
-            tunnelCloseFrom(f.next, first_backend, NULL);
+            tunnelCloseFrom(f.next, first_backend);
             twfRequire(! lineIsAlive(first_backend) && lineIsAlive(f.line),
                        "VlessServer backend Finish killed the client or retained its owned line");
             lineUnref(first_backend);
@@ -516,8 +587,10 @@ int main(void)
     testTcpResponseDrainsThroughPause(true);
     testUdpResponsePausesOnReentry();
     testBackendFinishDuringEst();
+    testRetiringBackend();
     testUdpSplitLengthPrefix(false);
     testUdpSplitLengthPrefix(true);
+    testCanceledStartupPressure();
     testPauseBeforeBranchInit(false, false);
     testPauseBeforeBranchInit(true, false);
     testPauseBeforeBranchInit(false, true);

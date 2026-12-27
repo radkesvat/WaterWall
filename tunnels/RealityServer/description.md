@@ -111,8 +111,9 @@ It relays `Pause` and `Resume` independently in each direction.
   If still current after protected `Init`, the server forwards it once before the first
   application payload. An earlier `Resume` cancels it. Ready data can still flow during `Pause`.
 - A visitor `Pause` stops frontend reads. The server releases that hold after protected
-  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. Queued feedback is checked
-  first. If the protected branch also paused reads, they remain stopped until its `Resume`.
+  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. The server first checks
+  queued pressure on the protected path. If that path also paused reads, they
+  remain stopped until its `Resume`.
 
 During protected startup the worker orders later input behind earlier wire bytes.
 A Resume submitted during Init follows the outstanding Pause and original tail.
@@ -139,7 +140,13 @@ authorization or worker shutdown.
 Authorization detaches the visitor before initializing protected `next` on
 the frontend. Visitor `Finish` may arrive later. Queued visitor replies cannot
 enter the protected stream. A protected service refusing `Init` receives no
-pending application record.
+pending application record. When the frontend finishes during startup,
+already accepted application bytes still reach the service in order.
+During TLS 1.3 handoff, the visitor and frontend run independently.
+Keep cover bytes already submitted to the frontend ahead of the ACK.
+Complete a partial cover record before publishing the cutoff. Once
+published, the cutoff blocks every later visitor byte, including
+replies still queued on the visitor line.
 
 The server submits its final alert before wire `Finish`. A received `Finish`
 continues only away from its sender. Delivery may wait until the active

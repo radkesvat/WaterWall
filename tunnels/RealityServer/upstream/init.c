@@ -6,7 +6,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
@@ -18,7 +18,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     realityserver_worker_t *worker = &ts->workers[wid];
     if (worker->quiescing)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     realityserverLinestateInitialize(ls, lineGetBufferPool(l));

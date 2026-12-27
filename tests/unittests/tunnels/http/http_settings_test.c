@@ -30,19 +30,17 @@ static void checkCommonLimits(void)
     static const struct
     {
         const char *json;
-        uint32_t    drain, data, stream;
+        uint32_t    data, stream;
         int32_t     connection;
     } accepted[] = {
-        {"{}", 30000, 16777216, kStream, kConnection},
-        {"{\"close-drain-timeout-ms\":1,\"http2-data-limit\":2097152,\"http2-stream-window\":65535,"
+        {"{}", 16777216, kStream, kConnection},
+        {"{\"http2-data-limit\":2097152,\"http2-stream-window\":65535,"
          "\"http2-connection-window\":65535}",
-         1,
          2097152,
          65535,
          65535},
-        {"{\"close-drain-timeout-ms\":86400000,\"http2-data-limit\":2147483647,\"http2-stream-window\":2147483647,"
+        {"{\"http2-data-limit\":2147483647,\"http2-stream-window\":2147483647,"
          "\"http2-connection-window\":2147483647}",
-         86400000,
          INT32_MAX,
          INT32_MAX,
          INT32_MAX},
@@ -52,12 +50,10 @@ static void checkCommonLimits(void)
         testCaseSet(accepted[i].json);
         cJSON *settings = cJSON_Parse(accepted[i].json);
         TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
-        uint32_t    drain;
         h2_limits_t h2;
-        TEST_REQUIRE(TEST_FAILURE_EXIT, httpParseDrainTimeout(settings, "HTTP", &drain), "invalid drain timeout");
+        TEST_REQUIRE(TEST_FAILURE_EXIT, httpCheckCloseSettings(settings, "HTTP"), "rejected absent timeout");
         TEST_REQUIRE(
             TEST_FAILURE_EXIT, h2ParseLimits(settings, "HTTP", &h2, kStream, kConnection), "invalid HTTP/2 limits");
-        TEST_EQUAL_UINT(TEST_FAILURE_EXIT, drain, accepted[i].drain, "drain timeout");
         TEST_EQUAL_UINT(TEST_FAILURE_EXIT, h2.data_limit, accepted[i].data, "data limit");
         TEST_EQUAL_UINT(TEST_FAILURE_EXIT, h2.stream_window, accepted[i].stream, "stream window");
         TEST_EQUAL_INT(TEST_FAILURE_EXIT, h2.connection_window, accepted[i].connection, "connection window");
@@ -65,17 +61,10 @@ static void checkCommonLimits(void)
     }
 
     static const char *const rejected[] = {
-        "{\"close-drain-timeout-ms\":null}",
-        "{\"close-drain-timeout-ms\":false}",
-        "{\"close-drain-timeout-ms\":true}",
-        "{\"close-drain-timeout-ms\":\"1000\"}",
-        "{\"close-drain-timeout-ms\":[]}",
-        "{\"close-drain-timeout-ms\":{}}",
+        "{\"close-drain-timeout-ms\":30000}",
         "{\"close-drain-timeout-ms\":0}",
-        "{\"close-drain-timeout-ms\":-1}",
-        "{\"close-drain-timeout-ms\":1.5}",
-        "{\"close-drain-timeout-ms\":86400001}",
-        "{\"close-drain-timeout-ms\":1e20}",
+        "{\"close-drain-timeout-ms\":null}",
+        "{\"close-drain-timeout-ms\\u0000alias\":1000}",
         "{\"http2-data-limit\":null}",
         "{\"http2-data-limit\":true}",
         "{\"http2-data-limit\":\"16777216\"}",
@@ -100,12 +89,10 @@ static void checkCommonLimits(void)
         testCaseSet(rejected[i]);
         cJSON *settings = cJSON_Parse(rejected[i]);
         TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
-        uint32_t    drain;
         h2_limits_t h2;
         if (cJSON_HasObjectItem(settings, "close-drain-timeout-ms"))
-            TEST_REQUIRE(TEST_FAILURE_EXIT,
-                         ! httpParseDrainTimeout(settings, "HTTP", &drain),
-                         "accepted malformed drain timeout");
+            TEST_REQUIRE(
+                TEST_FAILURE_EXIT, ! httpCheckCloseSettings(settings, "HTTP"), "accepted removed HTTP timeout");
         else
             TEST_REQUIRE(TEST_FAILURE_EXIT,
                          ! h2ParseLimits(settings, "HTTP", &h2, kStream, kConnection),
@@ -180,6 +167,10 @@ static void checkSettings(node_t *node, const char *json, bool valid)
 static void checkMethods(node_t *node)
 {
     checkSettings(node, "{\"host\":\"example.test\",\"method\":\"POST\"}", true);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":1,\"close-drain-timeout-ms\":30000}", false);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":2,\"close-drain-timeout-ms\":null}", false);
+    checkSettings(node, "{\"host\":\"example.test\",\"close-drain-timeout-ms\\u0000suffix\":1000}", false);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":\"both\",\"close-drain-timeout-ms\":0}", false);
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":1,\"method\":\"CONNECT\"}", true);
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":2,\"method\":\"CONNECT\"}", false);
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":\"both\",\"method\":\"CONNECT\"}", false);
@@ -244,6 +235,7 @@ int main(void)
 #ifdef WW_TEST_HTTP_CLIENT
     node_t client = nodeHttpClientGet();
     checkMethods(&client);
+    checkSettings(&client, "{\"host\":\"example.test\",\"stay-alive\":true,\"close-drain-timeout-ms\":1000}", false);
     checkSettings(&client, raw_connect, true);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":0}", false);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":1}", true);

@@ -156,6 +156,13 @@ up native compatibility.
 
 ### Flow control and memory
 
+- Local send pressure stops new stream input at this node. WaterWall queues
+  in-flight writes until the local hold clears. Datagram processing can
+  continue to receive acknowledgements. If the application closes while a
+  write is queued, its read hold can clear before that write drains.
+  A paused reader keeps its pending replies. Once the reader closes,
+  the node discards obsolete replies so later acknowledgements can
+  release the final write.
 - `EnetServer` pauses the next node when outstanding stream bytes exceed
   `send-buffer-limit`. This includes writes waiting for startup or a callback
   to return, plus bytes already handed to ENet and awaiting acknowledgement.
@@ -188,27 +195,32 @@ up native compatibility.
 
 - When the next node finishes the stream, `EnetServer` accepts no more bytes,
   lets ENet deliver every byte it already accepted, and then disconnects
-  natively. The previous node receives Finish on the carrier only after that.
+  natively. The carrier remains open for this drain.
   If the stream paused carrier reads, Finish releases the hold so acknowledgements
   can arrive during the drain. The node discards incoming stream bytes after Finish.
 - `close-drain-timeout-ms` after that Finish the node stops waiting, sends one
   disconnect and closes. It logs a warning with the number of unacknowledged
   bytes. A close that finished earlier is not proof of delivery either: ENet
   reports the end of a close in the same way when the peer times out.
-- When the peer disconnects, ready bytes preceding the disconnect are
-  delivered first. The next node then receives Finish, and the previous node
-  receives Finish on the carrier. Bytes that were still unsent locally are
-  discarded; ENet has no half-close.
-- When the previous node finishes the carrier, `EnetServer` detaches the
-  borrowed carrier immediately. During normal operation it delivers ready
-  decoded bytes to the attached service in order before sending Finish
-  to the next node.
+- When the peer disconnects, ENet discards bytes still unsent locally.
+  ENet has no half-close. The node requests closure of the carrier if it
+  is still attached. On orderly peer close, `EnetServer` submits
+  ready decoded bytes to the attached service in order.
+- An ordinary carrier `Finish` from the previous node stops the outgoing
+  drain. The node sends and receives no new datagrams.
+  ENet still processes datagrams already accepted from the carrier.
+  If the service remains open, ENet can defer `Finish` to deliver
+  contiguous decoded bytes in order.
+  Delivery beyond a gap is not guaranteed.
+- If the receiver pauses or blocks, delivery can continue after Resume or
+  Unblock until WaterWall's line close deadline. Bytes already handed to
+  WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
+  final pass. If the session ends while it still holds decoded bytes
+  owed to the service, WaterWall aborts the stream.
 - The server waits up to `no-recv-timeout-ms` from carrier setup for the
   handshake to finish, including the final acknowledgement. Retries do not
   extend the deadline. On timeout, the server finishes the carrier without
   creating a stream line.
-- At peer or carrier close, the node discards decoded bytes that still
-  cannot be handed off to the stream.
 - At shutdown every connection ends without waiting for a drain.
 
 ### Troubleshooting

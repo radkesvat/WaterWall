@@ -16,7 +16,7 @@ static bool ptcReceiveCreditFailureLocked(ptc_lstate_t *ls, const char *reason)
     ls->rx_uncredited   = 0;
     ls->read_paused_len = 0;
 
-    discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "receive-credit failure close");
+    tunnelFailLine(ls->tunnel, ls->line);
     return false;
 }
 

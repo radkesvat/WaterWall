@@ -14,7 +14,7 @@ enum
 typedef struct
 {
     line_t  *line;
-    unsigned controls, messages, customs, reversals;
+    unsigned controls, messages, customs, reversals, withdrawals;
     bool     in_message, next_root;
 } batch_boundary_t;
 
@@ -35,6 +35,13 @@ static void batchForward(tunnel_t *peer, line_t *line)
     batch_boundary_t *probe = tunnelGetState(peer->prev);
     require(probe->in_message, "idle same-direction forward was delayed");
     tunnelPrevDownstreamPause(peer, line);
+}
+
+static void batchWithdraw(tunnel_t *peer, line_t *line)
+{
+    batch_boundary_t *probe = tunnelGetState(peer->prev);
+    require(! tunnelCanSend(peer, line, false) && ++probe->withdrawals == 1,
+            "closing source pressure was released twice or while open");
 }
 
 static void batchFinish(tunnel_t *peer, line_t *line)
@@ -96,6 +103,7 @@ void testWorkerMessageTunnelBoundary(void)
     owner->fnPauseD              = batchReverse;
     peer->fnInitU                = batchForward;
     peer->fnPauseU               = batchForward;
+    peer->fnResumeU              = batchWithdraw;
     peer->fnFinishU              = batchFinish;
     tunnel_t         *slots[]    = {owner, peer};
     tunnel_chain_t   *chain      = twfChainCreate(slots, 2, false);
@@ -125,7 +133,8 @@ void testWorkerMessageTunnelBoundary(void)
 #endif
     require(wloopProcessEvents(loop, 0) >= 0 && probe->reversals == 2 && ! lineRunnableEventCount(probe->line),
             "retry did not settle the second reversal once");
-    tunnelCloseFrom(owner, probe->line, NULL);
+    tunnelCloseFrom(owner, probe->line);
+    require(probe->withdrawals == 1, "closing edge retained delivered pressure");
     twfReleaseObservedLine(probe->line);
     twfChainDestroy(chain);
     tunnelDestroy(peer);

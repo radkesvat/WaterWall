@@ -104,7 +104,8 @@ typedef struct streamfragmenter_lstate_s
     buffer_budget_t               budget;
     wtimer_t                     *timer;
     wloop_deferred_t              wake;
-    tunnel_feedback_wait_t        handoff;
+    tunnel_feedback_wait_t        handoff, release;
+    tunnel_drain_t                timer_op, wake_op;
     uint64_t                      deadline_us;
     uint64_t                      assembly_deadline_us;
     streamfragmenter_tls_parser_t tls_parser;
@@ -117,16 +118,13 @@ typedef struct streamfragmenter_lstate_s
     bool                          source_paused : 1; // Local retained-job hold.
     bool                          next_paused : 1;   // Independent received pressure toward prev.
     bool                          waiting_for_est : 1;
-    bool                          settling_est : 1; // Finish during the first Est still cancels startup output.
 } streamfragmenter_lstate_t;
 
 bool streamfragmenterLoadSettings(streamfragmenter_tstate_t *ts, const cJSON *settings);
 void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t *t, line_t *l);
-void streamfragmenterLinestateDestroy(tunnel_t *t, line_t *l);
+void streamfragmenterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void streamfragmenterTryTransparent(tunnel_t *t, line_t *l);
-void streamfragmenterCloseLine(tunnel_t *t, line_t *l);
 void streamfragmenterDrain(tunnel_t *t, line_t *l);
-void streamfragmenterFlushReady(tunnel_t *t, line_t *l);
 void streamfragmenterYieldDrain(streamfragmenter_lstate_t *ls);
 bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind);
 void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const char *operation, size_t incoming_bytes,
@@ -146,7 +144,6 @@ uint32_t                      streamfragmenterTlsRewriteLength(const sbuf_t *ori
 void streamfragmenterTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void streamfragmenterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void streamfragmenterTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void streamfragmenterTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void streamfragmenterTunnelDownstreamResume(tunnel_t *t, line_t *l);

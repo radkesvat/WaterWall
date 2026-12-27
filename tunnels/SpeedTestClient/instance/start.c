@@ -2,14 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-static void speedtestclientInitSettled(void *userdata)
+static void speedtestclientStartHello(void *userdata)
 {
     speedtestclient_lstate_t *ls    = userdata;
     tunnel_t                 *t     = ls->tunnel;
     line_t                   *l     = ls->line;
     speedtestclient_tstate_t *state = tunnelGetState(t);
     ls->send_scheduled              = false;
-    if (atomicLoadRelaxed(&state->stopping) || ! speedtestclientScheduleSend(t, l, ls))
+    if (atomicLoadRelaxed(&state->stopping) || ! tunnelCanSend(t, l, true) || ! speedtestclientScheduleSend(t, l, ls))
         return;
 
     // A surviving paused stream still needs its original watchdog.
@@ -50,11 +50,13 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
     speedtestclientLinestateInitialize(ls, t, l, stream_id);
     assert(state->owned_lines[stream_id] == NULL);
     state->owned_lines[stream_id] = l;
-    // Reserve one sender through Init feedback. Reverse Finish waits
-    // for this worker callback, then cancels the startup decision.
+    // Keep Resume from scheduling a second sender. A queued rejection
+    // seals the edge immediately, even if Finish runs on a later turn.
     ls->send_scheduled = true;
     tunnelNextUpstreamInit(t, l);
-    if (! tunnelAfterFeedback(l, &ls->feedback, speedtestclientInitSettled, ls))
+    if (! tunnelPressurePending(t, l, true))
+        speedtestclientStartHello(ls);
+    else if (! tunnelDecide(t, l, true, kTunnelDecisionPressure, false, &ls->feedback, speedtestclientStartHello, ls))
         ls->send_scheduled = false;
 }
 

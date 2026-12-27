@@ -9,7 +9,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `JunkDatagramSender` is a composable middle tunnel that injects generated junk datagram payloads before the first upstream payloads of a line. It is intended for camouflage and protocol-noise experiments around UDP-like paths, while still preserving Waterwall's normal line lifecycle and callback directions.
 
-The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads, `Est`, pause/resume, and finish callbacks are otherwise pass-through.
+The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads, `Est`, `Pause` and `Resume` otherwise pass through unchanged.
 
 When datagram generation is enabled, a normal line selects UDP from the
 destination offer before `Init` continues. A line without a UDP offer is
@@ -135,10 +135,14 @@ the batch. The publication gate then stops generation and the node recycles
 its remaining application buffer.
 
 Delayed duplicates keep the triggering packet or datagram's original route.
-The scheduler owns each copy on every submission result. Retirement cancels
-tasks on a normal line. A packet line stays live, so a delayed task also
-checks local publication before forwarding. Either `Finish` closes publication
-in both directions before propagating away from the sender.
+The scheduler owns each copy on every submission result. On a normal line,
+the dispatcher propagates `Finish` and runs registered cleanup. Cleanup
+clears the trigger count and stops sends in both directions, including on abort.
+Retirement cancels pending tasks.
+
+On a worker packet line, the node stops sending payloads in both directions
+before it forwards `Finish` in the received direction. The line stays live,
+so delayed tasks check the publication flag before forwarding.
 
 ### Splice support
 

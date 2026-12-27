@@ -314,7 +314,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
                  message_body_len,
                  (unsigned) kAuthenticationClientRevisionHeaderSize);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
         if (UNLIKELY(message_body_len >
@@ -325,7 +325,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
                  message_body_len,
                  (unsigned) (kAuthenticationClientMaxResponsePayload + kAuthenticationClientRevisionHeaderSize));
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
 
@@ -353,7 +353,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
         {
             lineReuseBuffer(l, payload);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
-            authenticationclientRecoverControlLine(t, l, true);
+            authenticationclientCloseControlLine(t, l);
             return false;
         }
 

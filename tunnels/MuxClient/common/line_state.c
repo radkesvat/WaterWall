@@ -2,13 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void muxclientCloseFromProtocol(tunnel_t *t, line_t *child_l)
-{
-    muxclient_lstate_t *child  = lineGetState(child_l, t);
-    muxclient_lstate_t *parent = child->parent;
-    muxclientCloseChildKeepParent(t, tunnelGetState(t), parent->l, parent, child, true);
-}
-
 static void muxclientPeerPong(tunnel_t *t, line_t *parent_l, mux_cid_t token)
 {
     muxclient_lstate_t       *parent = lineGetState(parent_l, t);
@@ -31,11 +24,7 @@ static void muxclientCheckIdle(tunnel_t *t, line_t *parent_l)
 static const mux_role_t muxclientRole = {
     .orientation = kMuxChildrenTowardPrev,
     .defer       = muxclientDeferChild,
-    .sync        = muxclientSyncChildSource,
     .loss        = muxclientHandleParentLoss,
-    .close       = muxclientCloseFromProtocol,
-    .defer_input = muxclientDeferOpenChildInput,
-    .peer_close  = muxclientAdvancePeerClose,
     .idle        = muxclientCheckIdle,
     .pong        = muxclientPeerPong,
 };
@@ -55,24 +44,20 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
                 &ts->limits,
                 &ts->memory_budget,
                 &worker->deferred_closes,
+                &worker->reactive,
                 ts->flow_control == kMuxCredit,
+                ts->keepalive,
                 ts->log_main_line_stats ? &worker->pressure_generation : NULL);
     if (is_child)
         return;
     ls->creation_epoch = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
     if (ts->flow_control == kMuxCredit)
-        muxInitCredit(ls,
-                      &worker->credit,
-                      &ts->memory_budget,
-                      &ls->parent_state->child_close_depth,
-                      ts->keepalive,
-                      ts->adaptive_window);
+        muxInitCredit(ls, &worker->credit, &ts->memory_budget, ts->keepalive, ts->adaptive_window);
 }
 
 void muxclientLinestateDestroy(muxclient_lstate_t *ls)
 {
     muxclient_tstate_t *ts = tunnelGetState(ls->t);
-    muxCancelWait(&ls->startup);
     if (ls->parent_state)
     {
         assert(! ls->parent_state->ping_item && ! ls->parent_state->pong_deadline_item);

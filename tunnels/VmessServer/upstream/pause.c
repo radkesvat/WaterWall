@@ -11,8 +11,8 @@ void vmessserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 
     assert(ls->line_kind == kVmessServerLineKindClient);
 
-    /* TCP and fallback relay immediately even inside Init, superseding any
-     * pending Pause. UDP retains pressure across backend replacement. */
+    /* TCP and fallback relay immediately. Native UDP keeps pressure across
+     * backend replacement. Packetaddr pauses the shared wire writer. */
     const bool udp      = ls->phase == kVmessServerPhaseUdpConnecting || ls->phase == kVmessServerPhaseUdpEstablished;
     ls->response_paused = ls->phase == kVmessServerPhaseWaitInitial || udp;
 
@@ -31,7 +31,7 @@ void vmessserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (udp)
+    if (udp && ! ls->packetaddr)
     {
         vmessserverNotifyUdpPermission(t, l);
     }

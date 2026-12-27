@@ -64,7 +64,7 @@ static void closeClient(wid_t wid, unsigned protocol)
     line_t *line = clients[wid][protocol];
     CHECK(line != NULL && lineIsAlive(line));
     clients[wid][protocol] = NULL;
-    tunnelCloseFrom(source, line, NULL);
+    tunnelCloseFrom(source, line);
 }
 void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *ctx)
 {

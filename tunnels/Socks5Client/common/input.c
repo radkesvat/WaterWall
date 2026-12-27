@@ -23,7 +23,7 @@ static bool handleMethodReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls,
     else
         LOGE("Socks5Client: proxy selected unsupported auth method 0x%02x", method);
 
-    socks5clientCloseLineBidirectional(t, l);
+    tunnelCloseFrom(t, l);
     return false;
 }
 
@@ -91,7 +91,7 @@ static bool parseCommandReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
     return socks5clientStartUdpRelayLine(t, l, ls, &relay);
 
 reject:
-    socks5clientCloseLineBidirectional(t, l);
+    tunnelCloseFrom(t, l);
     return false;
 }
 
@@ -116,7 +116,7 @@ static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *l
         if (version != kSocks5AuthVersion || result != 0)
         {
             LOGE("Socks5Client: proxy authentication failed");
-            socks5clientCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
             return false;
         }
         if (! socks5clientSendCommand(t, l, ls))
@@ -136,7 +136,7 @@ void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate
     {
         if (bufferstreamGetLength(&ls->in_stream) <= kSocks5ClientMaxHandshakeBytes)
             return;
-        socks5clientCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (ls->kind == kSocks5ClientLineKindUdpControl)
@@ -147,8 +147,10 @@ void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate
 
     /* The ready response tail owns its original storage. Further bodies
      * wait behind it and can retain their private pipes. */
+    if (ls->prev_paused && tunnelCanSend(t, l, false))
+        tunnelNextUpstreamPause(t, l);
     while (! bufferstreamIsEmpty(&ls->in_stream))
         tunnelPrevDownstreamPayload(t, l, bufferstreamTakeChunk(&ls->in_stream));
-    if (! tunnelStartupOpen(&ls->startup, socks5clientCleanup))
-        socks5clientCloseLineBidirectional(t, l);
+    if (! tunnelStartupOpen(&ls->startup, true))
+        tunnelCloseFrom(t, l);
 }

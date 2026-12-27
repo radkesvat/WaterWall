@@ -1,36 +1,42 @@
 #pragma once
 
+#include "MuxCommon/mux_limits.h"
+#include "MuxCommon/mux_memory.h"
 #include "MuxCommon/mux_wire.h"
 
-/* An admitted carrier input can contain more complete frames than the
- * worker can queue. Bound the direct handoffs from that input. Later
- * payloads use the same charged FIFO as an already blocked destination. */
-typedef struct mux_receive_batch_s
-{
-    size_t   charge;
-    unsigned submitted;
-} mux_receive_batch_t;
+typedef struct mux_receive_binding_s mux_receive_binding_t;
 
-static inline bool muxTakeFreshDelivery(mux_receive_batch_t *batch, line_t *child, bool upstream, const sbuf_t *buf)
+/* A binding can survive its Mux endpoint and even the carrier. Its
+ * worker and node live through the last normal line's owner drain. */
+typedef struct
 {
-    enum
-    {
-        kMaxDeliveries = 64,
-        kMaxCharge     = 4 * kMuxMaxDataFrameLength
-    };
-    const size_t cost = sbufGetQueueCharge(buf);
-    if (batch->submitted >= kMaxDeliveries || cost > kMaxCharge - batch->charge ||
-        ! tunnelPayloadFitsQueue(child, upstream, buf) ||
-        (tunnelPayloadPending(child, upstream) && ! tunnelDispatchHasRunnableEntries(child)))
-        return false;
-    ++batch->submitted;
-    batch->charge += cost;
-    return true;
+    buffer_budget_t detached;
+    size_t          bindings;
+    size_t          detached_count;
+    size_t          blocked_count;
+    size_t          blocked_charge;
+} mux_reactive_worker_t;
+
+typedef struct
+{
+    tunnel_t              *owner;
+    buffer_budget_t        budget;
+    mux_receive_binding_t *head;
+    mux_reactive_worker_t *worker;
+    mux_memory_budget_t   *memory;
+    const mux_limits_t    *limits;
+    bool                   detached;
+} mux_receive_group_t;
+
+static inline void muxReactiveWorkerInit(mux_reactive_worker_t *worker)
+{
+    bufferbudgetInit(&worker->detached, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 }
 
-/* Only paused-child queue admission should trade an ordinary allocation for a
- * smaller retained tier. Immediately forwarded frames keep their whole-chunk
- * fast path. Candidate sizes come from reusable small/medium/large tiers. */
+void muxReactiveWorkerCheck(const mux_reactive_worker_t *worker);
+
+/* A whole extracted ordinary range can retain a much larger read
+ * allocation. Compact beneficial tiers before handing it to WW. */
 static inline sbuf_t *muxPrepareQueuedPayload(buffer_pool_t *pool, sbuf_t *buf)
 {
     if (sbufIsSplice(buf))
@@ -48,21 +54,4 @@ static inline sbuf_t *muxPrepareQueuedPayload(buffer_pool_t *pool, sbuf_t *buf)
     sbufSetLength(retained, length);
     bufferpoolReuseBuffer(pool, buf);
     return retained;
-}
-
-/* Child accounting stays separate from incoming ownership. Overflow is pressure,
- * not a wrapped total. A zero configured limit disables only the finite bound. */
-static inline bool muxTryParentReceiveCharge(size_t children, const splice_stream_t *stream, size_t *charge)
-{
-    const size_t incoming = splicestreamCharge(stream);
-    if (children > SIZE_MAX - incoming)
-        return false;
-    *charge = children + incoming;
-    return true;
-}
-
-static inline bool muxParentReceiveOverLimit(size_t children, const splice_stream_t *stream, size_t limit)
-{
-    size_t total;
-    return ! muxTryParentReceiveCharge(children, stream, &total) || (limit != 0 && total >= limit);
 }

@@ -6,7 +6,11 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 /* The standalone launcher shares the parser without linking the runtime.
  * Its temporary parsed settings use the same CRT as its cJSON object tree. */
@@ -30,9 +34,13 @@ static char *preflightDuplicate(const char *value)
 
 static int getNCPU(void)
 {
+#ifdef _WIN32
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     return (int) info.dwNumberOfProcessors;
+#else
+    return (int) sysconf(_SC_NPROCESSORS_ONLN);
+#endif
 }
 
 #define memoryAllocate(size)         preflightAllocate(size, false)
@@ -1027,7 +1035,7 @@ static void parseRamProfileOfMiscJson(const cJSON *misc_obj)
     }
 }
 
-static bool parseLwipCapacityOfMiscJson(const cJSON *misc_obj)
+static bool parseResourceLimits(const cJSON *misc_obj)
 {
     /* The JSON reader preserves signed 64-bit integer tokens exactly. Allocation
      * accounting also has to fit the target's address-size domain. */
@@ -1053,6 +1061,7 @@ static bool parseLwipCapacityOfMiscJson(const cJSON *misc_obj)
         const char *key;
         uint32_t   *value;
     } limits[] = {
+        {"line-close-timeout-ms", &settings->line_close_timeout_ms},
         {"lwip-max-tcp-flows", &settings->lwip_capacity.tcp_flows},
         {"lwip-max-udp-flows", &settings->lwip_capacity.udp_flows},
         {"lwip-max-tcp-listeners", &settings->lwip_capacity.tcp_listeners},
@@ -1147,7 +1156,7 @@ static void parseMiscPartOfJson(cJSON *misc_obj)
         startupFailureRecord(1);
         return;
     }
-    if (! parseLwipCapacityOfMiscJson(misc_obj))
+    if (! parseResourceLimits(misc_obj))
     {
         return;
     }

@@ -60,6 +60,6 @@ void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lif
 
     if (LIKELY(line != NULL))
     {
-        authenticationclientCloseControlLine(t, line, true);
+        authenticationclientCloseControlLine(t, line);
     }
 }

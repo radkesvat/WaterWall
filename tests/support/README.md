@@ -52,6 +52,11 @@ the `twf*` composition entry point. Its assertions use the shared case and
 `_Exit(1)` policy. The explicit pieces under `c/fixtures/` are:
 
 - `assertions.h`: `twf*` reporting adapters, preserving uint32 argument conversion.
+- Include [controlled_clock.h](c/fixtures/controlled_clock.h) in one C file
+  of a fixture linked with `-Wl,--wrap=getHRTimeUs`. Use `twfSetTimeMS(ms)`
+  to control the current thread's monotonic clock and `twfSetTimeMS(0)` to
+  restore it. The loop cache changes on its next update. This lets a test
+  deliver a wake at a deadline before running the timer sweep.
 - `process_guard.h`: opt-in Category-C process wrappers. Define
   `TWF_CUSTOM_PROCESS_API_WRAPS` before inclusion to provide the orderly-shutdown
   harness's recording guards instead.

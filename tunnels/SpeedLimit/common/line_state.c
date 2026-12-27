@@ -35,9 +35,12 @@ void speedlimitLinestateInitialize(speedlimit_lstate_t *state, tunnel_t *tunnel,
     *head = state;
 }
 
-void speedlimitLinestateDestroy(tunnel_t *tunnel, line_t *line)
+void speedlimitLinestateDestroy(tunnel_t *tunnel, line_t *line, line_cleanup_reason_t reason)
 {
+    discard              reason;
     speedlimit_lstate_t *state    = lineGetState(line, tunnel);
+    if (state->line == NULL)
+        return; // Transport refusal before linking the worker inventory.
     speedlimit_tstate_t *settings = tunnelGetState(tunnel);
     if (state->active_prev != NULL)
         state->active_prev->active_next = state->active_next;
@@ -58,23 +61,26 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
     speedlimit_lstate_t *state = lineGetState(line, tunnel);
     assert(state->line == line);
     traffic_shaper_t *output = upstream ? &state->up : &state->down;
-    if (! state->packet_line && ! output->stopped && trafficshaperPending(output) != 0)
+    if (! state->packet_line)
     {
+        if (trafficshaperPending(output) == 0)
+            return;
         trafficshaperQuiesce(&state->up);
         trafficshaperQuiesce(&state->down);
         trafficshaperDiscardPending(upstream ? &state->down : &state->up);
-        sbuf_t *buffer;
-        while ((buffer = trafficshaperPopForFinish(output, kTunnelPayloadHandoffBytes)) != NULL)
+        while (trafficshaperPending(output) != 0 && tunnelCanSend(tunnel, line, upstream))
         {
-            /* The Finish frame owns this drain. Dispatch preserves the
-             * final payload order and discards writes to a retired receiver. */
-            if (upstream)
-                tunnelNextUpstreamPayload(tunnel, line, buffer);
-            else
-                tunnelPrevDownstreamPayload(tunnel, line, buffer);
+            sbuf_t *buffer = trafficshaperPopForFinish(output, kTunnelPayloadHandoffBytes);
+            if (buffer == NULL ||
+                tunnelSubmitPayload(tunnel, line, upstream, buffer, NULL, NULL) == kTunnelPayloadRefused)
+            {
+                tunnelFailLine(tunnel, line);
+                return;
+            }
         }
+        return;
     }
-    speedlimitLinestateDestroy(tunnel, line);
+    speedlimitLinestateDestroy(tunnel, line, kLineCleanupNormal);
     if (upstream)
         tunnelNextUpstreamFinish(tunnel, line);
     else
@@ -106,7 +112,7 @@ void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_
     {
         if (tunnelchainIsWorkerPacketLine(tunnel->chain, state->line))
         {
-            speedlimitLinestateDestroy(tunnel, state->line);
+            speedlimitLinestateDestroy(tunnel, state->line, kLineCleanupNormal);
             return;
         }
     }

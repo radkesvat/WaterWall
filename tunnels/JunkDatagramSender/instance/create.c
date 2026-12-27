@@ -7,6 +7,12 @@ static void junkdatagramsenderForwardUpstreamEst(tunnel_t *t, line_t *l)
     tunnelNextUpstreamEst(t, l);
 }
 
+static void junkdatagramsenderCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
+{
+    discard reason;
+    junkdatagramsenderLinestateDestroy(lineGetState(l, t));
+}
+
 tunnel_t *junkdatagramsenderTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(junkdatagramsender_tstate_t), kLineStateSize);
@@ -24,6 +30,7 @@ tunnel_t *junkdatagramsenderTunnelCreate(node_t *node)
     t->fnFinishD  = &junkdatagramsenderTunnelDownstreamFinish;
     t->fnPayloadD = &junkdatagramsenderTunnelDownstreamPayload;
 
+    t->onLineCleanup = junkdatagramsenderCleanup;
     t->onWorkerStop = &junkdatagramsenderTunnelOnWorkerStop;
 
     junkdatagramsender_tstate_t *ts = tunnelGetState(t);

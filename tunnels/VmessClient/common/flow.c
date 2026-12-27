@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_pressure.h"
 
 static void sendDueRequest(tunnel_t *t, line_t *l)
@@ -14,14 +15,15 @@ static void sendIdleHeader(void *owner)
     vmessclient_lstate_t *ls   = owner;
     line_t               *line = ls->line;
     tunnel_t             *t    = ls->tunnel;
-    if (! lineCanStartWork(line, t) || ls->phase == kVmessClientPhaseClosed || ls->request_sent || ls->carrier_paused ||
-        (ls->kind == kVmessClientLineKindUdpCarrier && ! lineCanStartWork(ls->application_line, t)))
+    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ls->carrier_paused ||
+        (ls->kind == kVmessClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
         return;
     /* A pending carrier Pause has priority over an idle timer. Quiescence
      * cancels the wake, leaving cleanup to the application owner's drain. */
-    if (ls->kind == kVmessClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    if (tunnelPressurePending(t, line, true))
     {
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        if (! tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ls->due_wake, sendIdleHeader, ls))
+            tunnelFailLine(t, line);
         return;
     }
     sendDueRequest(t, line);
@@ -30,9 +32,11 @@ static void sendIdleHeader(void *owner)
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vmessclient_lstate_t *ls = owner;
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
+        return;
     if (event == kFirstPayloadWindowDue)
         sendIdleHeader(owner);
-    else if (lineCanStartWork(ls->line, ls->tunnel))
+    else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
         vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
@@ -90,7 +94,7 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     ls->carrier_paused = paused;
     tunnelPrevDownstreamPressure(t, ls->application_line, paused);
-    if (! paused)
+    if (! paused && lineCanStartWork(ls->application_line, t))
         sendDueRequest(t, l);
 }
 

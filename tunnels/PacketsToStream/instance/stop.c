@@ -44,7 +44,7 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
 
     ls->recreation_queued = false;
     if (stream_line != NULL)
-        tunnelCloseFrom(t, stream_line, packetstostreamDetachOutputLine);
+        tunnelFailLine(t, stream_line);
     else
         packetstostreamResetOutputLineState(t, packet_line, ls);
 }

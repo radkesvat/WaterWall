@@ -26,6 +26,7 @@
 #else
 #include "KeepAliveClient/interface.h"
 #include "KeepAliveClient/structure.h"
+#include "fixtures/controlled_clock.h"
 #define nodeGet         nodeKeepAliveClientGet
 #define nodeCreate      keepaliveclientTunnelCreate
 #define nodeState       keepaliveclient_lstate_t
@@ -215,7 +216,7 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
         encode(node, l, ordinary("Z", 1));
     }
     if (close_output)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 /* Each queued buffer has its own delivery decision. */
@@ -226,12 +227,12 @@ typedef struct
 
 static range_grant_t grants[2];
 
-static bool commitRange(void *context)
+static delivery_result_t commitRange(void *context)
 {
     range_grant_t *grant = context;
     twfRequire(! grant->committed && ! grant->settled, "late or repeated range commit");
     grant->committed = true;
-    return ! grant->reject;
+    return grant->reject ? kDeliveryFailLine : kDeliveryAccept;
 }
 
 static void settleRange(void *context, bool delivered)
@@ -326,7 +327,7 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
                    "queued input entered the active reader");
     }
     if (close_output)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void setupWithSettings(const char *settings)
@@ -390,7 +391,7 @@ static void teardown(void)
 {
     fail_queue = false;
     if (lineIsAlive(line))
-        tunnelCloseFrom(prev, line, NULL);
+        tunnelCloseFrom(prev, line);
     twfRequireLineStateZeroed(line, node, "KeepAlive retained line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "KeepAlive leaked line references");
     twfReleaseObservedLine(line);
@@ -442,6 +443,87 @@ static void tick(uint64_t now)
     keepaliveclient_tstate_t *ts = tunnelGetState(node);
     if (ts->worker_states[0].idle_table != NULL)
         localidletableTestRunExpiry(ts->worker_states[0].idle_table);
+}
+
+static void testPingAtClosingDeadline(void)
+{
+    twfSetCase("a due ping observes the line deadline before the closing table sweep");
+    twfSetTimeMS(1000);
+    watchdogSetup(true);
+    // The adapter's local EOF must wait for its accepted write. KeepAlive
+    // still has a live timer but no write can expose the expired deadline.
+    tunnelBlockUpstreamPayload(next, line);
+    tunnelNextUpstreamPayload(prev, line, ordinary("A", 1));
+    const uint32_t previous      = GSTATE.line_close_timeout_ms;
+    GSTATE.line_close_timeout_ms = 10;
+    tunnelCloseAfterInput(next, line, true);
+    GSTATE.line_close_timeout_ms = previous;
+    const uint64_t deadline = line->close_deadline_ms;
+    twfRequire(deadline == 1010 && linePayloadParked(line, true) && lineCanStartWork(line, node),
+               "expected a parked write with the line deadline at the first ping");
+
+    twfSetTimeMS(deadline);
+    tick(deadline); // Only the KeepAlive table runs.
+    twfSetTimeMS(0);
+    keepaliveclient_tstate_t *ts = tunnelGetState(node);
+    twfRequire(! lineIsAlive(line) && line->aborting && ! wire_calls && ! finishes &&
+                   localidletableGetItemCount(ts->worker_states[0].idle_table) == 0,
+               "expired line rearmed its ping or survived until the next closing sweep");
+    teardown();
+}
+
+static void releaseAcceptedWrite(void *userdata)
+{
+    (userdata == next ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(userdata, line);
+}
+
+static void testProbeAfterEof(bool wire_eof, bool outstanding, bool late_pong)
+{
+    twfSetCase("KeepAlive stops probing while an adapter finishes an older write");
+    twfSetTimeMS(1000);
+    setupWithSettings("{\"ping-interval\":100,\"sensitive-mode\":true,\"tolerance-ms\":30}");
+    setTime(1000);
+    tunnelPrevDownstreamEst(next, line);
+    if (outstanding)
+    {
+        twfSetTimeMS(1100);
+        tick(1100);
+    }
+    twfRequire(wire_calls == (unsigned) outstanding, "unexpected probes before EOF");
+    tunnel_t      *owner = wire_eof ? next : prev;
+    tunnel_drain_t drain = {0};
+    twfRequire(tunnelRetainDrain(owner, line, &drain), "could not arm adapter write");
+    (wire_eof ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(owner, line);
+    const uint8_t frame[] = {0, 0, 0, 2, 1, 'A'};
+    if (wire_eof)
+        tunnelNextUpstreamPayload(prev, line, ordinary("A", 1));
+    else
+        tunnelPrevDownstreamPayload(next, line, ordinary(frame, sizeof(frame)));
+    tunnelCloseAfterInput(owner, line, wire_eof);
+    twfRequire(tunnelReceiverPayloadPending(owner, line, wire_eof) && lineCanStartWork(line, node),
+               "EOF overtook the adapter write");
+
+    twfSetTimeMS(1130);
+    if (late_pong)
+    {
+        const uint8_t pong[] = {0, 0, 0, 1, 3};
+        setTime(1130);
+        tunnelPrevDownstreamPayload(next, line, ordinary(pong, sizeof(pong)));
+    }
+    tick(1130);
+    const keepaliveclient_lstate_t *ls = lineGetState(line, node);
+    twfRequire(lineCanStartWork(line, node) && ! ls->ping_item && ! ls->pong_deadline_item && ! ls->awaiting_pong &&
+                   wire_calls == (unsigned) outstanding && ! plain_calls,
+               "a probe or its deadline survived EOF");
+    twfRequire(tunnelRunDrain(&drain, releaseAcceptedWrite, owner) && ! lineIsAlive(line) && ! line->aborting &&
+                   finishes == 2,
+               "watchdog canceled the adapter drain");
+    twfRequire(wire_eof ? wire_length == 5U * outstanding + sizeof(frame) &&
+                              memoryEqual(wire + 5U * outstanding, frame, sizeof(frame))
+                        : plain_length == 1 && plain[0] == 'A',
+               "lost the write accepted before EOF");
+    teardown();
+    twfSetTimeMS(0);
 }
 
 static unsigned queued_resumes;
@@ -500,24 +582,23 @@ static void testWatchdogYield(void)
     next->fnPauseU               = queueFeedback;
     queued_resumes               = kTunnelDispatchQuantum + 1;
     tunnelNextUpstreamPause(prev, line);
-    /* Independent expiry retires its own slot immediately. One older
-     * Resume targets that slot, but this submitted output targets a live owner. */
+    /* A failed watchdog aborts this stream, including the queued
+     * Resume and the accepted output waiting behind it. */
     tunnelPrevDownstreamPayload(node, line, ordinary("Z", 1));
     twfRequire(plain_calls == 0 && lineRunnableEventCount(line) == 2, "output overtook feedback");
     tick(1040);
-    twfRequire(lineIsAlive(line) && ! lineTunnelIsAttached(line, node) && ls->pong_deadline_item == NULL &&
-                   finishes == 0 && wire_calls == 1,
-               "deadline did not retire before queued Finish");
+    twfRequire(! lineIsAlive(line) && line->aborting && ! lineTunnelIsAttached(line, node) &&
+                   ls->pong_deadline_item == NULL && finishes == 0 && wire_calls == 1,
+               "deadline did not abort on a yielded turn");
     twfRequireLineStateZeroed(line, node, "independent expiry retained a borrowed slot");
     keepaliveclient_tstate_t *ts = tunnelGetState(node);
     localidletableTestSetNowMS(ts->worker_states[0].idle_table, 1040);
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(! lineIsAlive(line), "deadline close did not retire this borrowed line");
-    twfRequireEqualU32(finishes, 2, "wrong terminal deliveries after deadline close");
+    twfRequireEqualU32(finishes, 0, "deadline failure emitted Finish");
     twfRequireEqualU32(wire_calls, 1, "watchdog restarted after deadline");
     twfRequireEqualU32(down_resumes, kTunnelDispatchQuantum, "feedback crossed a retired slot");
-    twfRequire(plain_calls == 1 && plain_length == 1 && plain[0] == 'Z',
-               "queued Finish overtook earlier output to the live owner");
+    twfRequire(plain_calls == 0 && plain_length == 0, "watchdog failure allowed queued output");
     twfRequire(localidletableGetItemCount(ts->worker_states[0].idle_table) == 0, "deadline retained an idle handle");
     teardown();
 }
@@ -572,13 +653,13 @@ static void testPongDuringSweep(bool at_deadline)
     const keepaliveclient_lstate_t *first_state  = lineGetState(first_due, node);
     const keepaliveclient_lstate_t *second_state = lineGetState(second, node);
     twfRequire(lineIsAlive(first_due) == ! at_deadline && ! first_state->awaiting_pong &&
-                   first_state->pong_deadline_item == NULL && finishes == (at_deadline ? 2U : 0U),
+                   first_state->pong_deadline_item == NULL && first_due->aborting == at_deadline && finishes == 0,
                "another ping changed the deadline decision for a queued Pong");
     twfRequire(lineIsAlive(second) && second_state->awaiting_pong &&
                    localidletableGetItemCount(table) == (at_deadline ? 2U : 3U),
                "reply canceled the wrong line's watchdog or duplicated the ping");
     if (lineIsAlive(other))
-        tunnelCloseFrom(prev, other, NULL);
+        tunnelCloseFrom(prev, other);
     twfRequireLineStateZeroed(other, node, "sibling retained KeepAlive state");
     twfReleaseObservedLine(other);
     teardown();
@@ -638,7 +719,8 @@ static void testWatchdogTimeout(void)
     tick(1039);
     twfRequire(lineIsAlive(line), "watchdog expired before tolerance");
     tick(1040);
-    twfRequire(! lineIsAlive(line) && finishes == 2, "missing pong did not close borrowed connection");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0,
+               "missing pong did not close borrowed connection");
     twfRequire(wire_calls == 1, "watchdog sent another ping while awaiting a reply");
     teardown();
 }
@@ -683,7 +765,7 @@ static void testSeparatePingAndDeadlineItems(void)
     tick(2099);
     twfRequire(lineIsAlive(line), "short watchdog expired early");
     tick(2100);
-    twfRequire(! lineIsAlive(line) && finishes == 2 && wire_calls == 1,
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0 && wire_calls == 1,
                "the independent short watchdog waited for a ping or Resume");
     teardown();
 }
@@ -713,7 +795,7 @@ static void testWatchdogReplies(void)
     setTime(1025);
     decode(node, line, ordinary(other, sizeof(other)));
     tick(1050);
-    twfRequire(! lineIsAlive(line) && finishes == 2 && plain_length == 1 && wire_calls == 3,
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0 && plain_length == 1 && wire_calls == 3,
                "normal traffic, peer ping or nonempty pong satisfied watchdog");
     teardown();
 
@@ -721,7 +803,7 @@ static void testWatchdogReplies(void)
     tick(1010);
     setTime(1040);
     decode(node, line, ordinary(pong, sizeof(pong)));
-    twfRequire(! lineIsAlive(line) && finishes == 2, "late pong bypassed the reply deadline");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0, "late pong bypassed the reply deadline");
     teardown();
 
     watchdogSetup(true);
@@ -754,7 +836,7 @@ static void testWatchdogPauseAndEst(void)
     tick(2039);
     twfRequire(lineIsAlive(line) && wire_calls == 1, "paused watchdog expired before its deadline");
     tick(2040);
-    twfRequire(! lineIsAlive(line) && finishes == 2, "Pause postponed the watchdog deadline");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0, "Pause postponed the watchdog deadline");
     teardown();
 
     watchdogSetup(true);
@@ -775,7 +857,8 @@ static void testWatchdogPauseAndEst(void)
     tick(1049);
     twfRequire(lineIsAlive(line), "partial Resume shortened the watchdog deadline");
     tick(1050);
-    twfRequire(! lineIsAlive(line) && finishes == 2, "overlapping Pause or Resume extended the watchdog deadline");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0,
+               "overlapping Pause or Resume extended the watchdog deadline");
     teardown();
 }
 
@@ -989,16 +1072,19 @@ static void testDeferredReader(void)
 #endif
             discard wloopProcessEvents(env.loop, 0);
         }
-        const bool  active   = mode != kStop && mode != kRetire;
-        const char *expected = ! active ? "A" : mode == kRejectFirst ? "AC" : mode == kRejectSecond ? "AB" : "ABC";
+        const bool  active   = mode == kComplete;
+        const char *expected = active ? "ABC" : mode == kRejectSecond ? "AB" : "A";
         for (unsigned i = 0; i < ARRAY_SIZE(grants); ++i)
-            twfRequire(grants[i].settled && grants[i].committed == active &&
-                           grants[i].delivered == (active && ! grants[i].reject),
+        {
+            const bool committed = active || mode == kRejectSecond || (mode == kRejectFirst && i == 0);
+            twfRequire(grants[i].settled && grants[i].committed == committed &&
+                           grants[i].delivered == (committed && ! grants[i].reject),
                        "wrong queued frame committed, canceled or settled");
+        }
         twfRequire(plain_calls == strlen(expected) && plain_length == strlen(expected) &&
                        memoryCompare(plain, expected, plain_length) == 0,
                    "queued frame was lost or entered the reader after cancellation");
-        twfRequire(active ? lineIsAlive(line) : ! lineIsAlive(line) && finishes == 2,
+        twfRequire(lineIsAlive(line) == active && line->aborting == ! active && ! finishes,
                    "canceled reader work escaped or repeated cleanup");
         teardown();
     }
@@ -1016,7 +1102,7 @@ static void testQueuedLargeAllocation(void)
     setup();
     inject_large_decode = readChargeLimit + 1;
     decode(node, line, ordinary(first, sizeof(first)));
-    twfRequire(! lineIsAlive(line) && finishes == 2 && plain_calls == 1 && plain[0] == 'A',
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0 && plain_calls == 1 && plain[0] == 'A',
                "an oversized queued allocation reached the reader or escaped cleanup");
     teardown();
 }
@@ -1044,7 +1130,13 @@ static void testIncrementalDelivery(void)
                            spliceframereaderLength(&ls->input) == framePrefix &&
                            spliceframereaderCharge(&ls->input) == 0,
                        "partial normal data waited for the rest of its frame or retained its source");
-            /* Finishing now preserves the delivered prefix and releases the unfinished frame. */
+#ifdef TEST_KEEPALIVE_SERVER
+            tunnelCloseFrom(prev, line);
+#else
+            tunnelCloseFrom(next, line);
+#endif
+            twfRequire(! lineIsAlive(line) && line->aborting && ! finishes && plain_length == 1,
+                       "partial body produced graceful Finish or discarded the delivered prefix");
         }
         else if (mode == 1)
         {
@@ -1141,7 +1233,7 @@ static void testControlAndRejection(void)
     const uint8_t invalid[] = {0, 0, 0, 0, 1};
     last_warning[0]         = '\0';
     decode(node, line, ordinary(invalid, sizeof(invalid)));
-    twfRequire(! lineIsAlive(line) && finishes == 2, "invalid frame did not close both directions");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0, "invalid frame did not close both directions");
     twfRequire(strstr(last_warning, "closing connection") && strstr(last_warning, "body_bytes=0") &&
                    strstr(last_warning, "minimum_bytes=1") && strstr(last_warning, "protocol_limit_bytes=1048577"),
                "invalid frame diagnostic omitted the action, observed body bytes or protocol bounds");
@@ -1151,7 +1243,7 @@ static void testControlAndRejection(void)
     fail_queue      = true;
     last_warning[0] = '\0';
     decode(node, line, ordinary(controls, 1));
-    twfRequire(! lineIsAlive(line) && finishes == 2, "read admission failure did not close the line");
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0, "read admission failure did not close the line");
     twfRequire(strstr(last_warning, "input queue admission failed") && strstr(last_warning, "incoming_bytes=1") &&
                    strstr(last_warning, "retained_bytes=0") && ! strstr(last_warning, "limit exceeded"),
                "queue refusal diagnostic lost its measurements or falsely reported a budget limit");
@@ -1173,7 +1265,7 @@ static void testControlAndRejection(void)
         snprintf(observed, sizeof(observed), "body_bytes=%u", rejected[i]);
         twfRequire(strstr(last_warning, observed) && strstr(last_warning, "protocol_limit_bytes=1048577"),
                    "wide rejected frame diagnostic truncated its observed length or omitted the limit");
-        twfRequire(! lineIsAlive(line) && plain_calls == 0 && finishes == 2,
+        twfRequire(! lineIsAlive(line) && plain_calls == 0 && line->aborting && finishes == 0,
                    "oversized frame length waited for a body or escaped validation");
         teardown();
     }
@@ -1293,6 +1385,10 @@ int main(void)
 #ifndef TEST_KEEPALIVE_SERVER
     testFirstPingInterval(false);
     testFirstPingInterval(true);
+    testPingAtClosingDeadline();
+    testProbeAfterEof(false, false, false);
+    testProbeAfterEof(true, true, false);
+    testProbeAfterEof(false, true, true);
     testWatchdogYield();
     testWatchdogTimeout();
     testPongDuringSweep(false);

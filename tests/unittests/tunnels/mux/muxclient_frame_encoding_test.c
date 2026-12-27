@@ -1,11 +1,8 @@
 /*
  * Covers: muxclient frame encoding; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: caseUpstreamFraming, caseLargeCompleteBatchIsDrained,
- * caseReentrantParentCloseReturnsImmediately, caseParentBufferLimitClosesActualLargestQueue,
- * caseParentBufferLimitCanBeDisabled, caseCoalescedDataStream,
- * caseParsedTinyFrameUsesAllocationCharge, caseParsedTinyFrameTransfersToDetachedAccounting; the driver
- * lists the remaining cases
+ * Cases: caseUpstreamFraming, caseBorrowedTransfer, caseDeferredEmptyPair,
+ * caseArrivalBudget, caseSerialGates and the shared delivery and writer cases.
  * CTest: waterwall.muxclient_frame_encoding_test_unit
  * Organization: Client parent/child admission, reentrant pressure and detached accounting use one
  * ownership fixture and node seam. Server cases and common wire parsing are compiled separately.
@@ -239,7 +236,6 @@ static void caseLargeCompleteBatchIsDrained(void)
 
     muxclient_fixture_t fixture;
     fixtureSetup(&fixture, batch_bytes + 17U);
-    ((muxclient_tstate_t *) tunnelGetState(fixture.mux))->limits.parent_buffer_limit = 4096;
 
     sbuf_t *batch = bufferpoolGetLargeBuffer(fixture.env.pool);
     batch         = sbufReserveSpace(batch, batch_bytes + kMuxFrameLength + 3U);
@@ -303,7 +299,7 @@ static void killParentOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
 
     twfRequire(g_reentrant_victim_parent == l, "wrong carrier in close callback");
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void caseReentrantParentCloseReturnsImmediately(void)
@@ -332,7 +328,7 @@ static void caseReentrantParentCloseReturnsImmediately(void)
     fixtureTeardown(&fixture);
 }
 
-static line_t *createPausedClientChild(muxclient_fixture_t *fixture, muxclient_lstate_t *parent_ls, mux_cid_t cid)
+static line_t *createClientSibling(muxclient_fixture_t *fixture, muxclient_lstate_t *parent_ls, mux_cid_t cid)
 {
     return frameChild(fixture, parent_ls->l, cid, true);
 }
@@ -340,127 +336,6 @@ static line_t *createPausedClientChild(muxclient_fixture_t *fixture, muxclient_l
 static void destroySurvivingClientChild(muxclient_fixture_t *fixture, line_t *child_l)
 {
     closeFrameEndpoint(fixture->prev, child_l);
-}
-
-/*
- * This shape catches the average-based policy from PR #332. The trigger is the
- * most-recently-active child has one retained allocation containing 20 KiB,
- * while an older stalled child has two 4097-byte medium allocations. The largest
- * retained charge and largest logical payload therefore select different
- * children. Three idle children also distinguish an average-based heuristic.
- */
-static void caseParentBufferLimitClosesActualLargestQueue(void)
-{
-    twfSetCase("the parent buffer limit closes the actual largest queued child");
-
-    enum
-    {
-        kIdleChildren = 3,
-        kLargeEntry   = 4097,
-        kTriggerQueue = 20u * 1024u,
-    };
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 256);
-
-    muxclient_tstate_t *ts         = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *parent_ls  = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *trigger_ls = lineGetState(fixture.child_l, fixture.mux);
-
-    sbuf_t      *medium       = bufferpoolGetMediumBuffer(fixture.env.pool);
-    const size_t entry_charge = sbufGetAllocationCharge(medium);
-    bufferpoolReuseBuffer(fixture.env.pool, medium);
-    twfRequire(entry_charge <= UINT32_MAX / 3U, "test parent charge is not representable by the setting");
-    ts->limits.parent_buffer_limit = (uint32_t) (3U * entry_charge);
-    trigger_ls->paused      = true;
-
-    line_t *large_l = createPausedClientChild(&fixture, parent_ls, kTestChildCid + 1U);
-    line_t *idle[kIdleChildren];
-    for (uint32_t i = 0; i < (uint32_t) kIdleChildren; ++i)
-    {
-        idle[i] = createPausedClientChild(&fixture, parent_ls, kTestChildCid + 2U + i);
-    }
-
-    // The frame parser keeps recently active children at the front. Reinsert the
-    // trigger there so the regression fails if selection merely walks from the head.
-    muxDetachChild(trigger_ls, false);
-    muxJoinConnection(parent_ls, trigger_ls);
-
-    muxclient_lstate_t *large_ls = lineGetState(large_l, fixture.mux);
-    twfRequire(muxQueueChildPayload(large_ls, makePatternPayload(&fixture, kLargeEntry)),
-               "queueing the first large-child entry tore down the parent");
-    twfRequire(muxQueueChildPayload(large_ls, makePatternPayload(&fixture, kLargeEntry)),
-               "queueing the second large-child entry tore down the parent");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       2U * entry_charge,
-                       "the first child did not add two exact allocation charges");
-    requireEqualCharge(bufferqueueGetCharge(&large_ls->pending_child_data),
-                       2U * entry_charge,
-                       "the largest child did not retain its two allocation charges");
-    twfRequire(bufferqueueGetLength(&large_ls->pending_child_data) < kTriggerQueue,
-               "the largest-charge child must have less logical payload than the trigger");
-
-    twfRequire(muxQueueChildPayload(trigger_ls, makePatternPayload(&fixture, kTriggerQueue)),
-               "shedding the largest child tore down the parent");
-
-    twfRequire(lineIsAlive(fixture.parent_l), "the shared parent was closed under child queue pressure");
-    twfRequire(! lineIsAlive(large_l), "the application survived both participants retiring");
-    twfRequireLineStateZeroed(large_l, fixture.mux, "the actual largest child was not shed");
-    twfRequire(trigger_ls->parent == parent_ls, "the smaller trigger child was shed instead of the largest queue");
-    twfRequireEqualU32(parent_ls->children_count, 1U + kIdleChildren, "the shed child was not unlinked exactly once");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       entry_charge,
-                       "closing the largest child did not release its retained charge");
-    requireEqualCharge(bufferqueueGetCharge(&trigger_ls->pending_child_data),
-                       entry_charge,
-                       "the surviving trigger child has the wrong retained charge");
-    twfRequireEqualU32((uint32_t) bufferqueueGetLength(&trigger_ls->pending_child_data),
-                       kTriggerQueue,
-                       "shedding changed the surviving trigger child's logical payload");
-    twfRequireEqualText(
-        fixture.trace.seq, "fP", "queue pressure must emit one Close and child Finish without pausing the parent");
-
-    frame_view_t frames[2];
-    uint32_t     frame_count = parseFrames(fixture.capture, fixture.trace.capture_len, frames, 2);
-    twfRequireEqualU32(frame_count, 1, "parent shedding emitted more than one control frame");
-    twfRequireEqualU32(frames[0].flags, kMuxFlagClose, "parent shedding did not emit a Close frame");
-    twfRequireEqualU32(frames[0].cid, kTestChildCid + 1U, "parent shedding announced the wrong child cid");
-
-    for (uint32_t i = 0; i < (uint32_t) kIdleChildren; ++i)
-    {
-        destroySurvivingClientChild(&fixture, idle[i]);
-    }
-    fixtureTeardown(&fixture);
-}
-
-static void caseParentBufferLimitCanBeDisabled(void)
-{
-    twfSetCase("parent-buffer-limit zero disables aggregate shedding");
-
-    enum
-    {
-        kQueuedBytes = 256u * 1024u
-    };
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 32);
-
-    muxclient_tstate_t *ts        = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-
-    ts->limits.parent_buffer_limit = kMuxParentBufferLimitUnlimited;
-    child_ls->paused        = true;
-
-    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, kQueuedBytes)),
-               "an unlimited parent budget tore down the parent");
-    twfRequire(child_ls->parent == parent_ls, "an unlimited parent budget shed its child");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       pooledBufferCharge(fixture.env.pool, false),
-                       "the unlimited parent budget lost retained-charge accounting");
-    twfRequireEqualText(fixture.trace.seq, "", "an unlimited parent budget emitted flow or close callbacks");
-
-    fixtureTeardown(&fixture);
 }
 
 static sbuf_t *makeControlFrame(muxclient_fixture_t *fixture, uint8_t flag, mux_cid_t cid)
@@ -496,7 +371,8 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
     muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
     muxclient_lstate_t *child_ls   = lineGetState(fixture.child_l, fixture.mux);
     child_ls->open_frame_submitted = true;
-    child_ls->paused               = paused;
+    if (paused)
+        frameBlock(&fixture, fixture.child_l);
     uint8_t  wire[128];
     uint32_t wire_length = 0, payload_bytes = 0;
     for (uint32_t i = 0; i < ARRAY_SIZE(kStreamPayloadLengths); ++i)
@@ -520,16 +396,13 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
     twfRequire(splicestreamLength(parent_ls->parent_state->read_stream) == 0, "complete input remained retained");
     if (paused)
     {
-        twfRequire(fixture.trace.prev_payload == 0, "DATA crossed child Pause");
-        twfRequire(bufferqueueGetLength(&child_ls->pending_child_data) == payload_bytes,
-                   "paused child changed stream bytes");
-        twfRequire(empty_only ? bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0
-                              : bufferqueueGetEntryCount(&child_ls->pending_child_data) > 0,
+        twfRequire(fixture.trace.prev_payload == 0, "DATA crossed a child gate");
+        twfRequire(frameCost(child_ls->l).bytes == payload_bytes, "paused child changed stream bytes");
+        twfRequire(empty_only ? frameQueued(child_ls->l) == 0 : frameQueued(child_ls->l) > 0,
                    "empty DATA retained a queue entry or nonempty DATA was lost");
-        twfRequire(empty_only ? bufferqueueGetCharge(&child_ls->pending_child_data) == 0
-                              : bufferqueueGetCharge(&child_ls->pending_child_data) > 0,
+        twfRequire(empty_only ? frameCost(child_ls->l).charge == 0 : frameCost(child_ls->l).charge > 0,
                    "child retention charge does not match stored data");
-        tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
+        frameUnblock(&fixture, fixture.child_l);
     }
     muxTestSettle();
     twfRequire(fixture.trace.prev_payload_bytes == payload_bytes, "DATA delivery changed byte count");
@@ -538,9 +411,8 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
     else
         for (uint32_t i = 0; i < payload_bytes; ++i)
             twfRequire(fixture.capture[i] == (i < 3 ? 0xA1 : 0xA3), "coalescing changed stream order or bytes");
-    twfRequire(bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0 &&
-                   bufferqueueGetCharge(&child_ls->pending_child_data) == 0 &&
-                   bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge == 0,
+    twfRequire(frameQueued(child_ls->l) == 0 && frameCost(child_ls->l).charge == 0 &&
+                   muxChildQueueUsage(parent_ls->parent_state).charge == 0,
                "drain retained child entries or allocation charges");
     fixtureTeardown(&fixture);
 }
@@ -557,414 +429,6 @@ static void sendParsedTinyClientData(muxclient_fixture_t *fixture, uint32_t payl
     offset          = appendInputFrame(raw, offset, kTestChildCid + 1000U, kMuxFlagData, 1, 0x52);
     twfRequireEqualU32(offset, batch_length, "the tiny-frame parser batch has the wrong size");
     tunnelPrevDownstreamPayload(fixture->next, fixture->parent_l, batch);
-}
-
-static void caseParsedTinyFrameUsesAllocationCharge(uint32_t payload_length, const char *case_name)
-{
-    twfSetCase(case_name);
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 64);
-
-    muxclient_tstate_t *ts        = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-    const size_t        charge    = pooledBufferCharge(fixture.env.pool, true);
-    twfRequire(charge <= UINT32_MAX / 2U, "tiny-frame child charge limit is not representable");
-
-    ts->limits.child_buffer_limit  = (uint32_t) (2U * charge);
-    ts->limits.parent_buffer_limit = kMuxParentBufferLimitUnlimited;
-    child_ls->paused          = true;
-    child_ls->open_frame_submitted = true;
-    line_t *sibling_l         = createPausedClientChild(&fixture, parent_ls, kTestChildCid + 1U);
-
-    sendParsedTinyClientData(&fixture, payload_length);
-
-    twfRequireEqualU32((uint32_t) bufferqueueGetEntryCount(&child_ls->pending_child_data),
-                       1,
-                       "the first tiny Data frame was not retained exactly once");
-    twfRequireEqualU32((uint32_t) bufferqueueGetLength(&child_ls->pending_child_data),
-                       payload_length,
-                       "tiny Data changed logical queue length semantics");
-    const sbuf_t *retained = bufferqueueFront(&child_ls->pending_child_data);
-    twfRequire(retained != NULL, "the first tiny Data frame has no retained sbuf");
-    requireEqualCharge(sbufGetAllocationCharge(retained), charge, "the parser retained an unexpected buffer geometry");
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       charge,
-                       "the first tiny Data frame did not charge its child queue");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       charge,
-                       "the first tiny Data frame did not charge its parent aggregate");
-
-    sendParsedTinyClientData(&fixture, payload_length);
-
-    twfRequire(lineIsAlive(fixture.parent_l), "a tiny-frame child limit closed the owned parent");
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "the tiny-frame limit retained offending child state");
-    twfRequire(lineIsAlive(sibling_l), "the tiny-frame child limit closed a sibling");
-    muxclient_lstate_t *sibling_ls = lineGetState(sibling_l, fixture.mux);
-    twfRequire(sibling_ls->parent == parent_ls, "the tiny-frame child limit detached a sibling");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       0,
-                       "the tiny-frame child close retained parent allocation charge");
-    twfRequireEqualText(fixture.trace.seq, "fP", "the tiny-frame limit used the wrong close directions");
-
-    fixtureTeardown(&fixture);
-}
-
-static void caseParsedTinyFrameTransfersToDetachedAccounting(void)
-{
-    twfSetCase("MuxClient transfers a parsed one-byte Data allocation through detached drain");
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 32);
-
-    muxclient_tstate_t *ts                = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *parent_ls         = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls          = lineGetState(fixture.child_l, fixture.mux);
-    const size_t        charge            = pooledBufferCharge(fixture.env.pool, true);
-    child_ls->paused                      = true;
-    child_ls->open_frame_submitted        = true;
-    ts->worker_states[0].unsatisfied_line = fixture.parent_l;
-
-    sendParsedTinyClientData(&fixture, 1);
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       charge,
-                       "the parsed one-byte Data frame did not charge its child queue");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       charge,
-                       "the parsed one-byte Data frame did not charge its parent queue");
-
-    lineRef(fixture.parent_l);
-    closeFrameEndpoint(fixture.next, fixture.parent_l);
-    twfRequire(! lineIsAlive(fixture.parent_l), "tiny-frame parent loss left the owned parent alive");
-    twfRequireLineStateZeroed(fixture.parent_l, fixture.mux, "tiny-frame parent loss retained parent state");
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       charge,
-                       "tiny-frame parent loss changed the child allocation charge");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       charge,
-                       "tiny-frame parent loss did not transfer the exact detached charge");
-    twfRequireEqualU32(
-        ts->worker_states[0].detached_child_count, 1, "tiny-frame parent loss lost detached child accounting");
-    lineUnref(fixture.parent_l);
-    fixture.parent_l = NULL;
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "tiny-frame detached drain retained aggregate charge");
-    twfRequireEqualU32(
-        ts->worker_states[0].detached_child_count, 0, "tiny-frame detached drain retained child accounting");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "tiny-frame detached drain retained child state");
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-
-    fixtureTeardown(&fixture);
-}
-
-static void caseQueueLimitClosesOnlyClientChild(void)
-{
-    twfSetCase("MuxClient child charge limit closes only the affected borrowed child");
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 32);
-
-    muxclient_tstate_t *ts        = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-    child_ls->paused              = true;
-    child_ls->open_frame_submitted = true;
-
-    ts->limits.child_buffer_limit = 1;
-    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(&fixture, 1)),
-               "child charge limit tore down the client parent");
-
-    twfRequire(lineIsAlive(fixture.parent_l), "child charge limit closed the client parent");
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "child charge limit retained child state");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       0,
-                       "child charge limit mutated parent charge accounting");
-    twfRequireEqualText(fixture.trace.seq, "fP", "child charge limit used the wrong close directions");
-
-    fixtureTeardown(&fixture);
-}
-
-static void queueTwoPausedClientPayloads(muxclient_fixture_t *fixture, uint32_t first_len, uint32_t second_len)
-{
-    muxclient_lstate_t *child_ls  = fixture->child_l != NULL ? lineGetState(fixture->child_l, fixture->mux) : NULL;
-
-    child_ls->paused          = true;
-    child_ls->open_frame_submitted = true;
-    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(fixture, first_len)),
-               "queueing the first paused child payload failed");
-    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(fixture, second_len)),
-               "queueing the second paused child payload failed");
-}
-
-static void caseConfiguredResumeThresholdControlsFlowResume(void)
-{
-    twfSetCase("MuxClient configured child resume threshold controls FlowResume timing");
-
-    enum
-    {
-        kFirst     = 10,
-        kSecond    = 10,
-        kThreshold = 5,
-    };
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, kFirst + kSecond + kMuxFrameLength);
-
-    muxclient_tstate_t *ts            = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *child_ls      = lineGetState(fixture.child_l, fixture.mux);
-    ts->limits.child_buffer_resume_threshold = kThreshold;
-    child_ls->flow_paused_sent        = true;
-    queueTwoPausedClientPayloads(&fixture, kFirst, kSecond);
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequireEqualText(fixture.trace.seq, "ppP", "MuxClient sent FlowResume above its configured threshold");
-    twfRequireEqualU32(fixture.trace.prev_payload, 2, "MuxClient did not drain both queued child payloads");
-    twfRequireEqualU32(fixture.trace.next_payload, 1, "MuxClient did not send exactly one FlowResume frame");
-    twfRequire(fixture.capture[kFirst + kSecond + 3U] == kMuxFlagFlowResume,
-               "MuxClient emitted the wrong control frame at its configured resume threshold");
-    twfRequire(! child_ls->flow_paused_sent, "MuxClient retained its sent-pause latch after FlowResume");
-
-    fixtureTeardown(&fixture);
-}
-
-static void casePeerCloseWaitsForResume(void)
-{
-    twfSetCase("MuxClient peer Close waits for a paused child queue to drain");
-
-    enum
-    {
-        kFirst  = 13,
-        kSecond = 17
-    };
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 128);
-    queueTwoPausedClientPayloads(&fixture, kFirst, kSecond);
-
-    muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-
-    tunnelPrevDownstreamPayload(
-        fixture.next, fixture.parent_l, makeControlFrame(&fixture, kMuxFlagClose, kTestChildCid));
-
-    twfRequireEqualU32(fixture.trace.prev_payload, 0, "peer Close forced Payload through child Pause");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "peer Close finished the child before its queue drained");
-    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining, "peer Close did not publish the draining state");
-    twfRequire(child_ls->parent == parent_ls, "a blocked peer-close child was removed from CID routing");
-    const size_t entry_charge = pooledBufferCharge(fixture.env.pool, true);
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       2U * entry_charge,
-                       "peer Close changed child retained-charge accounting before delivery");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       2U * entry_charge,
-                       "peer Close changed parent retained-charge accounting before delivery");
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequireEqualText(fixture.trace.seq, "uppf", "peer Close did not preserve Pause, FIFO Payload, Finish order");
-    twfRequireEqualU32(fixture.trace.prev_payload_bytes, kFirst + kSecond, "peer-close drain lost queued bytes");
-    twfRequireEqualU32(parent_ls->children_count, 0, "peer-close completion left the child attached");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       0,
-                       "peer-close completion left parent charge accounted");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "peer-close completion left child state alive");
-
-    fixtureTeardown(&fixture);
-}
-
-static void casePeerCloseDropsLateFramesAndKeepsSiblingProgress(void)
-{
-    twfSetCase("MuxClient drops same-batch late frames for a draining cid while a sibling progresses");
-
-    enum
-    {
-        kFirst       = 11,
-        kLate        = 13,
-        kSibling     = 17,
-        kSiblingCid  = kTestChildCid + 1U,
-        kBatchFrames = 7,
-        kBatchBytes  = (kBatchFrames * kMuxFrameLength) + kFirst + kLate + kSibling
-    };
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, kFirst + kSibling);
-
-    muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
-    child_ls->paused              = true;
-    child_ls->open_frame_submitted = true;
-
-    line_t             *sibling_l  = createPausedClientChild(&fixture, parent_ls, kSiblingCid);
-    muxclient_lstate_t *sibling_ls = lineGetState(sibling_l, fixture.mux);
-    sibling_ls->paused             = false;
-    sibling_ls->open_frame_submitted = true;
-
-    sbuf_t *batch = bufferpoolGetLargeBuffer(fixture.env.pool);
-    batch         = sbufReserveSpace(batch, kBatchBytes);
-    sbufSetLength(batch, kBatchBytes);
-    uint8_t *raw    = sbufGetMutablePtr(batch);
-    uint32_t offset = 0;
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagData, kFirst, 0x31);
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagClose, 0, 0);
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagData, kLate, 0x7e);
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagFlowPause, 0, 0);
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagFlowResume, 0, 0);
-    offset          = appendInputFrame(raw, offset, kTestChildCid, kMuxFlagClose, 0, 0);
-    offset          = appendInputFrame(raw, offset, kSiblingCid, kMuxFlagData, kSibling, 0x52);
-    twfRequireEqualU32(offset, kBatchBytes, "the mixed MuxClient input batch has the wrong size");
-
-    tunnelPrevDownstreamPayload(fixture.next, fixture.parent_l, batch);
-
-    twfRequire(lineIsAlive(fixture.parent_l), "late terminal frames killed the shared parent");
-    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining,
-               "same-batch Close did not retain the terminal cid for ordered draining");
-    twfRequire(child_ls->parent == parent_ls, "same-batch Close removed the blocked cid from routing");
-    twfRequire(! child_ls->child_flow.peer_flow_paused && ! child_ls->child_flow.parent_write_paused,
-               "late flow-control frames changed terminal child source state");
-    twfRequireEqualU32((uint32_t) bufferqueueGetLength(&child_ls->pending_child_data),
-                       kFirst,
-                       "late Data changed the terminal child's retained FIFO");
-    const sbuf_t *retained = bufferqueueFront(&child_ls->pending_child_data);
-    twfRequire(retained != NULL, "the pre-Close payload queue has no retained buffer");
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       sbufGetAllocationCharge(retained),
-                       "late Data changed child retained-charge accounting");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       bufferqueueGetCharge(&child_ls->pending_child_data),
-                       "late Data changed parent retained-charge accounting");
-    twfRequireEqualU32(fixture.trace.prev_payload, 1, "the writable sibling did not progress in the same parser pass");
-    twfRequireEqualU32(
-        fixture.trace.prev_payload_bytes, kSibling, "late terminal Data was delivered or sibling bytes were lost");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "duplicate Close completed the blocked child early");
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequireEqualU32(fixture.trace.prev_payload, 2, "the retained pre-Close payload was not delivered once");
-    twfRequireEqualU32(fixture.trace.prev_payload_bytes,
-                       kSibling + kFirst,
-                       "terminal drain delivered bytes after Close or lost pre-Close bytes");
-    twfRequireEqualU32(fixture.trace.prev_finish, 1, "terminal drain did not finish exactly once");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "terminal child state survived the ordered drain");
-    for (uint32_t i = 0; i < kSibling; ++i)
-    {
-        twfRequire(fixture.capture[i] == 0x52, "the sibling payload was reordered or corrupted");
-    }
-    for (uint32_t i = kSibling; i < kSibling + kFirst; ++i)
-    {
-        twfRequire(fixture.capture[i] == 0x31, "the pre-Close payload was reordered or corrupted");
-    }
-
-    fixtureTeardown(&fixture);
-}
-
-static void caseParentLossDetachesAndDrainsBorrowedChild(void)
-{
-    twfSetCase("MuxClient parent loss detaches a paused borrowed child until Resume");
-
-    enum
-    {
-        kFirst  = 19,
-        kSecond = 23
-    };
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 128);
-    queueTwoPausedClientPayloads(&fixture, kFirst, kSecond);
-
-    muxclient_tstate_t *ts                = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *child_ls          = lineGetState(fixture.child_l, fixture.mux);
-    ts->worker_states[0].unsatisfied_line = fixture.parent_l;
-
-    lineRef(fixture.parent_l);
-    closeFrameEndpoint(fixture.next, fixture.parent_l);
-
-    twfRequire(! lineIsAlive(fixture.parent_l), "MuxClient parent Finish left its owned parent alive");
-    twfRequireLineStateZeroed(fixture.parent_l, fixture.mux, "MuxClient parent Finish retained parent state");
-    twfRequire(lineIsAlive(fixture.child_l), "MuxClient destroyed a borrowed detached child");
-    twfRequire(child_ls->is_child, "detachment changed the immutable child role");
-    twfRequire(child_ls->parent == NULL, "detached borrowed child retained the dead parent pointer");
-    twfRequire(child_ls->pending_child_data.budget == &ts->worker_states[0].detached_queue_budget,
-               "detached borrowed queue retained the former parent's budget");
-    twfRequire(child_ls->close_state == kMuxChildCloseParentGoneDraining,
-               "parent loss did not publish detached drain state");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 1, "detached borrowed child count is wrong");
-    const size_t entry_charge = pooledBufferCharge(fixture.env.pool, true);
-    requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                       2U * entry_charge,
-                       "detached borrowed child retained the wrong allocation charge");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       2U * entry_charge,
-                       "detached borrowed aggregate charge is wrong");
-    twfRequireEqualU32(fixture.trace.prev_payload, 0, "parent loss forced Payload through child Pause");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "parent loss finished a blocked child early");
-
-    lineUnref(fixture.parent_l);
-    fixture.parent_l = NULL;
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequireEqualText(fixture.trace.seq, "uppf", "detached borrowed drain did not preserve callback order");
-    twfRequireEqualU32(fixture.trace.prev_payload_bytes, kFirst + kSecond, "detached borrowed drain lost bytes");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 0, "detached borrowed count survived completion");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "detached borrowed charge survived completion");
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "detached borrowed child state survived completion");
-
-    fixtureTeardown(&fixture);
-}
-
-static void caseParentLossRetainsPausedEmptyBorrowedChild(void)
-{
-    twfSetCase("MuxClient detached child count remains independent of empty queue charge");
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 32);
-
-    muxclient_tstate_t *ts                = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *child_ls          = lineGetState(fixture.child_l, fixture.mux);
-    child_ls->paused                      = true;
-    ts->worker_states[0].unsatisfied_line = fixture.parent_l;
-
-    lineRef(fixture.parent_l);
-    closeFrameEndpoint(fixture.next, fixture.parent_l);
-
-    twfRequire(! lineIsAlive(fixture.parent_l), "empty-queue parent loss left the owned parent alive");
-    twfRequire(child_ls->close_state == kMuxChildCloseParentGoneDraining && child_ls->parent == NULL,
-               "empty-queue borrowed child did not enter detached drain state");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 1, "empty-queue detached child was not counted");
-    twfRequire(child_ls->pending_child_data.budget == &ts->worker_states[0].detached_queue_budget,
-               "empty detached borrowed queue retained the former parent's budget");
-    requireEqualCharge(
-        bufferqueueGetCharge(&child_ls->pending_child_data), 0, "empty detached child acquired queue charge");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "empty detached registry acquired queue charge");
-
-    lineUnref(fixture.parent_l);
-    fixture.parent_l = NULL;
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "empty detached borrowed child retained Mux state");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 0, "empty detached child count survived Resume");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "empty detached charge survived Resume");
-
-    fixtureTeardown(&fixture);
 }
 
 static void caseDetachedConfiguration(void)
@@ -999,9 +463,13 @@ static void caseDetachedConfiguration(void)
 
     settings = cJSON_Parse("{\"mode\":\"counter\",\"connection-capacity\":1,"
                            "\"child-buffer-resume-threshold\":0}");
-    twfRequire(settings != NULL, "failed to create invalid MuxClient resume-threshold settings");
+    twfRequire(settings != NULL, "failed to create zero MuxClient resume-threshold settings");
     node.node_settings_json = settings;
-    twfRequire(muxclientTunnelCreate(&node) == NULL, "zero MuxClient child resume threshold was accepted");
+    mux                     = muxclientTunnelCreate(&node);
+    twfRequire(mux != NULL, "zero Reactive MuxClient child resume threshold was rejected");
+    ts = tunnelGetState(mux);
+    twfRequireEqualU32(ts->limits.child_buffer_resume_threshold, 0, "zero threshold became a byte threshold");
+    muxclientTunnelDestroy(mux, wwLifecycleProcessShutdown());
     cJSON_Delete(settings);
 
     settings = cJSON_Parse("{\"mode\":\"counter\",\"connection-capacity\":100,\"max-children\":9}");
@@ -1072,223 +540,6 @@ static void caseDetachedConfiguration(void)
     GSTATE.ram_profile = previous_ram_profile;
 }
 
-static void caseDetachedBorrowedLocalFinishReleasesAccounting(void)
-{
-    twfSetCase("MuxClient detached borrowed child Finish releases residual accounting");
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 64);
-    queueTwoPausedClientPayloads(&fixture, 11, 29);
-
-    muxclient_tstate_t *ts = tunnelGetState(fixture.mux);
-    lineRef(fixture.parent_l);
-    closeFrameEndpoint(fixture.next, fixture.parent_l);
-    lineUnref(fixture.parent_l);
-    fixture.parent_l = NULL;
-
-    closeFrameEndpoint(fixture.prev, fixture.child_l);
-
-    twfRequire(! lineIsAlive(fixture.child_l), "the application survived both participants retiring");
-    twfRequireEqualU32(fixture.trace.prev_payload, 0, "detached local Finish forwarded residual Payload");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "detached local Finish reflected Finish toward its sender");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 0, "detached local Finish retained borrowed count");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "detached local Finish retained borrowed charge");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "detached local Finish retained MuxClient state");
-
-    muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
-    fixtureTeardown(&fixture);
-}
-
-static line_t *createClientChildOnParent(muxclient_fixture_t *fixture, line_t *parent_l, mux_cid_t cid,
-                                         uint32_t queued_payload_bytes)
-{
-    line_t             *child_l   = frameChild(fixture, parent_l, cid, true);
-    muxclient_lstate_t *child_ls  = lineGetState(child_l, fixture->mux);
-    twfRequire(muxQueueChildPayload(child_ls, makePatternPayload(fixture, queued_payload_bytes)),
-               "failed to queue a detached-limit MuxClient child");
-    return child_l;
-}
-
-static void detachClientParent(muxclient_fixture_t *fixture, line_t *parent_l)
-{
-    lineRef(parent_l);
-    closeFrameEndpoint(fixture->next, parent_l);
-    twfRequire(! lineIsAlive(parent_l), "MuxClient did not destroy an owned detached-limit parent");
-    twfRequireLineStateZeroed(parent_l, fixture->mux, "detached-limit parent state survived parent loss");
-    lineUnref(parent_l);
-}
-
-static void runMuxclientDetachedAggregateLimitCase(bool unlimited_bytes, bool count_limit)
-{
-    const char *case_name = count_limit       ? "MuxClient detached count limit aborts only the new borrowed child"
-                            : unlimited_bytes ? "MuxClient detached byte limit zero retains both borrowed children"
-                                              : "MuxClient detached byte limit aborts only the new borrowed child";
-    twfSetCase(case_name);
-
-    enum
-    {
-        kOlderBytes = 23,
-        kNewBytes   = 31
-    };
-
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, kOlderBytes + kNewBytes);
-
-    muxclient_tstate_t *ts       = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *older_ls = lineGetState(fixture.child_l, fixture.mux);
-    older_ls->paused             = true;
-    older_ls->open_frame_submitted = true;
-    twfRequire(muxQueueChildPayload(older_ls, makePatternPayload(&fixture, kOlderBytes)),
-               "failed to queue the older detached MuxClient child");
-
-    line_t *older_parent = fixture.parent_l;
-    detachClientParent(&fixture, older_parent);
-    fixture.parent_l          = NULL;
-    const size_t entry_charge = pooledBufferCharge(fixture.env.pool, true);
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 1, "older detached MuxClient child was not retained");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       entry_charge,
-                       "older detached MuxClient allocation charge was not retained");
-
-    line_t *new_parent = frameParent(&fixture);
-    line_t *new_child  = createClientChildOnParent(&fixture, new_parent, kTestChildCid + 1U, kNewBytes);
-
-    twfRequire(entry_charge <= UINT32_MAX / 2U, "test detached charge limit is not representable");
-    ts->limits.detached_buffer_limit =
-        count_limit || unlimited_bytes ? kMuxDetachedLimitUnlimited : (uint32_t) (2U * entry_charge);
-    ts->limits.detached_child_limit = count_limit ? 2 : kMuxDetachedLimitUnlimited;
-    detachClientParent(&fixture, new_parent);
-
-    muxclient_lstate_t *new_ls = lineGetState(new_child, fixture.mux);
-    if (unlimited_bytes)
-    {
-        twfRequire(new_ls->close_state == kMuxChildCloseParentGoneDraining,
-                   "zero detached byte limit rejected the new child");
-        twfRequireEqualU32(ts->worker_states[0].detached_child_count, 2, "zero detached byte limit lost a child");
-        requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                           2U * entry_charge,
-                           "zero detached byte limit lost retained-charge accounting");
-        tunnelNextUpstreamResume(fixture.prev, new_child);
-        muxTestSettle();
-        twfRequireLineStateZeroed(new_child, fixture.mux, "unlimited detached child did not drain normally");
-    }
-    else
-    {
-        twfRequireLineStateZeroed(new_child, fixture.mux, "detached aggregate limit retained the rejected child");
-        twfRequireEqualU32(
-            ts->worker_states[0].detached_child_count, 1, "detached aggregate limit removed the older child");
-        requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                           entry_charge,
-                           "detached aggregate limit changed the older child's retained charge");
-    }
-
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "older detached child did not drain after rejection");
-    twfRequireEqualU32(
-        ts->worker_states[0].detached_child_count, 0, "MuxClient detached count survived aggregate-limit drain");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       0,
-                       "MuxClient detached charge survived aggregate-limit drain");
-    twfRequire(! lineIsAlive(new_child), "the application survived both participants retiring");
-
-    fixtureTeardown(&fixture);
-}
-
-static tunnel_t *g_reentrant_pause_client_mux = NULL;
-
-static void pauseClientChildAfterFirstPayload(tunnel_t *prev, line_t *child_l, sbuf_t *buf)
-{
-    twfPrevPayload(prev, child_l, buf);
-    if (g_reentrant_pause_client_mux != NULL)
-    {
-        g_reentrant_pause_client_mux = NULL;
-        tunnelNextUpstreamPause(prev, child_l);
-    }
-}
-
-static void runMuxclientReentrantPauseCase(bool parent_loss)
-{
-    twfSetCase(parent_loss ? "MuxClient detached drain stops on a re-entrant child Pause"
-                           : "MuxClient attached peer-Close drain stops on a re-entrant child Pause");
-
-    enum
-    {
-        kFirst  = 17,
-        kSecond = 37
-    };
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, kFirst + kSecond);
-    queueTwoPausedClientPayloads(&fixture, kFirst, kSecond);
-
-    muxclient_tstate_t *ts           = tunnelGetState(fixture.mux);
-    muxclient_lstate_t *child_ls     = lineGetState(fixture.child_l, fixture.mux);
-    const size_t        entry_charge = pooledBufferCharge(fixture.env.pool, true);
-    child_ls->paused                 = false;
-    fixture.prev->fnPayloadD         = pauseClientChildAfterFirstPayload;
-    g_reentrant_pause_client_mux     = fixture.mux;
-
-    if (parent_loss)
-    {
-        closeFrameEndpoint(fixture.next, fixture.parent_l);
-        fixture.parent_l = NULL;
-        twfRequireEqualU32(fixture.trace.prev_payload, 0, "backlog ran inside parent Finish");
-        muxTestSettle();
-        requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                           entry_charge,
-                           "re-entrant detached Pause corrupted residual charge accounting");
-        requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                           entry_charge,
-                           "re-entrant detached Pause corrupted child charge accounting");
-        twfRequireEqualU32(
-            ts->worker_states[0].detached_child_count, 1, "re-entrant detached Pause lost child accounting");
-    }
-    else
-    {
-        tunnelPrevDownstreamPayload(
-            fixture.next, fixture.parent_l, makeControlFrame(&fixture, kMuxFlagClose, kTestChildCid));
-        twfRequireEqualU32(fixture.trace.prev_payload, 0, "backlog ran inside parent Close");
-        muxTestSettle();
-        muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-        requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                           entry_charge,
-                           "re-entrant attached Pause corrupted parent charge accounting");
-        requireEqualCharge(bufferqueueGetCharge(&child_ls->pending_child_data),
-                           entry_charge,
-                           "re-entrant attached Pause corrupted child charge accounting");
-        twfRequire(child_ls->parent == parent_ls, "re-entrant attached Pause detached the terminal child early");
-    }
-
-    twfRequireEqualU32(fixture.trace.prev_payload, 1, "re-entrant Pause did not stop after the first MuxClient buffer");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "re-entrant Pause allowed early MuxClient Finish");
-    twfRequire(child_ls->paused, "re-entrant MuxClient Pause was not retained");
-    twfRequireEqualU32((uint32_t) bufferqueueGetLength(&child_ls->pending_child_data),
-                       kSecond,
-                       "re-entrant MuxClient Pause lost the second queued buffer");
-
-    fixture.prev->fnPayloadD = twfPrevPayload;
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-
-    twfRequireEqualU32(fixture.trace.prev_payload, 2, "later genuine Resume did not drain the second buffer");
-    twfRequireEqualU32(
-        fixture.trace.prev_payload_bytes, kFirst + kSecond, "re-entrant MuxClient drain lost FIFO bytes");
-    twfRequireEqualU32(fixture.trace.prev_finish, 1, "re-entrant MuxClient drain did not finish exactly once");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "re-entrant MuxClient drain retained child state");
-    if (parent_loss)
-    {
-        twfRequireEqualU32(
-            ts->worker_states[0].detached_child_count, 0, "detached re-entrant drain retained child accounting");
-        requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                           0,
-                           "detached re-entrant drain retained charge accounting");
-    }
-
-    fixtureTeardown(&fixture);
-}
-
 static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
 {
     twfSetCase("MuxClient discards final neighbour payload after worker quiescence");
@@ -1322,53 +573,13 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
     twfRequire(! child_ls->open_frame_submitted && ! child_ls->child_flow.peer_flow_paused &&
                    child_ls->paused == paused,
                "quiesced payload changed wire or flow-control state");
+    requireEqualCharge(frameCost(child_ls->l).charge, 0, "quiesced payload retained child charge");
     requireEqualCharge(
-        bufferqueueGetCharge(&child_ls->pending_child_data), 0, "quiesced payload retained child charge");
-    requireEqualCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                       0,
-                       "quiesced payload retained parent charge");
-    twfRequire(splicestreamLength(parent_ls->parent_state->read_stream) == 0 &&
-                   bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0,
+        muxChildQueueUsage(parent_ls->parent_state).charge, 0, "quiesced payload retained parent charge");
+    twfRequire(splicestreamLength(parent_ls->parent_state->read_stream) == 0 && frameQueued(child_ls->l) == 0,
                "quiesced payload retained input buffers");
-    twfRequireNoLeakedBuffers();
-    fixtureTeardown(&fixture);
-}
-
-static void caseDetachedBorrowedChildSurvivesWorkerStop(bool empty)
-{
-    twfSetCase("MuxClient worker stop preserves detached borrowed state for later owner Finish");
-    muxclient_fixture_t fixture;
-    fixtureSetup(&fixture, 64);
-    muxclient_lstate_t *child_ls = lineGetState(fixture.child_l, fixture.mux);
-    muxclient_tstate_t *ts       = tunnelGetState(fixture.mux);
-    child_ls->paused             = true;
-    if (! empty)
-    {
-        sbuf_t *buf = bufferpoolGetLargeBuffer(fixture.env.pool);
-        sbufSetLength(buf, 1);
-        twfRequire(muxQueueChildPayload(child_ls, buf), "failed to queue detached test data");
-    }
-    closeFrameEndpoint(fixture.next, fixture.parent_l);
-    fixture.parent_l = NULL;
-    size_t charge    = bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge;
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 1, "parent loss did not register detached child");
-    memoryZero(&fixture.trace, sizeof(fixture.trace));
-    muxclientTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
-    muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
-    muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
-    twfRequire(lineIsAlive(fixture.child_l), "MUX destroyed a detached borrowed line");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 1, "worker stop lost borrowed accounting");
-    requireEqualCharge(bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge,
-                       charge,
-                       "worker stop changed detached charge");
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
-    muxTestSettle();
-    closeFrameEndpoint(fixture.prev, fixture.child_l);
-    twfRequireEqualU32(fixture.trace.len, 0, "shutdown detached cleanup emitted a callback");
-    twfRequireEqualU32(ts->worker_states[0].detached_child_count, 0, "source Finish retained detached count");
-    requireEqualCharge(
-        bufferbudgetGetUsage(&ts->worker_states[0].detached_queue_budget).charge, 0, "source Finish retained charge");
-    twfRequireLineStateZeroed(fixture.child_l, fixture.mux, "source Finish retained MUX state");
+    twfRequire(lineQueuedPayloadCount(fixture.child_l, true) == ! parent_input,
+               "a quiesced writer accepted a late payload");
     fixtureTeardown(&fixture);
 }
 
@@ -1391,7 +602,7 @@ static void casePooledRetainedFrames(bool separate)
     muxclient_fixture_t fixture;
     fixtureSetup(&fixture, LARGE_BUFFER_SIZE_RAM_HIGH);
     muxclient_lstate_t *child = lineGetState(fixture.child_l, fixture.mux);
-    child->paused             = true;
+    frameBlock(&fixture, fixture.child_l);
     child->open_frame_submitted = true;
     fixture.prev->fnPayloadD  = pooledFrameSink;
     pooled_frame_count        = 0;
@@ -1417,14 +628,13 @@ static void casePooledRetainedFrames(bool separate)
         }
     }
     twfRequire(lineIsAlive(fixture.child_l) && child->l != NULL, "pooled queue closed a valid child");
-    twfRequire(bufferqueueGetEntryCount(&child->pending_child_data) == 48, "pooled queue lost frames");
-    twfRequire(bufferqueueGetCharge(&child->pending_child_data) < 48 * (MEDIUM_BUFFER_SIZE_RAM_HIGH + 512),
+    twfRequire(frameQueued(child->l) == 48, "pooled queue lost frames");
+    twfRequire(frameCost(child->l).charge < 48 * (MEDIUM_BUFFER_SIZE_RAM_HIGH + 512 + tunnelQueuedEventSize()),
                "paused queue did not replace large receive allocations with pooled storage");
-    twfRequire(pooled_frame_count == 0, "pooled queue crossed Pause");
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
+    twfRequire(pooled_frame_count == 0, "pooled queue crossed a receiver gate");
+    frameUnblock(&fixture, fixture.child_l);
     muxTestSettle();
-    twfRequire(pooled_frame_count == 48 && bufferqueueGetCharge(&child->pending_child_data) == 0,
-               "pooled queue did not drain");
+    twfRequire(pooled_frame_count == 48 && frameCost(child->l).charge == 0, "pooled queue did not drain");
     fixtureTeardown(&fixture);
     g_pool_size = kTestLargeBufferSize;
 }
@@ -1444,12 +654,12 @@ static void    directFrameSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void caseUnpausedFrameKeepsReceiveAllocation(void)
 {
-    twfSetCase("an unpaused child receives the whole frame without a retention copy");
+    twfSetCase("an optimal allocation survives a healthy queued handoff unchanged");
     g_pool_size = LARGE_BUFFER_SIZE_RAM_HIGH;
     muxclient_fixture_t fixture;
     fixtureSetup(&fixture, 1);
     fixture.prev->fnPayloadD = directFrameSink;
-    sbuf_t  *buf             = bufferpoolGetLargeBuffer(fixture.env.pool);
+    sbuf_t  *buf             = bufferpoolGetMediumBuffer(fixture.env.pool);
     uint8_t *raw             = sbufGetMutablePtr(buf);
     writeFrameHeader(raw, 4097, kMuxFlagData, kTestChildCid);
     for (uint32_t i = 0; i < 4097; ++i)
@@ -1464,13 +674,13 @@ static void caseUnpausedFrameKeepsReceiveAllocation(void)
 
 static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
 {
-    twfSetCase("paused child keeps an incomplete frame in the parser and drains it on Resume before it ends");
+    twfSetCase("blocked child keeps an incomplete frame in the parser and drains it on Unblock before it ends");
     g_pool_size = LARGE_BUFFER_SIZE_RAM_HIGH;
     muxclient_fixture_t fixture;
     fixtureSetup(&fixture, 14097);
     muxclient_lstate_t *child   = lineGetState(fixture.child_l, fixture.mux);
     muxclient_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
-    child->paused               = true;
+    frameBlock(&fixture, fixture.child_l);
     child->open_frame_submitted = true;
     const uint32_t first_bytes = 17;
     const uint32_t frame_bytes = kMuxFrameLength + 4097;
@@ -1488,20 +698,19 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
     sbufSetLength(first, first_bytes);
     sbufSetLength(second, frame_bytes - first_bytes + trailing);
     tunnelPrevDownstreamPayload(fixture.next, fixture.parent_l, first);
-    twfRequire(bufferqueueGetEntryCount(&child->pending_child_data) == 0 &&
+    twfRequire(frameQueued(child->l) == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == first_bytes - kMuxFrameLength,
-               "incomplete DATA body left the parser for the paused child queue");
+               "incomplete DATA body left the parser for the blocked child queue");
     tunnelPrevDownstreamPayload(fixture.next, fixture.parent_l, second);
-    twfRequire(fixture.trace.prev_payload == 0 && bufferqueueGetEntryCount(&child->pending_child_data) == 1 &&
-                   bufferqueueGetLength(&child->pending_child_data) == 4097,
-               "completed frame crossed Pause or was not retained as one entry");
+    twfRequire(fixture.trace.prev_payload == 0 && frameQueued(child->l) == 1 && frameCost(child->l).bytes == 4097,
+               "completed frame crossed Block or was not retained as one entry");
     twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 10000,
-               "incomplete DATA for the paused child left the parser");
-    tunnelNextUpstreamResume(fixture.prev, fixture.child_l);
+               "incomplete DATA for the blocked child left the parser");
+    frameUnblock(&fixture, fixture.child_l);
     muxTestSettle();
-    twfRequire(fixture.trace.prev_payload_bytes == 14097 && bufferqueueGetCharge(&child->pending_child_data) == 0 &&
+    twfRequire(fixture.trace.prev_payload_bytes == 14097 && frameCost(child->l).charge == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
-               "Resume did not drain retained and kept bytes before frame completion");
+               "Unblock did not drain retained and kept bytes before frame completion");
     for (uint32_t i = 0; i < 14097; ++i)
         twfRequire(fixture.capture[i] == (i < 4097 ? (uint8_t) i : 'x'), "fragment drain changed FIFO bytes");
     fixtureTeardown(&fixture);
@@ -1533,12 +742,11 @@ static void caseStrictParentPause(void)
     fixture.next->fnPayloadU   = strictParentPayload;
     muxclient_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
     tunnelNextUpstreamPayload(fixture.prev, fixture.child_l, makePatternPayload(&fixture, 1));
-    line_t *sibling = createPausedClientChild(&fixture, parent, 8);
+    line_t *sibling = createClientSibling(&fixture, parent, 8);
     ((muxclient_lstate_t *) lineGetState(sibling, fixture.mux))->open_frame_submitted = false;
+    tunnelNextUpstreamPause(fixture.prev, sibling);
     tunnelNextUpstreamPayload(fixture.prev, sibling, makePatternPayload(&fixture, 2));
-    twfRequire(
-        muxSendControlFrame(fixture.mux, fixture.parent_l, parent, fixture.child_l, kTestChildCid, kMuxFlagFlowPause),
-        "control submission failed");
+    tunnelNextUpstreamPause(fixture.prev, fixture.child_l);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "output crossed transport Pause");
     strict_paused = false;
     tunnelPrevDownstreamResume(fixture.next, fixture.parent_l);
@@ -1566,8 +774,6 @@ int main(void)
     caseQuiescenceDropsPayload(false, false);
     caseQuiescenceDropsPayload(true, false);
     caseQuiescenceDropsPayload(true, true);
-    caseDetachedBorrowedChildSurvivesWorkerStop(false);
-    caseDetachedBorrowedChildSurvivesWorkerStop(true);
     caseUpstreamFraming(kMuxMaxDataFrameLength, 1, "a payload exactly at the per-frame limit stays one frame");
     caseUpstreamFraming(kMuxMaxDataFrameLength + 1U, 2, "a payload one byte over the limit becomes two frames");
     caseUpstreamFraming((3U * kMuxMaxDataFrameLength) - 5U, 3, "a payload spanning three frames is fragmented");
@@ -1578,23 +784,7 @@ int main(void)
     caseUpstreamFraming(0, 1, "an empty child payload produces one Data frame");
     caseLargeCompleteBatchIsDrained();
     caseReentrantParentCloseReturnsImmediately();
-    caseParentBufferLimitClosesActualLargestQueue();
-    caseParentBufferLimitCanBeDisabled();
-    caseParsedTinyFrameUsesAllocationCharge(1, "MuxClient charges parsed one-byte Data and closes at the charge limit");
-    caseParsedTinyFrameTransfersToDetachedAccounting();
-    caseQueueLimitClosesOnlyClientChild();
-    caseConfiguredResumeThresholdControlsFlowResume();
-    casePeerCloseWaitsForResume();
-    casePeerCloseDropsLateFramesAndKeepsSiblingProgress();
-    caseParentLossDetachesAndDrainsBorrowedChild();
-    caseParentLossRetainsPausedEmptyBorrowedChild();
     caseDetachedConfiguration();
-    caseDetachedBorrowedLocalFinishReleasesAccounting();
-    runMuxclientDetachedAggregateLimitCase(false, false);
-    runMuxclientDetachedAggregateLimitCase(true, false);
-    runMuxclientDetachedAggregateLimitCase(false, true);
-    runMuxclientReentrantPauseCase(true);
-    runMuxclientReentrantPauseCase(false);
 
     printf("muxclient_frame_encoding_test: all cases passed\n");
     return 0;

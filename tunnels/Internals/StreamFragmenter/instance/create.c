@@ -13,7 +13,7 @@ tunnel_t *streamfragmenterTunnelCreate(node_t *node)
     t->fnInitU    = streamfragmenterTunnelUpstreamInit;
     t->fnPayloadU = streamfragmenterTunnelUpstreamPayload;
     t->fnFinishU  = streamfragmenterTunnelUpstreamFinish;
-    t->fnFinishD  = streamfragmenterTunnelDownstreamFinish;
+    t->onLineCleanup = streamfragmenterCleanup;
     t->fnEstD     = streamfragmenterTunnelDownstreamEst;
     t->fnPauseD   = streamfragmenterTunnelDownstreamPause;
     t->fnResumeD  = streamfragmenterTunnelDownstreamResume;

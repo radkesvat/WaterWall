@@ -16,7 +16,6 @@ int main(void)
         kChildren = 4096,
     };
     muxclient_parent_state_t parent_state = {.child_map = mux_child_map_t_init()};
-    bufferbudgetInit(&parent_state.child_queue_budget, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     muxclient_lstate_t       parent       = {.parent_state = &parent_state};
     muxclient_lstate_t      *children     = memoryAllocateZero(sizeof(*children) * kChildren);
     require(children != NULL, "failed to allocate client CID fixture");
@@ -25,7 +24,7 @@ int main(void)
     {
         children[i].is_child      = true;
         children[i].connection_id = (i * 104729U) + 17U;
-        muxJoinConnection(&parent, &children[i]);
+        muxIndexChild(&parent, &children[i]);
     }
     require(parent.children_count == kChildren && mux_child_map_t_size(&parent_state.child_map) == kChildren,
             "client map/list/count join invariant failed");
@@ -37,12 +36,10 @@ int main(void)
     for (uint32_t i = 1; i < kChildren; i += 2)
     {
         muxLeaveConnection(&children[i]);
-        bufferqueueDestroy(&children[i].pending_child_data);
     }
     for (uint32_t i = 0; i < kChildren; i += 2)
     {
         muxLeaveConnection(&children[i]);
-        bufferqueueDestroy(&children[i].pending_child_data);
     }
     require(parent.children_count == 0 && parent.child_next == NULL &&
                 mux_child_map_t_size(&parent_state.child_map) == 0,

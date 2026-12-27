@@ -185,7 +185,8 @@ ptc_flush_result_t ptcFlushWriteQueue(ptc_lstate_t *ls)
     }
 
     const ptc_tstate_t *state = tunnelGetState(ls->tunnel);
-    if (bufferqueueGetEntryCount(&ls->pause_queue) == 0 && ls->pending_bytes <= state->max_pending_bytes)
+    if (bufferqueueGetEntryCount(&ls->pause_queue) == 0 && ls->pending_bytes <= state->max_pending_bytes &&
+        ! ptcPendingEntriesExhausted(state, ls))
     {
         ls->write_paused = false;
         if (ls->write_poll_armed)
@@ -252,7 +253,8 @@ err_t ptcTcpSendCompleteCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
         }
     }
 
-    if (ls->write_paused)
+    // Account for acknowledged bytes above even when this connection can no longer write.
+    if (ls->write_paused && tunnelDispatchHasTime(ls->line))
     {
         const ptc_flush_result_t result = ptcFlushWriteQueue(ls);
         if (result == kPtcFlushTerminal)
@@ -263,7 +265,7 @@ err_t ptcTcpSendCompleteCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
             {
                 tcp_abort(pcb);
             }
-            discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "terminal-write close");
+            tunnelFailLine(ls->tunnel, ls->line);
             return ERR_ABRT;
         }
         if (! ls->write_paused && ptcScheduleTcpControlLocked(ls, ptcResumeUpstreamTask, "write Resume"))
@@ -281,7 +283,12 @@ err_t ptcTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
     {
         return ERR_OK;
     }
-    if (ls->write_retry_queued || ! lineCanStartWork(ls->line, ls->tunnel))
+    if (ls->feedback_credit.retry_write != NULL)
+    {
+        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        return ERR_OK;
+    }
+    if (ls->write_retry_queued || ! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
     {
         return ERR_OK;
     }
@@ -309,8 +316,6 @@ void ptcWriteRetryTask(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls       = lineGetState(l, t);
     ls->write_retry_queued = false;
-    /* A reset queues its own close behind accepted receive deliveries. An
-     * older poll must not retire the line and discard those bytes. */
     if (ls->tcp_pcb == NULL)
         return;
 
@@ -329,7 +334,7 @@ void ptcWriteRetryTask(tunnel_t *t, line_t *l)
 
     if (result == kPtcFlushTerminal)
     {
-        ptcCloseLineTask(t, l);
+        tunnelFailLine(t, l);
         return;
     }
     if (result == kPtcFlushComplete)

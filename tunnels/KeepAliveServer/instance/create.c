@@ -11,9 +11,9 @@ tunnel_t *keepaliveserverTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &keepaliveserverTunnelUpstreamInit;
+    t->onLineCleanup = keepaliveserverCleanup;
     t->fnFinishU  = &keepaliveserverTunnelUpstreamFinish;
-    t->fnPayloadU = &keepaliveserverTunnelUpstreamPayload;
-    t->fnFinishD  = &keepaliveserverTunnelDownstreamFinish;
+    t->fnPayloadU    = &keepaliveserverTunnelUpstreamPayload;
     t->fnPayloadD = &keepaliveserverTunnelDownstreamPayload;
 
     return t;

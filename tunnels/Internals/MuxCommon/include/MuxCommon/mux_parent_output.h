@@ -9,21 +9,49 @@ typedef struct mux_parent_output_s
     wloop_deferred_t       turn;
     tunnel_t              *owner;
     line_t                *carrier;
-    line_t                *writer; // Borrowed only while the matching child remains linked.
     uint64_t               throttle_started_us;
     uint64_t               last_throttle_us;
     bool                   transport_paused;
     bool                   sources_throttled;
     bool                   pumping;
-    bool                   notifying;
-    bool                   notify_pending;
 } mux_parent_output_t;
 
-/* A resumed writer can refill the FIFO before another child may run.
- * Keep that release part of the pump until its queued response settles. */
+/* A single pump owns the FIFO across handoffs and bounded turns. */
 static inline bool muxParentOutputBusy(const mux_parent_output_t *output)
 {
     return output->pumping || tunnelFeedbackPending(&output->wake) || wloopDeferPending(&output->turn);
+}
+
+static inline bool muxOutputPending(tunnel_t *t, line_t *carrier, bool upstream)
+{
+    return tunnelPayloadPending(carrier, upstream) || tunnelPressurePending(t, carrier, upstream);
+}
+
+/* A runnable cross-line write serializes the carrier without applying
+ * pressure to its source. Even a brief Pause discards held UDP input. */
+static inline bool muxOutputBlocked(const mux_parent_output_t *output, line_t *carrier, bool upstream)
+{
+    return output->transport_paused || linePayloadParked(carrier, upstream);
+}
+
+/* A fresh writer can arrive after Unblock, before the old delivery wake
+ * runs. Watch for a new stall even if the same handoff parks again. */
+static inline void muxRefreshOutputWait(mux_parent_output_t *output, line_t *carrier, bool upstream)
+{
+    if (output->wake.kind == kTunnelDecisionDelivery && ! linePayloadParked(carrier, upstream))
+        tunnelCancelFeedback(&output->wake);
+}
+
+/* A silent gate can close after a runnable handoff was queued. Observe
+ * that transition once, then wait for actual delivery before sending again. */
+static inline void muxWaitForOutput(tunnel_t *t, line_t *carrier, bool upstream, tunnel_feedback_wait_t *wake,
+                                    TunnelFeedbackFn run, void *userdata)
+{
+    tunnel_decision_kind_t kind = kTunnelDecisionPressure;
+    if (tunnelPayloadPending(carrier, upstream))
+        kind = linePayloadParked(carrier, upstream) ? kTunnelDecisionDelivery : kTunnelDecisionDeliveryOrParked;
+    const bool waiting = tunnelDecide(t, carrier, upstream, kind, false, wake, run, userdata);
+    discard    waiting;
 }
 
 /* The boolean makes timestamp zero a valid start. Time comes from the owner loop. */
@@ -55,7 +83,6 @@ static inline void muxParentOutputDestroy(mux_parent_output_t *output, buffer_po
     tunnelCancelFeedback(&output->wake);
     if (wloopDeferPending(&output->turn))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &output->turn);
-    assert(output->writer == NULL);
     sbuf_t *buf;
     while ((buf = bufferqueuePopFront(&output->pending)) != NULL)
         bufferpoolReuseBuffer(pool, buf);

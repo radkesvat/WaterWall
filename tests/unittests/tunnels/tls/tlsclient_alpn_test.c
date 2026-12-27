@@ -121,9 +121,9 @@ static void workerEnvSetup(tlsclient_test_worker_env_t *env)
 
 static void workerEnvTeardown(tlsclient_test_worker_env_t *env)
 {
+    testWorkerRegistryRestore(&g_test_worker_registry);
     GSTATE.shortcut_buffer_pools = env->saved_buffer_pools;
     GSTATE.workers_count         = env->saved_workers_count;
-    testWorkerRegistryRestore(&g_test_worker_registry);
     testWorkerBindWID(env->saved_wid);
 
     bufferpoolDestroy(env->pool);
@@ -811,6 +811,7 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     next->fnFinishU = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
+    tls->onLineCleanup = tlsclientCleanup;
     if (tls->node != NULL)
         tls->node->type = (char *) "TlsClient";
     tunnel_t       *path[] = {prev, tls, next};
@@ -828,7 +829,7 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
         requireCompleteChromeClientHello(ordinary_init_flight, reference);
     bufferpoolReuseBuffer(pool, ordinary_init_flight);
     ordinary_init_flight = NULL;
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     tls->prev = NULL;
@@ -1487,6 +1488,7 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     next->fnFinishU = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
+    tls->onLineCleanup = tlsclientCleanup;
     if (tls->node != NULL)
         tls->node->type = (char *) "TlsClient";
     tunnel_t       *path[] = {prev, tls, next};
@@ -1527,7 +1529,7 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     }
 
     SSL_free(server);
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     tunnelDestroy(prev);

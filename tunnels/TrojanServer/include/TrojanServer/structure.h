@@ -135,7 +135,8 @@ typedef struct trojanserver_lstate_s
     size_t                    paused_remotes;
     uint16_t                  pending_udp;
     tunnel_feedback_wait_t    input_ready;
-    wloop_deferred_t          input_wake;
+    bool                      waiting_for_creator;
+    bool                      orderly_finish;
 
     /* Backend-side association: holds a physical client reference through cleanup. */
     line_t                    *client_line;

@@ -4,6 +4,7 @@
 
 static void setupTunnelCallbacks(tunnel_t *t)
 {
+    t->onLineCleanup = udplistenerLinestateDestroy;
     t->fnInitD    = &udplistenerTunnelDownstreamInit;
     t->fnEstD     = &udplistenerTunnelDownstreamEst;
     t->fnFinishD  = &udplistenerTunnelDownstreamFinish;

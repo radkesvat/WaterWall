@@ -2,6 +2,15 @@
 
 #include "loggers/network_logger.h"
 
+static void domainresolverLineCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    domainresolver_lstate_t *ls = lineGetState(line, t);
+    if (ls->dns_transport)
+        domainresolverTransportCleanup(t, line, reason);
+    else
+        domainresolverLinestateDestroy(t, line);
+}
+
 tunnel_t *domainresolverTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(domainresolver_tstate_t), sizeof(domainresolver_lstate_t));
@@ -10,6 +19,7 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = domainresolverLineCleanup;
     t->fnInitU    = &domainresolverTunnelUpstreamInit;
     t->fnFinishU  = &domainresolverTunnelUpstreamFinish;
     t->fnPayloadU = &domainresolverTunnelUpstreamPayload;

@@ -5,6 +5,7 @@ void quicCancelWakeups(quic_context_t *context)
     tunnelCancelFeedback(&context->release_pressure);
     tunnelCancelFeedback(&context->resume_carrier);
     tunnelCancelFeedback(&context->output_ready);
+    tunnelCancelFeedback(&context->reader_gone);
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
     wtimerDeleteAndClear(&context->timer);
@@ -47,8 +48,13 @@ void quicScheduleWakeups(quic_context_t *context, bool more_work)
         return;
     }
     uint64_t now      = ww_quic_now_us();
-    uint64_t deadline = ww_quic_engine_deadline(context->engine);
-    if (context->draining && context->drain_deadline_us < deadline)
+    // A deferred carrier can no longer send or retransmit. Only the
+    // original delivery deadline can wake a blocked receive drain.
+    uint64_t deadline = tunnelFinishIsDeferred(context->tunnel, context->carrier_line)
+                            ? context->drain_deadline_us
+                            : ww_quic_engine_deadline(context->engine);
+    if (context->drain_deadline_us && ! ww_quic_engine_closing(context->engine) &&
+        context->drain_deadline_us < deadline)
     {
         deadline = context->drain_deadline_us;
     }

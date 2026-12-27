@@ -5,8 +5,7 @@
 /* A protocol transition can leave an empty tail after consuming the header. */
 static bool processHttp2(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
 {
-    if ((buf != NULL && ! httpserverTransportFeedHttp2Input(t, l, ls, buf)) ||
-        ! httpserverTransportFlushPendingDown(t, l, ls))
+    if (buf != NULL && ! httpserverTransportFeedHttp2Input(t, l, ls, buf))
         return false;
     /* A peer Close can follow a yielded body in the DATA frame that set
      * END_STREAM. Check for a missing Close only after draining that frame. */
@@ -48,8 +47,7 @@ static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     if (ts->websocket_enabled && ls->websocket_active)
     {
         bufferstreamPush(&ls->in_stream, buf);
-        return httpserverTransportDrainWebSocketUp(t, l, ls) && ! ls->websocket_close_received &&
-               httpserverTransportFlushPendingDown(t, l, ls);
+        return httpserverTransportDrainWebSocketUp(t, l, ls) && ! ls->websocket_close_received;
     }
 
     if (ls->runtime_proto == kHttpServerRuntimeHttp1 && ls->h1_request_finished)
@@ -80,25 +78,36 @@ static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     if (ls->runtime_proto == kHttpServerRuntimeHttp1 && ls->h1_headers_parsed &&
         ! httpserverTransportDrainHttp1RequestBody(t, l, ls))
         return false;
-    return httpserverTransportFlushPendingDown(t, l, ls) && ! (ls->websocket_active && ls->websocket_close_received);
+    return ! (ls->websocket_active && ls->websocket_close_received);
 }
 
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
+static void releaseReader(void *userdata)
+{
+    httpserver_lstate_t *ls = userdata;
+    httpReceiveDone(&ls->receive, ls->tunnel, ls->line, true, releaseReader);
+}
+
 static void resumeReceive(void *userdata)
 {
     httpserver_lstate_t *ls = userdata;
-    if (lineCanStartWork(ls->line, ls->tunnel) && ls->split_close == kHttpServerSplitCloseNone)
+    if (ls->split_close == kHttpServerSplitCloseNone)
         discard drainReceivedInput(ls->tunnel, ls->line, ls);
+}
+
+void httpserverUpdateRead(httpserver_lstate_t *ls)
+{
+    const bool control =
+        ls->next_finished || (ls->runtime_proto == kHttpServerRuntimeHttp2 && h2DataPendingBytes(&ls->h2_data) != 0);
+    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, true, control, resumeReceive);
 }
 
 void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused)
 {
     const httpserver_lstate_t *ls   = lineGetState(l, t);
     line_t                    *wire = l;
-    if (ls->line_role == kHttpServerLineService)
-        wire = ls->wire_line;
-    else if (ls->split_role == kHttpServerSplitRoleMain)
+    if (ls->split_role == kHttpServerSplitRoleMain)
         wire = ls->split_upload_line;
     if (wire == NULL)
         return;
@@ -118,12 +127,12 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             return true;
         if (ready == kHttpReceiveRejected)
         {
-            httpserverTransportCloseBothDirections(t, l, ls);
+            tunnelFailLine(t, l);
             return false;
         }
         if (! httpReceiveHasInput(receive))
         {
-            httpReceiveDone(receive, t, l, true);
+            releaseReader(ls);
             break;
         }
         if (ls->split_role == kHttpServerSplitRoleUnknown || ls->split_role == kHttpServerSplitRoleUpload ||
@@ -149,22 +158,6 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             httpserverTransportCloseBothDirections(t, l, ls);
             return false;
         }
-        /* A delayed request can select HTTP/1, raw Upgrade or HTTP/2. Once
-         * ready, finish the detached wire and let its existing deadline cover
-         * any outstanding DATA credit. A queued sibling owns its own turn. */
-        if (ls->line_role == kHttpServerLineWire && ls->next_finished && ls->split_close == kHttpServerSplitCloseNone &&
-            httpserverRequestReady(ls))
-        {
-            if (ls->runtime_proto != kHttpServerRuntimeHttp2)
-            {
-                /* Framing can push a full startup response past the reverse
-                 * FIFO limit. Reuse the independent wire close turn. */
-                httpserverQueueClose(t, l, kHttpServerSplitCloseResponse);
-                return true;
-            }
-            if (! httpserverFinishResponse(t, l))
-                return false;
-        }
         size_t limit = kHttpReceiveStreamBytes;
         if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_headers_parsed && ls->split_main_line == NULL)
         {
@@ -184,11 +177,8 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             return false;
         }
     }
-    if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw && ! httpserverTransportFlushPendingDown(t, l, ls))
-    {
-        httpserverTransportCloseBothDirections(t, l, ls);
-        return false;
-    }
+    if (ls->split_close == kHttpServerSplitCloseNone)
+        httpserverProgressClose(ls);
     return true;
 }
 
@@ -210,15 +200,6 @@ bool httpserverDrainSplitInput(tunnel_t *t, line_t *l)
     ls->receive.paired_prefix = true;
     ls->receive.active        = bufferstreamFullRead(&ls->in_stream);
     return drainReceivedInput(t, l, ls);
-}
-
-void httpserverResumeInput(tunnel_t *t, line_t *l)
-{
-    httpserver_lstate_t *ls = lineGetState(l, t);
-    if (! ls->receive.held)
-        tunnelUnblockUpstreamPayload(t, l);
-    if (ls->receive.draining)
-        discard drainReceivedInput(t, l, ls);
 }
 
 void httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)

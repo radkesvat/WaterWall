@@ -14,8 +14,9 @@ typedef struct
 
 static branch_fixture_t branch;
 
-static void branchCleanup(tunnel_t *t, line_t *l)
+static void branchCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    twfRequire((reason == kLineCleanupAbort) == l->aborting, "incorrect branch cleanup reason");
     tunnel_t **selected = lineGetState(l, t);
     twfRequire(*selected != NULL, "selected route settled twice");
     ++branch.cleanups;
@@ -36,19 +37,6 @@ static void branchPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     tunnelUpstreamPayload(*(tunnel_t **) lineGetState(l, t), l, buf);
 }
 
-static void branchFinishUp(tunnel_t *t, line_t *l)
-{
-    tunnel_t *entry = *(tunnel_t **) lineGetState(l, t);
-    branchCleanup(t, l);
-    tunnelUpstreamFinish(entry, l);
-}
-
-static void branchFinishDown(tunnel_t *t, line_t *l)
-{
-    branchCleanup(t, l);
-    tunnelPrevDownstreamFinish(t, l);
-}
-
 static void branchSetup(bool with_prefix, bool merge)
 {
     memoryZero(&branch, sizeof(branch));
@@ -62,8 +50,7 @@ static void branchSetup(bool with_prefix, bool merge)
     twfRequire(branch.b && branch.d && branch.prefix, "failed to allocate branch relays");
     branch.b->fnInitU    = branchInit;
     branch.b->fnPayloadU = branchPayload;
-    branch.b->fnFinishU  = branchFinishUp;
-    branch.b->fnFinishD  = branchFinishDown;
+    branch.b->onLineCleanup = branchCleanup;
 
     if (merge)
         tunnelBindUp(branch.a, branch.b);
@@ -119,8 +106,10 @@ static void queueBranchBacklog(tunnel_t *t, line_t *l)
 
 static void branchQueueInit(tunnel_t *t, line_t *l)
 {
+    discard t;
+    discard l;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownstreamPause(t, l);
+        tunnelDownstreamEst(branch.b, other_line);
     tunnelSelectUpstreamInit(branch.b, other_line, branch.prefix);
     tunnelNextUpstreamInit(branch.b, other_line); // Cannot supersede the pending selection.
     twfRequire(! lineTunnelIsAttached(other_line, branch.prefix), "companion Init ran inside a flow handler");
@@ -175,7 +164,7 @@ static void caseMaximumRoute(void)
     tunnelSelectUpstreamInit(nodes[0], line, owner); // A cycle cannot reattach even the creator.
     checkSelectedRevisit(owner, nodes[0], line);
     tunnelPrevDownstreamEst(nodes[0], line);
-    tunnelCloseFrom(nodes[0], line, NULL);
+    tunnelCloseFrom(nodes[0], line);
     twfRequireEqualText(sink.seq, "I", "maximum path lost Init or reflected Finish");
     twfRequireEqualText(source.seq, "ef", "maximum path did not reach the exact creator");
     twfRequire(line->selected_route == NULL, "retired line retained its selected route");
@@ -217,6 +206,11 @@ static void caseUnchosenBackEdge(bool merged)
                    "unused static successor became a second edge to a previous slot");
         if (draining)
         {
+            buffer_budget_t burst;
+            bufferbudgetInit(&burst, (buffer_budget_cost_t) {SIZE_MAX, 32U << 20});
+            twfRequire(lineTryRebindBudget(owner, l, false, &burst, SIZE_MAX) &&
+                           lineTryRebindBudget(owner, l, true, &burst, SIZE_MAX),
+                       "could not bind burst budget");
             tunnelUpstreamPause(a, l);
             twfRequire(lineRunnableEventCount(l) == kBurstPauses - kTunnelDispatchQuantum && ! l->aborting,
                        "a large backlog aborted the selected line before shutdown");
@@ -225,7 +219,7 @@ static void caseUnchosenBackEdge(bool merged)
             twfRequire(l->aborting && l->selected_route == NULL, "forced cleanup retained a selected route");
         }
         else
-            tunnelCloseFrom(a, l, NULL);
+            tunnelCloseFrom(a, l);
         checkRetired(owner, l);
         if (merged)
             checkRetired(b, l);
@@ -233,9 +227,9 @@ static void caseUnchosenBackEdge(bool merged)
         checkFresh(c, l);
         twfReleaseObservedLine(l);
     }
-    twfRequireEqualText(source.seq, "ff", "creator received the wrong direction or repeated Finish");
-    twfRequireEqualText(middle.seq, merged ? "IIF" : "", "merged relay left the chosen path");
-    twfRequireEqualText(sink.seq, "IIF", "selected tail did not settle once");
+    twfRequireEqualText(source.seq, "f", "creator received the wrong direction or repeated Finish");
+    twfRequireEqualText(middle.seq, merged ? "II" : "", "merged relay left the chosen path");
+    twfRequireEqualText(sink.seq, "II", "selected tail did not settle once");
     twfRequireEqualText(unused.seq, "", "unchosen default handled a callback");
     twfChainDestroy(chain);
     for (unsigned i = 0; i < (merged ? 4U : 3U); ++i)
@@ -248,10 +242,10 @@ static void caseTransparentMerge(void)
     twfSetCase("a merged default relay can hand off protocol state");
     branchSetup(false, true);
     line_t *l = branchOpen(branch.x, false);
-    tunnelMakeTransparent(branch.b, l, branchCleanup);
+    tunnelMakeTransparent(branch.b, l);
     tunnelNextUpstreamPayload(branch.x, l, payload(l, 'a'));
     tunnelPrevDownstreamEst(branch.c, l);
-    tunnelCloseFrom(branch.c, l, NULL);
+    tunnelCloseFrom(branch.c, l);
     twfRequireEqualText(branch.c_events.seq, "IP", "transparent default missed forward payload");
     twfRequireEqualText(branch.x_events.seq, "ef", "transparent default lost its incoming edge");
     twfRequire(branch.cleanups == 1 && ! branch.a_events.len && ! branch.e_events.len, "merged handoff crossed lines");
@@ -266,9 +260,9 @@ static void caseBranchRoutes(twf_worker_env_t *env)
     twfSetCase("a merge selects a private first hop and waits for its transparent frame");
     branchSetup(true, true);
     line_t *alternate = branchOpen(branch.x, true);
-    tunnelMakeTransparent(branch.prefix, alternate, NULL);
+    tunnelMakeTransparent(branch.prefix, alternate);
     checkSelectedRevisit(branch.b, branch.e, alternate);
-    tunnelCloseFrom(branch.x, alternate, NULL);
+    tunnelCloseFrom(branch.x, alternate);
     twfRequireEqualText(branch.e_events.seq, "IF", "selected private relay lost Finish");
     twfRequire(! branch.c_events.len && ! branch.a_events.len, "selected replay used the default path");
     twfReleaseObservedLine(alternate);
@@ -276,7 +270,7 @@ static void caseBranchRoutes(twf_worker_env_t *env)
     twfSetCase("local close reaches an alternate after selector cleanup");
     branchSetup(false, false);
     line_t *line = branchOpen(branch.a, true);
-    tunnelCloseFrom(branch.b, line, branchCleanup);
+    tunnelCloseFrom(branch.b, line);
     twfRequireEqualText(branch.e_events.seq, "IF", "selector retirement missed the selected branch");
     twfRequireEqualText(branch.c_events.seq, "", "selector retirement entered the unused default");
     twfRequireEqualText(branch.a_events.seq, "f", "source missed downstream Finish");
@@ -292,18 +286,18 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         twfRequire((a->selected_route != NULL) == (merge != 0) && x->selected_route != NULL &&
                        a->selected_route != x->selected_route,
                    "only lines with a branch or merge should own separate route storage");
-        tunnelMakeTransparent(branch.prefix, x, NULL);
+        tunnelMakeTransparent(branch.prefix, x);
         tunnelNextUpstreamPayload(branch.a, a, payload(a, 'c'));
         tunnelNextUpstreamPayload(branch.x, x, payload(x, 'e'));
         tunnelPrevDownstreamEst(branch.e, x);
         tunnelPrevDownstreamPause(branch.c, a);
         tunnelPrevDownstreamPayload(branch.e, x, payload(x, 'x'));
         tunnelPrevDownstreamResume(branch.c, a);
-        tunnelCloseFrom(branch.e, x, NULL);
+        tunnelCloseFrom(branch.e, x);
         twfRequireEqualText(branch.x_events.seq, "epf", "alternate reply or Finish used a different input");
         twfRequireEqualText(branch.a_events.seq, "ur", "alternate loss affected the default input");
         twfReleaseObservedLine(x);
-        tunnelCloseFrom(branch.a, a, NULL);
+        tunnelCloseFrom(branch.a, a);
         twfRequireEqualText(branch.e_events.seq, "IP", "alternate received reflection or default traffic");
         twfRequireEqualText(branch.c_events.seq, "IPF", "default missed input or Finish");
         twfRequire(branch.cleanups == 2, "selector cleanup was lost or repeated");
@@ -315,30 +309,42 @@ static void caseBranchRoutes(twf_worker_env_t *env)
 #endif
         tunnelNextUpstreamInit(branch.b, reuse);
         twfRequire(! lineTunnelIsAttached(reuse, branch.c), "late Init switched the selected path");
-        tunnelCloseFrom(branch.b, reuse, branchCleanup);
+        tunnelCloseFrom(branch.b, reuse);
         twfRequireEqualText(branch.e_events.seq, "IPIF", "new selection lost the private entry");
         twfReleaseObservedLine(reuse);
 
-        twfSetCase("an alternate Init cannot revive its independently retired creator");
-        branch.a->fnPauseD                                = countPause;
-        branch.c->fnPauseU                                = branchQueueInit;
-        line_t *root                                      = branchOpen(branch.a, false);
-        other_line                                        = twfObservedLine(branch.b);
-        *(tunnel_t **) lineGetState(other_line, branch.b) = branch.prefix;
-        tunnelNextUpstreamPause(branch.b, root);
-        twfRequire(lineRunnableEventCount(other_line) == 1, "selected Init did not survive the yield");
-        tunnelCloseFrom(branch.b, other_line, branchCleanup);
-        checkRetired(branch.b, other_line);
-        checkFresh(branch.prefix, other_line);
-        twfRequire(! lineIsAlive(other_line) && other_line->selected_route == NULL &&
-                       other_line->pending_init == branch.prefix && twfLineRefCount(other_line) == 2,
-                   "pending Init lost its receiver or retained the route or creator reference");
-        discard wloopProcessEvents(env->loop, 0);
-        checkFresh(branch.prefix, other_line);
-        twfRequireEqualText(branch.e_events.seq, "IPIF", "canceled branch received work");
-        twfReleaseObservedLine(other_line);
-        other_line = NULL;
-        tunnelCloseFrom(branch.a, root, NULL);
+        twfSetCase("a pending alternate Init survives normal close and is canceled by Abort");
+        branch.b->fnEstD   = countPause;
+        branch.c->fnPauseU = branchQueueInit;
+        line_t *root       = branchOpen(branch.a, false);
+        for (unsigned aborting = 0; aborting < 2; ++aborting)
+        {
+            other_line                                        = twfObservedLine(branch.b);
+            *(tunnel_t **) lineGetState(other_line, branch.b) = branch.prefix;
+            tunnelNextUpstreamPause(branch.b, root);
+            twfRequire(lineRunnableEventCount(other_line) == 1, "selected Init did not survive the yield");
+            tunnelCloseFrom(branch.b, other_line);
+            checkFresh(branch.prefix, other_line);
+            twfRequire(lineIsAlive(other_line) && ! lineCanStartWork(other_line, branch.b) &&
+                           other_line->selected_route && other_line->pending_init == branch.prefix &&
+                           twfLineRefCount(other_line) == 4 &&
+                           *(tunnel_t **) lineGetState(other_line, branch.b) == branch.prefix,
+                       "pending Init lost its route, preparation or creator");
+            if (aborting)
+                tunnelFailLine(branch.b, other_line);
+            discard wloopProcessEvents(env->loop, 0);
+            checkRetired(branch.b, other_line);
+            if (aborting)
+                checkFresh(branch.prefix, other_line);
+            else
+                checkRetired(branch.prefix, other_line);
+            twfRequireEqualText(branch.e_events.seq, "IPIFIF", "wrong number of selected startup or close deliveries");
+            twfRequire(! other_line->pending_init && ! other_line->selected_route && ! other_line->close_item,
+                       "pending Init survived its owner");
+            twfReleaseObservedLine(other_line);
+            other_line = NULL;
+        }
+        tunnelCloseFrom(branch.a, root);
         twfReleaseObservedLine(root);
         branchDestroy();
     }
@@ -349,7 +355,7 @@ static line_t *branchBeforeDrain(line_t **active)
     branchSetup(true, true);
     branch.e->fnPauseU = tunnelPrevDownstreamPause;
     *active            = branchOpen(branch.x, true);
-    tunnelMakeTransparent(branch.prefix, *active, NULL);
+    tunnelMakeTransparent(branch.prefix, *active);
     checkTransparent(branch.prefix, *active);
     tunnelUpstreamPause(branch.e, *active);
     twfRequire(lineRunnableEventCount(*active) == 1, "active selector had no outstanding work at quiescence");
@@ -357,7 +363,7 @@ static line_t *branchBeforeDrain(line_t **active)
     tunnelUpstreamPause(branch.e, l);
     twfRequire(lineRunnableEventCount(l) == 1, "selected line had no outstanding work at quiescence");
     // Retire B now, leaving a gap between the creator and the remaining branch.
-    tunnelCloseFrom(branch.b, l, branchCleanup);
+    tunnelCloseFrom(branch.b, l);
     checkRetired(branch.b, l);
     twfRequire(l->selected_route != NULL && lineCanStartWork(l, branch.e), "retired gap lost the selected branch");
     return l;
@@ -365,9 +371,9 @@ static line_t *branchBeforeDrain(line_t **active)
 
 static void branchAfterDrain(line_t *l, line_t *active)
 {
-    twfRequireEqualText(branch.e_events.seq, "IIFF", "drain missed an endpoint beyond a transparent hop or a gap");
+    twfRequireEqualText(branch.e_events.seq, "II", "drain delivered Finish past a gap");
     twfRequireEqualText(branch.c_events.seq, "", "drain traversed the default");
-    twfRequireEqualText(branch.x_events.seq, "ff", "drain lost the actual owner");
+    twfRequireEqualText(branch.x_events.seq, "", "drain delivered Finish to a creator");
     twfRequire(branch.cleanups == 2, "drain lost or repeated local cleanup");
     line_t *lines[] = {active, l};
     for (size_t i = 0; i < ARRAY_SIZE(lines); ++i)
@@ -398,7 +404,8 @@ static void handOffFinalInput(tunnel_t *t, line_t *l, sbuf_t *buf)
     tunnelNextUpstreamInit(t, l);
     twfRequire(! lineTunnelIsAttached(l, path[kE]), "terminal input admitted a new receiver during Stop");
     tunnelNextUpstreamPayload(t, l, buf);
-    tunnelMakeTransparent(t, l, recordCleanup);
+    markCleanup(t, l);
+    tunnelMakeTransparent(t, l);
 }
 
 static line_t *prepareSelectedGate(void)
@@ -419,7 +426,7 @@ static void closeSelectedGate(line_t *l)
     path[kC]->fnFinishU  = flushSelectedInput;
     path[kD]->fnPayloadU = handOffFinalInput;
     closeHere(path[kA], l);
-    twfRequireEqualText(events.seq, "kC", "terminal handoff repeated cleanup or entered the unused branch");
+    twfRequireEqualText(events.seq, "", "quiescence allowed a terminal handoff");
     twfRequire(l->selected_route == NULL, "terminal handoff retained a selected route");
     checkDeath(l);
 }

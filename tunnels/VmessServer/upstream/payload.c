@@ -42,5 +42,8 @@ void vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 refused:
     vmessserverReason(ls, kVmessServerReasonAdmission);
     lineReuseBuffer(line, buf);
-    vmessserverCloseLineBidirectional(t, line);
+    if (ls->tcp_service_line)
+        tunnelFailLine(t, line);
+    else
+        tunnelCloseFrom(t, line);
 }

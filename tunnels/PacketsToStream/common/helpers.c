@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "Ipv4StreamCodec/codec.h"
+#include "net/tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -240,19 +241,14 @@ void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packe
     }
 }
 
-void packetstostreamDetachOutputLine(tunnel_t *t, line_t *stream_line)
+void packetstostreamRetireOutputLine(tunnel_t *t, line_t *stream_line, line_cleanup_reason_t reason)
 {
+    discard                   reason;
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(stream_line));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     assert(ls->line == stream_line);
     packetstostreamResetOutputLineState(t, packet_line, ls);
-}
-
-static void packetstostreamRetireOutputLine(tunnel_t *t, line_t *stream_line)
-{
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(stream_line));
-    packetstostreamDetachOutputLine(t, stream_line);
-    packetstostreamScheduleRecreateOutputLine(t, packet_line, lineGetState(packet_line, t));
+    packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
 }
 
 void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
@@ -262,7 +258,7 @@ void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *pack
          ls->line);
     if (ls->line != NULL)
     {
-        tunnelCloseFrom(t, ls->line, packetstostreamRetireOutputLine);
+        tunnelCloseFrom(t, ls->line);
         return;
     }
     packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
@@ -274,7 +270,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 
     if (ls->line != NULL)
     {
-        return lineCanStartWork(ls->line, t) ? ls->line : NULL;
+        return lineCanStartWork(ls->line, t) && tunnelCanSend(t, ls->line, true) ? ls->line : NULL;
     }
 
     /* A packet source can still deliver final bytes during drain. It may use
@@ -302,7 +298,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 
     if (! lineCallWithRef(new_line, tunnelNextUpstreamInit, t))
         return NULL;
-    if (ls->line != new_line)
+    if (ls->line != new_line || ! tunnelCanSend(t, new_line, true))
         return NULL;
     *created = true;
     return new_line;
@@ -315,6 +311,8 @@ static void releasePacketSource(void *userdata)
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     // Pause and carrier detach cancel this exact decision before replacement.
     assert(ls->line != NULL);
+    if (! lineCanStartWork(ls->line, t) || ! tunnelCanSend(t, ls->line, true))
+        return;
     ls->paused = false;
     tunnelPrevDownstreamResume(t, packet_line);
 }
@@ -379,7 +377,9 @@ void packetstostreamTimeoutTimerCallback(wtimer_t *timer)
     assert(packet_line != NULL && lineIsAlive(packet_line));
 
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-    if (! ls->awaiting_pong)
+    // The timer lives on the packet worker. A blocked reply can keep
+    // the carrier attached past its close deadline and before the sweep.
+    if (! ls->awaiting_pong || ! tunnelDispatchAdmitCallback(ls->line, t))
     {
         ts->worker_timeout_timers[wid] = NULL;
         return;

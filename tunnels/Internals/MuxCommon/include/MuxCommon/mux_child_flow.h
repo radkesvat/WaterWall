@@ -12,8 +12,8 @@ typedef struct mux_child_flow_s
     bool                     peer_flow_paused : 1;      // Peer requested the child's producer pause.
     bool                     parent_write_paused : 1;   // Membership in the parent's local hold FIFO.
     bool                     source_pause_notified : 1; // Last effective state emitted to the producer.
-    bool                     wire_paused : 1;           // Credit Mux negotiation, staged data, credit or terminal hold.
-    bool                     source_starting : 1;       // Defer notifications until source Init/Est returns.
+    bool                     capacity_paused : 1;       // WW holds an intact Reactive batch at Mux.
+    bool                     wire_paused : 1; // Credit Mux startup, staging, transport, credit or close pressure.
 } mux_child_flow_t;
 
 typedef struct mux_hold_list_s
@@ -36,8 +36,8 @@ typedef enum mux_orientation_e
     kMuxChildrenTowardNext,
 } mux_orientation_t;
 
-/* Caller supplies a live child and its owner-worker quiescence state. Startup
- * and quiescence leave the notification latch unchanged. A transition publishes
+/* Caller supplies a live child and its owner-worker quiescence state.
+ * Quiescence leaves the notification latch unchanged. A transition publishes
  * the latch before dispatch. No flow or child access follows the notification.
  * Orientation selects notification direction only, never lifecycle ownership.
  * Callers that continue using a separate line must retain and check it themselves. */

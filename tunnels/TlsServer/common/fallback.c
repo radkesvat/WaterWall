@@ -2,23 +2,13 @@
 
 #include "loggers/network_logger.h"
 
-bool tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
+void tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    if (ls->protected_init_sent)
-    {
-        return true;
-    }
-
-    /* Keep both wire readers running for stacked handshakes. Block
-     * only application data, leaving feedback and TLS input available. */
+    assert(ls->handshake_completed && ! ls->protected_init_sent && ! ls->fallback_mode);
     ls->protected_init_sent = true;
-    tunnelBlockDownstreamPayload(t, l);
     tunnelNextUpstreamInit(t, l);
-    if (! tunnelNeighborIsAttached(t, l, true))
-        return false;
-    if (ls->prev_paused)
-        tunnelNextUpstreamPause(t, l);
-    return true;
+    if (ls->prev_paused && tunnelCanSend(t, l, false))
+        tlsserverPauseBackend(t, l);
 }
 
 void tlsserverTunnelDownstreamPause(tunnel_t *t, line_t *l)
@@ -96,18 +86,11 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     /* Publish the selected branch and transcript before Init can admit later bytes. */
     ls->fallback_mode = true;
     tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
-    if (! tunnelNeighborIsAttached(t, l, true))
+    if (! tunnelCanSend(t, l, true))
         return false;
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->prev_paused)
+    if (ls->prev_paused && tunnelCanSend(t, l, false))
         tunnelNextUpstreamPause(t, l);
     return tlsserverFallbackResult(
         t, l, fallbackReplayInitDone(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
-}
-
-void tlsserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
-{
-    fallbackReplayCloseFromPrev(&ls->fallback, l);
-    tlsserverLinestateDestroy(ls);
-    tunnelNextUpstreamFinish(t, l);
 }

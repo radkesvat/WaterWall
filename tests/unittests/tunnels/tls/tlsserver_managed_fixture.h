@@ -13,6 +13,7 @@ static line_t *tlsServerFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *nex
     tls->fnPayloadU              = tlsserverTunnelUpstreamPayload;
     tls->fnPayloadD              = tlsserverTunnelDownstreamPayload;
     tls->fnFinishU               = tlsserverTunnelUpstreamFinish;
+    tls->onLineCleanup           = tlsserverCleanup;
     tls->fnFinishD               = tlsserverTunnelDownstreamFinish;
     tls->fnEstD                  = tlsserverTunnelDownstreamEst;
     tls->fnPauseD                = tlsserverTunnelDownstreamPause;

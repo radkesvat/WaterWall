@@ -236,7 +236,10 @@ metadata scratch plus the actual result-pool allocation charge.
 In `reasons`, `admission_refused` counts failures to start or rearm the
 first-payload timer. Wire data arriving before the request counts as
 `malformed_header`. The client reports a queue or record storage refusal as
-`retained_input`. Each connection records its close reason once.
+`retained_input`. On framed TCP, a transport close partway through a record
+aborts the stream and counts as `length_failure` for a partial length or
+`body_failure` once the length is complete. Each connection records its
+close reason once.
 
 ### Build and limitations
 
@@ -379,7 +382,8 @@ data at 65,535 is delivered, then the association closes before nonce reuse.
 NONE/zero accept this setting without an encrypted-counter effect. Counter policy
 is local and adds no negotiation; a strict endpoint can close a wrap peer at its limit.
 
-Finish closes the entire association and never starts a request. With
+Orderly Finish closes the entire association and never starts a request.
+Abort cancels pending output without emitting a terminal record. With
 `send-termination=true` the client can send one bounded final record toward
 an open wire side after request submission. False omits the record and keeps
 the same full-close behavior, including on strict counter exhaustion. Both

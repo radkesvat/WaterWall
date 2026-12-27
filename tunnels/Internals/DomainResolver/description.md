@@ -726,16 +726,22 @@ then forwards that Init and releases retained application payload in FIFO order.
 The next node can submit replies and `Est` during its Init. The dispatcher
 delivers these downstream after the upstream traversal returns.
 
-On a normal TCP stream the resolver pauses the source during a lookup.
-The dispatcher holds in-flight input in order, sharing a limit of 2 MiB of
-payload and 8 MiB of storage charge across the line in each direction.
-Delivery starts after the next Init when the path is writable. If the source
-closes, the dispatcher sends ready bytes first and cancels any suffix still
-waiting on DNS or Resume. Lookup failure and overflow close the affected line.
+If the destination needs no lookup, a greeting or an upload queued during
+Init causes no extra `Pause`. The resolver forwards the queued data and
+relays any `Pause` or `Resume` from the next node.
 
-For datagrams and paths that can still select UDP, the resolver accepts
-the first datagram before asking its source to pause. Pausing earlier can
-cause the listener to drop that packet. The private queue allows 2 MiB
+On a normal TCP stream the resolver blocks uploads and pauses the source
+during lookup. Both directions and all queued controls share 8 MiB by
+default, including record storage and buffer capacity. After clean source
+EOF an accepted upload keeps its position ahead of Finish. DNS can still
+start the connector and deliver that upload. The closed source receives
+no replies or Resume. With no pending input, Finish can retire the resolver
+before lookup completes. Lookup failure leaves the connector unopened.
+An observed reset, queue overflow or closing deadline cancels pending work.
+
+For datagrams and paths that can still select UDP, the resolver pauses
+the source during lookup only after storing the first datagram. Pausing
+earlier can cause the listener to drop that packet. The private queue allows 2 MiB
 of payload and 2 MiB of charge, including required per-datagram routes.
 It discards pending input on close.
 

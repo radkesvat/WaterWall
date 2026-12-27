@@ -96,7 +96,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationServer)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   target_link_libraries(authenticationserver_responses_test PRIVATE AuthenticationServer ww)
   target_link_options(authenticationserver_responses_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=sbufCreateWithPadding" "-Wl,--wrap=memoryFree"
+    "-Wl,--wrap=sbufCreateWithPadding" "-Wl,--wrap=memoryFree" "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=cJSON_PrintPreallocated" "-Wl,--wrap=cJSON_AddStringToObject" "-Wl,--wrap=cJSON_SetValuestring"
     "-Wl,--wrap=cJSON_ParseWithLengthOpts" "-Wl,--wrap=pthread_rwlock_wrlock")
   add_waterwall_unit_test(waterwall.authenticationserver_responses_unit authenticationserver_responses_test
@@ -126,6 +126,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationClient)
         ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authentication_sync_controller.c)
       target_link_libraries(authentication_sync_test PRIVATE UserController)
       target_compile_definitions(authentication_sync_test PRIVATE AUTHENTICATION_SYNC_HAVE_CONTROLLER=1)
+      target_link_options(authentication_sync_test PRIVATE "-Wl,--wrap=wloopDefer")
+      if(TARGET HttpProxyClient AND TARGET SpeedLimit)
+        target_link_libraries(authentication_sync_test PRIVATE HttpProxyClient SpeedLimit)
+        target_compile_definitions(authentication_sync_test PRIVATE AUTHENTICATION_SYNC_HAVE_PROXY=1)
+        target_link_options(authentication_sync_test PRIVATE "-Wl,--wrap=httpproxyclientTunnelUpstreamPayload")
+      endif()
     endif()
     target_link_options(authentication_sync_test PRIVATE "-Wl,--wrap=gettimeofday" "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=usersSnapshotAccounting" "-Wl,--wrap=fastRand32" "-Wl,--wrap=secureRandomBytes")
     # The 4097-account boundary exercises software X25519 under ASan as well.

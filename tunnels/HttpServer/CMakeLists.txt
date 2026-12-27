@@ -7,7 +7,6 @@ add_library(HttpServer STATIC
                     common/helpers.c
                     common/http_base64.c
                     common/line_state.c
-                    common/close.c
                     common/service.c
                     common/transport.c
                     common/http1.c

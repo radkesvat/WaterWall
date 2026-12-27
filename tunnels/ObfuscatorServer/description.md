@@ -152,7 +152,9 @@ This only imitates the post-handshake TLS record shape. It is not a real TLS han
 - Downstream Init and upstream Est only on worker packet lines.
 
 Framed normal streams initialize their receive state during upstream Init.
-Finish releases any partial record before forwarding away from the sender.
+WaterWall propagates clean Finish in the incoming direction. A partial
+record at the end of the framed input aborts that normal line. Registered
+cleanup releases the reader once.
 Pause/Resume always relay transparently and do not gate encoding or decoding.
 
 #### Implementation details
@@ -190,7 +192,7 @@ Pause/Resume relay transparently, including repeats; complete records decode wit
 Incoming bytes plus any retained partial record are bounded by
 a fixed **2,162,692 bytes** (`2 MiB + 65,540`), independent of pool sizes, RAM
 profile and splice settings. The 65,535-byte record-body limit is separate. Malformed records
-and overflow request managed close of this normal line. Dispatch notifies each attached neighbor after cleanup.
+and overflow abort the affected normal line. Cleanup releases pending input.
 After complete records drain, the decoder compacts a partial record if its
 storage exceeds both 512 KiB and the best-fit allocation with chain padding.
 This frees excess storage without rejecting the input.

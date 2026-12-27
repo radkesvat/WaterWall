@@ -90,20 +90,20 @@ static void sessionFlushInbound(enet_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
     {
-        const bool terminal = s->carrier_finishing || s->closed_pending;
-        if (! s->closing && s->callbacks.ready != NULL &&
-            ! s->callbacks.ready(s->user, false, s->sent, terminal ? *enet_staged_queue_t_front(&s->inbound) : NULL))
+        session_output_result_t output = kSessionOutputReady;
+        if (s->closing || ! s->callbacks.payload)
+            output = kSessionOutputDiscard;
+        else if (s->callbacks.check_output)
+            output = s->callbacks.check_output(s->user, false, s->sent, s->carrier_finishing || s->closed_pending);
+        if (output == kSessionOutputWait)
             return;
-        sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound);
-        if (s->closing || s->callbacks.payload == NULL)
+        if (output == kSessionOutputDiscard)
         {
-            bufferpoolReuseBuffer(s->config.pool, payload);
+            sessionDiscardStaged(s, &s->inbound);
+            return;
         }
-        else
-        {
-            ++s->sent;
-            s->callbacks.payload(s->user, payload);
-        }
+        ++s->sent;
+        s->callbacks.payload(s->user, enet_staged_queue_t_pull_front(&s->inbound));
     }
 }
 
@@ -112,7 +112,7 @@ static void sessionFlushInbound(enet_session_t *s)
 static uint8_t *sessionDatagramSink(void *user, size_t length)
 {
     enet_session_t *s = user;
-    if ((size_t) enet_staged_queue_t_size(&s->output) >= s->config.settings.carrier_queue_limit)
+    if (s->carrier_finishing || (size_t) enet_staged_queue_t_size(&s->output) >= s->config.settings.carrier_queue_limit)
     {
         return NULL; /* the driver counts the drop, and ENet retransmits what was reliable */
     }
@@ -222,24 +222,53 @@ void enetSessionAbort(enet_session_t *s, enet_session_result_t result)
 
 void enetSessionCarrierFinish(enet_session_t *s)
 {
-    enetSessionRetain(s);
-    if (! s->dead && ! s->carrier_finishing)
+    assert(! s->dead && ! s->carrier_finishing);
+    s->carrier_finishing = true;
+    wtimerDeleteAndClear(&s->timer);
+    sessionDiscardStaged(s, &s->output);
+    // Nothing else can join the FIFO. End it at the last datagram so
+    // a trailing local write cannot hold the carrier after the final handoff.
+    while (! enet_work_queue_t_is_empty(&s->work) && ! enet_work_queue_t_back(&s->work)->wire)
     {
-        /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
-        s->carrier_finishing = true;
-        wtimerDeleteAndClear(&s->timer);
-        sessionFlushInbound(s);
-        enetSessionAbort(s, kEnetSessionAborted);
+        enet_work_t event = enet_work_queue_t_pull_back(&s->work);
+        s->pending_bytes -= sbufGetLength(event.buffer);
+        bufferbudgetReservationRelease(&event.reservation);
+        bufferpoolReuseBuffer(s->config.pool, event.buffer);
     }
-    enetSessionRelease(s);
+    // The remaining datagrams arrived by this time. Waiting for the
+    // application must not age their native retransmission timers.
+    s->current_now = sessionNow(s);
+}
+
+sbuf_t *enetSessionTakeReceived(enet_session_t *s)
+{
+    assert(s->carrier_finishing && ! s->dead);
+    // A previous flight can fill the native receive allowance. Hand it
+    // off before decoding another datagram. Skip obsolete local writes.
+    if (enet_staged_queue_t_is_empty(&s->inbound) && ! enet_work_queue_t_is_empty(&s->work))
+    {
+        enet_work_t event = enet_work_queue_t_pull_front(&s->work);
+        if (event.wire)
+            enetDriverInput(s->driver, sbufGetRawPtr(event.buffer), sbufGetLength(event.buffer), s->current_now);
+        else
+            s->pending_bytes -= sbufGetLength(event.buffer);
+        bufferbudgetReservationRelease(&event.reservation);
+        bufferpoolReuseBuffer(s->config.pool, event.buffer);
+        if (s->closed_pending && s->close_reason == kEnetDriverCloseProtocol)
+        {
+            enetSessionAbort(s, kEnetSessionProtocolFailure);
+            return NULL;
+        }
+    }
+    return enet_staged_queue_t_is_empty(&s->inbound) ? NULL : enet_staged_queue_t_pull_front(&s->inbound);
 }
 
 static void sessionFlushOutput(enet_session_t *s, bool terminal)
 {
     while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->output))
     {
-        if (s->callbacks.ready != NULL &&
-            ! s->callbacks.ready(s->user, true, s->sent, terminal ? *enet_staged_queue_t_front(&s->output) : NULL))
+        if (s->callbacks.check_output != NULL &&
+            s->callbacks.check_output(s->user, true, s->sent, terminal) != kSessionOutputReady)
             return;
         ++s->sent;
         s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output));
@@ -391,7 +420,8 @@ static void sessionArmTimer(enet_session_t *s, uint64_t now)
 void enetSessionContinue(void *session)
 {
     enet_session_t *s = session;
-    if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
+    if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started ||
+        (s->callbacks.admit && ! s->callbacks.admit(s->user)))
     {
         return;
     }
@@ -518,6 +548,11 @@ void enetSessionInput(enet_session_t *s, sbuf_t *packet)
 
 void enetSessionAppFinish(enet_session_t *s)
 {
+    enetSessionAppFinishAt(s, sessionNow(s));
+}
+
+void enetSessionAppFinishAt(enet_session_t *s, uint64_t submitted_ms)
+{
     if (s->quiesced)
     {
         enetSessionAbort(s, kEnetSessionAborted);
@@ -526,7 +561,7 @@ void enetSessionAppFinish(enet_session_t *s)
     {
         /* The first closing event fixes the deadline; later progress never moves it. */
         s->closing        = true;
-        s->close_deadline = sessionDeadline(sessionNow(s), s->config.settings.close_drain_timeout_ms);
+        s->close_deadline = sessionDeadline(submitted_ms, s->config.settings.close_drain_timeout_ms);
         enetSessionContinue(s);
     }
 }
@@ -622,6 +657,12 @@ bool enetSessionIsAlive(const enet_session_t *s)
 bool enetSessionIsConnected(const enet_session_t *s)
 {
     return s->connected && ! s->dead;
+}
+
+bool enetSessionHasUndeliveredStream(const enet_session_t *s)
+{
+    return ! enet_staged_queue_t_is_empty(&s->inbound) ||
+           (s->carrier_finishing && ! enet_work_queue_t_is_empty(&s->work));
 }
 
 bool enetSessionIsPressured(const enet_session_t *s)

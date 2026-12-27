@@ -30,7 +30,7 @@ void lwipThreadPtcTcpConnectionErrorCallback(void *arg, err_t err)
     ls->tcp_pcb   = NULL;
     ls->route_ctx = NULL;
 
-    discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "TCP error close");
+    tunnelFailLine(ls->tunnel, ls->line);
 }
 
 err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
@@ -62,7 +62,7 @@ err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf 
             tcp_abort(tpcb);
         }
 
-        discard ptcScheduleTcpControlLocked(ls, ptcCloseLineTask, "TCP receive-error close");
+        tunnelFailLine(ls->tunnel, ls->line);
         return ERR_ABRT;
     }
 
@@ -71,7 +71,7 @@ err_t lwipThreadPtcTcpRecvCallback(void *arg, struct tcp_pcb *tpcb, struct pbuf 
 
     wid_t owner_wid = lineGetWID(ls->line);
 
-    if (! lineCanStartWork(ls->line, ls->tunnel))
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
     {
         return ERR_MEM;
     }

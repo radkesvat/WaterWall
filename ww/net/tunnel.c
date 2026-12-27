@@ -6,7 +6,7 @@
 
 #include "loggers/internal_logger.h"
 #include "managers/node_manager.h"
-#include "tunnel_dispatch.h"
+#include "tunnel_route_internal.h"
 
 static void invalidateBoundLayerSolution(const tunnel_t *t)
 {
@@ -113,28 +113,29 @@ void tunnelDefaultUpstreamEst(tunnel_t *self, line_t *line)
 // Default upstream finalization function
 void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line)
 {
-    assert(self->next != NULL);
-    tunnelNextUpstreamFinish(self, line);
+    if (line->is_packet_line)
+        tunnelNextUpstreamFinish(self, line);
 }
 
-// Default upstream payload function
+/* A selector can have no static next. Its Init fixes the route even
+ * while the chosen entry is waiting to attach. */
 void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    assert(self->next != NULL);
+    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
     tunnelNextUpstreamPayload(self, line, payload);
 }
 
 // Default upstream pause function
 void tunnelDefaultUpstreamPause(tunnel_t *self, line_t *line)
 {
-    assert(self->next != NULL);
+    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
     tunnelNextUpstreamPause(self, line);
 }
 
 // Default upstream resume function
 void tunnelDefaultUpstreamResume(tunnel_t *self, line_t *line)
 {
-    assert(self->next != NULL);
+    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
     tunnelNextUpstreamResume(self, line);
 }
 
@@ -157,8 +158,8 @@ void tunnelDefaultDownstreamEst(tunnel_t *self, line_t *line)
 // Default downstream finalization function
 void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownstreamFinish(self, line);
+    if (line->is_packet_line)
+        tunnelPrevDownstreamFinish(self, line);
 }
 
 // Default downstream payload function
@@ -383,7 +384,6 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
                               .tstate_size      = aligned_tstate_size,
                               .lstate_size      = aligned_lstate_size,
                               .node             = node};
-    tunnelBindHostCallbacks(tunnel_ptr);
     atomicLogRateLimiterInitialize(&tunnel_ptr->transport_refusal_log);
 
     return tunnel_ptr;

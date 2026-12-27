@@ -35,6 +35,7 @@ if(TARGET ww AND LINUX)
   if(NOT MSVC)
     target_compile_definitions(worker_context_helpers_test PRIVATE WW_WORKER_MESSAGE_LINK_WRAP=1)
     target_link_options(worker_context_helpers_test PRIVATE
+      "-Wl,--wrap=getHRTimeUs"
       "-Wl,--wrap=wloopPostEvent"
       "-Wl,--wrap=signalmanagerRequestShutdownPreservingAcceptedStatus"
     )

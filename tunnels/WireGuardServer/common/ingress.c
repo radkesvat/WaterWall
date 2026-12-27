@@ -16,7 +16,7 @@ void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line)
     server_line_t *ls = lineGetState(line, t);
     if (ls->ingress == NULL)
         return;
-    tunnelCloseFrom(t, line, wireguardserverDetachIngress);
+    tunnelCloseFrom(t, line);
 }
 
 /* bindings_lock pins the borrowed line until scheduling takes its own reference.
@@ -159,12 +159,14 @@ void wireguardserverSetBindingIngress(binding_t *binding, ingress_t *ingress)
     }
 }
 
-void wireguardserverDetachIngress(tunnel_t *t, line_t *line)
+void wireguardserverDetachIngress(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
+    discard        reason;
     server_t      *state   = tunnelGetState(t);
     server_line_t *ls      = lineGetState(line, t);
     ingress_t     *ingress = ls->ingress;
-    assert(ingress != NULL);
+    if (! ingress)
+        return; // Refused before an ingress could be published.
     lineZeroState(ls, sizeof(*ls));
     wireguardserverDiscardOutput(&ingress->output);
     routingcontextReset(&ingress->route);

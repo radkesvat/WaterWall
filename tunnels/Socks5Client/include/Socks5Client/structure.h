@@ -76,7 +76,7 @@ typedef struct socks5client_lstate_s
     socks5client_line_kind_t kind;
     bool                     control_est_forwarded : 1;
     bool                     next_paused : 1; // Next-side consumer pressure; combined on the application line.
-    bool                     prev_paused : 1; // UDP relay startup replay only.
+    bool                     prev_paused : 1; // Save read pressure until command acceptance.
     bool                     source_pause_sent : 1;
 } socks5client_lstate_t;
 
@@ -98,13 +98,11 @@ WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message
 void socks5clientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void socks5clientTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void socks5clientTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void socks5clientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void socks5clientTunnelDownstreamResume(tunnel_t *t, line_t *l);

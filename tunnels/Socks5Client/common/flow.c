@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -53,7 +54,7 @@ void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
              incoming_charge,
              limits.charge);
         lineReuseBuffer(l, buf);
-        socks5clientCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return;
     }
     updateSourcePressure(t, l);
@@ -62,12 +63,21 @@ void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void replay(void *userdata);
 
+/* A raw loop wake or a pressure decision on a transport still needs
+ * admission on the application that owns the datagram FIFO. */
+static void wakeApplication(void *userdata)
+{
+    socks5client_lstate_t *ls = userdata;
+    if (tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
+        replay(ls);
+}
+
 static void scheduleReplay(socks5client_lstate_t *ls)
 {
     /* The borrowed application stays attached through the wake. Its
      * owner settles the group if worker quiescence cancels delivery. */
     if (! tunnelFeedbackPending(&ls->relay_ready))
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replay, ls);
+        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, wakeApplication, ls);
 }
 
 /* Application datagrams are independently paced by both transports.
@@ -78,23 +88,33 @@ static void replay(void *userdata)
     socks5client_lstate_t *ls = userdata;
     line_t                *l  = ls->line;
     tunnel_t              *t  = ls->tunnel;
-    if (! lineCanStartWork(l, t))
-        return;
-
-    if (! lineCanStartWork(ls->control_line, t) || ! lineCanStartWork(ls->udp_line, t))
+    if (ls->phase == kSocks5ClientPhaseClosing || ! lineCanStartWork(ls->control_line, t) ||
+        ! lineCanStartWork(ls->udp_line, t))
         return;
     unsigned remaining = 64;
     size_t   bytes     = 0;
     for (;;)
     {
-        if (tunnelDeliveryPending(ls->udp_line, true))
+        if (! tunnelCanSend(t, ls->control_line, true) || ! tunnelCanSend(t, ls->udp_line, true))
+            return;
+        /* One outstanding datagram leaves the FIFO on the application.
+         * Neither the next datagram nor the final Resume can overtake it. */
+        if (tunnelPayloadPending(ls->udp_line, true))
         {
-            if (! tunnelAfterLinkedPayload(l, ls->udp_line, true, &ls->relay_ready, replay, ls))
-                socks5clientCloseLineBidirectional(t, l);
+            if (! tunnelContinueProducer(t, l, ls->udp_line, true, 1, &ls->relay_ready, replay, ls))
+                tunnelFailLine(t, l);
             return;
         }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(l) ||
-            ! tunnelDispatchCanStartBatch(ls->control_line))
+        line_t *pending = tunnelPressurePending(t, ls->udp_line, true)       ? ls->udp_line
+                          : tunnelPressurePending(t, ls->control_line, true) ? ls->control_line
+                                                                             : NULL;
+        if (pending)
+        {
+            if (! tunnelDecide(t, pending, true, kTunnelDecisionPressure, false, &ls->relay_ready, wakeApplication, ls))
+                tunnelFailLine(t, l);
+            return;
+        }
+        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes)
         {
             scheduleReplay(ls);
             return;
@@ -136,7 +156,7 @@ void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
     assert(ls->kind == kSocks5ClientLineKindUdpControl || ls->kind == kSocks5ClientLineKindUdpRelay);
     ls->next_paused = paused;
     line_t *application = ls->application_line;
-    if (application == NULL)
+    if (! application || ! tunnelDispatchAdmitCallback(application, t) || ! tunnelCanSend(t, l, true))
         return;
     socks5client_lstate_t *application_ls = lineGetState(application, t);
     socks5client_lstate_t *control =

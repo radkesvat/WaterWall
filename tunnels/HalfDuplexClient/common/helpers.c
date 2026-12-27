@@ -29,6 +29,9 @@ void halfduplexclientSetNextPaused(tunnel_t *t, line_t *child, bool paused)
     }
     if (pair->upload_paused || pair->download_paused)
     {
+        // After upload retirement, keep the advisory hold but let late input drain.
+        if (pair->upload != NULL)
+            tunnelBlockUpstreamPayload(t, pair->main);
         if (! pair->source_pause_sent)
         {
             pair->source_pause_sent = true;

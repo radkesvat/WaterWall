@@ -447,10 +447,13 @@ would need a separate metadata protocol and is not part of this node.
 
 TCP applies real backpressure in both directions:
 
-- application data that lwIP cannot accept yet is queued, bounded by `max-pending-bytes` plus delivery headroom, and a `Pause` is sent toward
-  the previous node until the send window has room after queued replies
-- received data goes downstream first. The bridge waits for queued feedback before
-  returning receive credit. A Pause withholds that credit until Resume settles
+- The bridge blocks its upstream input before sending Pause while an
+  application write waits for connect or TCP send capacity. A poll or ACK
+  can open the input for replay. A second short write keeps the original
+  Pause. Resume waits for queued input and write pressure to clear.
+- Received data normally travels downstream in pieces of up to 1 MiB.
+  Withhold receive credit through parked handoffs and Pause. On clean FIN,
+  submit the bounded remainder in order before closing that edge.
 
 The total pending-byte bound is `P + L`, where `P = max-pending-bytes` and `L`
 is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
@@ -469,9 +472,9 @@ only admits fresh input.
 
 ### Lifecycle Notes
 
-- The connection line is **borrowed**. Local failure initiates managed close from
-  this tunnel. On received `Finish` it detaches the flow and clears only its own slot.
-  The dispatcher releases the creator reference after the final participant leaves.
+- The connection line is **borrowed**. A rejected Init can report
+  ordinary refusal. Losing required stream bytes aborts the affected line.
+  A received Finish ends at this bridge and never goes back to the sender.
 - The per-worker packet lines belong to the chain. They are never initialized as flows and never destroyed at runtime.
   A `Finish` on a packet line is a contract violation and aborts the process.
 - Construction is staged: the netif pointer array and the flow registry are each committed before
@@ -494,12 +497,12 @@ only admits fresh input.
   therefore never registers or retires anything - cannot keep answering for a tuple whose grace period has passed.
 - A registration that lands on a tombstone replaces it. lwIP has already chosen that exact local port, so refusing would
   trade an accepted late-packet ambiguity for a visible connection failure.
-- A local `Finish` or clean remote half-close first flushes accepted TCP bytes. The PCB then moves to a node-owned
-  closer, which a *connected* flow takes even with nothing left queued: bytes already inside lwIP may still be
-  unacknowledged, the peer may still be sending with nobody left to credit it, and its acknowledgements have to keep
-  routing to this worker. During that handoff, every byte already copied out of lwIP but not yet passed to
-  `tcp_recved()` is returned before the line's PCB pointer is cleared. This includes still-queued owner tasks and the
-  paused subset, so the closer inherits a fully reopened receive window and each accepted byte is credited once.
+- A clean peer FIN ends reads. Keep the PCB until earlier accepted writes
+  reach this bridge. At the Finish turn the bridge can transfer the final
+  suffix to a node-owned closer. A connected flow uses this handoff even
+  with no queued application bytes. The peer may still send data and ACKs.
+  Return outstanding receive credit once when the closer takes ownership.
+  A refused handoff aborts that flow.
 - The closer writes until the peer has every accepted byte and then requests a TX-only shutdown. Its tuple stays
   registered as *draining* - neither active nor a tombstone - so it cannot be evicted while this node still owns the
   PCB. A `30` second deadline covers both queued-byte delivery and a FIN that lwIP has accepted but cannot yet allocate.
@@ -531,8 +534,8 @@ only admits fresh input.
   packet-classification/publication gates, and requests callback detachment without waiting.
   `onQuiesceWait()` proves already-admitted callbacks have returned. `onWorkerStop()` detaches that worker's
   PCB callbacks, flow registrations, deadlines, drains and netif inside its engine. Terminal TCP cleanup aborts
-  PCBs so they cannot outlive the removed interface. Stack pointers are cleared before release. Borrowed line state,
-  pending buffers and references remain until the real source's Finish, including when CTP drains before its source.
+  PCBs so they cannot outlive the removed interface. Stack pointers are cleared before release. Any surviving borrowed slot
+  keeps its pending buffers and references until the source retires it.
   Main `onStop()` checks completed owner barriers and releases shared registries; it never traverses foreign PCBs.
   Publishing `stopping` alone does not detach a PCB: close performs the real idempotent owner-side cleanup.
   Every queued task enters the relevant gate, so a rejected task suppresses its data and lifecycle events

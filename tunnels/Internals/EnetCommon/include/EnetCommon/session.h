@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../../session_output_result.h"
 #include "wwapi.h"
 
 #include "EnetCommon/settings.h"
@@ -40,9 +41,10 @@ typedef struct enet_session_config_s
 
 typedef struct enet_session_callbacks_s
 {
-    /* The endpoint checks its destination before taking a staged buffer.
-     * Terminal output borrows that buffer only to check capacity. */
-    bool (*ready)(void *user, bool wire, unsigned sent, const sbuf_t *terminal);
+    /* A line-backed endpoint checks its live links once per driver entry. */
+    bool (*admit)(void *user);
+    /* Check the destination before handoff. A terminal pass cannot wait for a wake. */
+    session_output_result_t (*check_output)(void *user, bool wire, unsigned sent, bool terminal);
     /* emit and payload transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -70,9 +72,12 @@ void enetSessionSend(enet_session_t *session, sbuf_t *payload);
 void enetSessionInput(enet_session_t *session, sbuf_t *packet);
 /* The application finished: deliver what was accepted, then close. Ends with kEnetSessionClosed, or with
  * kEnetSessionDrainTimeout at the deadline. */
+void enetSessionAppFinishAt(enet_session_t *session, uint64_t submitted_ms);
 void enetSessionAppFinish(enet_session_t *session);
-/* Stops protocol work and delivers any already decoded bytes before the terminal callback. */
+/* Stop sending. The carrier drain owns the receive queue and admitted
+ * datagrams. A step can consume a control packet without producing bytes. */
 void enetSessionCarrierFinish(enet_session_t *session);
+sbuf_t *enetSessionTakeReceived(enet_session_t *session);
 /* Ends the session now and runs the terminal callback before returning. Nothing is emitted. */
 void enetSessionAbort(enet_session_t *session, enet_session_result_t result);
 /* Runs protocol timers at the given time. The worker timer calls it; tests without a loop call it directly. */
@@ -81,6 +86,8 @@ void enetSessionTick(enet_session_t *session, uint64_t now);
 void enetSessionQuiesce(enet_session_t *session);
 bool enetSessionIsAlive(const enet_session_t *session);
 bool enetSessionIsConnected(const enet_session_t *session);
+/* Private bytes or remaining receive work. Valid through the terminal callback. */
+bool enetSessionHasUndeliveredStream(const enet_session_t *session);
 /* Local send hold; published before the pressure callback. */
 bool enetSessionIsPressured(const enet_session_t *session);
 /* Outstanding application bytes, including writes still waiting in the input FIFO. */

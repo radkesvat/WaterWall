@@ -6,5 +6,5 @@ void muxserverTunnelUpstreamPause(tunnel_t *t, line_t *parent_l)
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
     if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
         return;
-    parent->parent_state->output.transport_paused = true;
+    muxPauseTransport(parent);
 }

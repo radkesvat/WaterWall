@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 
 static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -12,7 +13,7 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     bool ok;
-    if (ls->line_role == kHttpClientLineDirect)
+    if (! httpclientUsesHttp2(ts))
     {
         if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
         {
@@ -32,7 +33,7 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
     else
         ok = httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false);
     if (! ok)
-        httpclientTransportCloseBothDirections(t, l, ls);
+        tunnelFailLine(t, l);
 }
 
 void httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -43,7 +44,7 @@ void httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* Encoding is local work on the associated carrier's provider queue.
          * All actual wire deliveries go through the adjacent helper. */
         line_t *carrier = ls->carrier_line;
-        if (carrier == NULL || ! lineCanStartWork(carrier, t))
+        if (carrier == NULL || ! tunnelDispatchAdmitCallback(carrier, t))
         {
             lineReuseBuffer(l, buf);
             return;

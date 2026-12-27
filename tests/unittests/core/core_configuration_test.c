@@ -12,6 +12,8 @@
  */
 #include "config_policy.h"
 #include "core_settings.h"
+#include "core_settings_preflight.h"
+#include "global_state.h"
 #include "lwip/engine.h"
 #include "startup.h"
 #include "startup_options.h"
@@ -189,26 +191,37 @@ static int testVerboseLogging(void)
     return 0;
 }
 
-static int testLwipProfileDefaults(void)
+static bool testPreflight(const char *text)
+{
+    cJSON *json = cJSON_Parse(text);
+    if (! json)
+        return false;
+    bool valid = waterwallValidateProtectedCore(json);
+    cJSON_Delete(json);
+    return valid;
+}
+
+static int testProfileDefaults(void)
 {
     const struct
     {
         const char *profile;
         uint32_t    budget_mib;
         uint32_t    ooseq_pbufs;
+        uint32_t    timeout_ms;
     } profiles[] = {
-        {"0", 2, 32},
-        {"1", 2, 32},
-        {"2", 8, 32},
-        {"3", 16, 32},
-        {"4", 64, 64},
-        {"5", 256, 64},
-        {"6", 512, 64},
-        {"\"minimal\"", 2, 32},
-        {"\"ultralow\"", 2, 32},
-        {"\"client\"", 16, 32},
-        {"\"client-larger\"", 64, 64},
-        {"\"server\"", 512, 64},
+        {"0", 2, 32, 60000},
+        {"1", 2, 32, 60000},
+        {"2", 8, 32, 90000},
+        {"3", 16, 32, 150000},
+        {"4", 64, 64, 240000},
+        {"5", 256, 64, 390000},
+        {"6", 512, 64, 600000},
+        {"\"minimal\"", 2, 32, 60000},
+        {"\"ultralow\"", 2, 32, 60000},
+        {"\"client\"", 16, 32, 150000},
+        {"\"client-larger\"", 64, 64, 240000},
+        {"\"server\"", 512, 64, 600000},
     };
     for (size_t i = 0; i < ARRAY_SIZE(profiles); ++i)
     {
@@ -216,10 +229,64 @@ static int testLwipProfileDefaults(void)
         const int length = snprintf(
             json, sizeof(json), "{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":%s}}", profiles[i].profile);
         CHECK(length > 0 && (size_t) length < sizeof(json));
-        CHECK(testParse(json));
+        CHECK(testParse(json) && testPreflight(json));
         const struct core_settings_s *settings = getCoreSettings();
         CHECK(settings->tcp_stack_receive_budget == profiles[i].budget_mib * 1024U * 1024U);
         CHECK(settings->lwip_ooseq_pbufs == profiles[i].ooseq_pbufs);
+        CHECK(settings->line_close_timeout_ms == 0);
+        CHECK(globalstateLineCloseTimeoutMS(settings->ram_profile, settings->line_close_timeout_ms) ==
+              profiles[i].timeout_ms);
+        destroyCoreSettings();
+    }
+    return 0;
+}
+
+static int testLineCloseTimeout(void)
+{
+    const char *defaults[] = {
+        "{\"configs\":[\"n\"]}", "{\"configs\":[\"n\"],\"misc\":{}}", "{\"configs\":[\"n\"],\"misc\":{\"workers\":2}}"};
+    for (size_t i = 0; i < ARRAY_SIZE(defaults); ++i)
+    {
+        CHECK(testPreflight(defaults[i]) && testParse(defaults[i]));
+        const struct core_settings_s *settings = getCoreSettings();
+        CHECK(! settings->line_close_timeout_ms && settings->ram_profile == kRamProfileL2Memory &&
+              globalstateLineCloseTimeoutMS(settings->ram_profile, settings->line_close_timeout_ms) == 600000);
+        destroyCoreSettings();
+    }
+
+    char           json[192];
+    const uint32_t overrides[] = {1, 120000, 600001, UINT32_MAX};
+    const char    *formats[]   = {"\"line-close-timeout-ms\":%u",
+                                  "\"ram-profile\":\"minimal\",\"line-close-timeout-ms\":%u",
+                                  "\"line-close-timeout-ms\":%u,\"ram-profile\":0"};
+    for (size_t i = 0; i < ARRAY_SIZE(overrides); ++i)
+    {
+        for (size_t order = 0; order < ARRAY_SIZE(formats); ++order)
+        {
+            char misc[96];
+            int  length = snprintf(misc, sizeof(misc), formats[order], (unsigned) overrides[i]);
+            CHECK(length > 0 && (size_t) length < sizeof(misc));
+            length = snprintf(json, sizeof(json), "{\"configs\":[\"n\"],\"misc\":{%s}}", misc);
+            CHECK(length > 0 && (size_t) length < sizeof(json));
+            CHECK(testParse(json) && testPreflight(json));
+            const struct core_settings_s *settings = getCoreSettings();
+            CHECK(settings->line_close_timeout_ms == overrides[i]);
+            CHECK(globalstateLineCloseTimeoutMS(settings->ram_profile, settings->line_close_timeout_ms) ==
+                  overrides[i]);
+            CHECK(settings->tcp_stack_receive_budget == (order ? 2U : 512U) * 1024U * 1024U);
+            CHECK(settings->lwip_ooseq_pbufs == (order ? 32U : 64U));
+            destroyCoreSettings();
+        }
+    }
+
+    const char *invalid[] = {
+        "0", "-1", "4294967296", "1.0", "1.5", "123e0", "1e3", "\"120000\"", "true", "false", "null", "[]", "{}"};
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        int length =
+            snprintf(json, sizeof(json), "{\"configs\":[\"n\"],\"misc\":{\"line-close-timeout-ms\":%s}}", invalid[i]);
+        CHECK(length > 0 && (size_t) length < sizeof(json));
+        CHECK(! testParse(json) && ! testPreflight(json));
         destroyCoreSettings();
     }
     return 0;
@@ -484,7 +551,8 @@ int main(void)
     CHECK(testStartupOptions() == 0);
     CHECK(testKillSwitchSetting() == 0);
     CHECK(testVerboseLogging() == 0);
-    CHECK(testLwipProfileDefaults() == 0);
+    CHECK(testProfileDefaults() == 0);
+    CHECK(testLineCloseTimeout() == 0);
     CHECK(testTcpStackReceiveBudget() == 0);
     CHECK(testLwipCapacity() == 0);
     CHECK(testLwipOoseqPbufs() == 0);

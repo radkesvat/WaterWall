@@ -11,9 +11,9 @@ tunnel_t *bgp4serverTunnelCreate(node_t *node)
     }
 
     t->fnInitU    = &bgp4serverTunnelUpstreamInit;
+    t->onLineCleanup = bgpCleanup;
     t->fnFinishU  = &bgp4serverTunnelUpstreamFinish;
-    t->fnPayloadU = &bgp4serverTunnelUpstreamPayload;
-    t->fnFinishD  = &bgp4serverTunnelDownstreamFinish;
+    t->fnPayloadU    = &bgp4serverTunnelUpstreamPayload;
     t->fnPayloadD = &bgp4serverTunnelDownstreamPayload;
 
     bgp4server_tstate_t *ts = tunnelGetState(t);

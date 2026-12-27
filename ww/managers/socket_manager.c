@@ -11,6 +11,7 @@
 #include "stc/common.h"
 #include "threadsafe_generic_pool.h"
 #include "tunnel.h"
+#include "tunnel_dispatch.h"
 #include "wevent.h"
 #include "wfrand.h"
 #include "widle_table.h"
@@ -63,7 +64,7 @@ typedef struct socket_manager_s
     filters_t filters[kFilterLevels];
     endpoint_registry_t endpoints;
 
-    threadsafe_generic_pool_t **udp_pools; /* holds udp_payload_t */
+    threadsafe_generic_pool_t **udp_pools; /* holds udp_dispatch_t */
     threadsafe_generic_pool_t **tcp_pools; /* holds socket_accept_result_t */
 
     master_pool_t *mp_udp;
@@ -258,13 +259,28 @@ static void destroyTcpResultObjectPoolHandle(pool_item_t *item)
     memoryFree(item);
 }
 
+typedef struct udp_write_s
+{
+    udpsock_t          *sock;
+    sbuf_t             *buf;
+    sockaddr_u          peer, local;
+    wid_t               wid;
+    udp_write_receipt_t receipt;
+    uint64_t            sent_ms;
+} udp_write_t;
+
+typedef union udp_dispatch_u {
+    udp_payload_t receive;
+    udp_write_t   write;
+} udp_dispatch_t;
+
 /**
- * @brief Allocate a pooled UDP payload wrapper.
+ * @brief Allocate a pooled UDP dispatch wrapper.
  */
 static pool_item_t *allocUdpPayloadPoolHandle(generic_pool_t *pool)
 {
     discard pool;
-    return memoryAllocate(sizeof(udp_payload_t));
+    return memoryAllocate(sizeof(udp_dispatch_t));
 }
 
 /**
@@ -280,15 +296,6 @@ void socketacceptresultDestroy(socket_accept_result_t *sar)
     const wid_t wid = sar->wid;
 
     threadsafegenericpoolReuseItem(socketmanager_gstate->tcp_pools[wid], sar);
-}
-
-/**
- * @brief Acquire a UDP payload wrapper from a worker pool.
- */
-static udp_payload_t *newUdpPayload(wid_t wid)
-{
-    udp_payload_t *item = threadsafegenericpoolGetItem(socketmanager_gstate->udp_pools[wid]);
-    return item;
 }
 
 void udppayloadDestroy(udp_payload_t *upl)
@@ -2660,77 +2667,101 @@ static void listenUdp(wloop_t *loop, endpoint_registry_t *reg)
     }
 }
 
-static void writeUdpDatagram(udpsock_t *socket, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
+static bool writeUdpDatagram(udpsock_t *socket, sbuf_t *buf, const sockaddr_u *peer, const sockaddr_u *local)
 {
     wio_t *io = socket->io;
-    if (local_addr->sa.sa_family == AF_UNSPEC || sockaddrCmpIP(wioGetLocaladdrU(io), local_addr))
-        discard wioWriteDatagram(io, buf, peer_addr);
-    else
-        discard wioWriteDatagramFrom(io, buf, peer_addr, local_addr);
+    if (local->sa.sa_family == AF_UNSPEC || sockaddrCmpIP(wioGetLocaladdrU(io), local))
+        local = NULL;
+    const size_t bytes   = sbufGetLength(buf);
+    const int    written = wioWriteDatagramChecked(io, buf, peer, local);
+    return written >= 0 && (size_t) written == bytes;
 }
 
-static void runUdpWriteCallback(void *worker_ptr, void *arg1, void *arg2, void *arg3)
+static void releaseUdpWrite(udp_write_t *item)
+{
+    if (item->buf != NULL)
+        sbufDestroy(item->buf);
+    if (item->receipt.line != NULL)
+        lineUnref(item->receipt.line);
+    threadsafegenericpoolReuseItem(socketmanager_gstate->udp_pools[item->wid], item);
+}
+
+static void runUdpWriteReceipt(void *worker_ptr, void *arg1, void *arg2, void *arg3)
 {
     discard worker_ptr;
     discard arg2;
     discard arg3;
-
-    udp_payload_t *upl  = arg1;
-    udpsock_t     *sock = upl->sock;
-
-    if (sock == NULL || wioIsClosed(sock->io))
-    {
-        sbufDestroy(upl->buf);
-        udppayloadDestroy(upl);
-        return;
-    }
-
-    writeUdpDatagram(sock, upl->buf, &upl->peer_addr, &upl->reply_source);
-    udppayloadDestroy(upl);
+    udp_write_t              *item    = arg1;
+    const udp_write_receipt_t receipt = item->receipt;
+    assert(currentThreadOwnsWorker(item->wid));
+    if (! udpsockIsRetired(item->sock) && tunnelDispatchAdmitCallback(receipt.line, receipt.owner))
+        receipt.sent(receipt.owner, receipt.line, item->sent_ms);
+    releaseUdpWrite(item);
 }
 
-/**
- * @brief Release a queued UDP write if delivery fails.
- */
+static void runUdpWriteCallback(void *worker_ptr, void *arg1, void *arg2, void *arg3)
+{
+    discard      worker_ptr;
+    discard      arg2;
+    discard      arg3;
+    udp_write_t *item = arg1;
+    udpsock_t   *sock = item->sock;
+    if (! udpsockIsRetired(sock) && ! wioIsClosed(sock->io))
+    {
+        const bool sent = writeUdpDatagram(sock, item->buf, &item->peer, &item->local);
+        item->buf       = NULL;
+        if (sent && item->receipt.sent != NULL)
+        {
+            // Reuse the envelope. A canceled receipt cannot refresh a new
+            // peer that happens to have the same route as the old one.
+            item->sent_ms                               = wloopNowMonotonicMS(getCurrentWorkerLoop());
+            const worker_message_submit_result_e result = sendWorkerMessageForceQueueWithCleanup(
+                item->wid, runUdpWriteReceipt, cleanupUdpWriteDispatch, item, NULL, NULL);
+            discard result; // Refusal also releases the envelope and line.
+            return;
+        }
+    }
+    releaseUdpWrite(item);
+}
+
 static void cleanupUdpWriteDispatch(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
-    discard        reason;
-    udp_payload_t *upl = arg1;
-    discard        arg2;
-    discard        arg3;
-
-    if (upl != NULL)
-    {
-        sbufDestroy(upl->buf);
-        udppayloadDestroy(upl);
-    }
+    discard reason;
+    discard arg2;
+    discard arg3;
+    releaseUdpWrite(arg1);
 }
 
-void postUdpWriteFrom(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr, sockaddr_u local_addr)
+void postUdpWriteFrom(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr, sockaddr_u local_addr,
+                      udp_write_receipt_t receipt)
 {
+    assert((receipt.line == NULL) == (receipt.sent == NULL));
+    assert(receipt.line == NULL || (receipt.owner != NULL && lineGetWID(receipt.line) == wid_from));
     if (wid_from == socketmanager_gstate->wid)
     {
-        if (UNLIKELY(wioIsClosed(socket_io->io)))
+        if (UNLIKELY(udpsockIsRetired(socket_io) || wioIsClosed(socket_io->io)))
         {
             reuseBuffer(buf);
             return;
         }
-        writeUdpDatagram(socket_io, buf, &peer_addr, &local_addr);
+        if (writeUdpDatagram(socket_io, buf, &peer_addr, &local_addr) && receipt.sent != NULL &&
+            ! udpsockIsRetired(socket_io) && tunnelDispatchAdmitCallback(receipt.line, receipt.owner))
+            receipt.sent(receipt.owner, receipt.line, wloopNowMonotonicMS(getCurrentWorkerLoop()));
         return;
     }
 
-    udp_payload_t *item = newUdpPayload(wid_from);
-
-    *item = (udp_payload_t) {
-        .sock = socket_io, .buf = buf, .wid = wid_from, .peer_addr = peer_addr, .reply_source = local_addr};
-
+    udp_write_t *item = threadsafegenericpoolGetItem(socketmanager_gstate->udp_pools[wid_from]);
+    *item             = (udp_write_t) {
+                    .sock = socket_io, .buf = buf, .wid = wid_from, .peer = peer_addr, .local = local_addr, .receipt = receipt};
+    if (receipt.line != NULL)
+        lineRef(receipt.line);
     sendWorkerMessageForceQueueBestEffortWithCleanup(
         socketmanager_gstate->wid, runUdpWriteCallback, cleanupUdpWriteDispatch, item, NULL, NULL);
 }
 
 void postUdpWrite(udpsock_t *socket_io, wid_t wid_from, sbuf_t *buf, sockaddr_u peer_addr)
 {
-    postUdpWriteFrom(socket_io, wid_from, buf, peer_addr, (sockaddr_u) {0});
+    postUdpWriteFrom(socket_io, wid_from, buf, peer_addr, (sockaddr_u) {0}, (udp_write_receipt_t) {0});
 }
 
 struct socket_manager_s *socketmanagerGet(void)

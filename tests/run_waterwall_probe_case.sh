@@ -93,6 +93,23 @@ fi
 
 ww_test_write_core "$generated_core_json" "$test_workers" "$TEST_RAM_PROFILE" true "$test_splice"
 
+# A probe can bound the entire instance's line drain without waiting for a profile timeout.
+if [[ -f "$run_dir/line-close-timeout-ms.txt" ]]; then
+  "$python_path" - "$generated_core_json" "$run_dir/line-close-timeout-ms.txt" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+core_path, timeout_path = map(Path, sys.argv[1:])
+value = timeout_path.read_text(encoding="ascii").strip()
+if not value.isdecimal() or not 1 <= int(value) <= 4294967295:
+    raise SystemExit("Invalid line-close-timeout-ms.txt: expected a positive uint32.")
+core = json.loads(core_path.read_text(encoding="utf-8"))
+core["misc"]["line-close-timeout-ms"] = int(value)
+core_path.write_text(json.dumps(core, indent=2) + "\n", encoding="utf-8")
+PYTHON
+fi
+
 # Multiple loaded configurations are opt-in case input. Keep names local to the
 # copied case so this cannot accidentally load host or neighbouring fixtures.
 if [[ -f "$run_dir/configs.txt" ]]; then

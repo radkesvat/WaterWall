@@ -1,7 +1,7 @@
 /*
  * Covers: tlsserver line failure.
- * Cases: caseHandshakeDeadlineTimerFails, caseTlsAllocationFails, caseZeroTimeoutNeedsNoTimer
- * CTest: waterwall.tlsserver_line_failure_unit
+ * Cases: caseHandshakeCancellation, caseHandshakeDeadlineTimerFails, caseTlsAllocationFails,
+ * caseZeroTimeoutNeedsNoTimer CTest: waterwall.tlsserver_line_failure_unit
  */
 /*
  * TlsServer TLS-object and handshake-deadline timer failure injection.
@@ -14,6 +14,7 @@
 #include "fixtures/managed_lines.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "wloop_internal.h"
 
 // ---------------------------------------------------------------------------
 // wtimerAddDeadline injection
@@ -25,6 +26,13 @@ static bool     g_ssl_fails;
 static unsigned g_bio_calls;
 static unsigned g_bio_failure;
 static BIO     *g_detached_bios[2];
+static uint64_t now_us = UINT64_C(1000123000);
+
+uint64_t __wrap_getHRTimeUs(void);
+uint64_t __wrap_getHRTimeUs(void)
+{
+    return now_us;
+}
 
 BIO *__real_BIO_new(const BIO_METHOD *method);
 BIO *__wrap_BIO_new(const BIO_METHOD *method);
@@ -113,11 +121,15 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
 
     fixture->tls->fnInitU   = &tlsserverTunnelUpstreamInit;
     fixture->tls->fnFinishU = &tlsserverTunnelUpstreamFinish;
+    fixture->tls->onLineCleanup = tlsserverCleanup;
     fixture->tls->fnFinishD = &tlsserverTunnelDownstreamFinish;
 
     tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
+    fixture->tls->fnPayloadU     = tlsserverTunnelUpstreamPayload;
     fixture->tls->fnPayloadD     = tlsserverTunnelDownstreamPayload;
+    fixture->tls->fnPauseU       = tlsserverTunnelUpstreamPause;
+    fixture->tls->fnResumeU      = tlsserverTunnelUpstreamResume;
     tlsserver_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->handshake_timeout_ms     = kTestHandshakeTimeoutMs;
@@ -168,13 +180,13 @@ static void caseHandshakeDeadlineTimerFails(void)
     tunnelNextUpstreamInit(fixture.prev, sibling);
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "the sibling line was closed even though its timer was armed");
-    twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open the protected branch");
+    twfRequireEqualU32(fixture.trace.next_init, 0, "the sibling line opened a service before the handshake");
 
     tlsserver_lstate_t *sibling_ls = lineGetState(sibling, fixture.tls);
     twfRequire(sibling_ls->handshake_deadline_timer != NULL,
                "the sibling line published an armed deadline with no timer");
 
-    tunnelCloseFrom(fixture.prev, sibling, NULL);
+    tunnelCloseFrom(fixture.prev, sibling);
     twfRequireLineStateZeroed(sibling, fixture.tls, "the sibling line state was not zeroed");
     twfReleaseObservedLine(sibling);
 
@@ -222,77 +234,67 @@ static void caseZeroTimeoutNeedsNoTimer(void)
     g_timer_fails = false;
 
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "a line that needs no deadline was closed anyway");
-    twfRequireEqualU32(fixture.trace.next_init, 1, "a line that needs no deadline did not open the protected branch");
+    twfRequireEqualU32(fixture.trace.next_init, 0, "disabling the handshake timer opened the protected branch");
 
     tlsserver_lstate_t *ls = lineGetState(l, fixture.tls);
     twfRequire(ls->handshake_deadline_timer == NULL, "a zero timeout still created a timer");
 
-    tunnelCloseFrom(fixture.prev, l, NULL);
+    tunnelCloseFrom(fixture.prev, l);
     twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
 }
 
-static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
+typedef enum handshake_cancel_e
 {
-    twfSetCase("TlsServer pre-handshake plaintext admits equality and settles overflow");
+    kWireClose,
+    kForcedAbort,
+    kHandshakeTimeout,
+    kWorkerStop
+} handshake_cancel_t;
+
+static void caseHandshakeCancellation(handshake_cancel_t cause)
+{
+    twfSetCase("TlsServer cancellation before acceptance leaves the service unopened");
     tlsserver_fixture_t fixture;
     fixtureSetup(&fixture);
-    tlsserver_tstate_t *ts   = tunnelGetState(fixture.tls);
-    ts->handshake_timeout_ms = 0;
-    line_t        *l         = twfObservedLine(fixture.prev);
-    const uint32_t refs      = twfLineRefCount(l);
+    line_t        *l    = twfObservedLine(fixture.prev);
+    const uint32_t refs = twfLineRefCount(l);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
     tunnelNextUpstreamInit(fixture.prev, l);
-    tlsserver_lstate_t *ls     = lineGetState(l, fixture.tls);
-    const unsigned      count  = dimension == 0 ? 1 : 2048;
-    const uint32_t      length = dimension == 0 ? 2 * 1024 * 1024 : dimension == 1 ? 0 : 1;
-    twfRequire(fixture.trace.next_init == 1 && ! ls->handshake_completed,
-               "backend must open before the client TLS handshake");
-    size_t charge = 0;
-    for (unsigned i = 0; i < count; ++i)
+    tunnelNextUpstreamPause(fixture.prev, l);
+    sbuf_t *fragment = bufferpoolGetSmallBuffer(fixture.env.pool);
+    sbufSetLength(fragment, 1);
+    sbufGetMutablePtr(fragment)[0] = 0x16;
+    tunnelNextUpstreamPayload(fixture.prev, l, fragment);
+    twfRequire(fixture.trace.next_init == 0 && ! lineTunnelIsAttached(l, fixture.next),
+               "negotiating service received Init or saved pressure");
+    if (cause == kHandshakeTimeout)
     {
-        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, length, 0);
-        sbufSetLength(buf, length);
-        memorySet(sbufGetMutablePtr(buf), 0x71, length);
-        charge += sbufGetQueueCharge(buf);
-        tunnelPrevDownstreamPayload(fixture.next, l, buf);
+        now_us += (kTestHandshakeTimeoutMs - 1) * 1000;
+        twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0 && lineCanStartWork(l, fixture.tls),
+                   "handshake expired before its original deadline");
+        now_us += 1000;
+        twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0 && ! lineIsAlive(l),
+                   "a stalled handshake exceeded its deadline");
     }
-    twfRequire(fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0 &&
-                   tunnelReceiverPayloadPending(fixture.tls, l, false) && ! tunnelDispatchHasRunnableEntries(l),
-               "early backend replies must remain parked without a runnable callback");
-    if (dimension != 0)
+    else if (cause == kWorkerStop)
     {
-        /* Fill the remaining storage allowance with one tiny payload. */
-        const size_t remaining = (8U << 20) - charge;
-        const size_t overhead  = sizeof(sbuf_t) + kSbufAllocationAlignment;
-        twfRequire(remaining > overhead && remaining <= UINT32_MAX, "exact charge fixture geometry");
-        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, (uint32_t) (remaining - overhead), 0);
-        sbufSetLength(buf, length);
-        memorySet(sbufGetMutablePtr(buf), 0x71, length);
-        twfRequire(sbufGetQueueCharge(buf) == remaining, "filler did not reach exact pending charge limit");
-        tunnelPrevDownstreamPayload(fixture.next, l, buf);
-        twfRequire(lineCanStartWork(l, fixture.tls) && tunnelReceiverPayloadPending(fixture.tls, l, false),
-                   "exact pending plaintext charge limit was refused");
+        wloopCloseNormalAdmission(fixture.env.loop);
+        tunnelDispatchQuiesce(getCurrentWorker());
+        wloopQuiesceNormalWork(fixture.env.loop);
+        tunnelDispatchDrain(getCurrentWorker());
+        /* This fixture's wire owns the idle normal line. */
+        tunnelFailLine(fixture.prev, l);
     }
-    if (overflow)
-    {
-        const uint32_t extra_length = dimension == 0 ? 1 : length;
-        sbuf_t        *buf          = bufferpoolGetBestFit(fixture.env.pool, extra_length, 0);
-        sbufSetLength(buf, extra_length);
-        memorySet(sbufGetMutablePtr(buf), 0x72, extra_length);
-        tunnelPrevDownstreamPayload(fixture.next, l, buf);
-        twfRequireEqualText(
-            fixture.trace.seq, "IFf", "pending plaintext overflow did not settle the backend then the owner");
-    }
+    else if (cause == kForcedAbort)
+        tunnelFailLine(fixture.prev, l);
     else
-    {
-        tunnelCloseFrom(fixture.prev, l, NULL);
-        twfRequireEqualText(fixture.trace.seq, "IF", "ordinary close reflected toward the finished source");
-    }
-    for (unsigned turn = 0; turn < count && lineRunnableEventCount(l) != 0; ++turn)
-        twfRequire(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "settle canceled backend deliveries");
-    twfRequireLineStateZeroed(l, fixture.tls, "pending plaintext survived close");
-    twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "pending plaintext retained a line reference");
+        tunnelCloseFrom(fixture.prev, l);
+    twfRequire(! lineIsAlive(l) && ! twfComponentTimers(fixture.env.loop), "cancellation retained the handshake");
+    twfRequireEqualText(
+        fixture.trace.seq, cause == kHandshakeTimeout ? "f" : "", "cancellation opened a backend or reflected Finish");
+    twfRequireLineStateZeroed(l, fixture.tls, "TLS state survived cancellation");
+    twfRequireEqualU32(twfLineRefCount(l), refs - 1U, "handshake retained a line reference");
     twfRequireNoLeakedBuffers();
     twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
@@ -300,9 +302,8 @@ static void casePendingPlaintextLimit(unsigned dimension, bool overflow)
 
 int main(void)
 {
-    for (unsigned dimension = 0; dimension < 3; ++dimension)
-        for (unsigned overflow = 0; overflow < 2; ++overflow)
-            casePendingPlaintextLimit(dimension, overflow != 0);
+    for (handshake_cancel_t cause = kWireClose; cause <= kWorkerStop; ++cause)
+        caseHandshakeCancellation(cause);
     caseTlsAllocationFails(1, false);
     caseTlsAllocationFails(2, false);
     caseTlsAllocationFails(0, true);

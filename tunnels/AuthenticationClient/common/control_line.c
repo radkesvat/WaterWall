@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 static void authenticationclientClearSessionLocked(authenticationclient_tstate_t *ts);
 
@@ -33,13 +34,25 @@ void authenticationclientResetFirstUsagePushRuntime(tunnel_t *t)
     rwlockReadUnlock(&ts->users_lock);
 }
 
+bool authenticationclientAdmitControlWork(tunnel_t *t)
+{
+    /* Only worker 0 can replace this generation. An independent wake
+     * must check it before consuming demand or reserving a request. */
+    assert(currentThreadOwnsWorker(0));
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    return ts->control_line && tunnelDispatchAdmitCallback(ts->control_line, t);
+}
+
 static void settleControlWrites(void *userdata)
 {
     tunnel_t                      *t  = userdata;
     authenticationclient_tstate_t *ts = tunnelGetState(t);
+    // A refused Init seals this edge before the queued Finish arrives.
+    if (! tunnelCanSend(t, ts->control_line, true))
+        return;
     mutexLock(&ts->control_mutex);
     const bool starting = ! ts->write_admitted;
-    const bool admitted = ts->control_line != NULL && ! ts->stopping && ! ts->continuity_error;
+    const bool admitted = ! ts->stopping && ! ts->continuity_error;
     ts->write_admitted  = admitted;
     const bool writable = admitted && ! ts->write_paused;
     mutexUnlock(&ts->control_mutex);
@@ -55,9 +68,10 @@ static void settleControlWrites(void *userdata)
 void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    /* One decision belongs to the published generation. A Pause, Resume
-     * or rejection from Init can still be behind a yielded suffix. */
-    const bool admitted = tunnelAfterFeedback(line, &ts->control_writes, settleControlWrites, t);
+    // Respect queued pressure on this generation. An outstanding Est
+    // does not prevent publishing the first request and its deadline.
+    const bool admitted =
+        tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ts->control_writes, settleControlWrites, t);
     discard    admitted; // Stop owns a control line still starting at quiescence.
 }
 
@@ -120,7 +134,7 @@ void authenticationclientOpenControlLine(tunnel_t *t)
         authenticationclientAwaitControlWrites(t, line);
 }
 
-static void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l)
+void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     assert(currentThreadOwnsWorker(0));
     authenticationclient_tstate_t *ts      = tunnelGetState(t);
@@ -129,6 +143,7 @@ static void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l)
 
     mutexLock(&ts->control_mutex);
     assert(ts->control_line == l);
+    const bool transport_loss = reason == kLineCleanupAbort && ts->started && ! ts->stopping && ! ts->continuity_error;
     ts->control_line   = NULL;
     ts->connected      = false;
     ts->write_admitted = false;
@@ -136,6 +151,8 @@ static void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l)
     ts->pending_count  = 0;
     authenticationclientClearSessionLocked(ts);
     mutexUnlock(&ts->control_mutex);
+    if (transport_loss)
+        authenticationclientRecordFailure(t, kAuthenticationClientFailureTransportClosed, 0);
     /* Retain unacknowledged relative debt; a saturated A - B cannot rebuild it. */
     ts->catchup_capture_needed = true;
     authenticationclientDiscardStaging(ts);
@@ -150,28 +167,17 @@ static void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l)
 
     authenticationclient_lstate_t *ls = lineGetState(l, t);
     authenticationclientLinestateDestroy(ls);
-}
-
-static void authenticationclientReleaseForReconnect(tunnel_t *t, line_t *l)
-{
-    authenticationclientReleaseControlLine(t, l);
-    /* Reconnect only after detaching this generation. A cross-line close
-     * can still be waiting behind its earlier submissions. */
+    /* Stop and continuity errors disable retries. A new generation can
+     * start only after every resource of the previous one has detached. */
     authenticationclientScheduleReconnect(t);
 }
 
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local)
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l)
 {
-    if (local)
-        tunnelCloseFrom(t, l, authenticationclientReleaseControlLine);
-    else
-        authenticationclientReleaseControlLine(t, l);
-}
-
-void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool local)
-{
-    if (local)
-        tunnelCloseFrom(t, l, authenticationclientReleaseForReconnect);
-    else
-        authenticationclientReleaseForReconnect(t, l);
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    mutexLock(&ts->control_mutex);
+    assert(ts->control_line == l);
+    ts->write_admitted = false;
+    mutexUnlock(&ts->control_mutex);
+    tunnelCloseFrom(t, l);
 }

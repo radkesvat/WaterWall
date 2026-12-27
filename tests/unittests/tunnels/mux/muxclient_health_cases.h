@@ -44,7 +44,10 @@ static line_t *healthProbe(muxclient_capacity_fixture_t *f)
     muxclient_lstate_t *ls    = lineGetState(child, f->mux);
     twfRequire(ls->parent != NULL, "health probe was refused");
     line_t *parent = ls->parent->l;
+    // Arming the worker's closing table updates the cached loop clock.
+    const uint64_t saved_time = f->env.loop->cur_hrtime;
     fixtureFinishChild(f, child);
+    f->env.loop->cur_hrtime = saved_time;
     return parent;
 }
 
@@ -107,13 +110,20 @@ static void caseParentFirstProbeWaitsForInterval(void)
     twfRequire(f.trace.next_payload == before_ping && ! state->awaiting_pong && ! parent->selection_retired,
                "paused unsent probe was emitted or started a reply deadline");
     tunnelPrevDownstreamResume(f.next, parent->l);
+    tunnelBlockUpstreamPayload(f.next, parent->l);
+    healthTime(&f, 121000);
+    healthTick(f.mux);
+    twfRequire(f.trace.next_payload == before_ping && ! state->awaiting_pong &&
+                   ! tunnelPayloadPending(parent->l, true) && ! bufferqueueGetEntryCount(&state->output.pending),
+               "a silent gate queued a probe or started a reply deadline");
+    tunnelUnblockUpstreamPayload(f.next, parent->l);
     f.next->fnPayloadU = healthTickDuringWrite;
     healthSend(&f, child);
     f.next->fnPayloadU            = twfNextPayload;
     const uint32_t before_handoff = f.trace.next_payload;
-    healthTime(&f, 121000);
+    healthTime(&f, 122000);
     healthTick(f.mux);
-    twfRequire(f.trace.next_payload == before_handoff + 1 && state->awaiting_pong && state->ping_sent_at_ms == 121000 &&
+    twfRequire(f.trace.next_payload == before_handoff + 1 && state->awaiting_pong && state->ping_sent_at_ms == 122000 &&
                    ! parent->selection_retired && lineIsAlive(child),
                "Resume lost the due first probe or started its deadline before handoff");
     fixtureTeardown(&f);
@@ -222,7 +232,7 @@ static line_t *health_new_child;
 static void    healthFinishInEst(tunnel_t *prev, line_t *child)
 {
     twfPrevEst(prev, child);
-    tunnelCloseFrom(prev, child, NULL);
+    tunnelCloseFrom(prev, child);
 }
 
 static void healthClosingParent(tunnel_t *next, line_t *parent)
@@ -239,7 +249,7 @@ static void healthClosingParent(tunnel_t *next, line_t *parent)
     {
         line_t *other       = health_other_parent;
         health_other_parent = NULL;
-        tunnelCloseFrom(next, other, NULL);
+        tunnelCloseFrom(next, other);
     }
     if (health_quiesce)
         muxclientTunnelOnWorkerQuiesce(g_client_fixture->mux, 0, wwLifecycleProcessShutdown());
@@ -457,10 +467,10 @@ static void healthCloseSnapshot(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
     {
         line_t *other       = health_other_parent;
         health_other_parent = NULL;
-        tunnelCloseFrom(next, other, NULL);
+        tunnelCloseFrom(next, other);
     }
     muxclientTunnelOnWorkerQuiesce(f->mux, 0, wwLifecycleProcessShutdown());
-    tunnelCloseFrom(next, parent_l, NULL);
+    tunnelCloseFrom(next, parent_l);
 }
 
 static void caseParentProbeSnapshotReentrancy(void)
@@ -482,7 +492,8 @@ static void caseParentProbeSnapshotReentrancy(void)
     healthTime(&f, 1001);
     healthTick(f.mux);
     twfRequire(ts->worker_states[0].owned_parents == NULL, "snapshot retained closed parents");
-    twfRequire(localidletableTestIsQuiesced(ts->worker_states[0].keepalive_table) && wloopNTimers(f.env.loop) == 0,
+    twfRequire(localidletableTestIsQuiesced(ts->worker_states[0].keepalive_table) &&
+                   twfComponentTimers(f.env.loop) == 0,
                "reentrant quiescence rearmed the retired keepalive timer");
     f.next->fnPayloadU = twfNextPayload;
     fixtureTeardown(&f);
@@ -591,18 +602,13 @@ static void caseSeparatePingAndReplyItems(void)
     fixtureTeardown(&f);
 }
 
-static void releaseExpiringParent(tunnel_t *t, line_t *line)
-{
-    muxclientHandleParentLoss(t, line, false);
-}
-
 static void expireDuringClose(tunnel_t *t, line_t *child)
 {
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, t))->parent;
     line_t             *line   = parent->l;
     // Close admission from the child. The pending cleanup still owns
     // both timer items when the expiry sweep starts.
-    tunnelCloseFrom(t, line, releaseExpiringParent);
+    tunnelCloseFrom(t, line);
     twfRequire(lineIsAlive(line) && ! lineCanStartWork(line, t), "parent cleanup did not wait for child dispatch");
     healthTick(t);
     twfRequire(parent->parent_state->pong_deadline_item == NULL,
@@ -756,7 +762,7 @@ static void caseKeepaliveLoopAdmission(mux_idle_timer_stop_t stop)
     wloopBeginQuiesce(f.env.loop);
     muxclientTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
     twfRequire(worker->keepalive_table == NULL && worker->owned_parents == NULL && ! lineIsAlive(parent_l) &&
-                   wloopNTimers(f.env.loop) == 0,
+                   twfComponentTimers(f.env.loop) == 0,
                "worker Stop left an owned parent or keepalive timer");
     lineUnref(parent_l);
     fixtureTeardown(&f);

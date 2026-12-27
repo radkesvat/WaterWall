@@ -18,7 +18,6 @@ void vmessserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void vmessserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void vmessserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void vmessserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void vmessserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void vmessserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

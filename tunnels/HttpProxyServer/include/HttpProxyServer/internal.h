@@ -1,11 +1,12 @@
 #pragma once
 #include "interface.h"
 #include "structure.h"
+#include "tunnel_dispatch.h"
 
 /* Small shared state accessors; callers own session/line lifetime. */
 static inline uint64_t hpsNowMs(const hps_session_t *s)
 {
-    return wloopNowMonotonicMS(getWorkerLoop(lineGetWID(s->client)));
+    return wloopNowMonotonicMS(getWorkerLoop(lineGetWID(s->line)));
 }
 
 static inline hps_tstate_t *hpsSettings(hps_session_t *s)
@@ -13,21 +14,15 @@ static inline hps_tstate_t *hpsSettings(hps_session_t *s)
     return tunnelGetState(s->t);
 }
 
-static inline bool hpsIsActive(hps_session_t *s)
-{
-    return s->phase != kHpsClosed && lineCanStartWork(s->client, s->t);
-}
-
-void hpsRetain(hps_session_t *s);
-void hpsRelease(hps_session_t *s);
 void hpsDetachTimer(hps_session_t *s);
-void hpsCloseChild(hps_session_t *s);
-void hpsClose(hps_session_t *s);
-void hpsCleanupChild(tunnel_t *t, line_t *l);
-void hpsCleanupClient(tunnel_t *t, line_t *l);
-bool hpsCanWrite(hps_session_t *s, hps_direction_t d);
+void hpsCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
+void hpsRun(void *userdata);
 void hpsSchedulePump(hps_session_t *s);
-void hpsCreateChild(hps_session_t *s, const char *username, const char *password);
+void hpsFinish(hps_session_t *s, hps_direction_t d);
+void hpsReceive(hps_session_t *s, hps_direction_t d, sbuf_t *buf);
+void hpsStopUpload(hps_session_t *s);
+void hpsClearDirection(hps_session_t *s, hps_direction_t d);
+bool hpsCanWrite(hps_session_t *s, hps_direction_t d);
 void hpsDiscardBuffer(hps_session_t *s, sbuf_t **slot);
 void hpsClearHeader(hps_session_t *s, hps_direction_t d);
 /* Transfers storage to the session. */
@@ -36,15 +31,13 @@ size_t hpsPendingBytes(hps_session_t *s);
 bool   hpsAppendInput(hps_session_t *s, hps_direction_t direction, const unsigned char *data, size_t n);
 bool   hpsQueueOutput(hps_session_t *s, hps_direction_t d, const char *data, size_t n);
 void   hpsFail(hps_session_t *s, unsigned status);
-void   hpsUpdatePressure(hps_session_t *s);
-void   hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b);
+void       hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b);
 int    hpsReadHeader(hps_session_t *s, hps_direction_t d, char **block);
 bool   hpsRewriteHeaderOutput(hps_session_t *s, const hps_header_t *h, hps_direction_t d);
 hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d);
 void       hpsPump(hps_session_t *s);
 bool       hpsProcessRequest(hps_session_t *s);
 bool       hpsProcessResponse(hps_session_t *s);
-void       hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t direction);
 
 /* Evaluation only: the request orchestrator owns commitment and branch selection. */
 typedef enum hps_auth_result_e

@@ -202,6 +202,7 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     t->onPrepare = &socks5serverTunnelOnPrepare;
     t->onChain   = &socks5serverTunnelOnChain;
 
+    t->onLineCleanup = socks5serverCleanup;
     t->onDestroy = &socks5serverTunnelDestroy;
 
     if (! nodeHasNext(node))

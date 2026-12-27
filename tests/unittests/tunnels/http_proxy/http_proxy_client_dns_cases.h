@@ -118,6 +118,11 @@ static void numericWire(const char *authority)
     stringNPrintf(expected, sizeof(expected), "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", authority, authority);
     require(next_inits == 1 && writes == 1 && ! stringCompare(sent, expected), "numeric CONNECT and Host snapshot");
 }
+static void uploadsDrained(void *userdata)
+{
+    require(! tunnelReceiverPayloadPending(entry, line, true), "resolver release bypassed a blocked upload");
+    ++*(unsigned *) userdata;
+}
 static void dnsTests(void)
 {
     /* The complete strict settings/mode matrix, including construction/destruction. */
@@ -275,7 +280,7 @@ static void dnsTests(void)
         require(! lineIsAlive(line) && ! lookups && ! next_inits && ! finishes, "invalid target reached DNS/transport");
         closeLine();
     }
-    for (unsigned failure = 0; failure < 5; ++failure)
+    for (unsigned failure = 0; failure < 7; ++failure)
     {
         dnsOpen(2, false, false, "origin.test");
         submit_status = failure == 0 ? ARES_ECANCELLED : 0;
@@ -283,15 +288,31 @@ static void dnsTests(void)
         submit_status = 0;
         if (failure)
         {
-            sendText(false, "retained");
-            if (failure == 3)
+            if (failure != 5)
+                sendText(false, "retained");
+            if (failure == 3 || failure == 5)
                 sourceClose();
+            if (failure == 6)
+                tunnelFailLine(prev, line);
             if (failure == 4)
                 httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
             dnsComplete(failure == 1 ? ARES_ENOTFOUND : ARES_SUCCESS, both, failure >= 3 ? 2 : 0);
         }
-        require(! lineIsAlive(line) && ! next_inits && ! writes && ! finishes, "DNS failure/close opened transport");
-        require(previous_finishes == (failure == 3 ? 0U : 1U), "source Finish reflected");
+        if (failure == 3)
+        {
+            require(lineIsAlive(line) && next_inits == 1 && writes == 1 && ! finishes,
+                    "source close discarded a retained upload or bypassed CONNECT");
+            sendText(true, "HTTP/1.1 200 OK\r\n\r\nbanner");
+            require(! lineIsAlive(line) && writes == 2 && strstr(sent, "\r\n\r\nretained") && finishes == 1 &&
+                        ! previous_finishes && ! received_length && ! resumes[0],
+                    "DNS did not finish its accepted upload after source close");
+        }
+        else
+        {
+            require(! lineIsAlive(line) && ! next_inits && ! writes && ! finishes,
+                    "DNS failure/close opened transport");
+            require(previous_finishes == (! line->aborting && failure < 5), "source Finish reflected");
+        }
         closeLine();
     }
     for (unsigned rep = 0; rep < 3; ++rep)
@@ -302,13 +323,18 @@ static void dnsTests(void)
         uintptr_t identity = (uintptr_t) b;
         inject_pause_input = inject_resume_input = true;
         wloopInvokeNormalCallback(getWorkerLoop(0), dnsStartWithUpload, b);
+        tunnel_feedback_wait_t wait    = {0};
+        unsigned               drained = 0;
+        require(tunnelDecide(entry, line, true, kTunnelDecisionInputDrained, false, &wait, uploadsDrained, &drained),
+                "older resolver drain could not register");
         source_in_est = init_est = init_pause = true;
         dnsComplete(ARES_SUCCESS, both, 2);
         require(source_paused && writes == 1 && established == 2, "startup pressure/Est");
         tunnelDownstreamResume(proxy, line);
-        require(source_paused && writes == 1, "transport Resume released the pending CONNECT protocol hold");
+        require(! drained && source_paused && writes == 1,
+                "transport Resume released the pending CONNECT protocol hold");
         sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-        require(strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! source_paused &&
+        require(drained == 1 && strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! source_paused &&
                     ! tunnelPayloadPending(line, true) && tunnelIsTransparentForLine(entry, line) &&
                     (! rep || second_up == identity),
                 "stacked startup blocks lost FIFO, wrapper identity or source release");
@@ -318,8 +344,8 @@ static void dnsTests(void)
     dnsOpen(2, false, false, "origin.test");
     dnsStart();
     buffer_pool_t *pool = lineGetBufferPool(line);
-    sbuf_t        *big  = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
-    sbufSetLength(big, kHpcDeliveryLimit + 1);
+    sbuf_t        *big  = bufferpoolGetBestFit(pool, kLineQueueLimit, bufferpoolGetLargeBufferPadding(pool));
+    sbufSetLength(big, 1);
     tunnelUpstreamPayload(entry, line, big);
     require(! lineIsAlive(line) && ! next_inits, "resolver overflow");
     dnsComplete(ARES_SUCCESS, both, 2);

@@ -72,14 +72,14 @@ bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
              ls->replay_admitted_buffers,
              (unsigned) kReverseServerReplayDeliveries);
         lineReuseBuffer(line, buf);
-        reverseserverCloseLine(t, line);
+        tunnelFailLine(t, line);
         return false;
     }
     sbuf_t *ordinary = sbufTryEnsureOrdinary(lineGetBufferPool(line), buf);
     if (ordinary == NULL)
     {
         lineReuseBuffer(line, buf);
-        reverseserverCloseLine(t, line);
+        tunnelFailLine(t, line);
         return false;
     }
     buf = ordinary;
@@ -99,7 +99,7 @@ bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
              incoming_charge,
              limits.charge);
         lineReuseBuffer(line, buf);
-        reverseserverCloseLine(t, line);
+        tunnelFailLine(t, line);
         return false;
     }
     if (ls->replaying)

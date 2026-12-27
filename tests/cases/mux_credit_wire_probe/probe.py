@@ -297,7 +297,13 @@ def client_credit(listener):
             if third in (first, second):
                 raise AssertionError("CID reused on the same parent")
             verify_data(sock, third, b"before-loss")
-            sock.shutdown(socket.SHUT_RDWR)
+            # Deliver the final DATA immediately before a clean carrier EOF.
+            # The carrier can retire before the listener drains its writes.
+            final = b"last reply on the lost carrier"
+            sock.sendall(frame(DATA, third, final))
+            sock.shutdown(socket.SHUT_WR)
+            if exact(doomed, len(final)) != final:
+                raise AssertionError("carrier retirement lost the last child reply")
             expect_eof(doomed)
 
 

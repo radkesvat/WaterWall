@@ -29,7 +29,9 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
     pq_tstate_t *ts         = tunnelGetState(f.mux);
     sbuf_t      *input      = bufferpoolGetSmallBuffer(f.env.pool);
     const size_t charge     = sbufGetQueueCharge(input);
-    ts->limits.parent_buffer_limit = unlimited ? 0 : (uint32_t) charge;
+    pq_state_t  *parent     = lineGetState(f.parent_l, f.mux);
+    setReceiveLimits(parent, &ts->limits, ts->limits.child_buffer_limit, unlimited ? 0 : (uint32_t) charge);
+    frameBlock(&f, f.child_l);
     if (partial_header)
     {
         /* A short header is cached, so it owns no sbuf charge after consumption. */
@@ -42,27 +44,27 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
         writeFrameHeader(sbufGetMutablePtr(input), 100, kMuxFlagData, kTestChildCid);
         sbufGetMutablePtr(input)[kMuxFrameLength] = 17;
     }
-    lineRef(f.parent_l);
-    lineRef(f.child_l);
-    pq_state_t *parent = lineGetState(f.parent_l, f.mux);
-    twfRequire(splicestreamPush(parent->parent_state->read_stream, input), "cannot seed retained incoming data");
-    discard splicestreamPeekHeader(parent->parent_state->read_stream);
-    discard muxEnforceParentReceiveLimit(f.mux, f.parent_l);
-    if (unlimited || partial_header)
-    {
-        twfRequire(parent->parent_state != NULL &&
-                       bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == 0,
-                   "incoming accounting leaked into child aggregate or imposed an implicit cap");
-        twfRequire(splicestreamCharge(parent->parent_state->read_stream) == (partial_header ? 0 : charge),
-                   "cached header charged an exhausted sbuf or incomplete body was uncharged");
-    }
-    else
-        twfRequireLineStateZeroed(f.parent_l, f.mux, "incoming-only equality left parent over limit");
-    pqReleaseClosedFixtureRefs(&f);
+    pqReceive(f.mux, f.parent_l, input);
+    const size_t expected = partial_header ? 0 : charge;
+    twfRequire(! muxChildQueueUsage(parent->parent_state).charge &&
+                   bufferbudgetGetUsage(&parent->parent_state->receive->budget).charge == expected &&
+                   parent->parent_state->assembly_charge == expected &&
+                   splicestreamCharge(parent->parent_state->read_stream) == expected,
+               "cached header charged an exhausted sbuf or an exact-fit body was rejected");
     fixtureTeardown(&f);
 }
 
 #if WW_HAVE_SPLICE
+static void pqCaptureDecoded(tunnel_t *receiver, line_t *line, sbuf_t *buf)
+{
+    buf = sbufEnsureOrdinary(lineGetBufferPool(line), buf);
+#ifdef MUX_OUTPUT_CLIENT
+    twfPrevPayload(receiver, line, buf);
+#else
+    twfNextPayload(receiver, line, buf);
+#endif
+}
+
 static void caseReceiveCompaction(bool beneficial)
 {
     twfSetCase("receive pressure compacts only for a strict saving and preserves cached header/body");
@@ -70,26 +72,33 @@ static void caseReceiveCompaction(bool beneficial)
     pqSetup(&f);
     pq_tstate_t *ts     = tunnelGetState(f.mux);
     pq_state_t  *parent = lineGetState(f.parent_l, f.mux);
+#ifdef MUX_OUTPUT_CLIENT
+    f.prev->fnPayloadD = pqCaptureDecoded;
+#else
+    f.next->fnPayloadU = pqCaptureDecoded;
+#endif
     uint8_t      header[kMuxFrameLength];
     writeFrameHeader(header, beneficial ? 100 : 10, kMuxFlagData, kTestChildCid);
     sbuf_t *header_buffer = bufferpoolGetSmallBuffer(f.env.pool);
     sbufSetLength(header_buffer, sizeof(header));
     sbufWrite(header_buffer, header, sizeof(header));
-    twfRequire(splicestreamPush(parent->parent_state->read_stream, header_buffer), "cannot seed cached header");
-    discard           splicestreamPeekHeader(parent->parent_state->read_stream);
+    frameBlock(&f, f.child_l);
+    ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
     const size_t one = sizeof(sbuf_t) + bufferpoolGetSpliceBufferPadding(f.env.pool) + 1 + kSbufAllocationAlignment;
     buffer_pool_fit_t fit;
     twfRequire(bufferpoolQueryBestFit(f.env.pool, 100, bufferpoolGetLargeBufferPadding(f.env.pool), &fit),
                "bad compaction geometry");
-    ts->limits.parent_buffer_limit = beneficial ? (uint32_t) fit.allocation_charge + 1U : (uint32_t) one;
+    setReceiveLimits(parent,
+                     &ts->limits,
+                     ts->limits.child_buffer_limit,
+                     beneficial ? (uint32_t) (fit.allocation_charge + tunnelQueuedEventSize()) : (uint32_t) (one - 1));
+    pqReceive(f.mux, f.parent_l, header_buffer);
     lineRef(f.parent_l);
     lineRef(f.child_l);
     pqMaterializedBodyBytes = 0;
     for (uint32_t i = 0; i < (beneficial ? 99U : 1U); ++i)
     {
-        twfRequire(splicestreamPush(parent->parent_state->read_stream, pqTinyCarrierByte(&f, i, true)),
-                   "cannot seed reentrant carrier bytes");
-        discard muxEnforceParentReceiveLimit(f.mux, f.parent_l);
+        pqReceive(f.mux, f.parent_l, pqTinyCarrierByte(&f, i, true));
     }
     if (beneficial)
     {
@@ -100,13 +109,16 @@ static void caseReceiveCompaction(bool beneficial)
                    "beneficial pressure compaction lost bytes, header, or charge bound");
         const uint8_t last = patternByte(99);
         pqReceiveBytes(&f, &last, 1);
+        frameUnblock(&f, f.child_l);
         twfRequire(pqChildDeliveries(&f) > 0 && f.trace.capture_len == 100, "compacted frame lost available bytes");
         for (unsigned i = 0; i < 100; ++i)
             twfRequire(f.capture[i] == patternByte(i), "compacted frame changed byte order");
     }
     else
     {
-        twfRequireLineStateZeroed(f.parent_l, f.mux, "non-beneficial compaction failed to close over-limit parent");
+        twfRequire(lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l) && f.child_l->aborting &&
+                       parent->parent_state->discard_frame && ! parent->parent_state->assembly_charge,
+                   "an identified incomplete body failed the wrong line");
         twfRequire(pqMaterializedBodyBytes == 0, "non-beneficial pressure converted pipe before rejecting");
     }
     pqReleaseClosedFixtureRefs(&f);
@@ -114,97 +126,62 @@ static void caseReceiveCompaction(bool beneficial)
 }
 #endif
 
-static pq_fixture_t *receivePressureFixture;
-static void          pqDieDuringPressureClose(tunnel_t *t, line_t *l)
+static void pqDieDuringPressureClose(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     discard t;
-    discard l;
-    pqRequestParentLoss(receivePressureFixture);
+    if (line == pqFixture->child_l && reason == kLineCleanupAbort)
+        pqRequestParentLoss(pqFixture);
 }
 
-static void caseReceiveMultipleVictims(bool kill_parent)
+static void caseCombinedReceivePressure(bool kill_parent, bool exact)
 {
-    twfSetCase("combined receive pressure sheds multiple largest children with oldest ties and handles parent death");
+    twfSetCase("combined receive pressure applies only to the incomplete body on arrival");
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts          = tunnelGetState(f.mux);
     pq_state_t  *parent      = lineGetState(f.parent_l, f.mux);
     line_t      *children[3] = {f.child_l, pqSibling(&f, parent, 20), pqSibling(&f, parent, 21)};
-    ts->limits.parent_buffer_limit = 0;
-    size_t charge            = 0;
+    const size_t cost        = decodedCost(f.env.pool, 1);
+    const size_t incoming    = cost - tunnelQueuedEventSize();
+    setReceiveLimits(
+        parent, &ts->limits, ts->limits.child_buffer_limit, (uint32_t) (incoming + 3 * cost - (exact ? 0 : 1)));
     for (unsigned i = 0; i < 3; ++i)
     {
-        lineRef(children[i]);
-        pq_state_t *child = lineGetState(children[i], f.mux);
-        child->paused     = true;
-#ifdef MUX_OUTPUT_CLIENT
+        pq_state_t *child           = lineGetState(children[i], f.mux);
         child->open_frame_submitted = true;
-#endif
-        twfRequire(muxQueueChildPayload(child, makePatternPayload(&f, 1)), "cannot seed child queue");
-        charge = bufferqueueGetCharge(&child->pending_child_data);
+        twfRequire(queueDecoded(child, makePatternPayload(&f, 1)) && frameCost(children[i]).charge == cost,
+                   "could not seed three equally charged children");
     }
+    if (kill_parent)
+        pqSource(&f)->onLineCleanup = pqDieDuringPressureClose;
     uint8_t header[9];
     writeFrameHeader(header, 100, kMuxFlagData, kTestChildCid);
     header[8] = 17;
-    sbuf_t *incoming_buffer = bufferpoolGetSmallBuffer(f.env.pool);
-    sbufSetLength(incoming_buffer, sizeof(header));
-    sbufWrite(incoming_buffer, header, sizeof(header));
-    twfRequire(splicestreamPush(parent->parent_state->read_stream, incoming_buffer), "cannot seed incoming charge");
-    discard      splicestreamPeekHeader(parent->parent_state->read_stream);
-    const size_t incoming   = splicestreamCharge(parent->parent_state->read_stream);
-    ts->limits.parent_buffer_limit = (uint32_t) (incoming + charge + 1);
-    if (kill_parent)
-    {
-        receivePressureFixture = &f;
-#ifdef MUX_OUTPUT_CLIENT
-        f.prev->fnFinishD = pqDieDuringPressureClose;
-#else
-        f.next->fnFinishU = pqDieDuringPressureClose;
-#endif
-    }
-    lineRef(f.parent_l);
-    const bool alive = muxEnforceParentReceiveLimit(f.mux, f.parent_l);
+    pqReceiveBytes(&f, header, sizeof(header));
+    muxTestSettle();
+    twfRequire(lineIsAlive(f.child_l) == exact && lineIsAlive(f.parent_l) == ! kill_parent &&
+                   lineIsAlive(children[1]) && lineIsAlive(children[2]),
+               "one-byte assembly excess displaced a sibling or missed carrier death");
     if (! kill_parent)
     {
-        twfRequire(alive && parent->children_count == 1 &&
-                       ((pq_state_t *) lineGetState(children[2], f.mux))->parent == parent,
-                   "pressure failed to remove two oldest equal-charge victims");
-        twfRequireLineStateZeroed(children[0], f.mux, "oldest victim retained state");
-        twfRequireLineStateZeroed(children[1], f.mux, "second victim retained state");
-        twfRequire(bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == charge &&
-                       splicestreamCharge(parent->parent_state->read_stream) == incoming,
-                   "shedding mixed child and incoming ownership counters");
-    }
-    else
-        twfRequire(! alive, "parent death during victim Close was ignored");
-    bool parent_dead = ! lineIsAlive(f.parent_l);
-    lineUnref(f.parent_l);
-    if (parent_dead)
-        f.parent_l = NULL;
-    /* Settle surviving queues through the normal parent loss/drain paths. */
-    if (! kill_parent)
-        pqDestroySibling(&f, children[2]);
-    else
-    {
-#ifdef MUX_OUTPUT_CLIENT
-        f.prev->fnFinishD = twfPrevFinish;
-#else
-        f.next->fnFinishU = twfNextFinish;
-#endif
-        for (unsigned i = 1; i < 3; ++i)
+        twfRequire(muxChildQueueUsage(parent->parent_state).charge == (exact ? 3 : 2) * cost &&
+                       parent->parent_state->assembly_charge == (exact ? incoming : 0) &&
+                       parent->parent_state->discard_frame == ! exact && parent->children_count == (exact ? 3 : 2),
+                   "assembly changed an unrelated child charge or kept the lost suffix");
+        if (! exact)
         {
-            pq_state_t *child = lineGetState(children[i], f.mux);
-            if (child->l != NULL)
-                pqFinish(f.mux, children[i]);
+            uint8_t rest[99 + kMuxFrameLength + 1] = {0};
+            writeFrameHeader(rest + 99, 1, kMuxFlagData, 21);
+            rest[sizeof(rest) - 1] = 0x9a;
+            pqReceiveBytes(&f, rest, sizeof(rest));
+            twfRequire(! parent->parent_state->reading_frame && frameQueued(children[2]) == 2,
+                       "discarding the lost body's suffix misaligned a sibling frame");
         }
     }
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        bool dead = ! lineIsAlive(children[i]);
-        lineUnref(children[i]);
-        if (i == 0 && dead)
-            f.child_l = NULL;
-    }
+    frameUnblock(&f, children[1]);
+    frameUnblock(&f, children[2]);
+    twfRequire(pqChildDeliveries(&f) == (! kill_parent && ! exact ? 3U : 2U),
+               "pressure against one incomplete body stranded a sibling");
     fixtureTeardown(&f);
 }
 
@@ -251,14 +228,9 @@ static void caseThousandsOfChildren(void)
             line_t *child          = p == 0 && c == 0 ? f.child_l : pqSibling(&f, parent, 100 + c);
             children[p * 2500 + c] = child;
             lineRef(child);
-            pq_state_t *state = lineGetState(child, f.mux);
-            state->paused     = true;
-#ifdef MUX_OUTPUT_CLIENT
-            state->open_frame_submitted = true;
-#endif
+            ((pq_state_t *) lineGetState(child, f.mux))->open_frame_submitted = true;
         }
-        twfRequire(parent->children_count == 2500 &&
-                       bufferbudgetGetUsage(&parent->parent_state->child_queue_budget).charge == 0 &&
+        twfRequire(parent->children_count == 2500 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
                        bufferqueueGetCharge(&parent->parent_state->output.pending) == 0 &&
                        splicestreamCharge(parent->parent_state->read_stream) == 0,
                    "idle children acquired queue charges");
@@ -272,20 +244,16 @@ static void caseThousandsOfChildren(void)
         pqPause(f.mux, parents[p]);
         for (unsigned i = 0; i < 40; ++i)
         {
-            sbuf_t         *input = pqIndependentSpliceByte(&f, patternByte(0), 1);
-            buffer_queue_t *queue;
+            sbuf_t *input = pqIndependentSpliceByte(&f, patternByte(0), 1);
             if (p % 2 == 0)
-            {
-                queue = &child->pending_child_data;
-                twfRequire(muxQueueChildPayload(child, input), "high-child queue refused valid pipe");
-            }
+                twfRequire(queueDecoded(child, input) && frameQueued(children[p * 2500]) == i + 1,
+                           "a receive queue lost a retained pipe");
             else
             {
-                queue = &parent->parent_state->output.pending;
-                pqSend(f.mux, children[p * 2500], input);
+                pqSend(f.mux, children[p * 2500 + i], input);
+                twfRequire(*ww_sbuffer_queue_t_back(&parent->parent_state->output.pending.q) == input,
+                           "another parent's retention forced materialization");
             }
-            twfRequire(*ww_sbuffer_queue_t_back(&queue->q) == input && sbufIsSplice(input),
-                       "another parent's retention forced materialization");
         }
     }
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
@@ -326,8 +294,9 @@ static void runReceiveLimitCases(void)
     caseIncomingReceiveLimit(false, false);
     caseIncomingReceiveLimit(true, false);
     caseIncomingReceiveLimit(false, true);
-    caseReceiveMultipleVictims(false);
-    caseReceiveMultipleVictims(true);
+    caseCombinedReceivePressure(false, true);
+    caseCombinedReceivePressure(false, false);
+    caseCombinedReceivePressure(true, false);
 #if WW_HAVE_SPLICE
     caseThousandsOfChildren();
     caseReceiveCompaction(false);

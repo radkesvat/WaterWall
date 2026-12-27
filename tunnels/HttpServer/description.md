@@ -254,12 +254,6 @@ applies to data held at one time, so transfers may exceed it in total.
 
 #### Closing and diagnostics
 
-- `close-drain-timeout-ms` `(integer)`
-  Maximum time to finish a response in `2` or `"both"` mode, including pending
-  handshakes and HTTP/2 WebSocket Close replies.
-  Default: `30000` milliseconds. Allowed range: `1` to `86400000` inclusive.
-  See [Direct HTTP/2 behavior](#direct-http2-behavior) for timing and cancellation.
-
 - `verbose` `(boolean)`
   Enables extra debug logging for protocol detection, handshakes, and framing flow.
   Default: `false`
@@ -339,7 +333,8 @@ Behavior after header parsing:
 
 Trailer blocks are consumed internally.
 
-In single mode, request-body completion is remembered internally and response bytes may continue to flow downstream on the service association. Completing the request body does not close either lifetime.
+In single mode, request-body completion leaves the line open. The
+service can continue sending response bytes downstream.
 
 ### Split HTTP/1.1 mode
 
@@ -410,11 +405,10 @@ When `websocket` mode is enabled:
 - close frames are converted into Waterwall `Finish`
 - HTTP/1.1 requests carrying a body keep their original framing even if they request an upgrade
 
-On a peer WebSocket Close over HTTP/2, `HttpServer` detaches the service
-and queues its notification before replying. The Close reply consumes DATA
-credit. If the peer's window allows only part of the frame, `HttpServer`
-waits for `WINDOW_UPDATE` within `close-drain-timeout-ms`. The last DATA
-frame carries both the end of the reply and the `END_STREAM` flag.
+Over HTTP/2 a peer Close ends the service before waiting for reply
+credit. A partial reply waits for `WINDOW_UPDATE` within the line's
+closing deadline. The last DATA frame carries the end of the reply and
+`END_STREAM`.
 
 ### HTTP/1.1 response handling
 
@@ -426,30 +420,20 @@ For ordinary HTTP/1.1 responses, `HttpServer` emits the following fields.
 
 So downstream response payload from the next tunnel is always turned into chunked HTTP/1.1 response body data.
 
-A direct HTTP/1.1 response waits for the request headers in the dispatcher,
-sharing 2 MiB of payload and 8 MiB of allocation charge with other downstream
-deliveries. On backend Finish, send ready chunks in order before the terminal
-chunk and downstream Finish. Cancel a blocked suffix on that line. In
-`"both"` mode the independent wire can own a greeting until the request
-arrives or its close deadline expires.
+The backend starts only after request headers and framing have been
+accepted. It can send a greeting before receiving any body bytes.
+Backend `Finish` waits behind accepted replies. The final zero-length
+chunk follows those bytes, including any waiting on a blocked transport.
 
 ### Direct HTTP/2 behavior
 
-With `http-version` set to `2` or `both`, HttpServer borrows the incoming wire line and
-creates a separate owned service line before initializing the next node. The wire
-owns the HTTP parser, nghttp2 session, response queues and close deadline; the
-service carries decoded request bytes and backend callbacks. The two lines remain
-on the same worker and preserve routing context and user identity. This adds one
-line allocation, including the complete chain's aligned state, without adding a
-socket, backend dial or logical user connection. HTTP/1-only and split HTTP/1
-configurations retain their existing line geometry.
-
-A backend `Finish` detaches the service and clears its HTTP association.
-The independently live wire may then finish admitted response bytes on
-the owner's loop. Wire loss cancels that work and schedules closure of
-any remaining service. A service that closes independently withdraws its
-pending notification. Worker Stop settles any remaining service, wire or
-split transport work, including a refused wakeup.
+`HttpServer` continues on the incoming line throughout HTTP/2, h2c
+and protocol detection in `"both"` mode. The service starts once a
+valid tunnel request opens. A preface, SETTINGS and the original h2c
+upgrade request on stream 1 do not start a backend. Rejected requests
+never reach it. A backend can send a greeting immediately, before the
+first DATA frame. For WebSocket, the opening response always precedes
+the greeting.
 
 For direct HTTP/2, `HttpServer` creates an nghttp2 server session and accepts a single request stream per line.
 
@@ -467,45 +451,26 @@ The server sends the response on the same stream. It asks the backend to pause a
 **256 KiB** when the transport is ready. `http2-data-limit` caps pending bytes
 and retained buffer charge independently. A partial write reduces pending bytes,
 but the buffer remains charged until release. Exceeding either limit closes
-the connection. The separate startup queue allows **2 MiB** of payload and
-**8 MiB** of buffer charge.
+the connection.
 
 Each `TcpListener` socket uses one WIO write queue. It limits pending bytes and storage charge
 to 16 MiB each. Exceeding either limit closes the connection. The `large-send-buffer` and
 `large-recv-buffer` settings control the kernel socket buffers.
 
-If the backend sends a greeting and closes before the request headers arrive,
-`HttpServer` keeps the greeting until it can validate the request and send the
-response. In `"both"` mode this wait also covers protocol detection and an
-incomplete upgrade request. With no response data to send, a backend failure
-before the HTTP/2 request stream opens closes the connection without waiting.
+When a backend finishes with response data still pending,
+`HttpServer` keeps reading `WINDOW_UPDATE` and other control frames.
+It discards further request bytes for the closed backend. The response
+can finish once the preceding node accepts its DATA and `END_STREAM`.
+That handoff does not confirm delivery to the client.
 
-After `Finish` from the next tunnel, `HttpServer` keeps its HTTP/2 state and borrowed carrier line available while
-accepted response bytes wait for flow-control credit. It still processes HTTP/2 control frames such as
-WINDOW_UPDATE, but discards later request-body data, including body events already decoded into its local queue.
-If the service paused carrier reads, including before an h2c upgrade, HttpServer arms the close deadline and
-resumes the carrier so it can read WINDOW_UPDATE. It sends no more callbacks toward the finished next tunnel.
-Once response DATA and `END_STREAM` have been handed
-to the previous tunnel, it releases HTTP state and finishes that direction. Handing bytes to the transport is not
-confirmation that the client received them.
-
-If the carrier closes first, the pending response is canceled and HTTP state and queued buffers are released.
-Peer stream cancellation also aborts the pending response; the node does not wait to finish a canceled stream.
-If the wire closes during a final write, later writes stop and the
-owner releases the remaining output.
-
-`close-drain-timeout-ms` bounds this wait. The deadline starts when the backend finishes or the peer initiates
-a WebSocket Close over HTTP/2, whichever comes first. Incoming traffic, WINDOW_UPDATE and
-partial response progress do not extend it. If response DATA and END_STREAM have not reached the previous tunnel
-by expiry, the node discards the remaining response, frees its HTTP state and finishes only the still-live carrier
-direction. It never sends another callback toward the finished backend. Completion, carrier closure and stream
-cancellation cancel the timer; process shutdown also aborts the wait instead of waiting for the deadline.
-HTTP/1.1-only configurations, including split mode, have no such wait.
-Once the protocol is known, only HTTP/2 responses need flow-control credit.
-The `http2-data-limit` setting and transport idle timeout apply independently of the drain deadline.
-The deadline covers HTTP response work up to handoff or expiry. In either case `HttpServer` sends `Finish` to the
-live carrier. A TCP adapter applies its own close policy to writes it already accepted. Eligible ordinary sockets
-on Linux linger by default.
+The first line close starts WaterWall's closing deadline. The instance
+setting `misc.line-close-timeout-ms` overrides the profile default for
+all normal lines. Time spent waiting behind blocked input counts.
+Traffic, additional credit and progress never extend this deadline.
+Expiry, a failed stream, transport loss or shutdown can abort an
+incomplete response. The `http2-data-limit` setting and transport idle
+timeout apply independently. A TCP adapter applies its own close policy
+to writes it already accepted.
 
 Response headers are generated internally from the configured `status`, `content-type`, and `headers`.
 
@@ -541,13 +506,11 @@ If `upgrade-protocol` is set to a non-`h2c` value instead:
 - adds any configured `upgrade-response-headers`
 - then forwards bytes bidirectionally without further HTTP body framing
 
-After the complete `101` response, the server relays raw bytes between the
-wire and service lines. Both lines stay active and keep their Pause and
-Resume mapping. The server forwards the raw tail of the request first.
-Subsequent raw receive slices can each retain up to 2 MiB of storage.
-On delivery, a raw service response and any responses already held by
-`HttpServer` share a 2 MiB storage limit. Exceeding either limit closes
-the association.
+After submitting the complete `101`, the server starts the backend and
+forwards any raw tail from the opening request. It relays later traffic
+on the same line. A subsequent raw receive slice or a raw service
+response may use up to 2 MiB of allocation charge. An overlarge delivery
+closes the connection.
 
 ## Implementation details
 
@@ -558,8 +521,8 @@ the association.
 On upstream `Init`, `HttpServer`:
 
 - allocates per-line HTTP state
-- selects same-line HTTP/1-only or independent wire/service geometry
-- initializes the next tunnel on the exact service line for H2-capable configurations
+- uses the incoming line throughout each single-mode request
+- waits for an accepted request or a matched split pair before starting the service
 - chooses its runtime protocol according to `http-version`
 
 The runtime protocol rules are:
@@ -585,7 +548,7 @@ That means:
 
 - request headers are not sent to the next tunnel
 - response headers are not expected from the next tunnel
-- lifecycle events are used to mark end-of-request and end-of-response
+- body endings preserve a single-mode line until a side finishes the connection
 
 ### Node Metadata
 

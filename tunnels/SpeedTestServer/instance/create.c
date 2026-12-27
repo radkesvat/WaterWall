@@ -11,6 +11,7 @@ tunnel_t *speedtestserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = speedtestserverCleanup;
     t->fnInitU    = &speedtestserverTunnelUpstreamInit;
     t->fnFinishU  = &speedtestserverTunnelUpstreamFinish;
     t->fnPayloadU = &speedtestserverTunnelUpstreamPayload;

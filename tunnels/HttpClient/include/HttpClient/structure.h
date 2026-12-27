@@ -10,13 +10,14 @@
 #include "HttpCommon/receive.h"
 #include "HttpCommon/settings.h"
 #include "HttpCommon/websocket_decoder.h"
+#include "close_drain.h"
 #include "tunnel_startup.h"
 #include "wwapi.h"
 
 #include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
-/* Resolved once. Only direct HTTP/2 and h2c need an independent carrier. */
+/* Resolved once. Only stay-alive HTTP/2 needs an independent carrier. */
 typedef enum httpclient_start_mode_e
 {
     kHttpClientStartHttp1,
@@ -71,7 +72,6 @@ typedef struct httpclient_worker_state_s
 typedef struct httpclient_tstate_s
 {
     httpclient_worker_state_t *workers;
-    uint32_t                   close_drain_timeout_ms;
     h2_limits_t                h2_limits;
     wid_t                      worker_count;
     nghttp2_session_callbacks *cbs;
@@ -136,8 +136,7 @@ typedef struct httpclient_lstate_s
     line_t                     *application_line;
     line_t                     *carrier_line;
     struct httpclient_lstate_s *inventory_prev, *inventory_next;
-    wtimer_t                   *close_drain_timer;
-    uint64_t                    close_drain_deadline_ms;
+    close_drain_t               detached_upload;
 
     nghttp2_session *session;
 
@@ -148,10 +147,7 @@ typedef struct httpclient_lstate_s
     context_queue_t events_down;
     h2_data_queue_t h2_data;
     h2_output_t     h2_output;
-    union {
-        tunnel_feedback_wait_t h2_resume; // independent carrier
-        tunnel_startup_t       startup;   // direct WebSocket or raw Upgrade
-    };
+    tunnel_startup_t startup; // HTTP/1 WebSocket or raw Upgrade
 
     httpclient_runtime_proto_t runtime_proto;
 
@@ -172,6 +168,7 @@ typedef struct httpclient_lstate_s
     line_t                 *split_upload_line;
     line_t                 *split_download_line;
     struct list_node        split_close_node;
+    tunnel_feedback_wait_t           split_output;
     struct httpclient_split_start_s *split_start;
     sbuf_t                          *upload_body;
     char                    split_id[48];
@@ -184,7 +181,6 @@ typedef struct httpclient_lstate_s
     bool h2_stream_failed : 1;
     bool h2_completed_response_reset : 1;
     bool h2_error_goaway : 1;
-    bool h2_source_paused : 1;
     bool next_paused : 1;
     bool h1_headers_parsed : 1;
     bool h1_trailing_bytes_logged : 1;
@@ -239,6 +235,7 @@ void httpclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void httpclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void httpclientUpdateRead(httpclient_lstate_t *ls);
 void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused);
 void httpclientResumeHttp2(void *userdata);
 void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
@@ -246,20 +243,26 @@ void httpclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void httpclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t *l);
-void httpclientCleanupLine(tunnel_t *t, line_t *l);
+void               httpclientCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void httpclientLinestateDestroy(httpclient_lstate_t *ls);
+static inline bool httpclientUsesHttp2(const httpclient_tstate_t *ts)
+{
+    return ts->start_mode == kHttpClientStartHttp2 || ts->start_mode == kHttpClientStartH2c;
+}
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts);
+bool httpclientRefreshSource(httpclient_lstate_t *ls);
 void httpclientCarrierStart(tunnel_t *t, line_t *application);
 void httpclientStartTransport(tunnel_t *t, line_t *l);
 void httpclientCarrierClose(tunnel_t *t, line_t *carrier);
 void httpclientCarrierFinish(tunnel_t *t, line_t *carrier);
+void httpclientCloseDetachedApplication(tunnel_t *t, line_t *application);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
 void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
-bool httpclientBeginCloseDrain(httpclient_lstate_t *ls);
-void httpclientCancelCloseDrain(httpclient_lstate_t *ls);
+void httpclientPeerClose(httpclient_lstate_t *ls);
+void httpclientFinishInput(httpclient_lstate_t *ls);
 void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 /* Consumes buf on every result; false asks the caller to close its exact line/association. */
 bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
@@ -318,8 +321,7 @@ void httpclientSplitDownstreamFinish(tunnel_t *t, line_t *l);
 bool httpclientSplitProcessDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpclientSplitRejectInput(tunnel_t *t, line_t *l);
-void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful);
-void httpclientSplitStop(tunnel_t *t, line_t *line, bool graceful);
+void httpclientSplitAbort(tunnel_t *t, line_t *line);
 
 /* Render field lengths only: request paths and peer header values may contain
  * credentials or control bytes that must not enter diagnostic records. */

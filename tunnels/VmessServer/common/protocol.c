@@ -79,25 +79,6 @@ static bool initializeCrypto(vmessserver_lstate_t *ls)
     return ok;
 }
 
-static void replayServicePause(vmessserver_lstate_t *ls)
-{
-    if (ls->response_paused)
-    {
-        ls->response_paused = false;
-        tunnelNextUpstreamPause(ls->tunnel, ls->tcp_service_line);
-    }
-}
-
-static void serviceReady(void *userdata)
-{
-    vmessserver_lstate_t *ls = userdata;
-    if (! lineCanStartWork(ls->line, ls->tunnel) || ! ls->tcp_service_line ||
-        ! lineCanStartWork(ls->tcp_service_line, ls->tunnel))
-        return;
-    replayServicePause(ls);
-    vmessserverProcessInput(ls->tunnel, ls->line);
-}
-
 static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 {
     const wid_t           wid        = lineGetWID(line);
@@ -123,19 +104,16 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
         service_ls->owned_next->owned_prev = service_ls;
     ts->owned_backends[wid] = service_ls;
 
-    /* A wire frame queues Init, pressure and body in order. Authentication
-     * can also open a service directly. In that case its Est can trigger
-     * a newer permission, superseding the remembered Pause. Keep the
-     * first body in the charged reader until both lines settle. */
-    const bool independent = ls->response_paused && tunnelDispatchCanStartBatch(line);
+    /* The service orders Init, the saved receiver hold and the first body.
+     * A later Est reaction is a new permission change on that same edge. */
     tunnelNextUpstreamInit(t, service);
-    if (independent && (tunnelDispatchHasRunnableEntries(service) || tunnelDispatchHasRunnableEntries(line)))
-    {
-        if (! tunnelAfterLinkedFeedback(line, service, &ls->branch_feedback, serviceReady, ls))
-            vmessserverCloseLineBidirectional(t, line);
+    if (! lineCanStartWork(line, t) || ! tunnelCanSend(t, service, true))
         return false;
+    if (ls->response_paused && tunnelCanSend(t, line, false))
+    {
+        ls->response_paused = false;
+        tunnelNextUpstreamPause(t, service);
     }
-    replayServicePause(ls);
     return true;
 }
 
@@ -244,6 +222,6 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
     return startTcpService(t, line, ls);
 failed:
     vmessserverReason(ls, kVmessServerReasonHeader);
-    vmessserverCloseLineBidirectional(t, line);
+    tunnelCloseFrom(t, line);
     return false;
 }

@@ -74,7 +74,7 @@ static void init(tunnel_t *t, line_t *l)
     discard t;
     ++inits;
     if (close_init)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     else if (nested)
         tunnelUpstreamPayload(node, l, input("B", 1, WW_HAVE_SPLICE, 0));
 }
@@ -99,7 +99,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (nested && payloads == 1)
         tunnelUpstreamPayload(node, l, input("C", 1, WW_HAVE_SPLICE, 0));
     if (close_payload)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void setup(const char *identifier, bool reject)
@@ -138,7 +138,7 @@ static void setup(const char *identifier, bool reject)
 static void teardown(void)
 {
     if (lineIsAlive(line))
-        tunnelCloseFrom(prev, line, NULL);
+        tunnelCloseFrom(prev, line);
     twfRequire(finishes == 1, "identity limiter missed or reflected Finish");
     twfRequireLineStateZeroed(line, node, "identity limiter retained parser/reentry state after close");
     twfRequire(twfLineRefCount(line) == 1, "identity limiter leaked a line reference");

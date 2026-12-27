@@ -150,12 +150,18 @@ static bool readMemoryBudget(const cJSON *settings, const char *role, const mux_
 bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits,
                    mux_memory_budget_t *budget)
 {
+    *limits = muxGetDefaultLimits(RAM_PROFILE, flow_control == kMuxCredit);
     if (! readIntegerLimit(settings, role, "max-children", 1, &limits->max_children) ||
         ! readIntegerLimit(settings, role, "parent-write-buffer-limit", 1, &limits->parent_write_limit) ||
         ! readIntegerLimit(
             settings, role, "parent-write-buffer-pause-threshold", 1, &limits->parent_write_pause_threshold) ||
         ! readIntegerLimit(
-            settings, role, "parent-write-buffer-resume-threshold", 0, &limits->parent_write_resume_threshold))
+            settings, role, "parent-write-buffer-resume-threshold", 0, &limits->parent_write_resume_threshold) ||
+        ! readIntegerLimit(settings,
+                           role,
+                           "child-buffer-resume-threshold",
+                           flow_control == kMuxCredit ? 1 : 0,
+                           &limits->child_buffer_resume_threshold))
         return false;
     if (limits->parent_write_resume_threshold >= limits->parent_write_pause_threshold ||
         limits->parent_write_pause_threshold >= limits->parent_write_limit)
@@ -172,14 +178,10 @@ bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control
     if (flow_control == kMuxCredit)
     {
         if (! readIntegerLimit(settings, "Mux", "child-buffer-limit", 1, &limits->child_buffer_limit) ||
-            ! readIntegerLimit(
-                settings, "Mux", "child-buffer-resume-threshold", 1, &limits->child_buffer_resume_threshold) ||
             ! readIntegerLimit(settings, "Mux", "parent-buffer-limit", 1, &limits->parent_buffer_limit))
             return false;
     }
     else if (! readQueueLimit(settings, role, "child-buffer-limit", 1, &limits->child_buffer_limit) ||
-             ! readQueueLimit(
-                 settings, role, "child-buffer-resume-threshold", 1, &limits->child_buffer_resume_threshold) ||
              ! readQueueLimit(settings, role, "parent-buffer-limit", 0, &limits->parent_buffer_limit))
         return false;
 

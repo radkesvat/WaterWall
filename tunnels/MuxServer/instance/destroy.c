@@ -8,6 +8,7 @@ void muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     muxserver_tstate_t *ts = tunnelGetState(t);
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
+        muxReactiveWorkerCheck(&ts->worker_states[wid].reactive);
         muxserver_worker_state_t      *worker_state = &ts->worker_states[wid];
         if (UNLIKELY(worker_state->credit.parents != NULL || worker_state->credit.due_head != NULL ||
                      worker_state->credit.due_tail != NULL || worker_state->credit.timer != NULL))

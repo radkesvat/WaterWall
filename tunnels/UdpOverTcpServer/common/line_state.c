@@ -9,8 +9,9 @@ void udpovertcpserverLinestateInitialize(udpovertcpserver_lstate_t *ls, buffer_p
     ls->last_rejected_bytes = 0;
 }
 
-void udpovertcpserverLinestateDestroy(tunnel_t *t, line_t *l)
+void udpovertcpserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                         reason;
     udpovertcpserver_lstate_t      *ls     = lineGetState(l, t);
     const log_rate_limiter_report_t report = logRateLimiterFlush(&ls->size_drop_log);
     if (report.should_log)

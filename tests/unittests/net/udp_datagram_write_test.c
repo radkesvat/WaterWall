@@ -207,6 +207,12 @@ static void runUdpChecks(wloop_t *loop, buffer_pool_t *pool, wio_t *io_udp)
     // consumed, same as a drop) and must still reach the peer.
     require(wioWriteDatagram(io_udp, makePayload(pool, ""), &addr_a) == 0, "zero-length datagram send failed");
     expectDatagram(peer_a, "", "peer A did not receive the zero-length datagram");
+    force_sendto_errno = EAGAIN;
+    require(wioWriteDatagramChecked(io_udp, makePayload(pool, ""), &addr_a, NULL) == kWioWriteDropped,
+            "a dropped empty datagram can refresh inactivity");
+    require(wioWriteDatagramChecked(io_udp, makePayload(pool, ""), &addr_a, NULL) == 0,
+            "the successful empty datagram was reported as dropped");
+    expectDatagram(peer_a, "", "checked empty datagram did not reach peer A");
 
     // EAGAIN, EINTR and ENOBUFS all drop: return 0, no queue, no WW_WRITE.
     force_sendto_errno = EAGAIN;

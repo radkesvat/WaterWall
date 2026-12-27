@@ -4,6 +4,7 @@
  * and refusal seams cover FIFO, request/output windows, late jobs and reentry.
  * CTest: waterwall.apiserver_session_unit. No sockets or public network. */
 #include "APIServer/structure.h"
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "instance/worker_messages.h"
 #include "wloop_internal.h"
@@ -233,7 +234,7 @@ static apiserver_lstate_t *state(void)
 }
 static void sourceCloseLine(line_t *l)
 {
-    tunnelCloseFrom(source, l, NULL);
+    tunnelCloseFrom(source, l);
 }
 static void sourceClose(void)
 {
@@ -375,7 +376,7 @@ static void closeLine(void)
     require(bytes == 0 && jobs == 0 && atomicLoad(&ts->session_count) == 0, "API reservation/session leak");
     nodeApiDomainGetUsage(ts->unauthenticated_domain, &bytes, &jobs);
     require(bytes == 0 && jobs == 0, "API unauthenticated reservation leak");
-    require(getWorkerLoop(0)->ntimers == timer_baseline, "API timer leak");
+    require(twfComponentTimers(getWorkerLoop(0)) == timer_baseline, "API timer leak");
     twfChainDestroy(chain);
     api->onDestroy(api, wwLifecycleStartupRollback());
     nodeApiUnregister(&target);
@@ -1051,8 +1052,9 @@ static void blockedReply(void)
     for (unsigned i = 0; i < 10; ++i)
         sendNumberedOperation(i, "unlisted");
     pump();
-    require(writes == 0 && state()->request_count == 9 && state()->input_paused &&
-                tunnelFeedbackPending(&state()->delivery) && ! wloopDeferPending(&state()->continuation),
+    require(writes == 0 && ! lineQueuedPayloadCount(line, false) && state()->request_count == 9 &&
+                state()->input_paused && tunnelFeedbackPending(&state()->delivery) &&
+                ! wloopDeferPending(&state()->continuation),
             "blocked handoff polled or let the next operation overtake the first reply");
     tunnelUnblockDownstreamPayload(source, line);
     expectQueuedResponsesDrained(10, false);
@@ -1155,6 +1157,31 @@ static void queuedErrorsContinueAfterAsyncReply(void)
             "queued-response completion requeue");
     memoryZero(&held, sizeof(held));
     expectQueuedResponsesDrained(9, true);
+    closeLine();
+}
+
+static void disconnectDuringBackpressure(void)
+{
+    openLine();
+    hold_reply = true;
+    for (unsigned i = 0; i < 10; ++i)
+        sendNumberedOperation(i, "echo");
+    for (unsigned i = 0; i < 8 && held.callback == NULL; ++i)
+        pump();
+    require(held.callback && calls == 1 && state()->request_count == 9 && state()->input_blocked &&
+                lineQueuedPayloadCount(line, true) == 1,
+            "expected one request held outside the busy gateway");
+    sourceClose();
+    require(lineIsAlive(line) && line->close_item, "source close passed the queued request");
+    require(__real_sendWorkerMessageForceQueueWithCleanup(
+                0, held.callback, held.cleanup, held.args[0], held.args[1], held.args[2]) ==
+                kWorkerMessageSubmitAccepted,
+            "completion after disconnect was not posted");
+    memoryZero(&held, sizeof(held));
+    for (unsigned i = 0; i < 8 && lineIsAlive(line); ++i)
+        pump();
+    require(! lineIsAlive(line) && ! line->aborting && ! line->close_item && calls == 1 && ! writes && ! resumes,
+            "disconnected gateway retained pressure, executed another request or reflected output");
     closeLine();
 }
 
@@ -1361,7 +1388,7 @@ static void responsePublicationDeadline(void)
     response_serialized_at_ms = state()->requests->deadline_ms + 1;
     before                    = erased_count;
     settle(1);
-    require(! lineIsAlive(line) && captured_size == 0 && finishes == 1,
+    require(! lineIsAlive(line) && captured_size == 0 && line->aborting && finishes == 0,
             "queued expiry emitted an out-of-order frame or dispatched another request");
     require(erased_count == before + 1, "queued expiry retained the unpublished successful response");
     closeLine();
@@ -1391,7 +1418,8 @@ static void hardLimits(void)
             "consumed header fragments counted as retained entries");
     closeLine();
 
-    // Fill the parsed queue so that the same tiny fragments really must wait.
+    // At the request limit the gateway gates new input. The three
+    // fragments remain charged to WW until the parser can accept them.
     openWithLimit("max_input_fragments", 2);
     ts = tunnelGetState(api);
     for (size_t i = 0; i <= ts->limits.max_queued_requests; ++i)
@@ -1399,13 +1427,30 @@ static void hardLimits(void)
     const uint8_t fragment = 0;
     sendBytes(&fragment, 1);
     sendBytes(&fragment, 1);
-    require(state()->input_fragments == 2 && state()->input_paused && writes == 0,
-            "the exact queued-fragment limit was refused or did not hold the producer");
     sendBytes(&fragment, 1);
-    require(! lineIsAlive(line) && finishes == 1 && ! writes && ! calls,
-            "a late third retained fragment bypassed the limit");
+    require(state()->input_fragments == 0 && state()->input_paused && ! writes && ! calls &&
+                tunnelInputBlocked(api, line, true) && lineQueuedPayloadCount(line, true) == 3,
+            "late fragments passed a blocked parser or escaped queue accounting");
+    settle((unsigned) ts->limits.max_queued_requests + 1);
+    require(lineIsAlive(line) && ! state()->input_fragments && state()->header_size == 3 &&
+                ! tunnelInputBlocked(api, line, true) && ! lineQueuedPayloadCount(line, true) && resumes == 1,
+            "held fragments were lost or counted twice on replay");
     closeLine();
-    require(! calls, "a detached API job executed after the hard refusal");
+
+    // Each coalesced body is limited to one parser turn per submission.
+    // Two fragments can be retained before the gate protects the cap.
+    openWithLimit("max_input_fragments", 2);
+    size_t   wire_size;
+    uint8_t *wire = largeInput(6 * kApiTurnBytes, &wire_size);
+    sendBytes(wire, 3 * kApiTurnBytes);
+    sendBytes(wire + 3 * kApiTurnBytes, 2 * kApiTurnBytes);
+    require(state()->input_fragments == 2 && state()->input_paused, "missing pressure at the exact fragment limit");
+    sendBytes(wire + 5 * kApiTurnBytes, wire_size - 5 * kApiTurnBytes);
+    require(state()->input_fragments == 2 && lineQueuedPayloadCount(line, true) == 1 && ! calls,
+            "a third raw fragment entered a full queue");
+    memoryFree(wire);
+    settle(1);
+    closeLine();
 
     openLine();
     ts                       = tunnelGetState(api);
@@ -1544,7 +1589,7 @@ static void partialOutputExpiry(void)
         size_t before = captured_size;
         now_us += queued ? UINT64_C(11000000) : UINT64_C(16000000);
         pump();
-        require(! lineIsAlive(line) && captured_size == before && calls == 1 && finishes == 1,
+        require(! lineIsAlive(line) && captured_size == before && calls == 1 && line->aborting && finishes == 0,
                 "expiry inserted a frame into partial output or dispatched an expired successor");
         closeLine();
     }
@@ -1615,7 +1660,7 @@ int main(void)
     require(wwStartupSucceeded(createGlobalState(init)), "runtime init");
     /* pump() drives worker 0 directly instead of entering wloopRun(). */
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
-    timer_baseline = getWorkerLoop(0)->ntimers;
+    timer_baseline = twfComponentTimers(getWorkerLoop(0));
     TEST_RUN_CASE(framing);
     TEST_RUN_CASE(receivedAllocation);
     TEST_RUN_CASE(incompletePressure);
@@ -1630,6 +1675,7 @@ int main(void)
     TEST_RUN_CASE(queuedErrorsContinueAfterResume);
     TEST_RUN_CASE(rawBacklogContinuation);
     TEST_RUN_CASE(queuedErrorsContinueAfterAsyncReply);
+    TEST_RUN_CASE(disconnectDuringBackpressure);
     TEST_RUN_CASE(preparedDescriptor);
     TEST_RUN_CASE(timerReuse);
     TEST_RUN_CASE(deadlinesAndRefusal);

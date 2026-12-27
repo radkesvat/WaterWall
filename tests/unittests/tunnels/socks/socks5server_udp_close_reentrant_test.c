@@ -2,7 +2,7 @@
  * Covers: socks5server udp close reentrant; the explicit inputs, callbacks and expected results below
  * define this suite.
  * Cases: caseClientPayloadCloseDrainsCurrentRemoteSafely, caseRemoteInitCanCloseProviderClientSafely,
- * caseProviderCloseAllowsIndependentRemoteFinish, caseMalformedUdpFinishesClientBeforeRemote,
+ * caseProviderCloseAllowsIndependentRemoteFinish, caseMalformedUdpDetachesClientAndRemote,
  * caseInactiveAssociationReplyClosesOnlyItsRemote,
  * caseOwnerCloseRejectsNextLineDestruction
  * CTest: waterwall.socks5server_udp_close_reentrant_unit
@@ -86,7 +86,7 @@ static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++fixture->client_payload_calls;
     lineReuseBuffer(l, buf);
 
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
     twfRequire(lineIsAlive(l) && ! lineCanStartWork(l, t), "owner close interrupted its own payload");
 }
 
@@ -95,7 +95,8 @@ static void finishClientFromLocalClose(tunnel_t *t, line_t *l)
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->client && ++fixture->client_finish_calls == 1,
                "local client teardown notified the wrong owner or notified it twice");
-    twfRequireEqualU32(fixture->upstream_finish_calls, 0, "remote Finish preceded the exact client Finish");
+    twfRequire(! lineCanStartWork(fixture->remote, fixture->server),
+               "client notified its owner before detaching its remote");
     twfRequireLineStateZeroed(l, fixture->server, "local client teardown notified its owner before detaching");
 }
 
@@ -151,7 +152,7 @@ static void providerCloseDynamicClient(tunnel_t *t, udplistener_dynamic_endpoint
 
 static void ownerClose(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void ready(tunnel_t *t, line_t *l)
@@ -196,7 +197,7 @@ static void finishSiblingDuringRemoteFinish(tunnel_t *t, line_t *l)
     socks5server_lstate_t *sibling_ls = lineGetState(sibling, fixture->server);
     twfRequire(sibling_ls->client_line == NULL && ! sibling_ls->client_line_ref_held,
                "second UDP remote retained the closing client association");
-    tunnelCloseFrom(t, sibling, NULL);
+    tunnelCloseFrom(t, sibling);
     twfRequire(lineIsAlive(sibling) && ! lineCanStartWork(sibling, t), "sibling close reentered remote Finish");
 }
 
@@ -259,6 +260,7 @@ static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_
         .user_handle    = userHandleEmpty(),
         .active         = true,
     };
+    entry.control = fixture->control = twfSocks5Control(fixture->prev, fixture->server, entry.dynamic_handle);
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted,
                "failed to register association");
     fixture->client              = twfObservedLine(fixture->prev);
@@ -270,17 +272,7 @@ static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_
     route->local_listener_port = kSocks5ServerCloseListenerPort;
     tunnelNextUpstreamInit(fixture->prev, fixture->client);
 
-    if (close_on_init)
-    {
-        fixture->control = twfObservedLine(fixture->prev);
-        addresscontextSetOnlyProtocol(lineGetSourceAddressContext(fixture->control), IP_PROTO_TCP);
-        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->control), IP_PROTO_TCP);
-        tunnelNextUpstreamInit(fixture->prev, fixture->control);
-        socks5server_lstate_t *control_ls = lineGetState(fixture->control, fixture->server);
-        control_ls->phase                 = kSocks5ServerPhaseUdpControl;
-        control_ls->dynamic_handle        = entry.dynamic_handle;
-    }
-    else
+    if (! close_on_init)
         fixture->remote = fixtureAddUdpRemote(fixture, kSocks5ServerCloseRemoteKey);
 }
 
@@ -292,13 +284,18 @@ static void fixtureSetup(socks5server_close_fixture_t *fixture)
 static void fixtureTeardown(socks5server_close_fixture_t *fixture)
 {
     if (lineIsAlive(fixture->client))
-        tunnelCloseFrom(fixture->prev, fixture->client, NULL);
+        tunnelCloseFrom(fixture->prev, fixture->client);
     twfReleaseObservedLine(fixture->client);
     twfReleaseObservedLine(fixture->remote);
     if (fixture->remote_second != NULL)
         twfReleaseObservedLine(fixture->remote_second);
-    if (fixture->control != NULL)
-        twfReleaseObservedLine(fixture->control);
+    if (lineIsAlive(fixture->control))
+    {
+        /* These cases already retired the mock endpoint independently. */
+        discard socks5serverDetachUdpAssociation(fixture->server, lineGetState(fixture->control, fixture->server));
+        tunnelCloseFrom(fixture->prev, fixture->control);
+    }
+    twfReleaseObservedLine(fixture->control);
     socks5server_tstate_t *ts = tunnelGetState(fixture->server);
     socks5server_assoc_map_t_drop(ts->worker_associations);
     memoryFree(ts->worker_associations);
@@ -387,9 +384,9 @@ static void caseProviderCloseAllowsIndependentRemoteFinish(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseMalformedUdpFinishesClientBeforeRemote(void)
+static void caseMalformedUdpDetachesClientAndRemote(void)
 {
-    twfSetCase("socks5server local UDP failure finishes the exact client first");
+    twfSetCase("socks5server local UDP failure detaches both roles before notification");
     tosResetProcessApi(true);
 
     socks5server_close_fixture_t fixture;
@@ -478,7 +475,7 @@ static void illegalRemoteFinishBody(void *argument)
 
     if (close_case == kIllegalRemoteFinishClientDrain)
     {
-        tunnelCloseFrom(fixture.prev, fixture.client, NULL);
+        tunnelCloseFrom(fixture.prev, fixture.client);
         return;
     }
 
@@ -511,7 +508,7 @@ int main(void)
     caseClientPayloadCloseDrainsCurrentRemoteSafely();
     caseRemoteInitCanCloseProviderClientSafely();
     caseProviderCloseAllowsIndependentRemoteFinish();
-    caseMalformedUdpFinishesClientBeforeRemote();
+    caseMalformedUdpDetachesClientAndRemote();
     caseInactiveAssociationReplyClosesOnlyItsRemote();
     caseOwnerCloseRejectsNextLineDestruction();
 

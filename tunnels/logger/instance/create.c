@@ -146,14 +146,12 @@ tunnel_t *loggertunnelTunnelCreate(node_t *node)
 
     t->fnInitU    = &loggertunnelTunnelUpstreamInit;
     t->fnEstU     = &loggertunnelTunnelUpstreamEst;
-    t->fnFinishU  = &loggertunnelTunnelUpstreamFinish;
     t->fnPayloadU = &loggertunnelTunnelUpstreamPayload;
     t->fnPauseU   = &loggertunnelTunnelUpstreamPause;
     t->fnResumeU  = &loggertunnelTunnelUpstreamResume;
 
     t->fnInitD    = &loggertunnelTunnelDownstreamInit;
     t->fnEstD     = &loggertunnelTunnelDownstreamEst;
-    t->fnFinishD  = &loggertunnelTunnelDownstreamFinish;
     t->fnPayloadD = &loggertunnelTunnelDownstreamPayload;
     t->fnPauseD   = &loggertunnelTunnelDownstreamPause;
     t->fnResumeD  = &loggertunnelTunnelDownstreamResume;

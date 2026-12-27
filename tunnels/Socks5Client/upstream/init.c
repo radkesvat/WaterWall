@@ -12,7 +12,7 @@ void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! socks5clientApplyTargetContext(t, l)))
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     assert(target->proto_tcp != target->proto_udp);

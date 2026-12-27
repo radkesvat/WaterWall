@@ -22,7 +22,7 @@ if(LINUX AND TARGET RtmpClient AND TARGET RtmpServer)
     LIBRARIES RtmpClient RtmpServer rtmp_session ww)
   target_link_options(rtmp_lifecycle_test PRIVATE
     "-Wl,--wrap=abortProgramNow" "-Wl,--wrap=requestProgramShutdown"
-    "-Wl,--wrap=getHRTimeUs"
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAddDeadline"
     "-Wl,--wrap=bufferpoolGetLargeBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolTryGetBestFit"
     "-Wl,--wrap=bufferpoolGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"

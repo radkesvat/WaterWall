@@ -629,13 +629,22 @@ static void testEncodeCase(buffer_pool_t *pool, uint32_t payload_length, bool pr
     sbuf_t      *items[8];
     uint32_t     count = 0;
     require(data_frames <= ARRAY_SIZE(items), "too many test frames");
+    mux_encoding_t plan;
+    require(muxMeasureEncoding(pool, input, prepend_open, &plan) == kMuxEncodeSuccess && plan.slots == data_frames &&
+                sbufGetLength(input) == payload_length && ! output.pending.q.cbuf,
+            "measurement consumed input, changed the deque or miscounted slots");
     if (data_frames == 1)
-        items[0] = muxEncodeDataFrame(pool, input, kTestCid, prepend_open);
+    {
+        items[0] = muxEncodeSingle(pool, input, kTestCid, prepend_open);
+        require(plan.charge == sbufGetQueueCharge(items[0]), "single-frame storage projection was wrong");
+    }
     else
     {
         require(muxEncodeBatch(pool, input, kTestCid, prepend_open, &output, SIZE_MAX) == kMuxEncodeSuccess,
                 "ordinary batch encoding failed");
-        require(bufferqueueGetEntryCount(&output.pending) == data_frames, "ordinary frames were aggregated");
+        require(bufferqueueGetEntryCount(&output.pending) == data_frames &&
+                    bufferqueueGetCharge(&output.pending) == plan.charge,
+                "ordinary batch differed from the readiness projection");
         for (uint32_t i = 0; i < data_frames; ++i)
             items[i] = bufferqueuePopFront(&output.pending);
     }
@@ -666,7 +675,11 @@ static void testEncodingAndOwnership(buffer_pool_t *pool)
     input = sbufCreateWithPadding(1, 0);
     sbufSetLength(input, 1);
     *sbufGetMutablePtr(input) = patternByte(0);
-    encoded                   = muxEncodeDataFrame(pool, input, kTestCid, true);
+    mux_encoding_t plan;
+    require(muxMeasureEncoding(pool, input, true, &plan) == kMuxEncodeSuccess && ! sbufGetHeadroom(input),
+            "measurement consumed short headroom input");
+    encoded = muxEncodeSingle(pool, input, kTestCid, true);
+    require(sbufGetQueueCharge(encoded) == plan.charge, "replacement exceeded its prepared charge");
     frame_view_t first[2];
     require(parseFrames(encoded, first, 2) == 2 && first[0].flags == kMuxFlagOpen,
             "short-headroom input lost its opening header");
@@ -826,10 +839,13 @@ static void testQueueCapacityCharge(buffer_pool_t *pool)
         require(charge == 123, "refused charge changed output");
     splice_stream_t *stream = splicestreamCreate(pool, 0);
     require(splicestreamPush(stream, makePayload(pool, 1)), "arithmetic stream setup failed");
-    charge = 123;
-    require(! muxTryParentReceiveCharge(SIZE_MAX, stream, &charge) && charge == 123 &&
-                muxParentReceiveOverLimit(SIZE_MAX, stream, 0),
+    buffer_budget_t receive;
+    bufferbudgetInit(&receive, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    require(bufferbudgetTryAcquire(&receive, (buffer_budget_cost_t) {.charge = SIZE_MAX}) &&
+                ! bufferbudgetTryAcquire(&receive, (buffer_budget_cost_t) {.charge = splicestreamCharge(stream)}) &&
+                bufferbudgetGetUsage(&receive).charge == SIZE_MAX,
             "combined charge overflow wrapped under unlimited policy");
+    bufferbudgetReleaseCharge(&receive, SIZE_MAX);
     splicestreamDestroy(stream);
 #if WW_HAVE_SPLICE
     sbuf_t    *small    = makeSplicePattern(pool, 32);

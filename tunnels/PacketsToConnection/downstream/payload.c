@@ -57,10 +57,7 @@ static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls,
 {
     struct tcp_pcb *tpcb = ls->tcp_pcb;
 
-    if (tpcb == NULL)
-    {
-        return kPtcWriteReuse;
-    }
+    assert(tpcb != NULL);
 
     if (UNLIKELY(ptcPendingBytesWouldOverflow(ts, ls, buf_len) || ptcPendingEntriesExhausted(ts, ls)))
     {
@@ -122,7 +119,7 @@ static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls,
      * keeps a fast flow from holding one pooled buffer per unacknowledged write.
      */
     sbuf_ack_queue_t_back_mut(&ls->ack_queue)->buf = NULL;
-    if (ls->pending_bytes > ts->max_pending_bytes)
+    if (ls->pending_bytes > ts->max_pending_bytes || ptcPendingEntriesExhausted(ts, ls))
     {
         ls->write_paused = true;
         ptcArmWritePollLocked(ls, tpcb);
@@ -168,9 +165,11 @@ static bool ptcRejectDownstreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls,
 {
     if (ls->kind == kPtcLineKindTcp)
     {
-        if (UNLIKELY(buf_len == 0))
+        if (UNLIKELY(buf_len == 0 || ls->tcp_pcb == NULL))
         {
             lineReuseBuffer(l, buf);
+            if (buf_len != 0)
+                tunnelFailLine(t, l);
             return true;
         }
         return false;
@@ -191,7 +190,7 @@ static bool ptcRejectDownstreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls,
     if (! ptcArmUdpIdleOnOwnerThread(ls))
     {
         lineReuseBuffer(l, buf);
-        ptcCloseLineFromNetwork(t, l);
+        tunnelCloseFrom(t, l);
         return true;
     }
 
@@ -239,19 +238,20 @@ void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  sbuf_ack_queue_t_size(&ls->ack_queue),
                  (unsigned) ts->max_pending_entries);
         }
-        ptcCloseLineOverPendingLimit(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
     if (outcome == kPtcWriteTerminal)
     {
-        ptcCloseLineFromNetwork(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
     if (outcome == kPtcWritePause || outcome == kPtcWriteReuseAndPause)
     {
-        if (! ls->write_pause_sent && ptcNextGateEnter(t))
+        tunnelBlockDownstreamPayload(t, l);
+        if (! ls->write_pause_sent && tunnelCanSend(t, l, true) && ptcNextGateEnter(t))
         {
             ls->write_pause_sent = true;
             tunnelNextUpstreamPause(t, l);

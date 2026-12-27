@@ -9,7 +9,6 @@ void                   httpproxyserverTunnelDestroy(tunnel_t *t, const ww_lifecy
 void                   httpproxyserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void                   httpproxyserverTunnelOnPrepair(tunnel_t *t);
 void httpproxyserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void httpproxyserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                   httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void                   httpproxyserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void                   httpproxyserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

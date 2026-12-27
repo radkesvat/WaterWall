@@ -63,7 +63,7 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 - buffers upstream payload on the original line until one child is validated
 - keeps exactly one validated child and closes the rest
 - closes the original line if no child validates within `5000 ms`
-- closes the original line if any child returns non-handshake bytes before selection
+- retires a child that returns invalid probe data before selection
 
 ### Lifecycle Notes
 
@@ -78,7 +78,8 @@ sends `Est`. Probes never wait for it, and a `FISH!` reply never generates it.
 - once a winner is selected, the independent queued-payload drain preserves FIFO and honors child transport Pause
 
 The upstream application backlog allows 2 MiB of logical bytes and 8 MiB
-of queue charge. Its first retained payload pauses the application source.
+of queue charge. Its first retained payload blocks further uploads at
+this node and pauses the application source. Later input waits in WW.
 The selected child’s transport Pause adds a separate hold. Probes and replies
 can still complete. Reply pressure from the application side takes effect on
 the selected carrier after its handshake.
@@ -87,12 +88,19 @@ The winner drains the FIFO in ordered pieces of up to 1 MiB plus framing.
 It waits for delivery and feedback from each write, including the last one
 before releasing the application source. New input joins the tail. Empty staged TCP buffers consume no entry.
 
-On orderly main Finish, the winner takes the remaining FIFO and releases its
-main-line reference. It drains in order as transport permission allows, then
-receives one Finish. Winner loss, worker shutdown or 30 seconds from main
-Finish ends the drain. Without a validated winner, main Finish cancels setup.
-A malformed candidate reply ends the group. The client unlinks every affected
-candidate before notifying its peers.
+The first eligible candidate whose complete `FISH!` is processed wins.
+A wrong marker, more than 2 MiB of data accompanying it or a closed
+candidate removes only that attempt. Other attempts keep their original
+deadline, readiness signal and queued uploads. A committed winner is
+never replaced.
+
+If the application finishes with accepted uploads but no winner, selection
+continues until the original five-second deadline. Without pending bytes,
+the unselected race ends immediately. The winner takes the remaining queue
+and releases its main-line reference. It drains in order under transport
+pressure, then receives one Finish. The 30-second upload limit starts at
+the original application Finish, including time spent waiting for selection.
+Winner loss, expiry or worker shutdown ends the drain.
 
 ### Finish And Safety Behavior
 

@@ -6,5 +6,5 @@ void muxclientTunnelDownstreamPause(tunnel_t *t, line_t *parent_l)
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
     if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
         return;
-    parent->parent_state->output.transport_paused = true;
+    muxPauseTransport(parent);
 }

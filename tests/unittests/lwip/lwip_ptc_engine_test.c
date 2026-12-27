@@ -42,7 +42,7 @@ typedef struct fixture_s
 } fixture_t;
 typedef struct probe_s
 {
-    unsigned tcp, udp, init, finish, reservations;
+    unsigned tcp, udp, init, finish, aborts, reservations;
     unsigned rewritten_hash_mismatches;
     bool     byte_reserved;
     sbuf_t  *tcp_input[2];
@@ -419,7 +419,7 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
         const wid_t wid     = lineGetWID(line);
         lineReuseBuffer(line, buf);
         queueLengthMatrix(fixture, wid);
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     if (lineGetDestinationAddressContext(line)->proto_tcp)
@@ -438,12 +438,19 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (start_matrix)
         queueLengthMatrix(&fixtures[0], wid);
     if (close)
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
 }
 static void finishedLine(tunnel_t *t, line_t *line)
 {
     (void) t;
     ++probes[lineGetWID(line)].finish;
+}
+static void cleanupService(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    discard t;
+    CHECK(currentThreadOwnsWorker(lineGetWID(line)));
+    if (reason == kLineCleanupAbort)
+        ++probes[lineGetWID(line)].aborts;
 }
 static uint32_t query(tunnel_t *t, line_t *line, const char *label)
 {
@@ -502,7 +509,7 @@ static void finishTimer(wtimer_t *timer)
         CHECK(ownedLineCount(fixtures[0].ptc, wid) == 0);
         CHECK(ptc_udp_flow_map_t_size(&route->udp_flows) == 0 && routeChildCount(route) == 0);
         CHECK(state->drain_count == 0);
-        CHECK(p->finish == 1);
+        CHECK(p->finish == 0 && p->aborts == 1);
         line_t *line  = tunnelchainGetWorkerPacketLine(fixtures[0].chain, wid);
         sbuf_t *stale = packet(line, 17, fake_address, 0, 0, "world", 5);
         selectSourcePort(stale, wid);
@@ -763,6 +770,7 @@ int main(void)
         f->next->fnInitU    = opened;
         f->next->fnPayloadU = payload;
         f->next->fnFinishU  = finishedLine;
+        f->next->onLineCleanup = cleanupService;
         tunnelBind(f->ptc, f->next);
         if (i == 1)
         {
@@ -810,7 +818,8 @@ int main(void)
         CHECK(s->drain_count == 0 && s->drain_bytes == 0);
         ptcTunnelOnStop(fixtures[i].ptc, wwLifecycleProcessShutdown());
     }
-    CHECK(probes[0].finish == 1 && probes[1].finish == 1);
+    for (wid_t i = 0; i < 2; ++i)
+        CHECK(probes[i].finish == 0 && probes[i].aborts == 1);
     CHECK(probes[0].rewritten_hash_mismatches + probes[1].rewritten_hash_mismatches > 0);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestTeardown(getWorker(i)));

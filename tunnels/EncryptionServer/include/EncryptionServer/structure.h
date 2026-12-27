@@ -34,11 +34,10 @@ void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void encryptionserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void encryptionserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void encryptionserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void encryptionserverLinestateInitialize(encryptionserver_lstate_t *ls, buffer_pool_t *pool, bool datagram);
-void encryptionserverLinestateDestroy(tunnel_t *t, line_t *l);
+void encryptionserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void encryptionserverTunnelstateDestroy(encryptionserver_tstate_t *ts);
 

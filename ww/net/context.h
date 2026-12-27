@@ -78,7 +78,7 @@ static inline context_t *contextCreateEst(line_t *const line)
 }
 
 /**
- * @brief Create a finish-event context.
+ * @brief Create a worker packet Finish context. WW orders normal Finish.
  *
  * @param l Target line.
  * @return context_t* Context with `finish` flag set.
@@ -91,7 +91,7 @@ static inline context_t *contextCreateFinish(line_t *const l)
 }
 
 /**
- * @brief Create a finish-event context from an existing context.
+ * @brief Create a worker packet Finish context from a packet context.
  *
  * @param source Source context.
  * @return context_t* Context with `finish` flag set.

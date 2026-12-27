@@ -23,7 +23,7 @@ LISTENER_PORT = 26700
 CARRIER_PORT = 26701
 SERVICE_PORT = 26702
 TIMED_CARRIER_PORT = 26703
-CLOSE_DRAIN_TIMEOUT = 1.0
+CLOSE_DRAIN_TIMEOUT = int(Path("line-close-timeout-ms.txt").read_text()) / 1000
 REQUEST = b"send-then-close"
 BULK_RECEIPT = b"received bulk response"
 BODY = bytes(range(256)) * 65536
@@ -165,7 +165,8 @@ def run_drain_timeout(listener, executor, active):
         ping_acks = 0
         while True:
             now = time.monotonic()
-            if now - started > CLOSE_DRAIN_TIMEOUT + 1.0:
+            # An idle expiry waits for the next one-second maintenance sweep.
+            if now - started > CLOSE_DRAIN_TIMEOUT + 1.5:
                 raise AssertionError("response drain did not close at its fixed deadline")
             if active and now >= next_update:
                 # Both inbound activity and actual response progress must leave the

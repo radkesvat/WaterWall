@@ -47,7 +47,7 @@ static bool g_close_stream_line_on_payload;
 
 static void closeOnPacket(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -93,6 +93,7 @@ static void fixtureSetup(void)
     g_fixture.next->fnResumeU  = closeOnPacket;
     g_fixture.p2s->fnInitU     = packetstostreamTunnelUpstreamInit;
     g_fixture.p2s->fnPayloadD  = packetstostreamTunnelDownstreamPayload;
+    g_fixture.p2s->onLineCleanup = packetstostreamRetireOutputLine;
     g_fixture.p2s->fnFinishD   = packetstostreamTunnelDownstreamFinish;
 
     packetstostream_tstate_t *ts = tunnelGetState(g_fixture.p2s);
@@ -114,7 +115,11 @@ static void fixtureSetup(void)
 
 static void fixtureTeardown(void)
 {
+    wloopBeginQuiesce(getWorkerLoop(0));
+    tunnelDispatchQuiesce(getWorker(0));
     packetstostreamTunnelOnWorkerQuiesce(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
+    workerMessagesCleanupPending(getWorker(0));
+    tunnelDispatchDrain(getWorker(0));
     packetstostreamTunnelOnWorkerStop(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
     twfReleaseObservedLine(g_fixture.stream_line);
     twfChainDestroy(g_fixture.chain);

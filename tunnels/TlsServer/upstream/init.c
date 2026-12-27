@@ -12,7 +12,7 @@ void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -26,7 +26,7 @@ void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
             ls, ts->threadlocal_ssl_contexts[lineGetWID(l)], lineGetBufferPool(l), &ts->record_shaping, ts->verbose))
     {
         LOGE("TlsServer: failed to initialize per-line OpenSSL state");
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
 
@@ -42,14 +42,8 @@ void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
+    /* The protected branch starts only once the final flight has been submitted.
+     * Until then both the fallback decision and service admission belong here. */
     if (ts->verbose)
-    {
-        LOGD("TlsServer: worker %u TLS server line initialized%s",
-             (unsigned int) lineGetWID(l),
-             ts->fallback_tunnel == NULL ? "; forwarding upstream Init" : "; waiting for TLS classification");
-    }
-    if (ts->fallback_tunnel == NULL)
-    {
-        discard tlsserverStartProtectedBranch(t, l, ls);
-    }
+        LOGD("TlsServer: worker %u waiting for TLS negotiation", (unsigned int) lineGetWID(l));
 }

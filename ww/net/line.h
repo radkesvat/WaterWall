@@ -40,6 +40,14 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
         .routing_context.dest_ctx.ip_address.type = IPADDR_TYPE_V4,
     };
 
+    // Install both self-references only after the allocation has its final address.
+    l->default_budget.limits = (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kLineQueueLimit};
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        l->directions[up].budget  = &l->default_budget;
+        l->directions[up].ceiling = SIZE_MAX;
+    }
+
     // Zero is a fresh slot, including on pool reuse.
     memoryZero(l->slot_storage, genericpoolGetItemSize(pools[current]) - offsetof(line_t, slot_storage));
 
@@ -83,8 +91,9 @@ static inline bool lineIsAlive(const line_t *line)
     return line->lifetime_holds != 0 || lineHasParticipants(line);
 }
 
-/* A received Finish or a pending local cleanup still owns an attached
- * slot, but independent work requires an active protocol. */
+/* Pure slot check. An active slot can have a parked Finish and an elapsed
+ * deadline. Use tunnelDispatchAdmitCallback for an independent normal-line
+ * wake and this query to recheck the slot after a callout. */
 static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
 {
     if (line->aborting)
@@ -647,7 +656,7 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
  * @brief Resolve a domain on the line's worker while retaining its allocation.
  *
  * Must be called from line->wid. Submission returns ARES_ECANCELLED if
- * lineCanStartWork(line, t) fails. Completion rechecks that participant and
+ * tunnelDispatchAdmitCallback(line, t) fails. Completion rechecks admission and
  * releases the reference even when skipping the user's callback due to
  * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION.
  *

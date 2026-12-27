@@ -54,6 +54,9 @@ add_waterwall_mux_credit_case(unlimited_parent mux_parent_buffer_limit_roundtrip
 add_waterwall_mux_credit_case(insufficient_budget mux_parent_buffer_limit_roundtrip run_waterwall_case.sh 10 true
   MuxClient child-buffer-limit 1048576 "Credit Mux: infeasible limits")
 
+add_waterwall_mux_credit_case(zero_resume_threshold mux_parent_buffer_limit_roundtrip run_waterwall_case.sh 10 true
+  MuxServer child-buffer-resume-threshold 0 "MuxServer: \"child-buffer-resume-threshold\"")
+
 # The pressure probe requires a private namespace and can apply netem to loopback.
 # Route both registration helpers through add_waterwall_netns_test even in host-serial mode.
 block(SCOPE_FOR VARIABLES)

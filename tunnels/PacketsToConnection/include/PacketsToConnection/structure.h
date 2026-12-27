@@ -381,15 +381,7 @@ void ptcOwnedLineRegister(ptc_lstate_t *ls);
 void ptcOwnedLineUnregister(ptc_lstate_t *ls);
 void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
 void ptcCloseLineForStop(tunnel_t *t, line_t *l);
-void ptcCloseLineFromNetwork(tunnel_t *t, line_t *l);
-void ptcCloseLineFromDownstream(tunnel_t *t, line_t *l);
-/*
- * Sheds a flow whose retained bytes passed `max-pending-bytes`. The PCB is
- * reset rather than drained: the bounded closer exists to deliver bytes a
- * cooperating peer produced, and adopting an over-limit backlog into it would
- * move the same unbounded growth one queue further along.
- */
-void ptcCloseLineOverPendingLimit(tunnel_t *t, line_t *l);
+void ptcCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls);
 void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
 bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);

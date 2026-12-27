@@ -346,8 +346,8 @@ void authenticationclientLinestateDestroy(authenticationclient_lstate_t *ls);
 
 void authenticationclientOpenControlLine(tunnel_t *t);
 void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line);
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local);
-void authenticationclientRecoverControlLine(tunnel_t *t, line_t *l, bool local);
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l);
+void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void authenticationclientUpdateRequestTimer(tunnel_t *t);
 void authenticationclientScheduleSyncProgress(tunnel_t *t);
 bool authenticationclientCloseTimedOutControlLine(tunnel_t *t);

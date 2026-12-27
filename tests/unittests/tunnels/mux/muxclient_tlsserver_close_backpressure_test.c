@@ -21,13 +21,17 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     memoryZero(&fixture, sizeof(fixture));
     fixture.credit = credit;
 
+    mxbSetupEnvironment(&fixture);
     mxbTlsServerCreate(&fixture);
     mxbMuxClientCreate(&fixture);
-    mxbSetupEnvironment(&fixture);
-    mxbStart(&fixture, true, mxbTlsServerInitializeLine);
+    mxbStart(&fixture);
 
+    const unsigned startup_releases = fixture.wire_resumes;
     mxbTlsServerPauseWire(&fixture);
-    mxbRequire(mxbMuxClientChildIsPaused(&fixture),
+    mxbRunContinuations();
+    mxbRequire(fixture.wire_pauses == startup_releases + 1 && fixture.wire_resumes == startup_releases,
+               "TLS wire Pause did not emit exactly one FlowPause");
+    mxbRequire(mxbMuxClientChildIsPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false),
                "real TlsServer wire Pause did not synchronously pause the MuxClient child");
 
     mxbMuxClientFeedParent(&fixture, cause == kMxbTerminalPeerClose);
@@ -78,8 +82,9 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
                    (credit ? fixture.tls_plaintext_bytes < kMxbPlaintextLength
                            : fixture.tls_plaintext_calls < fixture.expected_mux_data_frames),
                "nested TLS shaping Pause did not stop MuxClient during queued DATA");
-    mxbRequire(mxbTlsServerProducerPaused(&fixture) && mxbMuxClientChildIsPaused(&fixture),
-               "TlsServer high-water Pause was not retained by MuxClient");
+    mxbRequire(mxbTlsServerProducerPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false) &&
+                   (credit ? mxbMuxClientChildIsPaused(&fixture) : ! lineTunnelIsAttached(fixture.child, fixture.mux)),
+               "TlsServer shaping pressure did not stop the child");
     mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) > 0, "MuxClient popped a second tranche after nested TLS Pause");
     if (cause == kMxbTerminalPeerClose)
     {
@@ -96,8 +101,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
 
     for (uint32_t attempt = 0; attempt < kMxbMaximumDriveAttempts && lineIsAlive(fixture.child); ++attempt)
     {
-        discard mxbTlsServerForceReadyOutput(&fixture);
-        mxbRunContinuations();
+        mxbReleaseTlsRecords(&fixture);
     }
 
     mxbRequire(! lineIsAlive(fixture.child), "MuxClient/TlsServer did not complete after deterministic output drains");
@@ -123,13 +127,15 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
                    "MuxClient detached accounting survived terminal completion");
     }
     mxbRequirePlaintext(&fixture);
+    mxbRequire(credit || (fixture.wire_resumes == startup_releases && ! fixture.saw_close),
+               "retired Reactive CID sent wire feedback");
     if (credit)
         mxbFinishCredit(&fixture);
 
     twfReleaseObservedLine(fixture.child);
     fixture.child = NULL;
     mxbMuxClientDestroy(&fixture);
-    mxbTlsServerDestroy(&fixture);
+    mxbTlsDestroy(&fixture);
     mxbTeardownEnvironment(&fixture);
 }
 

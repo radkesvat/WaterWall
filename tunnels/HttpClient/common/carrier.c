@@ -2,7 +2,7 @@
 
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts)
 {
-    return ts->start_mode == kHttpClientStartHttp2 || ts->start_mode == kHttpClientStartH2c;
+    return ts->stay_alive && httpclientUsesHttp2(ts);
 }
 
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls)
@@ -53,16 +53,13 @@ static void closeCarrier(tunnel_t *t, line_t *carrier, bool received)
         app->carrier_line = NULL;
     }
 
-    /* A received Finish can supersede a queued sibling close. Retire only
-     * its sender's slot here. The other line keeps its own cleanup. */
-    if (received)
-        httpclientLinestateDestroy(ls);
-    else
-        tunnelCloseFrom(t, carrier, httpclientCleanupLine);
+    h2OutputDetachSource(&ls->h2_output);
+    if (! received)
+        tunnelCloseFrom(t, carrier);
     if (application)
     {
         if (lineCanStartWork(application, t))
-            tunnelCloseFrom(t, application, httpclientCleanupLine);
+            httpclientCloseDetachedApplication(t, application);
         lineUnref(application);
     }
 }
@@ -84,7 +81,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     httpclient_tstate_t *ts     = tunnelGetState(t);
     if (ts->workers[wid].split_stopping)
     {
-        tunnelCloseFrom(t, application, NULL);
+        tunnelCloseFrom(t, application);
         return;
     }
 
@@ -112,19 +109,12 @@ void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     assert(currentThreadOwnsWorker(wid));
     httpclient_tstate_t       *ts       = tunnelGetState(t);
     httpclient_worker_state_t *ws       = &ts->workers[wid];
-    const bool                 graceful = context != NULL && context->close_policy == kWwLifecycleCloseGraceful;
+    discard                    context;
     ws->split_stopping                  = true;
     if (wloopDeferPending(&ws->split_close_deferred))
         discard wloopDeferCancel(getWorkerLoop(wid), &ws->split_close_deferred);
+    /* WW has canceled all continuations. Idle carriers and split wires
+     * still belong to this worker and must not start another drain. */
     while (ws->owned_lines != NULL)
-    {
-        httpclientSplitDrainCloses(ws, graceful);
-        httpclient_lstate_t *ls = ws->owned_lines;
-        if (ls == NULL)
-            break;
-        if (ls->line_role == kHttpClientLineCarrier)
-            httpclientCarrierClose(t, ls->line);
-        else
-            httpclientSplitStop(t, ls->line, graceful);
-    }
+        tunnelFailLine(t, ws->owned_lines->line);
 }

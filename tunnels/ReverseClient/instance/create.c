@@ -17,6 +17,7 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
     t->fnInitU    = &reverseclientTunnelUpstreamInit;
 
     t->fnEstD     = &reverseclientTunnelDownstreamEst;
+    t->onLineCleanup = reverseclientCleanup;
     t->fnFinishD  = &reverseclientTunnelDownstreamFinish;
     t->fnPayloadD = &reverseclientTunnelDownstreamPayload;
     t->fnPauseD   = &reverseclientTunnelDownstreamPause;

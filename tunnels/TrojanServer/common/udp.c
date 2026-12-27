@@ -6,7 +6,9 @@ void trojanserverDetachBackend(tunnel_t *t, trojanserver_lstate_t *remote)
     if (client_l == NULL)
         return;
     trojanserver_lstate_t *client = lineGetState(client_l, t);
-    trojanserver_remote_map_t_erase(&client->udp_remote_lines, remote->remote_key);
+    trojanserver_remote_map_t_iter it = trojanserver_remote_map_t_find(&client->udp_remote_lines, remote->remote_key);
+    if (it.ref && it.ref->second == remote->line)
+        trojanserver_remote_map_t_erase(&client->udp_remote_lines, remote->remote_key);
     remote->client_line = NULL;
     if (remote->next_paused)
     {
@@ -15,15 +17,10 @@ void trojanserverDetachBackend(tunnel_t *t, trojanserver_lstate_t *remote)
     }
     assert(client->pending_udp >= remote->pending_udp);
     client->pending_udp -= remote->pending_udp;
-    if (lineCanStartWork(client_l, t))
-    {
-        /* A selected datagram lost before delivery is a carrier error.
-         * Independent idle loss only removes this backend's contribution. */
-        if (remote->pending_udp != 0)
-            trojanserverCloseLineBidirectional(t, client_l);
-        else
-            trojanserverReconcileSource(t, client);
-    }
+    if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) &&
+        ((client->waiting_for_creator && remote->pending_udp) ||
+         client->prev_pause_sent != (client->paused_remotes != 0)))
+        discard trojanserverScheduleInput(client);
     lineUnref(client_l);
 }
 
@@ -44,7 +41,12 @@ void trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client,
         lineUnref(client->line);
     }
     c_foreach(i, trojanserver_remote_map_t, client->udp_remote_lines)
-        tunnelCloseFrom(t, i.ref->second, trojanserverCleanup);
+    {
+        if (orderly)
+            tunnelCloseFrom(t, i.ref->second);
+        else
+            tunnelFailLine(t, i.ref->second);
+    }
 }
 
 line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, trojanserver_lstate_t *client,
@@ -56,7 +58,7 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserver_remote_key_t lookup  = {.address = *target, .hash = calcHashBytes(client->header, target->consumed)};
     trojanserver_remote_map_t_iter it = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
     if (it.ref != NULL)
-        return lineCanStartWork(it.ref->second, t) ? it.ref->second : NULL;
+        return lineCanStartWork(it.ref->second, t) && tunnelCanSend(t, it.ref->second, true) ? it.ref->second : NULL;
     trojanserver_remote_key_t *key = memoryAllocate(sizeof(*key));
     *key                           = lookup;
     line_t                *line    = lineCreateForTunnel(t, lineGetWID(client_l));
@@ -75,14 +77,18 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     {
         remote->client_line = NULL;
         lineUnref(client_l);
-        tunnelCloseFrom(t, line, trojanserverCleanup);
+        tunnelFailLine(t, line);
         return NULL;
     }
-    /* The creator keeps this line through startup. Reverse Finish waits
-     * for the client frame or parser wake to return. The backend delivery
-     * below checks for a receiver that retired during Init or Pause. */
+    /* Parser turns run on the carrier's protected frame. Init, any
+     * outstanding read pressure and the first body queue on this line. */
     tunnelNextUpstreamInit(t, line);
-    if (client->prev_paused)
+    if (! tunnelCanSend(t, line, true))
+    {
+        tunnelFailLine(t, line);
+        return NULL;
+    }
+    if (client->prev_paused && tunnelCanSend(t, client_l, false))
     {
         remote->next_pause_sent = true;
         tunnelNextUpstreamPause(t, line);
@@ -93,38 +99,18 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
 void trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *remote, sbuf_t *buf)
 {
     line_t *client_l = remote->client_line;
-    if (client_l == NULL)
-    {
-        /* This delivery precedes managed backend close. The dispatcher
-         * still checks its selected receiver and owns the route snapshot.
-         * No reply or failure may follow the detached link. */
-        if (remote->pending_udp == 0)
-            lineReuseBuffer(l, buf);
-        else
-        {
-            --remote->pending_udp;
-            tunnelNextUpstreamPayload(t, l, buf);
-        }
-        return;
-    }
-    trojanserver_lstate_t *client = lineGetState(client_l, t);
-    assert(remote->pending_udp != 0 && client->pending_udp != 0);
+    assert(remote->pending_udp != 0);
     --remote->pending_udp;
-    --client->pending_udp;
-    if (! lineCanStartWork(client_l, t))
+    if (client_l != NULL)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        trojanserver_lstate_t *client = lineGetState(client_l, t);
+        assert(client->pending_udp != 0);
+        --client->pending_udp;
+        if (client->waiting_for_creator && lineCanStartWork(client_l, t))
+            discard trojanserverScheduleInput(client);
     }
-    /* The selected receiver may have refused Init or its initial Pause,
-     * or may retire during the write. Its Finish can still be queued. */
-    if (tunnelNeighborIsAttached(t, l, true))
-    {
-        tunnelNextUpstreamPayload(t, l, buf);
-        if (tunnelNeighborIsAttached(t, l, true))
-            return;
-    }
-    else
-        lineReuseBuffer(l, buf);
-    trojanserverCloseLineBidirectional(t, client_l);
+
+    /* The backend still owes this datagram after an orderly carrier close.
+     * Dispatch recycles it if the destination has already closed. */
+    tunnelNextUpstreamPayload(t, l, buf);
 }

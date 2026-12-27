@@ -33,7 +33,7 @@ typedef struct stripe_worker_fixture_s
     address_context_t expected_source;
     uint8_t           id[16];
     wid_t             target;
-    atomic_uint       inits, ready, finishes, application_finishes, delivered;
+    atomic_uint       inits, ready, finishes, application_aborts, delivered;
     unsigned          representation;
     bool              trailing;
 } stripe_worker_fixture_t;
@@ -87,11 +87,12 @@ static void stripeWorkerApplicationInit(tunnel_t *t, line_t *line)
     atomicAddExplicit(&sw.inits, 1, memory_order_release);
 }
 
-static void stripeWorkerApplicationFinish(tunnel_t *t, line_t *line)
+static void stripeWorkerApplicationCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
+    require(reason == kLineCleanupAbort, "lost lane certified a complete service stream");
     require(t == sw.backend && line == sw.application && lineIsOnCurrentWorker(line),
-            "Stripe application Finish used the wrong line or worker");
-    atomicAddExplicit(&sw.application_finishes, 1, memory_order_release);
+            "Stripe application cleanup used the wrong line or worker");
+    atomicAddExplicit(&sw.application_aborts, 1, memory_order_release);
 }
 
 static void stripeWorkerApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -179,7 +180,7 @@ static void stripeWorkerCloseLane(worker_t *worker, void *arg1, void *arg2, void
     discard arg3;
     line_t *line = sw.lanes[0];
     require(worker->wid == lineGetWID(line), "Stripe lane close ran on the wrong owner");
-    tunnelCloseFrom(sw.transport, line, NULL);
+    tunnelCloseFrom(sw.transport, line);
     atomicAddExplicit(&sw.finishes, 1, memory_order_release);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
@@ -227,7 +228,7 @@ void testConnectionStripeWorkers(void)
                     atomic_init(&sw.inits, 0);
                     atomic_init(&sw.ready, 0);
                     atomic_init(&sw.finishes, 0);
-                    atomic_init(&sw.application_finishes, 0);
+                    atomic_init(&sw.application_aborts, 0);
                     atomic_init(&sw.delivered, 0);
                     sw.target         = target;
                     sw.representation = representation;
@@ -261,7 +262,7 @@ void testConnectionStripeWorkers(void)
                     sw.transport->fnPayloadD      = stripeWorkerTransportPayload;
                     sw.transport->fnFinishD       = stripeWorkerTransportFinish;
                     sw.backend->fnInitU           = stripeWorkerApplicationInit;
-                    sw.backend->fnFinishU         = stripeWorkerApplicationFinish;
+                    sw.backend->onLineCleanup     = stripeWorkerApplicationCleanup;
                     sw.backend->fnPayloadU        = stripeWorkerApplicationPayload;
                     tunnel_t *path[]              = {sw.transport, sw.wrapper, sw.server, sw.backend};
                     sw.chain = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, getWorkersCount());
@@ -278,7 +279,7 @@ void testConnectionStripeWorkers(void)
                     stripeWorkerWait(&sw.delivered, sw.trailing ? 1 : 0);
                     stripeWorkerCall(1 - target, (WorkerMessageCallback) stripeWorkerCloseLane, NULL);
                     stripeWorkerWait(&sw.finishes, 2);
-                    stripeWorkerWait(&sw.application_finishes, 1);
+                    stripeWorkerWait(&sw.application_aborts, 1);
                     stripeWorkerCall(1, (WorkerMessageCallback) stripeWorkerDrain, NULL);
                     stripeWorkerCall(0, (WorkerMessageCallback) stripeWorkerDrain, NULL);
                     stripeWorkerCall(1, (WorkerMessageCallback) pipeQueueBarrier, NULL);

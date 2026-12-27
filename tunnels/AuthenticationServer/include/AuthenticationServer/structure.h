@@ -210,7 +210,7 @@ void authenticationserverTunnelOnStart(tunnel_t *t);
 void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void authenticationserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void authenticationserverReleaseLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void authenticationserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void authenticationserverTunnelUpstreamResume(tunnel_t *t, line_t *l);

@@ -120,8 +120,8 @@ once per incoming KCP packet, so grouping ACKs can delay recovery.
 
 With batching, newly available send capacity can wait until the next update.
 The receiver immediately acknowledges PING and CLOSE, including duplicates.
-It retires the application before acknowledging the first CLOSE. Every valid
-input triggers a flush during ACK-only retention.
+It fixes the drain deadline before acknowledging the first CLOSE. Every
+valid input triggers a flush during ACK-only retention.
 
 ## Usage and troubleshooting
 
@@ -130,7 +130,7 @@ input triggers a flush during ACK-only retention.
 - `KcpServer` is intended to be paired with `KcpClient`.
 - FEC must be enabled on both peers with matching shard settings.
 - The previous node should preserve packet boundaries.
-- Service Init travels upstream after a matching CONFIRM. Each service reports readiness downstream to its carrier.
+- Service Init travels upstream after a matching CONFIRM and local READY admission. Each service reports readiness downstream to its carrier.
 - Worker shutdown cancels timers and drains every owned service/session immediately.
 
 ## Implementation details
@@ -152,7 +152,9 @@ This node expects the previous side of the chain to provide packet-preserving tr
 
 Incoming Init initializes the borrowed UDP carrier only. A HELLO, CHALLENGE,
 CONFIRM, READY exchange with independent 128-bit nonces establishes each session.
-The server submits one service Init after a matching CONFIRM. Each
+After a matching CONFIRM, the server submits READY on the carrier.
+Local acceptance, including queueing, allows one service Init. If the
+server cannot build or submit READY, no service opens. Each
 session owns a distinct service line while its KCP/FEC state survives separately
 from that line.
 
@@ -277,19 +279,28 @@ the session has one fixed negotiated interval D to acknowledge earlier data,
 then enqueue CLOSE once and wait for KCP acknowledgment of CLOSE itself. A flush
 alone never confirms close. Timeout settles sending as unconfirmed.
 
-Peer CLOSE retires the service after preceding inbound bytes, once, and fixes
-any local queued-output drain budget before publishing its KCP ACK. The receive
-state remains available for duplicate CLOSE acknowledgments after application
+Peer CLOSE ends an open service after preceding inbound data. It cancels
+writes still waiting to enter KCP. If the service has already closed, its
+final queued writes still enter KCP before its own CLOSE. In either case
+the driver fixes the drain deadline before acknowledging peer CLOSE.
+Receive state remains available for duplicate CLOSE acknowledgments after application
 EOF. A peer-only responder remains for D after first CLOSE receipt. When our
 CLOSE is acknowledged at A, receive state remains until A + D; a later peer CLOSE
 does not extend it. An expired local sender preserves any earlier peer-ACK
 obligation while suppressing further application/CLOSE PUSH output.
 
 With the default, sending gets at most 30 seconds and ACK-capable state can
-remain for up to 60 seconds from the first closing event. This bounds transport
-receipt, not remote application consumption or persistence. No TCP half-close
-semantics are added. Transport Finish, fatal protocol failure and shutdown abort
-immediately; shutdown never waits for graceful-close deadlines.
+remain for up to 60 seconds from the first closing event. A KCP acknowledgment
+confirms transport receipt. The remote application can still be waiting to
+read or store those bytes. This protocol does not provide TCP half-close.
+
+Carrier Finish stops every KCP session on that carrier immediately. A TCP
+adapter that has seen read EOF can still write data already queued in
+WaterWall if its session received the peer's ordered CLOSE and no outgoing
+service data remains. An outstanding PING is harmless. Missing CLOSE or lost
+outgoing data causes that service to abort. Forced carrier Abort stops all
+attached services. Fatal protocol failure and shutdown abort immediately.
+Shutdown never waits for graceful-close deadlines.
 
 Normal sessions schedule ping and receive expiry from the last valid reception,
 independently of the KCP update interval. Expiry takes precedence if both are
@@ -299,6 +310,15 @@ a carrier, local state is cleared and the UDP owner receives Finish. Closing one
 session preserves a carrier still needed by another.
 
 #### Backpressure behavior
+
+Local KCP pressure stops new service writes at this node. WaterWall
+queues in-flight writes until the backlog falls below the threshold.
+Acknowledgements can reopen that input even while the carrier still
+asks the producer to pause. If a closing application left writes in this
+queue, its read hold can also clear early so ACKs can reach KCP.
+KCP keeps pending replies for a paused reader. When the reader closes,
+KCP discards replies still inside the protocol so ACKs can release the last
+write. Earlier bytes queued at the TCP adapter can still drain.
 
 The server combines each session's local KCP backlog pressure with the shared
 carrier's pressure before notifying that session's next-side service stream.

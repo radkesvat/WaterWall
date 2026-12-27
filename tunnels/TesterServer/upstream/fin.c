@@ -24,8 +24,6 @@ void testerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     {
         failure_reason = "received finish before sending the full response sequence";
     }
-    /* Finish already owns retirement, including an incomplete exchange. */
-    testerserverLinestateDestroy(ls);
     if (failure_reason != NULL)
-        testerserverReportFailure(l, failure_reason);
+        testerserverFail(t, l, failure_reason);
 }

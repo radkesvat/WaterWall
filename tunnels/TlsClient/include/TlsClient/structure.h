@@ -55,6 +55,7 @@ typedef struct tlsclient_lstate_s
     tlsrecordshaping_state_t        shaping_state;
     wtimer_t                       *shaping_output_timer;
     wloop_deferred_t                output_wake;
+    tunnel_feedback_wait_t          direct_ready;
     tlsclient_takeover_phase_t      takeover_phase;
     // Reality binds the visible ClientHello, including when ECH hides a different inner random.
     uint8_t                         outer_client_random[SSL3_RANDOM_SIZE];
@@ -71,6 +72,7 @@ typedef struct tlsclient_lstate_s
     bool shaping_metadata_error;
     bool verbose;
     bool next_paused;
+    bool read_paused;
 } tlsclient_lstate_t;
 
 enum
@@ -134,8 +136,8 @@ void tlsclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tlsclientYieldOutput(tlsclient_lstate_t *ls);
 
-void tlsclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+void tlsclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void tlsclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tlsclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void tlsclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
@@ -160,7 +162,7 @@ bool tlsclientLinestateInitializeWithShaping(tlsclient_lstate_t *ls, SSL_CTX *sc
 void tlsclientLinestateDestroy(tlsclient_lstate_t *ls);
 void tlsclientLinestateRelease(tlsclient_lstate_t *ls);
 bool tlsclientConfigureClientHelloExtensions(SSL *ssl, const uint8_t *alpn_wire, size_t alpn_wire_len);
-void tlsclientCleanup(tunnel_t *t, line_t *l);
+void tlsclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l);
 bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, bool *invalid);
 /* Transfers the entire input to the read BIO, including on refusal. */

@@ -17,10 +17,6 @@ void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     if (should_reconnect)
-    {
         authenticationclientRecordFailure(t, kAuthenticationClientFailureTransportClosed, 0);
-        authenticationclientRecoverControlLine(t, l, false);
-    }
-    else
-        authenticationclientCloseControlLine(t, l, false);
+    discard l;
 }

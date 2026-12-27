@@ -15,6 +15,7 @@ tunnel_t *apiserverTunnelCreate(node_t *node)
         return NULL;
     t->fnInitU             = apiserverUpstreamInit;
     t->fnFinishU           = apiserverUpstreamFinish;
+    t->onLineCleanup       = apiserverCleanup;
     t->fnPayloadU          = apiserverUpstreamPayload;
     t->fnPauseU            = apiserverUpstreamPause;
     t->fnResumeU           = apiserverUpstreamResume;

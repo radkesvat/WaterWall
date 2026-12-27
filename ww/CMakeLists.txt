@@ -166,6 +166,8 @@ add_library(ww STATIC
     net/adapter.c
     net/tunnel.c
     net/tunnel_dispatch.c
+    net/tunnel_queue.c
+    net/tunnel_decision.c
     net/tunnel_diagnostics.c
     net/line.c
     net/chain.c
@@ -1745,6 +1747,8 @@ if(BUILD_TESTING)
         net/adapter.c
         net/tunnel.c
         net/tunnel_dispatch.c
+        net/tunnel_queue.c
+        net/tunnel_decision.c
         net/pipe_tunnel.c
         net/wchecksum.c
         base/quiescence_gate.c

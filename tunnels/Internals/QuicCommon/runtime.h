@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../session_output.h"
 #include "quic_common.h"
 
 enum
@@ -28,6 +29,7 @@ struct quic_context
     tunnel_feedback_wait_t      release_pressure;
     tunnel_feedback_wait_t      resume_carrier;
     tunnel_feedback_wait_t      output_ready;
+    tunnel_feedback_wait_t      reader_gone;
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -55,14 +57,17 @@ static inline size_t quicApplicationEntries(quic_context_t *context)
 quic_context_t *quicGetContext(tunnel_t *t, line_t *l);
 bool            quicEnter(quic_context_t *context);
 void            quicLeave(quic_context_t *context);
+void            quicRetire(quic_context_t *context, bool fail_stream);
 void            quicFail(quic_context_t *context, const char *reason);
-void            quicRetire(quic_context_t *context);
+void            quicPromoteService(quic_context_t *context);
+void            quicStartDrainDeadline(quic_context_t *context, uint64_t elapsed_ms);
 void            quicPeerFinish(quic_context_t *context);
 void            quicReleaseActiveApplication(quic_context_t *context);
 bool            quicFeedCarrierDatagram(quic_context_t *context);
 void            quicForwardApplicationFlow(quic_context_t *context, bool paused);
 void            quicResumeApplication(quic_context_t *context);
 void            quicUpdateApplicationPressure(quic_context_t *context);
+void            quicUpdateReaderWait(quic_context_t *context);
 void            quicPump(quic_context_t *context);
 void            quicWake(void *userdata);
 void            quicCancelWakeups(quic_context_t *context);

@@ -103,7 +103,7 @@ void usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void usercontrollerTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line);
+void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line, line_cleanup_reason_t reason);
 bool usercontrollerResolvePayloadMode(tunnel_t *t, line_t *l, usercontroller_payload_mode_t *mode);
 
 void usercontrollerTunnelstateDestroy(usercontroller_tstate_t *ts);
@@ -131,4 +131,5 @@ static inline usercontroller_lstate_t *usercontrollerGetLineState(tunnel_t *tunn
 }
 
 void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next);
+user_admission_result_t usercontrollerManageOpenLine(tunnel_t *t, line_t *l);
 void usercontrollerFlushAccepted(tunnel_t *t, line_t *l, bool upstream);

@@ -71,7 +71,7 @@ class DatagramRelay:
 
     def __init__(self, *, reply_gate=None):
         self.reply_gate = reply_gate
-        self.first_reply = threading.Event()
+        self.reply_held = threading.Event()
 
     def __enter__(self):
         self.front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -102,12 +102,11 @@ class DatagramRelay:
                     assert peer is not None
                     target = self.back.send if direction == 0 else lambda data: self.front.sendto(data, peer)
                     if self.reply_gate is not None:
-                        if direction == 1:
-                            self.first_reply.set()
-                            if not self.reply_gate.is_set():
-                                assert len(gated) < 32, "handshake gate exceeded its packet bound"
-                                gated.append(payload)
-                                continue
+                        if direction == 1 and not self.reply_gate.is_set():
+                            assert len(gated) < 32, "reply gate exceeded its packet bound"
+                            gated.append(payload)
+                            self.reply_held.set()
+                            continue
                         target(payload)
                         continue
                     self.counts[direction] += 1
@@ -154,7 +153,7 @@ class DatagramRelay:
             if self.reply_gate is None:
                 assert all(self.applied.values()), f"impairment was not exercised: {self.applied}"
             else:
-                assert self.first_reply.is_set(), "server handshake was never gated"
+                assert self.reply_held.is_set(), "server reply was never gated"
 
 
 class StreamRelay:
@@ -162,7 +161,7 @@ class StreamRelay:
 
     def __init__(self, *, reply_gate=None):
         self.reply_gate = reply_gate
-        self.first_reply = threading.Event()
+        self.reply_held = threading.Event()
 
     def __enter__(self):
         self.listener = socket.socket()
@@ -188,8 +187,8 @@ class StreamRelay:
             while not self.stop.is_set():
                 packet = frame()
                 if self.reply_gate is not None:
-                    if direction == 1:
-                        self.first_reply.set()
+                    if direction == 1 and not self.reply_gate.is_set():
+                        self.reply_held.set()
                         while not self.reply_gate.wait(0.01):
                             if self.stop.is_set():
                                 return
@@ -246,7 +245,7 @@ class StreamRelay:
                 assert all(self.fragmented), "stream prefix/body fragmentation was not exercised"
                 assert sum(self.coalesced) > 0, "stream coalescing was not exercised"
             else:
-                assert self.first_reply.is_set(), "server handshake was never gated"
+                assert self.reply_held.is_set(), "server reply was never gated"
 
 
 def roundtrip_nodes(mode, *, relay=False):
@@ -384,7 +383,7 @@ def upload_close(binary, mode):
 
 
 def server_first_close(binary, mode):
-    greeting = b"\0server-first-before-handshake\xff" * 1024
+    greeting = b"\0server-first-stream-and-close\xff" * 1024
     gate = threading.Event()
     relay_context = StreamRelay(reply_gate=gate) if mode == "udp-over-tcp" else DatagramRelay(reply_gate=gate)
     with RunDirectory("waterwall-quic-server-first-close-" + mode + "-") as root:
@@ -396,21 +395,28 @@ def server_first_close(binary, mode):
                     failure=lambda: AssertionError("QUIC runtime exited before server-first connection"))
                 with client:
                     client.settimeout(15)
+                    # The server creates its service only after the handshake
+                    # and stream opening. No application request is needed.
+                    require(relay.reply_held.wait(10), "server did not start its handshake")
+                    require(not select.select([backend], [], [], 0)[0], "service opened before QUIC was ready")
+                    gate.set()
                     with backend.accept()[0] as connection:
                         connection.settimeout(15)
-                        require(relay.first_reply.wait(10), "server did not start its handshake")
+                        # Hold the return path through the service's last write
+                        # and close, so its independent carrier must drain.
+                        relay.reply_held.clear()
+                        gate.clear()
                         connection.sendall(greeting)
-                    # No server handshake flight has reached the client yet. The
-                    # backend has already sent and closed without any client bytes.
+                    require(relay.reply_held.wait(10), "server response was never held")
                     gate.set()
                     if isinstance(relay, StreamRelay):
                         relay.transfer_complete.set()
-                    require(exact(client, len(greeting)) == greeting, "pre-ready service response was lost")
-                    require(client.recv(1) == b"", "missing EOF after pre-ready service close")
+                    require(exact(client, len(greeting)) == greeting, "server-first response was lost")
+                    require(client.recv(1) == b"", "missing EOF after server-first close")
                 if isinstance(relay, DatagramRelay):
                     relay.stop_forwarding()
                 orderly_stop(process)
-    print(f"QUIC server-first close {mode}: service closed before handshake, complete response and EOF passed")
+    print(f"QUIC server-first close {mode}: service closed before delivery, complete response and EOF passed")
 
 
 def direct(binary):

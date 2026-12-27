@@ -68,14 +68,14 @@ static bool realityserverForwardHandoffTail(tunnel_t *t, line_t *l, sbuf_t *reco
     return realityserverForwardToDestination(t, l, record);
 }
 
-/* The protected service may submit Pause from Init. Settle that feedback
- * before releasing the visitor's read hold, including a Pause on the last write. */
+/* Keep any Pause already returning from the protected service effective
+ * when the visitor's hold ends. */
 static void releaseCoverPause(void *userdata)
 {
     realityserver_lstate_t *ls = userdata;
     tunnel_t               *t  = ls->owner;
     line_t                 *l  = ls->line;
-    if (lineCanStartWork(l, t) && ls->frontend_read_paused && ! ls->protected_read_paused)
+    if (ls->frontend_read_paused && ! ls->protected_read_paused && tunnelCanSend(t, l, false))
     {
         ls->frontend_read_paused = false;
         tunnelPrevDownstreamResume(t, l);
@@ -86,22 +86,10 @@ static void realityserverReleaseCoverPause(line_t *l, realityserver_lstate_t *ls
 {
     if (ls->frontend_read_paused && ! ls->protected_read_paused)
     {
-        const bool admitted = tunnelAfterFeedback(l, &ls->cover_resume, releaseCoverPause, ls);
+        const bool admitted =
+            tunnelDecide(ls->owner, l, true, kTunnelDecisionPressure, false, &ls->cover_resume, releaseCoverPause, ls);
         discard    admitted; // Quiescence keeps the hold until line cleanup.
     }
-}
-
-static bool startupStillConnected(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
-{
-    if (! tunnelNeighborIsAttached(t, l, false))
-    {
-        /* Source Finish can wait behind input submitted during Init.
-         * Once the first record is abandoned, no later record can pass
-         * it. Leave cleanup and the backend notification to that Finish. */
-        ls->terminal_closing = true;
-        return false;
-    }
-    return tunnelNeighborIsAttached(t, l, true);
 }
 
 bool realityserverStartProtected(tunnel_t *t, line_t *l)
@@ -116,14 +104,16 @@ bool realityserverStartProtected(tunnel_t *t, line_t *l)
     lineClearPeerWriteShutdown(l);
     ls->protected_init_sent = true;
     tunnelNextUpstreamInit(t, l);
-    if (! startupStillConnected(t, l, ls))
+    if (! tunnelCanSend(t, l, true))
         return false;
 
-    if (ls->pending_protected_pause)
+    /* A frontend that already sent Finish relinquished replies and its
+     * read hold. Earlier authenticated records still belong to the service. */
+    if (ls->pending_protected_pause && tunnelCanSend(t, l, false))
     {
         ls->pending_protected_pause = false;
         tunnelNextUpstreamPause(t, l);
-        if (! startupStillConnected(t, l, ls))
+        if (! tunnelCanSend(t, l, true))
             return false;
     }
     realityserverReleaseCoverPause(l, ls);

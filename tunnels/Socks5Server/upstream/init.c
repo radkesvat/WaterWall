@@ -21,7 +21,7 @@ void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         if (addresscontextSelectTransport(destination, transport) == 0)
         {
             tunnelLogTransportRefusal(t, destination, transport);
-            tunnelCloseFrom(t, l, NULL);
+            tunnelCloseFrom(t, l);
             return;
         }
         addresscontextSetTransportOffer(destination, transport);

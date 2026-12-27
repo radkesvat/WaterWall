@@ -10,6 +10,7 @@ void muxclientSyncChildSource(tunnel_t *t, muxclient_lstate_t *child);
 
 typedef struct muxclient_worker_state_s
 {
+    mux_reactive_worker_t reactive;
     muxclient_lstate_t   *owned_parents;
     line_t               *unsatisfied_line;
     local_idle_table_t   *keepalive_table;
@@ -78,6 +79,7 @@ void     muxclientAcknowledgePong(muxclient_parent_state_t *state);
 uint64_t muxclientUnansweredPingMS(const muxclient_tstate_t *ts, const muxclient_parent_state_t *state, uint64_t now);
 void     muxclientRetireUnresponsiveParent(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t **slot);
 
+void muxclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
@@ -92,8 +94,7 @@ void muxclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
-void muxclientLinestateDestroy(muxclient_lstate_t *ls);
-void                 muxclientReleaseChild(tunnel_t *t, line_t *child_l);
+void    muxclientLinestateDestroy(muxclient_lstate_t *ls);
 bool    muxclientCheckConnectionIsExhausted(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void    muxclientForgetParentSelection(muxclient_tstate_t *ts, wid_t wid, line_t *parent_l);
 /* Only from child Init, so a new carrier's Init waits for the child to join. */
@@ -106,27 +107,7 @@ void    muxclientScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t *parent_l,
                                            muxclient_lstate_t *parent_ls);
 
-/**
- * Unlink a child of a live parent and settle the application line. Reactive Mux
- * submits the owed Close, preceded by Open if necessary. Credit Mux leaves
- * staged data and terminal markers with the independent wire session.
- *
- * Use managed close only for local retirement. A received Finish already
- * owns the borrowed slot and must never be reflected. The unlinked child
- * may still be awaiting retirement. Do not access its state afterwards.
- * Retain and revalidate the parent if continuing.
- */
-void muxclientCloseChildKeepParent(tunnel_t *t, muxclient_tstate_t *ts, line_t *parent_l, muxclient_lstate_t *parent_ls,
-                                   muxclient_lstate_t *child_ls, bool notify_child_prev);
-void muxclientReconcileOpeningPause(tunnel_t *t, muxclient_lstate_t *child);
-bool muxclientDeferOpenChildInput(tunnel_t *t, muxclient_lstate_t *child);
 void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
-void muxclientReactiveResumeInput(tunnel_t *t, muxclient_lstate_t *child);
-bool muxclientAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *child_ls);
-void muxclientFinalizeDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls);
-void muxclientAbortDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls, bool notify_child_prev);
-/* Cancel any queued notification and settle an unlinked child. */
-void muxclientFinishPendingChild(tunnel_t *t, muxclient_lstate_t *child_ls, bool notify_child_prev);
 void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_next);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
@@ -134,6 +115,3 @@ void muxclientUnregisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void muxclientDrainParentOutput(tunnel_t *t, line_t *parent_l);
-
-/* Complete deferred producer permission after Init/Est; caller holds the child. */
-void muxclientChildSourceStarted(void *userdata);

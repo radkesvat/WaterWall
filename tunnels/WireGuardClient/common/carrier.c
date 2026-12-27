@@ -18,10 +18,12 @@ void wireguardclientWaitForCarrier(wireguardclient_tstate_t *state)
     if (tunnelFeedbackPending(&state->feedback))
         return;
     line_t    *line = state->carrier;
+    if (! line || ! tunnelCanSend(state->tunnel, line, true))
+        return;
+    const tunnel_decision_kind_t kind =
+        tunnelNeighborPayloadBlocked(state->tunnel, line, true) ? kTunnelDecisionWritable : kTunnelDecisionDelivery;
     const bool waiting =
-        tunnelNeighborPayloadBlocked(state->tunnel, line, true)
-            ? tunnelAfterNeighborGateClears(state->tunnel, line, true, &state->feedback, afterCarrierFeedback, state)
-            : tunnelAfterPayload(line, true, &state->feedback, afterCarrierFeedback, state);
+        tunnelDecide(state->tunnel, line, true, kind, false, &state->feedback, afterCarrierFeedback, state);
     discard    waiting;
 }
 
@@ -33,7 +35,7 @@ static bool settleCarrier(wireguardclient_tstate_t *state)
 {
     line_t *line = state->carrier;
     if (line == NULL || tunnelFeedbackPending(&state->feedback) || ! atomicLoad(&state->dispatch.open) ||
-        ! lineCanStartWork(line, state->tunnel))
+        ! lineCanStartWork(line, state->tunnel) || ! tunnelCanSend(state->tunnel, line, true))
         return false;
     if (! tunnelDispatchCanStartBatch(line) || tunnelPayloadPending(line, true) ||
         tunnelNeighborPayloadBlocked(state->tunnel, line, true))
@@ -55,7 +57,7 @@ bool wireguardclientReadyForData(wireguardclient_tstate_t *state)
 bool wireguardclientCarrierWritable(wireguardclient_tstate_t *state)
 {
     if (state->carrier == NULL || state->paused || ! atomicLoad(&state->dispatch.open) ||
-        ! lineCanStartWork(state->carrier, state->tunnel))
+        ! lineCanStartWork(state->carrier, state->tunnel) || ! tunnelCanSend(state->tunnel, state->carrier, true))
         return false;
     const wireguardclient_carrier_phase_t *phase = lineGetState(state->carrier, state->tunnel);
     return *phase == kCarrierOpen;

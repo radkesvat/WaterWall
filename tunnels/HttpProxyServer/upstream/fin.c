@@ -2,5 +2,5 @@
 
 void httpproxyserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
-    hpsCleanupClient(t, l);
+    hpsFinish(lineGetState(l, t), kHpsUpstream);
 }

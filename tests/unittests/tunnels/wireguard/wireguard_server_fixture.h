@@ -196,8 +196,9 @@ static void wgAdapterPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
     twfRequire(f->client_count < kWgFixtureQueue, "server output queue overflow");
     f->to_client[f->client_count++] = packet;
 }
-static void wgAdapterFinish(tunnel_t *t, line_t *line)
+static void wgAdapterCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
+    discard              reason;
     discard              t;
     wg_server_fixture_t *f   = wg_fixture;
     const wid_t          wid = lineGetWID(line);
@@ -313,7 +314,7 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
     f->adapter_node.instance     = f->adapter;
     f->sink_node.instance        = f->sink;
     f->adapter->fnPayloadD       = wgAdapterPayload;
-    f->adapter->fnFinishD        = wgAdapterFinish;
+    f->adapter->onLineCleanup    = wgAdapterCleanup;
     f->adapter->fnEstD           = wgAdapterEst;
     f->sink->fnInitU             = wgSinkInit;
     f->sink->fnPayloadU          = wgSinkPayload;

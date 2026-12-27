@@ -10,7 +10,7 @@ void obfuscatorclientEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         LOGW("ObfuscatorClient: closing connection: encoded aggregate allocation geometry refused (input_bytes=%zu)",
              incoming_bytes);
-        tunnelCloseFrom(t, l, obfuscatorclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     }
     tunnelNextUpstreamPayload(t, l, out);
@@ -32,11 +32,11 @@ void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     case kObfuscatorDecodeInvalid:
         LOGW("ObfuscatorClient: closing connection: invalid TLS-like record type or version");
-        tunnelCloseFrom(t, l, obfuscatorclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     case kObfuscatorDecodeStorageRefused:
         LOGW("ObfuscatorClient: closing connection: incomplete record allocation geometry refused");
-        tunnelCloseFrom(t, l, obfuscatorclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     case kObfuscatorDecodeOverflow:
         LOGW("ObfuscatorClient: closing connection: receive retention limit exceeded "
@@ -44,7 +44,7 @@ void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
              retained_bytes,
              incoming_bytes,
              (unsigned) kObfuscatorMaxBufferedStreamBytes);
-        tunnelCloseFrom(t, l, obfuscatorclientLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     }
 }

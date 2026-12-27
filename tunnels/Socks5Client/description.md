@@ -264,10 +264,14 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
 - `DownstreamEst` forwards transport readiness in order, independently of negotiation. Direct TCP forwards repeated
   notifications and the UDP control line maps readiness once to its application.
 - `DownstreamPayload` consumes method, auth, and command replies from the proxy.
-- direct TCP pauses the source at Init. The dispatcher holds uploads within its per-direction
-  2 MiB payload and 8 MiB storage limits until the command succeeds and the transport permits replay.
-- new transport pressure stops the next upload. The source resumes after the final write's
-  feedback and both holds clear. Source close sends ready bytes first and cancels a blocked suffix.
+- Direct TCP pauses the source at Init. WaterWall holds uploads until the command succeeds
+  and the transport permits replay. By default both directions and control records share
+  8 MiB of queued storage including capacity and overhead.
+- A delivered Pause stops further uploads. The source resumes once the client's backlog
+  drains and the last write's feedback and both holds clear. Source Finish waits behind
+  earlier uploads, subject to the line's closing deadline.
+- While negotiating, keep reading SOCKS replies even if the application has paused downloads.
+  Forward the remaining hold after command success only for a connected application.
 - once negotiation and replay settle, the client releases protocol state and forwards transparently until Finish.
 - handshake failure requests managed close on the initialized participants
 - in UDP mode, upstream payload is wrapped in a SOCKS5 UDP request header and sent through the UDP relay line

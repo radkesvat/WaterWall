@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 
@@ -24,16 +25,9 @@ size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
     return 4;
 }
 
-static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
+static bool sendNghttp2OutboundFrames(httpclient_lstate_t *ls)
 {
     if (UNLIKELY(! httpclientCanSendUpstream(ls)))
-    {
-        return false;
-    }
-
-    buffer_pool_t *pool      = lineGetBufferPool(l);
-    uint32_t       max_chunk = bufferpoolGetLargeBufferSize(pool);
-    if (max_chunk == 0)
     {
         return false;
     }
@@ -47,12 +41,10 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
     unsigned frames  = 0;
     while (true)
     {
-        if (! httpclientCloseDrainAllowed(ls))
+        if (! httpclientCloseDrainAllowed(ls) || ! h2OutputCheck(&ls->h2_output, ls->next_paused, written, frames))
             return false;
         if (ls->h2_output.waiting)
             return true;
-        if (ls->next_paused || httpOutputShouldYield(l, true, written, frames))
-            return h2OutputWait(&ls->h2_output, l, true, ls->next_paused, httpclientResumeHttp2, ls);
         const uint8_t *data = NULL;
         nghttp2_ssize  len  = nghttp2_session_mem_send2(ls->session, &data);
 
@@ -84,61 +76,33 @@ static bool sendNghttp2OutboundFrames(tunnel_t *t, line_t *l, httpclient_lstate_
 
         written += (size_t) len;
         ++frames;
-        uint32_t       rem = (uint32_t) len;
-        const uint8_t *ptr = data;
-        while (rem > 0)
-        {
-            uint32_t chunk = min(rem, max_chunk);
-            sbuf_t  *buf   = httpDataBuffer(pool, chunk);
-
-            sbufSetLength(buf, chunk);
-            sbufWriteLarge(buf, ptr, chunk);
-
-            tunnelNextUpstreamPayload(t, l, buf);
-
-            ptr += chunk;
-            rem -= chunk;
-        }
+        if (! h2OutputSend(&ls->h2_output, data, (size_t) len))
+            return false;
     }
 
-    /* nghttp2 finishes a GOAWAY after the last accepted stream settles. */
-    return ! ls->h2_stream_failed &&
-           (! ls->prev_finished || nghttp2_session_want_read(ls->session) || nghttp2_session_want_write(ls->session));
+    if (ls->h2_stream_failed)
+        return false;
+    if (! ls->prev_finished || nghttp2_session_want_read(ls->session) || nghttp2_session_want_write(ls->session))
+        return true;
+    /* A graceful GOAWAY can leave no further session work exactly as
+     * the last accepted upload completes. Let its owner settle the
+     * terminal handoff before closing an otherwise idle carrier. */
+    return ls->h2_end_stream_emitted && ls->response_complete &&
+           (ls->line_role == kHttpClientLineDirect || closeDrainIsActive(&ls->detached_upload));
 }
 
-static void releaseHttp2Source(void *userdata)
+bool httpclientRefreshSource(httpclient_lstate_t *ls)
 {
-    httpclient_lstate_t *ls = userdata;
-    tunnel_t            *t  = ls->tunnel;
-    if (! lineCanStartWork(ls->line, t) || ls->prev_finished || ! ls->application_line ||
-        ! lineCanStartWork(ls->application_line, t) || ! h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
-        return;
-    ls->h2_source_paused = false;
-    if (! ls->next_paused)
-        tunnelPrevDownstreamResume(t, ls->application_line);
+    httpclientUpdateRead(ls);
+    line_t *source = httpclientDownstreamTargetLine(ls, ls->line);
+    return h2OutputUpdateSource(&ls->h2_output, &ls->h2_data, source, ls->next_paused);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    /* The carrier frame or the separate application owns this send. No
-     * second mem_send2 can invalidate a span during a wire handoff. */
-    if (! sendNghttp2OutboundFrames(t, l, ls))
-        return false;
-    if (ls->line_role != kHttpClientLineCarrier || ls->prev_finished)
+    if (ls->next_finished || ! tunnelCanSend(t, l, true))
         return true;
-    if (! ls->h2_source_paused && h2DataShouldPauseSource(&ls->h2_data))
-    {
-        ls->h2_source_paused = true;
-        if (! ls->next_paused)
-            tunnelPrevDownstreamPause(t, ls->application_line);
-    }
-    else if (ls->h2_source_paused && h2DataCanReleaseSource(&ls->h2_data, &ls->h2_output))
-    {
-        /* WINDOW_UPDATE can queue the writes that create transport
-         * pressure. Keep the provider's hold until those writes settle. */
-        return tunnelAfterLinkedFeedback(l, ls->application_line, &ls->h2_resume, releaseHttp2Source, ls);
-    }
-    return true;
+    return sendNghttp2OutboundFrames(ls) && httpclientRefreshSource(ls);
 }
 
 void httpclientResumeHttp2(void *userdata)
@@ -146,7 +110,8 @@ void httpclientResumeHttp2(void *userdata)
     httpclient_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
     line_t              *l  = ls->line;
-    if (! lineCanStartWork(l, t))
+    // The writer decision admits the wire. A linked upload still depends on the application.
+    if (ls->application_line && ! tunnelDispatchAdmitCallback(ls->application_line, t))
         return;
     ls->h2_output.waiting = false;
     if (! sendNghttp2Outbound(t, l, ls))
@@ -188,8 +153,14 @@ static sbuf_t *httpclientCollectHttp2Startup(line_t *l, httpclient_lstate_t *ls)
 
 static bool httpclientSendHttp2Startup(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *startup)
 {
-    tunnelNextUpstreamPayload(t, l, startup);
-    return sendNghttp2Outbound(t, l, ls);
+    /* A late 101 can start h2c on an already detached upload before
+     * the owner's timer callback runs. The preface is wire output too. */
+    if (! httpclientCloseDrainAllowed(ls))
+    {
+        lineReuseBuffer(l, startup);
+        return false;
+    }
+    return h2OutputSendBuffer(&ls->h2_output, startup) && sendNghttp2Outbound(t, l, ls);
 }
 
 static h2_data_result_t httpclientSubmitNextHttp2Data(httpclient_lstate_t *ls)
@@ -283,10 +254,10 @@ static int httpclientOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
         return 0;
     }
 
-    /* A detached upload still needs to see a peer Close, even in the same
-     * delivery as CONNECT success. Discard its decoded body at handoff. */
+    /* Local END_STREAM ends only our writes. Keep decoding WebSocket
+     * frames until peer Close and discard detached bodies at handoff. */
     const httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
-    if (ls->websocket_close_received || (ls->prev_finished && (! ts->websocket_enabled || ls->websocket_close_sent)))
+    if (ls->websocket_close_received || (ls->prev_finished && ! ts->websocket_enabled))
         return 0;
 
     buffer_pool_t *pool      = lineGetBufferPool(ls->line);
@@ -333,8 +304,7 @@ static int httpclientOnFrameRecvCallback(nghttp2_session *session, const nghttp2
 
     if (frame->hd.type == NGHTTP2_GOAWAY && frame->goaway.error_code != NGHTTP2_NO_ERROR)
     {
-        httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
-        ls->h2_error_goaway     = ts->stay_alive;
+        ls->h2_error_goaway = true;
     }
 
     if (isResponseHeaderBlock(ls, frame))

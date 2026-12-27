@@ -8,6 +8,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 #include "wendian.h"
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
@@ -122,11 +123,6 @@ bool authenticationserverUserJsonWireGuardAllowedIpsValid(const cJSON *user_json
     return userWireGuardAllowedIpsStringValid(item->valuestring);
 }
 
-static void authenticationserverReleaseLine(tunnel_t *t, line_t *l)
-{
-    authenticationserverLinestateDestroy(lineGetState(l, t));
-}
-
 void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason)
 {
     // Reasons contain only local diagnostic text and measured scalars, never peer text or credentials.
@@ -136,7 +132,7 @@ void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_
          bufferstreamGetLength(&ls->read_stream),
          bufferstreamGetCharge(&ls->read_stream));
 
-    tunnelCloseFrom(t, l, authenticationserverReleaseLine);
+    tunnelCloseFrom(t, l);
 }
 
 /* A reversed handoff can still be queued after the caller returns. Keep
@@ -156,6 +152,8 @@ static void settleResponse(authenticationserver_lstate_t *ls)
     }
 }
 
+static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh);
+
 static void responseWake(void *userdata)
 {
     authenticationserver_lstate_t *ls   = userdata;
@@ -163,7 +161,15 @@ static void responseWake(void *userdata)
     tunnel_t                      *t    = ls->response_tunnel;
     /* The owner cancels this wake before clearing the slot. Reverse
      * Finish waits until the whole wake returns. */
-    discard authenticationserverFlushResponses(t, line, ls);
+    if (lineCanStartWork(line, t))
+        discard drainResponses(t, line, ls, false);
+}
+
+static void responseDeferred(void *userdata)
+{
+    authenticationserver_lstate_t *ls = userdata;
+    if (tunnelDispatchAdmitCallback(ls->response_line, ls->response_tunnel))
+        discard drainResponses(ls->response_tunnel, ls->response_line, ls, false);
 }
 
 static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
@@ -172,9 +178,14 @@ static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lst
         return true;
     ls->response_line   = l;
     ls->response_tunnel = t;
-    if (tunnelPayloadPending(l, false) && ! tunnelDispatchHasRunnableEntries(l)
-            ? tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls)
-            : wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseWake, ls))
+    bool admitted;
+    if (tunnelPayloadPending(l, false))
+        admitted = tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls);
+    else if (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))
+        admitted = tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->response_delivery, responseWake, ls);
+    else
+        admitted = wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseDeferred, ls);
+    if (admitted)
         return true;
     authenticationserverCloseLine(t, l, ls, "could not resume response delivery");
     return false;
@@ -194,13 +205,14 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
         if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
         /* A new response may submit one chunk in the request's turn.
-         * Resume and subsequent chunks require a fresh feedback boundary. */
-        if (tunnelPayloadPending(l, false) || (! fresh && ! tunnelDispatchCanStartBatch(l)))
+         * A silent gate can hold later chunks with no outstanding event. */
+        if (tunnelPayloadPending(l, false))
             return waitForResponseTurn(t, l, ls);
         settleResponse(ls);
         if (ls->response_paused || (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0))
             return true;
-        if (remaining_chunks == 0)
+        if (remaining_chunks == 0 ||
+            (! fresh && (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))))
             return waitForResponseTurn(t, l, ls);
         --remaining_chunks;
         fresh = false;
@@ -252,6 +264,11 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
 
 bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
+    /* A Resume can be followed by another Pause or close in this batch.
+     * Yield once, then wait on delivery and the exact writer dependencies. */
+    if (! ls->response_draining && ! tunnelDispatchCanStartBatch(l) &&
+        (ls->active_response_cost.budget || bufferqueueGetEntryCount(&ls->response_queue)))
+        return waitForResponseTurn(t, l, ls);
     return drainResponses(t, l, ls, false);
 }
 

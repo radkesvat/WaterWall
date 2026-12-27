@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
 void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
@@ -40,7 +41,8 @@ static void replayStartup(void *userdata)
     halfduplexserver_lstate_t *ls   = userdata;
     tunnel_t                  *t    = ls->ingress_tunnel;
     line_t                    *main = ls->main_line;
-    if (! lineCanStartWork(main, t) || ls->state != kCsService)
+    if (! tunnelDispatchAdmitCallback(main, t) || ls->state != kCsService ||
+        (ls->upload_line && ! tunnelDispatchAdmitCallback(ls->upload_line, ls->upload_tunnel)))
         return;
     // Only the service receives feedback from these writes. Its reverse
     // callbacks and any upload handoff wait for this owner wake to return.
@@ -54,9 +56,9 @@ static void replayStartup(void *userdata)
             halfduplexserverCloseGroup(t, main, NULL, "service close drain deadline ended");
             break;
         }
-        // A service write can queue pressure here, more input on the
-        // upload, or a terminal event on either linked transport.
-        if (tunnelPayloadPending(main, true))
+        // Settle the service handoff and any pressure it returned before
+        // another write or releasing the upload source.
+        if (tunnelDeliveryPending(main, true))
         {
             if (draining && ! closeDrainArm(&ls->close_drain, getCurrentWorkerLoop()))
             {
@@ -67,25 +69,33 @@ static void replayStartup(void *userdata)
             discard    waiting;
             return;
         }
-        line_t *companion = NULL;
-        if (! draining && ls->upload_line != NULL && tunnelDispatchHasRunnableEntries(ls->upload_line))
-            companion = ls->upload_line;
-        else if (! draining && ls->download_line != NULL && tunnelDispatchHasRunnableEntries(ls->download_line))
-            companion = ls->download_line;
-        if (companion != NULL || tunnelDispatchHasRunnableEntries(main))
-        {
-            const bool waiting = tunnelAfterLinkedFeedback(main, companion, &ls->startup_feedback, replayStartup, ls);
-            discard    waiting; // Worker Stop owns the service if quiescence refuses.
-            return;
-        }
         if (ls->startup_initial == NULL && bufferqueueGetEntryCount(&ls->startup_pending) == 0)
         {
+            // Init may have submitted an upload still waiting at the
+            // ingress. Its first retained delivery will wake this service.
+            if (! draining && ! ls->source_paused &&
+                tunnelReceiverPayloadPending(ls->upload_tunnel, ls->upload_line, true))
+                return;
             ls->startup_active = false;
             bufferbudgetAssertEmpty(&ls->startup_budget);
             if (draining)
                 halfduplexserverCloseGroup(t, main, NULL, NULL);
             else if (! ls->next_paused && ls->source_paused)
             {
+                tunnelUnblockUpstreamPayload(ls->upload_tunnel, ls->upload_line);
+                if (tunnelReceiverPayloadPending(ls->upload_tunnel, ls->upload_line, true))
+                {
+                    const bool waiting = tunnelDecide(ls->upload_tunnel,
+                                                      ls->upload_line,
+                                                      true,
+                                                      kTunnelDecisionInputDrained,
+                                                      false,
+                                                      &ls->startup_feedback,
+                                                      replayStartup,
+                                                      ls);
+                    discard    waiting;
+                    return;
+                }
                 ls->source_paused = false;
                 tunnelPrevDownstreamResume(ls->upload_tunnel, ls->upload_line);
             }
@@ -105,9 +115,9 @@ static void replayStartup(void *userdata)
 
         sbuf_t *buf;
         if (ls->startup_initial != NULL)
-            buf = tunnelTakeStreamPiece(main, true, &ls->startup_initial);
+            buf = tunnelTakeStreamPiece(main, &ls->startup_initial);
         else if (draining || bufferqueueGetLength(&ls->startup_pending) > kTunnelPayloadHandoffBytes)
-            buf = tunnelPopStreamPiece(main, true, &ls->startup_pending);
+            buf = tunnelPopStreamPiece(main, &ls->startup_pending);
         else
         {
             buf = takeStartupTail(ls);
@@ -116,7 +126,11 @@ static void replayStartup(void *userdata)
             ls->startup_active = false;
         }
         bytes += sbufGetLength(buf);
-        tunnelNextUpstreamPayload(t, main, buf);
+        if (tunnelSubmitPayload(t, main, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+        {
+            halfduplexserverCloseGroup(t, main, NULL, "service upload refused");
+            return;
+        }
     }
 }
 

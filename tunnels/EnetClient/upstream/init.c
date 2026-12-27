@@ -4,7 +4,7 @@ void enetclientTunnelUpstreamInit(tunnel_t *t, line_t *application)
 {
     if (! enetEndpointPrepareInit(t, application))
     {
-        tunnelCloseFrom(t, application, NULL);
+        tunnelCloseFrom(t, application);
         return;
     }
 
@@ -38,7 +38,7 @@ void enetclientTunnelUpstreamInit(tunnel_t *t, line_t *application)
     if (! enetEndpointStartClient(t, application, carrier))
     {
         /* No association was published and no outward callback ran. */
-        tunnelCloseFrom(t, carrier, NULL);
-        tunnelCloseFrom(t, application, NULL);
+        tunnelCloseFrom(t, carrier);
+        tunnelCloseFrom(t, application);
     }
 }

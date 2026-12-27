@@ -116,23 +116,15 @@ The default TCP pending budget is 2 MiB, matching lwIP's send capacity. This is
 a per-flow limit, not a preallocation; the shared lwIP pools can impose pressure
 before an individual flow reaches that limit.
 
-`Pause` is advisory between tunnels, so it cannot be the only bound on retained memory: the next tunnel may already
-have a payload callback queued, may race the pause, or may simply ignore it. The admission bound is therefore
-`P + L`, where `P = max-pending-bytes` and `L` is delivery headroom selected by
-the [RAM profile](../../core/readme.md#ram-profile). It covers input already
-delivered before Pause takes effect. With the default 2 MiB budget, the combined
-limit is 4 MiB in S1 and 18 MiB in L2.
-Each acknowledgement record charges its original payload length until fully
-acknowledged, covering queued and outstanding writes. Production stays paused
-while this charge exceeds `P`, even after the write queue becomes empty; Resume
-waits for sufficient acknowledgement progress. Admission is checked
-before either queue takes ownership. A payload that would pass this bound is dropped, the
-flow's TCP connection is reset rather than drained, and the line is closed toward the next tunnel. UDP retains
-nothing downstream, so the limit does not apply to it.
-
-One TCP flow may also retain at most 1,024 ACK/pause records, independently of the byte limit. This is an internal
-allocation-safety cap, not a JSON setting: it bounds record overhead for streams split into tiny callbacks. Reaching
-the next entry resets and closes only that TCP flow. It does not affect UDP flows.
+The TCP admission bound is `P + L`, where `P = max-pending-bytes` and
+`L` is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
+With the default 2 MiB budget, the combined limit is 4 MiB in S1 and
+18 MiB in L2. Each acknowledgement record charges the original payload
+length until fully acknowledged. One TCP flow can retain at most 1,024
+records. The bridge blocks further input and sends Pause while the charge
+exceeds `P`, all records are in use or a write has an unsent suffix.
+Later deliveries wait at the bridge input. An individual write that
+cannot fit the admission bound aborts that TCP flow. UDP is unaffected.
 
 `fake-dns` object fields:
 
@@ -507,10 +499,9 @@ Important internal rules:
   or lwIP input. Reassembled packets follow ordinary buffer ownership; no per-buffer
   fragment settlement claim is needed
 - every generated TCP/UDP line stays on its worker's owner list until cleanup unlinks it.
-  `onWorkerStop` initiates managed close. Cleanup detaches PCB, route-map, callback,
-  feedback and UDP-idle producers. The dispatcher sends teardown `Finish` only to a
-  participating next side and releases the creator reference after the last participant.
-  Configuration Stop waits for all worker drains, including local drain at worker shutdown
+  `onWorkerStop` aborts remaining normal lines without sending Finish.
+  Cleanup detaches PCB callbacks, route entries, retries, credit updates
+  and idle timers. The dispatcher releases each creator reference.
 - Stop explicitly detaches every owned per-flow UDP PCB, wildcard UDP PCB, and TCP listener before removing its netif.
   WaterWall's lwIP patch treats that as a raw-owner precondition and rejects `netif_remove()` if either raw owner is
   still present; it never silently frees a pointer the tunnel could still retain. A failed conversion from a full TCP
@@ -522,17 +513,13 @@ The internally created TCP/UDP lines are normal connection lines. They are separ
 
 ### Finish / Close Behavior
 
-When the network side closes a flow:
-
-- a connected TCP PCB moves to an instance-owned closer, even when the application queue is empty
-- the closer copies only the suffix `tcp_write()` has not accepted; bytes already copied into lwIP are never duplicated
-- receive credit is returned, peer data is consumed, and a TX-only `tcp_shutdown()` sends FIN after every accepted byte
-- this tunnel uses `tunnelCloseFrom()` to retire its own state. The dispatcher
-  sends `Finish` toward participating upstream nodes
-
-A downstream `Finish` from the next tunnel transfers a connected TCP PCB to
-the same graceful closer and retires the local state. No event goes back to
-the sender. In both paths, the dispatcher releases the creator reference.
+A clean peer FIN keeps earlier receives ahead of the service's Finish.
+The worker waits for previously accepted writes to reach this bridge.
+It can then hand off the PCB and only the bytes lwIP has yet to accept.
+The independent closer returns outstanding receive credit and sends TCP
+FIN after all accepted bytes. A Finish from the service uses the same
+handoff without sending a reply. Reset, terminal write failure and refusal
+of required output abort only this flow. The packet line remains live.
 
 The closer has monotonic delivering, FIN-pending, and closing phases. Delivery and peer-close deadlines are bounded at
 30 and 60 seconds, and one instance may retain at most 4096 closers and 16 MiB of copied suffixes. Allocation, capacity,
@@ -549,9 +536,9 @@ The shared packet line is not destroyed by these flow closes. It remains alive u
 TCP backpressure is integrated with Waterwall:
 
 - on `ERR_MEM` the bridge tries smaller writes and queues any remaining downstream bytes in order
-- upstream is paused with `tunnelNextUpstreamPause()`
-- lwIP sent callbacks flush the queue, and `tcp_poll` supplies bounded progress when the first write accepted nothing
-- upstream receives one `Resume` when the send window and queue have room after feedback
+- the bridge blocks its downstream input before asking the service to pause
+- an ACK or poll wakes the writer. Replay can block again without a duplicate Pause
+- an open service receives one Resume after retained input and write pressure clear
 - acknowledgement records keep their totals and remaining-byte arithmetic at 32 bits, so one stream buffer may exceed
   65535 bytes even though each individual lwIP sent callback reports a 16-bit count. Empty TCP buffers are consumed
   without entering the write or acknowledgement queues

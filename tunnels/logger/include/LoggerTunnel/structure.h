@@ -44,14 +44,12 @@ void                   loggertunnelTunnelOnStop(tunnel_t *t, const ww_lifecycle_
 
 void loggertunnelTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void loggertunnelTunnelUpstreamEst(tunnel_t *t, line_t *l);
-void loggertunnelTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void loggertunnelTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void loggertunnelTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void loggertunnelTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void loggertunnelTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void loggertunnelTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void loggertunnelTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void loggertunnelTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void loggertunnelTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void loggertunnelTunnelDownstreamResume(tunnel_t *t, line_t *l);

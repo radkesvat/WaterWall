@@ -4,49 +4,55 @@
  * These queries never submit work or grant permission to use a slot. */
 #include "line_types.h"
 
-/* Only entries in this line's worker FIFO count as runnable. Input held
- * at a blocked receiver waits separately. CanStartBatch also
- * requires a live line, open dispatch and no active traversal or FIFO drive.
+/* Only eligible events and close actions count as runnable. CanStartBatch also
+ * requires a live line, open dispatch and no active flow traversal.
+ * A scoped decision or retained callback can start a batch on its own line.
  * The producer still checks its own slot, resources and pressure. */
 bool tunnelDispatchHasRunnableEntries(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
 
-/* A released FIFO still holds independent writers. A received Finish can
- * append fitting final bytes behind ready work until the receiver reblocks. */
+/* Check gates and waiting handoffs through transparent relays up to the
+ * first consumer. PressurePending checks reactions on the selected path. */
 bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream);
+bool tunnelPressurePending(tunnel_t *self, line_t *line, bool upstream);
 
-/* Pending includes empty buffers. The receiver query covers only the
- * input parked at that receiver. */
+/* Pending includes all queued Payloads, even runnable and empty buffers. */
 bool tunnelPayloadPending(const line_t *line, bool upstream);
 bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream);
 
 /* Runnable work in either direction or a queued payload in the selected
- * direction, including one parked outside the worker FIFO. */
+ * direction, including one parked behind a closed gate. */
 static inline bool tunnelDeliveryPending(const line_t *line, bool upstream)
 {
     return tunnelDispatchHasRunnableEntries(line) || tunnelPayloadPending(line, upstream);
 }
 
-/* Check the same backlog that tunnelAfterLinkedPayload waits for. Include
- * only runnable work on the source, as its parked input can depend on this
- * producer. A reader without a destination checks source feedback alone. */
+/* Include only runnable work on the source. Its parked input can depend
+ * on the very handoff that this producer is completing. */
 static inline bool tunnelLinkedDeliveryPending(const line_t *source, const line_t *destination, bool upstream)
 {
-    return tunnelDispatchHasRunnableEntries(source) ||
-           (destination != NULL && tunnelDeliveryPending(destination, upstream));
+    return tunnelDispatchHasRunnableEntries(source) || tunnelDeliveryPending(destination, upstream);
 }
 
 typedef void (*TunnelFeedbackFn)(void *userdata);
 
-/* All waits include runnable feedback. Public runnable-only decisions
- * are ordered on the primary line. Delivery waits run independently. */
+/* Each continuation waits only for its own condition. Ready asks for an
+ * independent turn. Init protects a concrete dependency on queued setup.
+ * Producer, Pressure, Writable and reader checks use the outgoing DATA
+ * direction. An input check uses the direction at entry. */
 typedef enum
 {
-    kFeedbackRunnable,
-    kFeedbackPayload,
-    kFeedbackReceiverPayload,
-    kFeedbackNeighborGate
-} tunnel_feedback_kind_t;
+    kTunnelDecisionReady,
+    kTunnelDecisionInputDrained,
+    kTunnelDecisionPressure,
+    kTunnelDecisionWritable,
+    kTunnelDecisionInit,
+    kTunnelDecisionProducer,
+    kTunnelDecisionDelivery,
+    kTunnelDecisionOutputSealed,    // This slot's own edge has closed.
+    kTunnelDecisionStreamReaderGone, // A stream relay can still be attached after its reader leaves.
+    kTunnelDecisionDeliveryOrParked  // Observe a gate before waiting for delivery to finish.
+} tunnel_decision_kind_t;
 
 /* Zero-initialize in stable owner storage. Cancel before clearing or moving
  * it. The worker holds each allocation. Recheck slot and association on
@@ -55,48 +61,63 @@ typedef enum
  * Quiescence unlinks without calling run. The owner still owes cleanup. */
 typedef struct tunnel_feedback_wait_s
 {
-    struct list_node       node; // In later_decisions, feedback_waiters or feedback_ready.
+    struct list_node       node; // Parked on one dependency or ready on the owner worker.
+    struct list_node       inventory;
+    struct list_node       owner_link;
     line_t                *line, *companion;
     tunnel_t              *receiver;
     TunnelFeedbackFn       run;
     void                  *userdata;
-    tunnel_feedback_kind_t kind;
+    tunnel_decision_kind_t kind;
     bool                   upstream;
-    bool                   first_decision; // Only this wait can advance the primary line's ordered decisions.
+    bool                   drain;
+    size_t                 max_pending; // Directional record limit for a producer feeding another line.
 } tunnel_feedback_wait_t;
 
-/* Ordered decisions wait for the current root and runnable feedback on
- * both lines. Only the primary line orders the decisions themselves. */
-WW_MUST_USE bool tunnelAfterLinkedFeedback(line_t *line, line_t *companion, tunnel_feedback_wait_t *item,
-                                           TunnelFeedbackFn run, void *userdata);
+/* Specify drain only for this exact close operation's continuations.
+ * The owner slot and deadline are checked anew at callback entry. */
+WW_MUST_USE bool tunnelDecide(tunnel_t *self, line_t *line, bool upstream, tunnel_decision_kind_t kind, bool drain,
+                              tunnel_feedback_wait_t *item, TunnelFeedbackFn run, void *userdata);
 
-WW_MUST_USE static inline bool tunnelAfterFeedback(line_t *line, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
-                                                   void *userdata)
+/* A one-shot external wake, registered on the owner worker. Cancel
+ * before releasing token storage. A late source needs an independent
+ * lifetime through notification, including when WW has revoked entry. */
+typedef struct tunnel_drain_s
 {
-    return tunnelAfterLinkedFeedback(line, NULL, item, run, userdata);
-}
+    struct list_node node;
+    line_t          *line;
+    tunnel_t        *owner;
+} tunnel_drain_t;
 
-/* Delivery waits are independent of ordered decisions so a blocked sender
- * cannot delay its release. Wait for all handoffs in this direction plus
- * runnable feedback on the line. */
+WW_MUST_USE bool tunnelRetainDrain(tunnel_t *self, line_t *line, tunnel_drain_t *token);
+bool             tunnelRunDrain(tunnel_drain_t *token, TunnelFeedbackFn run, void *userdata);
+void             tunnelCancelDrain(tunnel_drain_t *token);
+
+/* A fresh owner-worker turn outside any slot, e.g. for a multi-line pump.
+ * The caller owns cancellation. This does not wait for queued events. */
+WW_MUST_USE bool tunnelContinue(line_t *line, tunnel_feedback_wait_t *item, TunnelFeedbackFn run, void *userdata);
+
+/* Resume a scoped parser when its destination is below the batch limits
+ * and at or below low water. Recheck the association before using it. */
+WW_MUST_USE bool tunnelContinueProducer(tunnel_t *owner, line_t *source, line_t *target, bool upstream,
+                                        size_t max_pending, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
+                                        void *userdata);
+
+/* For a delivery obligation, wait for all handoffs in this direction
+ * plus runnable reactions on the line. */
 WW_MUST_USE bool tunnelAfterPayload(line_t *line, bool upstream, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
                                     void *userdata);
 
-/* Resume after the destination handoff and both lines' feedback.
- * With no destination, register an ordered source decision with
- * tunnelAfterFeedback instead. */
+/* Resume after the destination handoff and both lines' reactions. */
 WW_MUST_USE bool tunnelAfterLinkedPayload(line_t *source, line_t *destination, bool upstream,
                                           tunnel_feedback_wait_t *item, TunnelFeedbackFn run, void *userdata);
 
-/* Wait for this receiver's parked input and the line's runnable feedback.
- * Other receivers on the line may need this decision to release them. */
-WW_MUST_USE bool tunnelAfterReceiverPayload(tunnel_t *self, line_t *line, bool upstream, tunnel_feedback_wait_t *item,
-                                            TunnelFeedbackFn run, void *userdata);
-
-/* Wait for the selected neighbor's input gate to open and drain, plus
- * runnable work on the line. An empty gate can open without new input. */
-WW_MUST_USE bool tunnelAfterNeighborGateClears(tunnel_t *self, line_t *line, bool upstream,
-                                               tunnel_feedback_wait_t *item, TunnelFeedbackFn run, void *userdata);
+/* Tie a surviving input cursor to its source slot while a different
+ * line drains. A slot in deferred Finish needs an explicit drain wake.
+ * The owner revalidates the association and destination on entry. */
+WW_MUST_USE bool tunnelAfterLinkedPayloadFor(tunnel_t *owner, line_t *source, line_t *destination, bool upstream,
+                                             bool drain, tunnel_feedback_wait_t *item, TunnelFeedbackFn run,
+                                             void *userdata);
 
 void tunnelCancelFeedback(tunnel_feedback_wait_t *item);
 

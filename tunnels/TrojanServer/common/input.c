@@ -27,7 +27,7 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     {
         if (! ls->credential_accepted)
             return trojanserverStartFallback(t, l, ls);
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     const trojanserver_tstate_t *ts = tunnelGetState(t);
@@ -47,7 +47,7 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     uint8_t command = ls->header[kTrojanCommandOffset];
     if (! ((command == kTrojanCmdConnect && ts->allow_connect) || (command == kTrojanCmdUdpAssociate && ts->allow_udp)))
     {
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     socks_address_t              target;
@@ -60,7 +60,7 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         ! memoryEqual(ls->header + header_length - kTrojanCrlfLen, "\r\n", kTrojanCrlfLen) ||
         (command == kTrojanCmdConnect && target.port == 0))
     {
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     if (! ts->no_auth)
@@ -81,13 +81,15 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         ! bufferreaderMoveToQueue(&ls->reader, &ls->pending_up, false) ||
         ! bufferqueueTryAttachBudget(&ls->pending_up, &ls->output_budget))
     {
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     ls->branch           = kTrojanServerBranchTrojan;
     ls->phase            = kTrojanServerPhaseTcpConnecting;
     ls->next_initialized = true;
     tunnelNextUpstreamInit(t, l);
+    if (ls->prev_paused && ! tunnelCanSend(t, l, false))
+        ls->prev_paused = false;
     if (ls->prev_paused)
         trojanserverSetPrevPaused(t, l, true);
     return true;
@@ -102,9 +104,9 @@ static sbuf_t *trojanserverExtractBody(trojanserver_lstate_t *ls)
 
 /* False stops the parser after local close. A partial input remains
  * charged and waits for another carrier delivery. */
-bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, line_t **selected)
+bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool *consumed)
 {
-    *selected = NULL;
+    *consumed = false;
     if (! ls->frame_ready)
     {
         const socks_address_result_t parsed = trojanReadUdpHeader(&ls->reader, &ls->body_length);
@@ -112,7 +114,7 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, li
             return true;
         if (parsed == kSocksAddressInvalid)
         {
-            trojanserverCloseLineBidirectional(t, l);
+            tunnelCloseFrom(t, l);
             return false;
         }
         ls->frame_ready = true;
@@ -121,7 +123,7 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, li
     {
         if (bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))
             return true;
-        trojanserverCloseLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return false;
     }
     /* Cache only the wire address until a complete body is available.
@@ -131,20 +133,20 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, li
     assert(decoded == kSocksAddressComplete);
     discard decoded;
     line_t *remote = trojanserverGetOrCreateUdpRemoteLine(t, l, ls, &target);
-    if (UNLIKELY(remote == NULL))
+    sbuf_t *body   = trojanserverExtractBody(ls);
+    *consumed      = true;
+    if (! remote)
     {
-        trojanserverCloseLineBidirectional(t, l);
-        return false;
+        /* Do not assign a sealed key's datagram to a future replacement. */
+        lineReuseBuffer(l, body);
+        return true;
     }
-
-    sbuf_t *body = trojanserverExtractBody(ls);
     ls->phase    = kTrojanServerPhaseUdpEstablished;
     ++ls->pending_udp;
     trojanserver_lstate_t *destination = lineGetState(remote, t);
     ++destination->pending_udp;
     /* The backend creator observes actual peer admission on its own
      * line. Init and any remembered pressure precede this handoff. */
-    *selected = remote;
     tunnelUpstreamPayload(t, remote, body);
     return true;
 }

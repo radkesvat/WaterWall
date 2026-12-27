@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 void vmessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -14,7 +15,7 @@ void vmessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     line_t               *next     = udp ? ls->carrier_line : l;
-    if (udp && ! lineCanStartWork(next, t))
+    if (udp && ! tunnelDispatchAdmitCallback(next, t))
     {
         lineReuseBuffer(l, buf);
         return;

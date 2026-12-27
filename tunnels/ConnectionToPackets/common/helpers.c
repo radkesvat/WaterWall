@@ -178,7 +178,7 @@ void ctpDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
 
         // The registry holds an allocation while another close can retire the borrower.
         if (lineCanStartWork(line, t))
-            ctpCloseLineTowardPrevWithoutDrain(t, line);
+            tunnelFailLine(t, line);
         /* Release the terminal registry's preallocated handoff reference. */
         lineUnref(line);
     }
@@ -309,7 +309,8 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
     }
 
     // Bytes the application already handed over are still owed to the peer.
-    discard ctpFlushPendingLocked(ls);
+    if (ctpFlushPendingLocked(ls) == kCtpFlushTerminal)
+        return ctpTcpAbortFlowLocked(t, ls);
 
     /*
      * What the send window would not take stays in the queue, and the line is
@@ -378,7 +379,7 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
     return false;
 }
 
-static void ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
+static bool ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
 {
     if (ls->engine != NULL)
     {
@@ -386,67 +387,64 @@ static void ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
         const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
         assert(entered);
         discard entered;
-        discard ctpDetachFlowLocked(t, ls, graceful);
+        const bool aborted = ctpDetachFlowLocked(t, ls, graceful);
         wwLwipEngineLeave(ls->engine, previous);
+        return aborted;
     }
+    return false;
 }
 
-void ctpReleaseCarrier(tunnel_t *t, line_t *l)
+void ctpFinishCarrier(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
-    ctpDetachCarrier(t, ls, true);
-    ctpLinestateDestroy(ls);
-}
-
-static void ctpResetCarrier(tunnel_t *t, line_t *l)
-{
-    ctp_lstate_t *ls = lineGetState(l, t);
-    ctpDetachCarrier(t, ls, false);
-    ctpLinestateDestroy(ls);
-}
-
-static void ctpCloseLineTowardPrevInternal(tunnel_t *t, line_t *l, bool graceful)
-{
-    if (! ctpPrevGateEnter(t))
-    {
-        // A source can stop after its borrower. Detach the network side
-        // now and leave this slot, its queue and its hold for source Finish.
-        ctp_lstate_t *ls = lineGetState(l, t);
-        ctpDetachCarrier(t, ls, false);
-        ctpCancelConnectDeadline(ls);
+    if (ls->kind != kCtpLineKindTcp || l->aborting)
         return;
-    }
-    tunnelCloseFrom(t, l, graceful ? ctpReleaseCarrier : ctpResetCarrier);
-    ctpPrevGateLeave(t);
+    if ((ls->tcp_pcb == NULL && bufferqueueGetEntryCount(&ls->pending_queue)) || ctpDetachCarrier(t, ls, true))
+        tunnelFailLine(t, l);
 }
 
-void ctpCloseLineTowardPrev(tunnel_t *t, line_t *l)
+void ctpCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
-    ctpCloseLineTowardPrevInternal(t, l, true);
+    discard       reason;
+    ctp_lstate_t *ls = lineGetState(l, t);
+    // A successful stream handoff already transferred the PCB and registry.
+    if (ls->kind == kCtpLineKindUdp || ls->tcp_pcb != NULL || ls->flow_registered)
+        discard ctpDetachCarrier(t, ls, false);
+    ctpLinestateDestroy(ls);
 }
 
-/*
- * An admission failure, not an application close. The graceful path flushes the
- * queue and then moves whatever lwIP would not take into an instance-owned
- * closer, which has its own 16 MiB budget - so draining rejected input would let
- * bytes that failed the per-flow limit reach the peer anyway, and would make the
- * limit bound nothing. Reset instead, and report the close to the owning
- * previous side exactly as any other network-originated close does.
- */
 void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
 {
-    ctpCloseLineTowardPrevInternal(t, l, false);
+    ctp_lstate_t *ls = lineGetState(l, t);
+    // The resolver can still hold an upload behind this dial's Init.
+    if (ls->kind == kCtpLineKindTcp && (tunnelPayloadPending(l, true) || bufferqueueGetEntryCount(&ls->pending_queue)))
+    {
+        tunnelFailLine(t, l);
+        return;
+    }
+    // A rejected Init with no required upload can report ordinary refusal.
+    if (ctpPrevGateEnter(t))
+    {
+        tunnelCloseFrom(t, l);
+        ctpPrevGateLeave(t);
+    }
+    else
+    {
+        discard ctpDetachCarrier(t, ls, false);
+        ctpCancelConnectDeadline(ls);
+    }
 }
 
 void ctpCloseLineTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
-    if (wwLwipBridgeBeginFinish(&ls->feedback_credit))
+    if (! ls->tcp_pcb || ! ctpPrevGateEnter(t))
     {
-        ctpAwaitFeedback(ls);
+        tunnelFailLine(t, l);
         return;
     }
-    ctpCloseLineTowardPrev(t, l);
+    wwLwipBridgePeerFinished(&ls->feedback_credit, t, l, true, ctpResumeWriteTask);
+    ctpPrevGateLeave(t);
 }
 
 /*
@@ -473,9 +471,7 @@ static void ctpConnectDeadlineTimerCallback(wtimer_t *timer)
 
     ls->connect_timer = NULL;
 
-    // Not gated on stopping: this is a close path, and prev still owns a
-    // borrowed line it needs to be told about.
-    if (! ls->connected && lineCanStartWork(l, t))
+    if (! ls->connected && tunnelDispatchAdmitCallback(l, t))
     {
         LOGD("ConnectionToPackets: active TCP open timed out before the handshake completed");
 
@@ -495,7 +491,7 @@ static void ctpConnectDeadlineTimerCallback(wtimer_t *timer)
         }
         wwLwipEngineLeave(ls->engine, previous);
 
-        ctpCloseLineTowardPrev(t, l);
+        tunnelFailLine(t, l);
     }
 
     lineUnref(l);
@@ -546,13 +542,7 @@ static void ctpSettleFeedback(void *userdata)
 {
     ctp_lstate_t  *ls                 = userdata;
     tunnel_t      *t                  = ls->tunnel;
-    if (wwLwipBridgeContinueReceive(&ls->feedback_credit,
-                                    ls->tunnel,
-                                    ls->line,
-                                    false,
-                                    ls->read_paused,
-                                    ctpDeliverPayloadTask,
-                                    ctpCloseLineTask))
+    if (wwLwipBridgeContinueReceive(&ls->feedback_credit, ls->tunnel, ls->line, ls->read_paused, ctpDeliverPayloadTask))
         return;
     const uint32_t received           = ls->feedback_credit.pending;
     ls->feedback_credit.pending       = 0;
@@ -588,7 +578,7 @@ static void ctpResumeWriter(void *userdata)
     ctp_lstate_t *ls = userdata;
     tunnel_t     *t  = ls->tunnel;
     if (ls->tcp_pcb != NULL && ! ctpTunnelIsStopping(t) && ! ls->write_blocked && ls->write_paused &&
-        ctpPrevGateEnter(t))
+        tunnelCanSend(t, ls->line, false) && ctpPrevGateEnter(t))
     {
         ls->write_paused = false;
         tunnelPrevDownstreamResume(t, ls->line);
@@ -598,7 +588,8 @@ static void ctpResumeWriter(void *userdata)
 
 void ctpAwaitFeedback(ctp_lstate_t *ls)
 {
-    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, false, ls->read_paused_len, ctpSettleFeedback, ls);
+    wwLwipBridgeAwaitFeedback(
+        &ls->feedback_credit, ls->tunnel, ls->line, false, ls->read_paused_len, ctpSettleFeedback, ls);
 }
 
 static void ctpDeliverHeldDatagram(void *userdata)
@@ -617,10 +608,11 @@ static void ctpDeliverHeldDatagram(void *userdata)
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
+    assert(ls->tunnel == t && ls->line == l);
 
     // A task admitted before the stop request can meet a closed delivery
     // gate. Keep the borrowed slot available for the source's Finish.
-    if (ls->tunnel == NULL || ctpTunnelIsStopping(t))
+    if (ctpTunnelIsStopping(t))
     {
         lineReuseBuffer(l, buf);
         return;
@@ -649,16 +641,18 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (lineCanStartWork(l, t))
             ctpAwaitFeedback(ls);
     }
-    else if (! udpIngressDefer(&ls->udp_ingress, l, false, buf, ctpDeliverHeldDatagram, ls))
-        tunnelPrevDownstreamPayload(t, l, buf);
+    else
+        udpIngressReceive(
+            &ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
     ctpPrevGateLeave(t);
 }
 
 void ctpEstablishedTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
+    assert(ls->tunnel == t && ls->line == l);
 
-    if (ls->tunnel == NULL || ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
+    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
     {
         return;
     }
@@ -684,7 +678,7 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
 
     if (UNLIKELY(flushed == kCtpFlushTerminal))
     {
-        ctpCloseLineTowardPrev(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
@@ -696,17 +690,14 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
     tunnelPrevDownstreamEst(t, l);
     ctpPrevGateLeave(t);
     // The task keeps the allocation. A direct Finish clears the association.
-    ctpApplyWriteBackpressure(t, l);
+    if (lineCanStartWork(l, t))
+        ctpApplyWriteBackpressure(t, l);
 }
 
 void ctpResumeWriteTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->tunnel == NULL)
-    {
-        return;
-    }
+    assert(ls->tunnel == t && ls->line == l);
 
     /*
      * This task *is* the queued retry, so the slot it was holding is free again
@@ -743,43 +734,42 @@ void ctpResumeWriteTask(tunnel_t *t, line_t *l)
 
     if (UNLIKELY(flushed == kCtpFlushTerminal))
     {
-        /* Nothing will ever take these bytes; report the close toward prev once. */
-        ctpCloseLineTowardPrev(t, l);
+        tunnelFailLine(t, l);
         return;
     }
 
     ctpApplyWriteBackpressure(t, l);
 }
 
-/*
- * Publish Pause immediately. A release must wait until queued replies
- * have had their opportunity to consume the new send capacity.
- */
+/* Give uploads already queued here the recovered send capacity first.
+ * A reply accepted during Est may consume it and renew the block. */
 void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->tunnel == NULL || ctpTunnelIsStopping(t))
+    if (ctpTunnelIsStopping(t))
     {
         return;
     }
 
-    if (ls->write_blocked && ! ls->write_paused)
+    if (ls->write_blocked)
     {
-        ls->write_paused = true;
-        if (ctpPrevGateEnter(t))
+        tunnelBlockUpstreamPayload(t, l);
+        if (! ls->write_paused && tunnelCanSend(t, l, false) && ctpPrevGateEnter(t))
         {
+            ls->write_paused = true;
             tunnelPrevDownstreamPause(t, l);
             ctpPrevGateLeave(t);
         }
         return;
     }
-
-    if (! ls->write_blocked && ls->write_paused)
+    if (tunnelInputBlocked(t, l, true))
+        tunnelUnblockUpstreamPayload(t, l);
+    if (lineCanStartWork(l, t) && ls->write_paused && tunnelCanSend(t, l, false))
     {
-        // An Est reply can fill the window again before a pending Resume.
-        const bool waiting = tunnelAfterFeedback(l, &ls->feedback_credit.writer, ctpResumeWriter, ls);
-        discard    waiting;
+        const bool waiting = tunnelDecide(
+            t, l, true, kTunnelDecisionInputDrained, false, &ls->feedback_credit.writer, ctpResumeWriter, ls);
+        discard waiting;
     }
 }
 

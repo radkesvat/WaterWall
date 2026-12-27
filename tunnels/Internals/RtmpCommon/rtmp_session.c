@@ -391,7 +391,9 @@ static bool receiveCarrier(rtmp_session_t *session, bool *progress)
 bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress)
 {
     session->receive_only = true;
-    return receiveCarrier(session, progress);
+    if (! receiveCarrier(session, progress))
+        return false;
+    return sessionCheck(session, *progress || ! wwRtmpEngineHasIncompleteData(session->engine));
 }
 
 bool rtmpSessionEncodeNext(rtmp_session_t *session, uint32_t elapsed_ms)
@@ -423,6 +425,11 @@ bool rtmpSessionIsActive(const rtmp_session_t *session)
 bool rtmpSessionPeerClosed(const rtmp_session_t *session)
 {
     return session->phase == kPeerClosed;
+}
+
+void rtmpSessionDiscardDecoded(rtmp_session_t *session)
+{
+    queueDestroy(&session->decoded);
 }
 
 bool rtmpSessionHasTxTail(const rtmp_session_t *session)

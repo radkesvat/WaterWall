@@ -116,7 +116,8 @@ static void fixtureSetup(testerserver_fixture_t *fixture, bool packet_mode, bool
     ts->split_payload_burst   = 1;
 
     fixture->tester->fnInitU    = testerserverTunnelUpstreamInit;
-    fixture->tester->fnFinishU  = testerserverTunnelUpstreamFinish;
+    fixture->tester->onLineCleanup = testerserverCleanup;
+    fixture->tester->fnFinishU     = testerserverTunnelUpstreamFinish;
     fixture->tester->fnPayloadU = testerserverTunnelUpstreamPayload;
     fixture->tester->fnPayloadD = testerserverTunnelDownstreamPayload;
     tunnel_chain_t *chain =
@@ -193,7 +194,7 @@ static void caseIncompleteFinishDestroysLineState(void)
     testerserver_fixture_t fixture;
     fixtureSetup(&fixture, false, false);
 
-    tunnelCloseFrom(fixture.prev, fixture.line, NULL);
+    tunnelCloseFrom(fixture.prev, fixture.line);
 
     tosRequireAcceptedRequest(1);
     requireTesterStateDestroyed(&fixture);
@@ -563,10 +564,10 @@ static void caseBorrowedDelayedSplitRefusalFinishesOwner(void)
 static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
     twfPrevPayload(owner, line, buf);
-    tunnelCloseFrom(owner, line, NULL);
+    tunnelCloseFrom(owner, line);
 }
 
-static void caseDefaultStreamResponseTurns(bool blocked)
+static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
 {
     twfSetCase("TesterServer yields between ordinary response buffers even without a Pause");
     testerserver_borrowed_fixture_t f;
@@ -575,22 +576,34 @@ static void caseDefaultStreamResponseTurns(bool blocked)
     submitRequestChunk(f.owner, f.tester, f.line, 0);
     submitRequestChunk(f.owner, f.tester, f.line, 1);
     if (blocked)
-    {
         tunnelBlockDownstreamPayload(f.owner, f.line);
-        for (unsigned i = 0; i < 3; ++i)
-            discard wloopProcessEvents(f.env.loops[0], 0);
-        testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
-        twfRequire(! f.trace.prev_payload && ls->response_tx_index == 1 && tunnelFeedbackPending(&ls->feedback),
-                   "blocked reply ran ahead of the first handoff");
-        tunnelUnblockDownstreamPayload(f.owner, f.line);
-    }
+    testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
     for (unsigned i = 1; i <= 2; ++i)
     {
-        if (! blocked || i != 1)
-            discard wloopProcessEvents(f.env.loops[0], 0);
-        twfRequireEqualU32(f.trace.prev_payload, i, "expected one response buffer per turn");
+        discard wloopProcessEvents(f.env.loops[0], 0);
+        if (blocked)
+            twfRequire(! f.trace.prev_payload && ls->response_tx_index == i &&
+                           lineQueuedPayloadCount(f.line, false) == i,
+                       "response did not reserve one queued buffer per turn");
+        else
+            twfRequireEqualU32(f.trace.prev_payload, i, "expected one response buffer per turn");
     }
-    tunnelCloseFrom(f.owner, f.line, NULL);
+    if (blocked)
+    {
+        twfRequire(ls->response_sent && ! ls->response_send_scheduled, "last queued response left a live sender");
+        if (abort_line)
+        {
+            tunnelFailLine(f.owner, f.line);
+            tosRequireAcceptedRequest(1);
+            twfRequire(! lineIsAlive(f.line) && ! f.trace.prev_finish, "Abort left the line alive or emitted Finish");
+            twfRequireLineStateZeroed(f.line, f.tester, "Abort retained TesterServer sender state");
+            borrowedFixtureTeardown(&f);
+            return;
+        }
+        tunnelUnblockDownstreamPayload(f.owner, f.line);
+        twfRequireEqualU32(f.trace.prev_payload, 2, "unblocking lost or duplicated a response buffer");
+    }
+    tunnelCloseFrom(f.owner, f.line);
     tosRequireNoProcessApiCall();
     borrowedFixtureTeardown(&f);
 }
@@ -622,10 +635,15 @@ static void resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, sbuf_t *bu
     }
 }
 
+static void expireSplitTimer(tos_worker_env_t *env)
+{
+    twfRequireEqualU32(twfComponentTimers(env->loops[0]), 1, "split response needs exactly one continuation");
+    TIMER_ENTRY(env->loops[0]->timers.root)->next_timeout = 0;
+}
+
 static void fireSplitTimer(tos_worker_env_t *env)
 {
-    twfRequireEqualU32(wloopNTimers(env->loops[0]), 1, "split response needs exactly one continuation");
-    TIMER_ENTRY(env->loops[0]->timers.root)->next_timeout = 0;
+    expireSplitTimer(env);
     tosPumpWorker(env, 0);
 }
 
@@ -650,8 +668,8 @@ static void caseBorrowedSplitResumePreservesDelay(void)
         fixture.trace.prev_payload_bytes, 2, "first timer lost the reentrant request or exceeded its burst");
     fireSplitTimer(&fixture.env);
     twfRequireEqualU32(fixture.trace.prev_payload_bytes, 3, "second timer lost the last response byte");
-    twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 0, "completed response left a split timer");
-    tunnelCloseFrom(fixture.owner, fixture.line, NULL);
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 0, "completed response left a split timer");
+    tunnelCloseFrom(fixture.owner, fixture.line);
     tosRequireNoProcessApiCall();
     borrowedFixtureTeardown(&fixture);
 }
@@ -688,9 +706,9 @@ static void caseBorrowedSplitBurstAcrossYield(void)
                    line_task_submissions == 2,
                "second slice bypassed or duplicated the inter-burst timer");
     fireSplitTimer(&fixture.env);
-    twfRequire(fixture.trace.prev_payload_bytes == 3 && wloopNTimers(fixture.env.loops[0]) == 0,
+    twfRequire(fixture.trace.prev_payload_bytes == 3 && twfComponentTimers(fixture.env.loops[0]) == 0,
                "split continuation lost the last byte or armed another timer");
-    tunnelCloseFrom(fixture.owner, fixture.line, NULL);
+    tunnelCloseFrom(fixture.owner, fixture.line);
     tosRequireNoProcessApiCall();
     borrowedFixtureTeardown(&fixture);
 }
@@ -709,11 +727,11 @@ static void closeAfterSplitResponse(tunnel_t *middle, line_t *line)
     response_drain_t *drain = container_of(twfTrace(middle), response_drain_t, trace);
     twfRequire(drain->pending != NULL, "missing response at close");
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownstreamPause(middle, line);
+        tunnelPrevDownstreamEst(middle, line);
     sbuf_t *buf    = drain->pending;
     drain->pending = NULL;
     tunnelPrevDownstreamPayload(middle, line, buf);
-    tunnelCloseFrom(middle, line, NULL);
+    tunnelCloseFrom(middle, line);
 }
 
 static void holdSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *buf)
@@ -747,20 +765,24 @@ static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send
     submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
     submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 1);
     tosPumpWorker(&fixture.env, 0);
+    /* Select the delayed response before closing installs the worker's
+     * independent deadline timer. Deliver both events on the next turn. */
+    expireSplitTimer(&fixture.env);
     if (! close_during_send)
     {
         tunnelNextUpstreamPause(fixture.owner, fixture.line);
         twfRequire(lineIsAlive(fixture.line) && ! lineTunnelIsAttached(fixture.line, fixture.tester) &&
-                       fixture.trace.prev_finish == 0 && lineRunnableEventCount(fixture.line) == 2,
+                       fixture.trace.prev_finish == 0 && lineRunnableEventCount(fixture.line) == 1 &&
+                       fixture.line->backlog_count == 2,
                    "owner Finish bypassed pending output or response state remained active");
     }
-    fireSplitTimer(&fixture.env);
+    tosPumpWorker(&fixture.env, 0);
 
     tosRequireAcceptedRequest(1);
     twfRequireEqualU32(drain.trace.prev_payload, close_during_send ? 2 : 1, "retired TesterServer sent a later slice");
     twfRequireEqualU32(drain.trace.prev_finish, 0, "TesterServer reflected Finish to its sender");
     twfRequireEqualU32(delayed_line_task_submissions, 1, "retired TesterServer state scheduled another response");
-    twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 0, "TesterServer retained a timer after local Finish");
+    twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 0, "TesterServer retained a timer after local Finish");
     twfRequireLineStateZeroed(fixture.line, fixture.tester, "response task modified retired TesterServer state");
 
     twfRequire(drain.pending == NULL && fixture.trace.len >= 2 && fixture.trace.seq[fixture.trace.len - 2] == 'p' &&
@@ -1265,8 +1287,9 @@ int main(void)
     casePacketFailureDuringResponse();
     caseBorrowedResponseScheduleRefusalFinishesOwner();
     caseBorrowedDelayedSplitRefusalFinishesOwner();
-    caseDefaultStreamResponseTurns(false);
-    caseDefaultStreamResponseTurns(true);
+    caseDefaultStreamResponseTurns(false, false);
+    caseDefaultStreamResponseTurns(true, false);
+    caseDefaultStreamResponseTurns(true, true);
     caseBorrowedFinishOnFinalResponse();
     caseBorrowedSplitResumePreservesDelay();
     caseBorrowedSplitBurstAcrossYield();

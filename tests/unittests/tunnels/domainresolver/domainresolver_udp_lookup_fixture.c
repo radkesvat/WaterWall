@@ -1,5 +1,6 @@
 #include "domainresolver_udp_routes_fixture.h"
 #include "fixtures/assertions.h"
+#include "net/tunnel_dispatch.h"
 #include "wwapi.h"
 
 static const char initial_domain[] = "initial.test";
@@ -84,14 +85,16 @@ void routeFixtureSettleLookup(line_t *line)
     initial_callback           = NULL;
     initial_line               = NULL;
     /* Match lineDnsResolveResult when a close beats the answer. */
-    if (lineCanStartWork(line, initial_resolver))
+    if (tunnelDispatchAdmitCallback(line, initial_resolver))
         finish(initial_resolver, line, initial_userdata, ARES_SUCCESS, NULL, &answer, 1);
     lineUnref(line);
 }
 
 static void sendMarker(tunnel_t *source, line_t *line, char marker)
 {
-    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    // Keep this mutable-peer collision below the DNS pressure watermark.
+    // A larger first datagram closes the connector gate until settlement.
+    sbuf_t *buf = sbufCreate(1);
     sbufSetLength(buf, 1);
     sbufGetMutablePtr(buf)[0] = (uint8_t) marker;
     tunnelNextUpstreamPayload(source, line, buf);
@@ -192,7 +195,7 @@ void testPendingPacketAnswers(void)
             sendMarker(source, line, 'C');
         }
         else if (mode == kSourceClose)
-            tunnelCloseFrom(source, line, NULL);
+            tunnelCloseFrom(source, line);
         else if (mode == kSocketLoss)
             wioClose(route_output);
 

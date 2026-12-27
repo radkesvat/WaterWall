@@ -2,13 +2,11 @@ add_library(SniffRouter STATIC
     common/classifier.c
     common/line_state.c
     common/routes.c
-    downstream/fin.c
     instance/api.c
     instance/chain.c
     instance/create.c
     instance/destroy.c
     instance/node.c
-    upstream/fin.c
     upstream/init.c
     upstream/pause.c
     upstream/payload.c

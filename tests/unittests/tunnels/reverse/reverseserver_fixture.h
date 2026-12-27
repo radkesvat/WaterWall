@@ -4,8 +4,8 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 
-/* Stand in for a peer listener and the independent user Bridge. Both
- * upstream inlets share the same endpoint, with distinct return paths. */
+/* Both inlets share one endpoint with distinct return paths. The user
+ * inlet can have a separate listener bound behind it to exercise a relay. */
 static tunnel_chain_t *serverFixtureChain(tunnel_t *peers, tunnel_t *users, tunnel_t *server)
 {
     tunnelBind(peers, server);
@@ -14,13 +14,14 @@ static tunnel_chain_t *serverFixtureChain(tunnel_t *peers, tunnel_t *users, tunn
     server->fnPayloadU         = reverseserverTunnelUpstreamPayload;
     server->fnPauseU           = reverseserverTunnelUpstreamPause;
     server->fnResumeU          = reverseserverTunnelUpstreamResume;
+    server->onLineCleanup      = reverseserverCleanup;
     server->fnFinishU          = reverseserverTunnelUpstreamFinish;
     reverseserver_tstate_t *ts = tunnelGetState(server);
     atomic_init(&ts->workers[0].users.count, 0);
     atomic_init(&ts->workers[0].reverse_links.count, 0);
     atomic_init(&ts->workers[0].incoming, 0);
-    tunnel_t *path[] = {peers, server, users};
-    return twfChainCreate(path, ARRAY_SIZE(path), false);
+    tunnel_t *path[] = {peers, server, users, users->prev};
+    return twfChainCreate(path, ARRAY_SIZE(path) - (users->prev == NULL), false);
 }
 
 static line_t *createTcpLine(tunnel_t *owner)

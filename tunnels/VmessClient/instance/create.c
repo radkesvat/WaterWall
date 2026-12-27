@@ -361,6 +361,7 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     t->fnResumeD  = &vmessclientTunnelDownstreamResume;
 
     t->onChain   = &vmessclientTunnelOnChain;
+    t->onLineCleanup = vmessclientCleanup;
     t->onDestroy = &vmessclientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

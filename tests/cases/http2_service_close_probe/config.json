@@ -62,8 +62,7 @@
         "host": "h2.example.test",
         "path": "/ww/h2",
         "method": "POST",
-        "status": 200,
-        "close-drain-timeout-ms": 1000
+        "status": 200
       },
       "next": "timed-service"
     },

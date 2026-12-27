@@ -81,7 +81,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (interruption == 1)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (pause_on_delivery)
@@ -256,9 +256,9 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
         twfRequire(received == length, "decoder lost stream bytes");
     }
     if (lineIsAlive(cl))
-        tunnelCloseFrom(cp, cl, NULL);
+        tunnelCloseFrom(cp, cl);
     if (lineIsAlive(sl))
-        tunnelCloseFrom(sp, sl, NULL);
+        tunnelCloseFrom(sp, sl);
     twfReleaseObservedLine(cl);
     twfReleaseObservedLine(sl);
     twfChainDestroy(cc);
@@ -374,7 +374,11 @@ static void testRetainedSuffix(bool server, size_t step, size_t capacity)
                        charge == fit.allocation_charge,
                    "normal input was unnecessarily compacted");
     }
-    tunnelCloseFrom(server ? prev : next, line, NULL);
+    const bool incomplete = bufferstreamGetLength(stream) != 0;
+    tunnelCloseFrom(server ? prev : next, line);
+    twfRequire(! lineIsAlive(line) && line->aborting == incomplete &&
+                   trace.prev_finish + trace.next_finish == (unsigned) ! incomplete,
+               "a truncated record and a completed record had the same terminal outcome");
     twfRequireLineStateZeroed(line, t, "Finish kept an incomplete record");
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
@@ -444,10 +448,9 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     else
         tunnelDownstreamPayload(t, line, input);
     twfRequire(! lineIsAlive(line), "Obfuscator retention limit grew with pool geometry");
-    twfRequire(
-        trace.prev_finish == 1 && trace.next_finish == 1 &&
-            strcmp(trace.seq, server ? (repeat_est ? "IUPeeFf" : "IUPFf") : (repeat_est ? "IUpeefF" : "IUpfF")) == 0,
-        "Obfuscator lost Est or failed to finish each side once in dispatch order");
+    twfRequire(line->aborting && trace.prev_finish == 0 && trace.next_finish == 0 &&
+                   strcmp(trace.seq, server ? (repeat_est ? "IUPee" : "IUP") : (repeat_est ? "IUpee" : "IUp")) == 0,
+               "Obfuscator lost Est or allowed a successful close after stream refusal");
     twfRequireLineStateZeroed(line, t, "Obfuscator overflow retained stream state");
     twfRequire(twfLineRefCount(line) == 1, "Obfuscator overflow did not settle its line references");
     twfReleaseObservedLine(line);
@@ -608,7 +611,7 @@ static void testDatagrams(bool server, bool framed)
                 wire = NULL;
             }
         }
-        tunnelCloseFrom(prev, line, NULL);
+        tunnelCloseFrom(prev, line);
         tunnelPrevDownstreamFinish(next, packet);
         twfRequire(strcmp(trace.seq, "IiFf") == 0, "wrong raw lifecycle or packet identity");
     }

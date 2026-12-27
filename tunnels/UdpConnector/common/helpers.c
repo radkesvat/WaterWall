@@ -24,19 +24,6 @@ local_idle_table_t *udpconnectorGetLineIdleTable(udpconnector_tstate_t *ts, line
     return table;
 }
 
-void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp)
-{
-    udpconnector_lstate_t *ls = (udpconnector_lstate_t *) (idle_udp->userdata);
-    assert(ls != NULL && ls->tunnel != NULL && ls->line != NULL);
-
-    idle_udp->userdata = NULL;
-    if (idle_udp->table == NULL)
-        ls->idle_handle = NULL; /* Worker drain has already unlinked the item. */
-    else
-        LOGW("UdpConnector: expired 1 udp connection");
-    tunnelCloseFrom(ls->tunnel, ls->line, udpconnectorLinestateDestroy);
-}
-
 bool udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf)
 {
     assert(queue->budget == &ls->write_budget);

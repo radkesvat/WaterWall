@@ -120,6 +120,7 @@ tunnel_t *packetstostreamTunnelCreate(node_t *node)
 
     packetstostream_tstate_t *ts = tunnelGetState(t);
 
+    t->onLineCleanup = packetstostreamRetireOutputLine;
     t->fnInitU    = &packetstostreamTunnelUpstreamInit;
     t->fnEstU     = &packetstostreamTunnelUpstreamEst;
     t->fnFinishU  = &packetstostreamTunnelUpstreamFinish;

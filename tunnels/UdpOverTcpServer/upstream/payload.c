@@ -5,7 +5,7 @@
 void udpovertcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     udpovertcpserver_lstate_t *ls = lineGetState(l, t);
-    if (! tunnelBeginFrameInput(t, l, &ls->input, buf, udpovertcpserverLinestateDestroy, "UdpOverTcpServer"))
+    if (! tunnelBeginFrameInput(t, l, &ls->input, buf, "UdpOverTcpServer"))
         return;
     for (;;)
     {
@@ -29,6 +29,6 @@ void udpovertcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              spliceframereaderLength(&ls->input),
              spliceframereaderCharge(&ls->input),
              (unsigned) kReadChargeLimit);
-        tunnelCloseFrom(t, l, udpovertcpserverLinestateDestroy);
+        tunnelFailLine(t, l);
     }
 }

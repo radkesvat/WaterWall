@@ -12,6 +12,7 @@ static void authenticationclientInitializeCallbacks(tunnel_t *t)
     t->fnPauseU   = &authenticationclientTunnelUpstreamPause;
     t->fnResumeU  = &authenticationclientTunnelUpstreamResume;
     t->fnEstD     = &authenticationclientTunnelDownstreamEst;
+    t->onLineCleanup = authenticationclientReleaseControlLine;
     t->fnFinishD  = &authenticationclientTunnelDownstreamFinish;
     t->fnPayloadD = &authenticationclientTunnelDownstreamPayload;
     t->fnPauseD   = &authenticationclientTunnelDownstreamPause;

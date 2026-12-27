@@ -655,6 +655,24 @@ void TestInvalidOpening()
             "invalid marker did not use the opening-byte failure path");
 }
 
+void TestFinWithoutOpening()
+{
+    Pair pair;
+    SuppressClientOpening(pair);
+    auto *engine = pair.server.get();
+    engine->session->OnStreamFrame(quic::QuicStreamFrame(0, true, 0, absl::string_view()));
+    require(ww_quic_engine_closed(engine) && std::strstr(ww_quic_engine_error(engine), "opening byte"),
+            "an empty stream bypassed the opening marker");
+    ww_quic_event_t event;
+    while (ww_quic_engine_peek(engine, &event))
+    {
+        require(event.type != WW_QUIC_EVENT_READY && event.type != WW_QUIC_EVENT_PLAINTEXT &&
+                    event.type != WW_QUIC_EVENT_PEER_FIN,
+                "empty stream released an application event");
+        ww_quic_engine_consume(engine);
+    }
+}
+
 void TestMissingOpening()
 {
     auto server                 = Settings(false);
@@ -829,6 +847,7 @@ int main()
     TestAdmission();
     TestInvalidOpening();
     TestMissingOpening();
+    TestFinWithoutOpening();
     TestExtraStream(false, false);
     TestExtraStream(false, true);
     TestExtraStream(true, false);

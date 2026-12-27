@@ -10,5 +10,4 @@ void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     {
         LOGW("SpeedTestServer: stream %u closed before upload END", (unsigned int) ls->stream_id);
     }
-    speedtestserverReleaseStream(t, l);
 }

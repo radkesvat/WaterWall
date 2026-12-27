@@ -17,7 +17,10 @@ void nextinitgateOpen(next_init_gate_t *gate, tunnel_t *t, line_t *line, sbuf_t 
     if (gate->pause_latched)
     {
         gate->pause_latched = false;
-        tunnelNextUpstreamPause(t, line);
+        // An early hold can be withdrawn by closure even before the
+        // Resume action has reached this slot.
+        if (tunnelCanSend(t, line, false))
+            tunnelNextUpstreamPause(t, line);
     }
     if (first != NULL)
         tunnelNextUpstreamPayload(t, line, first);

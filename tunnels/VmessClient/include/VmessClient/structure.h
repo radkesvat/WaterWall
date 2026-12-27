@@ -89,7 +89,8 @@ typedef struct vmessclient_lstate_s
     bool                        request_sent, carrier_paused;
     bool                        response_complete;
     tunnel_feedback_wait_t      input_ready;
-    wloop_deferred_t            due_wake, input_wake;
+    tunnel_feedback_wait_t      due_wake;
+    wloop_deferred_t            input_wake;
     bool                        stats_counted, reason_recorded;
     vmess_packet_addr_t         packet_target;
     vmess_body_ctx_t            output_crypto, input_crypto;

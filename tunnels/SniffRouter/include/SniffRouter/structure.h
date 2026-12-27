@@ -89,7 +89,7 @@ bool                sniffrouterLoadRouteMatch(sniffrouter_tstate_t *ts, const cJ
 sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);
 bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len);
 void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
-void                sniffrouterCleanup(tunnel_t *t, line_t *l);
+void                sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
@@ -99,9 +99,6 @@ void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void sniffrouterTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpstreamResume(tunnel_t *t, line_t *l);
-
-void sniffrouterTunnelDownstreamFinish(tunnel_t *t, line_t *l);

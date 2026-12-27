@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -14,16 +15,20 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         line_t *client_l = ls->client_line;
 
-        if (UNLIKELY(client_l == NULL || ! lineCanStartWork(client_l, t)))
+        if (UNLIKELY(client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t)))
         {
             lineReuseBuffer(l, buf);
             return;
         }
 
         vmessserver_lstate_t *client = lineGetState(client_l, t);
-        /* Closing one backend can make another finish and flush its own
-         * admitted replies. The carrier has already closed reply admission. */
-        if (client->phase == kVmessServerPhaseClosing)
+        /* Sibling cleanup can flush replies to a closing carrier. A TCP
+         * service can also reply after the wire reader leaves but before
+         * Finish reaches this slot. Drop the reply before charging it so
+         * the wire can still drain accepted uploads. */
+        if (client->phase == kVmessServerPhaseClosing ||
+            ((client->packetaddr || ls->line_kind == kVmessServerLineKindTcpService) &&
+             tunnelOutputSealed(t, client_l, false)))
         {
             lineReuseBuffer(l, buf);
             return;
@@ -59,7 +64,7 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             buf = wrapped;
         }
-        discard vmessserverForwardResponse(t, client_l, buf, length);
+        vmessserverForwardResponse(ls, buf, length);
         return;
     }
 

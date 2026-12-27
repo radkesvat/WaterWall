@@ -267,11 +267,13 @@ remain available. The retained charge includes the saved routing information
 for each waiting packet. Packet Finish discards both queues, forwards in its
 received direction and preserves the worker packet line.
 
-In stream `pause` mode, orderly `Finish` cancels pacing and hands queued bytes to
-the surviving neighbor in FIFO order before forwarding Finish. The final handoff can burst
-through the configured rate and an outstanding consumer Pause. Finish cancels
-any suffix that still cannot reach the receiver. A closed receiver gets no
-further payload.
+In stream `pause` mode, orderly `Finish` submits accepted bytes to
+the open receiver in FIFO order. This can release up to 16 MiB without
+waiting for rate credit or advisory Pause. Blocked output stays ahead
+of onward `Finish` in WaterWall even after this node releases its local
+state. Loss of required stream output or expiry of the closing deadline
+aborts the line.
+
 After `UdpOverTcpClient` this rule applies to the framed TCP stream. After
 `UdpOverTcpServer` the UDP output uses `drop` mode.
 
@@ -279,18 +281,25 @@ After `UdpOverTcpClient` this rule applies to the framed TCP stream. After
 
 Each direction has a separate FIFO bounded by 16 MiB of logical payload, 32 MiB of
 retained buffer capacity charge. Empty buffers still consume charge. Admission refusal closes the affected TCP connection
-and releases both queues; accepted TCP bytes are never silently dropped.
+and releases both queues. Loss of required bytes for a live receiver aborts the line.
 
-During normal operation, a consumer Pause stops the corresponding timer drain. The queued data stays owned
-by this node, without repeated timer polling while paused. Resume rearms the drain,
-but the source remains paused until both the local queue hold and external pressure
-have cleared. On a normal line, if creating or rearming the drain timer is refused, both queues are
-released by managed close on that connection. A pending notification can
-delay the final Resume across a worker turn. If the next receiver
-blocks delivery, the shaper keeps its unsent bytes and waits without
-polling. Queued stream output uses up to 1 MiB per handoff. Rate credit
-uses elapsed monotonic time, so wall-clock corrections do not change
-the allowance.
+When a stream reader leaves permanently, SpeedLimit discards its pending
+replies without waiting for more credit. It releases any hold caused by
+those replies so earlier writes in the other direction can finish.
+
+On a normal stream, a retained suffix blocks further input in that
+direction and sends Pause. In-flight data waits in WaterWall. Consumer
+Pause independently stops the timer drain. A blocked receiver keeps
+the suffix pending without polling, even if it blocks silently. Unblock
+or Resume restarts eligible output. The source resumes after the
+shaper's backlog, pending input and last-write feedback have settled
+and both holds have cleared. Timer creation or reset failure aborts the
+stream and releases both queues.
+
+Rate credit uses elapsed monotonic time. Normal-line output reserves
+credit before submission. Canceled delivery returns the reservation
+to its bucket up to capacity, including a shared bucket whose sender
+has already retired. Stream handoffs from the FIFO use at most 1 MiB.
 
 The node advertises `kNodeFlagSupportsSplice`. Whole-buffer forwarding and queued
 payloads preserve private pipes. In `pause` mode, partial grants use `sbufMoveRangeTo()`

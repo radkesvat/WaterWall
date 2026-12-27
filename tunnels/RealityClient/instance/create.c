@@ -5,18 +5,17 @@
 static void configureTunnelCallbacks(tunnel_t *t)
 {
     t->fnInitU    = &realityclientTunnelUpstreamInit;
-    t->fnFinishU  = &realityclientTunnelUpstreamFinish;
     t->fnPayloadU = &realityclientTunnelUpstreamPayload;
     t->fnPauseU   = &realityclientTunnelUpstreamPause;
     t->fnResumeU  = &realityclientTunnelUpstreamResume;
 
     t->fnEstD     = &realityclientTunnelDownstreamEst;
-    t->fnFinishD  = &realityclientTunnelDownstreamFinish;
     t->fnPayloadD = &realityclientTunnelDownstreamPayload;
     t->fnPauseD   = &realityclientTunnelDownstreamPause;
     t->fnResumeD  = &realityclientTunnelDownstreamResume;
 
     t->onChain   = &realityclientTunnelOnChain;
+    t->onLineCleanup = realityclientCleanup;
     t->onDestroy = &realityclientTunnelDestroy;
 }
 

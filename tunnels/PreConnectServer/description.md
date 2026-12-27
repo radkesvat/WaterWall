@@ -53,17 +53,19 @@ a client byte that never comes, until `initial-idle-timeout-ms` closes the line.
 creates no companion line and never destroys the owner's line. Waiting defers
 `Init` toward `next`, so expiry or Finish before the first byte clears local
 state without notifying a next branch that was never initialized. An expiry
-notifies only the previous direction, where the line's owner settles its lifetime.
+starts an orderly close toward the previous node. WaterWall releases
+the line after all participants retire.
 
 The first nonempty payload removes the deadline before opening the next
-branch. Later input waits in the worker FIFO behind `Init`, any outstanding
-`Pause` and the first payload. After that first handoff the server clears its protocol
+branch. Later input waits at the receiving slot behind `Init`, any live
+`Pause` and the first payload. Closing the input side withdraws its saved
+hold even before a queued `Resume` can run. After that first handoff the server clears its protocol
 state and forwards waiting and future events transparently.
 A queued `Finish` still follows the initialized path.
 
-Worker quiescence stops waiting deadlines. Worker Stop detaches each
-remaining item, requests close toward its owner and releases the waiting
-table. A line cannot start a new wait once the worker is quiescing.
+Worker quiescence stops waiting deadlines and prevents new waits.
+Worker Stop removes the remaining deadlines and releases the waiting
+table. WaterWall aborts outstanding lines during shutdown.
 
 ## Settings
 

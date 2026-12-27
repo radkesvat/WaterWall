@@ -90,7 +90,16 @@ def main():
                 raise AssertionError("Reactive Mux server accepted a Credit Mux parent")
 
         check_diagnostics()
-        for app, peer in (reactive, credit):
+        # A closing sibling must preserve its final response and leave the
+        # original child active on the fixed carrier in both protocols.
+        for port, (app, peer) in ((26910, reactive), (26911, credit)):
+            with ExitStack() as children:
+                sibling, service = open_pair(children, listener, port, b"sibling")
+                last = bytes(range(251)) * 193
+                service.sendall(last)
+                service.shutdown(socket.SHUT_WR)
+                if exact(sibling, len(last)) != last or sibling.recv(1):
+                    raise AssertionError(f"lost or repeated bytes before sibling EOF on {port}")
             transfer(app, peer, b"request-after-mismatch")
             transfer(peer, app, b"response-after-mismatch")
         if select.select([listener], [], [], 0.1)[0]:

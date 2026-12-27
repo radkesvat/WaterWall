@@ -524,14 +524,14 @@ void ctpDestroyWorkerNetif(tunnel_t *t, wid_t wid);
 
 // ---------------------------------------------------------------------------
 // common/helpers.c - shared open/close/scheduling helpers
-void ctpReleaseCarrier(tunnel_t *t, line_t *l);
+void ctpCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
+void ctpFinishCarrier(tunnel_t *t, line_t *l);
 // ---------------------------------------------------------------------------
 
 bool ctpSelectProtocol(tunnel_t *t, line_t *l, uint8_t *out_protocol);
 bool ctpDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, void *user_lstate);
 /* Returns true only when this transition called tcp_abort(). */
 bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful);
-void ctpCloseLineTowardPrev(tunnel_t *t, line_t *l);
 /* Resets instead of draining; for admission failures, never for an application close. */
 void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l);
 void ctpCloseLineTask(tunnel_t *t, line_t *l);

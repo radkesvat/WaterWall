@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 void usercontrollerTunnelstateDestroy(usercontroller_tstate_t *ts)
 {
@@ -224,14 +225,10 @@ bool usercontrollerObserveDirectional(tunnel_t *t, usercontroller_lstate_t *ls, 
 // Never sends a finish and never destroys line state: on any non-OK result the line is simply left
 // unmanaged so the caller can reject it however it wants. Idempotent for already-managed lines, and a
 // no-op (kUserAdmissionOk) for lines that carry no user, exactly like Init's passthrough behavior.
-user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l)
+user_admission_result_t usercontrollerManageOpenLine(tunnel_t *t, line_t *l)
 {
-    assert(lineIsOnCurrentWorker(l));
-
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
-
-    if (ls->phase != kUserControllerOpen)
-        return kUserAdmissionInvalid;
+    assert(ls->phase == kUserControllerOpen);
 
     // Already enforced: do not admit/reserve twice.
     if (ls->managed)
@@ -274,6 +271,15 @@ user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l
     return kUserAdmissionOk;
 }
 
+user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l)
+{
+    assert(lineIsOnCurrentWorker(l));
+    /* Late promotion can start independently of the original Init. */
+    if (! tunnelDispatchAdmitCallback(l, t) || usercontrollerGetLineState(t, l)->phase != kUserControllerOpen)
+        return kUserAdmissionInvalid;
+    return usercontrollerManageOpenLine(t, l);
+}
+
 static void usercontrollerRecheck(tunnel_t *t, wid_t wid, uint64_t id)
 {
     usercontroller_tstate_t       *ts = tunnelGetState(t);
@@ -288,7 +294,7 @@ static void usercontrollerRecheck(tunnel_t *t, wid_t wid, uint64_t id)
     {
         line_t *line = ws->lines[i];
         /* A pending cleanup still owns its inventory reference. */
-        if (! lineCanStartWork(line, t))
+        if (! tunnelDispatchAdmitCallback(line, t))
         {
             ++i;
             continue;
@@ -381,9 +387,12 @@ static void usercontrollerReleaseAccounting(tunnel_t *t, line_t *l, usercontroll
     authenticationclientUserReleaseConnection(ts->auth_client_tunnel, &ls->handle, &ls->ip_key);
 }
 
-void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line)
+void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line, line_cleanup_reason_t reason)
 {
+    discard                  reason;
     usercontroller_lstate_t *state = usercontrollerGetLineState(tunnel, line);
+    if (state->phase == kUserControllerClosed)
+        return; // Transport refusal before reserving either shaper.
     usercontrollerReleaseAccounting(tunnel, line, state);
     usercontrollerBandwidthDestroy(state);
     lineZeroState(state, sizeof(*state));
@@ -405,19 +414,24 @@ void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin
     {
         if (! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
         {
-            tunnelCloseFrom(t, l, usercontrollerLinestateDestroy);
+            if (ls->managed && ls->payload_mode == kUserControllerPayloadStream)
+                tunnelFailLine(t, l);
+            else
+                tunnelCloseFrom(t, l);
             return;
         }
         const bool owner_next = ls->started_from_next;
-        usercontrollerLinestateDestroy(t, l);
+        usercontrollerLinestateDestroy(t, l, kLineCleanupNormal);
         usercontrollerFinishNeighbor(t, l, ! owner_next);
         usercontrollerFinishNeighbor(t, l, owner_next);
         return;
     }
     const bool next = origin == kUserControllerCloseFromPrev;
-    /* The public promotion helper can still run outside dispatch. */
-    ls->phase = kUserControllerClosed;
-    usercontrollerFlushAccepted(t, l, next);
-    usercontrollerLinestateDestroy(t, l);
+    if (! l->is_packet_line)
+    {
+        usercontrollerFlushAccepted(t, l, next);
+        return;
+    }
+    usercontrollerLinestateDestroy(t, l, kLineCleanupNormal);
     usercontrollerFinishNeighbor(t, l, next);
 }

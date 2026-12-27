@@ -150,13 +150,15 @@ This makes `Disturber` useful for resilience testing, crash detection, reconnect
 
 #### Connection lifecycle simulation
 
-When a new upstream connection is initialized:
+During upstream `Init`, Disturber sets up its per-line state. On a normal
+line, `chance_instant_close` can trigger local close before the next node
+joins. The previous node receives `Finish` and the unopened branch receives
+no callback. During payload forwarding, `chance_middle_close` can trigger
+managed close after both sides have joined.
 
-- `Disturber` initializes its per-line state
-- optionally closes the connection immediately based on `chance_instant_close`
-- otherwise forwards init to the next node
-
-During normal payload forwarding, it may also close the connection mid-stream based on `chance_middle_close`.
+On a worker packet line, instant-close and middle-close disturbances stop
+payloads in the affected direction. The packet line stays live and `Init`
+still reaches the next node.
 
 This lets you test both startup failure handling and unexpected disconnect handling.
 
@@ -197,11 +199,14 @@ When delayed delivery triggers:
 This is useful for testing timeout behavior, jitter tolerance, retransmission logic, and buffering correctness.
 
 A held packet or UDP payload keeps its original source, destination and
-ports through reordering, duplication or delay. On either `Finish`,
-Disturber closes publication in both directions, releases the held payloads
-and forwards only away from the sender. The scheduler settles each pending
-task's buffer and reference when the task runs or is canceled. A worker
-packet line survives Finish, so delayed tasks also check the publication gate.
+ports through reordering, duplication or delay. On a normal line, the
+dispatcher propagates `Finish` to the remaining attached side. Registered
+cleanup releases held payloads in both directions, including on abort.
+
+On a worker packet line, Disturber stops sending in both directions and
+releases held payloads before forwarding `Finish` in the received direction.
+The packet line stays live, so delayed tasks check the publication gate.
+The scheduler settles each task's buffer and reference on delivery or cancellation.
 
 #### Dead-hang model
 

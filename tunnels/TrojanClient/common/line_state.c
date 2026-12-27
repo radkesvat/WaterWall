@@ -11,8 +11,7 @@ void trojanclientLinestateDestroy(trojanclient_lstate_t *ls)
     tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
-    if (wloopDeferPending(&ls->due_wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->due_wake);
+    tunnelCancelFeedback(&ls->due_wake);
     firstPayloadWindowCancel(&ls->first_payload);
     addresscontextReset(&ls->target_addr);
     bufferreaderDestroy(&ls->reader);

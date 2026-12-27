@@ -104,7 +104,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (g_finish_during_pong && is_pong)
     {
         g_finish_during_pong = false;
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         twfRequire(! lineCanStartWork(l, t), "the owner remained open after a local close");
     }
 }
@@ -157,8 +157,17 @@ static line_t  *g_finish_before_next_post;
 static void closeStreamLine(line_t *line)
 {
     const wid_t previous = tosSetCurrentWorker(lineGetWID(line));
-    tunnelCloseFrom(g_fixture.prev, line, NULL);
+    tunnelCloseFrom(g_fixture.prev, line);
     discard tosSetCurrentWorker(previous);
+}
+
+static WTHREAD_ROUTINE(finishOnCarrierOwner)
+{
+    line_t *line = userdata;
+    workerBindCurrentThread(getWorker(lineGetWID(line)));
+    tunnelCloseFrom(g_fixture.prev, line);
+    workerUnbindCurrentThread();
+    return 0;
 }
 
 worker_message_submit_result_e __real_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback cb,
@@ -199,7 +208,12 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueRetainOnRefusal
          * takeover worker's next eviction submission. */
         line_t *line              = g_finish_before_next_post;
         g_finish_before_next_post = NULL;
-        closeStreamLine(line);
+        // The takeover's active callback root cannot drive the other
+        // worker's pressure withdrawal and Finish. Give it its own root.
+        wthread_t owner;
+        twfRequire(threadCreate(&owner, finishOnCarrierOwner, line) == kWThreadErrorNone,
+                   "failed to launch concurrent carrier Finish");
+        twfRequire(threadJoin(owner) == 0, "failed to join carrier owner");
     }
     if (g_force_queue_fails)
     {
@@ -241,6 +255,7 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.s2p, g_fixture.next);
 
     g_fixture.s2p->fnInitU     = streamtopacketsTunnelUpstreamInit;
+    g_fixture.s2p->onLineCleanup = streamtopacketsRetireLine;
     g_fixture.s2p->fnFinishU   = streamtopacketsTunnelUpstreamFinish;
     g_fixture.s2p->fnPayloadU  = streamtopacketsTunnelUpstreamPayload;
     g_fixture.s2p->fnPauseU    = streamtopacketsTunnelUpstreamPause;
@@ -663,7 +678,13 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
     streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
     ts->sensitive_mode           = true;
     tunnelBlockDownstreamPayload(g_fixture.prev, carrier);
+    // Let the reader gate park the Ping before parser admission. The
+    // datagram route must survive both that WW queue and the Pong wait.
+    for (unsigned i = 0; i < 2; ++i)
+        feedPacket(carrier, 0x0A000001U, local, 0xC0000201U, 443);
+    twfRequire(tunnelInputBlocked(g_fixture.s2p, carrier, true), "loaded carrier reader did not gate the next input");
     feedHeartbeat(carrier, kSensitivePingByte);
+    twfRequire(linePayloadParked(carrier, true), "the Ping reached the parser before earlier reads drained");
     carrier->routing_context.peer_source_port = 6000;
     pumpAllWorkers();
     twfRequire(! tunnelPayloadPending(carrier, false) && ! wloopDeferPending(&ls->read_input.wake) &&
@@ -691,7 +712,73 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
     fixtureTeardown();
 }
 
-static void caseTakeoverCancelsUnpublishedTraffic(void)
+typedef enum
+{
+    kEofBeforeReturn,
+    kCloseBlockedReturn,
+    kReleaseBlockedReturn
+} return_action_t;
+
+static void casePingBehindReturn(return_action_t action)
+{
+    twfSetCase("a Ping behind a selected return respects carrier close and gate release");
+    tosResetProcessApi(true);
+    fixtureSetup();
+    streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
+    ts->sensitive_mode           = true;
+    const uint16_t port          = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 0);
+    line_t        *carrier       = openStreamLine("10.0.0.1", 0);
+    validateLine(carrier, port);
+    resetObservations();
+    lineRef(carrier);
+
+    // The Pong must follow the selected return while its destination is live.
+    // One read queues behind the Ping in the parser, the next in WW.
+    const bool blocked = action != kEofBeforeReturn;
+    if (blocked)
+        tunnelBlockDownstreamPayload(g_fixture.prev, carrier);
+    feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
+    feedHeartbeat(carrier, kSensitivePingByte);
+    feedPacket(carrier, 0x0A000001U, port, 0xC0000201U, 443);
+    feedPacket(carrier, 0x0A000002U, port, 0xC0000201U, 443);
+    if (blocked)
+        pumpAllWorkers();
+    const streamtopackets_lstate_t *ls = lineGetState(carrier, g_fixture.s2p);
+    twfRequire(bufferqueueGetEntryCount(&ls->writer.pending) == 1 && ls->read_input.ready &&
+                   linePayloadParked(carrier, true) && tunnelFeedbackPending(&ls->writer.pong) == blocked,
+               "expected a selected return, a held Ping and a parked upload");
+
+    if (action == kEofBeforeReturn)
+        tunnelCloseAfterInput(g_fixture.prev, carrier, false);
+    else if (action == kCloseBlockedReturn)
+        closeStreamLine(carrier);
+    else
+        tunnelUnblockDownstreamPayload(g_fixture.prev, carrier);
+    pumpAllWorkers();
+    if (action == kReleaseBlockedReturn)
+    {
+        twfRequire(lineCanStartWork(carrier, g_fixture.s2p) && g_next_payload_count == 2 &&
+                       g_last_next_source == 0x0A000002U && g_prev_payload_count == 2 && g_last_prev_was_pong,
+                   "the live carrier lost a read or sent its Pong before the selected return");
+        closeStreamLine(carrier);
+    }
+    else
+    {
+        // The parser releases the packet behind the Ping. WW then delivers
+        // the parked read, but Finish cancels its deferred packet handoff.
+        twfRequire(! lineIsAlive(carrier) && ! carrier->aborting && g_next_payload_count == 1 &&
+                       g_last_next_source == 0x0A000001U,
+                   "the parser lost the packet behind the Ping or ran after carrier Finish");
+        twfRequire(! g_prev_payload_count, "a late reply reached the closed source");
+        // Local EOF runs the adapter's own Finish once after its accepted writes.
+        twfRequireEqualU32(g_prev_finish_count, action == kEofBeforeReturn ? 1 : 0, "unexpected source Finish");
+    }
+    twfReleaseObservedLine(carrier);
+    twfRequireNoLeakedBuffers();
+    fixtureTeardown();
+}
+
+static void caseTakeoverCancelsUnpublishedTraffic(bool blocked)
 {
     twfSetCase("a new source cancels staged decoded packets and local selected writes");
     tosResetProcessApi(true);
@@ -701,9 +788,20 @@ static void caseTakeoverCancelsUnpublishedTraffic(void)
     const uint16_t port = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 0);
     lineRef(old);
     feedPacket(old, 0x0A000001U, port, 0xC0000201U, 443);
+    if (blocked)
+        tunnelBlockDownstreamPayload(g_fixture.prev, old);
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
     twfRequire(lineIsActive(old) && g_next_payload_count == 0 && g_prev_payload_count == 0,
                "a handoff ran before its owner turn");
+    const streamtopackets_lstate_t *ls = lineGetState(old, g_fixture.s2p);
+    if (blocked)
+    {
+        pumpAllWorkers();
+        twfRequire(tunnelFeedbackPending(&ls->writer.writable) && bufferqueueGetEntryCount(&ls->writer.pending) == 1 &&
+                       ! g_prev_payload_count && g_next_payload_count == 1,
+                   "selected return did not park without stalling the opposite direction");
+        resetObservations();
+    }
 
     // Refuse the foreign eviction post, leaving the old carrier physically
     // present until shutdown. Epoch checks alone must suppress both handoffs.
@@ -713,10 +811,14 @@ static void caseTakeoverCancelsUnpublishedTraffic(void)
     discard tosSetCurrentWorker(previous);
     g_force_queue_fails = false;
     tosRequireAcceptedRequest(1);
+    if (blocked)
+        tunnelUnblockDownstreamPayload(g_fixture.prev, old);
     pumpAllWorkers();
     twfRequire(lineIsAlive(old) && lineIsActive(next) && g_next_payload_count == 1 &&
                    g_last_next_source == 0x0A000009U && g_prev_payload_count == 0,
                "old-generation bytes crossed the final publication boundary");
+    twfRequire(! tunnelFeedbackPending(&ls->writer.writable) && ! bufferqueueGetEntryCount(&ls->writer.pending),
+               "evicted source retained selected output after the gate opened");
     closeStreamLine(old);
     closeStreamLine(next);
     twfReleaseObservedLine(old);
@@ -1427,7 +1529,7 @@ static void caseConcurrentSelectionAndClose(void)
     // The creator changes the participant count before the bridge takes
     // the write lock in Finish. The selector may retain only the allocation.
     awaitSelectionAndClose();
-    tunnelCloseFrom(g_fixture.prev, carrier, NULL);
+    tunnelCloseFrom(g_fixture.prev, carrier);
     twfRequire(threadJoin(selector) == 0, "could not join the return-line selector");
     g_selection_barrier = NULL;
 
@@ -1876,7 +1978,11 @@ int main(void)
     caseDestroyAcceptsAnEmptyRegistry();
     caseDestroyRejectsResidualBorrowedRegistryLine();
     caseDelayedReturnPressureRoutesAndClose();
-    caseTakeoverCancelsUnpublishedTraffic();
+    casePingBehindReturn(kEofBeforeReturn);
+    casePingBehindReturn(kCloseBlockedReturn);
+    casePingBehindReturn(kReleaseBlockedReturn);
+    caseTakeoverCancelsUnpublishedTraffic(false);
+    caseTakeoverCancelsUnpublishedTraffic(true);
     caseSelectedWriteChargeLimit();
     casePauseDuringSelectedDrain(false);
     casePauseDuringSelectedDrain(true);

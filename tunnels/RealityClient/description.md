@@ -102,15 +102,20 @@ This authenticated TLS 1.3 handoff is wire-incompatible with earlier unpublished
 `TlsClient` invokes a separate completion callback once to start takeover. Neither TLS completion
 nor Reality activation emits another `Est`.
 
-RealityClient pauses the source during `Init`. In-flight plaintext can arrive before
-transport `Est`. The dispatcher holds it within the shared upstream allowance of 2 MiB
-of payload and 8 MiB of allocation charge per line. Exceeding either limit closes the
-connection. Inline writes use no queue space.
+RealityClient pauses the source during `Init`. In-flight plaintext can
+arrive before transport `Est`. WaterWall holds it in the line's queue.
+By default both directions and control records share **8 MiB of
+storage charge** including capacity and overhead. Inline writes use no
+queue space. Overflow aborts the line.
 
-TLS and handoff records can still progress. After takeover, the dispatcher delivers
-waiting plaintext in order as wire pressure permits. The source resumes after those
-inputs and feedback from the last write settle and wire pressure clears. Finish cancels
-input still blocked by takeover or a wire Pause.
+Keep reading the TLS handshake and handoff ACK even when the application
+has paused downloads. On takeover, apply the latest read hold if the
+application is still connected. Release queued plaintext in order as
+wire pressure permits. Resume the live source after the backlog drains
+and final write feedback and wire pressure clear. Source Finish waits
+behind earlier plaintext during takeover or a wire Pause, subject to the
+line's closing deadline. Abort cancels pending data without sending a
+terminal record.
 
 RealityClient stays active after takeover because it must encrypt, authenticate and sequence every record; it cannot
 permanently bypass itself.

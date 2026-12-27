@@ -1,6 +1,7 @@
 #include "MuxCommon/mux_deferred_close.h"
 
 #include "line.h"
+#include "tunnel_dispatch.h"
 
 void muxDeferredCloseAdd(mux_deferred_closes_t *queue, mux_deferred_close_t *item, line_t *line)
 {
@@ -58,7 +59,8 @@ static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, bool stopping)
     {
         mux_deferred_close_t *item = queue->head;
         line_t               *line = muxDeferredCloseTake(queue, item);
-        if (lineCanStartWork(line, queue->tunnel))
+        // Stop still owes cleanup after ordinary callback admission closes.
+        if (stopping ? lineCanStartWork(line, queue->tunnel) : tunnelDispatchAdmitCallback(line, queue->tunnel))
         {
             /* The dispatch wake can itself have yielded with older Init,
              * pressure or a competing Finish still in its FIFO. */

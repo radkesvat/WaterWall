@@ -116,7 +116,7 @@ static void testPayload(uint8_t source_protocol, uint32_t length)
         encodeDatagram(uot, line, second);
         twfRequire(drop_reports == 1, "UOT repeated datagram rejection flooded diagnostics");
     }
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
     twfRequire(accepted ? drop_reports == 0 : drop_reports == 2 && strstr(captured_log, "total_drops=2") != NULL,
                "UOT final drop summary lost pending rejections or logged accepted data");
     twfReleaseObservedLine(line);

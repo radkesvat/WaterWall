@@ -95,12 +95,9 @@ Frame kinds are:
 
 ### Finish Behavior
 
-On either directional `Finish`, `KeepAliveServer`:
-
-1. destroys its own per-line state
-2. propagates the received directional finish
-
-This keeps the close path aligned with Waterwall’s normal middle-tunnel directional finish rules.
+An upstream `Finish` with a partial frame aborts the connection.
+WaterWall propagates clean `Finish` in the incoming direction and runs
+registered cleanup once. Cleanup releases the frame reader.
 
 ### Splice Support
 
@@ -129,9 +126,9 @@ ready Pong output does not wait for Resume. The worker queues Pong replies
 in order. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
 remains active and cannot permanently bypass itself.
 
-Malformed frame lengths or a failure to retain incomplete input trigger
-managed close. The node clears its reader on the borrowed line. The
-worker releases buffers for canceled deliveries.
+A malformed frame length or a failure to retain incomplete input aborts
+the borrowed line. Cleanup releases the reader and the worker recycles
+buffers for canceled deliveries.
 
 ### Node Metadata
 

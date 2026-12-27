@@ -13,6 +13,7 @@
  * separate selectable test
  */
 #pragma once
+#include "fixtures/dispatch_timers.h"
 
 #include "wevent.h"
 
@@ -212,6 +213,7 @@ static void tosWorkerEnvSetup(tos_worker_env_t *env, wid_t count, uint32_t large
     twfRequire(env->wios_master != NULL, "failed to create the test wios master pool");
 
     GSTATE.flag_initialized      = true;
+    GSTATE.line_close_timeout_ms = 600000;
     GSTATE.workers               = env->workers;
     GSTATE.workers_count         = (uint32_t) count;
     GSTATE.shortcut_buffer_pools = env->pools;
@@ -309,6 +311,8 @@ static void tosWorkerEnvTeardown(tos_worker_env_t *env)
         discard tosSetCurrentWorker(wi);
         workerMessagesCloseAdmission(&env->workers[wi]);
         wloopBeginQuiesce(env->loops[wi]);
+        tunnelDispatchQuiesce(&env->workers[wi]);
+        tunnelDispatchDrain(&env->workers[wi]);
         workerMessagesDestroy(&env->workers[wi]);
         wloopDestroy(&env->loops[wi]);
         env->workers[wi].loop = NULL;

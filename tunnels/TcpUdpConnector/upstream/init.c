@@ -6,10 +6,9 @@ void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (entry == NULL)
     {
         tunnelLogTransportRefusal(t, lineGetDestinationAddressContext(l), kAddressContextTransportBoth);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
 
-    tcpudpconnectorLinestateInitialize(lineGetState(l, t), entry);
     tunnelSelectUpstreamInit(t, l, entry);
 }

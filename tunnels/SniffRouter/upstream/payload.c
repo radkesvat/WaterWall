@@ -1,14 +1,15 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 static void onSniffTimeout(wtimer_t *timer)
 {
     sniffrouter_lstate_t *ls = weventGetUserdata(timer);
     assert(ls->sniff_timer == timer && ls->route_kind == kSniffRouteUndecided);
     ls->sniff_timer = NULL;
-    if (lineCanStartWork(ls->waiting.line, ls->waiting.router))
-        tunnelCloseFrom(ls->waiting.router, ls->waiting.line, sniffrouterCleanup);
+    if (tunnelDispatchAdmitCallback(ls->waiting.line, ls->waiting.router))
+        tunnelCloseFrom(ls->waiting.router, ls->waiting.line);
 }
 
 static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, uint32_t timeout_ms)
@@ -21,7 +22,7 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
     if (ls->sniff_timer == NULL)
     {
         LOGE("SniffRouter: could not arm classification deadline, closing line");
-        tunnelCloseFrom(t, l, sniffrouterCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
     ls->waiting.router = t;
@@ -45,7 +46,7 @@ void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tu
     routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next, ls->datagram_input);
     // A configured target remains a routing decision even when it names next.
     if (target == NULL)
-        tunnelMakeTransparent(t, l, sniffrouterCleanup);
+        tunnelMakeTransparent(t, l);
 }
 
 void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -60,7 +61,7 @@ void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->datagram_input, "SniffRouter");
     if (view == NULL)
     {
-        tunnelCloseFrom(t, l, sniffrouterCleanup);
+        tunnelCloseFrom(t, l);
         return;
     }
 

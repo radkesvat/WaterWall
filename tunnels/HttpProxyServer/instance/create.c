@@ -11,12 +11,13 @@ static usercontroller_payload_mode_t httpproxyserverResolvePayloadMode(tunnel_t 
 
 tunnel_t *httpproxyserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(hps_tstate_t), sizeof(hps_lstate_t));
+    tunnel_t *t = tunnelCreate(node, sizeof(hps_tstate_t), sizeof(hps_session_t));
     if (! t)
         return NULL;
     hps_tstate_t *ts   = tunnelGetState(t);
     t->fnInitU         = httpproxyserverTunnelUpstreamInit;
     t->fnFinishU       = httpproxyserverTunnelUpstreamFinish;
+    t->onLineCleanup   = hpsCleanupLine;
     t->fnPayloadU      = httpproxyserverTunnelUpstreamPayload;
     t->fnPauseU        = httpproxyserverTunnelUpstreamPause;
     t->fnResumeU       = httpproxyserverTunnelUpstreamResume;
@@ -28,7 +29,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     t->onChain         = httpproxyserverTunnelOnChain;
     t->onPrepare       = httpproxyserverTunnelOnPrepair;
     t->onWorkerQuiesce = httpproxyserverTunnelOnWorkerQuiesce;
-    t->onWorkerStop    = httpproxyserverTunnelOnWorkerStop;
     t->onDestroy       = httpproxyserverTunnelDestroy;
     if (! hpsParseSettings(ts, node))
     {

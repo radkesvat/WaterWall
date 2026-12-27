@@ -19,7 +19,7 @@ bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
     }
 
     ls->next_init_sent = true;
-    return lineCallWithRef(l, tunnelNextUpstreamInit, t) && ls->owned_registered;
+    return lineCallWithRef(l, tunnelNextUpstreamInit, t) && lineCanStartWork(l, t);
 }
 
 void ptcOpenLineTask(tunnel_t *t, line_t *l)
@@ -40,7 +40,7 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
 
     if (ls->kind == kPtcLineKindUdp && ! ptcArmUdpIdleOnOwnerThread(ls))
     {
-        ptcCloseLineFromNetwork(t, l);
+        tunnelCloseFrom(t, l);
     }
     ptcNextGateLeave(t);
 }
@@ -48,8 +48,7 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
 static void ptcSettleFeedback(void *userdata)
 {
     ptc_lstate_t  *ls                 = userdata;
-    if (wwLwipBridgeContinueReceive(
-            &ls->feedback_credit, ls->tunnel, ls->line, true, ls->read_paused, ptcDeliverPayloadTask, ptcCloseLineTask))
+    if (wwLwipBridgeContinueReceive(&ls->feedback_credit, ls->tunnel, ls->line, ls->read_paused, ptcDeliverPayloadTask))
         return;
     const uint32_t received           = ls->feedback_credit.pending;
     ls->feedback_credit.pending       = 0;
@@ -76,7 +75,7 @@ static void ptcSettleFeedback(void *userdata)
 static void ptcResumeWriter(void *userdata)
 {
     ptc_lstate_t *ls = userdata;
-    if (! ls->write_paused && ls->tcp_pcb != NULL)
+    if (! ls->write_paused && ls->write_pause_sent && ls->tcp_pcb != NULL && tunnelCanSend(ls->tunnel, ls->line, true))
     {
         tunnel_t *t = ls->tunnel;
         if (! ptcNextGateEnter(t))
@@ -92,7 +91,8 @@ static void ptcResumeWriter(void *userdata)
 
 void ptcAwaitFeedback(ptc_lstate_t *ls)
 {
-    wwLwipBridgeAwaitFeedback(&ls->feedback_credit, ls->line, true, ls->read_paused_len, ptcSettleFeedback, ls);
+    wwLwipBridgeAwaitFeedback(
+        &ls->feedback_credit, ls->tunnel, ls->line, true, ls->read_paused_len, ptcSettleFeedback, ls);
 }
 
 static void ptcSubmitHeldDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -143,14 +143,15 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (! ptcArmUdpIdleOnOwnerThread(ls))
         {
             bufferpoolReuseBuffer(pool, buf);
-            ptcCloseLineFromNetwork(t, l);
+            tunnelCloseFrom(t, l);
             ptcNextGateLeave(t);
             return;
         }
         if (ls->read_paused)
             lineReuseBuffer(l, buf);
-        else if (! udpIngressDefer(&ls->udp_ingress, l, true, buf, ptcDeliverHeldDatagram, ls))
-            tunnelNextUpstreamPayload(t, l, buf);
+        else
+            udpIngressReceive(
+                &ls->udp_ingress, l, t, true, buf, NULL, 0, tunnelNextUpstreamPayload, ptcDeliverHeldDatagram, ls);
     }
     else
     {
@@ -167,26 +168,27 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
 void ptcCloseLineTask(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls = lineGetState(l, t);
-    if (wwLwipBridgeBeginFinish(&ls->feedback_credit))
-    {
-        ptcAwaitFeedback(ls);
-        return;
-    }
     if (! ptcNextGateEnter(t))
     {
         ptcCloseLineForStop(t, l);
         return;
     }
-    ptcCloseLineFromNetwork(t, l);
+    if (ptcEnsureNextInit(t, l, ls))
+        wwLwipBridgePeerFinished(&ls->feedback_credit, t, l, false, ptcWriteRetryTask);
     ptcNextGateLeave(t);
 }
 
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls = lineGetState(l, t);
-    if (! ls->write_paused && ls->write_pause_sent)
+    if (ls->write_paused || ls->tcp_pcb == NULL)
+        return;
+    if (tunnelInputBlocked(t, l, false))
+        tunnelUnblockDownstreamPayload(t, l);
+    if (lineCanStartWork(l, t) && ls->write_pause_sent && tunnelCanSend(t, l, true))
     {
-        const bool waiting = tunnelAfterFeedback(l, &ls->feedback_credit.writer, ptcResumeWriter, ls);
+        const bool waiting = tunnelDecide(
+            t, l, false, kTunnelDecisionInputDrained, false, &ls->feedback_credit.writer, ptcResumeWriter, ls);
         discard    waiting;
     }
 }

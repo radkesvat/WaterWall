@@ -16,7 +16,7 @@ void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         lineReuseBuffer(l, buf);
         softiplimiterLogActiveClose(t, l, ls, NULL, &result);
-        tunnelCloseFrom(t, l, softiplimiterLinestateDestroy);
+        tunnelFailLine(t, l);
         return;
     }
 

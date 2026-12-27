@@ -189,8 +189,8 @@ uses `destination-domain` and `target`.
   Even a partial read refreshes the active idle timeout on TcpListener
   (default 600 seconds). The initial timeout (default 60 seconds) covers the
   wait for the first bytes.
-- Input submitted during branch Init or replay follows the original
-  bytes. The worker holds later input in order until its turn.
+- Input submitted during branch `Init` or replay waits in this line's queue
+  until SniffRouter finishes submitting the initial batch.
 
 - SniffRouter selects a transport during `Init`, preferring TCP when the line
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,

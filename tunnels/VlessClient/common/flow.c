@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_pressure.h"
 
 void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
@@ -7,7 +8,7 @@ void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
         return;
     assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
            bufferreaderEntryCount(&ls->reader) == 0);
-    tunnelMakeTransparent(t, l, vlessclientCleanup);
+    tunnelMakeTransparent(t, l);
 }
 
 /* The caller supplies a flow frame or a physical timer-root reference. */
@@ -19,7 +20,7 @@ static void sendDueRequest(tunnel_t *t, line_t *l)
 
     const bool complete = ls->kind == kVlessClientLineKindDirect && ls->response_complete;
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
-        vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+        tunnelCloseFrom(t, l);
     else if (complete && lineCanStartWork(l, t))
         vlessclientTryCompleteTcp(t, l, ls);
 }
@@ -29,11 +30,13 @@ static void sendIdleHeader(void *owner)
     vlessclient_lstate_t *ls   = owner;
     line_t               *line = ls->line;
     tunnel_t             *t    = ls->tunnel;
-    if (! lineCanStartWork(line, t) || ls->request_sent || ls->carrier_paused)
+    if (ls->request_sent || ls->carrier_paused ||
+        (ls->kind == kVlessClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
         return;
-    if (ls->kind == kVlessClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    if (ls->kind == kVlessClientLineKindUdpCarrier && tunnelPressurePending(t, line, true))
     {
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        if (! tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ls->due_wake, sendIdleHeader, ls))
+            tunnelFailLine(t, line);
         return;
     }
     lineRef(line);
@@ -44,13 +47,14 @@ static void sendIdleHeader(void *owner)
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vlessclient_lstate_t *ls = owner;
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
+        return;
     if (event == kFirstPayloadWindowDue)
         sendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
-        if (lineCanStartWork(ls->line, ls->tunnel))
-            vlessclientCloseLine(ls->tunnel, ls->line, kVlessClientCloseInternal);
+        tunnelCloseFrom(ls->tunnel, ls->line);
     }
 }
 
@@ -74,7 +78,7 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
         sendDueRequest(t, l);
         break;
     case kFirstPayloadWindowArmFailed:
-        vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+        tunnelCloseFrom(t, l);
         break;
     case kFirstPayloadWindowArmed:
         break;
@@ -113,6 +117,6 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     ls->carrier_paused = paused;
     tunnelPrevDownstreamPressure(t, ls->application_line, paused);
-    if (! paused)
+    if (! paused && lineCanStartWork(ls->application_line, t))
         sendDueRequest(t, l);
 }

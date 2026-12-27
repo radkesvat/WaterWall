@@ -29,6 +29,7 @@ if(TARGET QuicClient OR TARGET QuicServer)
       QUIC_TEST_CERT="${CMAKE_SOURCE_DIR}/tests/speedtests/_shared/server.crt"
       QUIC_TEST_KEY="${CMAKE_SOURCE_DIR}/tests/speedtests/_shared/server.key")
   target_link_options(quic_node_test PRIVATE
+    "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=abortProgramNow" "-Wl,--wrap=requestProgramShutdown"
     "-Wl,--wrap=bufferpoolGetLargeBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolTryGetBestFit"

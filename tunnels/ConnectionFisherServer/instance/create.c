@@ -10,12 +10,11 @@ tunnel_t *connectionfisherserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &connectionfisherserverTunnelUpstreamInit;
-    t->fnFinishU  = &connectionfisherserverTunnelUpstreamFinish;
-    t->fnPayloadU = &connectionfisherserverTunnelUpstreamPayload;
-    t->fnPauseU   = &connectionfisherserverTunnelUpstreamPause;
-    t->fnResumeU  = &connectionfisherserverTunnelUpstreamResume;
-    t->fnFinishD  = &connectionfisherserverTunnelDownstreamFinish;
+    t->onLineCleanup = connectionfisherserverLinestateDestroy;
+    t->fnInitU       = &connectionfisherserverTunnelUpstreamInit;
+    t->fnPayloadU    = &connectionfisherserverTunnelUpstreamPayload;
+    t->fnPauseU      = &connectionfisherserverTunnelUpstreamPause;
+    t->fnResumeU     = &connectionfisherserverTunnelUpstreamResume;
 
     return t;
 }

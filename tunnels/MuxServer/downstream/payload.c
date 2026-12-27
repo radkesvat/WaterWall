@@ -20,7 +20,7 @@ void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     }
 
     assert(child_ls->parent != NULL);
-    if (UNLIKELY(child_ls->parent->parent_finishing))
+    if (UNLIKELY(! muxParentActive(t, child_ls->parent->l)))
     {
         lineReuseBuffer(child_l, buf);
         return;

@@ -76,36 +76,44 @@ static void caseBlockedReplay(twf_worker_env_t *env)
         {
             tunnel_feedback_wait_t whole = {0}, local = {0}, quiet = {0}, writer = {0};
             char              one = '1', two = '2', three = '3', four = '4';
-            twfRequire(tunnelAfterPayload(line, true, &whole, recordDecision, &three) &&
-                           tunnelAfterReceiverPayload(path[kC], line, true, &local, recordDecision, &two) &&
-                           tunnelAfterNeighborGateClears(path[kB], line, true, &writer, recordDecision, &four) &&
-                           tunnelAfterFeedback(line, &quiet, recordDecision, &one),
-                       "failed to wait for delivery");
+            twfRequire(
+                tunnelAfterPayload(line, true, &whole, recordDecision, &three) &&
+                    tunnelDecide(
+                        path[kC], line, true, kTunnelDecisionInputDrained, false, &local, recordDecision, &two) &&
+                    tunnelDecide(
+                        path[kB], line, true, kTunnelDecisionWritable, false, &writer, recordDecision, &four) &&
+                    tunnelContinue(line, &quiet, recordDecision, &one),
+                "failed to wait for delivery");
             tunnelPrevDownstreamPayload(path[kD], line, payload(line, 'x'));
             tunnelUnblockUpstreamPayload(path[kC], line);
-            twfRequireEqualText(events.seq, "1xap", "feedback was blocked, polled or passed by the suffix");
-            twfRequire(tunnelFeedbackPending(&whole) && tunnelFeedbackPending(&local) &&
-                           ! wloopDeferPending(&env->worker.dispatch.wake),
+            twfRequireEqualText(
+                events.seq, "1xabcdp23", "Pause passed the ready suffix or held an empty input completion");
+            twfRequire(! tunnelFeedbackPending(&whole) && ! tunnelFeedbackPending(&local) &&
+                           tunnelFeedbackPending(&writer) && ! wloopDeferPending(&env->worker.dispatch.wake),
                        "reblocked input spun or completed early");
             tunnelNextUpstreamPayload(path[kB], line, payload(line, 'e'));
             tunnelUnblockUpstreamPayload(path[kC], line);
             twfRequire(! tunnelPayloadPending(line, true) && ! tunnelFeedbackPending(&whole) &&
-                           ! tunnelFeedbackPending(&local) && ! strncmp(events.seq, "1xapbcde", 8) &&
+                           ! tunnelFeedbackPending(&local) && ! strcmp(events.seq, "1xabcdp23e4") &&
                            ! tunnelFeedbackPending(&writer) && events.len == 11,
                        "new input passed older work or a waiting decision was lost");
             tunnelBlockUpstreamPayload(path[kC], line);
             twfRequire(tunnelNeighborPayloadBlocked(path[kB], line, true) &&
-                           tunnelAfterNeighborGateClears(path[kB], line, true, &writer, recordDecision, &four) &&
+                           tunnelDecide(
+                               path[kB], line, true, kTunnelDecisionWritable, false, &writer, recordDecision, &four) &&
                            tunnelFeedbackPending(&writer) && ! wloopDeferPending(&env->worker.dispatch.wake),
                        "empty block polled or allowed the next handoff");
             /* B's neighbor and the receiver are both C. Only the wait kind differs. */
-            twfRequire(! tunnelAfterReceiverPayload(path[kC], line, true, &writer, recordDecision, &four) &&
-                           tunnelAfterNeighborGateClears(path[kB], line, true, &writer, recordDecision, &four),
-                       "gate wait accepted a different request or rejected its duplicate");
-            twfRequire(tunnelAfterReceiverPayload(path[kC], line, true, &local, recordDecision, &two) &&
-                           ! tunnelFeedbackPending(&local) && tunnelFeedbackPending(&writer) && events.len == 12 &&
-                           events.seq[11] == two,
-                       "an empty gate should hold only the writer");
+            twfRequire(
+                ! tunnelDecide(
+                    path[kC], line, true, kTunnelDecisionInputDrained, false, &writer, recordDecision, &four) &&
+                    tunnelDecide(path[kB], line, true, kTunnelDecisionWritable, false, &writer, recordDecision, &four),
+                "gate wait accepted a different request or rejected its duplicate");
+            twfRequire(
+                tunnelDecide(path[kC], line, true, kTunnelDecisionInputDrained, false, &local, recordDecision, &two) &&
+                    ! tunnelFeedbackPending(&local) && tunnelFeedbackPending(&writer) && events.len == 12 &&
+                    events.seq[11] == two,
+                "an empty gate should hold only the writer");
             tunnelUnblockUpstreamPayload(path[kC], line);
             twfRequire(! tunnelNeighborPayloadBlocked(path[kB], line, true) && ! tunnelFeedbackPending(&writer) &&
                            events.len == 13 && events.seq[12] == four,
@@ -116,14 +124,26 @@ static void caseBlockedReplay(twf_worker_env_t *env)
         {
             path[kB]->fnFinishU = finishWithReadyReceiver;
             wloopInvokeNormalCallback(env->loop, openBeforeFinish, line);
+            if (mode == 2)
+            {
+                twfRequireEqualText(events.seq, "abcBdp", "the late Pause lost or overtook an earlier delivery");
+                twfRequire(lineIsAlive(line) && tunnelPayloadPending(line, true) && ! lineRunnableEventCount(line),
+                           "reblocking dropped final output or kept a parked Finish runnable");
+                tunnelUnblockUpstreamPayload(path[kC], line);
+            }
             twfRequireEqualText(
-                events.seq, mode == 1 ? "BabcfCDE" : "BapCDE", "Finish lost ready output or waited for Resume");
+                events.seq, mode == 1 ? "abcfBCDE" : "abcBdpfCDE", "Finish lost ready output or waited for Resume");
         }
         else
         {
             path[kB]->fnFinishU = finishWithBlockedReceiver;
             closeHere(path[kA], line);
-            twfRequireEqualText(events.seq, "BCDE", "a closed source waited for a future handshake");
+            twfRequireEqualText(events.seq, "B", "Finish skipped the blocked handshake");
+            twfRequire(line->backlog_count == 4 && ! lineRunnableEventCount(line) && line->close_item &&
+                           lineCanStartWork(line, path[kC]),
+                       "the handshake lost its ordered suffix");
+            tunnelUnblockUpstreamPayload(path[kC], line);
+            twfRequireEqualText(events.seq, "BabcCDE", "a closed source lost its last uploads");
         }
         checkDeath(line);
     }
@@ -147,7 +167,7 @@ static void caseReblockAcrossYield(twf_worker_env_t *env)
     // schedule 'a', but the worker must wait for its fairness wake to deliver it.
     line_t *other = createBackloggedLine(env);
     tunnelUnblockUpstreamPayload(path[kC], line);
-    twfRequire(lineRunnableEventCount(line) == 1 && tunnelReceiverPayloadPending(path[kC], line, true) && ! events.len,
+    twfRequire(lineRunnableEventCount(line) == 2 && tunnelReceiverPayloadPending(path[kC], line, true) && ! events.len,
                "replay skipped the yield or failed to schedule the oldest payload");
     tunnelBlockUpstreamPayload(path[kC], line);
     tunnelNextUpstreamPayload(path[kB], line, payload(line, 'c'));
@@ -179,10 +199,11 @@ static void caseSerialGates(twf_worker_env_t *env)
         tunnel_feedback_wait_t settled = {0}, source = {0};
         char              done = '!', quiet = '#';
         twfRequire(tunnelAfterPayload(line, true, &settled, recordDecision, &done), "writer failed to wait");
-        twfRequire(! tunnelPayloadBatchShouldYield(line, true, 1), "small parked bodies counted as runnable events");
-        twfRequire(! tunnelLinkedDeliveryPending(line, NULL, true), "source-only wait counted its own parked input");
-        twfRequire(tunnelAfterLinkedPayload(line, NULL, true, &source, recordDecision, &quiet),
-                   "reader without a backend could not wait for source feedback");
+        twfRequire(tunnelPayloadBatchShouldYield(line, true, 2) && ! tunnelPayloadBatchShouldYield(line, true, 3) &&
+                       ! tunnelPayloadBatchShouldYield(line, false, 1),
+                   "parked record limit lost its direction");
+        twfRequire(tunnelContinue(line, &source, recordDecision, &quiet),
+                   "reader without a backend could not continue independently");
         tunnelUnblockUpstreamPayload(path[first], line);
         unsigned last = first == kC ? kD : kC;
         twfRequireEqualText(events.seq, "#", "a missing backend made the reader wait for its own parked input");
@@ -207,10 +228,107 @@ static sbuf_t *queuedAllocation(size_t capacity, size_t length)
     return buf;
 }
 
+static void observeDrained(void *ctx)
+{
+    line_t *line = ctx;
+    twfRequire(! tunnelReceiverPayloadPending(path[kC], line, true) && ! lineQueuedCost(line, true).charge &&
+                   admission.settlements == (unsigned) admission.marker,
+               "the drain notification ran before input settlement");
+    twfRecord(&events, '!');
+}
+
+static void caseInputDrained(twf_worker_env_t *env)
+{
+    enum
+    {
+        kEmpty,
+        kDeliverEmpty,
+        kDropEmpty,
+        kDiscardEmpty,
+        kRetire,
+        kAbort
+    };
+    path[kC]->fnPayloadU = acceptInput;
+    for (unsigned mode = kEmpty; mode <= kAbort; ++mode)
+    {
+        twfSetCase("one input drain rechecks new arrivals, settles empty datagrams and cancels on retirement");
+        events = abort_order = (twf_trace_t) {0};
+        admission            = (admission_trace_t) {.reject = mode == kDropEmpty};
+        line_t *line         = createLine(path[kA]);
+        twfRequire(addresscontextSetIpAddressPortProtocol(
+                       &lineGetRoutingContext(line)->dest_ctx, "127.0.0.1", 53, IP_PROTO_UDP),
+                   "invalid input drain fixture");
+        tunnelNextUpstreamInit(path[kA], line);
+        tunnel_feedback_wait_t wait = {0};
+        tunnelBlockUpstreamPayload(path[kC], line);
+        wloopEnterOperation();
+        for (unsigned i = 0; i < 2; ++i)
+            twfRequire(
+                tunnelDecide(path[kC], line, true, kTunnelDecisionInputDrained, false, &wait, observeDrained, line),
+                "duplicate registration was not coalesced");
+        if (mode != kEmpty)
+            twfRequire(checkedInput(path[kB], line, true, queuedAllocation(64, 0)) == kTunnelPayloadQueued,
+                       "an empty datagram failed admission");
+        twfRequire(! events.len && tunnelFeedbackPending(&wait), "the wake nested inside its requesting root");
+        wloopLeaveOperation(env->loop);
+        if (mode != kEmpty)
+        {
+            twfRequire(! events.len && tunnelFeedbackPending(&wait) && ! wloopDeferPending(&env->worker.dispatch.wake),
+                       "a refilled input released its wake or started polling");
+            if (mode == kAbort)
+                tunnelFailLine(path[kB], line);
+            else if (mode == kRetire)
+                closeHere(path[kC], line);
+            else if (mode == kDiscardEmpty)
+                tunnelDiscardInput(path[kC], line, true);
+            else
+                tunnelUnblockUpstreamPayload(path[kC], line);
+            twfRequire(admission.settlements == 1 && admission.commits == (unsigned) (mode <= kDropEmpty) &&
+                           admission.delivered == (mode == kDeliverEmpty),
+                       "incorrect grant outcome on last datagram");
+        }
+        twfRequire(! tunnelFeedbackPending(&wait), "a released or retired input kept its wait");
+        if (mode < kRetire)
+        {
+            twfRequireEqualText(
+                events.seq, mode == kDeliverEmpty ? "x!" : "!", "drained input lost or repeated its notification");
+            closeHere(path[kA], line);
+        }
+        else
+            twfRequire(! strchr(events.seq, '!') && ! lineIsAlive(line), "a dead slot ran its input notification");
+        checkDeath(line);
+    }
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
+}
+
+static void caseSilentReblock(twf_worker_env_t *env)
+{
+    twfSetCase("a silent gate rechecks a scheduled writer without any waiting event");
+    events       = (twf_trace_t) {0};
+    line_t *line = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    tunnel_feedback_wait_t writer = {0};
+    char                   done   = 'w';
+    tunnelBlockUpstreamPayload(path[kC], line);
+    for (unsigned i = 0; i < 2; ++i)
+        twfRequire(tunnelDecide(path[kB], line, true, kTunnelDecisionWritable, false, &writer, recordDecision, &done),
+                   "silent writer lost its subscription");
+    wloopEnterOperation();
+    tunnelUnblockUpstreamPayload(path[kC], line);
+    tunnelBlockUpstreamPayload(path[kC], line);
+    wloopLeaveOperation(env->loop);
+    twfRequire(! events.len && tunnelFeedbackPending(&writer) && ! wloopDeferPending(&env->worker.dispatch.wake),
+               "a writer ran or started polling after the gate closed");
+    tunnelUnblockUpstreamPayload(path[kC], line);
+    twfRequireEqualText(events.seq, "w", "silent writer did not run exactly once");
+    closeHere(path[kA], line);
+    checkDeath(line);
+}
+
 static void overflowAndCloseCompanion(void *userdata)
 {
     line_t      *root = userdata;
-    const size_t size = (2U << 20) + 1;
+    const size_t size = (8U << 20) + 1;
     twfRequire(tunnelSubmitPayload(path[kB], other_line, true, queuedAllocation(size, size), NULL, NULL) ==
                    kTunnelPayloadRefused,
                "an oversized upload did not trigger forced cleanup");
@@ -232,68 +350,23 @@ static void caseCleanupAfterOverflow(twf_worker_env_t *env)
     tunnelNextUpstreamInit(path[kA], other_line);
     tunnelBlockUpstreamPayload(path[kC], other_line);
     path[kB]->fnEstD = closeBeforeDrain;
+    abort_order      = (twf_trace_t) {0};
     wloopInvokeNormalCallback(env->loop, overflowAndCloseCompanion, root);
     path[kB]->fnEstD = tunnelDefaultDownstreamEst;
-    twfRequireEqualText(events.seq, "kCDEA", "forced cleanup lost B's destructor or also entered its Finish");
+    twfRequireEqualText(events.seq, "k", "forced cleanup lost B's destructor or also entered its Finish");
+    twfRequireEqualText(abort_order.seq, "BCDEA", "Abort must settle the creator last");
     checkDeath(other_line);
     other_line = NULL;
     closeHere(path[kA], root);
     checkDeath(root);
 }
 
-static void caseDirectionalLimits(twf_worker_env_t *env)
+#include "tunnel_dispatch_budgets.h"
+
+static bool refuseParkedCharge(void *context, size_t charge, bool parked)
 {
-    const enum ram_profiles_e initial    = GSTATE.ram_profile;
-    const enum ram_profiles_e profiles[] = {kRamProfileS1Memory,
-                                            kRamProfileS2Memory,
-                                            kRamProfileM1Memory,
-                                            kRamProfileM2Memory,
-                                            kRamProfileL1Memory,
-                                            kRamProfileL2Memory};
-    for (size_t i = 0; i < ARRAY_SIZE(profiles); ++i)
-    {
-        twfSetCase("shared directional limits accept equality in every RAM profile and reject a one-byte excess");
-        GSTATE.ram_profile = profiles[i];
-        events             = (twf_trace_t) {0};
-        line_t *line       = createLine(path[kA]);
-        tunnelNextUpstreamInit(path[kA], line);
-        tunnelBlockUpstreamPayload(path[kB], line);
-        tunnelBlockUpstreamPayload(path[kC], line);
-        tunnelBlockDownstreamPayload(path[kC], line);
-        for (unsigned j = 0; j < 2; ++j)
-        {
-            sbuf_t *body = queuedAllocation(1U << 20, 1U << 20);
-            twfRequire(tunnelPayloadBatchShouldYield(line, true, 1) == (j == 1) &&
-                           ! tunnelPayloadBatchShouldYield(line, false, 1),
-                       "parked input should yield only upstream at 1 MiB while a second body still fits");
-            twfRequire(tunnelPayloadFitsQueue(line, true, body) &&
-                           tunnelSubmitPayload(path[j], line, true, body, NULL, NULL) == kTunnelPayloadQueued,
-                       "a fitting body was refused");
-        }
-        sbuf_t *empty = queuedAllocation((8U << 20) - sizeof(sbuf_t) - kSbufAllocationAlignment, 0);
-        twfRequire(sbufGetQueueCharge(empty) == (8U << 20) && tunnelPayloadFitsQueue(line, false, empty) &&
-                       tunnelSubmitPayload(path[kD], line, false, empty, NULL, NULL) == kTunnelPayloadQueued,
-                   "the full upstream queue denied an empty reply at the exact charge limit");
-        tunnelPrevDownstreamEst(path[kC], line);
-        twfRequireEqualText(events.seq, "e", "data capacity blocked control");
-        sbuf_t *extra = payload(line, 'x');
-        twfRequire(tunnelNeighborPayloadFits(path[kC], line, true, extra) &&
-                       ! tunnelNeighborPayloadFits(path[kB], line, true, extra),
-                   "full parked input should leave an idle forward hop available");
-        twfRequire(! tunnelPayloadFitsQueue(line, true, extra) && ! tunnelPayloadFitsQueue(line, false, extra) &&
-                       sbufGetRawPtr(extra)[0] == 'x' && lineCanStartWork(line, path[kC]),
-                   "capacity probe consumed data, closed the line or missed pressure");
-        admission     = (admission_trace_t) {0};
-        const bool up = i % 2 == 0;
-        twfRequire(checkedInput(path[up ? kB : kD], line, up, extra) == kTunnelPayloadRefused &&
-                       admission.settlements == 1 && ! admission.marker && ! admission.commits &&
-                       ! tunnelPayloadPending(line, true) && ! tunnelPayloadPending(line, false),
-                   "overflow left retained data or committed a refused grant");
-        twfRequireEqualText(events.seq, "eBCDEA", "overflow failed to settle the participants");
-        checkDeath(line);
-        twfRequire(! wloopDeferPending(&env->worker.dispatch.wake), "spurious wake after overflow");
-    }
-    GSTATE.ram_profile = initial;
+    discard context;
+    return ! parked || ! charge;
 }
 
 static void caseBlockedGrant(void)
@@ -313,8 +386,8 @@ static void caseBlockedGrant(void)
                        checkedInput(path[kD], line, false, body) == kTunnelPayloadQueued && admission.marker &&
                        ! admission.commits && ! admission.settlements,
                    "blocked grant ran early");
-        twfRequire(! tunnelDispatchHasRunnableEntries(line) && tunnelPayloadBatchShouldYield(line, false, 1) &&
-                       ! tunnelPayloadBatchShouldYield(line, true, 1),
+        twfRequire(! tunnelDispatchHasRunnableEntries(line) && tunnelProducerShouldYield(line, false) &&
+                       ! tunnelProducerShouldYield(line, true),
                    "one parked byte should yield only downstream at 4 MiB of charge");
         twfRequire(tunnelLinkedDeliveryPending(source, line, false) &&
                        ! tunnelLinkedDeliveryPending(source, line, true),
@@ -326,9 +399,30 @@ static void caseBlockedGrant(void)
                    "lost or repeated blocked grant settlement");
         checkDeath(line);
     }
-    path[kC]->fnPayloadD = payloadDown;
-    closeHere(path[kA], source);
+
+    twfSetCase("a budget refusal while reblocking a ready line preserves its pending Abort");
+    admission = (admission_trace_t) {0};
+    tunnelBlockDownstreamPayload(path[kC], source);
+    twfRequire(checkedInput(path[kD], source, false, payload(source, 'x')) == kTunnelPayloadQueued,
+               "missing grant before reblock");
+    // Model a detached Mux binding with no remaining quota for blocked
+    // work. The writer becomes ready, then loses capacity before its turn.
+    buffer_budget_t budget;
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    const tunnel_budget_observer_t observer = {.update = refuseParkedCharge};
+    wloopEnterOperation();
+    tunnelUnblockDownstreamPayload(path[kC], source);
+    twfRequire(lineRunnableEventCount(source) == 1 && lineTryRebindBudget(path[kD], source, false, &budget, SIZE_MAX),
+               "failed to transfer the ready writer's grant");
+    lineObserveBudget(path[kD], source, false, &observer);
+    tunnelBlockDownstreamPayload(path[kC], source);
+    twfRequire(source->aborting && ! admission.settlements, "reblock failed to request Abort before settlement");
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(! lineIsAlive(source) && ! admission.commits && admission.settlements == 1 && ! admission.delivered &&
+                   ! budget.used.charge && ! budget.used.bytes,
+               "parking displaced Abort or leaked the writer's grant");
     checkDeath(source);
+    path[kC]->fnPayloadD = payloadDown;
 }
 
 static void receiveBlockedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -355,16 +449,16 @@ static void caseBlockedDatagrams(void)
                "invalid UDP fixture");
     tunnelNextUpstreamInit(path[kA], line);
     tunnelBlockUpstreamPayload(path[kC], line);
-    sbuf_t *full = queuedAllocation((8U << 20) - sizeof(sbuf_t) - kSbufAllocationAlignment, 0);
-    twfRequire(! tunnelPayloadFitsQueue(line, true, full), "storage estimate omitted datagram metadata");
-    lineReuseBuffer(line, full);
     char name[] = "a.test";
     addresscontextDomainSetConstMem(&route->src_ctx, name, 6);
     for (unsigned i = 0; i < 2; ++i)
     {
         route->local_listener_port = 100 + i;
         route->peer_source_port    = 200 + i;
-        tunnelNextUpstreamPayload(path[kB], line, queuedAllocation(64, i));
+        sbuf_t      *buf           = queuedAllocation(64, i);
+        const size_t cost          = sbufGetQueueCharge(buf) + tunnelQueuedEventSize() + sizeof(*route) + sizeof(name);
+        tunnelNextUpstreamPayload(path[kB], line, buf);
+        twfRequire(lineQueuedCost(line, true).charge == (i + 1) * cost, "datagram charge omitted its snapshot");
         ++name[0];
     }
     twfRequire(! events.len, "UDP receiver ran before readiness");
@@ -389,30 +483,66 @@ static line_t *parkBeforeDrain(tunnel_feedback_wait_t *decision, admission_trace
     return line;
 }
 
+static void releaseSiblingGate(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    twfRequire(reason == kLineCleanupAbort, "worker drain attempted graceful cleanup");
+    twfRecord(twfTrace(t), 'k');
+    if (line == outer_line && lineCanStartWork(other_line, t))
+        tunnelUnblockUpstreamPayload(t, other_line);
+}
+
 static void caseEmptyGateDrain(void)
 {
     twfSetCase("an empty gate owns a writer wait even without a payload or runnable event");
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 8192, 0);
     twf_trace_t trace = {0};
-    tunnel_t   *owner = twfCreatePrevTunnel(&trace);
-    tunnel_t   *sink  = twfCreateNextTunnel(&trace);
+    tunnel_t   *owner   = twfCreatePrevTunnel(&trace);
+    tunnel_t   *sink    = twfCreateNextTunnel(&trace);
+    sink->onLineCleanup = releaseSiblingGate;
     tunnelBind(owner, sink);
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {owner, sink}, 2, false);
-    line_t         *line  = twfObservedLine(owner);
+
+    // The first line's cleanup releases a shared writer. Opening its
+    // sibling's last empty gate must not let that sibling escape drain.
+    outer_line = twfObservedLine(owner);
+    tunnelNextUpstreamInit(owner, outer_line);
+    tunnelBlockUpstreamPayload(sink, outer_line);
+    line_t *line = other_line = twfObservedLine(owner);
     tunnelNextUpstreamInit(owner, line);
     tunnelBlockUpstreamPayload(sink, line);
     tunnel_feedback_wait_t writer = {0};
     twfRequire(! tunnelNeighborPayloadBlocked(owner, line, false) && tunnelNeighborPayloadBlocked(owner, line, true) &&
                    ! tunnelPayloadPending(line, true) && ! tunnelDispatchHasRunnableEntries(line) &&
-                   tunnelAfterNeighborGateClears(owner, line, true, &writer, rejectDecision, NULL) &&
+                   tunnelDecide(owner, line, true, kTunnelDecisionWritable, false, &writer, rejectDecision, NULL) &&
                    tunnelFeedbackPending(&writer),
                "an empty receiver block failed to hold only its incoming writer");
+    // A gate released before shutdown leaves this line to its owner.
+    line_t *idle = twfObservedLine(owner);
+    tunnelNextUpstreamInit(owner, idle);
+    tunnelBlockUpstreamPayload(sink, idle);
+    tunnelUnblockUpstreamPayload(sink, idle);
+    twfRequire(! twfWorkerRunnableCount(&env) && ! wloopDeferPending(&env.worker.dispatch.wake),
+               "an empty gate kept the worker awake");
+    wloopBeginQuiesce(env.loop);
     tunnelDispatchQuiesce(&env.worker);
     twfRequire(! tunnelFeedbackPending(&writer), "quiescence missed the empty gate's writer");
+    tunnelFailLine(owner, outer_line);
+    twfRequire(lineIsAlive(outer_line) && outer_line->aborting, "pending Abort ran before worker drain");
     tunnelDispatchDrain(&env.worker);
-    twfRequireEqualText(trace.seq, "IFf", "drain missed a line with only an empty gate");
+    twfRequire(! lineIsAlive(line) && ! lineIsAlive(outer_line), "a sibling's cleanup hid an empty gate from drain");
+    twfRequireEqualText(trace.seq, "IIIkk", "drain missed a gate or sent a graceful Finish");
+    twfRequire(lineIsAlive(idle) && ! idle->aborting, "dispatcher drain retired an idle owner's line");
+    // A worker Stop hook must see the line gone before advancing to the next owner entry.
+    wloopEnterOperation();
+    tunnelFailLine(owner, idle);
+    twfRequire(! lineIsAlive(idle), "owner Stop had to return before cleanup settled");
+    wloopLeaveOperation(env.loop);
+    twfRequireEqualText(trace.seq, "IIIkkk", "owner Stop did not settle the idle line exactly once");
+    twfReleaseObservedLine(idle);
+    twfReleaseObservedLine(outer_line);
     twfReleaseObservedLine(line);
+    outer_line = other_line = NULL;
     twfChainDestroy(chain);
     tunnelDestroy(sink);
     tunnelDestroy(owner);

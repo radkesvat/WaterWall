@@ -163,7 +163,7 @@ static void connectionDestroy(ech_fixture_t *f)
     if (f->line != NULL)
     {
         if (lineIsAlive(f->line))
-            tunnelCloseFrom(f->prev, f->line, NULL);
+            tunnelCloseFrom(f->prev, f->line);
         twfReleaseObservedLine(f->line);
         f->line = NULL;
     }
@@ -192,9 +192,9 @@ static void fixtureDestroy(ech_fixture_t *f)
         tunnelDestroy(f->next);
     SSL_CTX_free(f->server_context);
     cJSON_Delete(f->settings);
+    testWorkerRegistryRestore(&f->registry);
     GSTATE.workers_count         = f->saved_workers;
     GSTATE.shortcut_buffer_pools = f->saved_pools;
-    testWorkerRegistryRestore(&f->registry);
     testWorkerBindWID(f->saved_wid);
     bufferpoolDestroy(f->pools[0]);
     for (size_t i = 0; i < ARRAY_SIZE(f->masters); ++i)

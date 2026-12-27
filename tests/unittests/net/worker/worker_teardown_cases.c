@@ -289,8 +289,9 @@ static WTHREAD_ROUTINE(lineFinalReleaseRoutine)
     return 0;
 }
 
-static void clearPublicationSlot(tunnel_t *owner, line_t *line)
+static void clearPublicationSlot(tunnel_t *owner, line_t *line, line_cleanup_reason_t reason)
 {
+    discard reason;
     lineZeroState(lineGetState(line, owner), kCpuLineCacheSize);
 }
 
@@ -323,7 +324,8 @@ static void exerciseRefcountPublication(line_t *line, tunnel_t *owner)
     else
     {
         // The last dispatcher hold publishes cleanup to the foreign final releaser.
-        tunnelCloseFrom(owner, line, clearPublicationSlot);
+        owner->onLineCleanup = clearPublicationSlot;
+        tunnelCloseFrom(owner, line);
     }
     require(threadJoin(final_releaser) == 0, "failed to join the refcount-only final releaser");
 

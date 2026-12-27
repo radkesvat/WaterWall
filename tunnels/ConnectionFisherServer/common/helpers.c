@@ -36,7 +36,7 @@ sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbu
     if (! valid)
     {
         LOGW("ConnectionFisherServer: received bytes that do not match the ConnectionFisher client probe");
-        tunnelCloseFrom(t, l, connectionfisherserverLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return NULL;
     }
 

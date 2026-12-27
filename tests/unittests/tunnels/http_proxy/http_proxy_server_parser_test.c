@@ -117,7 +117,7 @@ int main(void)
                         &h,
                         storage),
                 "R4 HTTP/1.0 ignored expectation");
-        require(hpsRewriteHeader(&h, false, true, false, rewritten, sizeof(rewritten), &n) &&
+        require(hpsRewriteHeader(&h, false, true, rewritten, sizeof(rewritten), &n) &&
                     strstr(rewritten, "POST / HTTP/1.1\r\n") && strstr(rewritten, "Content-Length: 3\r\n") &&
                     ! strstr(rewritten, "Expect:"),
                 "R4 rewrite reactivated expectation");
@@ -143,9 +143,9 @@ int main(void)
                     storage),
             "extension method");
     require(! stringCompare(h.authority.host, "example.test") && h.authority.port == 8080, "URI authority wins");
-    require(hpsRewriteHeader(&h, false, false, false, rewritten, sizeof(rewritten), &n), "rewrite");
+    require(hpsRewriteHeader(&h, false, false, rewritten, sizeof(rewritten), &n), "rewrite");
     require(strstr(rewritten, "PROPFIND /a%2Fb?q=%23 HTTP/1.1\r\n") &&
-                strstr(rewritten, "Host: example.test:8080\r\n") &&
+                strstr(rewritten, "Host: example.test:8080\r\n") && strstr(rewritten, "Connection: close\r\n") &&
                 strstr(rewritten, "Authorization: Bearer origin\r\n") && ! strstr(rewritten, "Proxy-Authorization") &&
                 ! strstr(rewritten, "X-Hop"),
             "forwarding fields");
@@ -179,7 +179,7 @@ int main(void)
     require(! parse("HTTP/1.0 200 OK\r\n\r\n", true, false, &h, storage) && h.body.kind == kHpsBodyEof, "EOF response");
     hps_authority_t a, b;
     require(hpsAuthority("[::1]:123", 9, true, &a) && hpsAuthority("[0:0:0:0:0:0:0:1]:123", 21, true, &b) &&
-                hpsAuthorityEqual(&a, &b),
+                a.literal && b.literal && a.port == b.port && ip_addr_cmp(&a.ip, &b.ip),
             "IPv6 identity");
     const char *authorities[] = {"127.1:80",
                                  "0127.0.0.1:80",
@@ -236,7 +236,7 @@ int main(void)
             "malformed escaped path");
     require(! parse("OPTIONS http://a HTTP/1.1\r\nHost: a\r\nMax-Forwards: 1\r\n\r\n", false, false, &h, storage),
             "forwarded OPTIONS");
-    require(hpsRewriteHeader(&h, false, false, false, rewritten, sizeof(rewritten), &n) &&
+    require(hpsRewriteHeader(&h, false, false, rewritten, sizeof(rewritten), &n) &&
                 strstr(rewritten, "OPTIONS * HTTP/1.1") && strstr(rewritten, "Max-Forwards: 0\r\n"),
             "OPTIONS target or hop count");
     stringCopy(storage, "GET http://a/ HTTP/1.1\r\nHost: a\r\n");

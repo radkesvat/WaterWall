@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     if (disturberIsWorkerPacketLine(t, l))
@@ -10,10 +8,5 @@ void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l)
          * transform: settle retained bytes and propagate the directional close. */
         disturberPacketLineFinish(t, l);
         tunnelNextUpstreamFinish(t, l);
-        return;
     }
-
-    disturberLinestateDestroy(t, l);
-
-    tunnelNextUpstreamFinish(t, l);
 }

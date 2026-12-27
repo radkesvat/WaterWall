@@ -311,7 +311,7 @@ static void testCidIndexesAndRejectionBucket(void)
     {
         server_children[i].is_child      = true;
         server_children[i].connection_id = (i * 65537U) + 17U;
-        muxJoinConnection(&server_parent, &server_children[i]);
+        muxIndexChild(&server_parent, &server_children[i]);
     }
     require(server_parent.children_count == kChildren &&
                 mux_child_map_t_size(&server_parent_state.child_map) == kChildren,

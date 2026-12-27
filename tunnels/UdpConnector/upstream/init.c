@@ -276,5 +276,5 @@ void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
     return;
 
 fail:
-    tunnelCloseFrom(t, l, udpconnectorLinestateDestroy);
+    tunnelCloseFrom(t, l);
 }

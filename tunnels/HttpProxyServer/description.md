@@ -4,7 +4,17 @@
 
 `HttpProxyServer` accepts HTTP/1.0 and HTTP/1.1 forward-proxy requests and CONNECT tunnels. It is a platform-independent L4 middle node.
 
-Listener address and port belong to `TcpListener`. Ordinary requests require an absolute `http://` URI; the proxy forwards origin-form HTTP/1.1 and regenerates Host from that URI. A conflicting valid incoming Host never changes the destination. HTTPS uses CONNECT with an explicit port from 1 through 65535. CONNECT success follows initialization of the live outbound child and precedes tunnel data in both directions. The outbound transport may still be connecting.
+Set the listening address and port on `TcpListener`. Each client connection
+carries one proxy request.
+
+- **Ordinary HTTP** requires an absolute `http://` URI. The proxy uses its
+  authority for routing and rebuilds `Host` from it, even if the client sent
+  a different valid `Host`. It forwards an origin-form HTTP/1.1 request and
+  adds `Connection: close` to both that request and the final response.
+  Open a new connection for another request.
+- **CONNECT** requires an explicit port from 1 through 65535. After accepting
+  the request, the proxy relays bytes in both directions until close. HTTPS
+  clients use this mode.
 
 `HttpClient` and `HttpServer` carry WaterWall traffic inside HTTP framing. They do not provide this forward-proxy interface. Mixed SOCKS/HTTP ports, outbound HTTP proxy negotiation, TLS interception, Upgrade/WebSocket, and HTTP/2 or HTTP/3 proxy interfaces are unsupported. Valid extension methods such as PROPFIND are forwarded; TRACE receives 405. Authenticated `OPTIONS *` and OPTIONS with Max-Forwards zero receive a local empty response and close; forwarded OPTIONS decrements Max-Forwards.
 
@@ -14,8 +24,11 @@ Listener address and port belong to `TcpListener`. Ordinary requests require an 
 TcpListener -> HttpProxyServer -> configured outbound chain
 ```
 
-The listener provides the incoming TCP socket. This protocol node authenticates
-and selects the requested destination; the outbound chain opens the connection.
+The listener owns the incoming TCP socket and creates the normal line.
+`HttpProxyServer` borrows that line and selects at most one outbound route
+on it. The selected chain opens the outbound connection. The proxy creates
+no separate outbound line. It stays active on the original line until
+close, including during CONNECT and authentication fallback.
 
 
 ## Minimal practical example
@@ -56,12 +69,12 @@ curl --noproxy "" --proxy http://127.0.0.1:8080 --proxy-basic --proxy-user alice
 | `no-auth` | false; set true for unauthenticated access, omitting both other selectors |
 | `users` | Nonempty array of `{ "username": "...", "password": "..." }`; unlimited, untracked access (warning below) |
 | `auth-client-node-name` | Existing AuthenticationClient for tracked accounts; exclusive with users and no-auth true |
-| `fallback-node-name` | Optional nonempty name of a distinct L4 service; first-request authentication failure only; receives original credential bytes |
+| `fallback-node-name` | Optional name of a distinct L4 service that receives the original bytes, including credentials, on authentication failure |
 | `sweep-interval-ms` | 1000; tracked-mode UserController enforcement interval |
 | `max-header-bytes` | 32768; 1024–65536, per request/response header block |
 | `max-pending-bytes` | 262144; 65536–1048576, at least the header limit |
 | `header-timeout-ms` | 15000; deadline from the first byte of an active incomplete header |
-| `connect-timeout-ms` | 30000; child Init through genuine Est, including routing/resolution |
+| `connect-timeout-ms` | 30000 ms from the selected branch's `Init` to its first genuine `Est`, including routing and name resolution |
 | `idle-timeout-ms` | 300000; no-progress deadline for idle clients, responses, bodies, and relay |
 | `verbose` | false; credentials and complete untrusted headers are never logged |
 
@@ -70,6 +83,10 @@ curl --noproxy "" --proxy http://127.0.0.1:8080 --proxy-basic --proxy-user alice
 Timeouts and the sweep interval are integers from 1 through 2147483647 milliseconds. Unknown, duplicate, conflicting, missing, and incorrectly typed settings fail startup. Both a previous and next L4 node are required by topology validation.
 
 Fixed limits are an 8192-byte start line, 128 header fields, a 1024-byte chunk-size/extension line, a 16384-byte/64-field trailer section, and 32 informational responses per exchange. Pending content is counted across both directions, including queued rewritten headers. The working budget `P = max-pending-bytes` covers four coalesced stream/output buffers with allocation charge at most `4 * P`. Each direction also permits one already-delivered remainder of at most `D = 2 MiB` bytes. This fixed per-direction headroom is independent of pool sizes, RAM profile and splice settings. Total retained logical bytes are at most `P + 2 * D`. A single delivery is limited to `P + D`; an immediately drainable prefix may consume working space before the remainder is retained. Each remainder uses ordinary best-fit storage with payload capacity at most `max(small capacity, 2 * D)` plus cache-line rounding, full pool padding, the sbuf header, and aligned-allocation overhead. Deferred input participates in pressure and drains FIFO before newer bytes; header parsing/rewrite scratch and credentials have separate bounded storage. Input is processed in streaming slices, so the pending limit is not a body-size limit. Pressure pauses production and resumes below the low watermark; overflow closes the exchange.
+
+While a direction holds a deferred remainder, WaterWall queues further
+input in that direction. The proxy can still process a response when
+an upload stalls.
 
 ### Authentication and accounting
 
@@ -81,14 +98,31 @@ Local entries have exactly two required string fields, `username` and `password`
 
 The local list is copied at startup and remains immutable until shutdown. Change it by restarting WaterWall with the new configuration. Live edits, active revocation and hot reload are not provided. Passwords are stored in configuration, and HTTP Basic itself does not encrypt credentials.
 
-Basic `Proxy-Authorization` is checked on every HTTP request, including reused connections. Missing, unsupported, or rejected credentials receive 407 with `Proxy-Authenticate: Basic realm="WaterWall"`, an empty framed body, and Connection close. In tracked mode, an unavailable AuthenticationClient receives 503. Local mode does not consult an account service. Local OPTIONS also authenticates; CONNECT authenticates before creating its child, then relays opaque bytes. Duplicate credential fields are malformed. Credentials are stripped even in no-auth mode; origin Authorization stays origin data.
+In authenticated modes the proxy checks Basic `Proxy-Authorization` once
+per connection, before opening the protected route or answering local
+OPTIONS. Without fallback, missing, unsupported or rejected credentials
+produce `407` with `Proxy-Authenticate: Basic realm="WaterWall"`, an empty
+body and `Connection: close`. An unavailable AuthenticationClient produces
+`503` in tracked mode. Local mode uses the configured list. Duplicate
+credential fields are malformed. The proxy strips `Proxy-Authorization`
+from forwarded HTTP requests even in no-auth mode and keeps the origin's
+`Authorization` field.
 
 Base64 must be canonical and valid. Username and password must each contain 1–255 bytes, with no NUL or control bytes; the first colon separates them. Provisioned and supplied bytes must match exactly, including UTF-8 bytes when used. No Unicode normalization or charset conversion is performed. The AuthenticationServer user's `password` field stores the complete `username:password`; its `name` is account metadata.
 
-Only tracked mode inserts an internal UserController. Do not insert another controller manually for this authentication layer. Each new outbound child carries inherited user markers, the validated value handle and credentials, and original source/listener metadata. Tracked admission, accounting, supported limits, and active revocation use the existing controller. CONNECT authenticates once before relay; tracked controller enforcement continues during relay. Local mode follows the configured chain directly and adds exactly one credentials-only marker to each new child, without creating a user handle, account record, usage report, reservation, or per-user enforcement timer. Inherited identities and independently configured policies remain in effect. Neither mode appends repeated markers to the borrowed client or a reused child.
+The selected route sees the original line's routing mark, source and
+listener metadata, and any identity markers set by earlier nodes. Before
+starting the protected route, the proxy adds one marker for the validated
+identity in either authenticated mode.
 
-A reused TCP connection authenticates every next request against current cached admission. An already authorized
-in-flight exchange or CONNECT stream continues during credential rejection; the next HTTP request observes the block.
+- Local `users` add credentials only. This mode creates no account handle,
+  usage report, reservation or per-user enforcement timer.
+- Tracked mode adds the user handle and credentials. It inserts an internal
+  `UserController` for admission, accounting, limits and active revocation.
+  Do not add a second controller for this authentication layer. Enforcement
+  continues throughout a CONNECT tunnel.
+
+Policies configured independently on the chain still apply.
 
 ## Usage and troubleshooting
 
@@ -114,15 +148,40 @@ The `tests/cases/http_proxy/` fixture also demonstrates a Router-selected outbou
 
 ### Authentication fallback
 
-`fallback-node-name` optionally names a distinct L4 service branch in the same configuration. It is selected only when authentication of the **first request** fails: missing credentials, an unsupported scheme or rejected Basic encoding, a local pair mismatch, an unavailable AuthenticationClient/users table, or an account lookup rejection (unknown, mismatched, disabled, expired, over limit, or missing required account ID). With no fallback configured, existing 407/503 behavior remains. In `no-auth` mode the setting is inert.
+`fallback-node-name` selects a distinct L4 service when authentication
+fails. This includes missing credentials, an unsupported scheme, rejected
+Basic encoding, a local pair mismatch, an unavailable AuthenticationClient
+or users table, and account rejection for an unknown or mismatched user,
+disabled or expired account, exceeded limit or missing required account ID.
+The setting has no effect in `no-auth` mode.
 
-Malformed HTTP, duplicate authorization fields, invalid authority/framing, unsupported features, header limits/timeouts, internal authentication failures and local storage failures do not select fallback. Successful authentication permanently commits the connection to the protected path, including local OPTIONS and CONNECT. Later authentication failures retain the existing error/close behavior. UserController admission, routing, DNS and origin failures after authentication never trigger fallback.
+Malformed HTTP, duplicate authorization fields, invalid authority or
+framing, unsupported features, header limits and timeouts, internal
+authentication errors and local storage failures do not select fallback.
+Successful authentication rules out fallback, including for local OPTIONS
+and CONNECT. A later UserController, routing, DNS or origin failure ends
+the exchange.
 
-Handoff creates one owned child through the configured fallback branch, bypassing this proxy's private UserController. It sends the original header, body and pipelined tail byte-for-byte, including the original request target, whitespace, hop-by-hop fields and **rejected Proxy-Authorization credential bytes**. Configure a service trusted to receive those bytes; they are never logged by the proxy. The connection then remains an opaque bidirectional stream, even if later bytes contain valid credentials. No local authentication error, CONNECT success, Continue or OPTIONS response is generated. The fallback service decides its own response.
+The proxy selects the fallback route on the original line and bypasses
+its private UserController. It preserves inherited identity and the routing
+mark. Rejected credentials never become an identity marker. The fallback
+service receives the original header, body and all following bytes exactly
+as sent, including the request target, whitespace, hop-by-hop fields and
+**rejected `Proxy-Authorization` credentials**. Choose a service trusted to
+receive them. The proxy never logs these bytes.
+
+The proxy then relays raw bytes in both directions until close. It sends
+no local authentication error, CONNECT success, Continue or OPTIONS reply.
+Even if the remaining bytes form another HTTP request, only the fallback
+service interprets them and decides how to respond.
 
 If the Linux connector confirms that the fallback service closed only its write side, the client-facing listener can send the response and FIN, then briefly discard late client writes to reduce the risk of a reset. The listener uses ordinary TCP close if the backend closes fully or the connector cannot confirm a half-close. Both outcomes apply with either value of `linger-on-normal-close`.
 
-The proxy marks the fresh fallback child as TCP before branch `Init`. The fallback branch chooses its own address and port. A protected `next` is still required. Targets that reuse another owner's previous edge, the protected branch, this proxy or its private controller are rejected. This is a configured service handoff, not protocol translation or a retry of the requested origin. For example, these nodes can follow a TcpListener:
+Before branch `Init`, the proxy marks the line for fallback and selects TCP.
+The fallback service chooses its own address and port. A protected `next`
+is still required. Use a separate branch with no previous owner and no path
+back to the proxy or its internal controller. These nodes can follow a
+`TcpListener` in the same configuration.
 
 ```json
 [
@@ -144,19 +203,35 @@ The proxy marks the fresh fallback child as TCP before branch `Init`. The fallba
 ]
 ```
 
-There is no intentional delay. The connect deadline still runs from child Init to Est, and the idle deadline applies to raw relay; HTTP header deadlines end at handoff. Early replies do not manufacture Est. Failure after selection closes without an HTTP error or another branch attempt. Accepted replies drain before child EOF closes the client, subject to receiver Pause. Client Finish discards local retention immediately. Worker shutdown drains fallback children through the same inventory as protected children.
+Handoff starts immediately. The HTTP header deadline ends at selection.
+The connect deadline runs until the first genuine `Est`, even if data
+arrives earlier. The idle deadline applies throughout relay. A failure
+closes the stream without an HTTP error or a second routing attempt.
+On service EOF, accepted replies drain toward the client subject to
+receiver pressure. On client Finish, the proxy releases undeliverable
+replies and drains accepted uploads toward the live service.
 
-Existing `P`/`D` logical and allocation bounds remain unchanged. The temporary immutable first-header snapshot is bounded by `max-header-bytes + 1`; it is wiped on commitment or refusal. Once selected, its replay bytes enter the existing working/output budget before branch Init. Bodies and tails are not copied into a separate transcript. Ready fallback relay can preserve splice buffers under the same conditions as CONNECT below.
+When fallback is possible, the proxy keeps a temporary copy of the original
+request header, bounded by `max-header-bytes + 1`. It wipes the copy after
+deciding the route or rejecting the request. Replay counts against the working
+budget before branch `Init`. The body and following bytes stay in their
+existing buffers under the same `P` and `D` limits. Ready fallback relay
+can preserve splice buffers under the same conditions as CONNECT.
 
 ### CONNECT stream handoff
 
-After validating and accepting the request, the proxy prepares a child for
-the requested authority. On the owner worker it starts that child and processes
-startup feedback before handing off one `200 Connection Established`. The
-response precedes tunnel bytes in both directions, including early data
-received during `Init`. A successful reply can precede the final dial result.
+After validation, the proxy sets the requested destination on the incoming
+line and initializes the protected route. It checks the result of `Init`
+before sending one `200 Connection Established`. This response precedes
+tunnel bytes in both directions, including early data received during
+`Init`. It can arrive before the outbound dial completes.
 
-Before the response handoff, the proxy returns `502` if the child closes or `504` if the connect or idle deadline expires. After handoff, those events close the raw stream. The first genuine child `Est` still clears the connect deadline. The proxy maps that notification to the client line independently of the HTTP reply.
+An immediate refusal during `Init` produces `502`, even if the route
+reported `Est` first. The client receives no success or early banner.
+Expiry of the connect or idle deadline before success produces `504`.
+After success, a failure closes the raw stream. The proxy forwards the
+first genuine `Est` toward the client and clears the connect deadline
+independently of the HTTP response.
 
 ```text
 TcpListener -> HttpProxyServer -> TrojanServer -> TcpConnector
@@ -164,26 +239,48 @@ TcpListener -> HttpProxyServer -> TrojanServer -> TcpConnector
 
 In this chain, the client can send the Trojan protocol header through the CONNECT stream after receiving `200`. `TrojanServer` can select its outbound destination from that header.
 
-### Streaming, reuse, and routing
+### Streaming and routing
 
-Fixed-length and chunked uploads and downloads stream incrementally. Close-delimited responses, HEAD/bodyless responses, informational responses, Expect: 100-continue, and early final responses are supported. An early final response stops upload and closes the client after delivering the response. Hop-by-hop fields are filtered and Via is appended. Origin status, redirects, cookies, challenges, and content are preserved; the proxy does not follow redirects.
+For ordinary HTTP/1.0 and HTTP/1.1, the proxy handles one request and one
+final response, then closes the connection even if either side asks for
+keep-alive. It discards pipelined requests after the first request ends,
+whether they arrive in the same read or later. Even a second request to
+the same host needs a new connection. The proxy never retries a request
+or switches to a second route.
 
-Duplicate/list Content-Length, CL with Transfer-Encoding, unsupported transfer coding stacks, folded fields, invalid authority, malformed chunk framing, and prohibited trailers are refused. Full request headers, authority, and authentication are validated before creating a destination. A later body error closes the exchange; an already forwarded prefix cannot be undone. After final response commitment, errors close the connection without appending another response.
+Fixed-length and chunked bodies stream incrementally. The proxy supports
+close-delimited responses, HEAD and other bodyless responses, informational
+responses, `Expect: 100-continue` and early final responses. An early final
+response stops the upload. The proxy filters hop-by-hop fields and appends
+`Via`. It preserves the origin's status, redirects, cookies, challenges and
+content without following redirects.
 
-Each client selects one outbound child at a time. Requests execute sequentially, including pipelined input. A completed eligible exchange can reuse its child only for the same requested host/port and authentication mode. Local mode also requires the same complete credential pair; tracked mode requires credential bytes plus user ID/generation. Hostnames compare case-insensitively, IP literals by address; distinct hostnames and trailing DNS dots are not coalesced. A changed destination or identity replaces the child. Protected requests are not retried.
+The proxy validates the request headers, authority and credentials before
+starting the route. It rejects duplicate or list-valued `Content-Length`,
+a combination of `Content-Length` and `Transfer-Encoding`, unsupported
+transfer coding stacks, folded fields, invalid authorities, malformed
+chunks and prohibited trailers. A later body error ends the exchange.
+Bytes already sent cannot be recalled. After committing a final response,
+the proxy closes on error without appending another response.
 
-Domains are passed into the configured chain; the proxy has no private DNS or socket path. IPv4 literals must be strict dotted decimal, IPv6 literals bracketed, and domain names ASCII/A-labels. Userinfo, fragments, encoded authorities, zone identifiers, ambiguous numeric addresses, and invalid ports are rejected. Escaped path/query bytes retain their meaning.
+On orderly client Finish, the proxy drains accepted uploads toward the
+live destination without waiting for a new reply. This includes raw bytes
+in an established CONNECT tunnel. For ordinary HTTP, a body shorter than
+`Content-Length` or an incomplete chunked message aborts the exchange.
 
-A controller can replace the outbound section with any compatible chain, including Router or remote tunneling. Requested authority, a locally resolved address, and the final transport peer can legitimately differ. Reused children retain their established route; new children execute normal routing again.
+The configured outbound chain handles DNS and connections. IPv4 literals
+must use strict dotted decimal, IPv6 literals require brackets, and domain
+names must use ASCII or A-labels. The proxy rejects userinfo, fragments,
+encoded authorities, zone identifiers, ambiguous numeric addresses and
+invalid ports. Escaped path and query bytes retain their meaning.
+A `Router` or remote tunnel can select a transport peer different from
+the requested authority or its locally resolved address.
 
-HTTP/1.0 clients get one exchange and close. A single Expect: 100-continue on an ordinary HTTP/1.0 request is ignored and removed before forwarding; its body proceeds without a Continue handshake. Chunked upstream responses are decoded to close-delimited output for them, with trailers dropped. Close-delimited responses and Connection close responses complete before closing the client. The existing TCP adapters turn read EOF into full closure on both POSIX and Windows IOCP; full half-close semantics and new reverse traffic after peer EOF are not promised.
-
-HttpProxyServer borrows the incoming line and owns each outbound child. It
-remains active during CONNECT and fallback relay to map data, pressure and
-closure between the two lines. On replacement the old child remains in the
-worker's inventory until cleanup. Late events on it cannot affect the new
-request. Worker quiescence cancels timers and deferred work. Worker drain
-closes every owned child independently of source drain order.
+For HTTP/1.0 the proxy removes a single `Expect: 100-continue` and forwards
+the body without waiting for Continue. It converts chunked responses to
+close-delimited output and drops trailers. Both POSIX and Windows IOCP
+adapters treat read EOF as full closure. Clients that need a response
+should keep the connection open until they receive it.
 
 ## Implementation details
 
@@ -206,12 +303,10 @@ success has been handed off, or fallback Init and older directional replay have
 completed, a complete new splice buffer can pass intact to an unpaused receiver.
 Ordinary HTTP never becomes opaque merely because a destination was selected.
 
-After authentication and normal HTTP selection, the proxy requests ordinary
-upstream reads on the incoming line and ordinary downstream reads on each HTTP
-child before its Init. CONNECT and fallback do not request these preferences.
-An incoming preference persists if an earlier HTTP exchange is followed by
-CONNECT on the same connection. Splice buffers remain valid input, including
-already-delivered data and input arriving through Mux associations.
+Before initializing the outbound route for ordinary HTTP, the proxy
+requests ordinary reads in both directions on the same line. CONNECT
+and fallback leave the line's read preferences unchanged. The proxy
+still accepts splice input already in flight or arriving through Mux.
 
 Conversion temporarily allocates one ordinary input of at most `P + D` logical
 bytes, with the existing remainder allocation bound: `max(small capacity, 2 * D)`

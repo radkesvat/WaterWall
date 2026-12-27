@@ -8,7 +8,7 @@ void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
@@ -22,7 +22,14 @@ void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     httpserver_tstate_t *ts = tunnelGetState(t);
     httpserver_lstate_t *ls = lineGetState(l, t);
 
+    httpserver_split_worker_t *worker = &ts->split_workers[lineGetWID(l)];
+    if (worker->stopping)
+    {
+        tunnelCloseFrom(t, l);
+        return;
+    }
     httpserverLinestateInitialize(ls, t, l);
+    list_add(&ls->transport_entry, &worker->transports);
     if (ts->version_mode == kHttpVersionModeHttp1)
     {
         ls->runtime_proto = kHttpServerRuntimeHttp1;
@@ -36,22 +43,8 @@ void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
              boolToTrueFalse(ts->enable_upgrade));
     }
 
-    if (ts->version_mode == kHttpVersionModeHttp1)
-    {
-        /* A greeting cannot be framed before the request. Keep both
-         * handshake readers running when another client follows us. */
-        tunnelBlockDownstreamPayload(t, l);
-        tunnelNextUpstreamInit(t, l);
-        return;
-    }
-
-    /* Next Init precedes protocol detection. Select independent lifetimes
-     * now, including HTTP/1 accepted by a version=both configuration. */
-    ls->line_role = kHttpServerLineWire;
-    if (ts->version_mode == kHttpVersionModeHttp2 && ! httpserverTransportPrepareHttp2Session(t, l, ls))
-    {
-        httpserverWireClose(t, l, true);
-        return;
-    }
-    httpserverServiceStart(t, l);
+    /* The wire is discoverable before detection. SETTINGS are connection
+     * control. Only a valid request can initialize the service. */
+    if (ts->version_mode == kHttpVersionModeHttp2 && ! httpserverTransportEnsureHttp2Session(t, l, ls))
+        tunnelCloseFrom(t, l);
 }

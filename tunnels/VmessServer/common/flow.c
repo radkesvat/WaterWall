@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
 
 static sbuf_t *encodeFrame(line_t *line, vmessserver_lstate_t *ls, const uint8_t *data, size_t size, bool eof,
                            wcrypto_status_t *status)
@@ -57,15 +58,20 @@ void vmessserverFinishResponse(tunnel_t *t, line_t *line)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
     assert(ls->line_kind == kVmessServerLineKindClient && ls->tcp_service_line == NULL && ls->next_finished);
-    if (wloopDeferPending(&ls->response_wake))
+    if (tunnelFeedbackPending(&ls->response_wake))
         return;
     if (bufferqueueGetEntryCount(&ls->pending_down))
     {
         discard vmessserverDrainResponse(t, line, false);
         return;
     }
+    if (! tunnelCanSend(t, line, false))
+    {
+        tunnelFailLine(t, line);
+        return;
+    }
     sendTermination(t, line);
-    vmessserverCloseLineBidirectional(t, line);
+    tunnelCompleteFinish(t, line);
 }
 
 static void continueResponse(void *userdata)
@@ -73,30 +79,62 @@ static void continueResponse(void *userdata)
     vmessserver_lstate_t *ls   = userdata;
     tunnel_t             *t    = ls->tunnel;
     line_t               *line = ls->line;
-    if (! lineCanStartWork(line, t))
-        return;
-    if (vmessserverDrainResponse(t, line, false) && ls->request.command == kVmessCmdUdp && ! ls->response_paused)
+    if (vmessserverDrainResponse(t, line, false) && ls->request.command == kVmessCmdUdp && ! ls->packetaddr &&
+        ! ls->response_paused)
         vmessserverNotifyUdpPermission(t, line);
+}
+
+static void waitForWriter(vmessserver_lstate_t *ls)
+{
+    const bool tcp = ls->request.command == kVmessCmdTcp;
+    if (! tunnelDecide(
+            ls->tunnel, ls->line, false, kTunnelDecisionWritable, tcp, &ls->response_wake, continueResponse, ls))
+    {
+        vmessserverReason(ls, kVmessServerReasonAdmission);
+        tunnelFailLine(ls->tunnel, ls->line);
+    }
+}
+
+void vmessserverSchedulePacketReplies(vmessserver_lstate_t *client)
+{
+    if (! client->response_paused && ! tunnelFeedbackPending(&client->response_wake) &&
+        (bufferqueueGetEntryCount(&client->pending_down) || client->reply_resume_due))
+        waitForWriter(client);
 }
 
 bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->closing_output || wloopDeferPending(&ls->response_wake))
+    if (ls->closing_output || tunnelFeedbackPending(&ls->response_wake))
         return false;
-    const bool tcp = ls->request.command == kVmessCmdTcp;
-    while (bufferqueueGetEntryCount(&ls->pending_down) && (tcp || admitted || ! ls->response_paused))
+    const bool tcp  = ls->request.command == kVmessCmdTcp;
+    unsigned   sent = 0;
+    while ((bufferqueueGetEntryCount(&ls->pending_down) || ls->reply_resume_due) &&
+           (tcp || admitted || ! ls->response_paused))
     {
         /* Start a fresh delivery immediately. A private suffix must wait
          * for earlier writes and their feedback, also after service loss. */
-        if (! admitted && ! tunnelDispatchCanStartBatch(line))
+        if (! tunnelCanSend(t, line, false))
         {
-            if (! wloopDefer(getCurrentWorkerLoop(), &ls->response_wake, continueResponse, ls))
-            {
-                vmessserverReason(ls, kVmessServerReasonAdmission);
-                vmessserverCloseLineBidirectional(t, line);
-            }
+            /* The wire reader can leave before this turn or during an
+             * earlier record. A live service still needs its uploads. */
+            if ((! ls->tcp_service_line && ! ls->packetaddr) || ! tunnelOutputSealed(t, line, false))
+                tunnelFailLine(t, line);
             return false;
+        }
+        if (! admitted && (tunnelNeighborPayloadBlocked(t, line, false) || tunnelPressurePending(t, line, false) ||
+                           (ls->packetaddr && sent == kVmessServerBurst)))
+        {
+            waitForWriter(ls);
+            return false;
+        }
+        /* Even the last handoff can reblock the wire or send Pause. */
+        if (ls->reply_resume_due && bufferbudgetAtLowWater(bufferbudgetGetUsage(&ls->response_budget),
+                                                           bufferbudgetGetLimits(&ls->response_budget)))
+        {
+            vmessserverReleasePacketWriters(ls);
+            if (! bufferqueueGetEntryCount(&ls->pending_down))
+                break;
         }
         admitted               = false;
         sbuf_t      *out       = bufferqueuePopFrontReserved(&ls->pending_down, &ls->response_reservation);
@@ -121,7 +159,10 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
                 atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.strict_exhaustion, 1);
                 sendTermination(t, line);
             }
-            vmessserverCloseLineBidirectional(t, line);
+            if (ls->next_finished)
+                tunnelCompleteFinish(t, line);
+            else
+                tunnelCloseFrom(t, line);
             return false;
         }
         /* Publish the remainder before a callback can append or retire
@@ -141,6 +182,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
             bufferbudgetReservationRelease(&ls->response_reservation);
             lineReuseBuffer(line, out);
         }
+        ++sent;
         tunnelPrevDownstreamPayload(t, line, frame);
     }
     if (ls->next_finished)
@@ -151,13 +193,15 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
     return true;
 }
 
-bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf, size_t application_bytes)
+void vmessserverForwardResponse(vmessserver_lstate_t *backend, sbuf_t *buf, size_t application_bytes)
 {
-    vmessserver_lstate_t *ls = lineGetState(line, t);
+    tunnel_t             *t    = backend->tunnel;
+    line_t               *line = backend->client_line;
+    vmessserver_lstate_t *ls   = lineGetState(line, t);
     if (ls->closing_output || ! ls->crypto_ready)
     {
         lineReuseBuffer(line, buf);
-        return true;
+        return;
     }
     if (ls->request.command == kVmessCmdUdp &&
         (sbufGetLength(buf) == 0 ||
@@ -166,18 +210,30 @@ bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf, size_t a
         if (sbufGetLength(buf) != 0)
             vmessserverDrop(ls, kVmessServerReasonUdpOversize);
         lineReuseBuffer(line, buf);
-        return true;
+        return;
     }
     const bool older = bufferqueueGetEntryCount(&ls->pending_down) != 0;
     if (! bufferqueueTryPushBack(&ls->pending_down, &buf))
     {
         lineReuseBuffer(line, buf);
         vmessserverReason(ls, kVmessServerReasonAdmission);
-        vmessserverCloseLineBidirectional(t, line);
-        return false;
+        tunnelFailLine(t, line);
+        return;
     }
     atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.tx_application_bytes, application_bytes);
-    return vmessserverDrainResponse(t, line, ! older && lineRunnableEventCount(line) < kVmessServerBurst);
+    if (ls->packetaddr)
+    {
+        if (bufferbudgetAtHighWater(bufferbudgetGetUsage(&ls->response_budget),
+                                    bufferbudgetGetLimits(&ls->response_budget)))
+        {
+            ls->replies_throttled = true;
+            ls->reply_resume_due  = true;
+            vmessserverHoldPacketWriter(backend);
+        }
+        vmessserverSchedulePacketReplies(ls);
+        return;
+    }
+    discard vmessserverDrainResponse(t, line, ! older && lineQueuedPayloadCount(line, false) < kVmessServerBurst);
 }
 
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
@@ -185,7 +241,7 @@ void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate
     const bool tcp = ls->line_kind == kVmessServerLineKindTcpService;
     assert(tcp || ls->line_kind == kVmessServerLineKindUdpRemote);
     line_t *client = ls->client_line;
-    if (! client || ! lineCanStartWork(client, t))
+    if (! client || ! tunnelDispatchAdmitCallback(client, t))
         return;
     vmessserver_lstate_t *client_ls = lineGetState(client, t);
     if (client_ls->phase == kVmessServerPhaseClosing ||

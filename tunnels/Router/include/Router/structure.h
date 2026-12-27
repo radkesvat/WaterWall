@@ -137,7 +137,7 @@ bool routerIsKnownConditionKey(const char *key);
 
 // --- line state ---
 void routerLinestateInitialize(router_lstate_t *ls, const address_context_t *dest);
-void routerCleanup(tunnel_t *t, line_t *l);
+void routerCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void routerLinestateDestroy(line_t *l, router_lstate_t *ls);
 void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match_t match);
 
@@ -146,10 +146,8 @@ void routerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
 
 // --- upstream callbacks ---
 void routerTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void routerTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void routerTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void routerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 // --- downstream callbacks ---
-void routerTunnelDownstreamFinish(tunnel_t *t, line_t *l);

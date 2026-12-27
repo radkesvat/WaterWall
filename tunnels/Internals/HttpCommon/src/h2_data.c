@@ -2,13 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-bool h2OutputWait(h2_output_t *output, line_t *wire, bool upstream, bool paused, TunnelFeedbackFn resume,
-                  void *userdata)
-{
-    output->waiting = true;
-    return paused || tunnelAfterPayload(wire, upstream, &output->wake, resume, userdata);
-}
-
 struct h2_data_item_s
 {
     sbuf_t         *payload;

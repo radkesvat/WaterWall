@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_pressure.h"
 
 /* The caller supplies a flow frame or a physical timer-root reference. */
@@ -10,9 +11,9 @@ static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
 
     const bool direct = ls->kind == kTrojanClientLineKindDirect;
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
-        trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+        tunnelCloseFrom(t, l);
     else if (direct && (! independent || lineCanStartWork(l, t)))
-        tunnelMakeTransparent(t, l, trojanclientCleanup);
+        tunnelMakeTransparent(t, l);
 }
 
 static void sendIdleHeader(void *owner)
@@ -20,11 +21,13 @@ static void sendIdleHeader(void *owner)
     trojanclient_lstate_t *ls   = owner;
     line_t                *line = ls->line;
     tunnel_t              *t    = ls->tunnel;
-    if (! lineCanStartWork(line, t) || ls->request_sent || ls->carrier_paused)
+    if (ls->request_sent || ls->carrier_paused ||
+        (ls->kind == kTrojanClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
         return;
-    if (ls->kind == kTrojanClientLineKindUdpCarrier && ! tunnelDispatchCanStartBatch(line))
+    if (ls->kind == kTrojanClientLineKindUdpCarrier && tunnelPressurePending(t, line, true))
     {
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->due_wake, sendIdleHeader, ls);
+        if (! tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ls->due_wake, sendIdleHeader, ls))
+            tunnelFailLine(t, line);
         return;
     }
     lineRef(line);
@@ -35,13 +38,14 @@ static void sendIdleHeader(void *owner)
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     trojanclient_lstate_t *ls = owner;
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
+        return;
     if (event == kFirstPayloadWindowDue)
         sendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
-        if (lineCanStartWork(ls->line, ls->tunnel))
-            trojanclientCloseLine(ls->tunnel, ls->line, kTrojanClientCloseInternal);
+        tunnelCloseFrom(ls->tunnel, ls->line);
     }
 }
 
@@ -65,7 +69,7 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
         sendDueRequest(t, l, false);
         break;
     case kFirstPayloadWindowArmFailed:
-        trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+        tunnelCloseFrom(t, l);
         break;
     case kFirstPayloadWindowArmed:
         break;
@@ -104,6 +108,6 @@ void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
         return;
     ls->carrier_paused = paused;
     tunnelPrevDownstreamPressure(t, ls->application_line, paused);
-    if (! paused)
+    if (! paused && lineCanStartWork(ls->application_line, t))
         sendDueRequest(t, l, false);
 }

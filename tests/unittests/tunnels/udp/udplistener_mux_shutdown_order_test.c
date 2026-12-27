@@ -48,6 +48,8 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     tunnel_t *next = twfCreateNextTunnel(&trace);
     twfRequire(udp != NULL && mux != NULL, "failed to create the UdpListener/MuxClient shutdown fixture");
 
+    mux->onLineCleanup     = muxclientCleanup;
+    mux->payloadAdmissionU = &muxReactiveAdmission;
     mux->fnInitU   = muxclientTunnelUpstreamInit;
     mux->fnFinishU = muxclientTunnelUpstreamFinish;
     tunnelBind(udp, mux);
@@ -69,6 +71,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     ts->limits.detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
     ts->limits.detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
+    muxReactiveWorkerInit(&ts->worker_states[0].reactive);
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 
@@ -104,7 +107,8 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(socket.idle_tables[0] == NULL, "SocketManager retained the drained UdpListener inventory");
     twfRequire(! lineIsAlive(child), "UdpListener source drain left its owned child alive");
-    twfRequire(parent_ls->children_count == 0, "UdpListener Finish did not detach the borrowed Mux child");
+    twfRequire(lineIsAlive(parent) && parent_ls->children_count == 0,
+               "source shutdown did not detach exactly the Mux child");
     twfRequireEqualU32(trace.prev_finish, 0, "Mux reflected Finish toward the source owner");
 
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
@@ -112,9 +116,9 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
 
     muxclientTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(parent), "Mux worker stop left its zero-child internal parent alive");
-    twfRequireEqualU32(trace.next_finish, 1, "Mux did not close its internal parent exactly once");
+    twfRequireEqualU32(trace.next_finish, 0, "shutdown sent Finish from an aborted parent");
     muxclientTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());
-    twfRequireEqualU32(trace.next_finish, 1, "repeated Mux worker stop reclosed its internal parent");
+    twfRequireEqualU32(trace.next_finish, 0, "repeated Mux worker stop reclosed its internal parent");
 
     twfRequireLineStateZeroed(child, udp, "UdpListener state survived source-owner drain");
     twfRequireLineStateZeroed(child, mux, "Mux borrowed-child state survived source-owner drain");
@@ -123,6 +127,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     twfReleaseObservedLine(parent);
     twfRequireNoLeakedBuffers();
 
+    muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     memoryFree(ts->fixed_parent_lines);
 
     twfChainDestroy(chain);
@@ -160,9 +165,9 @@ static void caseUdpSourceDrainWithoutMux(void)
 
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(! lineIsAlive(line), "non-Mux UdpListener source drain left its line alive");
-    twfRequireEqualU32(trace.next_finish, 1, "non-Mux source drain did not propagate exactly one Finish");
+    twfRequireEqualU32(trace.next_finish, 0, "non-Mux shutdown sent Finish after abort");
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
-    twfRequireEqualU32(trace.next_finish, 1, "repeated non-Mux source drain emitted another Finish");
+    twfRequireEqualU32(trace.next_finish, 0, "repeated non-Mux source drain emitted another Finish");
 
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);

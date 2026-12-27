@@ -2,27 +2,42 @@
 
 #include "loggers/network_logger.h"
 
+/* On a paired upload, fail before detaching the service and download.
+ * The normal Abort cleanup still needs those links. */
+void httpserverFinishInput(httpserver_lstate_t *ls)
+{
+    tunnel_t *t = ls->tunnel;
+    line_t   *l = ls->line;
+    assert(! httpReceiveHasInput(&ls->receive));
+
+    if ((ls->h1_body_mode == kHttpServerH1BodyContentLen && ls->h1_body_remaining != 0) ||
+        (ls->h1_body_mode == kHttpServerH1BodyChunked && ! ls->h1_request_finished))
+    {
+        LOGW("HttpServer: request stream ended before the HTTP body was complete");
+        tunnelFailLine(t, l);
+        return;
+    }
+
+    if (ls->split_role == kHttpServerSplitRoleUpload)
+        httpserverSplitUpstreamFinish(t, l);
+    if (tunnelFinishIsDeferred(t, l))
+        tunnelCompleteFinish(t, l);
+}
+
 void httpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-
-    /*
-     * A split main line begins at HttpServer and is driven downstream by next,
-     * so it cannot legitimately receive an upstream Finish. Transport halves
-     * do enter here and are handled by the split lifecycle owner below.
-     */
-    if (ls->split_role != kHttpServerSplitRoleNone)
+    /* Only a paired upload has a service waiting for a request body. */
+    if (ls->split_role != kHttpServerSplitRoleNone &&
+        (ls->split_role != kHttpServerSplitRoleUpload || ! ls->split_main_line))
     {
         httpserverSplitUpstreamFinish(t, l);
         return;
     }
 
-    if (ls->line_role == kHttpServerLineWire)
-    {
-        httpserverWireClose(t, l, false);
-        return;
-    }
-
-    httpserverLinestateDestroy(ls);
-    tunnelNextUpstreamFinish(t, l);
+    ls->prev_finished = true;
+    if (httpReceiveHasInput(&ls->receive))
+        tunnelDeferFinish(t, l);
+    else
+        httpserverFinishInput(ls);
 }

@@ -83,7 +83,7 @@ bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
     line_t                 *visitor = ls->peer;
-    if (visitor == NULL || ! lineCanStartWork(visitor, t))
+    if (visitor == NULL || ! lineCanStartWork(visitor, t) || ! tunnelCanSend(t, visitor, true))
     {
         lineReuseBuffer(l, buf);
         return false;

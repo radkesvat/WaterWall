@@ -16,10 +16,18 @@ static socks5_input_result_t sendControlReply(tunnel_t *t, line_t *l, sbuf_t *re
     return kSocks5InputAdvanced;
 }
 
+static socks5_input_result_t rejectControl(tunnel_t *t, line_t *l, sbuf_t *reply)
+{
+    socks5server_lstate_t *ls = lineGetState(l, t);
+    ls->phase                 = kSocks5ServerPhaseClosing;
+    tunnelPrevDownstreamPayload(t, l, reply);
+    tunnelCloseFrom(t, l);
+    return kSocks5InputClosed;
+}
+
 static socks5_input_result_t rejectCommand(tunnel_t *t, line_t *l, uint8_t status)
 {
-    socks5serverCloseControlLine(t, l, kSocks5ServerCloseInternal, status, NULL);
-    return kSocks5InputClosed;
+    return rejectControl(t, l, socks5serverCreateCommandReply(l, status, NULL));
 }
 
 static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
@@ -32,7 +40,7 @@ static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_ls
     bufferstreamCopyBytesAt(&ls->in_stream, 0, header, sizeof(header));
     if (header[0] != kSocks5Version)
     {
-        socks5serverCloseControlLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return kSocks5InputClosed;
     }
 
@@ -51,8 +59,7 @@ static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_ls
         socks5serverLogAuthRejected(
             t, l, 0, ts->no_auth ? "no-auth method not offered" : "username-password method not offered");
         sbuf_t *reply = socks5serverCreateMethodReply(l, kSocks5NoAcceptable);
-        socks5serverCloseControlLine(t, l, kSocks5ServerCloseInternal, -1, reply);
-        return kSocks5InputClosed;
+        return rejectControl(t, l, reply);
     }
 
     ls->phase = ts->no_auth ? kSocks5ServerPhaseWaitRequest : kSocks5ServerPhaseWaitAuth;
@@ -72,7 +79,7 @@ static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5s
     if (header[0] != kSocks5AuthVersion)
     {
         socks5serverLogAuthRejected(t, l, 0, "invalid username-password auth version");
-        socks5serverCloseControlLineBidirectional(t, l);
+        tunnelCloseFrom(t, l);
         return kSocks5InputClosed;
     }
 
@@ -94,8 +101,7 @@ static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5s
     sbuf_t *reply = socks5serverCreateAuthReply(l, authenticated ? 0x00 : 0x01);
     if (! authenticated)
     {
-        socks5serverCloseControlLine(t, l, kSocks5ServerCloseInternal, -1, reply);
-        return kSocks5InputClosed;
+        return rejectControl(t, l, reply);
     }
 
     ls->phase = kSocks5ServerPhaseWaitRequest;

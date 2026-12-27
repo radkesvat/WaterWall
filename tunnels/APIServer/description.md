@@ -196,11 +196,14 @@ raw backlog and fragment/entry limits continue to exert pressure. Bounded parser
 continuations Resume the source when only incomplete input remains, so a permitted
 large request can finish even when its size exceeds the high watermark.
 
-Predictive pressure also pauses input when retained older complete/active requests leave too little input budget for
-the next frame: before its header is known, reserve room conceptually for `max_request_envelope + 4`; afterward use
-its declared complete size. Already buffered bytes are counted once. Completion and output drain release this hold
-and Resume autonomously. An incomplete frame alone cannot stay paused waiting for its own missing bytes. Pause is
-advisory: late, coalesced or noncooperating input still faces the unchanged hard caps and absolute frame deadline.
+When older requests leave too little room for the next frame, APIServer
+pauses the producer. Until it knows the four-byte length it allows for
+`max_request_envelope + 4` bytes. It can still receive a partial length if
+the header fits and space remains for a request. The declared length may
+then clear the hold. Ordinary overload blocks delivery until the queue
+drains. Late and coalesced input still faces the hard limits and the
+original frame deadline. Completion and output drain release pressure
+without requiring new input.
 
 `max_jobs=64` is a ceiling, not guaranteed concurrent capacity. With current defaults, the shared 64 MiB memory domain
 fits roughly seven small jobs with their 8 MiB handler allowances before substantial session storage; retained input,
@@ -257,7 +260,14 @@ before deciding whether to submit another request.
 ### Lifecycle And Metadata
 
 APIServer borrows every accepted normal line and never calls `lineReleaseUnregistered()`. It initializes session state before establishing the previous side and produces replies downstream. Keep client pipelining shallow enough that queued requests can finish within `request_timeout_ms`.
-A queued timeout closes the connection to preserve response order. One operation executes at a time per connection; admitted pipelined requests wait in FIFO order. Output Pause/Resume controls its reply producer while hard budgets and deadlines remain active. Detached cross-worker jobs carry session/request tokens; only the connection's worker resolves a live session and accesses its line. Shutdown closes global API admission before target quiescence, and actual line owners drain accepted lines before final registry destruction.
+A queued timeout closes the connection to preserve response order.
+One operation executes at a time per connection. The gateway waits for
+a blocked reply before starting the next operation. Hard budgets and
+deadlines stay active throughout. An output failure cannot append an error
+to a partial response. Disconnect stops new operations. Detached jobs
+keep their session and request tokens until settlement. Only the
+connection worker resolves the live session and accesses its line.
+Shutdown closes global API admission before target quiescence, and actual line owners drain accepted lines before final registry destruction.
 
 | Property | Value |
 | --- | --- |

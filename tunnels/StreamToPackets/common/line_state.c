@@ -36,8 +36,9 @@ void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
     lineZeroState(ls, sizeof(*ls));
 }
 
-void streamtopacketsRetireLine(tunnel_t *t, line_t *l)
+void streamtopacketsRetireLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard                   reason;
     streamtopackets_lstate_t *ls = lineGetState(l, t);
     if (ls->tracked)
         streamtopacketsUnregisterLine(t, l);

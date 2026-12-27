@@ -17,7 +17,7 @@ typedef vmessserver_lstate_t fallback_server_lstate_t;
 #define fallbackServerTunnelDownstreamEst     vmessserverTunnelDownstreamEst
 #define fallbackServerTunnelDownstreamPause   vmessserverTunnelDownstreamPause
 #define fallbackServerTunnelDownstreamResume  vmessserverTunnelDownstreamResume
-#define fallbackServerTunnelDownstreamFinish  vmessserverTunnelDownstreamFinish
+#define fallbackServerCleanup                 vmessserverCleanup
 
 static void fallbackServerRetainInitialTranscript(fallback_server_lstate_t *ls, buffer_pool_t *pool);
 

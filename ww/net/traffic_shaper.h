@@ -69,7 +69,9 @@ typedef struct traffic_shaper_s
     sbuf_t                         *candidate;
     wtimer_t                       *timer;
     wloop_deferred_t                continuation;
-    tunnel_feedback_wait_t         *handoff; // Only while the receiving hop is blocked.
+    tunnel_feedback_wait_t         *handoff;       // A blocked writer yields its fair turn.
+    tunnel_feedback_wait_t         *input_release; // Replay can run while the producer remains paused.
+    tunnel_feedback_wait_t          reader_gone;   // The reader can leave before the next credit refill.
     tunnel_t                       *owner;
     traffic_shaper_route_t         *first_route;
     traffic_shaper_route_t         *last_route;

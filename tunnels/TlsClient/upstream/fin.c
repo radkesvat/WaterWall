@@ -12,8 +12,7 @@ void tlsclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     if (! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) &&
         ! tlsclientDrainShapedOutput(t, l, ls, true, false))
     {
-        LOGW("TlsClient: could not submit final shaped ciphertext, discarding the remainder");
+        LOGW("TlsClient: could not submit final shaped ciphertext");
+        tunnelFailLine(t, l);
     }
-    tlsclientLinestateDestroy(ls);
-    tunnelNextUpstreamFinish(t, l);
 }

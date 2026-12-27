@@ -3,6 +3,8 @@
 #include "wwapi.h"
 
 #include "lwip/opt.h"
+#include "net/tunnel_admission.h"
+#include "net/tunnel_dispatch.h"
 #include "net/tunnel_stream.h"
 
 /* A subset of the PCB's already checked rx_uncredited. The bridge slot
@@ -14,7 +16,11 @@ typedef struct ww_lwip_bridge_credit_s
     tunnel_feedback_wait_t writer;
     sbuf_t                *tail;
     uint32_t               pending;
-    bool                   finishing;
+    // FIN can seal this endpoint while a previous short write still owns
+    // the gate. Its poll or ACK must leave lwIP before replay can continue.
+    tunnel_drain_t   retry;
+    wloop_deferred_t retry_wake;
+    LineTaskFnNoBuf  retry_write;
 } ww_lwip_bridge_credit_t;
 
 static inline void wwLwipBridgeAppendReceive(sbuf_t *dest, const sbuf_t *buf)
@@ -54,9 +60,8 @@ WW_MUST_USE static inline sbuf_t *wwLwipBridgeReserveReceive(buffer_pool_t *pool
     return grown;
 }
 
-/* Receives already in flight can total TCP_WND, larger than the normal
- * line's queue. Keep one coalesced suffix within that same uncredited
- * window. The first accepted task can cross Pause, later pieces wait. */
+/* Receives already in flight can total TCP_WND. Keep one coalesced
+ * suffix within that same uncredited window. The first accepted task can cross Pause, later pieces wait. */
 WW_MUST_USE static inline sbuf_t *wwLwipBridgeReceive(ww_lwip_bridge_credit_t *credit, line_t *line, bool upstream,
                                                       sbuf_t *buf, bool paused)
 {
@@ -73,70 +78,108 @@ WW_MUST_USE static inline sbuf_t *wwLwipBridgeReceive(ww_lwip_bridge_credit_t *c
     if (paused || tunnelFeedbackPending(&credit->delivery) || tunnelDeliveryPending(line, upstream))
         return NULL;
 
-    sbuf_t *piece = tunnelTakeStreamPiece(line, upstream, &credit->tail);
+    sbuf_t *piece = tunnelTakeStreamPiece(line, &credit->tail);
     credit->pending += sbufGetLength(piece);
     return piece;
 }
 
-/* If FIN follows an accepted receive in the same worker wake, settle
- * runnable feedback and submit ready data before closing. Never wait for
- * another unblock or Resume from the closing line. */
-static inline bool wwLwipBridgeBeginFinish(ww_lwip_bridge_credit_t *credit)
+/* Re-enter the owner task to revalidate its callback gate and routing.
+ * Return one aggregate receive-window update only after the final piece. */
+static inline bool wwLwipBridgeContinueReceive(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line, bool paused,
+                                               LineTaskFnWithBuf deliver)
 {
-    if (credit->tail == NULL || credit->finishing)
+    if (paused || credit->tail == NULL)
         return false;
-    tunnelCancelFeedback(&credit->delivery);
-    credit->finishing = true;
+    sbuf_t *buf  = credit->tail;
+    credit->tail = NULL;
+    deliver(t, line, buf);
     return true;
 }
 
-/* Re-enter the owner task to revalidate its callback gate and routing.
- * Return one aggregate receive-window update only after the final piece. */
-static inline bool wwLwipBridgeContinueReceive(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line,
-                                               bool upstream, bool paused, LineTaskFnWithBuf deliver,
-                                               LineTaskFnNoBuf finish)
+/* This direction may still be parked beyond the immediate receiver. An
+ * independent writer decision can unblock it without waiting for credit. */
+static inline void wwLwipBridgeAwaitFeedback(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line, bool upstream,
+                                             uint32_t paused, void (*settle)(void *), void *owner)
 {
-    if (! paused && credit->tail != NULL &&
-        (! credit->finishing ||
-         (! tunnelPayloadPending(line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))))
+    if (credit->pending != 0 || paused != 0 || credit->tail != NULL)
     {
-        sbuf_t *buf  = credit->tail;
-        credit->tail = NULL;
-        deliver(t, line, buf);
-        return true;
+        const bool admitted =
+            tunnelDecide(t, line, upstream, kTunnelDecisionDelivery, false, &credit->delivery, settle, owner);
+        discard admitted; // Quiescence leaves credit with the PCB through owner drain.
     }
-    if (credit->finishing)
-    {
-        finish(t, line);
+}
+
+typedef struct ww_lwip_bridge_retry_s
+{
+    tunnel_t       *tunnel;
+    line_t         *line;
+    LineTaskFnNoBuf run;
+} ww_lwip_bridge_retry_t;
+
+static inline void wwLwipBridgeRunRetry(void *userdata)
+{
+    const ww_lwip_bridge_retry_t *task = userdata;
+    task->run(task->tunnel, task->line);
+}
+
+static inline void wwLwipBridgeLeaveStack(void *userdata)
+{
+    ww_lwip_bridge_credit_t *credit = userdata;
+    ww_lwip_bridge_retry_t   task   = {credit->retry.owner, credit->retry.line, credit->retry_write};
+    discard                  tunnelRunDrain(&credit->retry, wwLwipBridgeRunRetry, &task);
+}
+
+/* Retain only the write retry for the current peer FIN. Cleanup cancels
+ * both the loop wake and its permission before releasing the slot. */
+static inline bool wwLwipBridgeWakeWriter(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line)
+{
+    if (wloopDeferPending(&credit->retry_wake))
         return true;
-    }
+    if (tunnelRetainDrain(t, line, &credit->retry) &&
+        wloopDefer(getCurrentWorkerLoop(), &credit->retry_wake, wwLwipBridgeLeaveStack, credit))
+        return true;
+    tunnelFailLine(t, line);
     return false;
 }
 
-/* Withhold TCP receive credit through parked delivery. A blocked writer
- * uses an independent feedback decision so its Resume can clear that wait. */
-static inline void wwLwipBridgeAwaitFeedback(ww_lwip_bridge_credit_t *credit, line_t *line, bool upstream,
-                                             uint32_t paused, void (*settle)(void *), void *owner)
+/* Run from the ordered FIN task after prior accepted receive tasks. The
+ * peer has stopped sending. Place the bounded uncredited suffix behind
+ * its earlier pieces before sealing this side, even under pressure.
+ * A closed return edge no longer accepts new receives. */
+static inline void wwLwipBridgePeerFinished(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line,
+                                            bool write_upstream, LineTaskFnNoBuf retry)
 {
-    if (credit->finishing)
+    tunnelCancelFeedback(&credit->delivery);
+    while (credit->tail != NULL && tunnelCanSend(t, line, ! write_upstream))
     {
-        const bool admitted = tunnelAfterFeedback(line, &credit->delivery, settle, owner);
-        discard    admitted;
+        sbuf_t *piece = tunnelTakeStreamPiece(line, &credit->tail);
+        if (tunnelSubmitPayload(t, line, ! write_upstream, piece, NULL, NULL) == kTunnelPayloadRefused)
+        {
+            if (lineCanStartWork(line, t) && tunnelCanSend(t, line, ! write_upstream))
+                tunnelFailLine(t, line);
+            return;
+        }
+        // The task keeps the allocation. Direct delivery can retire its slot.
+        if (! lineCanStartWork(line, t))
+            return;
     }
-    else if (credit->pending != 0 || paused != 0 || credit->tail != NULL)
-    {
-        const bool admitted = tunnelAfterPayload(line, upstream, &credit->delivery, settle, owner);
-        discard    admitted; // Quiescence leaves credit with the PCB through owner drain.
-    }
+    if (! tunnelCanSend(t, line, ! write_upstream))
+        return;
+    credit->retry_write = retry;
+    // A queued ordinary retry may be revoked when this endpoint seals.
+    if (tunnelInputBlocked(t, line, write_upstream) && ! wwLwipBridgeWakeWriter(credit, t, line))
+        return;
+    tunnelCloseAfterInput(t, line, write_upstream);
 }
 
 static inline void wwLwipBridgeCancelCredit(ww_lwip_bridge_credit_t *credit, line_t *line)
 {
     tunnelCancelFeedback(&credit->delivery);
     tunnelCancelFeedback(&credit->writer);
+    if (wloopDeferPending(&credit->retry_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &credit->retry_wake);
+    tunnelCancelDrain(&credit->retry);
     if (credit->tail != NULL)
         lineReuseBuffer(line, credit->tail);
-    credit->tail      = NULL;
-    credit->pending   = 0;
-    credit->finishing = false;
+    *credit = (ww_lwip_bridge_credit_t) {0};
 }

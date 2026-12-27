@@ -58,6 +58,7 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup   = halfduplexclientCleanup;
     t->fnInitU         = &halfduplexclientTunnelUpstreamInit;
     t->fnFinishU       = &halfduplexclientTunnelUpstreamFinish;
     t->fnPayloadU      = &halfduplexclientTunnelUpstreamPayload;

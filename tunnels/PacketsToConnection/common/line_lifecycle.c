@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "wloop_internal.h"
 
 #include "loggers/network_logger.h"
 
@@ -151,7 +152,12 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
  * caller must tell lwIP that the PCB was aborted. */
 bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const char *operation)
 {
-    if (! lineCanStartWork(ls->line, ls->tunnel))
+    if (ls->feedback_credit.retry_write != NULL)
+    {
+        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        return false;
+    }
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
         return false;
 
     const line_task_submit_result_e result = lineScheduleTask(ls->line, task, ls->tunnel, NULL);
@@ -161,64 +167,34 @@ bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const c
     return false;
 }
 
-static void ptcReleaseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp)
+void ptcCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
+    discard       reason;
     ptc_lstate_t *ls = lineGetState(l, t);
-
-    ww_lwip_engine_t *previous;
-    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-    assert(entered);
-    discard entered;
-    if (ls->kind == kPtcLineKindTcp && ls->tcp_pcb != NULL)
+    // A successful TCP handoff has already detached its callbacks. Abort,
+    // a refused handoff and worker Stop reset any PCB still held here.
+    if (ls->tcp_pcb != NULL || ls->kind == kPtcLineKindUdp)
     {
-        const ptc_tcp_drain_adopt_result_t adopted = graceful_tcp ? ptcTcpDrainAdoptLocked(t, ls) : kPtcTcpDrainFailed;
-
-        if (adopted != kPtcTcpDrainAdopted)
+        ww_lwip_engine_t *previous;
+        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+        assert(entered);
+        discard entered;
+        if (ls->kind == kPtcLineKindTcp)
         {
             struct tcp_pcb *pcb = ls->tcp_pcb;
             ptcDetachTcpPcbLocked(ls);
-            if (pcb != NULL)
-            {
-                tcp_abort(pcb);
-            }
+            tcp_abort(pcb);
         }
+        else
+            ptcDetachUdpFlowLocked(ls);
+        wwLwipEngineLeave(ls->engine, previous);
     }
-    else if (ls->kind == kPtcLineKindUdp)
-    {
-        ptcDetachUdpFlowLocked(ls);
-    }
-    wwLwipEngineLeave(ls->engine, previous);
-
     ptcLinestateDestroy(ls);
-}
-
-static void ptcResetOwnedLine(tunnel_t *t, line_t *l)
-{
-    ptcReleaseOwnedLine(t, l, false);
-}
-
-void ptcCloseLineFromDownstream(tunnel_t *t, line_t *l)
-{
-    // A received Finish and a graceful local close transfer the same
-    // pending TCP output to the independent drain.
-    ptcReleaseOwnedLine(t, l, true);
-}
-
-void ptcCloseLineFromNetwork(tunnel_t *t, line_t *l)
-{
-    tunnelCloseFrom(t, l, ptcCloseLineFromDownstream);
-}
-
-void ptcCloseLineOverPendingLimit(tunnel_t *t, line_t *l)
-{
-    // The rejected suffix must never enter a graceful drain.
-    tunnelCloseFrom(t, l, ptcResetOwnedLine);
 }
 
 void ptcCloseLineForStop(tunnel_t *t, line_t *l)
 {
-    // Dispatcher participation tells whether the service ever received Init.
-    tunnelCloseFrom(t, l, ptcResetOwnedLine);
+    tunnelFailLine(t, l);
 }
 
 void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
@@ -245,30 +221,18 @@ void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
         return;
     }
 
-    for (;;)
+    // This pass runs after stack input, still inside the packet callback.
+    // A requested Abort may leave the line linked until that root returns.
+    wloopEnterOperation();
+    for (line_t *line = state->owned_lines[wid]; line != NULL;)
     {
-        line_t *terminal = NULL;
-
-        for (line_t *line = state->owned_lines[wid]; line != NULL;)
+        ptc_lstate_t *ls = lineGetState(line, t);
+        if (ls->terminal_required)
         {
-            assert(lineIsAlive(line));
-            ptc_lstate_t *ls = lineGetState(line, t);
-            if (ls->terminal_required)
-            {
-                ls->terminal_required = false;
-                terminal = line;
-                break;
-            }
-            line = ls->owned_next;
+            ls->terminal_required = false;
+            tunnelFailLine(t, line);
         }
-
-        if (terminal == NULL)
-        {
-            return;
-        }
-
-        // A packet frame can defer this close to the service line. The
-        // cleared terminal bit prevents revisiting it during this scan.
-        ptcCloseLineForStop(t, terminal);
+        line = ls->owned_next;
     }
+    wloopLeaveOperation(getWorkerLoop(wid));
 }

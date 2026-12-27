@@ -12,19 +12,19 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     const uint16_t peer_port = lineGetRoutingContext(line)->peer_source_port;
     if (UNLIKELY(! atomicLoad(&state->dispatch.open) || ! addresscontextIsIpType(source) || peer_port == 0))
     {
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
     if (! wireguardserverReserveFreshIngress(state))
     {
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     ingress_t *ingress = memoryAllocateZero(sizeof(*ingress));
@@ -34,7 +34,7 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
         mutexLock(&state->bindings_lock);
         --state->unauthenticated_ingress;
         mutexUnlock(&state->bindings_lock);
-        tunnelCloseFrom(t, line, NULL);
+        tunnelCloseFrom(t, line);
         return;
     }
     atomic_init(&ingress->references, 1);

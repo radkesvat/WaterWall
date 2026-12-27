@@ -138,12 +138,6 @@ bool hpsAuthority(const char *text, size_t len, bool explicit_port, hps_authorit
     return true;
 }
 
-bool hpsAuthorityEqual(const hps_authority_t *a, const hps_authority_t *b)
-{
-    return a->port == b->port && a->literal == b->literal &&
-           (a->literal ? ip_addr_cmp(&a->ip, &b->ip) : hpAsciiEqual(a->host, b->host));
-}
-
 static bool listContains(const char *value, const char *name, bool *valid)
 {
     bool        found = false;
@@ -330,7 +324,6 @@ static unsigned parseHeader(char *block, size_t len, bool response, bool respons
         else if (hpAsciiEqual(f->name, "Connection"))
         {
             bool valid = true;
-            h->close |= listContains(f->value, "close", &valid);
             if (listContains(f->value, "upgrade", &valid))
                 return 501;
             /* These cannot be erased by a Connection nomination. */
@@ -380,7 +373,6 @@ static unsigned parseHeader(char *block, size_t len, bool response, bool respons
         return 400;
     if (! response && ! h->http10 && hosts != 1)
         return 400;
-    h->close |= h->http10;
     if (! response && h->connect && (h->chunked || (h->has_length && h->length)))
         return 400;
     if (response && (h->status < 200 || h->status == 204) && (h->chunked || h->has_length))

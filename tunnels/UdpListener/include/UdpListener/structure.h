@@ -30,7 +30,9 @@ typedef struct udplistener_dynamic_endpoint_s
     sockaddr_u                            pinned_peer_addr;
     line_t                               *line;   // Owned dynamic normal line once datagram arrives
     tunnel_t                             *tunnel; // Owning UdpListener tunnel instance
-    wloop_deferred_t                      close_wake;
+    tunnel_t                             *owner;
+    udplistener_endpoint_retire_fn        on_retire;
+    tunnel_feedback_wait_t                close_wake;
 } udplistener_dynamic_endpoint_t;
 
 #define i_type udplistener_endpoint_map_t       // NOLINT
@@ -42,6 +44,7 @@ typedef struct udplistener_worker_registry_s
 {
     udplistener_endpoint_map_t endpoints;
     uint64_t                   next_generation;
+    local_idle_table_t        *idle_table;
 } udplistener_worker_registry_t;
 
 typedef struct udplistener_tstate_s
@@ -102,7 +105,7 @@ void udplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_t *t, udpsock_t *uio,
                                     const sockaddr_u *peer_addr, const sockaddr_u *local_addr,
                                     const sockaddr_u *reply_source);
-void udplistenerLinestateDestroy(tunnel_t *t, line_t *l);
+void udplistenerLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void udplistenerRequireCurrentLineWorker(const line_t *l, const char *callback_name);
 
 #ifdef UDPLISTENER_CREATE_TEST_HOOKS

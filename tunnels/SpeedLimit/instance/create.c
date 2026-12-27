@@ -192,6 +192,7 @@ tunnel_t *speedlimitTunnelCreate(node_t *node)
     }
 
     t->onWorkerQuiesce = speedlimitTunnelWorkerQuiesce;
+    t->onLineCleanup   = speedlimitLinestateDestroy;
     t->onWorkerStop    = speedlimitTunnelWorkerStop;
     t->fnEstU          = &speedlimitTunnelUpstreamEst;
     t->fnEstD          = &speedlimitTunnelDownstreamEst;
@@ -226,6 +227,7 @@ tunnel_t *speedlimitTunnelCreate(node_t *node)
     atomicStoreU64Relaxed(&state->dropped_payloads, 0);
     if (state->work_mode == kSpeedLimitWorkModePause)
     {
+        node->flags |= kNodeFlagStreamRelay;
         node->layer_group_prev_node = kNodeLayer3 | kNodeLayer4Stream | kNodeLayerSameAsNext;
         node->layer_group_next_node = kNodeLayer3 | kNodeLayer4Stream | kNodeLayerSameAsPrev;
     }

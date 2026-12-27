@@ -1,4 +1,5 @@
 #pragma once
+#include "fixtures/dispatch_timers.h"
 
 /* Explicit worker-zero pools/loop and normal-line fixtures. The scenario owns line shutdown and visible teardown. */
 #include "fixtures/buffer_ledger.h"
@@ -52,6 +53,7 @@ static void twfWorkerEnvSetupWithBufferSizes(twf_worker_env_t *env, uint32_t lar
 
     // The total is exactly the number of event workers.
     GSTATE.workers_count = 1;
+    GSTATE.line_close_timeout_ms = 600000;
 
     env->large_master  = masterpoolCreateWithCapacity(8);
     env->small_master  = masterpoolCreateWithCapacity(8);
@@ -132,6 +134,10 @@ static void twfWorkerEnvTeardown(twf_worker_env_t *env)
 {
     twfRequireNoLeakedBuffers();
 
+    // Fixtures that install worker messages detach the queue and loop together.
+    env->worker.loop = env->loop;
+    tunnelDispatchQuiesce(&env->worker);
+    tunnelDispatchDrain(&env->worker);
     wloopDestroy(&env->loop);
     testWorkerUnbindWID();
     GSTATE.flag_initialized      = false;

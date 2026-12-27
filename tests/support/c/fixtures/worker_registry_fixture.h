@@ -12,6 +12,7 @@
  * separate selectable test
  */
 #pragma once
+#include "fixtures/dispatch_timers.h"
 
 /*
  * Test-only fake worker registry.
@@ -51,6 +52,7 @@ typedef struct test_worker_registry_s
     wloop_t  *loops[kTestWorkerRegistryMaxSlots];
     wloop_t **saved_loops;
     wid_t     loop_count;
+    uint32_t  saved_close_timeout;
     uint8_t   saved_flag_initialized;
     bool      installed;
 } test_worker_registry_t;
@@ -66,6 +68,8 @@ static inline void testWorkerRegistryInstall(test_worker_registry_t *registry)
     assert(registry != NULL);
     assert(GSTATE.workers_count >= 1 && GSTATE.workers_count <= kTestWorkerRegistryMaxSlots);
 
+    registry->saved_close_timeout    = GSTATE.line_close_timeout_ms;
+    GSTATE.line_close_timeout_ms     = 600000;
     registry->saved_workers          = GSTATE.workers;
     registry->saved_flag_initialized = GSTATE.flag_initialized;
     registry->loop_count             = 0;
@@ -109,6 +113,8 @@ static inline void testWorkerRegistryInstallTable(test_worker_registry_t *regist
 {
     assert(registry != NULL && workers != NULL);
 
+    registry->saved_close_timeout    = GSTATE.line_close_timeout_ms;
+    GSTATE.line_close_timeout_ms     = 600000;
     registry->saved_workers          = GSTATE.workers;
     registry->saved_flag_initialized = GSTATE.flag_initialized;
     registry->loop_count             = 0;
@@ -133,11 +139,17 @@ static inline void testWorkerRegistryRestore(test_worker_registry_t *registry)
     {
         for (wid_t wid = 0; wid < registry->loop_count; ++wid)
         {
+            const wid_t saved = getWID();
+            testWorkerBindWID(wid);
+            tunnelDispatchQuiesce(&registry->slots[wid]);
+            tunnelDispatchDrain(&registry->slots[wid]);
             wloopDestroy(&registry->loops[wid]);
+            testWorkerBindWID(saved);
             registry->slots[wid].loop = NULL;
         }
         GSTATE.shortcut_loops = registry->saved_loops;
     }
+    GSTATE.line_close_timeout_ms = registry->saved_close_timeout;
     GSTATE.workers          = registry->saved_workers;
     GSTATE.flag_initialized = registry->saved_flag_initialized;
     registry->installed     = false;

@@ -150,7 +150,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
             dir_ls->is_deadhang = true;
             return;
         }
-        tunnelCloseFrom(t, l, disturberLinestateDestroy);
+        tunnelCloseFrom(t, l);
         return;
     }
 

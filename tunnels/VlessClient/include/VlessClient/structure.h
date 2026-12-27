@@ -20,13 +20,6 @@ typedef enum vlessclient_line_kind_e
     kVlessClientLineKindUdpCarrier
 } vlessclient_line_kind_t;
 
-typedef enum vlessclient_close_origin_e
-{
-    kVlessClientCloseInternal = 0,
-    kVlessClientCloseFromPrev,
-    kVlessClientCloseFromNext
-} vlessclient_close_origin_t;
-
 enum
 {
     kVlessClientInitialPadding      = kVlessMaxRequestLen + kVlessUdpHeaderLen,
@@ -77,7 +70,7 @@ typedef struct vlessclient_lstate_s
     first_payload_window_t first_payload;
     tunnel_feedback_wait_t input_ready;
     wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
-    wloop_deferred_t       due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
+    tunnel_feedback_wait_t due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
 
     /* Keep an incomplete frame or a coalesced wire suffix in order.
      * Enforce retained charge before returning to an outer parser, yielding

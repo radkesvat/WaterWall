@@ -7,6 +7,12 @@ static void disturberForwardUpstreamEst(tunnel_t *t, line_t *l)
     tunnelNextUpstreamEst(t, l);
 }
 
+static void disturberCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
+{
+    discard reason;
+    disturberLinestateDestroy(t, l);
+}
+
 tunnel_t *disturberTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(disturber_tstate_t), sizeof(disturber_lstate_t));
@@ -24,6 +30,7 @@ tunnel_t *disturberTunnelCreate(node_t *node)
     t->fnFinishD  = &disturberTunnelDownstreamFinish;
     t->fnPayloadD = &disturberTunnelDownstreamPayload;
 
+    t->onLineCleanup = disturberCleanup;
     t->onWorkerStop = &disturberTunnelOnWorkerStop;
     t->onDestroy    = &disturberTunnelDestroy;
 

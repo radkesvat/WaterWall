@@ -29,11 +29,10 @@ void keepaliveserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void keepaliveserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void keepaliveserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void keepaliveserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void keepaliveserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void keepaliveserverLinestateInitialize(keepaliveserver_lstate_t *ls, line_t *l, bool splice_output);
-void keepaliveserverLinestateDestroy(tunnel_t *t, line_t *l);
+void keepaliveserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void keepaliveserverSendNormalFrameDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l);

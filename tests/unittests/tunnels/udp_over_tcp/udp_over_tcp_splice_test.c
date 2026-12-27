@@ -153,7 +153,7 @@ static void init(tunnel_t *t, line_t *l)
 #endif
     if (close_init)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (startup_pause)
@@ -192,7 +192,7 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
         encode(node, l, ordinary("nested", 6));
     }
     if (close_output)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -267,7 +267,7 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
                    "queued input entered the active reader");
     }
     if (close_output)
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
 }
 
 static void setup(uint8_t source_protocol)
@@ -322,7 +322,7 @@ static void teardown(void)
     fail_queue      = false;
     startup_payload = startup_pause = close_init = withhold_est = false;
     if (lineIsAlive(line))
-        tunnelCloseFrom(prev, line, NULL);
+        tunnelCloseFrom(prev, line);
     twfRequireLineStateZeroed(line, node, "UdpOverTcp retained line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "UdpOverTcp leaked a line reference");
     twfReleaseObservedLine(line);
@@ -505,8 +505,24 @@ static void testFailures(void)
     fail_queue           = true;
     const uint8_t data[] = {0, 1, 'A'};
     decode(node, line, ordinary(data, sizeof(data)));
-    twfRequire(! lineIsAlive(line) && finishes == 2, "stream admission refusal did not close carrier");
+    twfRequire(line->aborting && ! lineIsAlive(line) && finishes == 0,
+               "stream admission refusal did not abort carrier");
     teardown();
+    for (unsigned cut = 1; cut < sizeof(data); ++cut)
+    {
+        twfSetCase("carrier EOF cannot complete a partial datagram");
+        setup(IP_PROTO_UDP);
+        checkInitialized();
+        decode(node, line, ordinary(data, cut));
+#ifdef TEST_UOT_SERVER
+        tunnelCloseFrom(prev, line);
+#else
+        tunnelCloseFrom(next, line);
+#endif
+        twfRequire(! lineIsAlive(line) && line->aborting && ! finishes && ! plain_calls,
+                   "partial datagram reached the application or ended successfully");
+        teardown();
+    }
     twfSetCase("reentrant Init close does not resume parsing or emit payload");
     close_init = true;
     setup(IP_PROTO_TCP);

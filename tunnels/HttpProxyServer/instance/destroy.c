@@ -16,7 +16,6 @@ void httpproxyserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *con
     {
         for (unsigned i = 0; i < ts->worker_count; ++i)
         {
-            assert(! ts->workers[i].children);
             assert(! ts->workers[i].timers);
         }
         memoryFree(ts->workers);

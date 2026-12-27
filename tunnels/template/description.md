@@ -1,41 +1,59 @@
-# Template Node
+# Template
 
-## Overview
+`Template` is a minimal Layer 4 relay for developers. It borrows a normal
+line from its predecessor. In `TcpListener → Template → TcpConnector`,
+the listener owns the line and both adapters own their respective sockets.
+The relay passes data in both directions without changing it.
 
-`Template` is the starter tunnel skeleton used for building new Waterwall tunnels.
+## Start with the defaults
 
-In its current form it is just a pass-through node:
+The complete [constructor](instance/create.c) is short.
 
-- upstream callbacks are forwarded to the next tunnel
-- downstream callbacks are forwarded to the previous tunnel
-- it has no real state, no JSON settings, and no payload transformation
+```c
+tunnel_t *templateTunnelCreate(node_t *node)
+{
+    return tunnelCreate(node, 0, 0);
+}
+```
 
-This folder is mainly for developers, not for production use.
+The two sizes reserve zero bytes of private instance and line state. The
+relay still occupies its own dispatch slot. The default handlers pass
+`Init` upstream, `Est` downstream, and `Payload`, `Pause` and `Resume` in
+their original direction. WaterWall orders `Finish` behind earlier input,
+propagates it and retires the relay.
 
-### Developer Notes
+## Extend the relay
 
-If you use this folder as the base for a new tunnel, remember the core Waterwall rules:
+Follow [the dispatcher guarantees](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part5-tunnel-anatomy#avoiding-redundant-checks-and-state).
+For each override, identify the extra work the protocol needs.
 
-- forward upstream with `tunnelNextUpstream*` and downstream with `tunnelPrevDownstream*`
-- initialize local state in upstream `Init` before calling out
-- on received `Finish`, clear the slot and forward once away from the sender
-- on a local error, call `tunnelCloseFrom(t, line, templateLinestateDestroy)` and return
-- a flow callback protects its own line. At a separate callback root, retain the line if continuing, check survival and use `lineCanStartWork(line, t)` before independent work
-- if your tunnel prepends bytes, update `required_padding_left` in `instance/node.c`
+1. Set the type, layers, flags and required padding in [instance/node.c](instance/node.c).
+   Keep the getter and constructor declarations in [interface.h](include/Template/interface.h).
+   Add each new source file to [CMakeLists.txt](CMakeLists.txt).
+2. If the protocol needs state or overrides, check the result of `tunnelCreate()`
+   before accessing it. Initialize private line state in upstream `Init`
+   before calling out. Keep any prepared state until the next Init runs or
+   is canceled.
+3. Override only the callbacks that do work. For a transform, hand off
+   each output buffer once with `tunnelNextUpstreamPayload()` or
+   `tunnelPrevDownstreamPayload()`. Leave unchanged signals at their defaults.
+4. Register `onLineCleanup` once if the tunnel owns per-line resources.
+   On received `Finish`, submit any final output toward the surviving side
+   and return. If required work must continue later, defer Finish and
+   complete it once. WaterWall propagates normal Finish and calls cleanup.
+5. For a local orderly close, call `tunnelCloseFrom(t, line)` and return.
+   If required stream bytes are lost, call `tunnelFailLine(t, line)` and return.
 
-## Typical placement
+For a working example, [KeepAliveServer](../KeepAliveServer/instance/create.c)
+adds a frame reader and leaves pressure forwarding at its defaults. Its
+[Finish handler](../KeepAliveServer/upstream/fin.c) checks for an incomplete
+frame. A tunnel that starts independent producers also needs the applicable
+[shutdown hooks](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part7-shutdown-and-signals#6-lifecycle-stages-and-external-node-abi).
 
-You normally do not place `Template` in a real deployment.
+## Configuration example
 
-Instead, you copy or rename it when creating a new tunnel implementation and then replace the stub behavior with real logic.
-
-If you do instantiate it as-is, it behaves like a no-op relay in the chain.
-
-## Minimal practical example
-
-Development skeleton node fragment; `next-node` is the neighboring tunnel you implement or configure. This is not a production feature.
-
-### Configuration Example
+This fragment assumes a configured successor named `next-node`. Template
+has no node-specific settings.
 
 ```json
 {
@@ -45,108 +63,10 @@ Development skeleton node fragment; `next-node` is the neighboring tunnel you im
 }
 ```
 
-## Configuration
+## Verification
 
-### Required JSON Fields
-
-#### Top-level fields
-
-- `name` `(string)`
-  A user-chosen name for this node.
-
-- `type` `(string)`
-  Must be exactly `"Template"`.
-
-#### `settings`
-
-There are no tunnel-specific settings in the current implementation.
-
-## Usage and troubleshooting
-
-### What It Does
-
-- Shows the standard Waterwall tunnel file layout.
-- Wires all normal callbacks in `instance/create.c`.
-- Provides stub tunnel state and line state structs.
-- Forwards every lifecycle and payload callback unchanged.
-
-### Notes And Caveats
-
-- `Template` is scaffolding, not a feature tunnel.
-- As currently implemented it adds no buffering, framing, protocol handling, or stateful behavior.
-
-## Implementation details
-
-### Detailed Behavior
-
-#### Current callback behavior
-
-The current files are intentionally minimal:
-
-- upstream `Init` calls `tunnelNextUpstreamInit()`
-- upstream `Payload` calls `tunnelNextUpstreamPayload()`
-- upstream `Finish` calls `tunnelNextUpstreamFinish()`
-- upstream `Pause` and `Resume` forward unchanged
-
-And in the other direction:
-
-- downstream `Est` calls `tunnelPrevDownstreamEst()`
-- downstream `Payload` calls `tunnelPrevDownstreamPayload()`
-- downstream `Finish` calls `tunnelPrevDownstreamFinish()`
-- downstream `Pause` and `Resume` forward unchanged
-
-This Layer 4 relay borrows its line. It never uses the packet-only callback
-directions. The example lists the normal callbacks so their directions are
-visible. In a concrete node, inherit unchanged forwarding handlers from
-`tunnelCreate()`. The dispatcher queues reversals and calls to other lines.
-Keep prepared state available until the receiving `Init` runs or is canceled.
-
-#### State layout
-
-Both state structs contain only placeholder fields:
-
-- `template_tstate_t`
-- `template_lstate_t`
-
-The helper and line-state files are also just stubs.
-
-Current defaults:
-
-- `required_padding_left = 0`
-- no JSON parsing
-- no tunnel-specific start or prepare behavior
-
-#### Stop lifecycle
-
-The framework supplies no-op lifecycle-v2 callbacks by default. A tunnel that
-starts producers closes their admission without waiting in `onQuiesceRequest`,
-detaches worker-affine timers and watchers in `onWorkerQuiesce`, and joins direct
-external callback roots in `onQuiesceWait`. `onWorkerStop` drains owned lines;
-main-thread `onStop` releases remaining shared resources after every worker is
-drained. Each stage receives an explicit lifecycle context.
-
-#### Why this folder matters
-
-The useful part of `Template` is the project structure it demonstrates:
-
-- `instance/` for construction, destruction, indexing, chaining, prepare, and start hooks
-- `upstream/` for upstream lifecycle and payload callbacks
-- `downstream/` for downstream lifecycle and payload callbacks
-- `common/` for shared helpers and line-state utilities
-- `include/` for exported structure definitions
-
-That layout matches the rest of the Waterwall tunnels directory.
-
-### Node Metadata
-
-Source-backed metadata from `instance/node.c`:
-
-| Property | Value |
-| --- | --- |
-| node flags | `kNodeFlagNone` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
-| `layer_group` | `kNodeLayer4` |
-| `layer_group_prev_node` | `kNodeLayer4` |
-| `layer_group_next_node` | `kNodeLayer4` |
-| `required_padding_left` | `0` bytes |
+The [relay fixture](../../tests/unittests/tunnels/easy/simple_relay_lifecycle_test.c)
+checks repeated signals, payloads, and independent TCP and UDP lines closing
+from opposite ends. The two `waterwall.framed_observer_splice_*` loopback
+cases exercise the configured relay with a logger. This chain uses ordinary
+reads even when splice is enabled.

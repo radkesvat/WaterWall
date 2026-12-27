@@ -44,7 +44,7 @@ void testJunkSplice(bool splice)
             easyExpect(&f, buf, "prebody", 7, 3);
             tunnelPrevDownstreamPayload(f.next, f.line, buf);
             easyRequire(f.expected == NULL && f.downstream == 1, "opaque downstream application");
-            tunnelCloseFrom(f.next, f.line, NULL);
+            tunnelCloseFrom(f.next, f.line);
             easyRequire(! lineIsAlive(f.line), "junk retained its retired application line");
             buf                  = easyPayload(splice);
             easyWatch(buf);

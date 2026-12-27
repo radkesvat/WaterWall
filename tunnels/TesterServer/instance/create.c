@@ -214,6 +214,7 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = testerserverCleanup;
     t->fnInitU    = &testerserverTunnelUpstreamInit;
     t->fnFinishU  = &testerserverTunnelUpstreamFinish;
     t->fnPayloadU = &testerserverTunnelUpstreamPayload;

@@ -111,7 +111,7 @@ static void liveWritePart(void *context)
     tunnel_t                      *t    = context;
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
-    if (! live->pending || ! liveMayWrite(ts))
+    if (! live->pending || ! authenticationclientAdmitControlWork(t) || ! liveMayWrite(ts))
         return;
     if (authenticationclientLocalTimeMS() >= live->next_ms)
     {
@@ -187,6 +187,11 @@ static void liveTick(wtimer_t *timer)
         return;
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
+    if (! authenticationclientAdmitControlWork(t))
+    {
+        live->timer = NULL;
+        return;
+    }
     liveDiscardWindow(live);
     rwlockWriteLock(&ts->users_lock);
     const uint64_t now      = authenticationclientLocalTimeMS();

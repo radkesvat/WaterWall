@@ -356,6 +356,7 @@ setting nobody chose. This applies to every field in the table, not only to
 | --- | --- | --- | --- |
 | `workers` | integer | CPU core count | Number of worker threads. Must be a whole number in the signed 32-bit range when present. Within that range, values less than or equal to `0` mean "as many as this machine has" and values above `254` are reduced to `254`. |
 | `ram-profile` | string or integer | `"server"` | Memory sizing profile for pools and profile-aware node defaults. A number must be a whole number in `0..6`; `0` and `1` are legacy aliases for the smallest profile. |
+| [`line-close-timeout-ms`](#line-close-timeout-ms) | integer | By [RAM profile](#ram-profile) | Total time allowed for one normal line to close. An explicit value from `1` to `4294967295` overrides the profile. |
 | `mtu` | integer | `1500` | Construction-time default for per-node MTUs. Must be a whole number in `68..65535` - RFC 791's minimum IPv4 MTU up to what the field can hold. |
 | `splice` | boolean | `true` | Allow splice on eligible stream chains. `false` disables splice for every chain. Platform support and support from every node are still required; packet chains remain ineligible. |
 | `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort startup tuning for TCP socket-buffer limits and, with `splice` enabled, RAM-based TCP memory thresholds. |
@@ -570,6 +571,44 @@ limit of 256, about 1000 connections with full queues use up the default pool.
 `tcp-stack-receive-budget` remains a separate per-worker advertised-window target;
 it does not enlarge the allocator budget. `tcp-tune` controls native kernel
 settings. A `TunDevice -> PacketsToConnection` chain still uses these lwIP limits.
+
+#### `line-close-timeout-ms`
+
+The first accepted close starts one deadline for that normal line. It covers
+time spent waiting for earlier uploads, a reply, or a writer to drain. Every
+hop uses the remaining time. Traffic and later close requests never extend it.
+At expiry WaterWall stops delivery and cancels outstanding work on that line.
+An idle line can be reclaimed on the next worker sweep.
+
+| Profile | `ram-profile` | Default milliseconds |
+| --- | --- | ---: |
+| S1 | `"minimal"`, `"ultralow"`, `0` or `1` | 60000 |
+| S2 | `2` | 90000 |
+| M1 | `"client"` or `3` | 150000 |
+| M2 | `"client-larger"` or `4` | 240000 |
+| L1 | `5` | 390000 |
+| L2 | `"server"`, `6` or omitted | 600000 |
+
+Set a positive JSON integer in milliseconds to override the profile on every
+worker. Values from `1` through `4294967295` apply exactly. Zero, decimal or
+exponent notation, strings, booleans and null stop startup. Omitting `misc`,
+leaving it empty or omitting both settings selects 600000 ms.
+
+This fragment allows two minutes and keeps the remaining server defaults.
+
+```json
+{
+  "misc": {
+    "ram-profile": "server",
+    "line-close-timeout-ms": 120000
+  }
+}
+```
+
+Connection attempts, DNS, handshakes and inactivity can still time out
+earlier. A detached socket or an independent session keeps its own deadline.
+A Mux child closing does not start a deadline for its parent or siblings.
+Shared worker packet lines live until chain destruction.
 
 #### `ram-profile`
 

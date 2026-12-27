@@ -8,6 +8,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/worker_lines.h"
 #include "test_assert.h"
+#include "tunnel_dispatch.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -35,7 +36,7 @@ static deadline_fixture_t *fixture;
 
 static void ownerAbort(tunnel_t *t, line_t *l)
 {
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 
 static void nextInit(tunnel_t *t, line_t *l)
@@ -51,7 +52,7 @@ static void nextInit(tunnel_t *t, line_t *l)
     }
     else if (fixture->close_during_init == 2)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
         require(lineIsAlive(l) && fixture->prev_finish == 0, "backend Finish interrupted Init");
     }
     else if (fixture->reenter_during_init)
@@ -128,19 +129,18 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
         NULL, sizeof(preconnectserver_tstate_t) + sizeof(local_idle_table_t *), sizeof(preconnectserver_lstate_t));
     f->next = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->server != NULL && f->next != NULL, "failed to create test tunnels");
-    f->prev->fnPauseU     = ownerAbort;
-    f->prev->fnFinishD    = prevFinish;
-    f->server->fnInitU    = preconnectserverTunnelUpstreamInit;
-    f->server->fnFinishU  = preconnectserverTunnelUpstreamFinish;
-    f->server->fnFinishD  = preconnectserverTunnelDownstreamFinish;
-    f->server->fnPayloadU = preconnectserverTunnelUpstreamPayload;
-    f->server->fnPauseU   = preconnectserverTunnelUpstreamPause;
-    f->next->fnInitU      = nextInit;
-    f->next->fnPauseU     = nextPause;
-    f->server->fnResumeU  = preconnectserverTunnelUpstreamResume;
-    f->next->fnResumeU    = nextResume;
-    f->next->fnPayloadU   = nextPayload;
-    f->next->fnFinishU    = nextFinish;
+    f->prev->fnPauseU        = ownerAbort;
+    f->prev->fnFinishD       = prevFinish;
+    f->server->fnInitU       = preconnectserverTunnelUpstreamInit;
+    f->server->onLineCleanup = preconnectserverCleanup;
+    f->server->fnPayloadU    = preconnectserverTunnelUpstreamPayload;
+    f->server->fnPauseU      = preconnectserverTunnelUpstreamPause;
+    f->next->fnInitU         = nextInit;
+    f->next->fnPauseU        = nextPause;
+    f->server->fnResumeU     = preconnectserverTunnelUpstreamResume;
+    f->next->fnResumeU       = nextResume;
+    f->next->fnPayloadU      = nextPayload;
+    f->next->fnFinishU       = nextFinish;
     tunnelBind(f->prev, f->server);
     tunnelBind(f->server, f->next);
     tunnel_t *path[]                 = {f->prev, f->server, f->next};
@@ -177,7 +177,7 @@ static void sendEmpty(void)
 
 static void ownerClose(void)
 {
-    tunnelCloseFrom(fixture->prev, fixture->line, NULL);
+    tunnelCloseFrom(fixture->prev, fixture->line);
 }
 
 static void teardown(void)
@@ -186,10 +186,12 @@ static void teardown(void)
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     discard                       wloopCloseNormalAdmission(f->env.loop);
     wloopBeginQuiesce(f->env.loop);
+    tunnelDispatchQuiesce(&f->env.worker);
     preconnectserverTunnelOnWorkerQuiesce(f->server, 0, context);
     if (lineIsAlive(f->line))
         ownerClose();
     wloopQuiesceNormalWork(f->env.loop);
+    tunnelDispatchDrain(&f->env.worker);
     preconnectserverTunnelOnWorkerStop(f->server, 0, context);
     require(state()->waiting_lines[0] == NULL && lineState()->l == NULL && ! lineIsAlive(f->line),
             "server retained its waiting deadline or borrowed state");
@@ -327,11 +329,14 @@ static void testServerDrainsBeforeOwner(void)
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     require(wloopCloseNormalAdmission(f.env.loop), "could not request server stop");
     wloopBeginQuiesce(f.env.loop);
+    tunnelDispatchQuiesce(&f.env.worker);
     preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+    wloopQuiesceNormalWork(f.env.loop);
+    tunnelDispatchDrain(&f.env.worker);
     require(localidletableTestIsQuiesced(state()->waiting_lines[0]), "waiting timer survived quiescence");
     preconnectserverTunnelOnWorkerStop(f.server, 0, context);
     require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
-                f.prev_finish == 1 && f.next_init == 0,
+                f.prev_finish == 0 && f.next_init == 0,
             "server drain did not settle the waiting line through its owner");
     teardown();
 }
@@ -364,9 +369,12 @@ static void testLateFirstPayload(bool after_drain)
     {
         const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
         wloopBeginQuiesce(f.env.loop);
+        tunnelDispatchQuiesce(&f.env.worker);
         preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+        wloopQuiesceNormalWork(f.env.loop);
+        tunnelDispatchDrain(&f.env.worker);
         preconnectserverTunnelOnWorkerStop(f.server, 0, context);
-        require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && f.prev_finish == 1 && f.next_init == 0,
+        require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && f.prev_finish == 0 && f.next_init == 0,
                 "worker drain did not finish its waiting line through the owner");
     }
     else
@@ -401,7 +409,7 @@ static void testCloseBoundary(unsigned boundary, bool from_backend)
         sendFirst();
         require(tunnelIsTransparentForLine(f.server, f.line), "first payload did not handoff the retired server slot");
         if (from_backend)
-            tunnelCloseFrom(f.next, f.line, NULL);
+            tunnelCloseFrom(f.next, f.line);
         else
             ownerClose();
         require(f.next_init == 1 && f.next_payload == 4 && f.next_finish == (from_backend ? 0U : 1U) &&
@@ -426,7 +434,14 @@ static void testRejectedInit(bool quiescing)
     else
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
     tunnelNextUpstreamInit(f.prev, f.line);
-    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && state()->waiting_lines[0] == NULL,
+    if (quiescing)
+    {
+        tunnelDispatchQuiesce(&f.env.worker);
+        tunnelDispatchDrain(&f.env.worker);
+        ownerClose();
+    }
+    require(! lineIsAlive(f.line) && f.prev_finish == ! quiescing && f.next_init == 0 &&
+                state()->waiting_lines[0] == NULL,
             "refused Init left an expiry item or opened a backend");
     teardown();
 }

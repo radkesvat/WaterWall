@@ -30,8 +30,10 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
     {
         if (lines[i] == NULL)
             continue;
-        if (lineCanStartWork(lines[i], t))
-            tunnelCloseFrom(t, lines[i], halfduplexclientCleanup);
+        if (reason != NULL)
+            tunnelFailLine(t, lines[i]);
+        else if (lineCanStartWork(lines[i], t))
+            tunnelCloseFrom(t, lines[i]);
         lineUnref(lines[i]);
     }
 }
@@ -41,17 +43,18 @@ static void closeDrainExpired(close_drain_t *drain)
     halfduplexclientEndPair(container_of(drain, halfduplexclient_pair_t, deadline), "close drain timed out");
 }
 
-void halfduplexclientBeginDrain(halfduplexclient_pair_t *pair)
+bool halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline)
 {
     // Drop the obsolete application read hold before waiting on a child.
     tunnelCancelFeedback(&pair->delivery);
-    closeDrainBegin(&pair->deadline, NULL, closeDrainExpired);
+    closeDrainBeginAt(&pair->deadline, NULL, closeDrainExpired, deadline);
     if (! closeDrainArm(&pair->deadline, getCurrentWorkerLoop()))
     {
         halfduplexclientEndPair(pair, "close drain timer refused");
-        return;
+        return false;
     }
     halfduplexclientSchedulePump(pair);
+    return true;
 }
 
 void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

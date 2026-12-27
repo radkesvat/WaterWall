@@ -91,6 +91,7 @@ static bool configurePeer(wireguardclient_tstate_t *state, const cJSON *settings
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
+    t->onLineCleanup    = wireguardclientRetireCarrier;
     t->fnInitU          = absorb;
     t->fnEstU           = absorb;
     t->fnEstD           = absorb;

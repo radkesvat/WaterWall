@@ -77,22 +77,7 @@ typedef struct tcpconnector_destination_s
     char             *source_ip;
 } tcpconnector_destination_t;
 
-typedef struct tcpconnector_lstate_s
-{
-    tunnel_t              *tunnel;      // reference to the tunnel (TcpConnector)
-    line_t                *line;        // reference to the line
-    wio_t                 *io;          // IO handle for the connection (socket)
-    local_idle_item_t     *idle_handle; // reference to the idle item for this connection
-    tunnel_feedback_wait_t resume_feedback;
-    bool               read_paused : 1;
-
-} tcpconnector_lstate_t;
-
-static inline void tcpconnectorApplyReadPreference(const tcpconnector_lstate_t *ls)
-{
-    if (UNLIKELY(wioIsSpliceEnabled(ls->io) && linePrefersOrdinaryReadDownstream(ls->line)))
-        wioDisableSplice(ls->io);
-}
+typedef tcp_adapter_t tcpconnector_lstate_t;
 
 enum
 {
@@ -102,11 +87,6 @@ enum
     // Keep the idle cleanup limit aligned with TcpListener's active default.
     kReadWriteTimeoutMs = 600 * 1000
 };
-
-static inline hash_t tcpconnectorIdleKey(const wio_t *io)
-{
-    return (hash_t) wioGetID((wio_t *) io);
-}
 
 static inline void tcpconnectorDestinationDeinit(tcpconnector_destination_t *destination)
 {
@@ -151,14 +131,8 @@ void tcpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
-void                tcpconnectorLinestateDestroy(tunnel_t *t, line_t *l);
-void                tcpconnectorInitiateClose(tunnel_t *t, line_t *l);
 local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
-local_idle_table_t *tcpconnectorGetLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 
 bool tcpconnectorApplyFreeBindRandomDestIp(address_context_t *dest_ctx, uint64_t outbound_ip_range);
 void tcpconnectorOnOutBoundConnected(wio_t *upstream_io);
-void tcpconnectorOnWriteComplete(wio_t *io);
-void tcpconnectorOnClose(wio_t *io);
-void tcpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_tcp);
 void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

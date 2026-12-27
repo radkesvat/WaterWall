@@ -7,7 +7,7 @@ void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     httpclient_lstate_t *ls = lineGetState(l, t);
     httpclient_tstate_t *ts = tunnelGetState(t);
 
-    if (ls->line_role == kHttpClientLineApplication)
+    if (httpclientUsesHttp2(ts))
     {
         httpclientApplicationFinish(t, l);
         return;
@@ -22,11 +22,8 @@ void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     ls->prev_finished = true;
     if (ls->runtime_proto == kHttpClientRuntimeHttp1 && (! ts->websocket_enabled || ls->websocket_active))
     {
-        if (ts->websocket_enabled)
-            discard httpclientTransportSendWebSocketClose(t, l, ls);
-        else
-            discard httpclientTransportSendHttp1FinalChunk(t, l);
+        if (! (ts->websocket_enabled ? httpclientTransportSendWebSocketClose(t, l, ls)
+                                     : httpclientTransportSendHttp1FinalChunk(t, l)))
+            tunnelFailLine(t, l);
     }
-    httpclientLinestateDestroy(ls);
-    tunnelNextUpstreamFinish(t, l);
 }

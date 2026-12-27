@@ -34,6 +34,7 @@
 #define EVENTFDS_READ_INDEX  0
 #define EVENTFDS_WRITE_INDEX 1
 
+static wio_t *wioGetInternal(wloop_t *loop, int fd, bool borrowed, wio_type_e known_type);
 static void __widle_del(widle_t *idle);
 static void __wtimer_del(wtimer_t *timer);
 static void wtimerQuiesce(wtimer_t *timer);
@@ -887,7 +888,12 @@ static bool wloopPrepareWakeupLocked(wloop_t *loop)
     }
 #endif
 
-    wio_t *io = wioGet(loop, read_fd);
+    // The wake backend already knows how to read its descriptor.
+#if defined(OS_UNIX) && (HAVE_EVENTFD || HAVE_PIPE)
+    wio_t *io = wioGetFile(loop, read_fd);
+#else
+    wio_t *io = wioGetInternal(loop, read_fd, false, WIO_TYPE_TCP);
+#endif
     if (UNLIKELY(io == NULL))
     {
         wloopCloseUnregisteredEventFDS(loop);
@@ -1999,7 +2005,7 @@ static void wioEnsureSlot(wloop_t *loop, int fd)
     }
 }
 
-static wio_t *wioGetInternal(wloop_t *loop, int fd, bool borrowed)
+static wio_t *wioGetInternal(wloop_t *loop, int fd, bool borrowed, wio_type_e known_type)
 {
     if (UNLIKELY(fd < 0 || fd > WIO_MAX_FD))
         return NULL;
@@ -2013,19 +2019,24 @@ static wio_t *wioGetInternal(wloop_t *loop, int fd, bool borrowed)
         return NULL;
 
     wioEnsureSlot(loop, fd);
-    wio_t *io         = wioCreate(loop, fd, borrowed);
+    wio_t *io         = wioCreate(loop, fd, borrowed, known_type);
     loop->ios.ptr[fd] = io;
     return io;
 }
 
 wio_t *wioGet(wloop_t *loop, int fd)
 {
-    return wioGetInternal(loop, fd, false);
+    return wioGetInternal(loop, fd, false, WIO_TYPE_UNKNOWN);
+}
+
+wio_t *wioGetFile(wloop_t *loop, int fd)
+{
+    return wioGetInternal(loop, fd, false, WIO_TYPE_FILE);
 }
 
 wio_t *wioGetBorrowed(wloop_t *loop, int fd)
 {
-    return wioGetInternal(loop, fd, true);
+    return wioGetInternal(loop, fd, true, WIO_TYPE_UNKNOWN);
 }
 
 static void wioRequireTransferable(const wio_t *io)
@@ -2063,9 +2074,9 @@ void wioDetach(wio_t *io)
         abortProgramNow(1);
     }
     // A canceled handoff may close the socket outside either worker.
-    if (UNLIKELY(io->close_cb != NULL))
+    if (UNLIKELY(io->close_cb != NULL || io->read_eof_cb != NULL))
     {
-        LOGF("Cannot detach WIO fd=%d with a registered close callback", fd);
+        LOGF("Cannot detach WIO fd=%d with a registered close or EOF callback", fd);
         abortProgramNow(1);
     }
     wioRequireTransferable(io);
@@ -2119,7 +2130,7 @@ int wioAdd(wio_t *io, wio_cb cb, int events)
 {
     wioRequireAttached(io);
     printd("wioAdd fd=%d io->events=%d events=%d\n", wioGetFD(io), io->events, events);
-    if (io->fd < 0 || io->closed)
+    if (io->fd < 0 || io->closed || ((events & WW_READ) && io->read_eof && (io->io_type & WIO_TYPE_SOCK_STREAM)))
     {
         return -1;
     }

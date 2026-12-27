@@ -1395,6 +1395,7 @@ typedef struct read_stop_state_s
     char   byte;
     bool   closed;
     bool   eof;
+    bool   notified;
 } read_stop_state_t;
 
 static void readStopRead(wio_t *io, sbuf_t *buf)
@@ -1525,15 +1526,29 @@ static void pauseAfterRead(wio_t *io, sbuf_t *buf)
     wioPauseTcpRead(io);
 }
 
+static void pausedReadEOF(wio_t *io)
+{
+    read_stop_state_t *st = weventGetUserdata(io);
+    require(! st->notified && ! st->closed && st->reads == 2 && st->byte == 'b' && wioHasReadEOF(io) &&
+                io->read_eof_cb == NULL && io->iocp_held_recv == NULL && ! (wioGetEvents(io) & WW_READ) &&
+                wioGetIocpLiveRecords(io) == 0 && wioIsOpened(io),
+            "hooked EOF preceded the held bytes or retained a receive");
+    st->notified = true;
+}
+
 typedef enum
 {
     kResumePausedRead,
     kClosePausedRead,
-    kWatchPausedEOF
+    kWatchPausedEOF,
+    kResumeHookedEOF,
+    kWatchHookedEOF
 } tcp_pause_case_t;
 
 static void testTcpReadPause(env_t *env, tcp_pause_case_t mode)
 {
+    const bool        hooked = mode == kResumeHookedEOF || mode == kWatchHookedEOF;
+    const bool        watch  = mode == kWatchPausedEOF || mode == kWatchHookedEOF;
     wloop_t          *loop   = createRunningTestLoop(env, 0);
     read_stop_state_t st     = {0};
     wio_t            *server = wloopCreateTcpServer(loop, "127.0.0.1", 0, readStopAccept);
@@ -1545,13 +1560,15 @@ static void testTcpReadPause(env_t *env, tcp_pause_case_t mode)
     require(st.conn != NULL, "TCP Pause connection failed");
     wioSetCallBackRead(st.conn, pauseAfterRead);
     wioSetCallBackClose(st.conn, pausedReadClosed);
+    if (hooked)
+        wioSetCallBackReadEOF(st.conn, pausedReadEOF);
 
     require(send(client, "a", 1, 0) == 1, "first TCP Pause send failed");
     for (int i = 0; i < 200 && st.conn->iocp_completed_head == NULL; ++i)
         require(iowatcherPollEvents(loop, 10) >= 0, "TCP Pause poll failed");
     require(st.conn->iocp_completed_head != NULL, "receive did not complete before TCP Pause");
-    if (mode == kWatchPausedEOF)
-        wioPauseTcpReadWatchingEOF(st.conn);
+    if (watch)
+        require(wioPauseTcpReadWatchingEOF(st.conn) == 0, "could not watch a completed receive");
     else
         wioPauseTcpRead(st.conn);
     wloopProcessEvents(loop, 0);
@@ -1570,10 +1587,10 @@ static void testTcpReadPause(env_t *env, tcp_pause_case_t mode)
             require(wioGetIocpLiveRecords(st.conn) == 0, "reposted a read after callback Pause");
         }
 
-        if (mode == kWatchPausedEOF)
+        if (watch)
         {
             // No receive is outstanding. The watch must arm one and report EOF without Resume.
-            wioPauseTcpReadWatchingEOF(st.conn);
+            require(wioPauseTcpReadWatchingEOF(st.conn) == 0, "could not watch TCP EOF");
         }
         else
         {
@@ -1583,10 +1600,18 @@ static void testTcpReadPause(env_t *env, tcp_pause_case_t mode)
                 wloopProcessEvents(loop, 10);
             require(st.conn->iocp_held_recv != NULL && ! wioHasReadEOF(st.conn) && wioIsOpened(st.conn),
                     "TCP EOF was lost or delivered before Resume");
-            require(wioRead(st.conn) == 0, "could not resume held TCP EOF");
+            require(wioRead(st.conn) == 0 && ! st.notified && ! st.closed && ! wioHasReadEOF(st.conn),
+                    "resuming a held EOF failed or delivered it inline");
         }
-        for (int i = 0; i < 200 && ! st.closed; ++i)
+        for (int i = 0; i < 200 && ! st.closed && ! st.notified; ++i)
             wloopProcessEvents(loop, 10);
+        if (hooked)
+        {
+            require(st.notified && ! st.closed && wioRead(st.conn) != 0 && liveUncancelledReceives(st.conn) == 0 &&
+                        wioGetIocpLiveRecords(st.conn) == 0,
+                    "hooked EOF closed its WIO or permitted a new receive");
+            wioClose(st.conn);
+        }
         require(st.closed && st.eof && st.reads == 2, "TCP EOF was not delivered after both bytes");
     }
     else
@@ -1830,6 +1855,7 @@ typedef struct prebound_connect_state_s
     int    closed;
     int    accepted;
     int    error;
+    int    writes;
 } prebound_connect_state_t;
 
 static void preboundConnectAccept(wio_t *connio)
@@ -1859,9 +1885,22 @@ typedef enum connecting_output_e
 {
     kConnectDrain,
     kConnectCancel,
+    kConnectFinish,
     kConnectOverflow,
     kConnectWriteError
 } connecting_output_t;
+
+static void finishConnectedWrite(wio_t *io)
+{
+    prebound_connect_state_t *st = weventGetUserdata(io);
+    ++st->writes;
+    require(st->connected == 0 && wioIsConnected(io) && ! (wioGetEvents(io) & WW_READ) &&
+                liveUncancelledReceives(io) == 0 && st->writes <= 3 &&
+                wioGetWriteBufSize(io) == (size_t) (3 - st->writes),
+            "pending ConnectEx read, announced Est or lost its write position");
+    if (wioCheckWriteComplete(io))
+        wioClose(io);
+}
 
 static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
 {
@@ -1907,21 +1946,34 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
 
     if (mode == kConnectWriteError)
         wioIocpTestFailNextSend(WSAENETDOWN);
-    if (mode == kConnectCancel || mode == kConnectOverflow)
+    if (mode == kConnectCancel || mode == kConnectOverflow || mode == kConnectFinish)
     {
-        // Dequeue ConnectEx success without dispatching it. Closing now must
-        // cancel the queued write even though the kernel already connected.
+        // Dequeue success before the owner can start the queued writes.
         for (int i = 0; i < 500 && client->iocp_completed_head == NULL; ++i)
             require(iowatcherPollEvents(loop, 10) >= 0, "could not dequeue ConnectEx");
         require(client->iocp_completed_head != NULL && ! wioIsConnected(client), "connect was not pending");
-        if (mode == kConnectOverflow)
+        if (mode == kConnectFinish)
         {
-            sbuf_t *excess = sbufCreate(MAX_WRITE_BUFSIZE);
-            require(wioTryWriteTcp(client, excess) == kWioWriteOverflow && wioGetWriteCharge(client) == 0,
-                    "connecting storage overflow retained its suffix");
+            require(wioTryWriteTcp(client, makeFilledBuffer(env->buffer_pool, 'C', 1)) == 0 &&
+                        client->iocp_send_active == NULL && wioGetWriteBufSize(client) == 3 &&
+                        wioGetWriteCharge(client) == 3 * charge,
+                    "lost final pending ConnectEx output");
+            // A sealed adapter leaves the dial alive without starting reads or Est.
+            wioSetCallBackConnect(client, NULL);
+            wioSetCallBackWrite(client, finishConnectedWrite);
         }
-        wioCloseAfterDrain(client);
-        require(st.closed == 1 && ! wioExists(loop, (int) client_socket), "canceling ConnectEx left a delayed drain");
+        else
+        {
+            if (mode == kConnectOverflow)
+            {
+                sbuf_t *excess = sbufCreate(MAX_WRITE_BUFSIZE);
+                require(wioTryWriteTcp(client, excess) == kWioWriteOverflow && wioGetWriteCharge(client) == 0,
+                        "connecting storage overflow retained its suffix");
+            }
+            wioCloseAfterDrain(client);
+            require(st.closed == 1 && ! wioExists(loop, (int) client_socket),
+                    "canceling ConnectEx left a delayed drain");
+        }
     }
 
     for (int i = 0; i < 500; ++i)
@@ -1937,13 +1989,23 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
         require(! st.closed && wioGetWriteCharge(client) == 0, "ConnectEx left output charged after settlement");
     if (mode == kConnectWriteError)
         require(st.error == WSAENETDOWN, "ConnectEx lost its first write error");
-    char   wire[2];
+    if (mode == kConnectFinish)
+        require(st.closed == 1 && st.error == 0 && st.writes == 3,
+                "pending ConnectEx Finish did not drain before close");
+    char         wire[4];
     size_t received = 0;
+    const size_t expected = mode == kConnectDrain ? 2 : mode == kConnectFinish ? 3 : 0;
+    bool         eof      = false;
     for (int i = 0; i < 500 && received < sizeof(wire); ++i)
     {
+        if (mode == kConnectDrain && received == expected)
+            break;
         const int n = recv(wioGetFD(st.accepted_io), wire + received, (int) (sizeof(wire) - received), 0);
         if (n == 0)
+        {
+            eof = true;
             break;
+        }
         if (n < 0)
         {
             require(WSAGetLastError() == WSAEWOULDBLOCK, "ConnectEx peer receive failed");
@@ -1952,7 +2014,7 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
         else
             received += (size_t) n;
     }
-    require(mode == kConnectDrain ? received == 2 && memcmp(wire, "AB", 2) == 0 : received == 0,
+    require((mode != kConnectFinish || eof) && received == expected && memcmp(wire, "ABC", expected) == 0,
             "ConnectEx reordered bytes or sent canceled output");
     wioClose(st.accepted_io);
     if (! st.closed)
@@ -2988,6 +3050,10 @@ typedef struct close_drain_state_s
     int            closes;
     int            error;
     bool           followup_enqueued;
+    unsigned       eof_calls;
+    bool           eof_first;
+    bool           defer_followup;
+    uint32_t       connection_id;
 } close_drain_state_t;
 
 static void closeDrainWrite(wio_t *io)
@@ -3113,6 +3179,135 @@ static void testCloseDrainsWriteQueue(env_t *env)
     wioClose(server);
     closesocket(client);
     require(pumpUntilOnlyWakeOperationRemains(loop, 500), "close-drain operations did not return to baseline");
+    wloopDestroy(&loop);
+}
+
+static int deferDirectSend(wio_t *io, const char *data, int length)
+{
+    const close_drain_state_t *st = weventGetUserdata(io);
+    require(length == 1 && *data == (st->followup_enqueued ? 'B' : 'A'), "unexpected direct IOCP data");
+    WSASetLastError(WSAEWOULDBLOCK);
+    return SOCKET_ERROR;
+}
+
+static void attachedReadEOF(wio_t *io)
+{
+    close_drain_state_t *st = weventGetUserdata(io);
+    require(st->eof_calls++ == 0 && st->write_callbacks == ! st->eof_first && wioIsOpened(io) && wioHasReadEOF(io) &&
+                ! wioIsDraining(io) && ! (wioGetEvents(io) & WW_READ) && ! st->followup_enqueued &&
+                io->read_eof_cb == NULL && wioGetWriteBufSize(io) == (size_t) st->eof_first,
+            "IOCP EOF lost its socket or changed completion order");
+}
+
+static void attachedSendComplete(wio_t *io)
+{
+    close_drain_state_t *st = weventGetUserdata(io);
+    require(st->write_callbacks++ == 0 && st->eof_calls == st->eof_first && wioCheckWriteComplete(io) &&
+                wioGetWriteCharge(io) == 0 && ! st->followup_enqueued,
+            "IOCP write completion overtook EOF or received the next write early");
+    wioSetCallBackWrite(io, NULL);
+}
+
+static void sendAfterIOCPBatch(wevent_t *event)
+{
+    close_drain_state_t *st = weventGetUserdata(event);
+    require(! st->closes && ! st->followup_enqueued && st->write_callbacks == 1 && st->eof_calls == 1 &&
+                wioGetID(st->conn) == st->connection_id && wioGetIocpLiveRecords(st->conn) == 0 &&
+                wioGetWriteCharge(st->conn) == 0 && wioHasReadEOF(st->conn) && ! wioIsDraining(st->conn),
+            "IOCP altered the empty attached socket between turns");
+    st->followup_enqueued = true;
+    sbuf_t      *buf      = makeFilledBuffer(st->pool, 'B', 1);
+    const size_t charge   = sbufGetQueueCharge(buf);
+    if (st->defer_followup)
+        wioIocpTestSetDirectStreamSendHook(deferDirectSend);
+    const int written = wioTryWriteTcp(st->conn, buf);
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    require(written >= 0, "clean EOF refused output waiting outside WIO");
+    if (st->defer_followup)
+    {
+        require(written == 0 && st->conn->iocp_send_active != NULL && wioGetWriteBufSize(st->conn) == 1 &&
+                    wioGetWriteCharge(st->conn) == charge && liveUncancelledReceives(st->conn) == 0 &&
+                    wioTryStartCloseDrain(st->conn),
+                "IOCP failed to hand off the final native send after EOF");
+        return;
+    }
+    wioCloseAfterDrain(st->conn);
+}
+
+static void testAttachedWriteOnEOF(env_t *env, bool eof_first, bool defer_followup)
+{
+    wloop_t            *loop     = createRunningTestLoop(env, 0);
+    const size_t        baseline = masterpoolGetCheckedOut(env->wio_master);
+    close_drain_state_t st       = {.pool = env->buffer_pool, .eof_first = eof_first, .defer_followup = defer_followup};
+    wio_t              *server   = wloopCreateTcpServer(loop, "127.0.0.1", 0, closeDrainAccept);
+    require(server != NULL, "attached EOF server create failed");
+    weventSetUserData(server, &st);
+    SOCKET peer = connectClient(boundPort(server));
+    for (int i = 0; i < 200 && st.conn == NULL; ++i)
+        wloopProcessEvents(loop, 10);
+    require(st.conn != NULL, "attached EOF connection was not accepted");
+    st.connection_id = wioGetID(st.conn);
+    wioSetCallBackReadEOF(st.conn, attachedReadEOF);
+    wioSetCallBackWrite(st.conn, attachedSendComplete);
+    require(wioRead(st.conn) == 0, "failed to arm IOCP EOF receive");
+
+    for (unsigned step = 0; step < 2; ++step)
+    {
+        if ((step == 0) == eof_first)
+            require(shutdown(peer, SD_SEND) == 0, "failed to send IOCP EOF");
+        else
+        {
+            wioIocpTestSetDirectStreamSendHook(deferDirectSend);
+            require(wioTryWriteTcp(st.conn, makeFilledBuffer(env->buffer_pool, 'A', 1)) == 0 &&
+                        st.conn->iocp_send_active != NULL,
+                    "IOCP send did not enter the native queue");
+            wioIocpTestSetDirectStreamSendHook(NULL);
+        }
+        // Dequeue both real completions in the selected order before dispatch.
+        for (int i = 0; i < 200 && (st.conn->iocp_completed_head == NULL ||
+                                    (step && st.conn->iocp_completed_head == st.conn->iocp_completed_tail));
+             ++i)
+            require(iowatcherPollEvents(loop, 10) >= 0, "failed to dequeue IOCP EOF batch");
+        require(st.conn->iocp_completed_head != NULL &&
+                    (! step || st.conn->iocp_completed_head != st.conn->iocp_completed_tail),
+                "missing IOCP EOF batch record");
+    }
+
+    const woverlapped_t *first = st.conn->iocp_completed_head;
+    const woverlapped_t *last  = st.conn->iocp_completed_tail;
+    require(st.conn->pending && first->completed_next == last && last->completed_next == NULL &&
+                first->kind == (eof_first ? WOVERLAPPED_RECV : WOVERLAPPED_SEND) &&
+                last->kind == (eof_first ? WOVERLAPPED_SEND : WOVERLAPPED_RECV) && first->error == 0 &&
+                last->error == 0 && first->bytes == (DWORD) ! eof_first && last->bytes == (DWORD) eof_first &&
+                ! st.eof_calls && ! st.write_callbacks && st.conn->iocp_send_active != NULL &&
+                wioGetWriteBufSize(st.conn) == 1,
+            "IOCP fixture did not capture one native send and one clean EOF before dispatch");
+    require(wloopProcessEvents(loop, 0) >= 0 && st.closes == 0 && st.eof_calls == 1 && st.write_callbacks == 1 &&
+                ! st.followup_enqueued && st.conn->iocp_send_active == NULL && ! wioGetWriteCharge(st.conn) &&
+                wioGetIocpLiveRecords(st.conn) == 0 && wioRead(st.conn) != 0 && wioGetEvents(st.conn) == 0 &&
+                liveUncancelledReceives(st.conn) == 0,
+            "IOCP EOF closed the write gap or posted another receive");
+    wevent_t followup = {.cb = sendAfterIOCPBatch, .userdata = &st};
+    require(wloopPostEvent(loop, &followup), "failed to post the ordered follow-up");
+    for (int i = 0; i < 200 && ! st.closes; ++i)
+        wloopProcessEvents(loop, 10);
+    require(st.followup_enqueued && st.closes == 1 && st.error == 0, "IOCP final write failed to settle");
+    char wire[3];
+    int  total = 0;
+    for (;;)
+    {
+        const int n = recv(peer, wire + total, (int) sizeof(wire) - total, 0);
+        require(n >= 0 && total + n <= 2, "IOCP duplicate output or failure before EOF");
+        if (n == 0)
+            break;
+        total += n;
+    }
+    require(total == 2 && memcmp(wire, "AB", 2) == 0, "EOF lost the second IOCP write");
+    wioClose(server);
+    closesocket(peer);
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500) && wloopProcessEvents(loop, 0) >= 0 &&
+                masterpoolGetCheckedOut(env->wio_master) == baseline,
+            "IOCP attached EOF operations or references did not settle");
     wloopDestroy(&loop);
 }
 
@@ -3893,6 +4088,8 @@ int main(int argc, char **argv)
     testTcpReadPause(&env, kResumePausedRead);
     testTcpReadPause(&env, kClosePausedRead);
     testTcpReadPause(&env, kWatchPausedEOF);
+    testTcpReadPause(&env, kResumeHookedEOF);
+    testTcpReadPause(&env, kWatchHookedEOF);
     testCloseAndDescriptorReuse(&env, kPostedReceive);
     testCloseAndDescriptorReuse(&env, kPendingReceive);
     testCloseAndDescriptorReuse(&env, kSuppressedReceive);
@@ -3910,6 +4107,10 @@ int main(int argc, char **argv)
     testEmptyStreamWrite(&env, true);
     testSerializedSendQueue(&env);
     testCloseDrainsWriteQueue(&env);
+    testAttachedWriteOnEOF(&env, false, false);
+    testAttachedWriteOnEOF(&env, true, false);
+    testAttachedWriteOnEOF(&env, false, true);
+    testAttachedWriteOnEOF(&env, true, true);
     testCloseTimeoutForcesClose(&env);
     testCloseDeletesTimers(&env);
     testCloseDuringDrain(&env);

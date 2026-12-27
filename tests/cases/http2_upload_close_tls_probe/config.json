@@ -48,17 +48,17 @@
       "next": "normal-carrier"
     },
     {
-      "name": "timed-application",
+      "name": "retained-application",
       "type": "TcpListener",
       "settings": {
         "address": "127.0.0.1",
         "port": 26802,
         "nodelay": true
       },
-      "next": "timed-http"
+      "next": "retained-http"
     },
     {
-      "name": "timed-http",
+      "name": "retained-http",
       "type": "HttpClient",
       "settings": {
         "host": "h2.example.test",
@@ -68,23 +68,22 @@
         "method": "POST",
         "http-version": "2",
         "verbose": true,
-        "stay-alive": true,
-        "close-drain-timeout-ms": 1000
+        "stay-alive": true
       },
-      "next": "timed-tls"
+      "next": "retained-tls"
     },
     {
-      "name": "timed-tls",
+      "name": "retained-tls",
       "type": "TlsClient",
       "settings": {
         "sni": "tls.integration.test",
         "alpns": ["h2"],
         "verify": false
       },
-      "next": "timed-carrier"
+      "next": "retained-carrier"
     },
     {
-      "name": "timed-carrier",
+      "name": "retained-carrier",
       "type": "TcpConnector",
       "settings": {
         "address": "127.0.0.1",

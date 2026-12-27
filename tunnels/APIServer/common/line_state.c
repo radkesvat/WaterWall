@@ -59,14 +59,19 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
 void apiserverCancelWakeups(apiserver_lstate_t *ls)
 {
     tunnelCancelFeedback(&ls->delivery);
+    tunnelCancelFeedback(&ls->release);
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
     wtimerDeleteAndClear(&ls->timer);
 }
 
-void apiserverLinestateDestroy(apiserver_lstate_t *ls)
+void apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
-    apiserver_tstate_t *ts = tunnelGetState(ls->tunnel);
+    discard             reason;
+    apiserver_lstate_t *ls = lineGetState(line, t);
+    if (! ls->previous)
+        return; // A transport or session refusal preceded publication.
+    apiserver_tstate_t *ts = tunnelGetState(t);
     apiserverCancelWakeups(ls);
     apiserverAbandonJob(ls);
     while (ls->input_head)
@@ -99,16 +104,6 @@ void apiserverLinestateDestroy(apiserver_lstate_t *ls)
     apiserverRelease(ls, sizeof(*ls));
     bufferbudgetAssertEmpty(&ls->budget);
     lineZeroState(ls, sizeof(*ls));
-}
-
-static void releaseSession(tunnel_t *t, line_t *line)
-{
-    apiserverLinestateDestroy(lineGetState(line, t));
-}
-
-void apiserverCloseSession(tunnel_t *t, line_t *line)
-{
-    tunnelCloseFrom(t, line, releaseSession);
 }
 
 uint64_t apiserverNextToken(apiserver_tstate_t *ts)

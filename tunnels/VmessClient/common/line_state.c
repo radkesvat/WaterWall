@@ -23,8 +23,7 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
     tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
-    if (wloopDeferPending(&ls->due_wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->due_wake);
+    tunnelCancelFeedback(&ls->due_wake);
     firstPayloadWindowCancel(&ls->first_payload);
     addresscontextReset(&ls->target_addr);
     vmessBodyDestroy(&ls->output_crypto);
@@ -89,7 +88,7 @@ bool vmessclientAdmitInput(vmessclient_lstate_t *ls, sbuf_t **input, buffer_budg
          limits.charge);
     lineReuseBuffer(ls->line, buf);
     vmessclientSetReason(ls, kVmessClientReasonRetainedInput);
-    vmessclientCloseLine(ls->tunnel, ls->line, kVmessClientCloseInternal);
+    tunnelFailLine(ls->tunnel, ls->line);
     return false;
 }
 

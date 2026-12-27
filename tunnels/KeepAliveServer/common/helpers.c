@@ -62,7 +62,7 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
                      body_length,
                      (unsigned) kKeepAliveServerFrameTypeSize,
                      (unsigned) kKeepAliveServerMaxFrameBodyLength);
-                tunnelCloseFrom(t, l, keepaliveserverLinestateDestroy);
+                tunnelFailLine(t, l);
                 return;
             }
             spliceframereaderBeginFrame(&ls->input, body_length - kKeepAliveServerFrameTypeSize);
@@ -91,6 +91,6 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
              "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
              spliceframereaderCharge(&ls->input),
              (unsigned) kKeepAliveServerReadChargeLimit);
-        tunnelCloseFrom(t, l, keepaliveserverLinestateDestroy);
+        tunnelFailLine(t, l);
     }
 }

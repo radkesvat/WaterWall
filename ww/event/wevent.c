@@ -65,9 +65,9 @@ void wioCloseUnregistered(int fd)
 #endif
 }
 
-wio_t *wioCreate(wloop_t *loop, int fd, bool borrowed)
+wio_t *wioCreate(wloop_t *loop, int fd, bool borrowed, wio_type_e known_type)
 {
-    const wio_type_e type      = descriptorType(fd);
+    const wio_type_e type      = known_type == WIO_TYPE_UNKNOWN ? descriptorType(fd) : known_type;
     const bool       is_socket = (type & WIO_TYPE_SOCKET) != 0;
     // Do all fallible setup before taking ownership of a fresh descriptor.
     if (is_socket && nonBlocking(fd) != 0)
@@ -204,6 +204,12 @@ int wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr)
 
 int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
 {
+    const int result = wioWriteDatagramChecked(io, buf, peer_addr, local_addr);
+    return result == kWioWriteDropped ? 0 : result;
+}
+
+int wioWriteDatagramChecked(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, const sockaddr_u *local_addr)
+{
     assert(local_addr == NULL || io->io_type == WIO_TYPE_UDP);
     if (! wioAdmitWrite(io, buf))
         return -1;
@@ -321,7 +327,8 @@ static int wioWriteImpl(wio_t *io, sbuf_t *buf, bool more_after, bool adapter_wr
     {
         // Snapshot the default peer before any callback can change it.
         sockaddr_u peer = *io->peeraddr_u;
-        return wioSendDatagram(io, buf, &peer, NULL);
+        const int  result = wioSendDatagram(io, buf, &peer, NULL);
+        return result == kWioWriteDropped ? 0 : result;
     }
     // Successful completion callbacks may run inline. Save the loop independently
     // because the callback can close, free or transfer the original socket.
@@ -487,31 +494,41 @@ void wioReleaseNoClose(wio_t *io)
     wioClose(io);
 }
 
+static bool wioCanDrain(const wio_t *io)
+{
+    return io->io_type == WIO_TYPE_TCP && ! io->connecting && io->error == 0 &&
+           (! io->peer_write_shutdown || io->preserve_output_on_eof) && wioHasOutput(io);
+}
+
+bool wioTryStartCloseDrain(wio_t *io)
+{
+    wioRequireAttached(io);
+    if (io->closed || ! wioCanDrain(io) || ! io->loop->normal_admission_open)
+        return false;
+    if (wioIsDraining(io))
+        return true;
+    const int timeout = io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT;
+    io->close_timer   = wtimerAdd(io->loop, wioCloseTimeout, (uint32_t) timeout, 1);
+    if (io->close_timer == NULL)
+        return false;
+    io->close_timer->privdata = io;
+    wioDelHeartBeatTimer(io);
+    return true;
+}
+
 void wioCloseAfterDrain(wio_t *io)
 {
     wioRequireAttached(io);
     if (io->closed)
         return;
-    if (io->io_type != WIO_TYPE_TCP || io->connecting || io->error != 0 || io->peer_write_shutdown ||
-        ! wioHasOutput(io))
+    if (! wioCanDrain(io))
     {
         wioClose(io);
         return;
     }
 
-    if (io->loop->normal_admission_open)
-    {
-        if (wioIsDraining(io))
-            return; // A repeated request cannot extend the original deadline.
-        const int timeout = io->close_timeout ? io->close_timeout : WIO_DEFAULT_CLOSE_TIMEOUT;
-        io->close_timer   = wtimerAdd(io->loop, wioCloseTimeout, (uint32_t) timeout, 1);
-        if (io->close_timer != NULL)
-        {
-            io->close_timer->privdata = io;
-            wioDelHeartBeatTimer(io);
-            return;
-        }
-    }
+    if (wioTryStartCloseDrain(io))
+        return;
 #ifdef EVENT_IOCP
     wioCloseWithError(io, WSA_OPERATION_ABORTED);
 #else
@@ -605,17 +622,24 @@ int wioPauseTcpReadWatchingEOF(wio_t *io)
 
 void wioHandleReadEOF(wio_t *io)
 {
-    if (! io->read_eof)
-    {
-        io->read_eof = 1;
-        if (io->detect_peer_write_shutdown && io->error == 0)
-            io->peer_write_shutdown = tcpSocketPeerHasWriteShutdown(wioGetFD(io));
-    }
+    if (io->read_eof)
+        return;
+    io->read_eof = 1;
+    if (io->detect_peer_write_shutdown && io->error == 0)
+        io->peer_write_shutdown = tcpSocketPeerHasWriteShutdown(wioGetFD(io));
 
     if (io->io_type & WIO_TYPE_SOCK_STREAM)
     {
-        // EOF stays readable on readiness backends. An existing graceful drain owns the write interest and timeout.
+        // EOF stays readable. Do not disturb write interest in this same batch.
+        io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
         wioReadStop(io);
+        if (io->read_eof_cb != NULL && io->error == 0)
+        {
+            wio_cb notify   = io->read_eof_cb;
+            io->read_eof_cb = NULL;
+            notify(io);
+            return;
+        }
         wioCloseAfterDrain(io);
     }
 }
@@ -765,6 +789,19 @@ void wioSetCallBackRead(wio_t *io, wread_cb read_cb)
     wioRequireAttached(io);
     if (! io->closed || read_cb == NULL)
         io->read_cb = read_cb;
+}
+
+void wioSetCallBackReadEOF(wio_t *io, wio_cb read_eof_cb)
+{
+    wioRequireAttached(io);
+    if (read_eof_cb != NULL)
+    {
+        if (io->closed || io->read_eof)
+            return;
+        assert(io->io_type & WIO_TYPE_SOCK_STREAM);
+        io->preserve_output_on_eof = 1;
+    }
+    io->read_eof_cb = read_eof_cb;
 }
 
 void wioSetCallBackWrite(wio_t *io, wwrite_cb write_cb)

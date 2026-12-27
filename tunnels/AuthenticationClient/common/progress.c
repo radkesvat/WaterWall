@@ -31,7 +31,8 @@ static void syncProgress(wtimer_t *timer)
         return;
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     ts->progress_timer                = NULL;
-    authenticationclientResumeSync(t);
+    if (authenticationclientAdmitControlWork(t))
+        authenticationclientResumeSync(t);
 }
 
 void authenticationclientScheduleSyncProgress(tunnel_t *t)

@@ -5,7 +5,6 @@ add_library(UdpOverTcpClient STATIC
                     instance/node.c
                     common/line_state.c
                     upstream/init.c
-                    upstream/fin.c
                     upstream/payload.c
                     downstream/fin.c
                     downstream/payload.c

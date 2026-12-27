@@ -13,7 +13,7 @@ tunnel_t *authTestPeerCreate(void)
     require(t != NULL, "peer allocation failed");
     t->fnInitU                        = authenticationserverTunnelUpstreamInit;
     t->fnPayloadU                     = authenticationserverTunnelUpstreamPayload;
-    t->fnFinishU                      = authenticationserverTunnelUpstreamFinish;
+    t->onLineCleanup                  = authenticationserverReleaseLine;
     t->fnPauseU                       = authenticationserverTunnelUpstreamPause;
     t->fnResumeU                      = authenticationserverTunnelUpstreamResume;
     authenticationserver_tstate_t *ts = tunnelGetState(t);

@@ -198,8 +198,6 @@ static int    send_error, splice_error;
 static bool         observe_write_flags;
 static int          observed_send_flags[32];
 static unsigned int observed_send_count, observed_splice_count, observed_splice_flags[32];
-ssize_t       __real_send(int fd, const void *buf, size_t len, int flags);
-ssize_t       __wrap_send(int fd, const void *buf, size_t len, int flags);
 ssize_t       __real_splice(int in, off_t *in_offset, int out, off_t *out_offset, size_t len, unsigned int flags);
 ssize_t       __wrap_splice(int in, off_t *in_offset, int out, off_t *out_offset, size_t len, unsigned int flags);
 int         __real_pipe2(int pipefd[2], int flags);
@@ -215,26 +213,6 @@ int __wrap_pipe2(int pipefd[2], int flags)
         return -1;
     }
     return __real_pipe2(pipefd, flags);
-}
-
-ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
-{
-    if (fd == write_test_fd)
-    {
-        if (observe_write_flags)
-        {
-            require(observed_send_count < 32, "too many sends in write flag fixture");
-            observed_send_flags[observed_send_count++] = flags;
-        }
-        if (send_error != 0)
-        {
-            errno      = send_error;
-            send_error = 0;
-            return -1;
-        }
-        len = min(len, send_limit);
-    }
-    return __real_send(fd, buf, len, flags);
 }
 
 ssize_t __wrap_splice(int in, off_t *in_offset, int out, off_t *out_offset, size_t len, unsigned int flags)
@@ -288,6 +266,40 @@ ssize_t __wrap_splice(int in, off_t *in_offset, int out, off_t *out_offset, size
 }
 #endif
 
+static bool controlled_eof;
+static bool stall_output;
+ssize_t     __real_send(int fd, const void *buf, size_t len, int flags);
+ssize_t     __wrap_send(int fd, const void *buf, size_t len, int flags);
+ssize_t     __wrap_send(int fd, const void *buf, size_t len, int flags)
+{
+    if (controlled_eof)
+    {
+        if (stall_output)
+        {
+            errno = EAGAIN;
+            return -1;
+        }
+        return write(fd, buf, len);
+    }
+#if WW_HAVE_SPLICE
+    if (fd == write_test_fd)
+    {
+        if (observe_write_flags)
+        {
+            require(observed_send_count < 32, "too many sends in write flag fixture");
+            observed_send_flags[observed_send_count++] = flags;
+        }
+        if (send_error != 0)
+        {
+            errno      = send_error;
+            send_error = 0;
+            return -1;
+        }
+        len = min(len, send_limit);
+    }
+#endif
+    return __real_send(fd, buf, len, flags);
+}
 
 static void requireClosed(int fd)
 {
@@ -1166,6 +1178,7 @@ static void testInvalidReferences(void)
         kExtraReference,
         kDuplicateDetach,
         kDetachWithCloseCallback,
+        kDetachWithEOFCallback,
         kRegisterWhileDetached
     };
     for (unsigned mode = kOverflow; mode <= kRegisterWhileDetached; ++mode)
@@ -1198,6 +1211,10 @@ static void testInvalidReferences(void)
                 break;
             case kDetachWithCloseCallback:
                 wioSetCallBackClose(io, observeSocketClose);
+                wioDetach(io);
+                break;
+            case kDetachWithEOFCallback:
+                wioSetCallBackReadEOF(io, observeSocketClose);
                 wioDetach(io);
                 break;
             case kRegisterWhileDetached:
@@ -1241,6 +1258,7 @@ static void testDetachedAccess(void)
     } while (0)
 
     REQUIRE_DETACHED_REJECTION(wioSetCallBackClose(io, NULL), false);
+    REQUIRE_DETACHED_REJECTION(wioSetCallBackReadEOF(io, NULL), false);
     REQUIRE_DETACHED_REJECTION(wioSetCallBackWrite(io, closeFromSocketCallback), false);
     REQUIRE_DETACHED_REJECTION(wioSetType(io, WIO_TYPE_TCP), false);
     REQUIRE_DETACHED_REJECTION(weventSetID(io, 42), false);
@@ -3113,6 +3131,7 @@ static void testAdaptiveReadSpliceIsolation(void)
 #endif
 
 static unsigned int eof_close_calls;
+static unsigned int eof_notification_calls;
 static unsigned int drain_read_calls;
 
 static void observeDrainRead(wio_t *io, sbuf_t *buf)
@@ -3144,23 +3163,38 @@ static void observeEOFClose(wio_t *io)
     require(wioHasPeerWriteShutdown(io) == peer_shutdown_result, "EOF close lost its cached peer shutdown result");
 }
 
+static void observeAttachedEOF(wio_t *io)
+{
+    require(eof_notification_calls++ == 0 && wioIsOpened(io) && ! wioIsDraining(io) && wioHasReadEOF(io) &&
+                io->read_eof_cb == NULL && wioHasPeerWriteShutdown(io) == peer_shutdown_result,
+            "attached EOF did not preserve the open socket or diagnostic state");
+    require((wioGetEvents(io) & WW_READ) == 0 && wioRead(io) != 0 && wioPauseTcpReadWatchingEOF(io) != 0 &&
+                (wioGetEvents(io) & WW_READ) == 0,
+            "an EOF callback could restart reads");
+}
+
 static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, int diagnostic_error,
-                                 bool close_before_eof)
+                                 bool close_before_eof, bool adapter)
 {
     test_env_t env;
     setup(&env);
+    require(wloopPrepareWakeup(env.loop), "could not reserve the wake reader before EOF descriptor reuse");
     int       sockets[2];
     wio_t    *io            = socketIO(&env, sockets);
     const int send_capacity = 4096;
-    require(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &send_capacity, sizeof(send_capacity)) == 0,
-            "failed to bound EOF fixture send buffer");
+    if (! controlled_eof)
+        require(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &send_capacity, sizeof(send_capacity)) == 0,
+                "failed to bound EOF fixture send buffer");
     peer_shutdown_test_io           = io;
     peer_shutdown_detection_enabled = detect_shutdown;
     peer_shutdown_result            = peer_half_closed;
     peer_shutdown_error             = diagnostic_error;
     peer_shutdown_queries           = 0;
     wioSetPeerWriteShutdownDetection(io, detect_shutdown);
+    if (adapter)
+        wioSetCallBackReadEOF(io, observeAttachedEOF);
     wioSetCallBackClose(io, observeEOFClose);
+    eof_notification_calls = 0;
     eof_close_calls  = 0;
     drain_read_calls = 0;
     require(wRead(env.loop, sockets[0], observeDrainRead) == io, "failed to watch EOF fixture");
@@ -3168,7 +3202,8 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
     char   filler[4096];
     size_t filled = 0;
     memset(filler, 'f', sizeof(filler));
-    for (;;)
+    stall_output = controlled_eof;
+    while (! controlled_eof)
     {
         ssize_t sent = send(sockets[0], filler, sizeof(filler), MSG_DONTWAIT);
         if (sent < 0)
@@ -3187,15 +3222,23 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
     require(wioWrite(io, queued) == 0 && wioGetWriteBufSize(io) == sizeof(sentinel),
             "EOF fixture output was not queued");
     const uint32_t id = wioGetID(io);
+    uint64_t       flush_deadline = 0;
     if (close_before_eof)
     {
         wioSetCallBackAccept(io, unexpectedPendingRead);
         wioSetCallBackConnect(io, unexpectedPendingRead);
-        wioCloseAfterDrain(io);
+        if (adapter)
+        {
+            require(wioTryStartCloseDrain(io), "checked handoff refused pending healthy output");
+            wioSetCallBackReadEOF(io, NULL);
+        }
+        else
+            wioCloseAfterDrain(io);
         require(wioExists(env.loop, sockets[0]) && wioIsDraining(io), "local close did not start a graceful drain");
         wtimer_t *timer = io->close_timer;
         require(timer != NULL, "graceful drain did not arm its timer");
         const uint64_t deadline = timer->next_timeout;
+        flush_deadline          = deadline;
         wioCloseAfterDrain(io);
         require(wioExists(env.loop, sockets[0]) && io->close_timer == timer && timer->next_timeout == deadline &&
                     wioIsOpened(io),
@@ -3210,17 +3253,40 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
         require(wconnect(env.loop, sockets[0], refusedDrainConnection) == NULL &&
                     wioGetCallBackConnect(io) == unexpectedPendingRead,
                 "connect registration during drain succeeded or replaced the original callback");
-        require(send(sockets[1], "r", 1, MSG_DONTWAIT) == 1 && wloopProcessEvents(env.loop, 0) >= 0 &&
-                    drain_read_calls == 1,
+        require(write(sockets[1], "r", 1) == 1 && wloopProcessEvents(env.loop, 0) >= 0 && drain_read_calls == 1,
                 "the original reader did not receive exactly one byte during graceful drain");
         require(wioExists(env.loop, sockets[0]) && wioIsOpened(io) && io->close_timer == timer &&
                     timer->next_timeout == deadline && wioGetWriteBufSize(io) == sizeof(sentinel),
                 "refused registrations disturbed the output drain or its deadline");
     }
-    require(shutdown(sockets[1], SHUT_WR) == 0, "failed to send fixture EOF");
+    if (controlled_eof)
+    {
+        // Inject the exact owner notification while every write is stalled.
+        // The normal descriptor suite also exercises kernel FIN readiness.
+        wloopEnterOperation();
+        wioHandleReadEOF(io);
+        wloopLeaveOperation(env.loop);
+    }
+    else
+        require(shutdown(sockets[1], SHUT_WR) == 0, "failed to send fixture EOF");
     require(wloopProcessEvents(env.loop, 0) >= 0 && peer_shutdown_queries == (detect_shutdown ? 1U : 0U),
             "fixture EOF was not dispatched or ignored its diagnostic opt-in");
-    if (peer_half_closed)
+    if (adapter)
+    {
+        require(wioExists(env.loop, sockets[0]) && wioHasReadEOF(io) && wioIsDraining(io) == close_before_eof &&
+                    wioHasPeerWriteShutdown(io) == peer_half_closed && wioGetWriteBufSize(io) == sizeof(sentinel) &&
+                    eof_notification_calls == (unsigned int) ! close_before_eof,
+                "EOF released an attached socket or discarded opted-in output");
+        if (close_before_eof)
+            require(io->close_timer->next_timeout == flush_deadline, "EOF restarted the independent deadline");
+        else
+        {
+            require(wloopProcessEvents(env.loop, 0) >= 0 && eof_notification_calls == 1 && ! wioIsDraining(io),
+                    "attached EOF repeated or began an automatic flush");
+            require(wioTryStartCloseDrain(io), "checked drain lost the last output after EOF");
+        }
+    }
+    else if (peer_half_closed)
     {
         require(! wioExists(env.loop, sockets[0]) && eof_close_calls == 1,
                 "confirmed peer shutdown waited for queued writes");
@@ -3235,6 +3301,7 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
                 "repeated dispatch after EOF interrupted the output drain");
     }
 
+    stall_output    = false;
     size_t received = 0;
     while (received < filled)
     {
@@ -3244,7 +3311,7 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
             require(filler[i] == 'f', "queued output overtook existing socket bytes");
         received += (size_t) count;
     }
-    if (! peer_half_closed)
+    if (! peer_half_closed || adapter)
     {
         require(wloopProcessEvents(env.loop, 0) >= 0 && ! wioExists(env.loop, sockets[0]) && eof_close_calls == 1,
                 "unconfirmed peer shutdown did not finish after its queue drained");
@@ -3260,6 +3327,8 @@ static void testQueuedWriteOnEOF(bool detect_shutdown, bool peer_half_closed, in
     close(sockets[1]);
     wio_t *reused = socketIO(&env, sockets);
     require(wioGetID(reused) != id, "EOF fixture reused the previous WIO generation");
+    require(! wioHasReadEOF(reused) && ! reused->preserve_output_on_eof && reused->read_eof_cb == NULL,
+            "EOF registration or drain policy crossed WIO reuse");
     wioClose(reused);
     close(sockets[1]);
     teardown(&env);
@@ -3641,9 +3710,29 @@ static void testSpliceModeSwitch(void)
 }
 #endif
 
-int main(void)
+static void testEOFMatrix(void)
+{
+    for (unsigned adapter = 0; adapter < 2; ++adapter)
+    {
+        testQueuedWriteOnEOF(false, false, 0, false, adapter);
+        testQueuedWriteOnEOF(true, false, EACCES, false, adapter);
+        testQueuedWriteOnEOF(true, false, 0, false, adapter);
+        testQueuedWriteOnEOF(true, true, 0, false, adapter);
+        testQueuedWriteOnEOF(false, false, 0, true, adapter);
+        testQueuedWriteOnEOF(true, true, 0, true, adapter);
+    }
+}
+
+int main(int argc, char **argv)
 {
     testCaseSet("wio_fd_test");
+    if (argc == 2 && strcmp(argv[1], "--read-eof") == 0)
+    {
+        controlled_eof = true;
+        testEOFMatrix();
+        return 0;
+    }
+    require(argc == 1, "unexpected descriptor suite argument");
     testAdoptionDuringLoopDestroy();
     testBorrowedWatcher();
 #if WW_HAVE_SPLICE
@@ -3660,12 +3749,7 @@ int main(void)
     testBudgetReleaseUnderflow();
     testBufferQueueCharge();
     testOrdinaryReadTiers();
-    testQueuedWriteOnEOF(false, false, 0, false);
-    testQueuedWriteOnEOF(true, false, EACCES, false);
-    testQueuedWriteOnEOF(true, false, 0, false);
-    testQueuedWriteOnEOF(true, true, 0, false);
-    testQueuedWriteOnEOF(false, false, 0, true);
-    testQueuedWriteOnEOF(true, true, 0, true);
+    testEOFMatrix();
     testPrimaryDescriptorZero();
     testPipeDescriptorZero();
     testPendingDescriptorReuse();

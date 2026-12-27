@@ -45,9 +45,7 @@ WW_EXPORT api_result_t headerclientTunnelApi(tunnel_t *instance, sbuf_t *message
 
 void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void headerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void headerclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 
-void headerclientLinestateDestroy(tunnel_t *t, line_t *l);
+void headerclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 bool headerclientLoadSettings(headerclient_tstate_t *ts, const cJSON *settings);

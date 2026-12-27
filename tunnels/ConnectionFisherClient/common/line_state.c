@@ -47,33 +47,77 @@ void connectionfisherclientLinestateInitializeChild(tunnel_t *t, line_t *line, l
     };
 }
 
-void connectionfisherclientUnregisterMain(connectionfisherclient_lstate_t *ls)
+static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_cleanup_reason_t reason)
 {
-    assert(ls->link != NULL);
     *ls->link = ls->next_main;
     if (ls->next_main != NULL)
         ls->next_main->link = ls->link;
-    ls->link      = NULL;
-    ls->next_main = NULL;
+    tunnelCancelFeedback(&ls->feedback);
+    tunnelCancelDrain(&ls->selection_timeout);
     wtimerDeleteAndClear(&ls->selection_timer);
+
+    /* Each child is held by its participant until the cleanup frame
+     * returns. Remove every backlink before requesting any sibling close. */
+    for (uint32_t i = 0; i < ls->child_count; ++i)
+    {
+        line_t *child = ls->child_lines[i];
+        if (child == NULL)
+            continue;
+        connectionfisherclient_lstate_t *member = lineGetState(child, t);
+        assert(member->main_line == ls->line);
+        member->main_line = NULL;
+        tunnelCancelFeedback(&member->feedback);
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &member->wake);
+        lineUnref(ls->line);
+    }
+    for (uint32_t i = 0; i < ls->child_count; ++i)
+    {
+        line_t *child = ls->child_lines[i];
+        if (child == NULL)
+            continue;
+        if (reason == kLineCleanupAbort)
+            tunnelFailLine(t, child);
+        else
+            tunnelCloseFrom(t, child);
+    }
+    memoryFree(ls->child_lines);
 }
 
-void connectionfisherclientLinestateDestroyMain(tunnel_t *t, line_t *line)
+static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_cleanup_reason_t reason)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kConnectionFisherClientRoleMain && ls->link == NULL && ls->child_lines == NULL);
-    bufferqueueDestroy(&ls->pending_up);
-    lineZeroState(ls, sizeof(*ls));
-}
-
-void connectionfisherclientLinestateDestroyChild(tunnel_t *t, line_t *line)
-{
-    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kConnectionFisherClientRoleChild && ls->main_line == NULL);
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
     tunnelCancelFeedback(&ls->feedback);
     closeDrainEnd(&ls->close_drain);
-    bufferqueueDestroy(&ls->pending_up);
     bufferstreamDestroy(&ls->read_stream);
+
+    line_t *main = ls->main_line;
+    if (main == NULL)
+        return;
+    connectionfisherclient_lstate_t *group = lineGetState(main, t);
+    assert(group->child_lines[ls->child_slot] == ls->line && group->open_child_count > 0);
+    group->child_lines[ls->child_slot] = NULL;
+    ls->main_line                      = NULL;
+    const bool winner                  = group->selected_child == ls->line;
+    if (winner)
+        group->selected_child = NULL;
+    if (--group->open_child_count == 0)
+    {
+        if ((reason == kLineCleanupAbort && winner) || bufferqueueGetEntryCount(&group->pending_up) != 0 ||
+            tunnelReceiverPayloadPending(t, main, true) || tunnelFinishIsDeferred(t, main))
+            tunnelFailLine(t, main);
+        else
+            tunnelCloseFrom(t, main);
+    }
+    lineUnref(main);
+}
+
+void connectionfisherclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->role == kConnectionFisherClientRoleMain)
+        cleanupMain(t, ls, reason);
+    else if (ls->role == kConnectionFisherClientRoleChild)
+        cleanupChild(t, ls, reason);
+    bufferqueueDestroy(&ls->pending_up);
     lineZeroState(ls, sizeof(*ls));
 }

@@ -48,7 +48,7 @@ def check_http_reads(trace, client_port, origin_port):
         if match.group(1) == "recvfrom":
             ordinary.add(direction)
         else:
-            assert direction != "down", "HTTP child started pipe reads before applying its preference"
+            assert direction != "down", "origin connector started pipe reads before applying its HTTP preference"
     assert ordinary == {"up", "down"}, ("HTTP read preferences did not reach both sockets", ordinary)
 
 
@@ -140,7 +140,7 @@ def run(binary, mode, enabled):
                         client.shutdown(socket.SHUT_RDWR)
                         result.result(timeout=15)
                 # Separate body deliveries exercise the listener's next receive
-                # boundary after request selection, plus the child's initial mode.
+                # boundary after request selection, plus the origin connector's initial mode.
                 if not fallback:
                     with socket.create_connection(("127.0.0.1", 27971), timeout=5) as http:
                         http.settimeout(10)
@@ -151,7 +151,9 @@ def run(binary, mode, enabled):
                         with backend.accept()[0] as conn:
                             conn.settimeout(10)
                             http_origin_port = conn.getpeername()[1]
-                            require(header(conn).startswith(b"POST /a HTTP/1.1\r\n"))
+                            origin_request = header(conn)
+                            require(origin_request.startswith(b"POST /a HTTP/1.1\r\n"))
+                            require(b"\r\nConnection: close\r\n" in origin_request, "origin request did not specify close")
                             for part in (upload[:32768], upload[32768:]):
                                 http.sendall(part)
                                 require(exact(conn, len(part)) == part)
@@ -159,6 +161,7 @@ def run(binary, mode, enabled):
                                          b"4\r\ndone\r\n0\r\nX-End: yes\r\n\r\n")
                             response = header(http)
                             assert response.startswith(b"HTTP/1.0 200") and b"Transfer-Encoding" not in response
+                            require(b"\r\nConnection: close\r\n" in response, "client response did not specify close")
                             require(exact(http, 4) == b"done" and http.recv(1) == b"", "dechunked HTTP integrity/close")
                 process.send_signal(signal.SIGTERM)
                 require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown")

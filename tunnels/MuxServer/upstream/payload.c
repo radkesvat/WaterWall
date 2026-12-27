@@ -13,5 +13,5 @@ void muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     if (parent->parent_state->credit != NULL)
         muxCreditReceive(parent->parent_state->credit, buf);
     else
-        muxReactiveReceive(parent, buf, ts->keepalive);
+        muxReactiveReceive(parent, buf);
 }

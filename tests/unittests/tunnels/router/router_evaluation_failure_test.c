@@ -217,7 +217,7 @@ static void fixtureSetup(router_fixture_t *fixture)
 
     fixture->router->fnInitU    = &routerTunnelUpstreamInit;
     fixture->router->fnPayloadU = &routerTunnelUpstreamPayload;
-    fixture->router->fnFinishU  = &routerTunnelUpstreamFinish;
+    fixture->router->onLineCleanup = routerCleanup;
 
     router_tstate_t *ts = tunnelGetState(fixture->router);
     ts->rules           = fixture->rules;
@@ -298,7 +298,7 @@ static line_t *makeDomainLine(router_fixture_t *fixture, const char *domain)
 static void releaseTestLine(router_fixture_t *fixture, line_t *line)
 {
     if (lineIsAlive(line))
-        tunnelCloseFrom(fixture->prev, line, NULL);
+        tunnelCloseFrom(fixture->prev, line);
     twfReleaseObservedLine(line);
 }
 
@@ -425,7 +425,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
     twfRequireEqualU32(fixture.trace.next_init, 1, "the sibling line did not open a branch");
     twfRequireEqualU32(fixture.trace.next_payload, 1, "the sibling line did not replay its buffered payload");
 
-    tunnelCloseFrom(fixture.prev, sibling, NULL);
+    tunnelCloseFrom(fixture.prev, sibling);
     twfRequireLineStateZeroed(sibling, fixture.router, "the sibling Router line state was not zeroed");
     releaseTestLine(&fixture, sibling);
 

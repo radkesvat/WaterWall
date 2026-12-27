@@ -36,9 +36,9 @@ budgets to accommodate the 2,000-child workload and keep the comparisons
 reproducible. The default cases select Reactive Mux implicitly and specify
 a 128 MiB child receive budget. Cases with `mux_credit_` in their names select
 Credit Mux on both nodes and use a **scaled** 3 MiB child budget to exercise the credit ceiling
-at loopback rates. Both use 64/32 KiB parent output watermarks.
-Reactive Mux queues encoded bulk output behind transport
-Pause. Credit Mux keeps the unsent suffix on its CID. Passing a small-budget
+at loopback rates. Both set the parent output thresholds to 64/32 KiB.
+Reactive Mux applies them to the shared encoded FIFO. Credit Mux validates
+them and uses its own staging and credit rules for each CID. Passing a small-budget
 case does not establish a high-rate capacity or latency target.
 
 The adjacent `run.py` creates a private configuration copy and invokes the
@@ -79,8 +79,9 @@ scaled regression only.
 ### Fixed and adaptive windows
 
 The [TCP comparison](../../speedtests/mux_tcp_sandwich/README.md#paired-mux-measurements)
-used one verified download, one worker, one carrier, production budgets,
-splice enabled and 100 ms of added RTT. The receiving parent used Linux
+used one verified download, one worker, one carrier, splice enabled and
+100 ms of added RTT. The Pause and Resume thresholds were 128 MiB and
+4 MiB respectively. The receiving parent used Linux
 autotuning in all three modes. Each run had a 5-second warmup followed by
 180 seconds of measurement. The order was B D E, E D B, B D E. The first
 Reactive Mux reference used the existing Release build. All other runs used the same
@@ -113,7 +114,7 @@ relative to run variability. The fixed sender narrowly exceeded the CPU
 gate against Reactive Mux. The adaptive sender narrowly passed it.
 
 The separate mixed-traffic probe used 12 children, four busy streams,
-production limits, an autotuned download receiver and splice off. Run
+the same thresholds, an autotuned download receiver and splice off. Run
 `run.py --flow-control credit --direction both --parent-rx autotune --threshold production --splice off`
 with Python 3. Add `--adaptive-window` for E. In each of D E, E D, D E,
 run the same seven-second case first with `--stalls 0` and then with one
@@ -165,10 +166,14 @@ values relies on this single-worker, single-parent topology. Use
   and missing handoffs are reported separately because close or log loss
   can leave unmatched events.
 - `pressure stats` captures the maximum logical bytes, retained charge and
-  entry count of any one child queue and of the parent FIFO. Peaks need
-  not be simultaneous. Pending controls count queued control entries on
-  Reactive Mux and CIDs awaiting feedback on Credit Mux. Individual writer holds do not imply
-  the aggregate throttle latch is set. Staging peaks cover all CIDs on the
+  entry count of any one child queue and of the parent FIFO. For Reactive
+  Mux the child's charge includes WW delivery records at all receiving
+  hops. Check the peak against the configured child ceiling. Each parent
+  sample must also fit its receive limit after adding carrier assembly
+  to child charge. Peaks can occur at different times. Pending controls count queued control entries on
+  Reactive Mux and CIDs awaiting feedback on Credit Mux. A control can close
+  Reactive Data admission with no held child. During release a child can
+  still be waiting after admission reopens. Staging peaks cover all CIDs on the
   parent. Credit-blocked time sums the duration across blocked CIDs, so
   concurrent waits can exceed elapsed time.
 - `ss -tinm` samples both ends of port 26881 roughly every 250 ms. Values
@@ -180,7 +185,9 @@ values relies on this single-worker, single-parent topology. Use
 
 ## Longer comparisons
 
-Use `--threshold production` for 128 MiB pause and 4 MiB resume watermarks. Use
+Use `--threshold production` to omit both threshold overrides. With the
+runner's `client` profile, Reactive Mux defaults to 4 MiB for Pause and
+2 MiB for Resume. The explicit 512 MiB hard limit stays in place. Use
 `--parent-rx autotune` to change only the receiving parent socket to
 `"large-recv-buffer": false`. In mixed and download mode this is the client's
 carrier connector. In upload mode it is the server's carrier listener.

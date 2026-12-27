@@ -546,8 +546,9 @@ WireGuard-key lookup and connection admission recheck availability under control
 After initial synchronization, the last valid RAM cache has no age timeout. New and existing connections continue
 through ordinary outages/re-authentication, subject to cached enabled status, quotas, expiry and local connection/IP
 reservations. A malformed refresh retains the old cache. Credential rejection blocks new admission while existing
-streams keep accounting and cached enforcement. Every reused HTTP request is a new admission; an in-flight exchange
-or CONNECT stream continues. Administrative changes take effect when the corresponding policy event or image is installed.
+streams keep accounting and cached enforcement. With `HttpProxyServer`, an authorized HTTP exchange or
+CONNECT tunnel can continue. Each new proxy connection requires fresh admission.
+Administrative changes take effect when the corresponding policy event or image is installed.
 
 These limits are local knowledge: two disconnected clients each seeing 80 GB of a 100 GB quota may each consume
 20 GB, producing 120 GB after reconciliation. Neither quotas nor connection/IP reservations become strict global limits.
@@ -761,12 +762,18 @@ worker event loop that owns the timer.
 ### Lifecycle And Line Safety
 
 Worker 0 registers the creator and prepares the response parser before
-`tunnelNextUpstreamInit()`. On downstream `Finish`, the client detaches
-the line under the control mutex, clears the session and pending requests,
-and releases parser state. A malformed response or worker shutdown starts
-local close with `tunnelCloseFrom()`, which runs the same cleanup before
-notifying the transport. The dispatcher releases the creator reference
-when the last participant and lifetime hold are gone.
+`tunnelNextUpstreamInit()`. The client checks the outgoing edge and queued
+pressure before sending `Authenticate`. An early `Pause` delays the request
+until `Resume`. The request deadline can start before `Est` arrives.
+Each new control connection starts with its own Init and authentication.
+
+The registered cleanup detaches the exact line under the control mutex
+and clears its session, pending requests and parser. It cancels the
+previous generation's write decision before reconnecting. Downstream
+`Finish`, local close and Abort all use this cleanup. Worker Stop aborts
+any remaining control line without scheduling a retry. The dispatcher
+releases the creator reference when the last participant and lifetime
+hold are gone.
 
 Outstanding usage and catch-up debt survive detachment. Reconnection
 can be scheduled after detachment unless stopping or in continuity error.
@@ -775,25 +782,14 @@ participant is still finishing.
 
 ### Direction Ownership
 
-The client sends all requests upstream:
+The client opens the control line with `tunnelNextUpstreamInit()`.
+Once the transport accepts writes, the client sends each protocol
+request with `tunnelNextUpstreamPayload()`. Downstream `Est` reports
+transport readiness and `Payload` carries the responses.
 
-```c
-tunnelNextUpstreamInit()
-tunnelNextUpstreamPayload()
-```
-
-It receives server responses from downstream callbacks:
-
-```c
-AuthenticationClient::DownstreamEst
-AuthenticationClient::DownstreamPayload
-AuthenticationClient::DownstreamPause
-AuthenticationClient::DownstreamResume
-AuthenticationClient::DownstreamFinish
-```
-
-Pause and resume are not reflected to a previous tunnel because `AuthenticationClient` is a chain head and has no
-previous data producer. They only update whether new protocol requests may be sent immediately.
+As the chain head, the client uses downstream `Pause` and `Resume` to
+control its own requests. There is no earlier producer to notify.
+Downstream `Finish` ends this control connection.
 
 ### Packet-Line Semantics
 

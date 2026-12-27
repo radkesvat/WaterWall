@@ -24,7 +24,6 @@
 
 typedef struct fallback_finish_fixture_s fallback_finish_fixture_t;
 typedef void (*fallback_finish_inject_fn)(fallback_finish_fixture_t *fixture, line_t *line);
-typedef void (*fallback_finish_zero_state_fn)(fallback_finish_fixture_t *fixture, line_t *line);
 
 enum
 {
@@ -38,7 +37,6 @@ struct fallback_finish_fixture_s
     fallback_finish_inject_fn     inject_during_init;
     fallback_finish_inject_fn     inject_during_pause;
     fallback_finish_inject_fn     inject_during_payload;
-    fallback_finish_zero_state_fn require_node_state_zero;
     uint8_t                       received[256];
     uint32_t                      received_len;
     uint64_t                      received_total_len;
@@ -48,6 +46,7 @@ struct fallback_finish_fixture_s
     uint32_t                      received_suffix_len;
     uint32_t                      init_calls;
     uint32_t                      pause_calls;
+    uint32_t                      resume_calls;
     uint32_t                      payload_calls;
     uint32_t                      finish_calls;
 };
@@ -78,7 +77,7 @@ static inline void fallbackFinishBranchEst(fallback_finish_fixture_t *fixture, l
 static inline void fallbackFinishOwnerClosesOnEst(tunnel_t *owner, line_t *line)
 {
     twfPrevEst(owner, line);
-    tunnelCloseFrom(owner, line, NULL);
+    tunnelCloseFrom(owner, line);
 }
 
 static void fallbackFinishFallbackInit(tunnel_t *t, line_t *line)
@@ -99,6 +98,12 @@ static void fallbackFinishFallbackPause(tunnel_t *t, line_t *line)
     {
         fixture->inject_during_pause(fixture, line);
     }
+}
+
+static void fallbackFinishFallbackResume(tunnel_t *t, line_t *line)
+{
+    discard line;
+    ++fallbackFinishFixture(t)->resume_calls;
 }
 
 static void fallbackFinishCapturePayload(fallback_finish_fixture_t *fixture, const sbuf_t *buf)
@@ -161,10 +166,7 @@ static void fallbackFinishFallbackFinish(tunnel_t *t, line_t *line)
     fallback_finish_fixture_t *fixture = fallbackFinishFixture(t);
 
     ++fixture->finish_calls;
-    if (fixture->require_node_state_zero != NULL)
-    {
-        fixture->require_node_state_zero(fixture, line);
-    }
+    discard line;
 }
 
 static tunnel_t *fallbackFinishCreateBranch(fallback_finish_fixture_t *fixture)
@@ -175,6 +177,7 @@ static tunnel_t *fallbackFinishCreateBranch(fallback_finish_fixture_t *fixture)
     *(fallback_finish_fixture_t **) tunnelGetState(fallback) = fixture;
     fallback->fnInitU                                        = fallbackFinishFallbackInit;
     fallback->fnPauseU                                       = fallbackFinishFallbackPause;
+    fallback->fnResumeU                                      = fallbackFinishFallbackResume;
     fallback->fnPayloadU                                     = fallbackFinishFallbackPayload;
     fallback->fnFinishU                                      = fallbackFinishFallbackFinish;
     fixture->fallback                                        = fallback;

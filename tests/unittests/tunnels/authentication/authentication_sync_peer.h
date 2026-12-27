@@ -36,7 +36,11 @@ void        authTestControllerWatchPolicy(tunnel_t *controller);
 void        authTestControllerDestroy(tunnel_t *controller);
 
 void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned));
-void authTestControllerContinuationRefused(tunnel_t *auth);
+void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned));
+void authTestControllerHoldUpload(tunnel_t *auth, bool watch_policy);
+void authTestControllerCheckUploadCutoff(bool sweep);
+void authTestControllerEndUpload(void);
 void authTestControllerMultiplierCases(tunnel_t *auth, void (*advance)(unsigned), uint32_t scale);
 
 void authTestControllerUpdateUser(tunnel_t *auth, const user_update_t *update);
+void authTestControllerCheckReleased(tunnel_t *auth);

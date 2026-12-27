@@ -214,7 +214,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
     lineReuseBuffer(l, b);
     if (close_reply)
     {
-        tunnelCloseFrom(t, l, NULL);
+        tunnelCloseFrom(t, l);
     }
     else if (method && inject_method)
     {
@@ -341,7 +341,7 @@ static void teardown(void)
 {
     if (lineIsAlive(control))
     {
-        tunnelCloseFrom(prev, control, NULL);
+        tunnelCloseFrom(prev, control);
     }
     twfRequireEqualU32(twfLineRefCount(control), 1, "temporary reference leak");
     twfReleaseObservedLine(control);
@@ -381,7 +381,7 @@ static void method(bool auth)
 static void refuseNextInit(tunnel_t *t, line_t *l)
 {
     initNext(t, l);
-    tunnelCloseFrom(t, l, NULL);
+    tunnelCloseFrom(t, l);
 }
 static void connectInitResult(void)
 {
@@ -409,7 +409,7 @@ static void connectInitResult(void)
             twfRequire(establishments == 2 && commands == 1,
                        "late transport Est was suppressed or duplicated CONNECT success");
         }
-        tunnelCloseFrom(next, control, NULL);
+        tunnelCloseFrom(next, control);
         twfRequire(! lineIsAlive(control) && finishes == 1 && commands == 1,
                    "backend Finish after CONNECT did not close the stream without another reply");
         teardown();
@@ -881,7 +881,7 @@ static void udpControlAdmission(udp_login_t login, bool udp_only)
                        linePrefersOrdinaryReadUpstream(control) && linePrefersOrdinaryReadDownstream(control) &&
                        ((socks5server_lstate_t *) lineGetState(control, server))->phase == kSocks5ServerPhaseUdpControl,
                    "UDP ASSOCIATE failed to enter ordinary control mode");
-        tunnelCloseFrom(prev, control, NULL);
+        tunnelCloseFrom(prev, control);
         twfRequire(provider_closes == 1, "UDP control close retained its endpoint");
     }
     twfRequire(socks5server_assoc_map_t_size(ts->worker_associations) == 0, "UDP control retained its association");

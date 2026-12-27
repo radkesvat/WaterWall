@@ -9,6 +9,8 @@ uint64_t authenticationclientCounterDelta(uint64_t current, uint64_t baseline);
 
 void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation);
 
+bool authenticationclientAdmitControlWork(tunnel_t *t);
+
 bool authenticationclientPendingAppend(authenticationclient_tstate_t *ts, uint32_t correlation_id, uint8_t request_type,
                                        uint64_t created_at_ms);
 
@@ -71,7 +73,7 @@ WW_MUST_USE bool authenticationclientHandleResponseFrame(tunnel_t *t, line_t *l,
                                                          uint32_t data_len, uint64_t config_revision,
                                                          uint64_t stats_revision, uint64_t received_at_ms);
 
-void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool local);
+void authenticationclientCloseControlLine(tunnel_t *t, line_t *l);
 
 uint64_t authenticationclientRetryNotBeforeLocked(const authenticationclient_tstate_t *ts);
 void     authenticationclientResetSyncRetryLocked(authenticationclient_tstate_t *ts);

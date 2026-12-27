@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
 /* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
 static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
@@ -40,11 +41,15 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     /* The first reply (including UDP length, excluding the response
      * header) must fit even if it is empty. */
+    const bool                 tcp  = ls->phase == kVlessServerPhaseTcp;
     const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
     if (cost.bytes > kVlessServerMaxPendingBytes || cost.charge > kVlessServerMaxPendingCharge)
     {
         lineReuseBuffer(l, buf);
-        vlessserverCloseLineBidirectional(t, l);
+        if (tcp && cost.bytes)
+            tunnelFailLine(t, l);
+        else
+            tunnelCloseFrom(t, l);
         return;
     }
     if (cost.bytes == 0)
@@ -52,12 +57,14 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         return;
     }
-    const bool tcp = ls->phase == kVlessServerPhaseTcp;
     assert(t->node->required_padding_left >= kVlessResponseLen + (tcp ? 0 : kVlessUdpHeaderLen));
     buf = vlessserverPrependFirstResponse(l, buf);
     if (UNLIKELY(buf == NULL))
     {
-        vlessserverCloseLineBidirectional(t, l);
+        if (tcp)
+            tunnelFailLine(t, l);
+        else
+            tunnelCloseFrom(t, l);
         return;
     }
     ls->response_sent = true;
@@ -73,7 +80,7 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
      * Subsequent TCP events, including queued replies, use the defaults. */
     assert(bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferreaderLength(&ls->reader) == 0);
     tunnelPrevDownstreamPayload(t, l, buf);
-    tunnelMakeTransparent(t, l, vlessserverCleanup);
+    tunnelMakeTransparent(t, l);
 }
 
 void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
@@ -96,7 +103,7 @@ void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate
     if (ls->line_kind == kVlessServerLineKindUdpRemote)
     {
         line_t *client = ls->client_line;
-        if (client == NULL || ! lineCanStartWork(client, t))
+        if (client == NULL || ! tunnelDispatchAdmitCallback(client, t))
             return;
         vlessserver_lstate_t *client_ls = lineGetState(client, t);
         if (! client_ls->transport_est_sent)

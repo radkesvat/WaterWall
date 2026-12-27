@@ -4,6 +4,7 @@ add_library(HttpCommon STATIC
   src/settings.c
   src/h2_config.c
   src/h2_data.c
+  src/h2_output.c
   src/chunk_decoder.c
   src/websocket_decoder.c
   src/receive.c

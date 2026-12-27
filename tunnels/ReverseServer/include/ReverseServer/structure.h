@@ -57,6 +57,8 @@ typedef struct reverseserver_worker_state_s
     reverseserver_waitlist_t users;
     reverseserver_waitlist_t reverse_links;
     atomic_uint              incoming; /* Transfers reserved against waiting users until replay completes. */
+    wloop_deferred_t         retry_match;
+    unsigned                 deferred_transfers; /* Delivered claims awaiting their local match attempt. */
     close_drain_t           *drains;
     reverseserver_lstate_t  *active;
 } reverseserver_worker_state_t;
@@ -93,6 +95,7 @@ void reverseserverTunnelUpstreamResume(tunnel_t *t, line_t *line);
 void reverseserverTunnelDownstreamEst(tunnel_t *t, line_t *user_line);
 
 reverseserver_lstate_t *reverseserverLinestateInitialize(tunnel_t *t, line_t *line, bool user);
+void                    reverseserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void reverseserverLinestateDestroy(reverseserver_lstate_t *ls);
 
 void reverseserverEnterWaiting(reverseserver_waitlist_t *list, reverseserver_lstate_t *half);

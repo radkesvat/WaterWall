@@ -82,15 +82,15 @@ def configuration(args):
             mux["adaptive-window"] = True
         mux["log-main-line-stats"] = True
         # Match the pressure probe's budgets while keeping client worker pools.
-        reduced = args.threshold == "reduced"
         mux.update({
             "max-children": 10000,
             "child-buffer-limit": 128 << 20,
             "parent-buffer-limit": 512 << 20,
             "parent-write-buffer-limit": 512 << 20,
-            "parent-write-buffer-pause-threshold": 65536 if reduced else 128 << 20,
-            "parent-write-buffer-resume-threshold": 32768 if reduced else 4 << 20,
         })
+        if args.threshold == "reduced":
+            mux["parent-write-buffer-pause-threshold"] = 65536
+            mux["parent-write-buffer-resume-threshold"] = 32768
     if args.parent_rx == "autotune":
         # In a mixed run, vary only the download receiver.
         name = "mux-server-listener" if args.direction == "upload" else "mux-client-to-mux-server"

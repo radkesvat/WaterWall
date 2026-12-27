@@ -19,10 +19,24 @@ halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main)
 }
 
 // One reference per attached slot and one for the worker inventory.
-void halfduplexclientCleanup(tunnel_t *t, line_t *line)
+void halfduplexclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
-    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, line);
-    lineZeroState(lineGetState(line, t), kLineStateSize);
+    halfduplexclient_lstate_t *ls   = lineGetState(line, t);
+    halfduplexclient_pair_t   *pair = ls->pair;
+    if (pair == NULL)
+        return; // Transport offer refused before creating a pair.
+    if (! pair->ending && reason == kLineCleanupAbort &&
+        (line == pair->main || line == pair->upload || line == pair->download))
+    {
+        if (line == pair->main)
+            pair->main = NULL;
+        else if (line == pair->upload)
+            pair->upload = NULL;
+        else
+            pair->download = NULL;
+        halfduplexclientEndPair(pair, "required transport failed");
+    }
+    lineZeroState(ls, sizeof(*ls));
     halfduplexclientReleasePair(pair);
 }
 

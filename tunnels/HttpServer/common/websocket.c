@@ -61,6 +61,8 @@ static bool httpserverSendWebSocketControlFrame(tunnel_t *t, line_t *l, httpserv
 
 bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
 {
+    static_assert((unsigned) kWebSocketHeaderMaxBytes <= kHttpServerRequiredPaddingLeft,
+                  "WebSocket header exceeds HttpServer padding");
     const size_t payload_len = sbufGetLength(payload);
     uint8_t      header[kWebSocketHeaderMaxBytes];
     size_t       header_len = httpserverBuildWebSocketHeader(header, kWebSocketOpcodeBinary, payload_len);
@@ -114,7 +116,7 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
         }
         sbuf_t                       *payload = NULL;
         const http_websocket_result_t result  = httpReceiveWebSocketStep(
-            &ls->receive, &ls->websocket_decoder, &ls->in_stream, ls->service_line, true, &payload);
+            &ls->receive, &ls->websocket_decoder, &ls->in_stream, ls->next_finished ? NULL : l, true, &payload);
         if (result == kHttpWebSocketNeedMore || result == kHttpWebSocketYield)
             return true;
         if (result == kHttpWebSocketError)
@@ -137,10 +139,11 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
             ls->websocket_close_sent     = true;
             if (ls->runtime_proto == kHttpServerRuntimeHttp2)
             {
-                /* The service has no further input or output. The independent
-                 * wire still needs control frames until its reply is sent. */
-                httpserverWireDetachService(t, ls);
-                httpserverStartCloseDrain(ls);
+                /* The wire reader still needs credit for the Close reply. */
+                ls->next_finished = true;
+                h2OutputDetachSource(&ls->h2_output);
+                tunnelCloseSide(t, l, true);
+                tunnelDiscardInput(t, l, false);
             }
         }
         buffer_pool_t *pool = lineGetBufferPool(l);

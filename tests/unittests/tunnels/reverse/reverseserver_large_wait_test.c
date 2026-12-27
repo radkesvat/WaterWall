@@ -86,7 +86,9 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
         tunnelNextUpstreamPayload(d->creator, d, buf);
     if (! available && length > limit)
     {
-        twfRequire(trace.next_finish + trace.prev_finish == 1, "waiting overflow did not close");
+        line_t *failed = local_first ? u : d;
+        twfRequire(! lineIsAlive(failed) && failed->aborting && ! trace.next_finish && ! trace.prev_finish,
+                   "waiting overflow did not abort exactly its source");
     }
     else
     {
@@ -111,8 +113,8 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
         for (uint32_t i = 0; i < length; ++i)
             twfRequire(capture[i] == (uint8_t) i, "paired forwarding reordered bytes");
     }
-    tunnelCloseFrom(prev, d, NULL);
-    tunnelCloseFrom(next, u, NULL);
+    tunnelCloseFrom(prev, d);
+    tunnelCloseFrom(next, u);
     twfReleaseObservedLine(u);
     twfReleaseObservedLine(d);
     twfChainDestroy(chain);

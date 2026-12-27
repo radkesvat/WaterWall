@@ -51,6 +51,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onLineCleanup = muxserverCleanup;
     t->fnInitU    = &muxserverTunnelUpstreamInit;
     t->fnFinishU  = &muxserverTunnelUpstreamFinish;
     t->fnPayloadU = &muxserverTunnelUpstreamPayload;
@@ -70,7 +71,6 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     const mux_admission_defaults_t admission_defaults            = muxGetDefaultAdmissionLimits(RAM_PROFILE);
     const cJSON                   *settings                      = node->node_settings_json;
     muxserver_tstate_t            *ts                            = tunnelGetState(t);
-    mux_limits_t                   limits                        = muxGetDefaultLimits(RAM_PROFILE);
     uint32_t                       max_live_children             = 0;
     uint32_t                       memory_fallback_children      = 0;
     uint32_t                       initial_child_idle_timeout_ms = 0;
@@ -88,7 +88,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     }
 
     if (! muxReadFlowControl(node, "MuxServer", &ts->flow_control, &ts->selector_source, &ts->adaptive_window) ||
-        ! muxReadLimits(settings, "MuxServer", ts->flow_control, &limits, &ts->memory_budget))
+        ! muxReadLimits(settings, "MuxServer", ts->flow_control, &ts->limits, &ts->memory_budget))
     {
         tunnelDestroy(t);
         return NULL;
@@ -133,10 +133,10 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (max_live_children != 0 && limits.max_children > max_live_children)
+    if (max_live_children != 0 && ts->limits.max_children > max_live_children)
     {
         LOGF("MuxServer: \"max-children\" (%u) must not exceed \"max-live-children\" (%u)",
-             limits.max_children,
+             ts->limits.max_children,
              max_live_children);
         tunnelDestroy(t);
         return NULL;
@@ -167,7 +167,8 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->limits = limits;
+    if (ts->flow_control == kMuxReactive)
+        t->payloadAdmissionD = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
@@ -192,6 +193,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     ts->workers_count                     = (uint32_t) wc;
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
+        muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
         bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
                          (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
         bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});

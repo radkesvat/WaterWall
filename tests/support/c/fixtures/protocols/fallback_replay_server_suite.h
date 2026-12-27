@@ -41,7 +41,7 @@ static void injectServerNonterminal(fallback_finish_fixture_t *fallback, line_t 
 
 static void injectServerBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelCloseFrom(fallback->fallback, line, NULL);
+    tunnelCloseFrom(fallback->fallback, line);
 }
 
 static void injectServerPause(fallback_finish_fixture_t *fallback, line_t *line)
@@ -73,10 +73,9 @@ static void fixtureSetupUnselected(fallback_server_fixture_t *fixture, uint32_t 
     fixture->node->fnEstD     = fallbackServerTunnelDownstreamEst;
     fixture->node->fnPauseD   = fallbackServerTunnelDownstreamPause;
     fixture->node->fnResumeD  = fallbackServerTunnelDownstreamResume;
-    fixture->node->fnFinishD  = fallbackServerTunnelDownstreamFinish;
+    fixture->node->onLineCleanup = fallbackServerCleanup;
 
-    fixture->fallback.node                    = fixture->node;
-    fixture->fallback.require_node_state_zero = requireServerStateZero;
+    fixture->fallback.node = fixture->node;
     fallbackFinishCreateBranch(&fixture->fallback);
     tunnelBindDown(fixture->node, fixture->fallback.fallback);
 
@@ -117,13 +116,14 @@ static void fixtureDestroyClosedLine(fallback_server_fixture_t *fixture)
 
 static void closeFromPreviousOwner(fallback_server_fixture_t *fixture)
 {
-    tunnelCloseFrom(fixture->prev, fixture->line, NULL);
+    tunnelCloseFrom(fixture->prev, fixture->line);
 }
 
 static void releaseOwnerReference(fallback_server_fixture_t *fixture)
 {
     twfRequireEqualU32(
         twfLineRefCount(fixture->line), 1, "fallback server close retained an unexpected line reference");
+    requireServerStateZero(&fixture->fallback, fixture->line);
     twfReleaseObservedLine(fixture->line);
     fixture->line = NULL;
 }
@@ -279,6 +279,7 @@ static void injectNestedPayload(fallback_finish_fixture_t *fallback, line_t *lin
 {
     const uint32_t calls            = fallback->payload_calls;
     fallback->inject_during_payload = NULL;
+    // Model an independent producer targeting the server's upstream input during the branch callback.
     tunnelUpstreamPayload(fallback->node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "-held"));
     twfRequireEqualU32(fallback->payload_calls, calls, "nested fallback input recursed into branch Payload");
 }
@@ -289,19 +290,54 @@ static void injectPauseAndNestedPayload(fallback_finish_fixture_t *fallback, lin
     injectNestedPayload(fallback, line);
 }
 
-static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(bool finish_before_dispatch)
+static void blockAndInjectNestedPayload(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    twfSetCase("zero-delay fallback is inline without FIFO overtaking");
+    tunnelBlockUpstreamPayload(fallback->fallback, line);
+    injectPauseAndNestedPayload(fallback, line);
+}
+
+static void caseZeroDelayQueuedInput(bool block)
+{
+    twfSetCase(block ? "blocked fallback receives queued input before Finish"
+                     : "zero-delay fallback forwards queued input on delivery through advisory Pause");
+    fallback_server_fixture_t fixture;
+    fixtureSetupWithDelay(&fixture, 0);
+    fixture.fallback.inject_during_payload = block ? blockAndInjectNestedPayload : injectPauseAndNestedPayload;
+
+    // The server's first send returns before its queued input can arrive.
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "inline"));
+    twfRequireEqualText(fixture.trace.seq, "u", "fallback Pause was not forwarded");
+    twfRequireEqualU32(fixture.fallback.payload_calls, block ? 1 : 2, "queued upload missed its first eligible turn");
+    twfRequire(tunnelReceiverPayloadPending(fixture.fallback.fallback, fixture.line, true) == block &&
+                   ! g_fallback_finish_task.pending && wloopProcessEvents(fixture.env.loop, 0) == 0,
+               "queued input started an extra fallback drain");
+    closeFromPreviousOwner(&fixture);
+    if (block)
+    {
+        twfRequire(lineIsAlive(fixture.line) && ! fixture.fallback.finish_calls, "Finish overtook blocked input");
+        tunnelUnblockUpstreamPayload(fixture.fallback.fallback, fixture.line);
+    }
+    twfRequireEqualText((const char *) fixture.fallback.received, "inline-held", "queued fallback input changed");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 2, "queued input did not arrive exactly once");
+    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "fallback Finish count changed");
+    releaseOwnerReference(&fixture);
+    fixtureDestroyClosedLine(&fixture);
+}
+
+static void caseZeroDelayPrivateBacklog(bool finish_before_dispatch)
+{
+    twfSetCase("zero-delay fallback preserves input retained during an independent send");
 
     fallback_server_fixture_t fixture;
     fixtureSetupWithDelay(&fixture, 0);
     fixture.fallback.inject_during_payload = injectPauseAndNestedPayload;
     fallback_server_lstate_t *ls           = lineGetState(fixture.line, fixture.node);
 
+    // An independent send can admit another upload while the helper is still dispatching.
     twfRequire(fallbackServerSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "inline")),
                "zero-delay fallback payload was rejected");
-    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback Payload was not delivered inline");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "only the first fallback payload should arrive inline");
     twfRequireEqualText(fixture.trace.seq, "u", "inline fallback Pause was not forwarded");
     twfRequire(lineIsAlive(fixture.line), "inline fallback Pause unexpectedly closed the line");
     twfRequire(wloopDeferPending(&ls->fallback.deferred) && ! g_fallback_finish_task.pending,
@@ -465,7 +501,7 @@ static void caseDelayedPayloadReentrySchedulesAnotherTurn(void)
 
 static void caseScheduleRefusalClosesAndReleasesTranscript(void)
 {
-    twfSetCase("fallback scheduling refusal closes both directions and settles buffers");
+    twfSetCase("fallback scheduling refusal aborts the selected stream and settles buffers");
     fallback_server_fixture_t fixture;
     fixtureSetup(&fixture);
     g_fallback_finish_task.refuse = true;
@@ -474,11 +510,11 @@ static void caseScheduleRefusalClosesAndReleasesTranscript(void)
                                                    lineGetState(fixture.line, fixture.node),
                                                    fallbackFinishMakePayload(fixture.env.pool, "refused")),
                "refused delayed task reported successful replay");
-    twfRequire(! lineIsAlive(fixture.line), "schedule refusal did not retire the owner line");
+    twfRequire(! lineIsAlive(fixture.line) && fixture.line->aborting, "schedule refusal did not abort the stream");
     twfRequireLineStateZeroed(fixture.line, fixture.node, "schedule refusal retained node state");
     twfRequireEqualU32(fixture.fallback.payload_calls, 0, "schedule refusal unexpectedly delivered bytes");
-    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "schedule refusal did not finish the fallback branch");
-    twfRequireEqualText(fixture.trace.seq, "f", "schedule refusal did not finish its previous owner once");
+    twfRequireEqualU32(fixture.fallback.finish_calls, 0, "schedule refusal sent a false end to the fallback branch");
+    twfRequireEqualText(fixture.trace.seq, "", "schedule refusal sent an orderly Finish to the source");
     twfRequire(! g_fallback_finish_task.pending, "schedule refusal retained a task reference");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
@@ -550,8 +586,17 @@ static void caseBlockedLargeReplay(bool finish)
         twfRequireEqualText(fixture.trace.seq, "ur", "blocked branch retained its source hold");
     }
     closeFromPreviousOwner(&fixture);
-    twfRequire(fixture.fallback.finish_calls == 1 && fixture.fallback.payload_calls == (finish ? 0u : 2u),
-               "source close waited for a blocked branch or lost Finish");
+    if (finish)
+    {
+        twfRequire(lineIsAlive(fixture.line) && ! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls &&
+                       tunnelReceiverPayloadPending(fixture.fallback.fallback, fixture.line, true) &&
+                       ! lineRunnableEventCount(fixture.line),
+                   "blocked branch lost its admitted final batch");
+        tunnelUnblockUpstreamPayload(fixture.fallback.fallback, fixture.line);
+    }
+    twfRequire(fixture.fallback.finish_calls == 1 && fixture.fallback.payload_calls == (finish ? 1u : 2u) &&
+                   fixture.fallback.received_total_len == size,
+               "ordered Finish overtook or repeated a fallback batch");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -565,8 +610,10 @@ static void fallbackReplayRunServerSuite(void)
     caseOrdinaryDelayedBatchWaitsForResume();
     caseBlockedLargeReplay(false);
     caseBlockedLargeReplay(true);
-    caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(false);
-    caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(true);
+    caseZeroDelayPrivateBacklog(false);
+    caseZeroDelayPrivateBacklog(true);
+    caseZeroDelayQueuedInput(false);
+    caseZeroDelayQueuedInput(true);
     caseZeroDelayWithoutBacklogDoesNotSchedule();
     caseAlreadyPausedCloseFlushesLocalBatch();
     caseInitialTranscriptWithNestedInitAndPayload();

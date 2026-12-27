@@ -168,7 +168,7 @@ void routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_
     if (datagrams)
         tunnelSnapshotPayloadRoute(t, line, applySelection);
     tunnelSelectUpstreamInit(t, line, entry);
-    if (input->pending_pause)
+    if (input->pending_pause && tunnelCanSend(t, line, false))
     {
         input->pending_pause = false;
         tunnelUpstreamPause(entry, line);

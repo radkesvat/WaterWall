@@ -78,6 +78,10 @@ buffer_queue_t bufferqueueCreate(int init_capacity);
  */
 bool bufferqueueInit(buffer_queue_t *self, int init_capacity);
 
+/** Whether the additional slots have representable geometry. Does not
+ * allocate, reserve storage or check a bound budget. */
+bool bufferqueueCanReserveExtra(const buffer_queue_t *self, size_t extra);
+
 /**
  * @brief Reserves room for @p extra more entries without inserting anything.
  *

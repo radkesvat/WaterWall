@@ -195,18 +195,22 @@ The download line exists mainly so the remote side has a dedicated return path f
 
 The client prepares both transport lines before sending either `Init`. The
 first transport `Est` reaches the application once. Valid payload can proceed
-before `Est`. Both introductions for a ready first input are submitted before
-either transport can respond. Later input follows the upload introduction.
+before `Est`. The client queues every first upload, even an empty one.
+It sends the download introduction first. After local delivery it checks
+both connections for rejection or pressure before sending the upload
+introduction with the same pair ID. No remote reply is required.
 
 The temporary upload FIFO holds input during child pressure or replay. It
 allows up to 2 MiB of logical bytes and 8 MiB of queue charge. While the
 download intro is blocked, the entire first queued upload still counts
-toward both limits. An admitted batch may complete during `Pause`.
+toward both limits. Later input waits behind the first upload.
+An unsent upload waits while its transport remains paused.
 Replay waits for delivery and pressure feedback between writes.
 The application resumes only after both children release pressure and older
-input has drained. Every application read `Pause` or `Resume` reaches download
-in order behind its `Init`, including repeats. Ready payload otherwise
-forwards directly. The client stays active to map data, pressure and closure
+input has drained. While the path stays open, application read `Pause` and
+`Resume` reach download in order after `Init`, including repeats. Closing
+an edge cancels queued pressure on that edge. Ready data skips the upload
+FIFO and queues on the receiving line. The client maps data, pressure and closure
 between the borrowed main line and its owned children.
 
 Once both intros have been submitted, upload `Finish` retires only that
@@ -219,8 +223,9 @@ borrowed main line. If upload data remains, the client publishes any pending
 intros with their shared pair ID and drains admitted bytes in order, observing
 each transport's Pause. It releases the application's download read hold, then
 finishes upload and keeps download available for peer completion. An early
-download Finish after publication of its intro leaves the upload drain running.
-The entire close uses one 30-second deadline measured from application Finish.
+download Finish after delivery of its intro leaves the upload drain running.
+The two transports share a 30-second drain deadline measured from submission
+of the application `Finish`.
 Worker shutdown or transport failure settles any affected child and its retained
 buffers. Received Finish is never reflected toward its sender.
 
@@ -228,8 +233,8 @@ buffers. Received Finish is never reflected toward its sender.
 
 The first upstream delivery, including an empty delivery, triggers both 17-byte
 intros with the same 128-bit pair ID. The upload intro and the first body piece
-share an ordinary buffer. A large first input enters the bounded FIFO and
-travels in order, targeting 1 MiB per piece plus framing. The client
+share an ordinary buffer. A large first input leaves the bounded FIFO
+in order, targeting 1 MiB per piece plus framing. The client
 reuses ordinary input with sufficient headroom. It copies a splice prefix
 and private-pipe body in order when framing an introduction. The download
 intro is ordinary. Later ready payloads retain their original representation.

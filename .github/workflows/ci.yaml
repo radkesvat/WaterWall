@@ -613,7 +613,7 @@ jobs:
         # Its BoringSSL dependencies need a full build step, outside the native
         # test runner's 60-second incremental-build allowance.
         run: cmake --build --preset ${{ matrix.preset }}-unit --target reality_close_lifecycle_test -j8
-      - name: Build ASan and UBSan fallback lifetime tests
+      - name: Build ASan and UBSan fallback lifetime and QUIC tests
         if: matrix.sanitizer == true
         run: >
           cmake --build --preset ${{ matrix.preset }}-unit --target
@@ -621,6 +621,7 @@ jobs:
           trojanserver_fallback_finish_lifetime_test
           tlsserver_fallback_finish_lifetime_test
           muxserver_vless_fallback_finish_test
+          quic_engine_test quic_node_test
       - name: Run backend unit verification
         if: matrix.sanitizer == false
         run: >
@@ -635,13 +636,13 @@ jobs:
           python3 tests/ci_ctest.py backend-integration --only
           encryption_roundtrip encryption_small_frame_roundtrip wireguard_udpconnector_packet_roundtrip
           -- ctest --preset ${{ matrix.preset }}
-      - name: Run ASan and UBSan crypto tests
+      - name: Run ASan and UBSan crypto and QUIC tests
         if: matrix.sanitizer == true
         run: >
           python3 tests/ci_ctest.py asan-ubsan --only
           aes256gcm_unit crypto_primitives_unit vlessserver_fallback_finish_lifetime_unit
           trojanserver_fallback_finish_lifetime_unit tlsserver_fallback_finish_lifetime_unit
-          muxserver_vless_fallback_finish_unit
+          muxserver_vless_fallback_finish_unit quic_engine_unit quic_node_unit
           -- ctest --preset ${{ matrix.preset }}-unit
 
       - name: Upload CTest results

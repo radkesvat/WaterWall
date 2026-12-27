@@ -10,14 +10,6 @@ typedef enum
     kRtmpServerRole,
 } rtmp_role_t;
 
-typedef enum
-{
-    kRtmpOpen,
-    kRtmpCloseLocal,
-    kRtmpCloseFromPrev,
-    kRtmpCloseFromNext,
-} rtmp_close_origin_t;
-
 typedef struct
 {
     char     app[RTMP_SESSION_APP_MAX + 1];
@@ -31,8 +23,6 @@ typedef struct
 
 typedef struct
 {
-    TunnelFlowRoutinePayload wire_payload;
-    TunnelFlowRoutinePayload application_payload;
     void (*carrier_pressure)(tunnel_t *t, line_t *l, bool paused);
     void (*application_pressure)(tunnel_t *t, line_t *l, bool paused);
 } rtmp_output_t;
@@ -55,5 +45,5 @@ void rtmpSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buf);
 void rtmpSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buf);
 void rtmpSetApplicationPaused(tunnel_t *t, line_t *l, bool paused);
 void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused);
-void rtmpApplicationFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin);
-void rtmpCarrierFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin);
+void rtmpApplicationFinish(tunnel_t *t, line_t *l);
+void rtmpCarrierFinish(tunnel_t *t, line_t *l);

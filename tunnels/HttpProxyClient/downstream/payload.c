@@ -128,8 +128,10 @@ void httpproxyclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
             if (ts->connect)
             {
                 hpcReleaseResponseStorage(ls);
-                if (! tunnelStartupOpen(&ls->startup, NULL))
+                if (! tunnelStartupOpen(&ls->startup, false))
                     goto close;
+                if (ls->read_paused && tunnelCanSend(t, l, false))
+                    tunnelNextUpstreamPause(t, l);
             }
             else if (ls->body.kind == kHpsBodyDone)
                 goto close;
@@ -192,5 +194,8 @@ deliver:
 
 close:
     lineReuseBuffer(l, b);
-    hpcClose(t, l);
+    if ((ls->accepted && ls->body.kind != kHpsBodyDone) || tunnelReceiverPayloadPending(t, l, true))
+        tunnelFailLine(t, l);
+    else
+        hpcClose(t, l);
 }

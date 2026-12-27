@@ -195,7 +195,7 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             else if (! startCandidate(t, l, getHRTimeUs()))
             {
                 lineReuseBuffer(l, buf);
-                streamfragmenterCloseLine(t, l);
+                tunnelFailLine(t, l);
                 return;
             }
         }
@@ -204,14 +204,14 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (! feedCandidate(t, l, buf))
             {
                 lineReuseBuffer(l, buf);
-                streamfragmenterCloseLine(t, l);
+                tunnelFailLine(t, l);
                 return;
             }
             if (ls->protocol == kStreamFragmenterCollecting && ! streamfragmenterArmAssemblyTimer(t, l))
             {
                 lineReuseBuffer(l, buf);
                 LOGW("StreamFragmenter: assembly timer admission refused; closing line");
-                streamfragmenterCloseLine(t, l);
+                tunnelFailLine(t, l);
                 return;
             }
             if (sbufGetLength(buf) == 0)
@@ -219,7 +219,7 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             else if (! streamfragmenterEnqueue(t, l, buf, 0, kStreamFragmenterJobOrdinary))
             {
                 lineReuseBuffer(l, buf);
-                streamfragmenterCloseLine(t, l);
+                tunnelFailLine(t, l);
                 return;
             }
             streamfragmenterDrain(t, l);
@@ -234,8 +234,7 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est &&
-        ! tunnelFeedbackPending(&ls->handoff) && ! wloopDeferPending(&ls->wake) &&
-        tunnelNeighborPayloadFits(t, l, true, buf))
+        ! tunnelFeedbackPending(&ls->handoff) && ! wloopDeferPending(&ls->wake) && ! ls->next_paused)
     {
         tunnelNextUpstreamPayload(t, l, buf);
         streamfragmenterTryTransparent(t, l);
@@ -244,7 +243,7 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (! streamfragmenterEnqueue(t, l, buf, cuts, kStreamFragmenterJobOrdinary))
     {
         lineReuseBuffer(l, buf);
-        streamfragmenterCloseLine(t, l);
+        tunnelFailLine(t, l);
         return;
     }
     streamfragmenterDrain(t, l);

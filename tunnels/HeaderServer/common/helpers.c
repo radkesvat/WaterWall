@@ -77,5 +77,5 @@ void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first)
         (addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) & kAddressContextTransportUdp) != 0;
     nextinitgateOpen(&ls->gate, t, l, first);
     if (! rewrite_datagrams)
-        tunnelMakeTransparent(t, l, headerserverLinestateDestroy);
+        tunnelMakeTransparent(t, l);
 }

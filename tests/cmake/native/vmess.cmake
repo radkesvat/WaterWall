@@ -33,7 +33,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessServer)
     "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/vmess/vmess_runtime_test.c"
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(vmess_runtime_test VmessServer)
-  target_link_options(vmess_runtime_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=gettimeofday"
+  target_link_options(vmess_runtime_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=gettimeofday" "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=vmessAuthIdCheck" "-Wl,--wrap=wloopPostEvent")
   target_link_libraries(vmess_runtime_test PRIVATE ww)
   add_waterwall_unit_test(waterwall.vmess_runtime_unit vmess_runtime_test
@@ -60,7 +60,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessClient)
     waterwall_line_failure_test_use_tunnel(${target} VmessClient)
     target_link_options(${target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
     if(kind STREQUAL "runtime")
-      target_link_options(${target} PRIVATE "-Wl,--wrap=wtimerReset")
+      target_link_options(${target} PRIVATE "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
     endif()
     target_link_libraries(${target} PRIVATE ww VmessCommon)
     add_waterwall_unit_test(waterwall.vmess_client_${kind}_unit ${target}

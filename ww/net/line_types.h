@@ -3,6 +3,7 @@
 /* Shared line layout for inline line accessors and tunnel dispatch. */
 
 #include "address_context.h"
+#include "buffer_budget.h"
 #include "chain.h"
 #include "generic_pool.h"
 #include "objects/user_handle.h"
@@ -14,9 +15,27 @@ typedef atomic_u32_t line_allocation_refs_t;
 
 enum
 {
-    kLineMaxUsers = 4,
-    kLineMarkSize = 16
+    kLineMaxUsers   = 4,
+    kLineMarkSize   = 16,
+    kLineQueueLimit = 8U << 20
 };
+
+/* A direction owns its cost, even when both directions or several lines
+ * share an allowance. A queued event never caches a budget pointer. */
+typedef struct line_direction_s
+{
+    buffer_budget_t                       *budget;
+    tunnel_t                              *owner;
+    const struct tunnel_budget_observer_s *observer;
+    size_t                                 ceiling;
+    buffer_budget_cost_t                   queued;
+    size_t                                 payloads;
+    size_t                                 parked;
+    uint64_t                               attempts;
+    tunnel_t                              *finish_owner; // Observed sender, then the latest receiver of its Finish.
+    void (*finish_settle)(void *context, bool delivered);
+    void *finish_context;
+} line_direction_t;
 
 typedef struct line_mark_s
 {
@@ -83,8 +102,8 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     line_allocation_refs_t allocation_refs;    // Atomic references keeping this allocation out of the pool.
     wid_t                  wid;                // Worker ID fixed when this line was created.
     uint8_t                is_packet_line : 1; // Set for the chain's reusable packet line on this worker.
-    uint8_t                aborting : 1;       // Overflow or worker shutdown stopped new work on this line.
-    uint8_t                has_decision : 1;   // The first ordered decision is waiting for feedback or ready to run.
+    uint8_t                aborting : 1;       // Forced cleanup has stopped new work on this line.
+    uint8_t                servicing : 1;      // The worker has removed this line for one turn.
     uint16_t               lifetime_holds;     // Running operations plus the initial hold on raw or packet lines.
     uint16_t               participant_count;  // Attached normal slots, including transparent relays.
     uint16_t               slot_count;         // Full indexed chain, even for a line using only one branch.
@@ -100,19 +119,25 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint8_t has_mark : 1;                        // A routing mark was assigned, even if all its bytes are zero.
 
     // Dispatch follows the same path through final cleanup, even after the creator retires.
-    tunnel_t              *creator;                 // Tunnel that opened this line. NULL on raw and packet lines.
-    tunnel_t              *pending_init;            // Sole normal receiver reserved until its Init leaves the FIFO.
-    struct tunnel_route_s *selected_route;          // Branch or merge choices. NULL for the usual next/prev path.
-    size_t                 backlog_count;           // All queued entries, including parked input, share one reference.
-    size_t                 runnable_event_count;    // Queued deliveries and cleanup, excluding blocked input.
-    size_t                 runnable_upstream_count; // Queued upstream events that must precede upstream Finish.
+    tunnel_t                 *creator;              // Tunnel that opened this line. NULL on raw and packet lines.
+    tunnel_t                 *pending_init;         // Sole fresh successor awaiting ordered Init.
+    struct tunnel_route_s    *selected_route;       // Branch or merge choices. NULL for the usual next/prev path.
+    size_t                    backlog_count;        // All queued entries, including parked input, share one reference.
+    size_t                    runnable_event_count; // Queued deliveries and cleanup, excluding blocked input.
+    struct list_node          dispatch_link;        // At most one worker queue per line.
+    struct list_head         *dispatch_queue;       // Runnable, parked, pending Abort or NULL while unlinked.
+    struct list_head          events;               // All queued events, in submission order.
+    struct list_head          ready_receivers;      // Normal slots ordered by their earliest eligible event.
+    struct list_head          actions;              // Pressure withdrawal and competing closes.
+    uint64_t                  next_sequence;
+    uint64_t                  close_deadline_ms;
+    struct local_idle_item_s *close_item;
+    unsigned                  blocked_inputs;
+    buffer_budget_t           default_budget;
+    line_direction_t          directions[2];
 
-    struct buffer_budget_s        *payload_budgets;     // Two directional budgets while normal Payload is queued.
-    struct line_s                 *dispatch_abort_next; // Next line in the worker's circular queue for forced cleanup.
-
-    generic_pool_t **pools;             // Per-worker pools for returning this allocation after final release.
-    struct list_head later_decisions;   // Ordered decisions waiting behind the first one.
-    struct list_head feedback_waiters;  // Waiters for this backlog, including those from other lines.
+    generic_pool_t **pools;            // Per-worker pools for returning this allocation after final release.
+    struct list_head feedback_waiters; // Continuations blocked here, including producers on other lines.
 
     routing_context_t routing_context;           // Source, destination, transport and ports for this flow or packet.
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.

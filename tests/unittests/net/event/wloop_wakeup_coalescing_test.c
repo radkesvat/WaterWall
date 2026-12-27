@@ -200,6 +200,13 @@ static void testDescriptorConfigurationAndCoalescing(env_t *env)
     postEvent(runner.loop, NULL, NULL, 0);
 
     require(runner.loop->eventfds[0] >= 0 && runner.loop->eventfds[1] >= 0, "wake descriptors were not created");
+    require(wloopPrepareWakeup(runner.loop), "wake descriptor registration failed");
+    wio_t *reader = wioGet(runner.loop, runner.loop->eventfds[0]);
+#ifdef WLOOP_TEST_PIPE_BACKEND
+    require(reader != NULL && wioGetType(reader) == WIO_TYPE_FILE, "pipe assigned socket read semantics");
+#else
+    require(reader != NULL && wioGetType(reader) == WIO_TYPE_TCP, "socketpair assigned file read semantics");
+#endif
     for (size_t i = 0; i < 2; ++i)
     {
         int status_flags = fcntl(runner.loop->eventfds[i], F_GETFL, 0);

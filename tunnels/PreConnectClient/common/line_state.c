@@ -5,9 +5,15 @@ void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconne
     *ls = (preconnectclient_lstate_t) {.spare = spare};
 }
 
-void preconnectclientLinestateDestroy(tunnel_t *t, line_t *l)
+void preconnectclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     preconnectclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->spare == NULL);
+    discard                    reason;
+    if (ls->spare != NULL)
+    {
+        const bool carrier = ls->spare->carrier == l;
+        preconnectclientCloseSpare(ls->spare,
+                                   carrier ? kPreConnectClientCloseFromNext : kPreConnectClientCloseFromPrev);
+    }
     lineZeroState(ls, sizeof(*ls));
 }

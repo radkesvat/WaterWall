@@ -14,6 +14,7 @@
 #include "EnetServer/interface.h"
 
 #include "enet_runtime.h"
+#include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 
 enum
@@ -45,6 +46,7 @@ typedef struct fixture_s
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
     unsigned        payload_calls[2];
+    unsigned        reblock_after[2];
     bool            wire_read_paused[2];
     bool            pulse_on_wire_write[2];
     bool            finish_on_wire_write[2], finished_during_write[2];
@@ -90,6 +92,13 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
     }
     active->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
+    if (active->payload_calls[direction] == active->reblock_after[direction])
+    {
+        if (direction)
+            tunnelBlockDownstreamPayload(active->source, line);
+        else
+            tunnelBlockUpstreamPayload(active->service, line);
+    }
 }
 
 /* Fixture source: the owner of the application line. */
@@ -124,9 +133,9 @@ static void appPause(tunnel_t *t, line_t *line)
 
 static void appResume(tunnel_t *t, line_t *line)
 {
-    discard t;
-    discard line;
-    active->app_resumes += 1;
+    // A pressure withdrawal from a sealed edge cannot resume production.
+    if (tunnelCanSend(t, line, true))
+        active->app_resumes += 1;
 }
 
 /* Fixture wire: stands where UdpConnector and UdpListener would be. */
@@ -243,7 +252,7 @@ static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned dire
     active->finished_during_write[direction] = true;
     enetRequire(active->received[1U - direction] == 0, "the fixture reached the wire after delivering the tail");
     lineReuseBuffer(line, packet);
-    tunnelCloseFrom(t, line, NULL);
+    tunnelCloseFrom(t, line);
     enetRequire(! lineCanStartWork(line, t), "wire still accepts work after local closure");
 }
 
@@ -469,12 +478,12 @@ static void teardown(void)
     active->server->onWorkerQuiesce(active->server, 0, context);
     if (active->app != NULL && lineIsAlive(active->app))
     {
-        tunnelCloseFrom(active->source, active->app, NULL);
+        tunnelCloseFrom(active->source, active->app);
         enetRequire(! lineIsAlive(active->app), "owner close did not retire both participants");
     }
     if (active->carrier != NULL && lineIsAlive(active->carrier))
     {
-        tunnelCloseFrom(active->wire, active->carrier, NULL);
+        tunnelCloseFrom(active->wire, active->carrier);
         enetRequire(! lineIsAlive(active->carrier), "owner close did not retire both participants");
     }
     active->client->onWorkerStop(active->client, 0, context);
@@ -583,7 +592,7 @@ static void caseRepeatedEst(void)
 static void refuseService(tunnel_t *service, line_t *line)
 {
     serviceInit(service, line);
-    tunnelCloseFrom(service, line, NULL);
+    tunnelCloseFrom(service, line);
     enetRequire(! lineCanStartWork(line, service), "refused service still admits input");
 }
 
@@ -599,6 +608,14 @@ static void caseServiceInitRefusal(void)
     enetRequire(fixture.carrier_ests == 0 && fixture.service_finishes == 0 && fixture.app_finishes == 1,
                 "service refusal published readiness, reflected Finish or stranded the application");
     teardown();
+}
+
+static void finishApplication(unsigned direction)
+{
+    line_t   *application = direction ? active->service_line : active->app;
+    tunnel_t *owner       = direction ? active->service : active->source;
+    tunnelCloseFrom(owner, application);
+    enetRequire(! lineCanStartWork(application, owner), "owner still accepts new work after close");
 }
 
 static void caseFinishWithReadHold(void)
@@ -621,14 +638,7 @@ static void caseFinishWithReadHold(void)
         fixture.hold_wire = true;
         sendBytes(side, 5U * kChunk);
         fixture.hold_wire = false;
-        if (side == 0)
-        {
-            tunnelCloseFrom(fixture.source, fixture.app, NULL);
-        }
-        else
-        {
-            tunnelCloseFrom(fixture.service, fixture.service_line, NULL);
-        }
+        finishApplication(side);
         enetRequire(fixture.wire_resumes[side] == 1, "application Finish stranded its carrier read hold");
         enetRequire(pumpUntil(500, allFinished), "the healthy peer did not complete the graceful close");
         enetRequire(fixture.received_at_finish[side] == fixture.sent[side],
@@ -646,7 +656,7 @@ static void caseApplicationFinish(void)
         sendBytes(0, kChunk);
     }
     /* The application detaches. Its carrier retains already accepted bytes until acknowledged. */
-    tunnelCloseFrom(fixture.source, fixture.app, NULL);
+    tunnelCloseFrom(fixture.source, fixture.app);
     enetRequire(! lineIsAlive(fixture.app), "owner close did not retire both participants");
 
     enetRequire(pumpUntil(3000, allFinished), "the close did not retire every line");
@@ -667,7 +677,7 @@ static void caseServiceFinish(void)
         sendBytes(1, kChunk);
     }
     /* Outside dispatch, close drains this unblocked service line at the boundary. */
-    tunnelCloseFrom(fixture.service, fixture.service_line, NULL);
+    tunnelCloseFrom(fixture.service, fixture.service_line);
     enetRequire(! lineIsAlive(fixture.service_line), "the server kept its owned service line alive after Finish");
     enetRequire(pumpUntil(3000, appFinished), "the application was not finished after the peer closed");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received[1], 4 * (size_t) kChunk, "bytes sent before Finish were lost");
@@ -682,14 +692,14 @@ static void caseCarrierFinish(void)
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     /* The UDP owner finishes the borrowed carrier: the server aborts at once and reflects nothing. */
-    tunnelCloseFrom(fixture.wire, fixture.carrier, NULL);
+    tunnelCloseFrom(fixture.wire, fixture.carrier);
     enetRequire(! lineIsAlive(fixture.carrier), "owner close did not retire both participants");
     enetRequire(fixture.service_finishes == 1 && ! lineIsAlive(fixture.service_line),
                 "the service line was not finished and destroyed with its carrier");
     enetRequire(fixture.carrier_finishes == 0, "Finish was reflected to the carrier's owner");
 
     /* The other wire slot now closes the independent client transport. */
-    tunnelCloseFrom(fixture.wire, fixture.transport, NULL);
+    tunnelCloseFrom(fixture.wire, fixture.transport);
     enetRequire(! lineIsAlive(fixture.transport), "the client kept its owned carrier alive after Finish");
     enetRequire(fixture.app_finishes == 1, "the application was not finished with its carrier");
     enetRequire(fixture.transport_finishes == 0, "Finish was reflected to the carrier's neighbour");
@@ -735,6 +745,215 @@ static void caseCarrierFinishDuringWrite(void)
     }
 }
 
+static void caseCarrierFinishWithQueuedInput(void)
+{
+    static fixture_t fixture;
+    enum
+    {
+        kSilentBlock,
+        kPauseReader,
+        kResumeBeforeFinish,
+        kTrailingWrite,
+        kExpireDrain,
+        kCancelReader
+    };
+    for (unsigned action = kSilentBlock; action <= kCancelReader; ++action)
+        for (unsigned direction = 0; direction < 2; ++direction)
+        {
+            openPair(&fixture, kDefaultSettings);
+            line_t   *application = direction ? fixture.app : fixture.service_line;
+            line_t   *carrier     = direction ? fixture.transport : fixture.carrier;
+            tunnel_t *reader      = direction ? fixture.source : fixture.service;
+            (direction ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(reader, application);
+
+            /* The first message parks in WW, the second is staged by ENet
+             * and the third waits in the session as an admitted datagram. */
+            fixture.hold_wire = true;
+            for (unsigned i = 0; i < 3; ++i)
+                sendBytes(direction, 47);
+            enetRequire(fixture.count_packets == 3, "the fixture did not capture three separate messages");
+            fixture.hold_wire = false;
+            flushWire();
+            enetRequire(lineQueuedCost(application, ! direction).bytes == 47 && ! fixture.received[direction],
+                        "the first message did not park alone at the reader");
+
+            buffer_budget_t budget;
+            if (action == kPauseReader)
+            {
+                /* Only one handoff fits, including after the reader resumes. */
+                bufferbudgetInit(&budget, (buffer_budget_cost_t) {.bytes = 47, .charge = SIZE_MAX});
+                enetRequire(lineTryRebindBudget(reader, application, ! direction, &budget, SIZE_MAX),
+                            "could not limit the application to one message");
+                (direction ? tunnelNextUpstreamPause : tunnelPrevDownstreamPause)(reader, application);
+            }
+            if (action == kResumeBeforeFinish)
+            {
+                (direction ? tunnelNextUpstreamPause : tunnelPrevDownstreamPause)(reader, application);
+                (direction ? tunnelNextUpstreamResume : tunnelPrevDownstreamResume)(reader, application);
+                enetRequire(! fixture.wire_resumes[! direction], "Resume overtook the parked write");
+            }
+            if (action == kTrailingWrite)
+            {
+                /* This write queues behind the third datagram. Once WW owns
+                 * that message, the obsolete write must not hold the carrier. */
+                sendBytes(! direction, 1);
+                fixture.reblock_after[direction] = 2;
+            }
+            tunnelCloseFrom(fixture.wire, carrier);
+            enetRequire(lineCanStartWork(application, reader) && ! fixture.received[direction],
+                        "carrier Finish bypassed or canceled the blocked reader");
+            if (action == kCancelReader)
+                tunnelFailLine(reader, application);
+            else if (action == kExpireDrain)
+            {
+                clock_us = carrier->close_deadline_ms * 1000;
+                (direction ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(reader, application);
+            }
+            else
+                (direction ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(reader, application);
+            if (action == kPauseReader)
+            {
+                enetRequire(fixture.received[direction] == 47 && lineCanStartWork(application, reader),
+                            "releasing the gate did not preserve the independent Pause");
+                (direction ? tunnelNextUpstreamResume : tunnelPrevDownstreamResume)(reader, application);
+                bufferbudgetAssertEmpty(&budget);
+            }
+            if (action == kTrailingWrite)
+            {
+                enetRequire(fixture.received[direction] == 94 && lineQueuedCost(application, ! direction).bytes == 47,
+                            "the reader did not reblock the last handoff");
+                enetRequire(! lineIsAlive(carrier) && ! fixture.received[! direction],
+                            "the obsolete write kept the carrier alive or reached its peer");
+                (direction ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(reader, application);
+            }
+            enetRequire(! lineIsAlive(carrier) && ! lineIsAlive(application) && ! fixture.wire_resumes[! direction] &&
+                            ! fixture.carrier_finishes && ! fixture.transport_finishes,
+                        "the receive drain survived or reflected a callback to the departed carrier");
+            if (action == kExpireDrain)
+                enetRequire(carrier->aborting && application->aborting && fixture.received[direction] <= 47 &&
+                                ! fixture.app_finishes && ! fixture.service_finishes,
+                            "an expired drain released a private reply");
+            else if (action == kCancelReader)
+                enetRequire(application->aborting && ! fixture.received[direction] && ! fixture.app_finishes &&
+                                ! fixture.service_finishes,
+                            "a canceled reader received data or Finish");
+            else
+                enetRequire(! application->aborting && fixture.received_at_finish[direction] == 141 &&
+                                fixture.app_finishes == direction && fixture.service_finishes == 1U - direction,
+                            "carrier Finish lost an admitted message or did not finish its reader exactly once");
+            teardown();
+        }
+}
+
+static void closeReaderAndAbortCarrier(void *userdata)
+{
+    const unsigned direction = *(const unsigned *) userdata;
+    line_t        *reader    = direction ? active->app : active->service_line;
+    tunnel_t      *node      = direction ? active->client : active->server;
+    /* Withdrawing Pause queues Finish. Abort can reach the session
+     * while its application slot is attached but the reader is gone. */
+    finishApplication(1U - direction);
+    enetRequire(lineCanStartWork(reader, node) && ! tunnelOutputOpen(node, reader, ! direction),
+                "expected the reader to leave before Finish reached the session");
+    tunnelFailLine(active->wire, direction ? active->transport : active->carrier);
+}
+
+typedef enum
+{
+    kCarrierFinish,
+    kCarrierEOF,
+    kCarrierAbort,
+    kReaderClosesFirst
+} carrier_loss_t;
+
+static void releaseCarrierWrite(void *userdata)
+{
+    const unsigned direction = *(const unsigned *) userdata;
+    (direction ? tunnelUnblockUpstreamPayload
+               : tunnelUnblockDownstreamPayload)(active->wire, direction ? active->transport : active->carrier);
+}
+
+static void checkPausedCarrierLoss(carrier_loss_t ending)
+{
+    static fixture_t fixture;
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        openPair(&fixture, kDefaultSettings);
+        fixture.hold_wire = true;
+        sendBytes(direction, 47);
+        enetRequire(fixture.count_packets == 1 && fixture.queue[0].direction == direction,
+                    "the fixture did not capture the required datagram");
+        sbuf_t *packet = fixture.queue[--fixture.count_packets].buffer;
+        line_t *carrier = direction ? fixture.transport : fixture.carrier;
+        if (ending == kCarrierEOF)
+            (direction ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(fixture.wire, carrier);
+        // Deliver an already received datagram after the consumer imposed pressure.
+        if (direction)
+        {
+            tunnelNextUpstreamPause(fixture.source, fixture.app);
+            tunnelPrevDownstreamPayload(fixture.wire, fixture.transport, packet);
+        }
+        else
+        {
+            tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
+            tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, packet);
+        }
+        line_t *application = direction ? fixture.app : fixture.service_line;
+        if (ending == kReaderClosesFirst)
+        {
+            wloop_deferred_t wake = {0};
+            enetRequire(wloopDefer(getWorkerLoop(0), &wake, closeReaderAndAbortCarrier, &direction),
+                        "could not schedule simultaneous closes");
+            discard wloopProcessEvents(getWorkerLoop(0), 0);
+            enetRequire(! wloopDeferPending(&wake), "simultaneous closes did not run");
+        }
+        else if (ending == kCarrierAbort)
+            tunnelFailLine(fixture.wire, carrier);
+        else if (ending == kCarrierEOF)
+        {
+            // The carrier stops reading while its writer still owes the ACK.
+            // Application Resume must survive the wait for carrier Finish.
+            tunnel_drain_t write = {0};
+            enetRequire(tunnelReceiverPayloadPending(fixture.wire, carrier, direction) &&
+                            tunnelRetainDrain(fixture.wire, carrier, &write),
+                        "expected a parked ACK");
+            tunnelCloseAfterInput(fixture.wire, carrier, direction);
+            (direction ? tunnelNextUpstreamResume
+                       : tunnelPrevDownstreamResume)(direction ? fixture.source : fixture.service, application);
+            enetRequire(tunnelRunDrain(&write, releaseCarrierWrite, &direction), "lost carrier write wake");
+        }
+        else
+        {
+            tunnelCloseFrom(fixture.wire, carrier);
+            tunnel_t *reader = direction ? fixture.source : fixture.service;
+            enetRequire(lineCanStartWork(application, reader) && ! fixture.received[direction],
+                        "ordinary carrier Finish failed to wait for the paused reader");
+            (direction ? tunnelNextUpstreamResume : tunnelPrevDownstreamResume)(reader, application);
+        }
+        const bool orderly = ending == kCarrierFinish || ending == kCarrierEOF;
+        enetRequire(! lineIsAlive(carrier) && carrier->aborting != orderly,
+                    "the carrier closed through the wrong path");
+        enetRequire(! lineIsAlive(application) && application->aborting == (ending == kCarrierAbort),
+                    "carrier loss must fail only a reader still owed the retained bytes");
+        if (orderly)
+            enetRequire(fixture.received_at_finish[direction] == 47 && fixture.app_finishes == direction &&
+                            fixture.service_finishes == 1U - direction && ! fixture.wire_resumes[! direction],
+                        "Resume lost the held message or restarted the departed carrier");
+        else
+            enetRequire(! fixture.received[direction] && ! fixture.app_finishes && ! fixture.service_finishes,
+                        "forced carrier cleanup delivered data or Finish");
+        teardown();
+    }
+}
+
+static void casePausedCarrierLoss(void)
+{
+    checkPausedCarrierLoss(kCarrierFinish);
+    checkPausedCarrierLoss(kCarrierEOF);
+    checkPausedCarrierLoss(kCarrierAbort);
+    checkPausedCarrierLoss(kReaderClosesFirst);
+}
+
 static void casePressure(void)
 {
     static fixture_t fixture;
@@ -766,6 +985,9 @@ static void casePressure(void)
     enetRequire(fixture.app_pauses == 2, "the local send hold did not pause the application");
     tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
     enetRequire(fixture.app_pauses == 2, "a second reason paused the application again");
+    sendBytes(0, 37);
+    enetRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true),
+                "a later write entered the session during native pressure");
     /* Acknowledgements clear the local hold, but the carrier is still paused. */
     fixture.hold_wire = false;
     enetRequire(pumpUntil(3000, transferDone), "held bytes were not delivered");
@@ -785,6 +1007,27 @@ static void submitBurst(unsigned direction)
         sendBytes(direction, write_size);
     enetRequire((direction ? active->service_pauses : active->app_pauses) == 0,
                 "flow control interrupted the active producer");
+}
+
+static void caseLinkedTimerExpiry(void)
+{
+    static fixture_t fixture;
+    openPair(&fixture, kDefaultSettings);
+    fixture.hold_wire = true;
+    sendBytes(0, 5U * kChunk);
+    sendBytes(0, 37);
+    const uint32_t previous      = GSTATE.line_close_timeout_ms;
+    GSTATE.line_close_timeout_ms = 25;
+    finishApplication(0);
+    GSTATE.line_close_timeout_ms = previous;
+    enetRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true) && fixture.count_packets != 0,
+                "expected an in-flight batch with the final write behind the ENet send gate");
+    const size_t packets = fixture.count_packets;
+    advance(25);
+    enetRequire(! lineIsAlive(fixture.app) && fixture.app->aborting && ! lineIsAlive(fixture.transport) &&
+                    fixture.count_packets == packets,
+                "ENet service timer continued an expired application");
+    teardown();
 }
 
 static void caseSendThreshold(void)
@@ -930,30 +1173,6 @@ static void caseAdmissionDeadline(void)
     teardown();
 }
 
-static void caseWorkerStop(void)
-{
-    static fixture_t fixture;
-    openPair(&fixture, kDefaultSettings);
-    fixture.hold_wire = true;
-    sendBytes(0, kChunk);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    fixture.client->onQuiesceRequest(fixture.client, context);
-    fixture.server->onQuiesceRequest(fixture.server, context);
-    fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-    fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-    enetRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "worker quiescence left a session timer attached");
-    fixture.client->onWorkerStop(fixture.client, 0, context);
-    fixture.server->onWorkerStop(fixture.server, 0, context);
-    /* Shutdown does not wait for a drain: every owned line is dead and every owner was told. */
-    enetRequire(! lineIsAlive(fixture.transport) && ! lineIsAlive(fixture.service_line),
-                "an owned line survived worker stop");
-    enetRequire(fixture.app_finishes == 1 && fixture.carrier_finishes == 1,
-                "a borrowed line's owner was not told at worker stop");
-    enetRequire(fixture.transport_finishes == 1 && fixture.service_finishes == 1,
-                "an owned line's neighbour was not told at worker stop");
-    teardown();
-}
-
 static void caseIgnoredInputKeepsServiceDeadline(void)
 {
     static fixture_t fixture;
@@ -1008,7 +1227,8 @@ static void caseWorkerStopDuringHandshake(void)
     fixture.server->onQuiesceRequest(fixture.server, context);
     fixture.client->onWorkerQuiesce(fixture.client, 0, context);
     fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-    enetRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "worker quiescence left a handshake timer attached");
+    enetRequire(twfComponentTimers(getWorkerLoop(0)) == timers_at_start,
+                "worker quiescence left a handshake timer attached");
     fixture.client->onWorkerStop(fixture.client, 0, context);
     fixture.server->onWorkerStop(fixture.server, 0, context);
     enetRequire(! lineIsAlive(fixture.transport) && fixture.transport_finishes == 1,
@@ -1056,12 +1276,15 @@ int main(void)
     for (int runtime = 0; runtime < 2; ++runtime)
     {
         enetRuntimeStart();
-        timers_at_start = wloopNTimers(getWorkerLoop(0));
+        timers_at_start = twfComponentTimers(getWorkerLoop(0));
         TEST_RUN_CASE(caseIncompatibleOffers);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
+        TEST_RUN_CASE(caseFinishBehindSendGate);
+        TEST_RUN_CASE(caseLinkedTimerExpiry);
         TEST_RUN_CASE(caseParkedCarrier);
         TEST_RUN_CASE(caseParkedService);
+        TEST_RUN_CASE(caseTerminalHandoff);
         TEST_RUN_CASE(caseTransferAndOwnership);
         TEST_RUN_CASE(caseRepeatedEst);
         TEST_RUN_CASE(caseServiceInitRefusal);
@@ -1070,6 +1293,8 @@ int main(void)
         TEST_RUN_CASE(caseServiceFinish);
         TEST_RUN_CASE(caseCarrierFinish);
         TEST_RUN_CASE(caseCarrierFinishDuringWrite);
+        TEST_RUN_CASE(caseCarrierFinishWithQueuedInput);
+        TEST_RUN_CASE(casePausedCarrierLoss);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
         TEST_RUN_CASE(caseRecoveredBurst);
@@ -1077,11 +1302,11 @@ int main(void)
         TEST_RUN_CASE(caseSendThreshold);
         TEST_RUN_CASE(caseStartupPressure);
         TEST_RUN_CASE(casePressureDuringPayload);
-        TEST_RUN_CASE(caseWorkerStop);
         TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseIgnoredInputKeepsServiceDeadline);
         TEST_RUN_CASE(caseConstructorErrors);
-        enetRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "a session timer survived the fixtures");
+        TEST_RUN_CASE(caseWorkerQuiescesBeforePortClosure);
+        enetRequire(twfComponentTimers(getWorkerLoop(0)) == 0, "a timer survived worker drain");
         enetRuntimeStop();
     }
     return 0;

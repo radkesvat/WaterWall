@@ -11,36 +11,40 @@ void muxMemoryBudgetInit(mux_memory_budget_t *budget, uint64_t limit, uint32_t r
     atomicLogRateLimiterInitialize(&budget->refusal_log);
 }
 
-bool muxMemoryReserveParent(mux_memory_budget_t *budget, const node_t *node)
+bool muxMemoryAcquire(mux_memory_budget_t *budget, uint64_t charge)
 {
-    if (! budget->limit)
+    if (! budget->limit || ! charge)
         return true;
-
-    // The counter grants capacity only. No worker publishes a parent to another worker.
+    // The counter only grants capacity. No protocol state crosses workers.
     uint64_t used = atomicLoadU64Relaxed(&budget->used);
     do
     {
-        if (used > budget->limit - budget->parent_charge)
-        {
-            if (atomicLogRateLimiterShouldLog(&budget->refusal_log, 5000))
-                LOGW("Mux: no room for another parent (node=%s memory-budget=%llu reserved=%llu per-parent=%llu)",
-                     muxNodeLabel(node),
-                     (unsigned long long) budget->limit,
-                     (unsigned long long) used,
-                     (unsigned long long) budget->parent_charge);
+        if (used > budget->limit || charge > budget->limit - used)
             return false;
-        }
     } while (! atomicCompareExchangeWeakU64Explicit(
-        &budget->used, &used, used + budget->parent_charge, memory_order_relaxed, memory_order_relaxed));
+        &budget->used, &used, used + charge, memory_order_relaxed, memory_order_relaxed));
     return true;
+}
+
+bool muxMemoryReserveParent(mux_memory_budget_t *budget, const node_t *node)
+{
+    if (muxMemoryAcquire(budget, budget->parent_charge))
+        return true;
+    if (atomicLogRateLimiterShouldLog(&budget->refusal_log, 5000))
+        LOGW("Mux: no room for another parent (node=%s memory-budget=%llu reserved=%llu per-parent=%llu)",
+             muxNodeLabel(node),
+             (unsigned long long) budget->limit,
+             (unsigned long long) atomicLoadU64Relaxed(&budget->used),
+             (unsigned long long) budget->parent_charge);
+    return false;
 }
 
 uint64_t muxMemoryInitParent(const mux_memory_budget_t *budget, buffer_budget_t *queues, uint32_t receive_limit,
                              bool credit)
 {
-    // Parent loss can occur inside the parser, before Reactive Mux applies
-    // combined receive pressure. Every attached queue must already fit.
-    const size_t limit = credit || budget->limit ? receive_limit - 1U : SIZE_MAX;
+    // Packed Credit queues keep a strict bound. WW admits an exact fit
+    // against the Reactive receive budget, including carrier assembly.
+    const size_t limit = credit ? receive_limit - 1U : receive_limit ? receive_limit : SIZE_MAX;
     bufferbudgetInit(queues, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = limit});
 
     // Credit staging can outlive the line. Its pump owns the write portion.

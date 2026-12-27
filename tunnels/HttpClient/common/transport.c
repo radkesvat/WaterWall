@@ -75,6 +75,8 @@ bool httpclientSendRawUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t
 
 line_t *httpclientDownstreamTargetLine(httpclient_lstate_t *ls, line_t *fallback)
 {
+    if (ls->prev_finished)
+        return NULL;
     if (ls->line_role == kHttpClientLineCarrier)
         return ls->application_line;
     if (ls->split_role == kHttpClientSplitRoleDownload && ls->split_main_line != NULL)
@@ -103,20 +105,24 @@ bool httpclientForwardDownstreamPayload(tunnel_t *t, line_t *l, httpclient_lstat
 
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    if (ls->line_role == kHttpClientLineCarrier)
+    if (tunnelFinishIsDeferred(t, l) || ! httpclientCloseDrainAllowed(ls) ||
+        (! ls->h2_completed_response_reset && (ls->h2_stream_failed || h2DataPendingBytes(&ls->h2_data) != 0 ||
+                                               bufferqueueGetEntryCount(&ls->pending_up) != 0)))
+        tunnelFailLine(t, l);
+    else if (ls->line_role == kHttpClientLineCarrier)
         httpclientCarrierClose(t, l);
     else if (ls->line == l)
     {
         ls->prev_finished = true;
         ls->next_finished = true;
-        tunnelCloseFrom(t, l, httpclientCleanupLine);
+        tunnelCloseFrom(t, l);
     }
 }
 
 httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     const httpclient_tstate_t *ts = tunnelGetState(t);
-    assert(ls->line_role == kHttpClientLineCarrier);
+    assert(httpclientUsesHttp2(ts));
     /* A yielded opening receive can still find a peer Close, even if the
      * upload queue is empty. It retries after the last accepted slice. */
     if (ls->pending_up_draining || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
@@ -124,8 +130,8 @@ httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t
     if (ls->websocket_close_received)
         return kHttpClientUploadDrained; // Peer Close already discarded the startup queue.
 
-    /* Only the independent carrier can owe startup bytes after its
-     * source has closed. Its HTTP/2 provider owns subsequent pacing. */
+    /* The opening queue can outlive the source. Its HTTP/2 provider
+     * owns subsequent pacing, including the final credit wait. */
     ls->pending_up_draining = true;
     sbuf_t *buf;
     while ((buf = bufferqueuePopFront(&ls->pending_up)) != NULL)

@@ -12,6 +12,7 @@
 
 #include "MuxCommon/credit/wire.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "mux_deadline_clock.h"
 #include "mux_selector_cases.h"
 #include "muxserver_fixture.h"
 
@@ -43,6 +44,8 @@ typedef struct muxserver_admission_fixture_s
     line_t          *parents[kServerTestMaxParents];
     line_t          *service;
     unsigned         init_feedback;
+    unsigned         close_case;
+    unsigned         aborts;
     uint32_t         parent_count;
     uint8_t         *capture;
 } muxserver_admission_fixture_t;
@@ -90,7 +93,7 @@ static void writeFrameHeader(uint8_t *out, uint32_t length, uint8_t flags, mux_c
  * in service Init can only notify the owner on its own line. */
 static void loseParent(tunnel_t *prev, line_t *line)
 {
-    tunnelCloseFrom(prev, line, NULL);
+    tunnelCloseFrom(prev, line);
 }
 
 static void requestParentLoss(muxserver_admission_fixture_t *fixture)
@@ -163,7 +166,7 @@ static void fixtureTeardown(muxserver_admission_fixture_t *fixture)
         }
 
         if (lineIsAlive(parent_l))
-            tunnelCloseFrom(fixture->prev, parent_l, NULL);
+            tunnelCloseFrom(fixture->prev, parent_l);
         twfReleaseObservedLine(parent_l);
         fixture->parents[i] = NULL;
     }
@@ -217,7 +220,7 @@ static void destroyParentOnRejection(tunnel_t *prev, line_t *parent_l, sbuf_t *b
     twfCapture(&fixture->trace, buf);
     lineReuseBuffer(parent_l, buf);
 
-    tunnelCloseFrom(prev, parent_l, NULL);
+    tunnelCloseFrom(prev, parent_l);
 }
 
 static void destroyChildDuringInit(tunnel_t *next, line_t *child_l)
@@ -225,7 +228,7 @@ static void destroyChildDuringInit(tunnel_t *next, line_t *child_l)
     muxserver_admission_fixture_t *fixture = g_server_fixture;
     twfRequire(fixture != NULL && next == fixture->next, "child Init reached the wrong next tunnel");
     ++fixture->trace.next_init;
-    tunnelCloseFrom(next, child_l, NULL);
+    tunnelCloseFrom(next, child_l);
 }
 
 static void destroyParentDuringChildInit(tunnel_t *next, line_t *child_l)
@@ -293,7 +296,7 @@ static void caseAggregateCapAcrossParentsReusesOneReleasedSlot(void)
     muxserver_lstate_t *first_parent_ls = lineGetState(first_parent, fixture.mux);
     line_t             *victim_l        = first_parent_ls->child_next->l;
     lineRef(victim_l);
-    tunnelCloseFrom(fixture.next, victim_l, NULL);
+    tunnelCloseFrom(fixture.next, victim_l);
     twfRequireOwnedLineReclaimed(victim_l, "MuxServer aggregate slot release");
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        2,
@@ -741,40 +744,40 @@ static void caseChildInitCanDestroyParent(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseDuplicatePeerDrainingCidClosesParent(void)
+static void caseClosedCidCannotAffectReuse(void)
 {
-    twfSetCase("MuxServer duplicate Open cannot replace a peer-draining CID");
+    twfSetCase("MuxServer retires a closed CID independently of the old service drain");
     muxserver_admission_fixture_t fixture;
-    fixtureSetup(&fixture, 0);
+    fixtureSetup(&fixture, 128);
     line_t             *parent_l = fixtureCreateParent(&fixture);
     muxserver_tstate_t *ts       = tunnelGetState(fixture.mux);
     sendFrame(&fixture, parent_l, 79, kMuxFlagOpen, 0);
-
-    muxserver_lstate_t *parent_ls = lineGetState(parent_l, fixture.mux);
-    muxserver_lstate_t *child_ls  = muxFindChildByConnectionId(parent_ls, 79);
-    line_t             *child_l   = child_ls->l;
-    child_ls->paused              = true;
+    muxserver_lstate_t *parent = lineGetState(parent_l, fixture.mux);
+    line_t             *old    = muxFindChildByConnectionId(parent, 79)->l;
+    lineRef(old);
+    tunnelBlockUpstreamPayload(fixture.next, old);
+    sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x11);
     sendFrame(&fixture, parent_l, 79, kMuxFlagClose, 0);
-    twfRequire(child_ls->close_state == kMuxChildClosePeerDraining,
-               "the paused peer Close did not enter the draining state");
-    twfRequire(muxFindChildByConnectionId(parent_ls, 79) == child_ls,
-               "the peer-draining CID left the index prematurely");
-
+    sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x22);
+    twfRequire(! muxFindChildByConnectionId(parent, 79) && ! lineTunnelIsAttached(old, fixture.mux) &&
+                   lineQueuedCost(old, true).bytes == 1 && linePayloadParked(old, true),
+               "peer Close kept a CID routable while draining or admitted late Data");
     sendFrame(&fixture, parent_l, 79, kMuxFlagOpen, 0);
-    twfRequireEqualU32(fixture.trace.prev_finish, 1, "duplicate peer-draining Open did not close the parent");
-    twfRequireLineStateZeroed(parent_l, fixture.mux, "duplicate Open retained parent state");
-    twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
-                       1,
-                       "detached draining child released its slot before true destruction");
-
-    lineRef(child_l);
-    tunnelPrevDownstreamResume(fixture.next, child_l);
+    muxserver_lstate_t *fresh = muxFindChildByConnectionId(parent, 79);
+    twfRequire(fresh && fresh->l != old && atomicLoadRelaxed(&ts->live_children_count) == 2,
+               "retired service lost its slot or blocked a new CID generation");
+    sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x33);
+    tunnelPrevDownstreamResume(fixture.next, old);
+    twfRequire(fixture.trace.next_payload == 1 && fixture.capture[0] == 0x33 && ! fixture.trace.next_finish,
+               "stale Resume changed the new service or released an independent gate");
+    tunnelUnblockUpstreamPayload(fixture.next, old);
     muxTestSettle();
-    twfRequire(! lineIsAlive(child_l), "detached Resume did not finalize the owned child");
-    twfRequireOwnedLineReclaimed(child_l, "MuxServer duplicate peer-draining cleanup");
-    twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
-                       0,
-                       "detached final destruction did not release its reservation");
+    twfRequire(! lineIsAlive(old) && fixture.trace.next_payload == 2 && fixture.capture[1] == 0x11 &&
+                   fixture.trace.next_finish == 1 && muxFindChildByConnectionId(parent, 79) == fresh &&
+                   atomicLoadRelaxed(&ts->live_children_count) == 1 && ! fixture.trace.prev_finish &&
+                   ! fixture.trace.prev_payload,
+               "old service retirement disturbed the new generation");
+    twfRequireOwnedLineReclaimed(old, "MuxServer retired CID");
     fixtureTeardown(&fixture);
 }
 
@@ -787,20 +790,23 @@ static unsigned parent_output_resumes;
 
 static void parentOutputInit(tunnel_t *next, line_t *child)
 {
-    discard next;
+    muxserver_lstate_t *state     = lineGetState(child, g_server_fixture->mux);
+    const bool          inherited = state->parent->parent_state->output.sources_throttled;
+    twfRequire(tunnelInputBlocked(g_server_fixture->mux, child, false) == inherited,
+               "MuxServer did not install the current writer gate before service Init");
     parent_output_init_active = true;
     sbuf_t *buf               = bufferpoolGetSmallBuffer(g_server_fixture->env.pool);
     sbufSetLength(buf, 1);
     tunnelPrevDownstreamPayload(next, child, buf);
     if (parent_output_release_in_init)
     {
-        muxserver_lstate_t *state  = lineGetState(child, g_server_fixture->mux);
         tunnelNextUpstreamResume(g_server_fixture->prev, state->parent->l);
-        twfRequire(state->child_flow.source_starting && ! state->child_flow.source_pause_notified,
-                   "starting child was notified during release fanout");
+        twfRequire(parent_output_pauses == inherited && ! parent_output_resumes &&
+                       state->parent->parent_state->output.transport_paused,
+                   "carrier release or producer notification nested into service Init");
     }
     if (parent_output_close_in_init)
-        tunnelCloseFrom(next, child, NULL);
+        tunnelCloseFrom(next, child);
     parent_output_init_active = false;
 }
 
@@ -824,9 +830,19 @@ static void parentOutputResume(tunnel_t *next, line_t *child)
     ++parent_output_resumes;
 }
 
-static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, bool release_in_init, bool aggregate)
+typedef enum
 {
-    twfSetCase("MuxServer parent gate handles output, child close and parent loss during Init completion");
+    kKeepCarrierPaused,
+    kReleaseInInit,
+    kCloseInInit,
+    kLossOnWriterPause,
+    kLossOnInheritedPause
+} startup_action_t;
+
+static void caseParentGateDuringInit(bool aggregate, startup_action_t action)
+{
+    twfSetCase(aggregate ? "MuxServer installs the high-water gate before service Init"
+                         : "MuxServer queues Init output below high water while the carrier is paused");
     muxserver_admission_fixture_t f;
     fixtureSetup(&f, 128);
     muxserver_tstate_t *ts           = tunnelGetState(f.mux);
@@ -841,35 +857,58 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
     parent_output_pauses        = 0;
     parent_output_close_in_init = false;
     parent_output_release_in_init = false;
-    parent_output_loss_in_pause = loss_in_pause;
+    parent_output_loss_in_pause   = action == kLossOnWriterPause;
     lineRef(parent);
     sendFrame(&f, parent, 101, kMuxFlagOpen, 0);
-    if (loss_in_pause)
-        twfRequire(! lineIsAlive(parent), "gate callback failed to close parent");
+    if (action != kLossOnWriterPause)
+    {
+        muxserver_lstate_t *state = lineGetState(parent, f.mux);
+        muxserver_lstate_t *first = muxFindChildByConnectionId(state, 101);
+        twfRequire(first && ! f.trace.prev_payload &&
+                       bufferqueueGetEntryCount(&state->parent_state->output.pending) == 1 &&
+                       tunnelInputBlocked(f.mux, first->l, false) == aggregate && parent_output_pauses == aggregate,
+                   "carrier Pause failed to stop output or applied pressure at the wrong charge");
+        parent_output_close_in_init   = action == kCloseInInit;
+        parent_output_release_in_init = action == kReleaseInInit;
+        parent_output_loss_in_pause   = action == kLossOnInheritedPause;
+        sendFrame(&f, parent, 102, kMuxFlagOpen, 0);
+    }
+    if (action == kLossOnWriterPause || action == kLossOnInheritedPause)
+        twfRequire(! parent_output_loss_in_pause && ! lineIsAlive(parent) &&
+                       parent_output_pauses == (action == kLossOnWriterPause ? 1U : 2U),
+                   "writer or inherited Pause failed to close the parent");
     else
     {
         muxserver_lstate_t *state = lineGetState(parent, f.mux);
-        twfRequire(parent_output_pauses == 1 && state->parent_state->output.sources_throttled == aggregate,
-                   "child that raised gate during Init missed Pause");
-        parent_output_close_in_init = close_in_init;
-        parent_output_release_in_init = release_in_init;
-        sendFrame(&f, parent, 102, kMuxFlagOpen, 0);
-        twfRequire(parent_output_pauses == ((close_in_init || release_in_init) ? 1U : 2U),
-                   "new child missed gate or dead child received Pause");
-        if (release_in_init)
+        // A child inheriting an aggregate gate receives its own Pause
+        // after Init, even if Init asked the carrier to resume.
+        const unsigned expected_pauses = aggregate ? (action == kCloseInInit ? 1U : 2U) : 0U;
+        twfRequire(parent_output_pauses == expected_pauses, "new child missed gate or dead child received Pause");
+        if (action == kReleaseInInit)
         {
             muxserver_lstate_t *second = muxFindChildByConnectionId(state, 102);
             twfRequire(second != NULL && ! second->child_flow.parent_write_paused,
                        "Init completion retained obsolete parent gate");
         }
         else
+        {
             twfRequire(f.trace.prev_payload == 0, "Init output bypassed parent Pause");
-        twfRequire(parent_output_resumes == (release_in_init ? 1U : 0U),
+            muxserver_lstate_t *second = muxFindChildByConnectionId(state, 102);
+            if (aggregate)
+                twfRequire(second && linePayloadParked(second->l, false) &&
+                               lineQueuedCost(second->l, false).bytes == 1 &&
+                               bufferqueueGetEntryCount(&state->parent_state->output.pending) == 1,
+                           "early service write bypassed the inherited gate");
+        }
+        twfRequire(parent_output_resumes == (action == kReleaseInInit ? expected_pauses : 0U),
                    "startup emitted Resume without a delivered Pause");
         tunnelNextUpstreamResume(f.prev, parent);
         muxTestSettle();
         twfRequire(parent_output_resumes == parent_output_pauses, "startup permission callbacks did not balance");
-        twfRequire(bufferqueueGetCharge(&state->parent_state->output.pending) == 0, "Init output remained stranded");
+        twfRequire(bufferqueueGetCharge(&state->parent_state->output.pending) == 0 &&
+                       f.trace.prev_payload_bytes ==
+                           2 * (kMuxFrameLength + 1) + (action == kCloseInInit ? kMuxFrameLength : 0),
+                   "startup did not preserve both service writes and the ordered Finish");
     }
     lineUnref(parent);
     fixtureTeardown(&f);
@@ -914,6 +953,30 @@ static void caseServerFlowControlSettings(void)
 
 #include "muxserver_credit_admission_cases.h"
 
+enum
+{
+    kServicePause,
+    kServiceBlock,
+    kServiceEmptyBlock,
+    kServiceDeferred,
+    kServiceExpired,
+    kServiceLost
+};
+
+static void finishService(tunnel_t *next, line_t *child)
+{
+    twfNextFinish(next, child);
+    if (g_server_fixture->close_case == kServiceDeferred)
+        tunnelDeferFinish(next, child);
+}
+
+static void serviceCleanup(tunnel_t *next, line_t *child, line_cleanup_reason_t reason)
+{
+    discard next;
+    if (child == g_server_fixture->service && reason == kLineCleanupAbort)
+        ++g_server_fixture->aborts;
+}
+
 static void pauseServiceDuringInit(tunnel_t *next, line_t *child)
 {
     twfNextInit(next, child);
@@ -921,6 +984,8 @@ static void pauseServiceDuringInit(tunnel_t *next, line_t *child)
     twfRequire(f->service == NULL, "coalesced Open started its child twice");
     f->service = child;
     lineRef(child);
+    if (f->close_case == kServiceBlock || f->close_case == kServiceExpired || f->close_case == kServiceLost)
+        tunnelBlockUpstreamPayload(next, child);
     for (unsigned i = 0; i < f->init_feedback; ++i)
         tunnelPrevDownstreamEst(next, child);
     tunnelPrevDownstreamPause(next, child);
@@ -932,16 +997,21 @@ static void pauseAfterLastFrame(tunnel_t *next, line_t *child, sbuf_t *buf)
                    memoryCompare(sbufGetRawPtr(buf), "start", 5) == 0,
                "queued first frame changed");
     twfNextPayload(next, child, buf);
+    if (g_server_fixture->close_case == kServiceEmptyBlock || g_server_fixture->close_case == kServiceDeferred)
+        tunnelBlockUpstreamPayload(next, child);
     tunnelPrevDownstreamPause(next, child);
 }
 
-static void caseOpenDataClose(bool credit, unsigned feedback)
+static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_case)
 {
     twfSetCase(credit ? "Credit Mux ordered service startup and close"
                       : "Reactive Mux ordered service startup and close");
     muxserver_admission_fixture_t f;
     fixtureSetup(&f, 256);
     f.init_feedback            = feedback;
+    f.close_case               = close_case;
+    f.next->fnFinishU          = finishService;
+    f.next->onLineCleanup      = serviceCleanup;
     f.next->fnInitU            = pauseServiceDuringInit;
     f.next->fnPayloadU         = pauseAfterLastFrame;
     line_t             *parent = credit ? createCreditParent(&f, 1) : fixtureCreateParent(&f);
@@ -953,17 +1023,44 @@ static void caseOpenDataClose(bool credit, unsigned feedback)
     writeFrameHeader(sbufAppendSpaceInPlace(frames, kMuxFrameLength), 0, kMuxFlagClose, 37);
     tunnelNextUpstreamPayload(f.prev, parent, frames);
     muxTestSettle();
-    twfRequire(f.service && lineIsAlive(f.service) && f.trace.next_init == 1 && f.trace.next_payload == 0 &&
-                   f.trace.next_finish == 0,
-               "Data or Close overtook the Pause from service Init");
-    tunnelPrevDownstreamResume(f.next, f.service);
+    twfRequire(f.service && f.trace.next_init == 1, "coalesced Open failed to initialize the service once");
+    const bool lost = close_case == kServiceLost || close_case == kServiceExpired;
+    if (credit)
+    {
+        twfRequire(lineIsAlive(f.service) && ! f.trace.next_payload && ! f.trace.next_finish,
+                   "Credit Data or Close overtook the Pause from service Init");
+        tunnelPrevDownstreamResume(f.next, f.service);
+        muxTestSettle();
+        twfRequire(lineIsAlive(f.service) && f.trace.next_payload == 1 && ! f.trace.next_finish,
+                   "Credit Close overtook the Pause from the last write");
+        tunnelPrevDownstreamResume(f.next, f.service);
+    }
+    else if (close_case == kServiceBlock || lost)
+    {
+        twfRequire(lineIsAlive(f.service) && ! f.trace.next_payload && ! f.trace.next_finish &&
+                       ! state->children_count && ! lineTunnelIsAttached(f.service, f.mux) &&
+                       linePayloadParked(f.service, true) && lineQueuedCost(f.service, true).bytes == 5 &&
+                       lineQueuedCost(f.service, true).charge == muxChildQueueUsage(state->parent_state).charge &&
+                       f.service->close_deadline_ms,
+                   "queued Init did not protect the blocked first frame and its ordered close");
+        if (close_case == kServiceExpired)
+            muxAdvanceToDeadline(f.service);
+        if (close_case == kServiceLost)
+            tunnelFailLine(f.next, f.service);
+        else
+            tunnelUnblockUpstreamPayload(f.next, f.service);
+    }
+    else if (close_case == kServiceDeferred)
+    {
+        twfRequire(tunnelFinishIsDeferred(f.next, f.service) && f.service->close_deadline_ms &&
+                       f.trace.next_payload == 1 && f.trace.next_finish == 1,
+                   "empty gate withheld Finish or its deadline");
+        tunnelCompleteFinish(f.next, f.service);
+    }
     muxTestSettle();
-    twfRequire(lineIsAlive(f.service) && f.trace.next_payload == 1 && f.trace.next_finish == 0,
-               "peer Close overtook the Pause from the last write");
-    tunnelPrevDownstreamResume(f.next, f.service);
-    muxTestSettle();
-    twfRequire(f.trace.next_payload == 1 && f.trace.next_finish == 1 && ! state->children_count &&
-                   bufferbudgetGetUsage(&state->parent_state->child_queue_budget).charge == 0,
+    twfRequire(f.trace.next_payload == ! lost && f.trace.next_finish == ! lost && f.aborts == lost &&
+                   ! lineIsAlive(f.service) && ! state->children_count &&
+                   muxChildQueueUsage(state->parent_state).charge == 0,
                "peer Close did not settle the service once");
     twfReleaseObservedLine(f.service);
     if (credit)
@@ -973,30 +1070,37 @@ static void caseOpenDataClose(bool credit, unsigned feedback)
     }
     twfRequire(lineCanStartWork(parent, f.mux) && ! f.trace.prev_finish, "service shutdown killed the carrier");
     fixtureTeardown(&f);
+    muxClockUs = 0;
 }
 
 int main(void)
 {
     for (unsigned i = 63; i <= 65; ++i)
     {
-        caseOpenDataClose(false, i);
-        caseOpenDataClose(true, i);
+        for (unsigned scenario = kServicePause; scenario <= kServiceLost; ++scenario)
+            caseOpenDataClose(false, i, scenario);
+        caseOpenDataClose(true, i, kServicePause);
     }
     caseServerFlowControlSettings();
     caseCreditHandshakeOrder();
+    caseCreditIdleReset();
     caseCreditRejectionAndReuse();
     caseCreditReplyAndFinishInInit();
+    caseCreditWriterDeadline(false);
+    caseCreditWriterDeadline(true);
     caseCreditDetachedFirstRequest();
-    caseCreditFinishDuringFirstRequest();
+    caseCreditFinishDuringFirstRequest(false);
+    caseCreditFinishDuringFirstRequest(true);
     caseCreditPeerCloseAfterBlockedHandoff();
     caseCreditWorkerStopsBeforeParent();
-    caseParentGateDuringInit(false, false, false, true);
-    caseParentGateDuringInit(false, false, false, false);
-    caseParentGateDuringInit(false, false, true, true);
-    caseParentGateDuringInit(false, false, true, false);
-    caseParentGateDuringInit(true, false, false, true);
-    caseParentGateDuringInit(false, true, false, true);
-    caseParentGateDuringInit(false, true, false, false);
+    for (unsigned aggregate = 0; aggregate < 2; ++aggregate)
+    {
+        caseParentGateDuringInit(aggregate != 0, kKeepCarrierPaused);
+        caseParentGateDuringInit(aggregate != 0, kReleaseInInit);
+        caseParentGateDuringInit(aggregate != 0, kCloseInInit);
+    }
+    caseParentGateDuringInit(true, kLossOnWriterPause);
+    caseParentGateDuringInit(true, kLossOnInheritedPause);
     caseExactPerParentCapPreservesSiblings();
     caseAggregateCapAcrossParentsReusesOneReleasedSlot();
     caseRejectedOpenRefillIgnoresWallClockChanges();
@@ -1012,7 +1116,7 @@ int main(void)
     caseRejectionCanDestroyParentReentrantly();
     caseChildInitCanDestroyOnlyChild();
     caseChildInitCanDestroyParent();
-    caseDuplicatePeerDrainingCidClosesParent();
+    caseClosedCidCannotAffectReuse();
 
     printf("muxserver_admission_reentrancy_test: all cases passed\n");
     return 0;

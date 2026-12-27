@@ -60,5 +60,5 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     assert(currentThreadOwnsWorker(wid));
     assert(lineGetWID(l) == wid);
 
-    tunnelCloseFrom(t, l, testerclientReleaseStream);
+    tunnelCloseFrom(t, l);
 }
