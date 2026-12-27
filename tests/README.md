@@ -77,6 +77,11 @@ explains required jobs, manual selections and test reports.
 
 ## Find or extend a fixture
 
+- [Configured paths](l4_payload_topology_test.py) runs as `waterwall.configured_paths`
+  with one worker in a private loopback namespace. A TcpListener → Template
+  relays → BlackHole chain must reach worker startup at 256 instances. A
+  257th instance, whether declared or inserted by TcpConnector, must trigger
+  the chain limit. A separate cycle must fail even with a valid chain present.
 - [Native sources](unittests/README.md) map component and runtime checks to
   their owners. [Shared support](support/README.md) supplies opt-in C fixtures,
   Python helpers and shell mechanics.

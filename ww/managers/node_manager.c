@@ -604,56 +604,37 @@ static void buildNodes(node_manager_config_t *cfg)
     }
 }
 
-/**
- * @brief Validate that one node path has valid `next` links and no long cycles.
- *
- * @param start_node Starting node.
- * @param cfg Node manager config.
- */
-static void validateNodeChainPath(node_t *start_node, node_manager_config_t *cfg)
+static void validateConfiguredPaths(node_manager_config_t *cfg)
 {
-    node_t *current_node = start_node;
-    int     path_length  = 0;
-
-    while (current_node->hash_next != 0)
+    const isize_t node_count = map_node_t_size(&cfg->node_map);
+    c_foreach(entry, map_node_t, cfg->node_map)
     {
-        path_length++;
-        node_t *next_node = nodemanagerGetConfigNodeByHash(cfg, current_node->hash_next);
-        if (next_node == NULL)
+        const node_t *node  = entry.ref->second;
+        isize_t       links = 0;
+        while (node->hash_next != 0)
         {
-            LOGF("Node Map Failure: Error in config file!  (path: %s)  (name: %s)",
-                 configPolicyDiagnostic(cfg->config_file->file_path),
-                 configPolicyDiagnostic(cfg->config_file->name));
-            LOGF("Node Map Failure: node \"%s\" could not find it's next node \"%s\"",
-                 configPolicyDiagnostic(current_node->name),
-                 configPolicyDiagnostic(current_node->next));
-            startupFailureRecord(1);
-            return;
-        }
-        current_node = next_node;
-        if (path_length > 200)
-        {
-            LOGF("Node Map Failure: circular reference deteceted");
-            startupFailureRecord(1);
-            return;
-        }
-    }
-}
-
-/**
- * @brief Validate chain path integrity for all nodes in config.
- *
- * @param cfg Node manager config.
- */
-static void pathWalk(node_manager_config_t *cfg)
-{
-    c_foreach(p1, map_node_t, cfg->node_map)
-    {
-        node_t *node = p1.ref->second;
-        validateNodeChainPath(node, cfg);
-        if (UNLIKELY(startupFailurePending()))
-        {
-            return;
+            const node_t *next = nodemanagerGetConfigNodeByHash(cfg, node->hash_next);
+            if (next == NULL)
+            {
+                LOGF("Node Map Failure: Error in config file!  (path: %s)  (name: %s)",
+                     configPolicyDiagnostic(cfg->config_file->file_path),
+                     configPolicyDiagnostic(cfg->config_file->name));
+                LOGF("Node Map Failure: node \"%s\" could not find its next node \"%s\"",
+                     configPolicyDiagnostic(node->name),
+                     configPolicyDiagnostic(node->next));
+                startupFailureRecord(1);
+                return;
+            }
+            // N resolved links visit N + 1 nodes in a frozen map of N nodes, proving a cycle.
+            if (++links == node_count)
+            {
+                LOGF("Node Map Failure: circular reference on link \"%s\" -> \"%s\"",
+                     configPolicyDiagnostic(node->name),
+                     configPolicyDiagnostic(next->name));
+                startupFailureRecord(1);
+                return;
+            }
+            node = next;
         }
     }
 }
@@ -723,16 +704,6 @@ static void validateChainHeadNodes(node_manager_config_t *cfg)
     }
     LOGF("NodeMap: detecetd 0 chainhead nodes");
     startupFailureRecord(1);
-}
-
-/**
- * @brief Run cycle-related validations for current config graph.
- *
- * @param cfg Node manager config.
- */
-static void cycleProcess(node_manager_config_t *cfg)
-{
-    validateChainHeadNodes(cfg);
 }
 
 /**
@@ -1119,12 +1090,12 @@ static void startInstallingConfigFile(node_manager_config_t *cfg)
     {
         return;
     }
-    cycleProcess(cfg);
+    validateChainHeadNodes(cfg);
     if (UNLIKELY(startupFailurePending()))
     {
         return;
     }
-    pathWalk(cfg);
+    validateConfiguredPaths(cfg);
     if (UNLIKELY(startupFailurePending()))
     {
         return;

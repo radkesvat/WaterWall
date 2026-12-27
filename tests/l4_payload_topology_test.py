@@ -83,6 +83,33 @@ def socket_node(name, kind, port, *, next_node=None):
     return node
 
 
+def configured_path_cases(binary):
+    def path(count):
+        nodes = [socket_node("path-input", "TcpListener", 29845, next_node="hop-1")]
+        nodes.extend({"name": f"hop-{i}", "type": "Template", "next": f"hop-{i + 1}"}
+                     for i in range(1, count - 1))
+        nodes.append({"name": f"hop-{count - 1}", "type": "BlackHole", "settings": {"mode": "passive"}})
+        return nodes
+
+    # The configured path has no private helpers. Only assembly enforces the instance limit.
+    limit = ("maximum of 256 nodes per chain",)
+    startup(binary, {"name": "full-chain", "nodes": path(256)})
+    startup(binary, {"name": "oversized-chain", "nodes": path(257)}, error_terms=limit)
+
+    # TcpConnector adds a private resolver even for a numeric destination.
+    nodes = path(256)
+    nodes[-1] = socket_node(nodes[-1]["name"], "TcpConnector", 29846)
+    startup(binary, {"name": "expanded-chain", "nodes": nodes}, error_terms=limit)
+
+    # Validate all declared nodes, including a cycle outside the valid head's path.
+    nodes = path(2) + [{"name": "private-a", "type": "Template", "next": "private-b"},
+                       {"name": "private-b", "type": "Template", "next": "private-a"}]
+    startup(binary, {"name": "cycle", "nodes": nodes}, error_terms=("circular reference",), restricted=True)
+
+    # In a one-node map the first lookup must succeed before it can prove a cycle.
+    startup(binary, {"name": "missing", "nodes": path(2)[:1]}, error_terms=("could not find", "hop-1"))
+
+
 def make_backends(stack_port):
     """Bind both kinds to the same endpoint so any wrong choice is observable."""
     tcp = socket.socket()
@@ -573,6 +600,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda value: str(Path(value).resolve()))
     cases = {
+        "configured-paths": configured_path_cases,
         "dispatch": dispatch_cases,
         "header-stream": header_stream_case,
         "header-direct": header_direct_connector_cases,
