@@ -853,7 +853,10 @@ static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t re
     worker_t                *worker   = dispatchWorker(line);
     tunnel_dispatch_t       *dispatch = &worker->dispatch;
     tunnel_dispatch_frame_t *active   = dispatch->active;
-    if (UNLIKELY(line->is_packet_line || ! line->creator || (active && active->target != self && ! active->cleaning)))
+    // A shared resource can report another line's result inside this frame.
+    // That owner's request waits below. Only its own line's order can break.
+    if (UNLIKELY(line->is_packet_line || ! line->creator ||
+                 (active && active->line == line && active->target != self && ! active->cleaning)))
     {
         LOGF("A tunnel can retire only its own slot on a managed normal line");
         abortProgramNow(1);

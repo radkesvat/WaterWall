@@ -353,6 +353,46 @@ static void caseCrossLine(void)
     path[kD]->fnPauseU   = tunnelDefaultUpstreamPause;
 }
 
+static void completeForeignWork(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard t;
+    twfRecord(&events, '[');
+    lineReuseBuffer(l, buf);
+    // A shared library can report D's result on another line from inside this call.
+    markCleanup(path[kD], other_line);
+    if (request_close)
+        tunnelCloseFrom(path[kD], other_line);
+    else
+        tunnelFailLine(path[kD], other_line);
+    twfRequire(lineIsAlive(other_line) && ! lineCanStartWork(other_line, path[kD]),
+               "a foreign frame lost or ran another owner's close");
+    twfRecord(&events, ']');
+}
+
+static void caseCloseFromForeignFrame(void)
+{
+    twfSetCase("an owner ends its own line while a different tunnel is on the stack");
+    path[kB]->fnPayloadU = completeForeignWork;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        events        = (twf_trace_t) {0};
+        request_close = i == 0;
+        outer_line    = createLine(path[kA]);
+        other_line    = createLine(path[kA]);
+        tunnelNextUpstreamInit(path[kA], outer_line);
+        tunnelNextUpstreamInit(path[kA], other_line);
+        tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
+        twfRequire(events.len > 2 && memcmp(events.seq, "[]k", 3) == 0, "cleanup did not wait for the active callback");
+        checkDeath(other_line);
+        other_line = NULL;
+        twfRequire(lineIsAlive(outer_line), "the active line was closed with its companion");
+        closeHere(path[kA], outer_line);
+        checkDeath(outer_line);
+        outer_line = NULL;
+    }
+    path[kB]->fnPayloadU = observeUp;
+}
+
 static void nestedRetirement(tunnel_t *t, line_t *l)
 {
     twfRequire(l == outer_line && l->lifetime_holds == 1, "self-directed Pause nested inside Payload");
@@ -2329,6 +2369,7 @@ int main(void)
     caseReceiverOrder();
     caseTransparentReplay(&env);
     caseCrossLine();
+    caseCloseFromForeignFrame();
     caseNestedTransition();
     caseIndependentCleanup();
     caseHeaderBeforeBody(&env);
