@@ -1514,6 +1514,9 @@ static void serviceAction(line_t *line)
         {
             extra->input[up].discard_payloads = false;
             cancelMatching(line, t, up, false);
+            // A canceled grant can close its own slot, and that Finish can retire this one.
+            if (slotExtra(line, t) != extra)
+                return;
         }
     }
     if (line->aborting)

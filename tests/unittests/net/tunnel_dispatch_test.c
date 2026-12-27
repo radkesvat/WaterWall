@@ -2393,6 +2393,7 @@ int main(void)
     caseCheckedPayload(&env);
     caseCapacityHandoff(&env);
     caseDescriptorCopy();
+    caseDiscardClosesSource();
     caseDirectionalLimits(&env);
     caseTransfers();
     caseProducerWatermarks(&env);

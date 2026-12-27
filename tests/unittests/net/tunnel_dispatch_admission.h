@@ -298,3 +298,30 @@ static void caseDescriptorCopy(void)
     }
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
+
+static void closeOnCancel(void *context, bool delivered)
+{
+    line_t *line = context;
+    twfRequire(! delivered && ! admission.settlements++, "a discarded grant settled twice or as delivered");
+    closeHere(path[kA], line);
+}
+
+/* The Finish of that close can retire the receiver's slot at once, and with
+ * it the queue record whose cancellation is still running. */
+static void caseDiscardClosesSource(void)
+{
+    twfSetCase("a source that closes on its discarded grant retires the discarding receiver once");
+    admission    = (admission_trace_t) {0};
+    line_t *line = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    tunnelBlockUpstreamPayload(path[kB], line);
+    const tunnel_payload_delivery_t delivery = {.context = line, .commit = commitInput, .settle = closeOnCancel};
+    twfRequire(tunnelSubmitPayload(path[kA], line, true, payload(line, 'x'), NULL, &delivery) == kTunnelPayloadQueued,
+               "the blocked grant did not wait");
+    events = (twf_trace_t) {0};
+    markCleanup(path[kB], line);
+    tunnelDiscardInput(path[kB], line, true);
+    twfRequire(admission.settlements == 1 && ! lineIsAlive(line), "the close did not follow the canceled grant");
+    twfRequireEqualText(events.seq, "BCDEk", "the receiver was not cleaned up exactly once after its Finish");
+    checkDeath(line);
+}
